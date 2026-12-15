@@ -61,6 +61,7 @@ struct FeaturedHeroView: View {
     @EnvironmentObject private var theme: ThemeManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.cinemaNavigationArtworkInset) private var navigationArtworkInset
+    @Environment(\.ambientShowing) private var ambientShowing
     /// The "Auto-play trailers" setting, honored by the other three hero clip call sites (tvOS home + both
     /// detail pages). The home billboard clip gates on it too so turning trailers off in Settings actually
     /// stops this ambient clip, not just reduced-motion.
@@ -170,7 +171,7 @@ struct FeaturedHeroView: View {
             // decision changes (a player opening or closing) rather than once per featured title.
             backdrop
                 .task(id: heroTrailerGateKey) { logHeroTrailerGate() }
-            heroClip
+            if !ambientShowing { heroClip }
             if let hero = model.hero {
                 content(hero)
                     .padding(.horizontal, Theme.Space.md)
@@ -308,7 +309,7 @@ struct FeaturedHeroView: View {
     }
 
     private func heroTrailerRequestIsCurrent(_ request: AmbientTrailerRequest) -> Bool {
-        !Task.isCancelled && heroTrailerBlockReason == nil
+        !Task.isCancelled && !ambientShowing && heroTrailerBlockReason == nil
             && model.hero?.id == request.heroID && model.hero?.ambientTrailerURL == request.trailerURL
     }
 
@@ -594,7 +595,12 @@ struct FeaturedHeroView: View {
                 // info/detail cue rather than a play triangle: a filled play icon here reads as "start
                 // playback" and contradicts both the label and the outcome (and VoiceOver reads "View
                 // Details" while the visual said play).
-                Label("View Details", systemImage: "info.circle.fill")
+                ViewThatFits(in: .horizontal) {
+                    Label("View Details", systemImage: "info.circle.fill").fixedSize()
+                    Text("Details").fixedSize()
+                    Image(systemName: "info.circle.fill")
+                }
+                    .accessibilityLabel("View Details")
                     .font(Theme.Typography.label.weight(.semibold))
                     .foregroundStyle(Theme.Palette.onAccent)
                     .padding(.horizontal, Theme.Space.lg)
@@ -681,7 +687,11 @@ struct FeaturedHeroView: View {
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .padding(.horizontal, Theme.Space.md)
                     .padding(.vertical, Theme.Space.sm)
+                    #if os(macOS)
+                    .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .pill, tone: .scrim, role: .chrome)
+                    #else
                     .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .pill)
+                    #endif
             }
             .buttonStyle(.plain)
         }

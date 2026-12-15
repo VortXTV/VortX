@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Time labels and spoken player controls. Keep {d}, {t} and {s} for the existing template renderer. -->
+    <string name="player_time_total_a11y">Total time {d}</string>
+    <string name="player_time_remaining_a11y">Time left {d}</string>
+    <string name="player_time_ends">Ends {t}</string>
+    <string name="player_time_ends_a11y">Ends at {t}</string>
+    <string name="player_time_credits">Credits {t}</string>
+    <string name="player_time_credits_a11y">Credits start at {t}</string>
+    <string name="player_time_clock_a11y">Current time {t}</string>
+    <string name="player_time_hold_pill">{s}x</string>
+    <string name="player_time_hold_pill_a11y">Playing at {s} times speed</string>
+    <plurals name="player_time_duration_hour">
+        <item quantity="one">%1$d hour</item>
+        <item quantity="other">%1$d hours</item>
+    </plurals>
+    <plurals name="player_time_duration_minute">
+        <item quantity="one">%1$d minute</item>
+        <item quantity="other">%1$d minutes</item>
+    </plurals>
+    <plurals name="player_time_duration_second">
+        <item quantity="one">%1$d second</item>
+        <item quantity="other">%1$d seconds</item>
+    </plurals>
+    <string name="player_gesture_unlock_action">Unlock player controls</string>
+    <string name="player_gesture_unlock_hint">Tap to unlock</string>
+</resources>

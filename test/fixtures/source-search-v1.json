@@ -1,0 +1,225 @@
+{
+  "schemaVersion": 1,
+  "about": "Shared source search and sort vectors. Swift (scripts/test-source-search.sh), Kotlin (SourceSearchTest) and web (sourceSearch.test.mjs) read this one file, so a search typed on any platform keeps the same rows. Data only; names, add-ons and release groups are invented.",
+  "conventions": {
+    "rowMapping": "the same per-platform stream mapping as source-row-facts-v1.json (conventions.streamMapping); the add-on name is the row's addon",
+    "searchedText": "the add-on name, the stream name, its description and behaviorHints.filename, plus the platform's own parsed facts: StreamRanking.qualityLabel (Other adds nothing) and StreamRanking.flavorTags",
+    "normalize": "NFKD, then lower case (locale free), then drop every nonspacing mark (Mn), then fold final sigma to sigma, so case, accents and full width forms never matter",
+    "phrases": "read on query and text alike, in this order: dolby vision as dolbyvision, dolby atmos as atmos, dolby digital plus as ddplus, hdr10+ or hdr 10 plus as hdr10plus, dd+ as ddplus, e-ac-3 as eac3, blu ray as bluray, web dl as webdl, h.264 as h264 and h.265 as h265. Separators are space, tab, line breaks, dot, underscore and hyphen. A query replaces each phrase with its word; the text keeps its own words and gains the phrase word",
+    "terms": "a query splits into channel layouts (one digit, a dot, one digit, such as 7.1, never a size such as 9.8 GB) and runs of letters, marks and digits; repeats are dropped and order is kept. A query with no terms is no search. Only the first 256 characters of a query are read",
+    "matching": "every term must match. A plain term matches when a searched word starts with it. An alias term matches only whole words from its set: 4k, 2160 and 2160p are one set; 8k, 4320 and 4320p; dv, dovi and dolbyvision; hevc, h265 and x265; h264, x264 and avc; ddplus, ddp and eac3; hdr matches hdr, hdr10, hdr10plus and hlg; hdr10 matches hdr10 and hdr10plus",
+    "searchedWords": "the text also yields every channel layout it contains (5.1 inside DDP5.1) and the letter and digit halves of mixed words (ddp and 5 from ddp5), so a short term still finds them",
+    "platforms": "a row lists the platforms that read it; expected ids are filtered to the platform's rows",
+    "sorts": "best keeps the given order; size and seeders sort descending by StreamRanking.sizeForSort and StreamRanking.seedersForSort, unknown values last, ties in the given order. Ids are the defaultSourceSort keys every platform stores; an unknown key reads as best. The web list has no sort yet, so sorts run on Apple and Android"
+  },
+  "rows": [
+    {
+      "id": "r01-lantern-4k-remux",
+      "addon": "Lantern",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "url": "https://media.invalid/search/1",
+        "name": "[RD+] Lantern 4K DV",
+        "description": "Saltwater.Meridian.2026.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.Atmos.7.1-KESTREL.mkv\n61.7 GB"
+      }
+    },
+    {
+      "id": "r02-lantern-1080-web",
+      "addon": "Lantern",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "url": "https://media.invalid/search/2",
+        "name": "[RD+] Lantern 1080p",
+        "description": "Saltwater.Meridian.2026.1080p.WEB-DL.DDP5.1.H.264-MARROW.mkv\n6.2 GB"
+      }
+    },
+    {
+      "id": "r03-harborline-4k-dolby-vision",
+      "addon": "Harborline",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000005e03",
+        "name": "Harborline\n4K",
+        "description": "Saltwater Meridian 2026 4K Dolby Vision HDR10+ DD+ 5.1 x265-FENWICK\n👤 212 💾 18.4 GB"
+      }
+    },
+    {
+      "id": "r04-harborline-2160-av1",
+      "addon": "Harborline",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000005e04",
+        "name": "Harborline\n2160p",
+        "description": "Saltwater.Meridian.2026.2160p.WEB-DL.HDR10.AAC.2.0.AV1-KESTREL\n👤 40 💾 9.8 GB"
+      }
+    },
+    {
+      "id": "r05-quillstream-french-bluray",
+      "addon": "Quillstream",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "url": "https://media.invalid/search/5",
+        "name": "Quillstream 1080p",
+        "description": "Saltwater.Méridien.2026.FRENCH.1080p.BluRay.x264.DTS-HD.MA.5.1-CRÉPUSCULE\n14.2 GB"
+      }
+    },
+    {
+      "id": "r06-quillstream-hdcam",
+      "addon": "Quillstream",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000005e06",
+        "name": "Quillstream\n720p",
+        "description": "Saltwater Meridian 2026 HDCAM 720p x264\n👤 320 💾 1.4 GB"
+      }
+    },
+    {
+      "id": "r07-home-server-dolby-vision",
+      "addon": "Home server",
+      "platforms": ["apple", "android"],
+      "stream": {
+        "url": "https://media.invalid/search/7",
+        "vortxProvider": "fixture-server",
+        "name": "Home server",
+        "description": "Saltwater Meridian (2026) Dolby.Vision 2160p TrueHD Atmos 7.1 HEVC"
+      }
+    },
+    {
+      "id": "r08-lantern-dovi-eac3",
+      "addon": "Lantern",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "url": "https://media.invalid/search/8",
+        "name": "Lantern 4K",
+        "description": "Saltwater.Meridian.2026.2160p.DoVi.EAC3.Atmos-NORTHWIND\n22.0 GB"
+      }
+    },
+    {
+      "id": "r09-lantern-dvdrip",
+      "addon": "Lantern",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "url": "https://media.invalid/search/9",
+        "name": "Lantern SD",
+        "description": "Saltwater.Meridian.2026.DVDRip.x264-OLDREEL\n700 MB"
+      }
+    },
+    {
+      "id": "r10-cafe-reel-accents",
+      "addon": "Café Reel",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "url": "https://media.invalid/search/10",
+        "name": "Café Reel 720p",
+        "description": "Amélie.Saltwater.2026.720p.WEB.AAC-ÉCLAT\n1.9 GB"
+      }
+    },
+    {
+      "id": "r11-harborline-webrip-seeders",
+      "addon": "Harborline",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000005e11",
+        "name": "Harborline\n1080p",
+        "description": "Saltwater Meridian 2026 1080p WEBRip x265 10bit AAC 5.1-KESTREL\nSeeders: 87 | 1.6 GB"
+      }
+    },
+    {
+      "id": "r12-quillstream-greek",
+      "addon": "Quillstream",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "url": "https://media.invalid/search/12",
+        "name": "Quillstream 1080p",
+        "description": "Saltwater.Meridian.2026.1080p.WEB-DL.Ελληνικός.Ήχος-ARGO\n3.1 GB"
+      }
+    },
+    {
+      "id": "r13-tidepool-hdrip",
+      "addon": "Tidepool",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "url": "https://media.invalid/search/13",
+        "name": "Tidepool 720p",
+        "description": "Saltwater.Meridian.2026.720p.HDRip.XviD-OSPREY"
+      }
+    },
+    {
+      "id": "r14-tidepool-hlg",
+      "addon": "Tidepool",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "url": "https://media.invalid/search/14",
+        "name": "Tidepool 1080p",
+        "description": "Saltwater Meridian 2026 1080p HLG VP9-OSPREY"
+      }
+    },
+    {
+      "id": "r15-tidepool-hdr",
+      "addon": "Tidepool",
+      "platforms": ["apple", "android", "web"],
+      "stream": {
+        "url": "https://media.invalid/search/15",
+        "name": "Tidepool 1080p",
+        "description": "Saltwater Meridian 2026 1080p HDR OPUS-OSPREY"
+      }
+    }
+  ],
+  "queries": [
+    {"query": "dv atmos 2160", "terms": ["dv", "atmos", "2160"], "expect": ["r01-lantern-4k-remux", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"], "note": "the headline search: every term must match"},
+    {"query": "DV ATMOS 2160", "terms": ["dv", "atmos", "2160"], "expect": ["r01-lantern-4k-remux", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"], "note": "case never matters"},
+    {"query": "4k", "terms": ["4k"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"], "note": "4k equals 2160"},
+    {"query": "2160", "terms": ["2160"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"], "note": "2160 equals 4k"},
+    {"query": "2160p", "terms": ["2160p"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"], "note": "2160p equals 4k"},
+    {"query": "8k", "terms": ["8k"], "expect": [], "note": "no row says 8K or 4320"},
+    {"query": "dolby vision", "terms": ["dolbyvision"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"], "note": "dolby vision equals dv"},
+    {"query": "dv", "terms": ["dv"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"], "note": "dv never matches DVDRip"},
+    {"query": "DoVi", "terms": ["dovi"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"], "note": "dovi equals dv"},
+    {"query": "kestrel", "terms": ["kestrel"], "expect": ["r01-lantern-4k-remux", "r04-harborline-2160-av1", "r11-harborline-webrip-seeders"], "note": "a release group"},
+    {"query": "fenwick 4k", "terms": ["fenwick", "4k"], "expect": ["r03-harborline-4k-dolby-vision"], "note": "a release group with a resolution"},
+    {"query": "lantern", "terms": ["lantern"], "expect": ["r01-lantern-4k-remux", "r02-lantern-1080-web", "r08-lantern-dovi-eac3", "r09-lantern-dvdrip"], "note": "an add-on name"},
+    {"query": "lantern 1080", "terms": ["lantern", "1080"], "expect": ["r02-lantern-1080-web"], "note": "an add-on name with a resolution"},
+    {"query": "home server", "terms": ["home", "server"], "expect": ["r07-home-server-dolby-vision"], "note": "a two word add-on name"},
+    {"query": "cafe", "terms": ["cafe"], "expect": ["r10-cafe-reel-accents"], "note": "an accented add-on name without the accent"},
+    {"query": "CAFÉ", "terms": ["cafe"], "expect": ["r10-cafe-reel-accents"], "note": "with the accent, in capitals"},
+    {"query": "reel", "terms": ["reel"], "expect": ["r10-cafe-reel-accents"], "note": "a word must start with the term, so OLDREEL is not reel"},
+    {"query": "crépuscule", "terms": ["crepuscule"], "expect": ["r05-quillstream-french-bluray"], "note": "an accented release group"},
+    {"query": "CREPUSCULE", "terms": ["crepuscule"], "expect": ["r05-quillstream-french-bluray"], "note": "the same group typed without accents"},
+    {"query": "eclat", "terms": ["eclat"], "expect": ["r10-cafe-reel-accents"], "note": "an accented capital in the text"},
+    {"query": "meridien", "terms": ["meridien"], "expect": ["r05-quillstream-french-bluray"], "note": "Méridien is not Meridian"},
+    {"query": "ΕΛΛΗΝΙΚΟΣ", "terms": ["ελληνικοσ"], "expect": ["r12-quillstream-greek"], "note": "Greek capitals, the final sigma and the tonos all fold"},
+    {"query": "ηχος", "terms": ["ηχοσ"], "expect": ["r12-quillstream-greek"], "note": "Ήχος without its accent"},
+    {"query": "hdr10+", "terms": ["hdr10plus"], "expect": ["r03-harborline-4k-dolby-vision"], "note": "the plus is kept"},
+    {"query": "HDR10 plus", "terms": ["hdr10plus"], "expect": ["r03-harborline-4k-dolby-vision"], "note": "plus spelled out"},
+    {"query": "hdr10", "terms": ["hdr10"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1"], "note": "HDR10+ carries an HDR10 base; a plain HDR release is not HDR10"},
+    {"query": "hdr", "terms": ["hdr"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1", "r13-tidepool-hdrip", "r14-tidepool-hlg", "r15-tidepool-hdr"], "note": "HDR finds HDR10, HDR10+, HLG and plain HDR. The HDRip row is found only through the HDR pill every platform's ranker shows on it; the word HDRip alone never reads as HDR"},
+    {"query": "hlg", "terms": ["hlg"], "expect": ["r14-tidepool-hlg"], "note": "HLG alone"},
+    {"query": "hdrip", "terms": ["hdrip"], "expect": ["r13-tidepool-hdrip"], "note": "an HDRip is still found by its own name"},
+    {"query": "x265", "terms": ["x265"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r07-home-server-dolby-vision", "r11-harborline-webrip-seeders"], "note": "x265 equals hevc"},
+    {"query": "hevc", "terms": ["hevc"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r07-home-server-dolby-vision", "r11-harborline-webrip-seeders"], "note": "hevc equals x265"},
+    {"query": "h.264", "terms": ["h264"], "expect": ["r02-lantern-1080-web", "r05-quillstream-french-bluray", "r06-quillstream-hdcam", "r09-lantern-dvdrip"], "note": "h.264 equals x264"},
+    {"query": "avc", "terms": ["avc"], "expect": ["r02-lantern-1080-web", "r05-quillstream-french-bluray", "r06-quillstream-hdcam", "r09-lantern-dvdrip"], "note": "avc equals h264"},
+    {"query": "dd+", "terms": ["ddplus"], "expect": ["r02-lantern-1080-web", "r03-harborline-4k-dolby-vision", "r08-lantern-dovi-eac3"], "note": "DDP5.1, DD+ and EAC3 are one format"},
+    {"query": "dolby digital plus", "terms": ["ddplus"], "expect": ["r02-lantern-1080-web", "r03-harborline-4k-dolby-vision", "r08-lantern-dovi-eac3"], "note": "spelled out"},
+    {"query": "atmos", "terms": ["atmos"], "expect": ["r01-lantern-4k-remux", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"], "note": "an audio format"},
+    {"query": "dolby atmos", "terms": ["atmos"], "expect": ["r01-lantern-4k-remux", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"], "note": "dolby atmos equals atmos"},
+    {"query": "7.1", "terms": ["7.1"], "expect": ["r01-lantern-4k-remux", "r07-home-server-dolby-vision"], "note": "a channel layout, never a size"},
+    {"query": "5.1", "terms": ["5.1"], "expect": ["r02-lantern-1080-web", "r03-harborline-4k-dolby-vision", "r05-quillstream-french-bluray", "r11-harborline-webrip-seeders"], "note": "5.1 inside DDP5.1 and MA.5.1"},
+    {"query": "remux", "terms": ["remux"], "expect": ["r01-lantern-4k-remux"], "note": "a source class"},
+    {"query": "rem", "terms": ["rem"], "expect": ["r01-lantern-4k-remux"], "note": "a word start is enough"},
+    {"query": "blu-ray", "terms": ["bluray"], "expect": ["r01-lantern-4k-remux", "r05-quillstream-french-bluray"], "note": "blu ray equals bluray"},
+    {"query": "web-dl", "terms": ["webdl"], "expect": ["r02-lantern-1080-web", "r04-harborline-2160-av1", "r12-quillstream-greek"], "note": "WEB-DL only, not WEBRip or WEB"},
+    {"query": "web", "terms": ["web"], "expect": ["r02-lantern-1080-web", "r04-harborline-2160-av1", "r10-cafe-reel-accents", "r11-harborline-webrip-seeders", "r12-quillstream-greek"], "note": "every web release"},
+    {"query": "cam", "terms": ["cam"], "expect": ["r06-quillstream-hdcam"], "note": "found through the parsed CAM word, since HDCAM does not start with cam"},
+    {"query": "dv nothingmatchesthis", "terms": ["dv", "nothingmatchesthis"], "expect": [], "note": "all terms must match"},
+    {"query": "", "terms": [], "expect": ["r01-lantern-4k-remux", "r02-lantern-1080-web", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1", "r05-quillstream-french-bluray", "r06-quillstream-hdcam", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3", "r09-lantern-dvdrip", "r10-cafe-reel-accents", "r11-harborline-webrip-seeders", "r12-quillstream-greek", "r13-tidepool-hdrip", "r14-tidepool-hlg", "r15-tidepool-hdr"], "note": "an empty search keeps every row"},
+    {"query": "  + - . ", "terms": [], "expect": ["r01-lantern-4k-remux", "r02-lantern-1080-web", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1", "r05-quillstream-french-bluray", "r06-quillstream-hdcam", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3", "r09-lantern-dvdrip", "r10-cafe-reel-accents", "r11-harborline-webrip-seeders", "r12-quillstream-greek", "r13-tidepool-hdrip", "r14-tidepool-hlg", "r15-tidepool-hdr"], "note": "punctuation alone is no search"},
+    {"query": "4k 4K 2160", "terms": ["4k", "2160"], "expect": ["r01-lantern-4k-remux", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3"], "note": "repeated terms count once"}
+  ],
+  "sorts": [
+    {"key": "best", "platforms": ["apple", "android"], "expect": ["r01-lantern-4k-remux", "r02-lantern-1080-web", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1", "r05-quillstream-french-bluray", "r06-quillstream-hdcam", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3", "r09-lantern-dvdrip", "r10-cafe-reel-accents", "r11-harborline-webrip-seeders", "r12-quillstream-greek", "r13-tidepool-hdrip", "r14-tidepool-hlg", "r15-tidepool-hdr"]},
+    {"key": "size", "platforms": ["apple", "android"], "expect": ["r01-lantern-4k-remux", "r08-lantern-dovi-eac3", "r03-harborline-4k-dolby-vision", "r05-quillstream-french-bluray", "r04-harborline-2160-av1", "r02-lantern-1080-web", "r12-quillstream-greek", "r10-cafe-reel-accents", "r11-harborline-webrip-seeders", "r06-quillstream-hdcam", "r09-lantern-dvdrip", "r07-home-server-dolby-vision", "r13-tidepool-hdrip", "r14-tidepool-hlg", "r15-tidepool-hdr"]},
+    {"key": "seeders", "platforms": ["apple", "android"], "expect": ["r06-quillstream-hdcam", "r03-harborline-4k-dolby-vision", "r11-harborline-webrip-seeders", "r04-harborline-2160-av1", "r01-lantern-4k-remux", "r02-lantern-1080-web", "r05-quillstream-french-bluray", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3", "r09-lantern-dvdrip", "r10-cafe-reel-accents", "r12-quillstream-greek", "r13-tidepool-hdrip", "r14-tidepool-hlg", "r15-tidepool-hdr"]},
+    {"key": "rating", "readsAs": "best", "platforms": ["apple", "android"], "expect": ["r01-lantern-4k-remux", "r02-lantern-1080-web", "r03-harborline-4k-dolby-vision", "r04-harborline-2160-av1", "r05-quillstream-french-bluray", "r06-quillstream-hdcam", "r07-home-server-dolby-vision", "r08-lantern-dovi-eac3", "r09-lantern-dvdrip", "r10-cafe-reel-accents", "r11-harborline-webrip-seeders", "r12-quillstream-greek", "r13-tidepool-hdrip", "r14-tidepool-hlg", "r15-tidepool-hdr"], "note": "an unknown stored key reads as best"}
+  ]
+}

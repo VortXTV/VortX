@@ -20,15 +20,21 @@ struct NextEpisodePreloadPolicyTests {
         successLatches()
         generationRejectsStaleCompletion()
         warmFailureGetsOneRefresh()
+        expiredValueGetsOneCreditsRefresh()
+        expiryIsOwnedByTheReadyTarget()
+        preparationAndWarmGatesStayAtFortyAndSeventyFive()
         transportWarmEligibilityBoundaries()
         creditsPreemptAnInFlightAttempt()
         timedOutAttemptCannotOwnThePolicyForever()
+        expiredSuccessCannotPublishWithoutAnotherTick()
         requestTimeoutMatchesThePoolLease()
-        usenetPreparationIsNotGatedOnTorrentHashes()
+        preloadNeverAuthorizesProviderWork()
         stickyProviderBudgetCoversMeasuredSettlement()
         delayedTorrentPrepareHonorsInvalidation()
         admittedTorrentPrepareIsNotRemoved()
         rangeWarmupWaitsForCreateSuccess()
+        earlyNextKeepsTheRefusedSwarm()
+        earlyNextKeepsTheRefusedSwarmWiring()
         await addonFanoutIsBoundedAndRetainsPartialResults()
         await addonResultsRetainInputOrder()
         await hungFirstWindowAdvancesToLaterAddons()
@@ -57,24 +63,38 @@ struct NextEpisodePreloadPolicyTests {
         .init(episodeID: "tt-test:1:2", generation: generation)
     }
 
-    private static func usenetPreparationIsNotGatedOnTorrentHashes() {
-        expect(NextEpisodePreloadPolicy.shouldResolveCandidate(
-            hasDirectURL: false, isUsenet: true, hasCachedEpisodeTorrent: false
-        ), "raw NZB preparation reaches local NNTP and cloud fallback without a torrent hash")
-        expect(!NextEpisodePreloadPolicy.shouldResolveCandidate(
-            hasDirectURL: false, isUsenet: false, hasCachedEpisodeTorrent: false
-        ), "uncached raw torrents keep their existing no-cloud-preparation gate")
-        expect(NextEpisodePreloadPolicy.shouldResolveCandidate(
-            hasDirectURL: false, isUsenet: false, hasCachedEpisodeTorrent: true
-        ), "confirmed cached episode torrents remain eligible")
-        expect(NextEpisodePreloadPolicy.shouldResolveCandidate(
-            hasDirectURL: true, isUsenet: false, hasCachedEpisodeTorrent: false
-        ), "direct episode links remain eligible")
+    private static func preloadNeverAuthorizesProviderWork() {
         do {
-            let player = try String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8)
-            expect(player.contains("NextEpisodePreloadPolicy.shouldResolveCandidate(")
-                && player.contains("isUsenet: candidate.isUsenet, hasCachedEpisodeTorrent: canResolveCached"),
-                "production tvOS preparation uses the tested Usenet admission policy")
+            let tv = try String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8)
+            func body(_ signature: String) -> String {
+                guard let start = tv.range(of: signature),
+                      let end = tv.range(of: "\n    }", range: start.upperBound..<tv.endIndex) else { return "" }
+                return String(tv[start.upperBound..<end.lowerBound])
+            }
+            let preload = body("private nonisolated static func resolvePreloadedEpisode(")
+            expect(!preload.isEmpty && !preload.contains("DebridCoordinator")
+                && !preload.contains(".playableURL") && !preload.contains("resolvedPlaybackRef("),
+                "no cached hash, direct link, raw torrent or NZB can open a provider during preload")
+            expect(preload.contains("StreamRanking.rankedCandidates(")
+                && preload.contains("debridCachedHashes: debridCachedHashes")
+                && preload.contains("guard let selection = EpisodePreparationSelection(candidate)")
+                && preload.contains("else { return nil }"),
+                "use the existing cache snapshot for rank and never replace a denied winner")
+            for name in ["warmNextIfReady()", "keepPreparedTorrentWarmIfDue()",
+                         "refreshPreparedTransportIfDue()", "armBingePrefetchIfEligible(position: Double)"] {
+                let text = body("private func " + name)
+                let firstIO = ["PlayerMediaRequestIdentity.warmRequest(", "mpv.armBingePrefetch(",
+                               "preparePreloadedTorrent(", "prepareRemuxTransport("]
+                    .compactMap { text.range(of: $0)?.lowerBound }.min()
+                let gate = text.range(of: "selection.speculativeURL == ")?.lowerBound
+                expect(gate.map { position in firstIO.map { position < $0 } ?? false } ?? false,
+                       "TV checks speculative admission before \(name)")
+            }
+            let prepare = body("private func preloadNextIfNeeded()")
+            expect(prepare.contains("if completion == .ready, let selected"),
+                   "TV publication requires a ready completion, including the deadline check")
+            expect(body("private func play(episode").contains("resolvedPlaybackRef("),
+                   "actual episode playback retains its provider resolver")
         } catch {
             expect(false, "production tvOS preparation source can be read")
         }
@@ -172,6 +192,65 @@ struct NextEpisodePreloadPolicyTests {
         expect(!policy.warmFailed(for: target()), "the refresh path is one-shot")
     }
 
+    /// A value older than thirty minutes (the viewer paused, the box slept) is never consumed. Its replacement is
+    /// prepared once, in the credits window where it will be used, so a long pause costs one attempt per expiry
+    /// rather than an attempt per tick.
+    private static func expiredValueGetsOneCreditsRefresh() {
+        var policy = NextEpisodePreloadPolicy()
+        let first = policy.evaluate(target: target(), position: 1_000, duration: 2_000, now: 0)!
+        _ = policy.complete(first, success: true, now: 0)
+        expect(policy.preparedValueExpired(for: target()), "an expired ready value reopens preparation")
+        expect(!policy.isReady(for: target()), "an expired value no longer reads as ready")
+        var earlyLaunches = 0
+        for tick in 0..<400 {
+            if policy.evaluate(target: target(), position: 1_200, duration: 2_000, now: 1 + Double(tick) * 0.25) != nil {
+                earlyLaunches += 1
+            }
+        }
+        expect(earlyLaunches == 0, "mid-episode ticks after an expiry do not start a fetch storm")
+        let refresh = policy.evaluate(target: target(), position: 1_920, duration: 2_000, now: 200)
+        expect(refresh?.kind == .nearCredits, "the expired value is prepared again in the credits window")
+        var repeated = 0
+        // Ticks while the refresh is in flight (inside its own deadline), then after it has timed out.
+        for tick in 0..<40 {
+            if policy.evaluate(target: target(), position: 1_950, duration: 2_000, now: 201 + Double(tick) * 0.25) != nil {
+                repeated += 1
+            }
+        }
+        if let refresh {
+            expect(policy.complete(refresh, success: true, now: 212) == .ready, "the refresh can complete")
+        }
+        expect(repeated == 0, "the refresh is one attempt, not a per-tick loop")
+        expect(policy.isReady(for: target()), "the refreshed value is ready again")
+        expect(policy.preparedValueExpired(for: target()),
+               "a refreshed value that expires again reopens exactly one more attempt")
+        let second = policy.evaluate(target: target(), position: 1_960, duration: 2_000, now: 2_100)
+        expect(second?.kind == .nearCredits, "a second expiry in the credits window prepares once more")
+    }
+
+    private static func expiryIsOwnedByTheReadyTarget() {
+        var policy = NextEpisodePreloadPolicy()
+        expect(!policy.preparedValueExpired(for: target()), "nothing ready, nothing to expire")
+        let attempt = policy.evaluate(target: target(), position: 1_000, duration: 2_000, now: 0)!
+        expect(!policy.preparedValueExpired(for: target()), "an attempt in flight is not an expired value")
+        _ = policy.complete(attempt, success: true, now: 0)
+        expect(!policy.preparedValueExpired(for: target(2)), "another generation cannot expire this value")
+        expect(policy.isReady(for: target()), "a refused expiry leaves the ready value alone")
+    }
+
+    /// The owner's gates stay where they are: preparation starts at forty percent, the transport warm at
+    /// seventy-five percent (or three minutes left).
+    private static func preparationAndWarmGatesStayAtFortyAndSeventyFive() {
+        expect(NextEpisodePreloadPolicy.halfwayFraction == 0.4, "preparation starts at forty percent")
+        expect(NextEpisodePreloadPolicy.transportWarmFraction == 0.75, "the transport warm starts at seventy-five percent")
+        var early = NextEpisodePreloadPolicy()
+        expect(early.evaluate(target: target(), position: 3_999, duration: 10_000, now: 0) == nil,
+               "nothing is prepared just before forty percent")
+        var atGate = NextEpisodePreloadPolicy()
+        expect(atGate.evaluate(target: target(), position: 4_000, duration: 10_000, now: 0)?.kind == .regular,
+               "preparation starts at forty percent")
+    }
+
     private static func transportWarmEligibilityBoundaries() {
         expect(
             !NextEpisodePreloadPolicy.isTransportWarmEligible(
@@ -266,6 +345,23 @@ struct NextEpisodePreloadPolicyTests {
                "a timed-out attempt is replaced instead of blocking through EOF")
     }
 
+    private static func expiredSuccessCannotPublishWithoutAnotherTick() {
+        for lateness in [0.0, 0.25] {
+            var policy = NextEpisodePreloadPolicy()
+            let attempt = policy.evaluate(target: target(), position: 1_000, duration: 2_000, now: 0)!
+            let completion = policy.complete(attempt, success: true, now: attempt.deadline + lateness)
+            expect(completion != .ready && !policy.isReady(for: target()) && policy.activeAttempt == nil,
+                   "a successful response at or after expiry cannot publish without a replacement tick")
+            expect(policy.evaluate(target: target(), position: 1_000, duration: 2_000,
+                                   now: attempt.deadline + 61) != nil,
+                   "late metadata cannot block the next bounded TV attempt")
+        }
+        var timely = NextEpisodePreloadPolicy()
+        let attempt = timely.evaluate(target: target(), position: 1_000, duration: 2_000, now: 0)!
+        expect(timely.complete(attempt, success: true, now: attempt.deadline - 0.01) == .ready,
+               "metadata completed just before expiry still latches")
+    }
+
     private static func requestTimeoutMatchesThePoolLease() {
         expect(
             NextEpisodePreloadPolicy.requestTimeout(
@@ -325,6 +421,79 @@ struct NextEpisodePreloadPolicyTests {
         expect(!lease.requiresCleanupAfterCompletion,
                "an adopted engine survives its delayed prepare completion")
         expect(!lease.abandon(), "an adopted engine cannot be abandoned by stale cleanup")
+    }
+
+    private static func earlyNextKeepsTheRefusedSwarm() {
+        typealias R = RefusedTorrentRetention
+        let hash = String(repeating: "c", count: 40)
+        let other = String(repeating: "d", count: 40)
+        expect(R.retainedHash(preparedEpisodeID: "e2", targetEpisodeID: "e2", sameChoice: true, isRawTorrent: true,
+                              keepsInstantSource: false, hash: hash.uppercased()) == hash,
+               "a refused raw torrent for the same episode and choice is held, by its lowercase hash")
+        expect(R.retainedHash(preparedEpisodeID: "e3", targetEpisodeID: "e2", sameChoice: true, isRawTorrent: true,
+                              keepsInstantSource: false, hash: hash) == nil,
+               "a preparation for another episode is not held")
+        expect(R.retainedHash(preparedEpisodeID: "e2", targetEpisodeID: "e2", sameChoice: false, isRawTorrent: true,
+                              keepsInstantSource: false, hash: hash) == nil,
+               "a preparation under another continuity choice is not held")
+        expect(R.retainedHash(preparedEpisodeID: "e2", targetEpisodeID: "e2", sameChoice: true, isRawTorrent: false,
+                              keepsInstantSource: false, hash: hash) == nil,
+               "a debrid or direct preparation has no engine to hold")
+        expect(R.retainedHash(preparedEpisodeID: "e2", targetEpisodeID: "e2", sameChoice: true, isRawTorrent: true,
+                              keepsInstantSource: true, hash: hash) == nil,
+               "an instant-source binge never plays a raw torrent, so nothing is held")
+        expect(R.retainedHash(preparedEpisodeID: nil, targetEpisodeID: "e2", sameChoice: true, isRawTorrent: true,
+                              keepsInstantSource: false, hash: hash) == nil,
+               "no preparation, nothing held")
+        expect(R.removableHashes([hash, other], current: nil, held: hash) == [other],
+               "cleanup skips the held engine")
+        expect(R.removableHashes([hash, other], current: other.uppercased(), held: nil) == [hash],
+               "cleanup skips the playing engine")
+        expect(R.removableHashes([hash], current: nil, held: nil) == [hash],
+               "with nothing held or playing, cleanup removes the abandoned preparation")
+        expect(!R.closesHeld(hash, keeping: hash.uppercased(), current: nil),
+               "a cold pick of the same raw torrent keeps the held engine")
+        expect(R.closesHeld(hash, keeping: other, current: other),
+               "a cold pick of another raw torrent removes the held engine")
+        expect(R.closesHeld(hash, keeping: nil, current: nil),
+               "a debrid pick, a failure or leaving removes the held engine")
+        expect(!R.closesHeld(hash, keeping: nil, current: hash),
+               "the engine still playing (a season pack shares one hash) is never removed here")
+    }
+
+    /// LC-4: an early Next refuses a raw-torrent preparation that has not warmed yet and resolves cold. The cold
+    /// pick is usually the same hash, so the refused engine stays up until that pick is known instead of being
+    /// removed and created again with no peers. It is removed once the pick differs, the advance ends without
+    /// issuing, a later advance replaces it, or the viewer leaves.
+    private static func earlyNextKeepsTheRefusedSwarmWiring() {
+        guard let player = try? String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8) else {
+            expect(false, "production tvOS player source can be read")
+            return
+        }
+        func body(_ start: String, _ end: String = "\n    private func ") -> String {
+            guard player.contains(start) else { return "" }
+            return player.components(separatedBy: start).last!.components(separatedBy: end).first!
+        }
+        let advance = body("private func play(episode v: CoreVideo", "/// FIRST-FRAME COMMIT")
+        let invalidation = advance.range(of: "invalidateNextEpisodePreparation(reason: \"episode switch\"")
+        let retention = advance.range(of: "holdRefusedPreparedTorrent(RefusedTorrentRetention.retainedHash(")
+        expect(retention != nil && invalidation != nil && retention!.lowerBound < invalidation!.lowerBound,
+               "a refused same-target raw torrent is held before the preparation is invalidated")
+        expect(body("private func abandonPreparedTorrentEngine").contains("RefusedTorrentRetention.removableHashes(")
+               && !body("private func abandonPreparedTorrentEngine").contains("for hash in hashes where hash != currentTorrentHash {"),
+               "invalidation never removes the held hash or the playing engine")
+        let prepare = body("private func preparePreloadedTorrent(")
+        expect(!prepare.contains("if currentTorrentHash != hash { closeTorrent(hash: hash) }")
+               && !prepare.contains("if old.hash != currentTorrentHash { closeTorrent(hash: old.hash) }")
+               && prepare.components(separatedBy: "RefusedTorrentRetention.removableHashes(").count - 1 == 3,
+               "a late create completion of the refused preparation keeps the held engine")
+        let cold = advance.components(separatedBy: "episodeResolutionTask = Task { @MainActor in").last ?? ""
+        expect(cold.contains("defer { releaseRefusedPreparedTorrent(keeping: nil, generation: episodeGeneration) }"),
+               "a cold advance that ends without issuing removes the held engine")
+        expect(cold.contains("releaseRefusedPreparedTorrent(\n                        keeping: selected.ref == nil && s.isTorrent ? s.infoHash : nil,\n                        generation: episodeGeneration\n                    )"),
+               "the cold pick keeps the held engine only when it is the same raw torrent")
+        expect(body("private func leavePlayback()").contains("releaseRefusedPreparedTorrent(keeping: nil, generation: nil)"),
+               "leaving playback removes the held engine")
     }
 
     private static func rangeWarmupWaitsForCreateSuccess() {
@@ -850,9 +1019,11 @@ struct NextEpisodePreloadPolicyTests {
         )
         expect(
             player?.contains("let request = attempt.preparationRequest") == true
-                && player?.contains("let result = await SeriesSourceSticky.$resolvingChoice.withValue(choice)") == true
-                && player?.contains("await warm(request)") == true,
-            "PlayerScreen warms the admitted request under its captured source/language choice"
+                && player?.contains("result = await SeriesSourceSticky.$resolvingChoice.withValue(choice)") == true
+                && player?.contains("await warm(request)") == true
+                && player?.contains("rewarmOutcome = await SeriesSourceSticky.$resolvingChoice.withValue(choice)") == true
+                && player?.contains("await rewarm(retained, request)") == true,
+            "PlayerScreen warms or re-warms the admitted request under its captured source/language choice"
         )
         expect(
             detail?.contains("EpisodeSourceCollection.rawGroups(sources: sources, episodeID: request.episodeID") == true

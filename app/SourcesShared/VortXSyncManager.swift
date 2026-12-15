@@ -947,7 +947,8 @@ final class VortXSyncManager: ObservableObject {
     /// decision on the newer document and the deferred one stands down instead of merging older 0.4 data.
     private var nativeDocumentCommitGeneration: UInt64 = 0
     private func applyLaunchNativeLegacyConversion(_ conversion: Task<NativeLegacyPreparation, Error>,
-                                                   document: [String: Any], plaintext: Data, revision: Int?, capture: CredentialScopeRegistry.Capture,
+                                                   document: [String: Any], plaintext: Data, revision: Int?,
+                                                   read: VortxNativeOwnerHistoryIngress.Legacy, capture: CredentialScopeRegistry.Capture,
                                                    cloudAuthority: ReceivedProviderCloudAuthority) {
         deferredLegacyConversion?.cancel()
         DiagnosticsLog.log("native-profiles", "legacy_conversion opened_before_finish stage=launch")
@@ -962,7 +963,7 @@ final class VortXSyncManager: ObservableObject {
                     return
                 }
                 _ = try await self.commitNativePulledDocument(document, originalPlaintext: plaintext, revision: revision,
-                                                              capture: capture, preparedAtLaunch: prepared,
+                                                              read: read, capture: capture, preparedAtLaunch: prepared,
                                                               standDownIfSuperseded: true, cloudAuthority: cloudAuthority)
                 DiagnosticsLog.log("native-profiles", "legacy_conversion result=done stage=deferred")
             } catch {
@@ -1073,7 +1074,7 @@ final class VortXSyncManager: ObservableObject {
             try ownerHistoryRead.originalRead.withActive {}
         } else {
             let checkpoint = try await initialRecovery.authenticatedCheckpoint(probe)
-            let remote = try document["nativeSync"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+            let remote = try VortxSyncSignpost.carrier(document["nativeSync"], as: VortxJSON.self)
             validatedSync = try VortxNativeSession.authenticatedAccountSync(scope: scope, ownerName: owner.name,
                 snapshot: checkpoint, nativeSync: remote, abi: VortxCABI())
         }
@@ -1526,7 +1527,7 @@ final class VortXSyncManager: ObservableObject {
                 // complete a pending publication or make that account look freshly created.
                 return Keychain.confirmedString(slot) == .missing ? pulled : failure
             }
-            guard case .doc(let document, let revision, let raw, _) = pulled,
+            guard case .doc(let document, let revision, let raw, _, _) = pulled,
                   let adoption = try NativeWebsiteAccountAdoption(document, plaintext: raw, revision: revision) else {
                 // A restart may first see the PUT's target. A valid local receipt still binds
                 // that revision to its exact candidate; ordinary unrelated reads keep their gates.
@@ -1635,7 +1636,7 @@ final class VortXSyncManager: ObservableObject {
                     guard current(), Keychain.confirmedString(slot) == .value(readbackReceipt.encode()) else { return failure }
                     if self.acceptsWebsiteRosterReadback(readback, receipt: readbackReceipt) { return readback }
                     guard case .rejected = result, isNewAttempt,
-                          case .doc(let latest, let version, let bytes, _) = readback,
+                          case .doc(let latest, let version, let bytes, _, _) = readback,
                           version >= readbackReceipt.minimumReadbackRevision,
                           let replacement = try NativeWebsiteAccountAdoption(latest, plaintext: bytes, revision: version) else {
                         return failure
@@ -1664,11 +1665,11 @@ final class VortXSyncManager: ObservableObject {
 
     private func acceptsWebsiteRosterReadback(_ pulled: VersionedPull, receipt: NativeWebsiteRosterPublicationReceipt) -> Bool {
         switch pulled {
-        case .doc(let document, let revision, let raw, _):
+        case .doc(let document, let revision, let raw, _, _):
             guard revision >= lastSyncedVersion,
                   Self.resolveRoster(from: document, fullOnly: true)?.profiles.filter(\.isOwner).count == 1 else { return false }
             return receipt.classifyFullRosterReadback(revision: revision, raw: raw) != .denied
-        case .ownerHistory(let raw, let revision, _):
+        case .ownerHistory(let raw, let revision, _, _):
             // This is independent authenticated source authority. Only the existing typed
             // restore/mutation path may validate its owner, full carrier and capabilities.
             return revision >= lastSyncedVersion && receipt.classifyFullRosterReadback(revision: revision, raw: raw) == .requiresIndependentAdmission
@@ -1705,7 +1706,7 @@ final class VortXSyncManager: ObservableObject {
         let readback = await pullDocVersionedResult(credentialCapture: capture)
         _ = try requireReceivedProviderCloudSource(readback, authority: cloudAuthority)
         switch readback {
-        case .doc(let document, let version, _, _) where version >= lastSyncedVersion: return document
+        case .doc(let document, let version, _, _, _) where version >= lastSyncedVersion: return document
         default: return nil
         }
     }
@@ -1867,7 +1868,7 @@ final class VortXSyncManager: ObservableObject {
         let revision: Int?
         var websiteAdoption: NativeWebsiteAccountAdoption? = nil
         switch pulled {
-        case .doc(let value, let version, let original, let observed):
+        case .doc(let value, let version, let original, let observed, _):
             guard version >= lastSyncedVersion else { throw NativeRestoreAdmissionFailure.staleDocument }
             if let adoption = try authorizedWebsiteAccountAdoption(value, plaintext: original, revision: version,
                 capture: capture, requiringCheckpoint: true) {
@@ -2104,9 +2105,14 @@ final class VortXSyncManager: ObservableObject {
                       try probe.readHostPreferences(scope: scope) == preparationHost else { throw VortxNativeError.superseded }
                 try cloudAuthority.withActive {}
                 let material = prepared?.material
-                let remoteNative = try document["nativeSync"].map {
-                    try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0))
+                let read: VortxNativeOwnerHistoryIngress.Legacy
+                if let prepared = pulled.preparedLegacy { read = prepared }
+                else {
+                    guard case .empty = pulled else { throw VortxNativeError.invalidSnapshot }
+                    read = try VortxNativeOwnerHistoryIngress.seed(document, plaintext: documentBytes)
                 }
+                let carriers = try read.carriers.get()
+                let remoteNative = carriers.native
                 if let material, hadCheckpoint || remoteNative != nil {
                     stage = "legacy_compatibility"
                     let reconciliation = try VortxNativeSession.validateLegacyCompatibility(scope: scope, ownerName: owners[0].name,
@@ -2166,7 +2172,7 @@ final class VortXSyncManager: ObservableObject {
                                                     ownerHistoryLocalCheckpointPreparation: self.makeOwnerHistoryLocalCheckpointPreparation(capture: capture, scope: scope))
                 do {
                     stage = "account_merge"
-                    let hostRemote = try document["nativeHostPreferences"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+                    let hostRemote = carriers.host
                     let watchlists = try self.nativeLegacyWatchlists(document)
                     let websiteEvents = try Self.nativeWebsiteEvents(document)
                     let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(document)
@@ -2175,7 +2181,7 @@ final class VortXSyncManager: ObservableObject {
                         _ = try await session.dispatch([String(decoding: JSONEncoder().encode(action), as: UTF8.self)], now: UInt64(Date().timeIntervalSince1970), legacyMaterial: material, hostRemote: hostRemote,
                             legacyWatchlists: watchlists, websiteEvents: websiteEvents, websiteAddonEvents: websiteAddonEvents, websiteBaseline: VortxNativeProfileEditHost.baselines(roster.profiles),
                             sourceAuthority: cloudAuthority.including(prepared?.authority), authenticatedSourceArchive: prepared?.sourceArchive,
-                            hostRemoteRaw: try OwnerHistoryExactJSON.Object(documentBytes)["nativeHostPreferences"])
+                            hostRemoteRaw: read.slices.host)
                     }
                     try cloudAuthority.withActive {}
                     guard self.isCurrent(capture), !Task.isCancelled, ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
@@ -2205,7 +2211,7 @@ final class VortXSyncManager: ObservableObject {
                     if prepared != nil { self.recordNativeLegacyConversion(self.nativeLegacyConversionDigest(document), capture: capture) }
                     else if let launchConversion {
                         self.applyLaunchNativeLegacyConversion(launchConversion, document: admitted.websiteAdoption?.original ?? document,
-                            plaintext: documentBytes, revision: admitted.revision, capture: capture, cloudAuthority: cloudAuthority)
+                            plaintext: documentBytes, revision: admitted.revision, read: read, capture: capture, cloudAuthority: cloudAuthority)
                     }
                     self.applyNativeGlobals(acceptedHost)
                     try self.publishNativeWebsiteOutcome(websiteOutcome, capture: capture)
@@ -2570,6 +2576,26 @@ final class VortXSyncManager: ObservableObject {
                 }
             }
         }
+    }
+
+    /// The same wait with a limit. True once the exact operation has finished; false when the limit
+    /// ran out first or the caller was cancelled. Either way only this waiter goes: the operation
+    /// itself keeps running.
+    private func awaitSyncCompletion(_ operationID: UUID, upTo limit: Duration) async -> Bool {
+        await withTaskGroup(of: Void.self) { (group: inout TaskGroup<Void>) async -> Void in
+            group.addTask { () async -> Void in await self.awaitSyncCompletion(operationID) }
+            group.addTask { () async -> Void in try? await Task.sleep(for: limit) }
+            _ = await group.next()
+            group.cancelAll()
+        }
+        return activeSyncUp?.id != operationID && activeSyncDown?.id != operationID
+    }
+
+    /// The upload or receive this credential capture already runs, if any.
+    private func activeSyncOperation(for capture: CredentialScopeRegistry.Capture) -> UUID? {
+        if let upload = activeSyncUp, upload.capture == capture { return upload.id }
+        if let receive = activeSyncDown, receive.capture == capture { return receive.id }
+        return nil
     }
     /// Last shared add-on ORDER applied from the account (Bug B). Persisted normalized transportUrls in the
     /// converged priority order. Read by ownedAddons(from:) as the ordering spine when a pulled doc does not
@@ -3904,15 +3930,19 @@ final class VortXSyncManager: ObservableObject {
         let acctId = account?.id ?? ""
         let isV2 = stored.hasPrefix(VortXSyncCrypto.docV2Prefix)
         if !isV2, Self.sawDocV2(acctId) { return nil }             // legacy after v2 seen -> tamper
-        let pt = VortXSyncCrypto.openDocument(dataKey: dataKey, stored: stored, accountId: acctId, version: version)
+        let pt = VortxSyncSignpost.interval("SyncOpen") { () -> Data? in
+            VortXSyncCrypto.openDocument(dataKey: dataKey, stored: stored, accountId: acctId, version: version)
+        }
         if pt != nil, isV2 { Self.markSawDocV2(acctId) }           // this account is now on v2
         return pt
     }
 
-    private static func decodeDecryptedSyncDocument(_ plaintext: Data) throws -> [String: Any] {
+    nonisolated private static func decodeDecryptedSyncDocument(_ plaintext: Data) throws -> [String: Any] {
         // Validate original numeric lexemes, duplicate keys and Unicode before Foundation can
         // round/drop them. Those values later become authenticated per-profile overlay witnesses.
-        return try VortxProfileOverlayWitness.decodeAccountObject(json: plaintext)
+        return try VortxSyncSignpost.interval("SyncParse") { () throws -> [String: Any] in
+            try VortxProfileOverlayWitness.decodeAccountObject(json: plaintext)
+        }
     }
 
     /// Download the full encrypted account file even when profile migration cannot mount.
@@ -4083,6 +4113,7 @@ final class VortXSyncManager: ObservableObject {
         let pullID: UUID
         let media: Data?
         let iptv: Data?
+        let settings: Data?
     }
     private struct FailedReceivedProvider {
         let first: ReceivedProviderSource
@@ -4165,7 +4196,7 @@ final class VortXSyncManager: ObservableObject {
         authority: ReceivedProviderCloudAuthority) throws -> ReceivedProviderCloudAuthority {
         guard authority.isCurrent else { throw VortxNativeError.superseded }
         switch pulled {
-        case .doc(_, let version, let plaintext, _), .ownerHistory(let plaintext, let version, _):
+        case .doc(_, let version, let plaintext, _, _), .ownerHistory(let plaintext, let version, _, _):
             if let original = authority.document {
                 guard plaintext == original.plaintext, version == original.revision else { throw VortxNativeError.superseded }
             }
@@ -4221,21 +4252,21 @@ final class VortXSyncManager: ObservableObject {
         capture: CredentialScopeRegistry.Capture, key: Data?, pullID: UUID) -> ReceivedProviderSource? {
         let plaintext: Data, revision: Int, observation: UUID
         switch received {
-        case .doc(_, let value, let bytes, let observed?): (plaintext, revision, observation) = (bytes, value, observed)
-        case .ownerHistory(let bytes, let value, let observed): (plaintext, revision, observation) = (bytes, value, observed)
+        case .doc(_, let value, let bytes, let observed?, _): (plaintext, revision, observation) = (bytes, value, observed)
+        case .ownerHistory(let bytes, let value, let observed, _): (plaintext, revision, observation) = (bytes, value, observed)
         default: return nil
         }
         guard let accountID, let key, key.count == 32,
               CredentialScope(canonicalRemoteAccountID: accountID) == capture.scope,
-              let raw = try? OwnerHistoryExactJSON.Object(plaintext) else { return nil }
+              let slices = received.exactSlices else { return nil }
         let keys: OwnerHistoryExactJSON.Object?
-        if let bytes = raw["apiKeys"] {
+        if let bytes = slices.apiKeys {
             guard let parsed = try? OwnerHistoryExactJSON.Object(bytes) else { return nil }
             keys = parsed
         } else { keys = nil }
         let source = ReceivedProviderSource(owner: .init(accountID: accountID, capture: capture, key: key),
             plaintext: plaintext, revision: revision, observation: observation, pullID: pullID,
-            media: keys?["vortx.mediaServers"], iptv: keys?["vortx.iptv"])
+            media: keys?["vortx.mediaServers"], iptv: keys?["vortx.iptv"], settings: slices.settings)
         return receivedProviderOwnerIsCurrent(source) ? source : nil
     }
     /// Only the checked/pending provider owns these duplicate metadata routes. Ordinary settings-only
@@ -4254,8 +4285,7 @@ final class VortXSyncManager: ObservableObject {
                                                      excluding: Set<String>) -> Bool {
         guard !excluding.isEmpty else { return true }
         do {
-            let original = try OwnerHistoryExactJSON.Object(source.plaintext)
-            guard let raw = original["settings"], raw != Data("null".utf8) else { return true }
+            guard let raw = source.settings, raw != Data("null".utf8) else { return true }
             let encodedSettings = try JSONDecoder().decode(String.self, from: raw)
             if encodedSettings.isEmpty { return true }
             guard let bytes = Data(base64Encoded: encodedSettings) else { return false }
@@ -4466,10 +4496,8 @@ final class VortXSyncManager: ObservableObject {
     private func completedFileRestoreReceive(_ received: VersionedPull, accountID: String?,
         capture: CredentialScopeRegistry.Capture, key: Data?, target: PlaybackMutationTarget?,
         pullID: UUID, providers: CompletedReceivedProviders) -> CompletedFileRestoreReceive? {
-        guard case .doc(_, let revision, let plaintext, let observation?) = received,
-              let raw = try? OwnerHistoryExactJSON.Object(plaintext),
-              let native = raw["nativeSync"], let carrier = try? OwnerHistoryExactJSON.Object(native),
-              let schemaBytes = carrier["schemaVersion"],
+        guard case .doc(_, let revision, let plaintext, let observation?, _) = received,
+              let schemaBytes = received.exactSlices?.schema,
               let schema = try? JSONDecoder().decode(Int.self, from: schemaBytes), (1...5).contains(schema) else { return nil }
         guard providers.matches(plaintext: plaintext, revision: revision, observation: observation,
             pullID: pullID, accountID: accountID, capture: capture, key: key, target: target) else { return nil }
@@ -4820,11 +4848,22 @@ final class VortXSyncManager: ObservableObject {
     ///             another attempt) from a deterministic decrypt/parse refusal (retrying re-fails identically).
     ///             Either way the caller must NOT treat this as an empty account.
     private enum VersionedPull {
-        case doc(doc: [String: Any], version: Int, plaintext: Data, observation: UUID?)
-        case ownerHistory(plaintext: Data, version: Int, observation: UUID)
+        case doc(doc: [String: Any], version: Int, plaintext: Data, observation: UUID?,
+                 prepared: VortxNativeOwnerHistoryIngress.Legacy? = nil)
+        case ownerHistory(plaintext: Data, version: Int, observation: UUID,
+                          slices: VortxNativeOwnerHistoryIngress.Slices? = nil)
         case unchanged(version: Int)
         case empty
         case failed(retryable: Bool)
+
+        var preparedLegacy: VortxNativeOwnerHistoryIngress.Legacy? {
+            guard case .doc(_, _, _, _, let prepared) = self else { return nil }
+            return prepared
+        }
+        var exactSlices: VortxNativeOwnerHistoryIngress.Slices? {
+            if case .ownerHistory(_, _, _, let slices) = self { return slices }
+            return preparedLegacy?.slices
+        }
     }
     private func pullDocVersionedResult(credentialCapture suppliedCapture: CredentialScopeRegistry.Capture? = nil,
                                         ifNoneMatch: Int? = nil) async -> VersionedPull {
@@ -4890,26 +4929,28 @@ final class VortXSyncManager: ObservableObject {
         guard let pt = openSyncDocument(docStr, version: version) else {
             return failed(.documentOpenRefused)
         }
-        let requiresTypedRoute: Bool
+        let read: VortxNativeOwnerHistoryIngress.Read
         do {
-            requiresTypedRoute = try await VortxNativeOwnerHistoryIngress.shared.requiresTypedRoute(pt)
+            read = try await VortxNativeOwnerHistoryIngress.shared.read(pt, decode: Self.decodeDecryptedSyncDocument)
         } catch {
             guard !Task.isCancelled, isCurrent(capture), dataKey == originalKey else { return failed(.superseded) }
             return failed(.ownerHistoryAdmissionFailed)
         }
         guard !Task.isCancelled, isCurrent(capture), dataKey == originalKey else { return failed(.superseded) }
-        if requiresTypedRoute {
-            guard let observation else { return failed(.superseded) }
-            do { try Self.xperienceExportObservation.withCurrent(observation) {} }
-            catch { return failed(.superseded) }
+        // A newer authenticated response can arrive while this one is being prepared.
+        guard let observation else { return failed(.superseded) }
+        do { try Self.xperienceExportObservation.withCurrent(observation) {} }
+        catch { return failed(.superseded) }
+        switch read {
+        case .ownerHistory(let slices):
             guard rememberNativeBackup(capture: capture) else { return failed(.backupMarkerUnavailable) }
-            return .ownerHistory(plaintext: pt, version: version, observation: observation)
-        }
-        guard let obj = try? Self.decodeDecryptedSyncDocument(pt) else {
+            return .ownerHistory(plaintext: pt, version: version, observation: observation, slices: slices)
+        case .rejected:
             return failed(.legacyDocumentDecodeFailed)
+        case .legacy(let obj, let prepared):
+            guard rememberNativeBackup(capture: capture) else { return failed(.backupMarkerUnavailable) }
+            return .doc(doc: obj, version: version, plaintext: pt, observation: observation, prepared: prepared)
         }
-        guard rememberNativeBackup(capture: capture) else { return failed(.backupMarkerUnavailable) }
-        return .doc(doc: obj, version: version, plaintext: pt, observation: observation)
     }
 
     /// pullDocVersionedResult with a bounded retry on TRANSIENT faults only (#145 M1). The reinstall restore was
@@ -4962,7 +5003,9 @@ final class VortXSyncManager: ObservableObject {
               SyncDocumentRevisionPolicy.next(after: baseRevision) == version,
               !hasPendingAccountDocApply(for: capture), let capturedDataKey = dataKey,
               let pt = plaintextData ?? (try? JSONSerialization.data(withJSONObject: obj)),
-              let ct = VortXSyncCrypto.sealDocument(dataKey: capturedDataKey, plaintext: pt, accountId: capturedAccountID, version: version, writeV2: writeV2) else {
+              let ct = VortxSyncSignpost.interval("SyncSeal", { () -> String? in
+                  VortXSyncCrypto.sealDocument(dataKey: capturedDataKey, plaintext: pt, accountId: capturedAccountID, version: version, writeV2: writeV2)
+              }) else {
             DiagnosticsLog.log("sync", "upload result=blocked stage=local_preflight")
             return .error
         }
@@ -4973,7 +5016,10 @@ final class VortXSyncManager: ObservableObject {
         let sentToken = token
         let (code, json) = await request("PUT", "/v1/backup", body: body, auth: true, credentialCapture: capture)
         guard isCurrent(capture), sourceIsCurrent(), !Task.isCancelled, dataKey == capturedDataKey,
-              !hasPendingAccountDocApply(for: capture) else { return .error }
+              !hasPendingAccountDocApply(for: capture) else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=stale_after_response")
+            return .error
+        }
         guard code == 200 else {
             if code == 401 {
                 guard token == sentToken else { return .error }
@@ -5486,16 +5532,25 @@ final class VortXSyncManager: ObservableObject {
     @discardableResult
     func syncUp(afterUserChoseThisDevice: Bool = false, credentialCapture suppliedCapture: CredentialScopeRegistry.Capture? = nil,
                 reportQueued: (() -> Void)? = nil) async -> Bool {
-        guard !accountFileRestoreBusy else { return false }
+        // Most refusals below name their reason in the diagnostics log (reason only, never an identifier),
+        // so a false here can be told apart from a failed upload. A sign-out, an account change, a reconnect
+        // prompt and an upgrade-required backup stop it without a line.
+        guard !accountFileRestoreBusy else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=restore_busy")
+            return false
+        }
         let capture = suppliedCapture ?? credentialAuthority.capture()
         guard isSignedIn, isCurrent(capture), !accountReconnectRequired(for: capture),
               !backupUploadReconnectRequired(for: capture),
               backupUploadFailure != .upgradeRequired else { return false }
-        guard await settleNativeProviderJournal(capture: capture), isCurrent(capture),
-              !accountReconnectRequired(for: capture), !backupUploadReconnectRequired(for: capture),
+        guard await settleNativeProviderJournal(capture: capture) else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=provider_journal")
+            return false
+        }
+        guard isCurrent(capture), !accountReconnectRequired(for: capture), !backupUploadReconnectRequired(for: capture),
               backupUploadFailure != .upgradeRequired else { return false }
         guard !hasPendingAccountDocApply(for: capture) else {
-            NSLog("[sync] push refused: a remote credential apply is pending certification")
+            DiagnosticsLog.log("sync", "upload result=refused reason=pending_apply")
             return false
         }
         // #145 M1, THE ORDERING RULE: A DEVICE THAT HAS NOT YET APPLIED THE ACCOUNT'S DOC MUST NOT PUSH OVER IT.
@@ -5511,7 +5566,7 @@ final class VortXSyncManager: ObservableObject {
             // blocked pushes plus the sign-in kick await ONE restore instead of stampeding the endpoint.
             _ = await restoreAccountDocIfNeeded(credentialCapture: capture)
             guard isCurrent(capture), hasAppliedAccountDoc else {
-                NSLog("[sync] push refused: this device has not applied the account's doc yet (#145 gate)")
+                DiagnosticsLog.log("sync", "upload result=refused reason=restore_gate")
                 return false
             }
         }
@@ -5521,6 +5576,7 @@ final class VortXSyncManager: ObservableObject {
         // Serialize this device's derived pushes. Otherwise an older in-flight snapshot can land after
         // an acknowledged reorder. Other accounts are isolated by the credential capture and operation id.
         if activeSyncUp?.capture == capture || activeSyncDown?.capture == capture {
+            DiagnosticsLog.log("sync", "upload result=deferred reason=\(activeSyncUp?.capture == capture ? "upload_in_flight" : "receive_in_flight")")
             if let reportQueued {
                 // A completed merge is a durable native write. The suppression turn from a
                 // preceding receive must not discard its pending upload.
@@ -5530,30 +5586,46 @@ final class VortXSyncManager: ObservableObject {
             return false
         }
         let operationID = UUID()
-        guard !accountFileRestoreBusy else { return false }
+        guard !accountFileRestoreBusy else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=restore_busy")
+            return false
+        }
         activeSyncUp = (operationID, capture)
         defer { finishSyncUp(operationID) }
         // An already-restored account may have lost its resident native session. A queued
         // upload must repair that binding itself: ordinary pulls defer to this pending push.
-        guard await ensureNativeCheckpoint(credentialCapture: capture), isCurrent(capture) else { return false }
-        guard isCurrent(capture),
-              VortxNativeSyncExportPolicy.permitsStateOnlyExport(hasDirtySettings: (try? nativeGlobalEdits()) == nil,
+        guard await ensureNativeCheckpoint(credentialCapture: capture) else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=checkpoint_unavailable")
+            return false
+        }
+        guard isCurrent(capture) else { return false }
+        guard VortxNativeSyncExportPolicy.permitsStateOnlyExport(hasDirtySettings: (try? nativeGlobalEdits()) == nil,
                                                                 hasLegacyAddonOrderIntent: pendingAddonOrderIntent != nil,
-                                                                overridingLegacySource: afterUserChoseThisDevice) else { return false }
+                                                                overridingLegacySource: afterUserChoseThisDevice) else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=export_policy")
+            return false
+        }
         let orderIntent = pendingAddonOrderIntent
         // Build the merged doc from the current account base, then push with optimistic-concurrency
         // recovery: if a concurrent write wins the race, re-run this exact merge onto the winner's doc and
         // retry (bounded). The rebuild closure re-pulls a fresh base each attempt so the recovered push
         // never clobbers the winner; it returns nil on a failed pull so the retry aborts safely.
-        guard isCurrent(capture), !hasPendingAccountDocApply(for: capture),
-              let initial = await mergeLocalIntoDoc(orderIntent: orderIntent, credentialCapture: capture),
-              isCurrent(capture), !hasPendingAccountDocApply(for: capture) else { return false }
+        guard isCurrent(capture), !hasPendingAccountDocApply(for: capture) else { return false }
+        guard let initial = await mergeLocalIntoDoc(orderIntent: orderIntent, credentialCapture: capture) else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=merge_unavailable")
+            return false
+        }
+        guard isCurrent(capture), !hasPendingAccountDocApply(for: capture) else { return false }
         let preferenceReceipts = pendingNativePreferenceReceipts(capture: capture)
         if nativePreparedSeedCapture == capture {
             // Deployed worker: version zero INSERT succeeds only while no row exists. Never
             // escalate a rejected/unknown first insert to an epoch version over a peer's seed.
             guard initial.baseRevision == nil, initial.credentialCapture == capture,
-                  let frozen = await freezePlaylistAckCandidate(initial, version: 0), isCurrent(capture) else { return false }
+                  let frozen = await freezePlaylistAckCandidate(initial, version: 0) else {
+                DiagnosticsLog.log("sync", "upload result=skipped reason=seed_refused")
+                return false
+            }
+            guard isCurrent(capture) else { return false }
             switch await pushSyncDocAt(frozen.document, version: 0, baseRevision: frozen.baseRevision,
                                       credentialCapture: capture, plaintextData: frozen.plaintextData,
                                       sourceIsCurrent: frozen.sourceIsCurrent) {
@@ -5630,7 +5702,7 @@ final class VortXSyncManager: ObservableObject {
         exportReadWitness?()
         switch candidateRead {
         case .failed, .unchanged: return nil
-        case .ownerHistory(let plaintext, let version, let observation):
+        case .ownerHistory(let plaintext, let version, let observation, _):
             return await mergeOwnerHistoryForExport(plaintext: plaintext, version: version,
                 observation: observation, capture: capture, orderIntent: orderIntent, cloudAuthority: cloudAuthority)
         case .empty:
@@ -5639,7 +5711,7 @@ final class VortXSyncManager: ObservableObject {
             guard let seed = try? JSONSerialization.data(withJSONObject: initial) else { return nil }
             doc = initial; originalPlaintext = seed
             nativePreparedSeedCapture = capture
-        case .doc(let existing, let version, let plaintext, let observation):
+        case .doc(let existing, let version, let plaintext, let observation, _):
             guard version >= lastSyncedVersion else { return nil }
             if CoreBridge.shared.hasOwnerHistorySession {
                 guard let observation else { return nil }
@@ -5677,8 +5749,15 @@ final class VortXSyncManager: ObservableObject {
             }
             guard isCurrent(capture), sourceIsCurrent() else { return nil }
             try cloudAuthority.withActive {}
-            let remote = try doc["nativeSync"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
-            let hostRemote = try doc["nativeHostPreferences"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+            let read: VortxNativeOwnerHistoryIngress.Legacy
+            if let prepared = candidateRead.preparedLegacy { read = prepared }
+            else {
+                guard case .empty = candidateRead else { return nil }
+                read = try VortxNativeOwnerHistoryIngress.seed(doc, plaintext: originalPlaintext)
+            }
+            let carriers = try read.carriers.get()
+            let remote = carriers.native
+            let hostRemote = carriers.host
             exportedDirtySettings = dirtySettings
             var globalEdits = try nativeGlobalEdits()
             exportedDirtySettings = nativeDirtySettingsForExport(globalEdits, snapshot: exportedDirtySettings)
@@ -5688,8 +5767,7 @@ final class VortXSyncManager: ObservableObject {
             let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(doc)
             exportStage = "legacy_watchlists"
             let legacyWatchlists = try self.nativeLegacyWatchlists(doc)
-            exportStage = "host_carrier_read"
-            let hostRemoteRaw = try OwnerHistoryExactJSON.Object(originalPlaintext)["nativeHostPreferences"]
+            let hostRemoteRaw = read.slices.host
             exportStage = "native_merge"
             var receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(remote, hostRemote: hostRemote, capture: capture,
                                                                                legacyMaterial: prepared?.material, hostEdits: globalEdits, websiteEvents: websiteEvents, websiteAddonEvents: websiteAddonEvents, legacyWatchlists: legacyWatchlists,
@@ -5868,6 +5946,7 @@ final class VortXSyncManager: ObservableObject {
     /// current profile/credential receipt, durably commit, and publish the accepted host projections.
     @discardableResult
     private func commitNativePulledDocument(_ original: [String: Any], originalPlaintext: Data, revision: Int?,
+                                            read: VortxNativeOwnerHistoryIngress.Legacy?,
                                             capture: CredentialScopeRegistry.Capture,
                                             preparedAtLaunch: NativeLegacyPreparation? = nil,
                                             standDownIfSuperseded: Bool = false,
@@ -5896,12 +5975,14 @@ final class VortXSyncManager: ObservableObject {
               CoreBridge.shared.hasCertifiedNativeSession(capture: capture, profileID: profileID) else { throw VortxNativeError.superseded }
         try cloudAuthority.withActive {}
         if standDownIfSuperseded, nativeDocumentCommitGeneration != commitGeneration { throw VortxNativeError.superseded }
-        let remote = try doc["nativeSync"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
-        let hostRemote = try doc["nativeHostPreferences"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+        guard let read else { throw VortxNativeError.invalidSnapshot }
+        let carriers = try read.carriers.get()
+        let remote = carriers.native
+        let hostRemote = carriers.host
         let receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(remote, hostRemote: hostRemote, capture: capture,
             legacyMaterial: prepared?.material, websiteEvents: Self.nativeWebsiteEvents(doc), websiteAddonEvents: Self.nativeWebsiteAddonEvents(doc),
             legacyWatchlists: nativeLegacyWatchlists(doc), sourceAuthority: cloudAuthority.including(prepared?.authority), authenticatedSourceArchive: prepared?.sourceArchive,
-            hostRemoteRaw: try OwnerHistoryExactJSON.Object(originalPlaintext)["nativeHostPreferences"], publicationSource: cloudAuthority)
+            hostRemoteRaw: read.slices.host, publicationSource: cloudAuthority)
         try cloudAuthority.withActive {}
         let merged = receipt.presentation
         guard isCurrent(capture), ProfileStore.shared.activeID == profileID else { throw VortxNativeError.superseded }
@@ -6020,7 +6101,7 @@ final class VortXSyncManager: ObservableObject {
                   conditionalReceiveVersion(capture) == version, !Task.isCancelled else { return false }
             outcome = .completed
             return false
-        case .doc(let doc, let version, let plaintext, let observation):
+        case .doc(let doc, let version, let plaintext, let observation, _):
             pulled = (doc, version, plaintext)
             if !CoreBridge.shared.hasNativeSession {
                 do {
@@ -6033,7 +6114,7 @@ final class VortXSyncManager: ObservableObject {
                 guard let observation else { return false }
                 ownerHistoryPeer = (plaintext, observation)
             }
-        case .ownerHistory(let plaintext, let version, let observation):
+        case .ownerHistory(let plaintext, let version, let observation, _):
             nativeReceiveReceipt = nil
             do {
                 let host = try await OwnerHistoryRawAccountPreparationWorker.shared.peerHostProjection(plaintext)
@@ -6116,7 +6197,7 @@ final class VortXSyncManager: ObservableObject {
             if !nativeAccountDocumentCommitted,
                CoreBridge.shared.hasCertifiedNativeSession(capture: capture, profileID: ProfileStore.shared.activeID) {
                 nativeCommittedTarget = try await commitNativePulledDocument(doc, originalPlaintext: pulled.plaintext,
-                    revision: pulled.version, capture: capture, cloudAuthority: cloudAuthority)
+                    revision: pulled.version, read: received.preparedLegacy, capture: capture, cloudAuthority: cloudAuthority)
                 nativeAccountDocumentCommitted = true
             }
             try cloudAuthority.withActive {}
@@ -6406,10 +6487,10 @@ final class VortXSyncManager: ObservableObject {
                     if CoreBridge.shared.hasOwnerHistorySession {
                         let plaintext: Data, observation: UUID
                         switch received {
-                        case .doc(_, _, let bytes, let observed):
+                        case .doc(_, _, let bytes, let observed, _):
                             guard let observed else { return false }
                             plaintext = bytes; observation = observed
-                        case .ownerHistory(let bytes, _, let observed):
+                        case .ownerHistory(let bytes, _, let observed, _):
                             plaintext = bytes; observation = observed
                         default: return false
                         }
@@ -6419,7 +6500,7 @@ final class VortXSyncManager: ObservableObject {
                         nativeCommittedTarget = accepted.target
                     } else {
                         nativeCommittedTarget = try await self.commitNativePulledDocument(pulled.doc, originalPlaintext: pulled.plaintext,
-                            revision: pulled.version, capture: capture, cloudAuthority: cloudAuthority)
+                            revision: pulled.version, read: received.preparedLegacy, capture: capture, cloudAuthority: cloudAuthority)
                     }
                     return true
                 }
@@ -6882,7 +6963,7 @@ final class VortXSyncManager: ObservableObject {
         let pulled = await pullDocVersionedResult(credentialCapture: capture)
         guard isCurrent(capture), dataKey == key, !Task.isCancelled else { return .unreachable }
         switch pulled {
-        case .doc(_, let revision, _, _), .ownerHistory(_, let revision, _):
+        case .doc(_, let revision, _, _, _), .ownerHistory(_, let revision, _, _):
             return revision >= lastSyncedVersion ? .hasData : .unreachable
         case .empty:
             return lastSyncedVersion == 0 && nativeBackupHistory(capture: capture) == .confirmedAbsent ? .empty : .unreachable
@@ -6942,12 +7023,140 @@ final class VortXSyncManager: ObservableObject {
         }
         return isCurrent(capture) && dataKey == capturedDataKey && !Task.isCancelled ? outcome : .failed
     }
-    /// Conflict resolution / "Sync now": push this device's profiles + settings to the account.
-    /// STAYS BEHIND THE #145 RESTORE GATE. Most callers are automatic, not user choices (the engine-driven
-    /// pushes in CoreBridge, the in-app add-on reorder, "Sync now" once rosterConflictWithAccount reports no
-    /// conflict), so on a reinstall this restores first and then pushes, which is the intended order. The
-    /// deliberate "Keep this device" button calls keepThisDeviceOverridingAccount() instead.
+    /// Push this device's profiles + settings to the account. STAYS BEHIND THE #145 RESTORE GATE. The
+    /// callers are automatic, not user choices (the engine-driven pushes in CoreBridge, the in-app add-on
+    /// reorder), so on a reinstall this restores first and then pushes, which is the intended order. False
+    /// covers both "failed" and "queued behind an upload already running"; every Sync now button (Settings,
+    /// the move backup prompt, the inline seeding buttons) calls pushThisDeviceForSyncNow() instead. The
+    /// deliberate "Keep this device" button calls keepThisDeviceOverridingAccount().
     @discardableResult func pushThisDevice() async -> Bool { await syncUp() }
+
+    /// Use the same bounded, restore-gated upload as Sync now. The add-on callback
+    /// can still be en route to this actor, so a clear dirty flag alone proves nothing.
+    /// A later edit keeps its own queue entry and must not race the new history read.
+    func confirmOwnerAddonUpload(credentialCapture capture: CredentialScopeRegistry.Capture,
+                                 waitLimit: Duration = .seconds(20)) async -> ConflictResolutionOutcome {
+        guard isSignedIn, isCurrent(capture), !Task.isCancelled else { return .failed }
+        let result = await pushThisDeviceForSyncNow(waitLimit: waitLimit)
+        guard isSignedIn, isCurrent(capture), !Task.isCancelled else { return .failed }
+        guard result == .completed else { return result }
+        guard !nativePushQueue.hasPendingPush, !nativeDurablePushPending,
+              activeSyncOperation(for: capture) == nil else { return .pending }
+        return .completed
+    }
+
+    /// Settings Sync now, once rosterConflictWithAccount() found no conflict. An upload or receive this
+    /// account already runs is not a failure: wait for that exact operation, then upload this device and
+    /// acknowledge the generation it captured, as flushBackgroundSync does, so the worker does not repeat
+    /// it. The whole wait, this device's own upload included, is bounded (Android's manual sync uses the same
+    /// 20 seconds) because the Settings screen holds its Back button for the whole action; at the limit the
+    /// request stays queued and the outcome is `.pending`, never `.failed`. A slow own upload is never
+    /// cancelled: it keeps sending, and the queued request uploads after it only when it fails or an edit
+    /// arrived since it started.
+    func pushThisDeviceForSyncNow(waitLimit: Duration = .seconds(20)) async -> ConflictResolutionOutcome {
+        let capture = credentialAuthority.capture()
+        let capturedDataKey = dataKey
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: waitLimit)
+        var waited = Duration.zero
+        var outcome = ConflictResolutionOutcome.failed
+        defer {
+            let seconds = Double(waited.components.seconds) + Double(waited.components.attoseconds) / 1e18
+            DiagnosticsLog.log("sync", "manual result=\(outcome) waited=\(String(format: "%.1f", seconds))")
+        }
+        var requestQueued = false
+        // syncUp names its own in-flight refusal; the wait right after it adds no second line.
+        var deferralLogged = false
+        while isSignedIn, isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled {
+            if let operationID = activeSyncOperation(for: capture) {
+                // One reason line per wait, as Android writes for each of its waits.
+                if !deferralLogged {
+                    let reason = activeSyncUp?.id == operationID ? "upload_in_flight" : "receive_in_flight"
+                    DiagnosticsLog.log("sync", "upload result=deferred reason=\(reason)")
+                }
+                deferralLogged = false
+                let waitStarted = clock.now
+                let remaining = deadline - waitStarted
+                var finished = false
+                if remaining > .zero { finished = await awaitSyncCompletion(operationID, upTo: remaining) }
+                waited += clock.now - waitStarted
+                guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
+                if finished { continue }
+                // Still running at the limit: its worker uploads this request after it.
+                if !requestQueued { nativeMutationDidCommit(credentialCapture: capture) }
+                outcome = .pending
+                break
+            }
+            let generation = nativePushQueue.generation
+            let coverage = ManualUploadCoverage(generation)
+            // Its own task, so the limit (or leaving Settings) stops only this wait, never the upload.
+            let upload = Task { @MainActor () async -> ManualUploadResult in
+                var queued = false
+                let accepted = await self.syncUp(credentialCapture: capture, reportQueued: { () -> Void in queued = true })
+                // Acknowledge in the same turn the upload ends, before a worker waiting on it runs again,
+                // so that worker finds nothing left to upload.
+                if accepted, self.isCurrent(capture), self.dataKey == capturedDataKey {
+                    self.nativePushQueue.acknowledge(coverage.generation, accepted: true)
+                    if !self.nativePushQueue.hasPendingPush { self.nativeDurablePushPending = false }
+                }
+                return ManualUploadResult(accepted: accepted, queued: queued)
+            }
+            let answered = await Self.value(of: upload, upTo: deadline - clock.now)
+            guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
+            guard let answered else {
+                // Still sending at the limit: queue this request, durably, so its worker uploads after the slow one
+                // if that one fails or the app closes first.
+                if !requestQueued {
+                    let editedSinceCapture = nativePushQueue.generation != generation
+                    nativeMutationDidCommit(credentialCapture: capture)
+                    // With no edit since the upload captured its generation, that request carries no edit of its
+                    // own: a slow upload that lands covers it too, so its worker does not send the same data again.
+                    if !editedSinceCapture { coverage.generation = nativePushQueue.generation }
+                }
+                outcome = .pending
+                break
+            }
+            deferralLogged = answered.queued
+            if answered.accepted {
+                outcome = .completed
+                break
+            }
+            let queued = answered.queued
+            // Another operation took the slot while this upload was suspended before claiming it.
+            // syncUp already queued this request behind it; wait for that operation while time remains.
+            guard queued else { break }
+            requestQueued = true
+            if clock.now >= deadline {
+                outcome = .pending
+                break
+            }
+        }
+        return outcome
+    }
+
+    /// What Sync now's own upload answered: accepted, or refused because another upload took the slot first.
+    private struct ManualUploadResult: Sendable { let accepted: Bool; let queued: Bool }
+    /// The generation Sync now's own upload acknowledges when it lands: the one it captured, or the edit-free request queued behind it at the limit.
+    @MainActor private final class ManualUploadCoverage { var generation: UInt64; init(_ generation: UInt64) { self.generation = generation } }
+
+    /// The task's value when it finishes within `limit`. Nil when the limit runs out first or the caller is
+    /// cancelled. Either way only the wait ends: the task keeps running, so a slow upload is never cut off.
+    nonisolated private static func value<Value: Sendable>(of task: Task<Value, Never>, upTo limit: Duration) async -> Value? {
+        let (answers, answer) = AsyncStream.makeStream(of: Value?.self)
+        Task { () async -> Void in
+            answer.yield(await task.value)
+            answer.finish()
+        }
+        let timer = Task { () async -> Void in
+            if limit > .zero { try? await Task.sleep(for: limit) }
+            answer.yield(nil)
+            answer.finish()
+        }
+        var iterator = answers.makeAsyncIterator()
+        let first = await iterator.next()
+        timer.cancel()
+        return first ?? nil
+    }
 
     /// The user saw the three-way conflict prompt (shown only after accountHasSyncData() positively READ the
     /// account's doc and reported .hasData) and explicitly chose to overwrite the account with this device.
@@ -7321,11 +7530,23 @@ final class VortXSyncManager: ObservableObject {
                 self.pendingSyncAwaitsProgressWindow = !self.nativePushQueue.hasUrgentPush
                 do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return }
                 guard self.isCurrent(capture), self.pendingSyncID == workerID else { return }
+                // A manual Sync now may have uploaded and acknowledged everything while this slept.
+                guard self.nativePushQueue.hasPendingPush else {
+                    self.nativeDurablePushPending = false
+                    return
+                }
                 if self.nativePushQueue.waitsForPlayback(at: Date(), foreground: self.realtimeActive) { return }
                 // Newer progress moves a quiet window later; wait out the remainder first.
                 if failureBackoff == nil, let remaining = self.nativePushQueue.nextUploadDelay(now: Date(), failureBackoff: nil),
                    remaining > 0.05, !self.nativePushQueue.hasUrgentPush { continue }
                 self.pendingSyncAwaitsProgressWindow = false
+                // This account's upload or receive is already running (a manual Sync now, a receive).
+                // Colliding with its slot would only queue again and add an upload; wait for it, then
+                // re-check what is still pending.
+                if let operationID = self.activeSyncOperation(for: capture) {
+                    await self.awaitSyncCompletion(operationID)
+                    continue
+                }
                 let generation = self.nativePushQueue.generation
                 let accepted = await self.syncUp()
                 guard self.isCurrent(capture), self.pendingSyncID == workerID else { return }
@@ -8215,9 +8436,9 @@ extension VortXSyncManager {
         let recovery = try store.ownerHistoryRecovery(account: capture.namespace)
         let plaintext: Data, version: Int, observation: UUID
         switch pulled {
-        case .ownerHistory(let bytes, let revision, let observed):
+        case .ownerHistory(let bytes, let revision, let observed, _):
             plaintext = bytes; version = revision; observation = observed
-        case .doc(_, let revision, let bytes, let observed):
+        case .doc(_, let revision, let bytes, let observed, _):
             guard recovery != nil else { return nil }
             guard let observed else { throw VortxNativeError.superseded }
             plaintext = bytes; version = revision; observation = observed

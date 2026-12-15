@@ -1,0 +1,63 @@
+package com.vortx.android.party
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.*
+import org.junit.Test
+
+class WatchPartyBetaTest {
+    @Test fun onlyBetaTwoCanUseTheNewOptOutFlag() {
+        for ((name, code) in listOf("0.5.8" to 304, "0.5.8" to 305, "0.5.8" to 307, "0.5.7" to 306, "0.5.8-dev" to 306)) {
+            assertFalse(WatchPartyBeta.allowed(name, code) { _, _ -> true })
+        }
+        assertTrue(WatchPartyBeta.allowed("0.5.8", 306) { key, fallback ->
+            assertEquals("watchPartyBeta2", key)
+            fallback
+        })
+        assertFalse(WatchPartyBeta.allowed("0.5.8", 306) { _, _ -> false })
+    }
+
+    @Test fun anonymousReadinessIsBoundToTheBetaRouteAndCannotSendCredentials() {
+        val request = WatchPartyBeta.request()
+        assertEquals("https://api.vortx.tv/v1/watch-parties-beta2/availability", request.url.toString())
+        assertEquals("GET", request.method)
+        assertNull(request.body)
+        assertNull(request.header("Authorization"))
+        assertNull(request.header("Cookie"))
+        assertEquals("306", request.header("X-VortX-Party-Build"))
+        assertTrue(request.cacheControl.noStore)
+        assertTrue(request.cacheControl.noCache)
+    }
+
+    private val valid = """{"enabled":true,"build":306,"protocol":1}"""
+
+    private fun accept(text: String = valid, status: Int = 200, type: String = "application/json",
+        cache: String = "no-store", age: String = "0", redirect: Boolean = false): Boolean {
+        val request = WatchPartyBeta.request()
+        val builder = Response.Builder().protocol(Protocol.HTTP_1_1).code(status).message("test")
+            .request(request).header("Age", age).header("Cache-Control", cache)
+        if (redirect) builder.priorResponse(Response.Builder().protocol(Protocol.HTTP_1_1).code(302)
+            .message("redirect").request(request).build())
+        return builder.body(text.toResponseBody(type.toMediaType())).build().use(WatchPartyBeta::accepts)
+    }
+
+    @Test fun requireFreshStrictlyTypedProtocolAndBuildWithNoRedirectOrCache() {
+        assertTrue(accept())
+        assertTrue(accept(""" { "build": 306, "protocol": 1, "enabled": true } """, type = "application/json; charset=utf-8"))
+        assertFalse(accept(status = 201))
+        assertFalse(accept(type = "text/plain"))
+        assertFalse(accept(cache = "public, max-age=30"))
+        assertFalse(accept(age = "1"))
+        assertFalse(accept(redirect = true))
+        for (invalid in listOf("", "null", valid + "x", valid + valid, valid + " ".repeat(2048),
+            valid.replace("true", "false"), valid.replace("true", "\"true\""),
+            valid.replace("306", "304"), valid.replace("306", "305"), valid.replace("306", "\"306\""),
+            valid.replace("306", "306.0"), valid.replace("1}", "2}"),
+            valid.replace("true", "true,\"enabled\":false"), valid.replace("build", "b uild"),
+            valid.replace(",\"protocol\":1", ""))) {
+            assertFalse(accept(invalid))
+        }
+    }
+}

@@ -23,6 +23,94 @@ import java.io.File
 
 class PlayerSourceSwitchingTest {
     @Test
+    fun aChildOnlyCancellationReleasesBothPendingSwitchesWithoutPublishingAnIncomingPlayer() = runBlocking {
+        for (episode in listOf(false, true)) {
+            val coordinator = PlayerSourceSwitchCoordinator()
+            val outer = coordinator.replaceOuterSession()
+            val now = Playable("https://fixture.invalid/video", "Now", startPositionMs = 15_000L)
+            val current = StreamSource("first", "A", "1080p", bingeGroup = "release")
+            val authority = requireNotNull(coordinator.beginRequest(outer))
+            var state = PlayerSourceSwitchState(outer, now, current)
+            var finished = 0
+            if (episode) {
+                state = beginPlayerEpisodeSwitch(state, Episode("next", "Next", 1, 2), authority)
+                resolveAndApplyPlayerEpisodeSwitch(coordinator, requireNotNull(state.pendingEpisodeSwitch),
+                    resolver = { throw CancellationException("private provider detail") },
+                    currentState = { state }, publishState = { incoming, _ -> state = incoming; finished++ })
+            } else {
+                state = beginPlayerSourceSwitch(state, current.copy(id = "other"), authority)
+                resolveAndApplyPlayerSourceSwitch(coordinator, requireNotNull(state.pendingSwitch),
+                    resolver = { throw CancellationException("private provider detail") },
+                    currentState = { state }, latestPositionMs = { 15_000L },
+                    publishState = { incoming, _ -> state = incoming; finished++ })
+            }
+            assertSame(now, state.playable)
+            assertEquals(1, finished)
+            assertFalse(state.isSwitching)
+            assertFalse(state.errorMessage.orEmpty().contains("private provider detail"))
+            assertFalse(coordinator.isCurrent(authority))
+        }
+    }
+
+    @Test
+    fun automaticMovieMismatchStopsBeforeResolutionWithoutMovingThePlayhead() = runBlocking {
+        val coordinator = PlayerSourceSwitchCoordinator()
+        val outer = coordinator.replaceOuterSession()
+        val current = StreamSource("first", "A", "Movie 1080p", bingeGroup = "release")
+        val now = Playable("https://fixture.invalid/movie", "Now", startPositionMs = 15_000L)
+        val other = current.copy(id = "second", bingeGroup = "different")
+        var state = beginPlayerSourceSwitch(PlayerSourceSwitchState(outer, now, current), other,
+            requireNotNull(coordinator.beginRequest(outer)), automatic = true)
+        var calls = 0
+        resolveAndApplyPlayerSourceSwitch(coordinator, requireNotNull(state.pendingSwitch), resolver = {
+            calls++
+            Result.failure(IllegalStateException())
+        }, currentState = { state }, latestPositionMs = { 0L }, publishState = { replacement, confirm ->
+            state = replacement
+            confirm()
+        })
+        assertEquals(0, calls)
+        assertSame(now, state.playable)
+        assertEquals(15_000L, state.playable.startPositionMs)
+        assertNull(state.pendingSwitch)
+        assertTrue(state.errorMessage != null)
+    }
+
+    @Test
+    fun automaticBingeHopsRespectActualTransportAndCarryTheOriginalFloor() {
+        val coordinator = PlayerSourceSwitchCoordinator()
+        val outer = coordinator.replaceOuterSession()
+        val current = StreamSource("first", "A", "Show 1080p", bingeGroup = "release")
+        val now = Playable("https://fixture.invalid/first", "Now", bingeQualityFloor = 1080, bingeMeasuredHeight = 1000)
+        val other = current.copy(id = "second")
+        fun switch(candidate: StreamSource, peer: Boolean, automatic: Boolean): PlayerSourceSwitchCompletion {
+            val state = beginPlayerSourceSwitch(PlayerSourceSwitchState(outer, now, current), candidate,
+                requireNotNull(coordinator.beginRequest(outer)), automatic)
+            val resolved = PlayerSourceSwitchResolution(
+                Playable("https://fixture.invalid/next", "Next", isTorrent = peer, bingeMeasuredHeight = 1080),
+                commitGate = PlayerSourceSwitchCommitGate(), commitAuthorityIsCurrent = { true }, commitAccepted = {})
+            return completePlayerSourceSwitch(state, requireNotNull(state.pendingSwitch), Result.success(resolved), 0L)
+                .also { resolved.discard() }
+        }
+        assertEquals(now, switch(other, peer = true, automatic = true).state.playable)
+        assertEquals("never below the floor", now,
+            switch(other.copy(id = "low-720p", title = "Show 720p"), peer = false, automatic = true).state.playable)
+        val admitted = switch(other, peer = false, automatic = true).state
+        assertEquals(other, admitted.currentSource)
+        assertEquals(1080, admitted.playable.bingeQualityFloor)
+        assertEquals("newer measurement wins", 1080, admitted.playable.bingeMeasuredHeight)
+        for (fallback in listOf(other.copy(addon = "B"), other.copy(bingeGroup = "other"))) {
+            val state = switch(fallback, peer = false, automatic = true).state
+            assertEquals("same quality does not prove the watched release", current, state.currentSource)
+            assertSame(now, state.playable)
+            assertEquals(1080, state.playable.bingeQualityFloor)
+        }
+        val manual = switch(other.copy(addon = "B"), peer = true, automatic = false).state.playable
+        assertTrue(manual.userForcedSource && manual.isTorrent && manual.bingeQualityFloor == null)
+        assertNull(manual.bingeMeasuredHeight)
+    }
+
+    @Test
     fun `a pending replacement leaves another source and episode choice available to supersede it`() {
         assertTrue(playerReplacementChoiceEnabled(selected = false))
         assertFalse(playerReplacementChoiceEnabled(selected = true))
@@ -887,6 +975,95 @@ class PlayerSourceSwitchingTest {
 
     private fun PlayerSourceSwitchCoordinator.request(outerSessionId: Long): PlayerSourceSwitchAuthority =
         requireNotNull(beginRequest(outerSessionId))
+
+    private fun audioHintRows(): List<StreamSource> = List(60) { index ->
+        // Handles repeat across releases. Cache decoration must not merge different rows.
+        val row = source("source-" + index % 23, "Episode $index 1080p WEB-DL")
+        when (index % 10) {
+            0 -> row.copy(description = "English 5.1")
+            1 -> row.copy(filename = "Episode.$index.Japanese.HEVC.mkv")
+            2 -> row.copy(title = "French\n1080p")
+            3 -> row.copy(quality = "2160p Dual Audio")
+            4 -> row.copy(description = "🇯🇵 🇺🇸")
+            5 -> row.copy(description = "German French")
+            6 -> row.copy(filename = "Episode.$index.日本語.mkv")
+            7 -> row.copy(title = "", quality = "English Japanese")
+            8 -> row.copy(description = "MULTI")
+            else -> row
+        }
+    }.shuffled(kotlin.random.Random(80))
+
+    /** Previous comparator, kept test-only so order and timing use the original metadata work. */
+    private fun previousAudioHintOrder(rows: List<StreamSource>, hint: String?): List<StreamSource> {
+        val wanted = TrackSelector.canonical(hint).takeIf(String::isNotEmpty) ?: return rows
+        fun priority(source: StreamSource): Int {
+            val text = listOfNotNull(source.title, source.description, source.filename, source.quality)
+                .joinToString(" ").lowercase()
+            val advertised = StreamRanking.languageCodesAdvertised(text).map(TrackSelector::canonical)
+            return when {
+                wanted in advertised -> 2
+                StreamRanking.isMultiLanguage(text) || advertised.isEmpty() -> 1
+                else -> 0
+            }
+        }
+        return rows.withIndex()
+            .sortedWith(compareByDescending<IndexedValue<StreamSource>> { priority(it.value) }
+                .thenBy(IndexedValue<StreamSource>::index))
+            .map(IndexedValue<StreamSource>::value)
+    }
+
+    @Test
+    fun audioHintOrderingPreservesEveryOccurrenceAndCurrentCheckmark() {
+        val rows = audioHintRows()
+        val current = rows.first().copy(id = rows.first().id + "#mounted")
+        val duplicates = listOf(rows.first(), rows.first().copy(), rows.last(), rows.first(),
+            rows.first().copy(id = rows.first().id + "\u0000cached", description = "French"))
+        for (input in listOf(emptyList(), listOf(current), duplicates, rows, rows.reversed())) {
+            for (hint in listOf(null, "", "en-US", "jpn", "fre", "hi")) {
+                val expected = previousAudioHintOrder(input, hint)
+                val choices = playerSourceChoices(input, current, hint)
+                assertEquals(expected.size, choices.size)
+                for (i in expected.indices) {
+                    assertSame(expected[i], choices[i].source)
+                    assertEquals(playerSourceIsCurrent(expected[i], current), choices[i].selected)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun benchmarkAudioHintOrdering() {
+        org.junit.Assume.assumeTrue(System.getenv("VORTX_BENCH_SOURCE_HINT") == "1")
+        val rows = audioHintRows()
+        val previousNs = mutableListOf<Long>()
+        val currentNs = mutableListOf<Long>()
+        val warmups = 12
+        val samples = 25
+        repeat(warmups + samples) { round ->
+            // Balance which implementation runs first independently of the selected language.
+            val hint = if (round % 4 < 2) "en" else "ja"
+            fun timed(previous: Boolean): List<StreamSource> {
+                val start = System.nanoTime()
+                val ordered = if (previous) previousAudioHintOrder(rows, hint) else playerSourcesRankedByAudioHint(rows, hint)
+                val elapsed = System.nanoTime() - start
+                if (round >= warmups) (if (previous) previousNs else currentNs).add(elapsed)
+                return ordered
+            }
+            val first = timed(round % 2 == 0)
+            val second = timed(round % 2 != 0)
+            assertEquals(rows.size, first.size)
+            assertEquals(rows.size, second.size)
+            for (i in first.indices) assertSame(first[i], second[i])
+        }
+        fun summary(times: List<Long>): String {
+            val sorted = times.sorted()
+            val median = sorted[samples / 2]
+            val p95 = sorted[(95 * samples + 99) / 100 - 1]
+            return "median_ns=$median p95_ns=$p95"
+        }
+        println("VORTX_PERF_AUDIO_HINT rows=60 warmups=$warmups samples=$samples previous " +
+            summary(previousNs) + " current " + summary(currentNs))
+    }
 
     private fun source(id: String, title: String): StreamSource = StreamSource(
         id = id,

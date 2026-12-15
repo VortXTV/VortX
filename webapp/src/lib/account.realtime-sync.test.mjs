@@ -130,6 +130,7 @@ async function serverFor(s, initial = legacyDoc()) {
   const puts = [];
   let nextGetGate;
   let nextPutGate;
+  let nextPutDelay = 0;
   let failures = 0;
   let lostResponses = 0;
   let getFailures = 0;
@@ -158,6 +159,8 @@ async function serverFor(s, initial = legacyDoc()) {
       assert.equal(body.version, body.baseRevision === null ? 0 : body.baseRevision + 1);
       puts.push(body);
       const gate = nextPutGate; nextPutGate = undefined;
+      const delay = nextPutDelay; nextPutDelay = 0;
+      if (delay) await new Promise((r) => realTimeout(r, delay));
       if (gate) await gate;
       activePuts--;
       if (upgradeRequired) return json({ error: "upgrade_required", accepted: false }, 426);
@@ -191,6 +194,7 @@ async function serverFor(s, initial = legacyDoc()) {
     requireWriteReconnect() { writeReconnectRequired = true; },
     holdGet() { let release; nextGetGate = new Promise((r) => { release = r; }); return release; },
     holdPut() { let release; nextPutGate = new Promise((r) => { release = r; }); return release; },
+    delayNextPut(ms) { nextPutDelay = ms; },
     async remote(doc) { version++; document = await seal(doc); },
     async read() {
       const value = await openDocument(s.dataKey, document, s.account.id, version);
@@ -322,7 +326,24 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     settings.updateSettings({ accentID: "gold" }); // No main profile: settings must remain pending.
     store.recordProgress({ id: "owner-title", type: "movie", name: "Owner" }, 20, 100);
     const overlay = profiles.addProfile("Synthetic overlay", "🦊");
-    store.recordProgress({ id: "overlay-title", type: "movie", name: "Overlay" }, 30, 100);
+    const admitted = store.captureProgressAdmission();
+    const { getItem, setItem } = localStorage;
+    let saved = false;
+    try {
+      // A later storage error must not reassign an already accepted edit to Owner.
+      localStorage.setItem = (key, value) => {
+        setItem(key, value);
+        if (key === "vortx.web.cw.v1." + overlay.id) saved = true;
+      };
+      localStorage.getItem = key => {
+        if (saved && key === "vortx.web.activeProfile.v1") throw new Error("unreadable");
+        return getItem(key);
+      };
+      store.recordProgress({ id: "overlay-title", type: "movie", name: "Overlay" }, 30, 100, admitted);
+      assert.equal(saved, true);
+    } finally {
+      Object.assign(localStorage, { getItem, setItem });
+    }
     await advance(1_000); const doc = await server.read();
     assert.deepEqual(doc.webProgress.owner.map((e) => e.id), ["owner-title"]);
     assert.deepEqual(doc.webProgress.byProfile[overlay.id].map((e) => e.id), ["overlay-title"]);
@@ -752,6 +773,13 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     return server;
   };
   const hostJournal = (s) => journalsFor(s).flatMap(([, raw]) => Object.values(JSON.parse(raw).host ?? {}));
+  const advanceToHostAck = async (s, server, ms, expectedPuts) => {
+    // The fake clock starts the write. Only the authenticated readback clears the journal.
+    server.delayNextPut(125);
+    await advance(ms);
+    await until(() => server.puts.length === expectedPuts && hostJournal(s).length === 0,
+      `host PUT ${expectedPuts} acknowledged`);
+  };
   const profileJournal = (s) => journalsFor(s).flatMap(([, raw]) => Object.values(JSON.parse(raw).profile ?? {}));
   const fullPlayback = { audioLang: "en", subtitleLang: "hi", forcedPolicy: "always", subFont: "modern", subSize: "m", subColor: "white", subBackground: "outline",
     subBrightness: "100", preferKeywords: "retained-preference", futurePlayback: { opaque: true } };
@@ -789,6 +817,40 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     const value = (await server.read()).nativeHostPreferences.profiles[owner].fields.playback.value;
     assert.equal(value.includeKeywords, "second"); assert.equal(value.excludeKeywords, "first"); assert.equal(value.subBrightness, "85"); assert.equal(value.peerOnly, "preserve");
     assert.equal(hostJournal(s).length, 0); assert.equal(server.puts.length, 3);
+  });
+
+  await t.test("a verified legacy profile accepts all three badge fields beside its accent", async () => {
+    await clean();
+    const s = makeSession(), server = await serverFor(s, legacyDoc("ocean"));
+    await admit(vault, s, account);
+    stop = account.startAccountSync();
+    await until(() => account.accountSyncStatus().appliedVersion === 20, "legacy profile loaded");
+    const chosen = { "vortx.streams.badgeStyle": "tinted", "vortx.streams.badgeStyleChooserSeen": true,
+      "vortx.streams.badgeTints": '{"range":"#456789"}' };
+    settings.updateSettings(chosen);
+    await advance(900);
+    const saved = (await server.read()).profileEdits.roster[0].settings;
+    assert.deepEqual(saved, { ...legacyDoc("ocean").vortx.profiles[0].settings, ...chosen });
+    assert.equal(journalsFor(s).length, 0);
+  });
+
+  await t.test("badge choices never enter native events, including before the first profile projection", async () => {
+    await clean();
+    const s = makeSession(), doc = playbackDoc(s), server = await serverFor(s, doc);
+    await admit(vault, s, account);
+    const chosen = { "vortx.streams.badgeStyle": "plain", "vortx.streams.badgeStyleChooserSeen": true };
+    settings.updateSettings(chosen);
+    assert.equal(journalsFor(s).length, 0, "an unbound badge choice cannot poison the native sync journal");
+    stop = account.startAccountSync();
+    await until(() => account.accountSyncStatus().appliedVersion === 20, "native profile loaded");
+    profiles.setActiveProfile(doc.nativeSync.ownerProfileId);
+    settings.updateSettings({ ...chosen, "vortx.streams.badgeTints": '{"audio":"#223344"}' });
+    await advance(900);
+    assert.equal(server.puts.length, 0);
+    assert.equal(journalsFor(s).length, 0);
+    settings.updateSettings({ accentID: "royal" });
+    await advance(900);
+    assert.deepEqual((await server.read()).profileEditEvents.events[0].roster[0].settings, { accent: "royal" });
   });
 
   await t.test("six-field native look event remains pending after publication and retires only exact paired native receipt", async () => {
@@ -1004,16 +1066,17 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.equal(hostJournal(s).length, 1);
     const pending = hostJournal(s)[0].intent;
     assert.equal(Object.values(pending.fields)[0].addedAt, now / 1000, "native host timestamp uses epoch seconds");
-    await advance(400);
+    await advanceToHostAck(s, server, 400, 1);
     const owner = doc.nativeSync.ownerProfileId, field = Object.keys(pending.fields)[0];
     const added = (await server.read()).nativeHostPreferences.profiles[owner].fields[field];
     assert.ok(added.value); assert.equal(hostJournal(s).length, 0);
     assert.equal(store.setAccountWatchlist(item, false), true); assert.ok(!store.inAccountWatchlist(item.id, item.type));
-    await advance(400);
+    await advanceToHostAck(s, server, 400, 2);
     const removed = (await server.read()).nativeHostPreferences.profiles[owner].fields[field];
     assert.equal(removed.value, null); assert.ok(removed.clock > added.clock);
     assert.ok(store.inLibrary(item.id), "Watchlist removal never erases a browser Save");
-    assert.equal(store.setAccountWatchlist(item, true), true); await advance(400);
+    assert.equal(store.setAccountWatchlist(item, true), true);
+    await advanceToHostAck(s, server, 400, 3);
     const readded = (await server.read()).nativeHostPreferences.profiles[owner].fields[field];
     assert.ok(readded.value); assert.ok(readded.clock > removed.clock);
     assert.ok(store.nativeLibraryItems().every((row) => row.id !== item.id), "Watchlist never authors native Library membership");
@@ -1127,11 +1190,12 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
   await t.test("a delayed receive cannot roll back a verified host write, and account switch retires its stale completion", async () => {
     await clean(); const a = makeSession(), docA = hostDoc(a), serverA = await startNative(a, docA);
     const releaseGet = serverA.holdGet(); FakeSocket.instances.at(-1).update(21); await settle();
-    settings.updateSettings({ directLinksOnly: true }); await advance(900);
+    settings.updateSettings({ directLinksOnly: true }); await advanceToHostAck(a, serverA, 900, 1);
     assert.equal(hostJournal(a).length, 0); assert.equal(account.accountSyncStatus().receivedVersion, 21);
     releaseGet(); await settle(); assert.equal(settings.getSettings().directLinksOnly, true);
     assert.equal(account.accountSyncStatus().appliedVersion, 21, "older delayed pull never lowers applied revision");
     const releasePut = serverA.holdPut(); settings.updateSettings({ directLinksOnly: false }); await advance(900);
+    await until(() => serverA.puts.length === 2, "second account A write is in flight before the switch");
     assert.equal(hostJournal(a).length, 1);
     const b = makeSession(), docB = hostDoc(b), serverB = await serverFor(b, docB);
     await admit(vault, b, account); await until(() => account.accountSyncStatus().appliedVersion === 20, "new account received");
@@ -1139,6 +1203,7 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.equal(settings.getSettings().directLinksOnly, false); assert.equal(serverB.puts.length, 0); assert.equal(hostJournal(b).length, 0);
     assert.equal(hostJournal(a).length, 1, "retired completion never ACKs or copies A's journal into B");
     globalThis.fetch = serverA.fetch; await admit(vault, a, account); await advance(400);
+    await until(() => hostJournal(a).length === 0, "account A recovered its stored receipt");
     assert.equal(hostJournal(a).length, 0, "A later recovers its own exact stored edit receipt");
     assert.equal(serverA.puts.length, 2, "recovery never creates a third upload");
   });
@@ -1160,7 +1225,7 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.equal(store.setAccountWatchlist(item, false), true);
     assert.equal(hostJournal(s).length, 1, "new explicit same host address supersedes the old queued add, not another profile");
     assert.notEqual(hostJournal(s)[0].intent.target.binding, capturedA.binding);
-    await advance(2100);
+    await advanceToHostAck(s, server, 2100, 2);
     const stored = await server.read(), field = Object.keys(hostJournal(s)[0]?.intent.fields ?? { "watchlist.movie.dHQtd2F0Y2gtYmluZGluZw": null })[0];
     assert.equal(stored.nativeHostPreferences.profiles[viewer].fields[field].value, null);
     assert.equal(hostJournal(s).length, 0);

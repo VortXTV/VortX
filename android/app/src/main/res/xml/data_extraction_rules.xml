@@ -32,6 +32,8 @@
         <exclude domain="sharedpref" path="vortx_trakt_tokens_plain.xml" />
         <exclude domain="sharedpref" path="vortx_simkl_tokens.xml" />
         <exclude domain="sharedpref" path="vortx_simkl_tokens_plain.xml" />
+        <exclude domain="sharedpref" path="vortx_mediaserver_meta.xml" />
+        <exclude domain="sharedpref" path="vortx_mediaserver_accounts.xml" />
         <exclude domain="sharedpref" path="vortx_mediaserver_tokens.xml" />
         <exclude domain="sharedpref" path="vortx_mediaserver_tokens_plain.xml" />
         <exclude domain="sharedpref" path="vortx_iptv_creds.xml" />
@@ -39,9 +41,25 @@
         <exclude domain="sharedpref" path="community_js_providers.xml" />
         <!-- A LAN server is an explicit choice on this device, not transferable network authority. -->
         <exclude domain="sharedpref" path="vortx_streaming_server_device.xml" />
+        <exclude domain="sharedpref" path="vortx_watch_party_device.xml" />
         <!-- This device's usenet release memory: marks found on this device's providers for the owner signed in
              here, and the engine forget this device's engine still owes. A copy elsewhere is not its own. -->
         <exclude domain="sharedpref" path="vortx_usenet_release_memory.xml" />
+        <!-- This device's Live TV favourites, recent channels and reminders: what the owner signed in here chose,
+             kept per profile. A copy elsewhere would show them to whoever signs in there. -->
+        <exclude domain="sharedpref" path="vortx_live.xml" />
+        <!-- The tracks this device's players verified inside the files the owner signed in here played. Forgotten
+             when another owner signs in here; a copy elsewhere is not what that device played. -->
+        <exclude domain="sharedpref" path="vortx_verified_track_facts.xml" />
+        <!-- The next episodes this device prepared for Up next, per profile, for the owner signed in here. Forgotten
+             at sign-out; a copy elsewhere is not what that device prepared. -->
+        <exclude domain="sharedpref" path="vortx_prepared_episode_picks.xml" />
+        <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
+        <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
+        <exclude domain="sharedpref" path="vortx_torrent_order.xml" />
+        <exclude domain="sharedpref" path="vortx_network_shares.xml" />
+        <exclude domain="sharedpref" path="vortx_network_shares_plain.xml" />
+        <exclude domain="file" path="vortx_usenet_routes" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="Downloads" />
@@ -60,6 +78,8 @@
         <exclude domain="sharedpref" path="vortx_trakt_tokens_plain.xml" />
         <exclude domain="sharedpref" path="vortx_simkl_tokens.xml" />
         <exclude domain="sharedpref" path="vortx_simkl_tokens_plain.xml" />
+        <exclude domain="sharedpref" path="vortx_mediaserver_meta.xml" />
+        <exclude domain="sharedpref" path="vortx_mediaserver_accounts.xml" />
         <exclude domain="sharedpref" path="vortx_mediaserver_tokens.xml" />
         <exclude domain="sharedpref" path="vortx_mediaserver_tokens_plain.xml" />
         <exclude domain="sharedpref" path="vortx_iptv_creds.xml" />
@@ -67,8 +87,24 @@
         <exclude domain="sharedpref" path="community_js_providers.xml" />
         <!-- A LAN server is an explicit choice on this device, not transferable network authority. -->
         <exclude domain="sharedpref" path="vortx_streaming_server_device.xml" />
+        <exclude domain="sharedpref" path="vortx_watch_party_device.xml" />
         <!-- This device's usenet release memory: marks found on this device's providers for the owner signed in
              here, and the engine forget this device's engine still owes. A copy elsewhere is not its own. -->
         <exclude domain="sharedpref" path="vortx_usenet_release_memory.xml" />
+        <!-- This device's Live TV favourites, recent channels and reminders: what the owner signed in here chose,
+             kept per profile. A copy elsewhere would show them to whoever signs in there. -->
+        <exclude domain="sharedpref" path="vortx_live.xml" />
+        <!-- The tracks this device's players verified inside the files the owner signed in here played. Forgotten
+             when another owner signs in here; a copy elsewhere is not what that device played. -->
+        <exclude domain="sharedpref" path="vortx_verified_track_facts.xml" />
+        <!-- The next episodes this device prepared for Up next, per profile, for the owner signed in here. Forgotten
+             at sign-out; a copy elsewhere is not what that device prepared. -->
+        <exclude domain="sharedpref" path="vortx_prepared_episode_picks.xml" />
+        <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
+        <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
+        <exclude domain="sharedpref" path="vortx_torrent_order.xml" />
+        <exclude domain="sharedpref" path="vortx_network_shares.xml" />
+        <exclude domain="sharedpref" path="vortx_network_shares_plain.xml" />
+        <exclude domain="file" path="vortx_usenet_routes" />
     </device-transfer>
 </data-extraction-rules>

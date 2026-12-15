@@ -4,6 +4,8 @@ This public repository contains the app code and integration code. The VortX eng
 
 If you want to use VortX, install the [official packages](INSTALLING.md). Contributors can still review public code, documentation, policies and suitable fixture tests without engine access.
 
+The [contributor engine guide](CONTRIBUTOR-ENGINE.md) explains how to request compiled libraries for local development under the [engine binary licence](../ENGINE-BINARY-LICENSE.md). Use the kit matching the app revision. Check its digest against the value the maintainer gave you separately. Keep the kit outside the source tree and keep local builds private.
+
 ## Apple project generation
 
 `app/project.yml` is the project specification. Release packaging uses `scripts/generate-native-apple-project.rb` to pin the exact engine revision, player package and linker-map provenance before XcodeGen runs. Components used by earlier releases are not build options.

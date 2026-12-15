@@ -17,9 +17,11 @@ const mocks = {
   "./nativePlayer": "export const releaseNative = () => {};",
   "./playerControls": `export function mountControls(host, video, ctx) {
     const state = globalThis.__playerSubtitleTiming;
-    const control = { ctx, video, refreshes: 0, disposed: false, setHls() {}, dispose() { this.disposed = true; },
-      refreshSubtitles() { this.refreshes += 1; }, setAutoMuted() {}, consumeAutoMuted() { return false; },
-      toast(message) { state.toasts.push(message); }, timingNotice(message) { state.notices.push(message); },
+    const changes = new EventTarget();
+    const control = { ctx, video, changes, refreshes: 0, disposed: false, setHls() {}, dispose() { this.disposed = true; },
+      refreshSubtitles() { this.refreshes += 1; changes.dispatchEvent(new Event("change")); }, setAutoMuted() {}, consumeAutoMuted() { return false; },
+      toast(message) { state.toasts.push(message); },
+      timingNotice(message) { state.notices.push(message); changes.dispatchEvent(new Event("change")); },
       setTimingStatus(text) { this.status = text; }, notice() {}, setSkipSegments() {} };
     state.controls.push(control);
     return control;
@@ -39,6 +41,7 @@ registerHooks({
 });
 
 const values = new Map([["vortx.web.settings.v1", JSON.stringify({ subtitleLang: "fr", subtitlesMode: "always" })]]);
+globalThis.sessionStorage = { getItem: () => null };
 globalThis.localStorage = {
   get length() { return values.size; },
   key: (index) => [...values.keys()][index] ?? null,
@@ -90,6 +93,7 @@ class FakeVideo extends EventTarget {
   }
   #attached(element) {
     Object.assign(element.track, { kind: element.kind, language: element.srclang, label: element.label });
+    element.remove = () => { this.children = this.children.filter(child => child !== element); };
     return element;
   }
   trackLabelled(label) { return this.children.find((element) => element.label === label); }
@@ -129,7 +133,19 @@ const deferred = () => {
   return { promise, resolve };
 };
 const waitFor = async (ready, what) => {
-  for (let turn = 0; turn < 500 && !ready(); turn++) await new Promise((done) => setImmediate(done));
+  // A file's SHA-256 digest can still be queued after hundreds of event-loop turns. Wait for this
+  // control to refresh the tracks or answer the file request, then check the actual player state.
+  if (!ready()) {
+    const { changes } = state.controls.at(-1);
+    const observed = deferred();
+    const check = () => { if (ready()) observed.resolve(true); };
+    changes.addEventListener("change", check);
+    const timeout = setTimeout(() => observed.resolve(false), 5_000);
+    const signalled = await observed.promise;
+    clearTimeout(timeout);
+    changes.removeEventListener("change", check);
+    assert.ok(signalled, what);
+  }
   assert.ok(ready(), what);
 };
 
@@ -452,6 +468,111 @@ function ownFile(name, content, { size, gate } = {}) {
 const OWN_CUES = [[2_000, 3_000, "Mine one"], [9_500, 11_000, "Mine two"]];
 const settle = () => new Promise((done) => setTimeout(done, 20));
 
+test("the picker describes each source and removes only the viewer file from this play", async () => {
+  const url = "https://subs.test/picker/fr.srt";
+  serve(url, FILE_CUES);
+  const fallbacks = ["https://media.test/picker-one.mp4", "https://media.test/picker-two.mp4"];
+  await player.play(fallbacks[0], "Picker", { fallbacks,
+    subtitles: Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url, sourceNumber: 2 }]) });
+  const { ctx, video } = state.controls.at(-1);
+  await waitFor(() => video.trackLabelled("FR"), "the available add-on file attaches");
+  const external = video.trackLabelled("FR").track;
+  const embedded = new FakeTextTrack("forced", "fr");
+  video.builtins.push(embedded);
+  const earlier = deferred();
+  const pending = ctx.onSubtitleFile(ownFile("overlap.srt", srt(OWN_CUES), { gate: earlier.promise }));
+  const gate = deferred();
+  ctx.onSubtitleFile(ownFile("late.srt", srt(OWN_CUES), { gate: gate.promise }));
+  ctx.onSelectSubtitle(null);
+  gate.resolve();
+  await waitFor(() => video.trackLabelled("late.srt"), "the file remains selectable after Off");
+  const own = video.trackLabelled("late.srt");
+  const { tracks, matches } = ctx.subtitleMenu();
+  assert.deepEqual(tracks, [embedded, external, own.track]);
+  assert.equal(tracks.some(t => t.mode === "showing"), false, "the newer Off choice wins");
+  assert.equal(matches.get(embedded).origin, "Embedded");
+  assert.equal(matches.get(embedded).forced, true);
+  assert.equal(matches.get(external).origin, "Add-on 2");
+  assert.equal(matches.get(own.track).origin, "Your file");
+  assert.equal(matches.get(own.track).endSeconds, 11);
+  assert.equal(ctx.onRemoveSubtitle(embedded), false);
+  assert.equal(ctx.onRemoveSubtitle(external), false);
+  ctx.onSelectSubtitle(own.track);
+  video.currentTime = 19;
+  assert.equal(ctx.onRemoveSubtitle(own.track), true);
+  assert.equal(ctx.onRemoveSubtitle(own.track), false);
+  earlier.resolve();
+  await pending;
+  assert.equal(video.trackLabelled("overlap.srt"), undefined, "an older read cannot resurrect the removed file");
+  assert.equal(resolveObjectURL(own.src), undefined);
+  assert.equal(video.currentTime, 19);
+  assert.deepEqual(ctx.subtitleMenu().tracks, [embedded, external]);
+  ctx.onTryNextSource();
+  const retry = state.controls.at(-1);
+  await waitFor(() => retry.video.trackLabelled("FR"), "the provider file remains available on retry");
+  assert.equal(retry.video.trackLabelled("late.srt"), undefined);
+  assert.equal(retry.video.trackLabelled("FR").track.mode, "disabled", "Off survives retry");
+  retry.ctx.onSelectSubtitle(retry.video.trackLabelled("FR").track);
+  assert.equal(retry.video.trackLabelled("FR").track.mode, "showing");
+  player.close();
+});
+
+test("an old picker cannot remove the current viewer's file, and removing an inactive file leaves the choice alone", async t => {
+  let current = true;
+  const { registerCwSyncPusher } = await import("./store.ts");
+  registerCwSyncPusher(null, () => () => current);
+  t.after(() => { player.close(); registerCwSyncPusher(null); });
+  const fallbacks = ["https://media.test/local-one.mp4", "https://media.test/local-two.mp4"];
+  await player.play(fallbacks[0], "Viewer", { fallbacks, item: { id: "tt0000142", type: "movie", name: "Viewer" } });
+  const first = state.controls.at(-1);
+  first.ctx.onSubtitleFile(ownFile("first.srt", srt(OWN_CUES)));
+  await waitFor(() => first.video.trackLabelled("first.srt"), "first file");
+  first.ctx.onSubtitleFile(ownFile("second.srt", srt(FILE_CUES)));
+  await waitFor(() => first.video.trackLabelled("second.srt"), "second file");
+  first.ctx.onTryNextSource();
+  const retry = state.controls.at(-1);
+  const [a, b] = retry.video.textTracks;
+  assert.equal(first.ctx.onRemoveSubtitle(first.video.textTracks[0]), false);
+  assert.equal(first.ctx.onRemoveSubtitle(a), false);
+  assert.equal(retry.ctx.onRemoveSubtitle(a), true);
+  assert.equal(b.mode, "showing");
+  const { timing, onTimingAction } = retry.ctx; // Controls captured while this viewer still owns the play.
+  const step = { type: "step", deltaSeconds: 0.5 };
+  assert.equal(timing().active.track, b);
+  const before = [...values];
+  assert.equal(onTimingAction(step), true);
+  hooks.flushSubtitleTiming();
+  const saved = [...values];
+  assert.notDeepEqual(saved, before, "the open controls can save a real hand timing");
+  const snapshot = timing();
+  current = false;
+  assert.deepEqual(retry.ctx.subtitleMenu().tracks, []);
+  assert.equal(retry.ctx.onRemoveSubtitle(b), false);
+  assert.equal(timing(), null);
+  for (const action of [step, { type: "useOriginal" }, { type: "backToAutomatic" }]) {
+    assert.equal(onTimingAction(action), false);
+    assert.deepEqual([...values], saved, "no stale save or forget");
+    assert.equal(hooks.subtitleTimingSnapshot().state, snapshot.state);
+  }
+  assert.equal(b.mode, "showing");
+});
+
+test("an explicit match among identical add-on URLs keeps its listing identity across retry", async () => {
+  const url = "https://subs.test/picker/shared.srt";
+  serve(url, FILE_CUES);
+  const fallbacks = ["https://media.test/shared-one.mp4", "https://media.test/shared-two.mp4"];
+  await player.play(fallbacks[0], "Same", { fallbacks,
+    subtitles: Promise.resolve([1, 2].map(sourceNumber => ({ id: "same", lang: "fr", label: "FR", url, sourceNumber }))) });
+  const first = state.controls.at(-1);
+  await waitFor(() => first.video.children.length === 2, "both files attach");
+  first.ctx.onSelectSubtitle(first.video.children[1].track);
+  first.ctx.onTryNextSource();
+  const retry = state.controls.at(-1);
+  await waitFor(() => retry.video.children.length === 2, "both files return");
+  assert.deepEqual(retry.video.textTracks.map(t => t.mode), ["disabled", "showing"]);
+  player.close();
+});
+
 test("an own file shows at once, takes timing, survives a source fallback, and is gone when the title ends", async () => {
   serve("https://subs.test/i/fr.srt", FILE_CUES);
   const subtitles = () => Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url: "https://subs.test/i/fr.srt" }]);
@@ -593,10 +714,17 @@ test("the same file again shows its one track, and the same bytes restore their 
 test("a title keeps at most eight own files; one more is refused with the limit notice, a known one still shows", async () => {
   await player.play("https://media.test/n.mp4", "N", {});
   const { ctx, video } = state.controls.at(-1);
-  const file = (n) => ownFile(`own-${n}.srt`, srt([[1_000 + n, 2_000 + n, `Line ${n}`]]));
+  const file = (n, gate) => ownFile(`own-${n}.srt`, srt([[1_000 + n, 2_000 + n, `Line ${n}`]]), { gate });
   for (let n = 0; n < 8; n += 1) {
-    ctx.onSubtitleFile(file(n));
+    const held = deferred();
+    const before = state.notices.length;
+    ctx.onSubtitleFile(file(n, held.promise));
+    await new Promise((done) => setImmediate(done));
+    assert.equal(video.children.length, n, "a pending read has not attached a track");
+    assert.equal(state.notices.length, before, "a pending read has not been answered");
+    held.resolve();
     await waitFor(() => video.trackLabelled(`own-${n}.srt`)?.track.mode === "showing", `file ${n} shows`);
+    assert.deepEqual(state.notices.slice(before), [TIMING_COPY.N_FILE_ADDED]);
   }
   const notices = state.notices.length;
   ctx.onSubtitleFile(file(8));
@@ -668,4 +796,463 @@ test("with automatic subtitle timing off the Timing group says so and offers to 
   } finally {
     updateSettings({ subtitleAutoTiming: true });
   }
+});
+
+test("backup subtitles, a manual language outside the filter and Off survive source replacement", async () => {
+  const { updateSettings } = await import("./settings.ts");
+  const files = ["en", "it", "de", "es"].map(lang => ({ lang, url: "https://subs.test/backup/" + lang }));
+  for (const file of files) serve(file.url, FILE_CUES);
+  const fallbacks = ["a", "b", "c"].map(name => "https://media.test/backup/" + name);
+  updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "es", subtitlesMode: "always", subOnlyPreferred: false });
+  try {
+    await player.play(fallbacks[0], "Choice", { fallbacks, subtitles: Promise.resolve(files) });
+    const first = state.controls.at(-1);
+    await waitFor(() => first.video.children.length === 4, "all four subtitles attach");
+    assert.equal(first.video.trackLabelled("ES").track.mode, "showing");
+    assert.match(first.ctx.subtitleMenu().reason, /backup/i);
+    first.ctx.onSelectSubtitle(first.video.trackLabelled("DE").track);
+    updateSettings({ subOnlyPreferred: true });
+    assert.deepEqual(first.ctx.subtitleMenu().tracks.map(t => t.language), ["de", "es"]);
+    first.ctx.onTryNextSource();
+    const second = state.controls.at(-1);
+    await waitFor(() => second.video.children.length === 2, "keep the selected file beside the backup");
+    assert.equal(second.video.trackLabelled("DE").track.mode, "showing");
+    assert.match(second.ctx.subtitleMenu().reason, /your choice/i);
+    const lateDefault = Object.assign(new FakeTextTrack("captions", "fr"), { mode: "showing" });
+    second.video.builtins.push(lateDefault);
+    second.video.trackLabelled("DE").track.mode = "disabled";
+    second.video.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(second.video.trackLabelled("DE").track.mode, "showing", "a late browser default cannot replace the restored file");
+    assert.equal(lateDefault.mode, "disabled");
+    assert.match(second.ctx.subtitleMenu().reason, /your choice/i);
+    second.ctx.onSelectSubtitle(null);
+    second.ctx.onTryNextSource();
+    const third = state.controls.at(-1);
+    await waitFor(() => third.video.children.length === 1, "only the backup remains after Off");
+    assert.equal(third.video.children[0].track.mode, "disabled");
+    assert.match(third.ctx.subtitleMenu().reason, /off/i);
+  } finally {
+    player.close();
+    updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "", subOnlyPreferred: false });
+  }
+});
+
+test("forced and unknown browser captions stay accessible, and a manual caption follows the same play by language and label", async () => {
+  const { updateSettings } = await import("./settings.ts");
+  updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "es", subOnlyPreferred: true, subtitlesMode: "forced" });
+  const caption = (language, label) => Object.assign(new FakeTextTrack("captions", language), { label });
+  const fallbacks = ["a", "b"].map(name => "https://media.test/forced/" + name);
+  try {
+    await player.play(fallbacks[0], "Forced", { fallbacks });
+    const first = state.controls.at(-1);
+    first.video.builtins.push(caption("es", "ES"), caption("it", "IT forced"), caption("", "Unknown"), caption("fr", "FR"));
+    first.video.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(first.video.builtins[1].mode, "showing");
+    assert.match(first.ctx.subtitleMenu().reason, /forced/i);
+    assert.equal(first.ctx.subtitleMenu().tracks.length, 4);
+    first.ctx.onSelectSubtitle(first.video.builtins[0]);
+    first.ctx.onTryNextSource();
+    const second = state.controls.at(-1);
+    second.video.builtins.push(caption("es", "Commentary"), caption("fr", "FR forced"), caption("es", "ES"));
+    second.video.dispatchEvent(new Event("loadedmetadata"));
+    assert.deepEqual(second.video.builtins.map(t => t.mode), ["disabled", "disabled", "showing"]);
+    second.ctx.onSelectSubtitle(null);
+    second.video.dispatchEvent(new Event("loadedmetadata"));
+    assert.ok(second.video.builtins.every(t => t.mode === "disabled"));
+  } finally {
+    player.close();
+    updateSettings({ subtitlesMode: "always", subtitleFallbackLang: "", subOnlyPreferred: false });
+  }
+});
+
+test("no language match leaves browser defaults alone, including an existing forced track", async () => {
+  const { updateSettings } = await import("./settings.ts");
+  updateSettings({ subtitlesMode: "always", subtitleLang: "", subtitleFallbackLang: "fr" });
+  try {
+    await player.play("https://media.test/defaults", "Defaults");
+    const { video, ctx } = state.controls.at(-1);
+    const full = new FakeTextTrack("subtitles", "fr");
+    const forced = Object.assign(new FakeTextTrack("captions", "it"), { label: "IT forced", mode: "showing" });
+    video.builtins.push(full, forced);
+    video.dispatchEvent(new Event("loadedmetadata"));
+    assert.deepEqual(video.textTracks.map(t => t.mode), ["disabled", "showing"]);
+    assert.match(ctx.subtitleMenu().reason, /browser|forced/i);
+    forced.mode = "disabled";
+    video.dispatchEvent(new Event("loadedmetadata"));
+    assert.deepEqual(video.textTracks.map(t => t.mode), ["disabled", "disabled"]);
+  } finally { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "" }); }
+});
+
+test("a file read that outlives its viewer cannot attach, announce or carry to a fallback", async () => {
+  let current = true;
+  const gate = deferred(), count = state.notices.length;
+  const fallbacks = ["https://media.test/file/one", "https://media.test/file/two"];
+  try {
+    await player.play(fallbacks[0], "Ownership", { fallbacks, continuity: { current: () => current, minimumHeight: null } });
+    const { ctx, video } = state.controls.at(-1);
+    const file = ownFile("Late.srt", srt(OWN_CUES), { gate: gate.promise });
+    ctx.onSubtitleFile(file);
+    assert.equal(file.reads, 1);
+    current = false;
+    gate.resolve();
+    await settle();
+    assert.equal(video.children.length, 0);
+    assert.equal(state.notices.length, count);
+  } finally { player.close(); }
+});
+
+// Build ZIP32 fixtures with an independent compressor and CRC, without reading or writing a file.
+const { deflateRawSync, crc32 } = await import("node:zlib");
+function subtitleZip(entries) {
+  const body = [], directory = [];
+  let offset = 0;
+  for (const [path, text = srt(FILE_CUES), options = {}] of entries) {
+    const name = Buffer.from(path), plain = Buffer.from(text);
+    const method = options.method ?? 8;
+    const data = method === 8 ? deflateRawSync(plain) : plain;
+    const header = Buffer.alloc(30), record = Buffer.alloc(46);
+    header.writeUInt32LE(0x04034b50);
+    header.writeUInt16LE(20, 4);
+    header.writeUInt16LE(options.flags ?? 0x800, 6);
+    header.writeUInt16LE(method, 8);
+    header.writeUInt32LE(options.crc ?? crc32(plain), 14);
+    header.writeUInt32LE(data.length, 18);
+    header.writeUInt32LE(options.size ?? plain.length, 22);
+    header.writeUInt16LE(name.length, 26);
+    record.writeUInt32LE(0x02014b50);
+    header.copy(record, 6, 4);
+    record.writeUInt32LE(options.attributes ?? 0, 38);
+    record.writeUInt32LE(offset, 42);
+    body.push(header, name, data);
+    directory.push(record, name);
+    offset += header.length + name.length + data.length;
+  }
+  const end = Buffer.alloc(22), central = Buffer.concat(directory);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...body, central, end]);
+}
+
+const zipSub = { id: "pack", lang: "fre", label: "French", url: "https://subs.test/pack.bin" };
+const seriesSub = { subtitleEpisode: { season: 1, episode: 2 }, subtitles: Promise.resolve([zipSub]) };
+const zipVideo = async (bytes, options = {}) => {
+  const video = new FakeVideo();
+  routes.set(zipSub.url, () => new Response(bytes));
+  await hooks.addSubtitleTracks(video, [zipSub], undefined, undefined, undefined, undefined, undefined, undefined, options.subtitleEpisode);
+  return video;
+};
+
+test("ZIP chooses only the exact episode and language from the contents, including mixed scripts", async () => {
+  const bytes = subtitleZip([
+    ["Show.S01E12.fr.srt"], ["Show.S02E02.fr.srt"], ["Show.S01E02.en.srt"],
+    ["Show.S01E02/Show.S01E12.fr.srt"], ["Show.S01E02E03.fr.srt"], ["Show.S01E02-E03.fr.srt"],
+    ["Show.S01E02.S01E12.fr.srt"], ["Show.1x12.fr.srt"], ["Show.Season 1 Episode 12.fr.srt"],
+    ["Season 1/Show.S01E02.fr.srt", srt([[1_000, 2_000, "Merci 世界 مرحبا"]])],
+  ]);
+  const video = await zipVideo(bytes, seriesSub);
+  assert.deepEqual(video.textTracks.map(t => t.mode), ["showing"]);
+  assert.equal((await browserLoads(video.children[0]))[0].text, "Merci 世界 مرحبا\n");
+  assert.equal((await zipVideo(subtitleZip([["Film.fre.srt", undefined, { method: 0 }]]))).textTracks[0]?.mode, "showing");
+});
+
+test("ZIP choices require a menu selection, keep their own timing and restore the same member on retry", async () => {
+  const names = ["Show.S01E02.A.fr.srt", "Show.S01E02.B.fr.srt"];
+  routes.set(zipSub.url, () => new Response(subtitleZip(names.map(name => [name]))));
+  const fallbacks = ["https://media.test/first.mp4", "https://media.test/second.mp4"];
+  try {
+    await player.play(fallbacks[0], "Two", { ...seriesSub, fallbacks });
+    const first = state.controls.at(-1);
+    await waitFor(() => first.refreshes > 0, "archive response settled");
+    const menu = first.ctx.subtitleMenu();
+    assert.deepEqual(menu.tracks.map(t => t.label), names);
+    assert.ok(menu.tracks.every(t => menu.matches.get(t).origin === "Add-on · ZIP" && !menu.matches.get(t).local));
+    assert.match(menu.reason, /choose/i);
+    assert.deepEqual(menu.tracks.map(t => t.mode), ["disabled", "disabled"]);
+    first.ctx.onSelectSubtitle(menu.tracks[1]);
+    const cues = await browserLoads(first.video.children[1]);
+    hooks.subtitleTimingAction({ type: "step", deltaSeconds: 1.5 });
+    hooks.flushSubtitleTiming();
+    assert.equal(cues[0].startTime, 2.5);
+    first.ctx.onTryNextSource();
+    const second = state.controls.at(-1);
+    await waitFor(() => second.video.children.length === 2, "archive attaches again");
+    assert.deepEqual(second.video.textTracks.map(t => t.mode), ["disabled", "showing"]);
+    assert.equal((await browserLoads(second.video.children[1]))[0].startTime, 2.5);
+    second.ctx.onSelectSubtitle(second.video.children[0].track);
+    assert.equal((await browserLoads(second.video.children[0]))[0].startTime, 1);
+    second.ctx.onSelectSubtitle(null);
+    second.video.dispatchEvent(new Event("loadedmetadata"));
+    assert.deepEqual(second.video.textTracks.map(t => t.mode), ["disabled", "disabled"]);
+  } finally { player.close(); }
+});
+
+test("ZIP never guesses a missing language or episode, or admits an explicit mismatch", async () => {
+  for (const name of ["Show.S01E02.srt", "Unknown.fr.srt", "FR.Show.S01E02.srt"]) {
+    const video = await zipVideo(subtitleZip([[name]]), seriesSub);
+    assert.deepEqual(video.textTracks.map(t => t.mode), ["disabled"], name);
+  }
+  for (const name of ["Show.S01E12.fr.srt", "Show.S01E02.en.srt", "Show.S01E02.en.fr.srt", "Show.S01E02-E04.fr.srt",
+    "Show.S01E02S01E12.fr.srt", "ShowS01E12.S01E02.fr.srt", "Show.S01E02 and E03.fr.srt", "Season 2/Show.S01E02.fr.srt",
+    "Show.S01E02.en.cutA.fr.srt", "Show.S01E02.hi.srt", "Show.S01E02.03.fr.srt", "en/Show.S01E02.fr.srt"]) {
+    assert.equal((await zipVideo(subtitleZip([[name]]), seriesSub)).children.length, 0, name);
+  }
+});
+
+test("ZIP rejects unsupported, unsafe, corrupt, nested and over-budget replies before attaching any member", async () => {
+  const good = ["Film.fr.srt"], html = "<html>Not a subtitle</html>";
+  const mismatch = subtitleZip([good]);
+  mismatch[30] ^= 1;
+  const invalid = [
+    mismatch, subtitleZip([good]).subarray(0, -1),
+    ...["../a.srt", "/a.srt", "C:\\a.srt", "safe\\a.srt", "a//b.srt", "%2e%2e/a.srt", "FILM.FR.SRT", "bad.zip", "app.js"].map(name => subtitleZip([good, [name]])),
+    ...[{ crc: 1 }, { method: 12 }, { flags: 1 }, { attributes: 0xa0000000 }].map(option => subtitleZip([good, ["other.fr.srt", undefined, option]])),
+    subtitleZip([good, ["nested.srt", subtitleZip([good])]]), subtitleZip([good, ["other.srt", html]]),
+    subtitleZip(Array.from({ length: 33 }, (_, i) => [i + ".fr.srt"])),
+    subtitleZip([good, ["big.srt", srt(FILE_CUES) + "a".repeat(200_000)]]),
+    subtitleZip([good, ["lying.srt", srt(FILE_CUES) + "b".repeat(200_000), { size: 120 }]]),
+    subtitleZip([good, ["large.srt", "a".repeat(1_048_577), { method: 0 }]]),
+    subtitleZip(Array.from({ length: 5 }, (_, i) => [i + ".fr.srt", "a".repeat(900_000), { method: 0 }])),
+  ];
+  for (const [i, bytes] of invalid.entries()) assert.equal((await zipVideo(bytes)).children.length, 0, "bad archive " + i);
+});
+
+test("an invalid ZIP leaves other captions alone and a retired owner cannot attach an archive", async () => {
+  const other = { ...zipSub, label: "Separate", url: "https://subs.test/other.srt" };
+  serve(other.url, FILE_CUES);
+  routes.set(zipSub.url, () => new Response(subtitleZip([["bad.fr.srt", undefined, { crc: 1 }]])));
+  const video = new FakeVideo();
+  await hooks.addSubtitleTracks(video, [zipSub, other]);
+  assert.deepEqual(video.textTracks.map(t => [t.label, t.mode]), [["Separate", "showing"]]);
+  const pending = deferred();
+  let live = true;
+  routes.set(zipSub.url, () => pending.promise);
+  try {
+    await player.play("https://media.test/retired.mp4", "Two", { ...seriesSub, continuity: { current: () => live, minimumHeight: null } });
+    const original = state.controls.at(-1);
+    live = false;
+    pending.resolve(new Response(subtitleZip([["Show.S01E02.fr.srt"]])));
+    await settle();
+    assert.equal(original.video.children.length, 0);
+  } finally { player.close(); }
+});
+
+test("ZIP retries keep the chosen member even without browser crypto and never write names to storage", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  const names = ["A.S01E02.fr.srt", "B.S01E02.fr.srt"];
+  const fallbacks = ["https://media.test/c-one.mp4", "https://media.test/c-two.mp4"];
+  let requests = 0;
+  routes.set(zipSub.url, () => new Response(subtitleZip((requests++ ? [...names].reverse() : names).map(name => [name]))));
+  try {
+    Object.defineProperty(globalThis, "crypto", { configurable: true, value: undefined });
+    await player.play(fallbacks[0], "Two", { ...seriesSub, item: { id: "series", type: "series", name: "Two", resumeId: "series:1:2" }, fallbacks });
+    const first = state.controls.at(-1);
+    await waitFor(() => first.video.children.length === 2, "first pack");
+    first.ctx.onSelectSubtitle(first.video.trackLabelled(names[0]).track);
+    hooks.subtitleTimingAction({ type: "step", deltaSeconds: 0.5 });
+    hooks.flushSubtitleTiming();
+    first.ctx.onTryNextSource();
+    const second = state.controls.at(-1);
+    await waitFor(() => second.video.children.length === 2, "reordered pack");
+    assert.equal(second.video.trackLabelled(names[0]).track.mode, "showing");
+    assert.equal(second.video.trackLabelled(names[1]).track.mode, "disabled");
+    assert.equal((values.get(SUBTITLE_TIMING_STORE_KEY) ?? "").includes(names[0]), false);
+  } finally {
+    player.close();
+    Object.defineProperty(globalThis, "crypto", original);
+  }
+});
+
+test("ZIP reads stop on abort and enforce the sum of inflated bytes independently of compressed size", async () => {
+  const { readSubtitleArchive } = await import("./subtitleArchive.ts");
+  let seed = 321;
+  const block = Buffer.from(Array.from({ length: 32_768 }, () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed >>> 24;
+  }));
+  const one = Buffer.concat(Array(28).fill(block.subarray(0, 28_000)));
+  const bundle = (count) => subtitleZip(Array.from({ length: count }, (_, i) => [i + ".srt", one]));
+  const good = bundle(5), tooMuch = bundle(6);
+  assert.ok(tooMuch.length < 4 * 1_048_576, "compressed body remains below its separate limit");
+  const controller = new AbortController();
+  assert.equal((await readSubtitleArchive(good, controller.signal)).length, 5);
+  await assert.rejects(readSubtitleArchive(tooMuch, controller.signal));
+  const pending = readSubtitleArchive(good, controller.signal);
+  controller.abort();
+  await assert.rejects(pending);
+});
+
+test("ZIP accepts explicit matching aliases and a clear quality suffix", async () => {
+  for (const name of ["Show.1x02.fre.srt", "Show.Season 1 Episode 02.French.srt", "Show.S01E02 - 1080p.fr-FR.srt", "French/Show.S01E02.srt", "Show.S01E02-FR.srt"]) {
+    const video = await zipVideo(subtitleZip([[name]]), seriesSub);
+    assert.deepEqual(video.textTracks.map(t => t.mode), ["showing"], name);
+  }
+});
+
+test("ZIP title words and hyphenated show folders cannot prove a subtitle language", async () => {
+  for (const [lang, name] of [["fr", "Show.S01E02.The.French.Connection.srt"], ["it", "Show.S01E02.Take.It.Easy.srt"],
+    ["fr", "French-Connection/Show.S01E02.srt"], ["it", "It-Starts-Here/Show.S01E02.srt"]]) {
+    routes.set(zipSub.url, () => new Response(subtitleZip([[name]])));
+    const video = new FakeVideo();
+    await hooks.addSubtitleTracks(video, [{ ...zipSub, lang }], undefined, undefined, undefined, undefined, undefined, undefined, seriesSub.subtitleEpisode);
+    assert.deepEqual(video.textTracks.map(t => t.mode), ["disabled"], name);
+  }
+});
+
+test("expanded packs share real per-language and total track limits without guessing from a truncated list", async () => {
+  const subs = ["fr", "de", "en", "pt", "it", "ja", "es", "zh", "ru", "ar", "ko", "hi"].map(lang => ({
+    ...zipSub, lang, url: "https://subs.test/" + lang + ".zip",
+  }));
+  const names = lang => ["A", "B", "C", "D"].map(cut => "Show.S01E02." + cut + "." + lang + ".srt");
+  for (const sub of subs) routes.set(sub.url, () => new Response(subtitleZip(names(sub.lang).map(name => [name]))));
+  try {
+    await player.play("https://media.test/pack.mp4", "Two", { ...seriesSub, subtitles: Promise.resolve(subs) });
+    const { video, ctx } = state.controls.at(-1);
+    await waitFor(() => new Set(video.textTracks.map(t => t.language)).size === 12, "all original add-ons represented");
+    assert.equal(video.children.length, 12);
+    assert.ok(video.textTracks.every(t => t.mode === "disabled"));
+    assert.match(ctx.subtitleMenu().reason, /36 .*not shown/i);
+    const limited = await zipVideo(subtitleZip([...names("fr").map(name => [name]), ["Show.S01E02.unknown.srt"]]), seriesSub);
+    assert.equal(limited.children.length, 3);
+    assert.ok(limited.textTracks.every(t => t.mode === "disabled"));
+    const exact = await zipVideo(subtitleZip([["Unknown.A.srt"], ["Unknown.B.srt"], ["Unknown.C.srt"], ["Show.S01E02.fr.srt"]]), seriesSub);
+    assert.equal(exact.children.length, 3);
+    assert.equal(exact.trackLabelled("Show.S01E02.fr.srt").track.mode, "showing");
+  } finally { player.close(); }
+});
+
+test("manual ZIP members survive reordering past the cap, then stay off on a changed or missing file", async () => {
+  for (const missing of [true, false]) {
+    const names = ["A", "B", "C", "D"].map(cut => "Show.S01E02." + cut + ".fr.srt");
+    const fallbacks = ["a", "b", "c"].map(id => "https://media.test/" + id + ".mp4");
+    const replies = [
+      names.map(name => [name]),
+      [names[0], names[2], names[3], names[1]].map(name => [name]),
+      [missing ? [names[0]] : [names[1], srt([[1_000, 2_000, "Changed"]])]],
+    ];
+    routes.set(zipSub.url, () => new Response(subtitleZip(replies.shift())));
+    try {
+      await player.play(fallbacks[0], "Two", { ...seriesSub, fallbacks });
+      const first = state.controls.at(-1);
+      await waitFor(() => first.video.trackLabelled(names[1]), "selected cut arrives");
+      first.ctx.onSelectSubtitle(first.video.trackLabelled(names[1]).track);
+      first.ctx.onTryNextSource();
+      const second = state.controls.at(-1);
+      await waitFor(() => second.video.trackLabelled(names[1]), "same cut retained in the menu");
+      assert.equal(second.video.trackLabelled(names[1]).track.mode, "showing");
+      second.ctx.onTryNextSource();
+      const last = state.controls.at(-1);
+      await waitFor(() => last.video.children.length === 1, "last archive arrives");
+      assert.equal(last.video.textTracks[0].mode, "disabled");
+      assert.match(last.ctx.subtitleMenu().reason, /unavailable/i);
+      last.ctx.onSelectSubtitle(last.video.textTracks[0]);
+      assert.equal(last.video.textTracks[0].mode, "showing");
+    } finally { player.close(); }
+  }
+});
+
+test("an explicit series choice uses exact embedded facts across episodes and forgets without changing global settings", async t => {
+  const { profiles } = await import("./profiles.ts");
+  profiles();
+  const { updateSettings } = await import("./settings.ts");
+  updateSettings({ subtitleLang: "fr", subtitlesMode: "always", subOnlyPreferred: false });
+  const profile = "vortx.web.activeProfile.v1";
+  const before = values.get(profile);
+  t.after(() => { player.close(); if (before == null) values.delete(profile); else values.set(profile, before); });
+  const episode = async (n, labels, id = "tt0123456") => {
+    await player.play("https://media.test/private-signed.mp4", "Test", {
+      item: { type: "series", id, resumeId: id + ":1:" + n, name: "Test" },
+      subtitleEpisode: { season: 1, episode: n }, seriesSubtitleCurrent: () => true,
+    });
+    const { video, ctx } = state.controls.at(-1);
+    const tracks = labels.map(([language, label]) => Object.assign(new FakeTextTrack("subtitles", language), { label }));
+    video.builtins.push(...tracks);
+    video.dispatchEvent(new Event("loadedmetadata"));
+    return { tracks, ctx, video };
+  };
+  const en = ["en", "Private release text"], fr = ["fr", "FR"];
+  const initial = await episode(1, [fr, en]);
+  initial.ctx.onSelectSubtitle(initial.tracks[1]);
+  const records = () => [...values].filter(([key]) => key.startsWith("vortx.web.series-subs.v1."));
+  assert.equal(records().length, 0, "the normal picker is a one-play choice");
+  const originalAction = initial.ctx.subtitleMenu().series.remember;
+  initial.tracks[0].mode = "showing";
+  assert.equal(initial.ctx.subtitleMenu().series, undefined, "two showing tracks cannot identify the chosen subtitle");
+  assert.equal(originalAction(), false, "the current selection is rechecked on click");
+  initial.tracks[0].mode = "disabled";
+  assert.equal(initial.ctx.subtitleMenu().series.remember(), true);
+  assert.equal(records().length, 1);
+  assert.doesNotMatch(JSON.stringify(records()), /tt0123456|Private|private-signed|Test|https:/);
+  const second = await episode(2, [en, fr]);
+  assert.equal(second.tracks[0].mode, "showing");
+  assert.equal(second.ctx.subtitleMenu().reason, "Series choice");
+  const late = await episode(3, [en]);
+  assert.equal(late.tracks[0].mode, "showing");
+  late.video.builtins.push(Object.assign(new FakeTextTrack("subtitles", "en"), { label: en[1] }));
+  late.video.dispatchEvent(new Event("loadedmetadata"));
+  assert.ok(late.video.textTracks.every(track => track.mode !== "showing"), "a late duplicate retires a series pick, even with no preferred match");
+  assert.equal((await episode(3, [en, en, fr])).tracks[2].mode, "showing", "ambiguous labels use preferences");
+  assert.equal((await episode(4, [["en", "Other"], fr])).tracks[1].mode, "showing");
+  assert.equal((await episode(1, [en, fr], "tt7654321")).tracks[1].mode, "showing");
+  assert.equal((await episode(1, [en, fr], "https://private.invalid/")).ctx.subtitleMenu().series, undefined);
+  const restored = await episode(5, [en, fr]);
+  const stale = restored.ctx.subtitleMenu().series;
+  values.set(profile, "missing");
+  assert.equal(stale.forget(), false);
+  assert.equal(records().length, 1);
+  if (before == null) values.delete(profile); else values.set(profile, before);
+  const last = await episode(6, [en, fr]);
+  assert.equal(last.ctx.subtitleMenu().series.forget(), true);
+  assert.equal((await episode(7, [en, fr])).tracks[1].mode, "showing");
+});
+
+test("series add-on choice follows the exact installation, never a list position or a self-reported subtitle ID", async t => {
+  t.after(() => player.close());
+  const { profiles } = await import("./profiles.ts");
+  profiles();
+  const { updateSettings } = await import("./settings.ts");
+  updateSettings({ subtitleLang: "fr", subtitlesMode: "always", subOnlyPreferred: false });
+  const { fetchSubtitles } = await import("./addon.ts");
+  let granted = true;
+  const episode = async (n, sources) => {
+    const id = "tt1234567", resumeId = id + ":1:" + n;
+    const addons = sources.map(([installation, langs]) => {
+      const base = "https://private.test/config-" + installation;
+      const subtitles = langs.map((lang, i) => {
+        const url = base + "/" + n + "/" + i + ".srt";
+        serve(url, FILE_CUES);
+        return { lang, url, id: "same", sourceNumber: 12, installation: "forged" };
+      });
+      routes.set(base + "/subtitles/series/" + resumeId + ".json", () => new Response(JSON.stringify({ subtitles })));
+      return { transportUrl: base + "/manifest.json", manifest: { id: "same", resources: ["subtitles"], types: ["series"] } };
+    });
+    const subs = await fetchSubtitles(addons, "series", resumeId);
+    await player.play("https://media.test/sub.mp4", "Test", { item: { id, type: "series", name: "Test", resumeId },
+      subtitleEpisode: { season: 1, episode: n }, seriesSubtitleCurrent: () => granted, subtitles: Promise.resolve(subs) });
+    const { video, ctx } = state.controls.at(-1);
+    await waitFor(() => video.children.length === subs.length, "all provider files arrive");
+    return { video, ctx };
+  };
+  const a = ["A", ["fr", "en"]], b = ["B", ["en"]];
+  const first = await episode(1, [a, b]);
+  first.ctx.onSelectSubtitle(first.video.textTracks[2]);
+  assert.equal(first.ctx.subtitleMenu().series.remember(), true);
+  const second = await episode(2, [b, a]);
+  assert.equal(second.video.textTracks[0].mode, "showing");
+  assert.equal(second.ctx.subtitleMenu().reason, "Series choice");
+  const revoke = second.ctx.subtitleMenu().series.forget;
+  granted = false;
+  assert.equal(revoke(), false, "a revoked installation cannot change the preference");
+  second.video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(second.video.textTracks[1].mode, "showing");
+  granted = true;
+  const moved = await episode(3, [["C", ["en"]], a]);
+  assert.equal(moved.video.textTracks[1].mode, "showing", "unavailable provider uses preferred French");
+  const ambiguous = await episode(4, [a, ["B", ["en", "en", "en"]]]);
+  assert.equal(ambiguous.video.textTracks[0].mode, "showing");
+  ambiguous.ctx.onSelectSubtitle(ambiguous.video.textTracks[2]);
+  assert.equal(ambiguous.ctx.subtitleMenu().series.remember, undefined, "truncated duplicate results are not a stable choice");
+  assert.equal(ambiguous.ctx.subtitleMenu().series.forget(), true);
 });

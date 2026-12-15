@@ -4,6 +4,41 @@ Notable VortX changes, newest first, for Apple TV, iPhone, iPad, Mac and Android
 
 What is planned next is in [ROADMAP.md](ROADMAP.md). To request a feature or report a bug, start a [GitHub Discussion](https://github.com/VortXTV/VortX/discussions) or [open an issue](https://github.com/VortXTV/VortX/issues).
 
+## 0.5.8 Beta 2 (Build 306)
+
+[Read the full release notes](docs/releases/0.5.8-beta.2.md) for pairing instructions, platform differences, performance measurements and [contributor engine access](docs/CONTRIBUTOR-ENGINE.md).
+
+### Watch Party
+
+- Start a party on Home or in the player. Choose a film or episode together and change titles without leaving the room. Everyone plays their own stream at 1×.
+- Share an invite privately. It carries the room key and lasts up to 30 minutes. Hosts can resume the room on the same device and profile for up to 24 hours from creation.
+- Show or hide chat during playback. Set a nickname for this profile or change it on a paired phone. Return to the same tab after a screen lock to reconnect.
+- Scan **Chat on phone** and compare all six digits. Hosts can approve **Chat & controls** to play, pause or jump ten seconds. Guests can pair for chat.
+- Turn off Watch Party in Appearance settings to leave the room and hide the controls on this device.
+
+### Player and navigation
+
+- Open Watch Party directly from the bottom row on Apple TV. Time labels no longer cover the picture with a solid box in normal contrast mode.
+- On iPhone and iPad, the player uses icons and moves extra controls into a menu. The chat panel adapts to the available space.
+- Use Tools before picking a profile on iPhone. We fixed crashes in Settings and playback, prevented broken episode button labels and made room to scroll All sources above the menu.
+- Apple TV and Mac menus use clear glass with a light shadow. Large account updates run off the Apple UI thread. Android avoids sorting the same sources repeatedly.
+
+### More changes
+
+- **Find a source faster.** Search by release name, change the colours and details shown on source badges and compare audio languages, quality and file size.
+- **Check the time.** Choose Total, Time left or Ends at. The finish estimate on Apple devices now accounts for playback speed.
+- **Share a title.** Scan a QR code on Apple TV to open the public title page on your phone. On iPhone, iPad or Mac you can also choose an alternate trailer when one is available.
+- **Change live channels** from the player. Open the programme guide to check what’s on and set a reminder.
+
+### Fixed
+
+- **Stremio import on Apple devices.** VortX now waits for your add-ons to finish syncing before importing your library and watch history. If the backup is still pending, let it finish and choose Refresh Stremio import. Your connection stays saved. [#302](https://github.com/VortXTV/VortX/issues/302)
+- **Next episode stays with your source.** Autoplay and Next look first for the add-on and release you were watching. If that release has no next episode or its add-on does not answer, VortX takes the best other source of the same kind at your resolution or higher. After a cached, usenet or direct stream, autoplay won’t start a peer-to-peer torrent. The source list opens only when no source qualifies. The add-on you were watching gets extra time to answer: up to 40 seconds while the next episode is prepared in the background, or 25 seconds when it was not prepared ahead. Other add-ons keep their usual time. VortX now remembers the source that is actually playing, so an earlier pick of another release no longer steers the next episode. You can still pick any source yourself.
+- **The player checks picture quality.** When the player moves on to the next episode, at the end of an episode or when you press Next, it checks the picture size against the resolution you were watching. If a file labelled 1080p actually plays at 480p, the player tries one other qualifying source. If none is left, it says why and you can choose another source. Episodes you start with Watch Now, Up Next on Home or Random Episode are not checked, and a 2560x1080 widescreen episode counts as 1080p.
+- **Sync Now handles uploads already in progress.** If an upload is still running when you tap Sync Now, Settings says your changes are still waiting to sync, and the running upload sends them when it finishes.
+- **Pressing Next early on Apple TV keeps a torrent going.** If the next episode's torrent was still getting ready, it keeps the peers it had already found instead of starting again from nothing.
+- **Android sign-in, fixed in beta 1.** Signing in on Android phones and TVs finishes again for accounts whose backup was made on vortx.tv, such as a new account that created or joined a family group there.
+
 ## 0.5.8 beta 1 - Subtitle timing, usenet memory and a Top Shelf spotlight - 2026-12-11
 
 Build 303 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs. This beta shows and fixes subtitle timing, remembers which usenet releases work, brings a spotlight to the Apple TV Top Shelf and gives source rows clearer quality, range and audio details. The web app gets the matching changes with its next update.
@@ -43,7 +78,7 @@ Build 303 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs. T
 - **Far seeks in Dolby Vision MKVs are faster** when AVPlayer plays them on Apple devices, and a slow server no longer drops the picture to HDR10 after a seek.
 - **Smoother Mac playback.** The player redraws less, Home stays still behind the player, and the High Quality preset uses lighter scaling on 4K.
 - **Top Shelf rows are back on more Apple TVs.** If your re-signed copy has shown only the static Top Shelf banner since 0.5.6 beta 14, your rows show again. The app icon on iPhone, iPad, Mac and Apple TV and the Top Shelf art show the whole X ([#303](https://github.com/VortXTV/VortX/issues/303)).
-- **Website-made account backups open on Android**, and the failed-sync notice appears only for real problems.
+- **Signing in on Android phones and TVs finishes again** for accounts whose backup was made on vortx.tv, such as a new account that created or joined a family group there. Before, every merge choice failed and Android kept asking you to try again. The failed-sync notice now appears only for real problems.
 - **The web app ranks sources by your saved source-type order** (Debrid, Usenet, Torrent and Direct), and Compact source rows now works on Android TV.
 - **Source details read more accurately.** Your own media server rows read Direct, never Cached, release names read HDR10+, DTS-HD MA, H.264 and channel counts correctly, and audio languages ignore title words and subtitle tags.
 - **Web player update.** In HLS streams, subtitles no longer stop loading for the rest of a session after one subtitle segment fails, some live-stream and seeking stalls are fixed, and Escape closes one open menu at a time before closing the player.

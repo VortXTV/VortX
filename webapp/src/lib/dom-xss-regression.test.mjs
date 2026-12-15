@@ -92,9 +92,12 @@ test("segmented controls encode labels and quoted values without changing known 
   const markup = segmented([{ value: attack, label: attack, on: true }], attack, "quality");
   assert.equal(markup.includes("<img data-dom-xss-probe"), false);
   assert.equal((markup.match(/&lt;img data-dom-xss-probe/g) ?? []).length, 3);
-  assert.ok(markup.includes('class="seg selected"'));
+  assert.ok(markup.includes('class="seg selected" aria-pressed="true"'));
   assert.equal(segmented([{ value: "1080", label: "1080p", on: false }], "set-quality", "quality"),
-    '<div class="segmented" role="group"><button class="seg" data-action="set-quality" data-quality="1080">1080p</button></div>');
+    '<div class="segmented" role="group"><button class="seg" aria-pressed="false" data-action="set-quality" data-quality="1080">1080p</button></div>');
+  const named = segmented([{ value: "5", label: "5s", on: true }], "set-auto-skip", "delay", attack);
+  assert.equal(named.includes("<img data-dom-xss-probe"), false, "a group name is encoded too");
+  assert.ok(named.startsWith('<div class="segmented" role="group" aria-label="&quot;&gt;&lt;img data-dom-xss-probe'), named);
 });
 
 test("priority rows tolerate malformed or future saved values without changing the saved input", () => {
@@ -140,7 +143,7 @@ test("invalid priority movements cannot write settings or rerender", () => {
 
 // Subtitle files (design S5, task W0): add-on languages become menu labels and file text becomes cues.
 function subtitleListing() {
-  const source = sourcePart("./addon.ts", "export function keepSubtitleTracks(", "/** Fetch subtitle options");
+  const source = sourcePart("./addon.ts", "const subtitleOrigins =", "/** Fetch subtitle options");
   const js = stripTypeScriptTypes(source.replace(/^export /gm, ""), { mode: "strip" }) + ";return keepSubtitleTracks;";
   return Function("WEB_MAX_PER_LANGUAGE", "WEB_MAX_TRACKS", js)(timingContract.WEB_MAX_PER_LANGUAGE, timingContract.WEB_MAX_TRACKS);
 }
@@ -228,7 +231,7 @@ test("an HTML page or markup document served as a subtitle file is refused, not 
 // one of them must stay text, in element content and in quoted attributes alike.
 test("the Timing group, frame rate list, line picker and ear bar keep labels, file names and cue text as text", async () => {
   const { createFakeDom } = await import("./fixtures/fakeDom.mjs");
-  const { timingGroupMarkup, ratioListMarkup, linePickerMarkup, earBarMarkup } = await import("./playerTiming.ts");
+  const { timingGroupMarkup, ratioListMarkup, linePickerMarkup, lineRowsMarkup, earBarMarkup } = await import("./playerTiming.ts");
   const fileName = `${attack}.srt`;
   const cueText = `${attack}\n<b data-x="cue">second</b> line &amp; more`;
   const views = {
@@ -239,8 +242,14 @@ test("the Timing group, frame rate list, line picker and ear bar keep labels, fi
       rows: [{ value: attack, label: fileName, detail: attack }, { value: "R_LINE", label: attack }],
     }),
     ratios: ratioListMarkup(attack, [{ value: attack, label: fileName, checked: true }, { value: "off", label: attack, checked: false }]),
-    lines: linePickerMarkup({ title: fileName, waiting: null, lines: [{ index: 0, time: attack, text: cueText }, { index: 1, time: "1:09", text: fileName }] }),
-    waiting: linePickerMarkup({ title: attack, waiting: { prompt: fileName, pause: attack }, lines: [] }),
+    lines: linePickerMarkup({
+      title: fileName,
+      waiting: null,
+      search: { label: attack, clear: attack, query: attack, noMatch: fileName },
+      lines: [{ index: 0, time: attack, text: cueText, best: true }, { index: 1, time: "1:09", text: fileName, best: false }],
+    }),
+    rows: lineRowsMarkup([{ index: 0, time: attack, text: cueText, best: false }, { index: 1, time: "1:09", text: fileName, best: true }]),
+    waiting: linePickerMarkup({ title: attack, waiting: { prompt: fileName, pause: attack }, search: null, lines: [] }),
     ear: earBarMarkup({ prompt: fileName, buttons: [{ value: attack, label: attack, pressed: true }, { value: "see", label: cueText, pressed: null }] }),
   };
   const { document } = createFakeDom();
@@ -257,7 +266,10 @@ test("the Timing group, frame rate list, line picker and ear bar keep labels, fi
   assert.equal(group.querySelector("#pl-timing-status").textContent, attack, "the live status line is text");
   const lines = document.createElement("div");
   lines.innerHTML = views.lines;
-  assert.equal(lines.querySelectorAll("[data-action]").length, 2, "one control per line");
+  assert.equal(lines.querySelectorAll('[data-action="player-timing-line"]').length, 2, "one control per line");
+  assert.equal(lines.querySelectorAll("[data-action]").length, 4, "the lines, the search box and its clear control");
+  assert.equal(lines.querySelector("input").getAttribute("value"), attack, "a typed search round-trips as text");
+  assert.equal(lines.querySelector("#pl-line-search-status").textContent, fileName, "the search status is text");
   assert.ok(lines.textContent.includes(cueText), "cue text, line breaks and entities included, is kept as written");
   const ear = document.createElement("div");
   ear.innerHTML = views.ear;
@@ -274,7 +286,7 @@ test("the ear bar is a fixed element of the player template and the markup extra
   const writes = module.match(/\.innerHTML\s*=[^;]*/g) ?? [];
   assert.ok(writes.length > 0, "the extraction covers the ear bar writes");
   for (const write of writes) {
-    assert.match(write, /\.innerHTML\s*=\s*(?:""|(?:earBarMarkup|linePickerMarkup|ratioListMarkup|timingGroupMarkup)\()/, write);
+    assert.match(write, /\.innerHTML\s*=\s*(?:""|(?:earBarMarkup|linePickerMarkup|lineRowsMarkup|ratioListMarkup|timingGroupMarkup)\()/, write);
   }
   assert.doesNotMatch(module, /outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment|document\.write|getCueAsHTML/);
   assert.doesNotMatch(module, /\bfetch\(|sendBeacon|XMLHttpRequest|WebSocket|localStorage/, "the timing surfaces send and store nothing");

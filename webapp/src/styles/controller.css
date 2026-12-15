@@ -1,0 +1,17 @@
+/* Game controller focus ring. controllerInput.ts puts controller-focus on <html> while a pad moves focus and
+   takes it off at the next pointer press: the browser's focus-visible rules ignore gamepads, so without this a
+   viewer on a sofa could not see where focus is. The TV build already draws the same ring under html.tv. */
+.controller-focus a:focus,
+.controller-focus button:focus,
+.controller-focus input:focus,
+.controller-focus select:focus,
+.controller-focus [tabindex]:focus {
+  outline: 3px solid var(--accent-bright);
+  outline-offset: 3px;
+  border-radius: var(--radius-control);
+}
+
+.controller-focus .poster:focus {
+  outline-offset: 4px;
+  border-radius: var(--radius-card);
+}

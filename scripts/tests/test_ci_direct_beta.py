@@ -1,7 +1,11 @@
-"""Secretless contract fixtures for scripts/verify-ci-direct-beta.py. UNRUN candidate."""
+"""Secretless contract fixtures for scripts/verify-ci-direct-beta.py.
+
+Run by scripts/test-release-orchestration-contracts.sh in the source-contracts workflow.
+"""
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -17,9 +21,72 @@ SPEC = importlib.util.spec_from_file_location(
     "ci_direct_beta", Path(__file__).resolve().parents[1] / "verify-ci-direct-beta.py")
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+ROOT = Path(__file__).resolve().parents[2]
+# Frozen release trees these contracts read, by the exact commit each protected tag names. CI checks out
+# shallow and tagless, so .github/workflows/source-contracts.yml fetches exactly these commits first.
+FROZEN_SOURCES = {
+    "v0.5.6-beta.11": "147390ef7af555c07e56d6095362518e4bc38b54",
+    "v0.5.6-beta.15-candidate.6": "44c1fe53ed4012561f5326baba6e2d5951af18d4",
+    "v0.5.8-beta.1-candidate.3": "b9a01645ee341035e2e0c798d60234ac924b6ccb",
+}
+
+
+def frozen_file(test, tag, commit, path):
+    """Read one file of a frozen release tree. A missing tree fails the contract; it never skips."""
+    def git(*arguments):
+        return subprocess.run(["git", "-C", str(ROOT), *arguments], capture_output=True, text=True)
+    tagged = git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
+    if tagged.returncode == 0:
+        test.assertEqual(tagged.stdout.strip(), commit, f"{tag} no longer names its frozen commit")
+    if git("cat-file", "-e", commit + "^{commit}").returncode != 0:
+        test.fail(f"frozen {tag} source {commit} is missing from this checkout; fetch it before running")
+    shown = git("show", f"{commit}:{path}")
+    test.assertEqual(shown.returncode, 0, shown.stderr)
+    return shown.stdout
+
+
+def check_public_transport(test, read, expected_url):
+    with mock.patch.object(subprocess, "Popen") as start:
+        process = start.return_value.__enter__.return_value
+        for content, code, error in ((b"ABC", 0, None), (b"ABC", 1, "failed"), (b"ABCD", 0, "larger|exceeds"),
+                                     (b"AB", 0, "differ"), (b"XYZ", 0, "differ")):
+            process.stdout = io.BytesIO(content)
+            process.wait.return_value = code
+            if error:
+                with test.assertRaisesRegex(ValueError, error):
+                    read()
+            else:
+                read()
+            command = start.call_args.args[0]
+            test.assertEqual(command[:2], ["curl", "-q"])
+            test.assertEqual(command[-2:], ["--", expected_url])
+            test.assertEqual(set(start.call_args.kwargs["env"]), {"PATH"})
+            test.assertNotIn("--header", command)
+            test.assertIn("--fail", command)
+            for option, value in (("--proto", "=https"), ("--proto-redir", "=https"), ("--max-filesize", "3")):
+                test.assertEqual(command[command.index(option) + 1], value)
 
 
 class HostedDirectBetaContract(unittest.TestCase):
+    def test_anonymous_public_readback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "sums.txt"
+            tag = "v0.5.8-beta.2"
+            proof = hashlib.sha256(b"ABC").hexdigest()
+
+            def read():
+                target.unlink(missing_ok=True)
+                MODULE.public_download(tag, target.name, target, 3, proof)
+
+            check_public_transport(self, read, f"https://github.com/VortXTV/VortX/releases/download/{tag}/sums.txt")
+            with mock.patch.object(subprocess, "Popen") as start:
+                with self.assertRaises(ValueError):
+                    MODULE.public_download(tag, "sums?token=1", target, 3, proof)
+                with self.assertRaises(FileExistsError):
+                    MODULE.public_download(tag, target.name, target, 3, proof)
+                start.assert_not_called()
+
+
     def test_engine_pin_is_exact_tag_bound_without_fallback(self):
         self.assertEqual(MODULE.ENGINE, "a3169f338f3f05da4ad3adb39a1e557c3ddcac33")
         self.assertEqual(MODULE.expected_engine("v0.5.6-beta.3"), "a3169f338f3f05da4ad3adb39a1e557c3ddcac33")
@@ -129,6 +196,34 @@ class HostedDirectBetaContract(unittest.TestCase):
         self.assertNotEqual(baseline, MODULE.release_assets({"assets": [{**asset, "id": 2}]}, {"file.ipa"}))
         with self.assertRaises(ValueError):
             MODULE.release_assets({"assets": [asset, asset]}, {"file.ipa"})
+
+
+class FrozenSourceContract(unittest.TestCase):
+    """CI fetches every frozen tree these contracts read before running them, and a missing tree fails."""
+
+    def test_source_contracts_fetches_every_frozen_tree_before_running_these_contracts(self):
+        workflow = (ROOT / ".github/workflows/source-contracts.yml").read_text()
+        job = workflow.split("\n  apple-policies:\n", 1)[1].split("\n  web:\n", 1)[0]
+        start = job.index("      - name: Fetch the frozen release trees the hosted checker contracts read\n")
+        fetch = job[start:job.index("\n      - ", start + 1)]
+        self.assertLess(start, job.index("/bin/bash scripts/test-release-orchestration-contracts.sh"))
+        self.assertEqual(re.findall(r"^ +git fetch --no-tags --depth=1 origin ([0-9a-f]{40})$", fetch, re.M),
+                         list(FROZEN_SOURCES.values()))
+        self.assertNotIn("if:", fetch)
+        # A stalled fetch fails this step in bounded time instead of using up the Apple policy job's limit.
+        self.assertEqual(re.findall(r"^        timeout-minutes: (\d+)$", fetch, re.M), ["5"])
+        self.assertEqual(NativeBeta058Contract.frozen_source, FROZEN_SOURCES[NativeBeta058Contract.candidate])
+        runner = (ROOT / "scripts/test-release-orchestration-contracts.sh").read_text()
+        for name in ("test_ci_direct_beta.py", "test_ci_direct_beta_preflight.py"):
+            with self.subTest(name=name):
+                self.assertEqual(runner.count(f'\npython3 -B "$REPO_ROOT/scripts/tests/{name}"\n'), 1)
+        for name in ("test_ci_direct_beta.py", "test_ci_direct_beta_preflight.py", "ci-direct-beta-preflight-fixtures.json"):
+            with self.subTest(path=name):
+                self.assertEqual(workflow.count(f'      - "scripts/tests/{name}"\n'), 2)
+
+    def test_a_missing_frozen_tree_fails_rather_than_skips(self):
+        with self.assertRaisesRegex(AssertionError, "is missing from this checkout"):
+            frozen_file(self, "v0.0.0-beta.1-candidate.1", "0" * 40, "app/project.yml")
 
 
 class NativeBeta7Contract(unittest.TestCase):
@@ -396,9 +491,8 @@ class NativeBeta11Contract(NativeBeta7Contract):
         pass  # Covered once by NativeBeta7Contract with the five beta 7 targets.
 
     def test_frozen_native_project_uses_all_six_exact_versioned_targets(self):
-        root = Path(__file__).resolve().parents[2]
-        project = subprocess.check_output(["git", "show", f"{self.tag}:app/project.yml"], cwd=root, text=True)
-        gradle = subprocess.check_output(["git", "show", f"{self.tag}:android/app/build.gradle.kts"], cwd=root, text=True)
+        project = frozen_file(self, self.tag, FROZEN_SOURCES[self.tag], "app/project.yml")
+        gradle = frozen_file(self, self.tag, FROZEN_SOURCES[self.tag], "android/app/build.gradle.kts")
         builds = re.findall(r'^\s*CURRENT_PROJECT_VERSION:\s*"?([0-9]+)"?\s*$', project, re.M)
         self.assertEqual(MODULE.source_versions(project, gradle, "0.5.6", self.tag), builds[0])
         self.assertEqual(len(builds), 6)
@@ -632,9 +726,8 @@ class NativeBeta15Contract(NativeBeta12Contract):
     preflight_mode = "beta15-candidate-preflight"
 
     def test_exact_frozen_project_build(self):
-        root = Path(__file__).resolve().parents[2]
-        project = subprocess.check_output(["git", "show", f"{self.candidate}:app/project.yml"], cwd=root, text=True)
-        gradle = subprocess.check_output(["git", "show", f"{self.candidate}:android/app/build.gradle.kts"], cwd=root, text=True)
+        project = frozen_file(self, self.candidate, FROZEN_SOURCES[self.candidate], "app/project.yml")
+        gradle = frozen_file(self, self.candidate, FROZEN_SOURCES[self.candidate], "android/app/build.gradle.kts")
         self.assertEqual(MODULE.source_versions(project, gradle, "0.5.6", self.tag), self.build)
 
     def test_previous_beta15_candidate_cannot_supply_either_original_build(self):
@@ -735,14 +828,21 @@ class NativeBeta058Contract(NativeBeta12Contract):
     Candidate 1 was cancelled and candidate 2 failed the tvOS smoke build. Candidate 3 retains Build 303.
     """
     tag = "v0.5.8-beta.1"
+    dispatch_step = "Verify protected Beta 1 artifact-only dispatch"
     candidate = "v0.5.8-beta.1-candidate.3"
+    apple_candidate = candidate
+    alternates = ()
+    unreviewed = "v0.5.8-beta.1-candidate.4"
+    aether_graph = MODULE.BETA058_AETHER_PACKAGES
     prior = {
         "v0.5.8-beta.1-candidate.1": "7b7d2a1211afb30351f049ed2e6190a47c284b1c",
         "v0.5.8-beta.1-candidate.2": "0a8fa15b1008bf7f3b5a3b658e54a7b09b40debe",
     }
+    frozen_source = "b9a01645ee341035e2e0c798d60234ac924b6ccb"
     build = "303"
     version = "0.5.8"
     engine = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
+    jni_totals = (116, 61)
     preflight_mode = "beta058-1-candidate-preflight"
     rejected_candidates = ("1", "2", "4", "9")
 
@@ -759,15 +859,17 @@ class NativeBeta058Contract(NativeBeta12Contract):
     def test_only_exact_protected_tag_candidate_and_build_are_admitted(self):
         self.assertEqual(MODULE.build_tag(self.tag), self.candidate)
         self.assertEqual(MODULE.expected_engine(self.tag), self.engine)
-        self.assertEqual(MODULE.NATIVE_058_ENGINE, self.engine)
+        self.assertEqual(MODULE.NATIVE_058_BETA1_ENGINE, NativeBeta058Contract.engine)
+        self.assertNotEqual(MODULE.NATIVE_058_BETA1_ENGINE, MODULE.NATIVE_058_BETA2_ENGINE)
         self.assertEqual(MODULE.tag_version(self.tag), self.version)
         self.assertEqual(MODULE.PROTECTED_RELEASES[self.tag], (self.candidate, self.build, self.preflight_mode))
         self.assertEqual(MODULE.source_versions(self.project(), self.gradle(), self.version, self.tag), self.build)
-        for build, version, message in (("302", None, "exact cross-platform build"), ("304", None, "exact cross-platform build"),
+        for build, version, message in ((str(int(self.build) - 1), None, "exact cross-platform build"),
+                                        (str(int(self.build) + 1), None, "exact cross-platform build"),
                                         (None, "0.5.7", "source version differs|must agree")):
             with self.subTest(build=build, version=version), self.assertRaisesRegex(ValueError, message):
                 MODULE.source_versions(self.project(build, version), self.gradle(build, version), version or self.version, self.tag)
-        for tag in (self.candidate, "v0.5.8-beta.2", "v0.5.8-beta.2-candidate.1", "v0.5.8", "v0.5.9-beta.1",
+        for tag in (self.candidate, "v0.5.8-beta.3", "v0.5.8-beta.3-candidate.1", "v0.5.8", "v0.5.9-beta.1",
                     *(self.tag + "-candidate." + suffix for suffix in self.rejected_candidates)):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 MODULE.expected_engine(tag)
@@ -776,23 +878,37 @@ class NativeBeta058Contract(NativeBeta12Contract):
             self.assertEqual(MODULE.expected_engine(tag), MODULE.NATIVE_BETA7_ENGINE)
         self.assertNotEqual(MODULE.NATIVE_BETA7_ENGINE, self.engine)
 
-    def test_release_tree_carries_build_303_on_every_pair(self):
-        # Before the candidate tag exists this reads HEAD; afterwards it reads the frozen candidate.
+    def test_release_tree_carries_exact_build_on_every_pair(self):
+        # Before cutting the new candidate, check the local version edit. Once cut, check the frozen source.
         root = Path(__file__).resolve().parents[2]
-        exists = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{self.candidate}"],
-                                cwd=root, capture_output=True).returncode == 0
-        ref = self.candidate if exists else "HEAD"
-        project = subprocess.check_output(["git", "show", f"{ref}:app/project.yml"], cwd=root, text=True)
-        gradle = subprocess.check_output(["git", "show", f"{ref}:android/app/build.gradle.kts"], cwd=root, text=True)
+        if self.frozen_source:
+            # A published beta is read from its frozen commit, never from the current tree. A missing commit
+            # fails: CI checks out shallow and tagless, so source-contracts.yml fetches it first.
+            def read_source(path):
+                return frozen_file(self, self.candidate, self.frozen_source, path)
+        else:
+            ref = f"refs/tags/{self.candidate}"
+            exists = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", ref],
+                                    capture_output=True).returncode == 0
+            def read_source(path):
+                if exists:
+                    return subprocess.check_output(["git", "-C", str(root), "show", f"{ref}:{path}"], text=True)
+                return (root / path).read_text()
+        project = read_source("app/project.yml")
+        gradle = read_source("android/app/build.gradle.kts")
         self.assertEqual(MODULE.source_versions(project, gradle, self.version, self.tag), self.build)
         self.assertEqual(len(MODULE.NATIVE_TAG_TARGETS[self.tag]), 6)
 
+    def rejected_apple_refs(self):
+        return ({self.tag, *self.prior, self.candidate, self.unreviewed, NativeBeta15Contract.candidate}
+                - {self.apple_candidate})
+
     def test_dispatch_and_android_evidence_bind_only_the_exact_candidate(self):
-        receipt = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": "refs/tags/" + self.candidate,
+        receipt = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": "refs/tags/" + self.apple_candidate,
                    "sourceCommit": self.source, "workflowCommit": self.source, "runId": 5, "attempt": 1,
                    "inputs": MODULE.APPLE_INPUTS}
         MODULE.validate_dispatch(receipt, self.pointer, self.tag, self.source)
-        for ref in (self.tag, *self.prior, self.tag + "-candidate.4", NativeBeta15Contract.candidate):
+        for ref in self.rejected_apple_refs():
             with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "original typed Apple dispatch inputs"):
                 MODULE.validate_dispatch({**receipt, "ref": "refs/tags/" + ref}, self.pointer, self.tag, self.source)
         evidence = [f"{name}: {value}" for name, value in (
@@ -802,9 +918,9 @@ class NativeBeta058Contract(NativeBeta12Contract):
             ("Android versionCode", self.build), ("Android versionName", self.version),
         )]
         MODULE.validate_android_evidence(evidence, self.pointer, self.tag, self.source, self.version, self.build)
-        for label, value in (*(("release tag", ref) for ref in self.prior), ("release tag", self.tag + "-candidate.4"),
+        for label, value in (*(("release tag", ref) for ref in self.prior), ("release tag", self.unreviewed),
                              ("release tag", self.tag),
-                             ("native engine source commit", MODULE.NATIVE_BETA7_ENGINE), ("Android versionCode", "302")):
+                             ("native engine source commit", MODULE.NATIVE_BETA7_ENGINE), ("Android versionCode", str(int(self.build) - 1))):
             changed = [f"{label}: {value}" if line.startswith(label + ": ") else line for line in evidence]
             with self.subTest(label=label, value=value), \
                     self.assertRaisesRegex(ValueError, f"original Android evidence identity differs: {label}"):
@@ -823,7 +939,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
                     self.assertEqual(names.count(name), 1)
         apple, _ = MODULE.job_contract("apple", self.tag)
         android, android_skipped = MODULE.job_contract("android", self.tag)
-        for name in ("Verify protected Beta 1 artifact-only dispatch", "Verify protected Apple legacy archive recovery",
+        for name in (self.dispatch_step, "Verify protected Apple legacy archive recovery",
                      MODULE.BETA15_APPLE_UPDATE, MODULE.BETA15_APPLE_TRAILER, MODULE.BETA15_APPLE_SHORT_HISTORY,
                      MODULE.BETA12_AETHER_RESOLVE, MODULE.BETA12_AETHER_VERIFY, MODULE.BETA12_AETHER_EVIDENCE):
             self.assertIn(name, apple)
@@ -839,7 +955,12 @@ class NativeBeta058Contract(NativeBeta12Contract):
             start = text.index(f"      - name: {name}\n")
             end = text.find("\n      - ", start + 1)
             return text[start:end]
-        ref = "refs/tags/" + self.candidate
+        for candidate in (self.candidate, *self.alternates):
+            with self.subTest(candidate=candidate):
+                self.assert_protected_gates(step, root, candidate)
+
+    def assert_protected_gates(self, step, root, candidate):
+        ref = "refs/tags/" + candidate
         for name in ("Verify protected Apple legacy archive recovery", MODULE.BETA15_APPLE_UPDATE,
                      MODULE.BETA15_APPLE_TRAILER, MODULE.BETA15_APPLE_SHORT_HISTORY):
             with self.subTest(name=name):
@@ -858,22 +979,28 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 block = step("release-tvos.yml", name)
                 self.assertIn("steps.aether_release.outputs.mode", block)
                 self.assertNotIn("refs/tags/", block)
-        dispatch = step("release-tvos.yml", "Verify protected Beta 1 artifact-only dispatch")
+        dispatch = step("release-tvos.yml", self.dispatch_step)
         self.assertEqual(dispatch.count(f'test "$GITHUB_REF" = {ref}'), 1)
-        self.assertIn("refs/tags/v0.5.8-beta.1:*|*:v0.5.8-beta.1)", dispatch)
+        self.assertIn(f"refs/tags/{self.tag}:*|*:{self.tag})", dispatch)
         binding = step("android-release.yml", "Bind the build to the requested release tag (fail closed)")
-        self.assertEqual(binding.count(f"{ref}:{self.candidate}"), 1)
+        self.assertEqual(binding.count(f"{ref}:{candidate}"), 1)
         self.assertEqual(step("android-release.yml", MODULE.BETA13_ANDROID_BACKUP_CAS).count(ref), 1)
-        # The if-list plus the extended, JNI sync and TV exit suite conditions.
-        self.assertEqual(step("android-release.yml", MODULE.BETA14_ANDROID_REGRESSIONS).count(ref), 4)
+        # The if-list, extended, JNI and TV suite conditions, plus the new host capabilities on Beta 2.
+        capabilities = candidate in ("v0.5.8-beta.2-candidate.3", "v0.5.8-beta.2-candidate.4",
+                                     "v0.5.8-beta.2-candidate.5", "v0.5.8-beta.2-candidate.6")
+        self.assertEqual(step("android-release.yml", MODULE.BETA14_ANDROID_REGRESSIONS).count(ref),
+                         5 if capabilities else 4)
         self.assertEqual(MODULE.BETA058_ANDROID_SUITES,
                          MODULE.BETA15_ANDROID_SUITES + ("com.vortx.android.player.PlayerTvExitContractTest",))
         draft = step("android-release.yml", MODULE.ANDROID_DRAFT_STEP)
-        self.assertIn("!startsWith(github.ref, 'refs/tags/v0.5.8-beta.1-candidate.')", draft)
-        self.assertIn("!startsWith(inputs.release_tag, 'v0.5.8-beta.1-candidate.')", draft)
+        attach = (root / ".github/workflows/release-tvos.yml").read_text().split("\n  attach-release:\n", 1)[1]
+        for guard in (draft, attach.split("\n    concurrency:", 1)[0]):
+            self.assertIn(f"github.ref != 'refs/tags/{self.tag}' && inputs.release_tag != '{self.tag}'", guard)
+            self.assertIn(f"!startsWith(github.ref, 'refs/tags/{self.tag}-candidate.')", guard)
+            self.assertIn(f"!startsWith(inputs.release_tag, '{self.tag}-candidate.')", guard)
 
     def test_workflow_ref_guards_admit_this_candidate_and_reject_unreviewed_refs(self):
-        # Each earlier tag runs its own workflow. Only candidate 3 can supply the final tag's evidence.
+        # Each earlier tag runs its own workflow. Only the selected candidate can supply the final tag's evidence.
         # Exercise the real shell guards against future candidates and the final tag itself.
         root = Path(__file__).resolve().parents[2]
         source = self.source
@@ -886,7 +1013,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
             self.assertIsNotNone(match, name)
             return textwrap.dedent(match.group(0))
 
-        apple = block("release-tvos.yml", "Verify protected Beta 1 artifact-only dispatch",
+        apple = block("release-tvos.yml", self.dispatch_step,
                       r'^ *test "\$GITHUB_EVENT_NAME" = workflow_dispatch .*?\|\| exit 1$')
         android = block("android-release.yml", "Bind the build to the requested release tag (fail closed)",
                         r'^( *)case "\$GITHUB_REF:\$RELEASE_TAG" in\n.*?^\1esac$')
@@ -901,34 +1028,41 @@ class NativeBeta058Contract(NativeBeta12Contract):
         current = "refs/tags/" + self.candidate
         self.assertTrue(admitted(apple, current, ""))
         self.assertTrue(admitted(android, current, self.candidate))
-        for tail in ("-candidate.4", "-candidate.10", "-candidate.3x", ""):
-            ref = "refs/tags/" + self.tag + tail
+        for alternate in self.alternates:
+            alternate_ref = "refs/tags/" + alternate
+            self.assertTrue(admitted(apple, alternate_ref, ""))
+            self.assertTrue(admitted(android, alternate_ref, alternate))
+            self.assertFalse(admitted(apple, alternate_ref, alternate))
+            self.assertFalse(admitted(android, alternate_ref, self.candidate))
+            self.assertFalse(admitted(android, current, alternate))
+        for tag in (self.unreviewed, self.tag + "-candidate.10", self.candidate + "x", self.tag):
+            ref = "refs/tags/" + tag
             with self.subTest(ref=ref):
                 self.assertFalse(admitted(apple, ref, ""))
-                self.assertFalse(admitted(android, ref, self.tag + tail))
+                self.assertFalse(admitted(android, ref, tag))
         # The Apple candidate takes no release tag; the Android candidate must name exactly its own ref.
         self.assertFalse(admitted(apple, current, self.candidate))
-        for release_tag in ("", *self.prior, self.tag, self.tag + "-candidate.4"):
+        for release_tag in ("", *self.prior, self.tag, self.unreviewed):
             with self.subTest(release_tag=release_tag):
                 self.assertFalse(admitted(android, current, release_tag))
         for previous in self.prior:
             self.assertFalse(admitted(android, "refs/tags/" + previous, self.candidate))
 
-    def test_earlier_candidates_cannot_supply_either_original_build(self):
-        # All candidates carry Build 303. An earlier APK or Apple receipt still fails identity checks.
+    def test_reject_other_candidates_for_each_platform_even_with_the_same_version(self):
         for ref, source in self.prior.items():
             with self.subTest(ref=ref):
                 self.assert_previous_build_rejected(ref, source)
 
     def assert_previous_build_rejected(self, previous, previous_source):
         self.assertEqual(MODULE.build_tag(self.tag), self.candidate)
-        receipt = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": "refs/tags/" + self.candidate,
+        receipt = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": "refs/tags/" + self.apple_candidate,
                    "sourceCommit": self.source, "workflowCommit": self.source, "runId": 5, "attempt": 1,
                    "inputs": MODULE.APPLE_INPUTS}
         MODULE.validate_dispatch(receipt, self.pointer, self.tag, self.source)
-        for changed in ({"ref": "refs/tags/" + previous},
+        wrong_ref = self.candidate if previous == self.apple_candidate else previous
+        for changed in ({"ref": "refs/tags/" + wrong_ref},
                         {"sourceCommit": previous_source, "workflowCommit": previous_source},
-                        {"ref": "refs/tags/" + previous, "sourceCommit": previous_source,
+                        {"ref": "refs/tags/" + wrong_ref, "sourceCommit": previous_source,
                          "workflowCommit": previous_source}):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "original typed Apple dispatch inputs"):
                 MODULE.validate_dispatch({**receipt, **changed}, self.pointer, self.tag, self.source)
@@ -945,9 +1079,9 @@ class NativeBeta058Contract(NativeBeta12Contract):
             with self.subTest(label=label), \
                     self.assertRaisesRegex(ValueError, f"original Android evidence identity differs: {label}"):
                 MODULE.validate_android_evidence(changed, self.pointer, self.tag, self.source, self.version, self.build)
-        # An Aether receipt cut at an earlier candidate does not satisfy the final tag either.
-        contents, natives = self.aether_contents(MODULE.BETA058_AETHER_PACKAGES, {"libtruehd": "absent"}, self.tag)
-        stale = {**json.loads(contents["aether-resolved.json"]), "ref": "refs/tags/" + previous}
+        # Aether must come from the original Apple candidate.
+        contents, natives = self.aether_contents(self.aether_graph, {"libtruehd": "absent"}, self.tag)
+        stale = {**json.loads(contents["aether-resolved.json"]), "ref": "refs/tags/" + wrong_ref}
         with tempfile.TemporaryDirectory() as temporary:
             for key, raw in natives.items():
                 (Path(temporary) / f"native-{key}.json").write_bytes(raw)
@@ -956,7 +1090,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
                                              self.pointer, self.tag, self.source, Path(temporary))
 
     def test_update_playback_and_recovery_gates_cannot_be_skipped(self):
-        for lane, gate in (("apple", "Verify protected Beta 1 artifact-only dispatch"),
+        for lane, gate in (("apple", self.dispatch_step),
                            ("apple", "Verify protected Apple legacy archive recovery"),
                            ("apple", MODULE.BETA15_APPLE_UPDATE), ("apple", MODULE.BETA15_APPLE_TRAILER),
                            ("apple", MODULE.BETA15_APPLE_SHORT_HISTORY), ("apple", MODULE.BETA12_LIVE_ABI),
@@ -975,7 +1109,10 @@ class NativeBeta058Contract(NativeBeta12Contract):
 
     def test_hosted_jni_roster_is_per_tag(self):
         classes, subset, executed, real = MODULE.jni_tables(self.tag)
-        self.assertEqual((len(classes), executed, real), (11, 116, 61))
+        self.assertEqual((len(classes), executed, real), (11, *self.jni_totals))
+        mutations = 21 if self.tag == "v0.5.8-beta.2" else 18
+        self.assertEqual(classes[MODULE.MUTATION_JNI_CLASS], mutations)
+        self.assertEqual(subset[MODULE.MUTATION_JNI_CLASS], mutations)
         self.assertEqual(classes["com.vortx.android.sync.HouseholdOnlyBackupReconcileJniTest"], 6)
         self.assertEqual(classes["com.vortx.android.sync.AppleShapedBackupReconcileJniTest"], 3)
         self.assertEqual(subset["com.vortx.android.sync.NativeAccountSyncTest"], 13)
@@ -984,30 +1121,48 @@ class NativeBeta058Contract(NativeBeta12Contract):
             self.assertEqual((len(old_classes), old_executed, old_real), (9, 107, 52))
 
     def test_hosted_jni_roster_matches_the_release_host_script(self):
-        # The hosted gate's own expected roster is the source of truth for the checker table.
-        root = Path(__file__).resolve().parents[2]
-        script = (root / "scripts/test-android-native-sync-host.sh").read_text()
+        # Compare each tag with its own launchers and Kotlin declarations, including frozen Beta 1.
+        def source(path):
+            if self.frozen_source:
+                return frozen_file(self, self.candidate, self.frozen_source, path)
+            return (ROOT / path).read_text()
+        script = source("scripts/test-android-native-sync-host.sh")
         body = script.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         scope = {}
         exec(compile(re.sub(r"^assert (os\.environ|pathlib\.Path\(os\.environ).*$", "", body.split(
             "assert all(names <= expected", 1)[0], flags=re.M), "native-sync-host", "exec"), scope)
         classes, subset, _, _ = MODULE.jni_tables(self.tag)
+        gradle = source("android/native-sync-hosted.init.gradle")
+        counts = re.findall(r'^ +"(com[.]vortx[.]android[.][^"]+)": ([0-9]+)L,', gradle, re.M)
+        self.assertEqual(len(counts), len(classes))
+        self.assertEqual({name: int(count) for name, count in counts}, classes)
+        kotlin = source("android/app/src/test/kotlin/com/vortx/android/engine/NativeRepositoryMutationJniTest.kt")
+        methods = re.findall(r'@Test\s+fun\s+`([^`]+)`\(', kotlin)
+        self.assertCountEqual(methods, scope["expected"][MODULE.MUTATION_JNI_CLASS])
+        self.assertCountEqual(methods, scope["jni_required"][MODULE.MUTATION_JNI_CLASS])
+        additions = MODULE.BETA058_2_MUTATION_CASES
+        self.assertEqual(set(methods) & additions, additions if self.tag == "v0.5.8-beta.2" else set())
         self.assertEqual({name: len(cases) for name, cases in scope["expected"].items()}, classes)
         self.assertEqual({name: len(scope["jni_required"].get(name, ())) for name in classes},
                          {name: subset.get(name, 0) for name in classes})
 
     @staticmethod
-    def jni_contents(tag, source, classes, subset, engine):
+    def jni_contents(tag, source, classes, subset, engine, toolchain=None):
+        if toolchain is None:
+            toolchain = "nightly-2026-12-13" if tag == "v0.5.8-beta.2" else "nightly-2026-07-19"
         contents, names, hashes = {}, {}, {}
         for class_name, count in classes.items():
-            cases = "".join(f'<testcase name="case {index}" classname="{class_name}" time="0"/>' for index in range(count))
+            case_names = [f"case {index}" for index in range(count)]
+            if tag == "v0.5.8-beta.2" and class_name == MODULE.MUTATION_JNI_CLASS and count == 21:
+                case_names[18:] = sorted(MODULE.BETA058_2_MUTATION_CASES)
+            cases = "".join(f'<testcase name="{name}" classname="{class_name}" time="0"/>' for name in case_names)
             raw = (f'<?xml version="1.0" encoding="UTF-8"?><testsuite name="{class_name}" tests="{count}" '
                    f'skipped="0" failures="0" errors="0">{cases}</testsuite>').encode()
             contents[f"test-results/testPlayDebugUnitTest/TEST-{class_name}.xml"] = raw
             hashes[f"TEST-{class_name}.xml"] = hashlib.sha256(raw).hexdigest()
-            names[class_name] = [f"case {index}" for index in range(subset.get(class_name, 0))]
+            names[class_name] = case_names[:subset.get(class_name, 0)]
         host = {"schema": 1, "appSource": source, "engineSource": engine, "features": "jni,server,resource-host",
-                "toolchain": "nightly-2026-07-19", "hostTarget": "x86_64-unknown-linux-gnu",
+                "toolchain": toolchain, "hostTarget": "x86_64-unknown-linux-gnu",
                 "librarySha256": "1" * 64, "sourceInputsSha256": "2" * 64}
         accepted = {**host, "postRuntimeLibrarySha256": "1" * 64, "postRuntimeSourceInputsSha256": "2" * 64,
                     "testClasses": dict(classes), "executed": sum(classes.values()),
@@ -1017,11 +1172,43 @@ class NativeBeta058Contract(NativeBeta12Contract):
         contents["reports/native-sync-host/host-jni-accepted.json"] = json.dumps(accepted).encode()
         return contents
 
+    def test_junit_rejects_structural_and_encoding_ambiguity(self):
+        case = b'<testcase classname="A" name="one"/>'
+        raw = (b'<testsuite name="A" tests="1" failures="0" errors="0" skipped="0">' + case +
+               b'<system-out><![CDATA[<error/>]]></system-out></testsuite>')
+        self.assertEqual(MODULE.junit_cases(raw, "A", 1), {"one"})
+        for invalid in (raw[:-1], raw + raw, raw + b"\0", raw + b"\xff", raw.decode().encode("utf-16"),
+                        b'<?xml version="1.0" encoding="ISO-8859-1"?>' + raw,
+                        b'<!DOCTYPE testsuite [<!ENTITY value "x">]>' + raw,
+                        b'<!DOCTYPE testsuite SYSTEM "file:///invalid">' + raw,
+                        raw.replace(case, case + case), raw.replace(case, b"<wrap>" + case + b"</wrap>"),
+                        raw.replace(case, b"<wrap>" * 33 + case + b"</wrap>" * 33),
+                        raw.replace(case, case.replace(b'classname="A"', b'classname="B"')),
+                        raw.replace(case, case.replace(b'/>', b' status="skipped"/>')),
+                        raw.replace(b'tests="1"', b'tests="1" disabled="1"'),
+                        raw.replace(b'tests="1"', b'tests="1" tests="1"'),
+                        raw.replace(case, case + b'<x:failure xmlns:x="urn:invalid"/>'), raw.replace(case, case + b"<xml:failure/>"),
+                        raw + b" " * (4 * 1024**2)):
+            with self.subTest(length=len(invalid)), self.assertRaises(ValueError):
+                MODULE.junit_cases(invalid, "A", 1)
+        for flag in (b"error", b"failure", b"skipped", b"disabled"):
+            nested = case.replace(b"/>", b"><details><" + flag + b"/></details></testcase>")
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                MODULE.junit_cases(raw.replace(case, nested), "A", 1)
+
+    def test_junit_requires_original_bytes_even_when_case_names_match(self):
+        classes, subset, _, _ = MODULE.jni_tables(self.tag)
+        contents = self.jni_contents(self.tag, self.source, classes, subset, self.engine)
+        path = next(name for name in contents if name.endswith(".xml"))
+        contents[path] += b"\n"
+        with self.assertRaisesRegex(ValueError, "original JUnit bytes"):
+            MODULE.protected_android_gate(contents, self.tag, self.source)
+
     def test_android_gate_requires_the_eleven_class_roster_on_the_new_engine(self):
         classes, subset, executed, real = MODULE.jni_tables(self.tag)
         contents = self.jni_contents(self.tag, self.source, classes, subset, self.engine)
         proof = MODULE.protected_android_gate(contents, self.tag, self.source)
-        self.assertEqual((proof["executed"], proof["realJniCases"], len(proof["junitXmlSha256"])), (116, 61, 11))
+        self.assertEqual((proof["executed"], proof["realJniCases"], len(proof["junitXmlSha256"])), (*self.jni_totals, 11))
         old_classes, old_subset, _, _ = MODULE.jni_tables(NativeBeta15Contract.tag)
         previous = MODULE.NATIVE_BETA7_ENGINE
         for label, changed, tag, message in (
@@ -1029,11 +1216,11 @@ class NativeBeta058Contract(NativeBeta12Contract):
                  self.tag, "exact host JNI result"),
                 ("previous engine", self.jni_contents(self.tag, self.source, classes, subset, previous),
                  self.tag, "host JNI identity"),
-                ("new roster under Beta 15", self.jni_contents(self.tag, self.source, classes, subset, previous),
+                ("new roster under Beta 15", self.jni_contents(NativeBeta15Contract.tag, self.source, classes, subset, previous),
                  NativeBeta15Contract.tag, "exact host JNI result")):
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, message):
                 MODULE.protected_android_gate(changed, tag, self.source)
-        MODULE.protected_android_gate(self.jni_contents(self.tag, self.source, old_classes, old_subset, previous),
+        MODULE.protected_android_gate(self.jni_contents(NativeBeta15Contract.tag, self.source, old_classes, old_subset, previous),
                                       NativeBeta15Contract.tag, self.source)
 
     def test_android_marker_and_evidence_names_follow_the_tag_roster(self):
@@ -1059,21 +1246,23 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 mock.patch.object(MODULE, "protected_gate_zip", side_effect=gate_zip), \
                 mock.patch.object(MODULE, "protected_android_gate", return_value={}):
             log = Path(directory) / "android.log"
-            log.write_text("\n".join([junit.format(116, 61), cas, *suites, total]) + "\n")
+            log.write_text("\n".join([junit.format(*self.jni_totals), cas, *suites, total]) + "\n")
             result = MODULE.protected_gate_proof("android", self.pointer, self.tag, self.source, 1,
                                                  {"steps": steps}, log, Path(directory))
             self.assertEqual(result["accountRegressions"]["cases"], 2 * len(MODULE.BETA058_ANDROID_SUITES))
             xml = {name for name in captured[0] if name.endswith(".xml")}
             self.assertEqual(len(xml), 11)
             self.assertIn("test-results/testPlayDebugUnitTest/TEST-com.vortx.android.sync.AppleShapedBackupReconcileJniTest.xml", xml)
-            for marker in (junit.format(107, 52), junit.format(116, 52)):
+            other = (116, 61) if self.tag == "v0.5.8-beta.2" else (119, 64)
+            for marker in (junit.format(107, 52), junit.format(116, 52), junit.format(*other),
+                           junit.format(self.jni_totals[0], other[1])):
                 log.write_text("\n".join([marker, cas, *suites, total]) + "\n")
                 with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "log marker"):
                     MODULE.protected_gate_proof("android", self.pointer, self.tag, self.source, 1,
                                                 {"steps": steps}, log, Path(directory))
             # Beta 15's regression set lacks the TV exit contract, so its total cannot satisfy this tag.
             short = [row for row in suites if "PlayerTvExitContractTest" not in row]
-            log.write_text("\n".join([junit.format(116, 61), cas, *short,
+            log.write_text("\n".join([junit.format(*self.jni_totals), cas, *short,
                                       total.replace(f"{2 * len(suites)} cases", f"{2 * len(short)} cases")]) + "\n")
             with self.assertRaisesRegex(ValueError, "log marker"):
                 MODULE.protected_gate_proof("android", self.pointer, self.tag, self.source, 1,
@@ -1085,24 +1274,22 @@ class NativeBeta058Contract(NativeBeta12Contract):
         verifier = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(verifier)
         reviewed = verifier.PACKAGES_BY_REF["refs/tags/" + self.candidate]
-        self.assertIs(reviewed, verifier.AETHER_7_53_GRAPH)
+        self.assertIs(reviewed, verifier.AETHER_7_82 if self.tag == MODULE.NATIVE_058_BETA2_TAG else verifier.AETHER_7_53_GRAPH)
         for previous in self.prior:
-            self.assertIs(verifier.PACKAGES_BY_REF["refs/tags/" + previous], verifier.AETHER_7_53_GRAPH)
+            expected = verifier.AETHER_7_82 if previous in self.alternates else verifier.AETHER_7_53_GRAPH
+            self.assertIs(verifier.PACKAGES_BY_REF["refs/tags/" + previous], expected)
         as_receipt = {key: {"version": version, "revision": revision, "location": url}
-                      for key, (_, url, version, revision) in reviewed.items() if revision is not None}
-        self.assertEqual(as_receipt, MODULE.BETA058_AETHER_PACKAGES)
-        # LibTrueHD is listed with no version or commit: reviewed absent, so the verifier records it absent.
-        absent = {key for key, (_, _, version, revision) in reviewed.items() if version is None and revision is None}
-        self.assertEqual(absent, set(verifier.TRAIT_GATED))
-        self.assertEqual(MODULE.aether_resolutions(self.tag),
-                         ((MODULE.BETA058_AETHER_PACKAGES, {key: "absent" for key in absent}),))
+                      for key, (_, url, version, revision) in reviewed.items() if key not in verifier.TRAIT_GATED}
+        self.assertEqual(as_receipt, self.aether_graph)
+        self.assertEqual(set(verifier.TRAIT_GATED), {"libtruehd"})
+        self.assertEqual(MODULE.aether_resolutions(self.tag), ((as_receipt, {"libtruehd": "absent"}),))
         env = {"BUILD_SOURCE_SHA": self.source, "GITHUB_SHA": self.source, "GITHUB_REF": "refs/tags/" + self.candidate,
                "GITHUB_RUN_ID": "5", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
                "GITHUB_REPOSITORY": "VortXTV/VortX"}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(verifier, "run", return_value=self.source):
             self.assertEqual(verifier.identity()["ref"], "refs/tags/" + self.candidate)
             self.assertEqual(verifier.release_build_mode(), "protected")
-            for ref in (self.tag, self.tag + "-candidate.4", "v0.5.8-beta.2-candidate.1"):
+            for ref in (self.tag, self.unreviewed, "v0.5.8-beta.3-candidate.1"):
                 with self.subTest(ref=ref), mock.patch.dict(os.environ, {"GITHUB_REF": "refs/tags/" + ref}):
                     with self.assertRaisesRegex(ValueError, "exact candidate"):
                         verifier.identity()
@@ -1111,7 +1298,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
 
     def aether_contents(self, packages, trait_gated, tag):
         identity = {"schemaVersion": 1, "sourceCommit": self.source, "workflowCommit": self.source,
-                    "ref": "refs/tags/" + MODULE.build_tag(tag), "runId": 5, "attempt": 1}
+                    "ref": "refs/tags/" + MODULE.build_tag(tag, "apple"), "runId": 5, "attempt": 1}
         resolution = {**identity, "packageResolvedSha256": "1" * 64, "packages": packages}
         if trait_gated is not None:
             resolution["traitGatedPackages"] = trait_gated
@@ -1143,8 +1330,8 @@ class NativeBeta058Contract(NativeBeta12Contract):
             return MODULE.protected_aether_gate(contents, self.pointer, tag, self.source, handoff)
 
     def test_aether_sidecar_binds_every_original_native_receipt(self):
-        # Beta 1's own receipt shape (the whole 7.53.0 graph, LibTrueHD absent) replaces the frozen one here.
-        graph, absent = MODULE.BETA058_AETHER_PACKAGES, {"libtruehd": "absent"}
+        # The hosted receipts bind the four linked packages and require LibTrueHD absent.
+        graph, absent = self.aether_graph, {"libtruehd": "absent"}
         proof = self.check_aether(graph, absent)
         self.assertEqual(set(proof["apps"]), set(MODULE.BETA12_AETHER_APPS))
         contents, natives = self.aether_contents(graph, absent, self.tag)
@@ -1156,17 +1343,23 @@ class NativeBeta058Contract(NativeBeta12Contract):
             MODULE.protected_aether_gate({**contents, "aether-tvos-lite.json": MODULE.canonical(changed)},
                                          self.pointer, self.tag, self.source, Path(temporary))
 
-    def test_aether_admits_only_the_full_7_53_0_graph_receipt(self):
-        graph = MODULE.BETA058_AETHER_PACKAGES
+    def test_aether_admits_only_the_reviewed_graph_receipt(self):
+        graph = self.aether_graph
         absent = {"libtruehd": "absent"}
         proof = self.check_aether(graph, absent)
         self.assertEqual((proof["packages"], proof["traitGatedPackages"]), (graph, absent))
         self.assertEqual(set(proof["apps"]), set(MODULE.BETA12_AETHER_APPS))
         self.assertEqual(set(graph), {"aetherengine", "ffmpegbuild", "libdovi", "smbclient"})
         frozen = MODULE.BETA12_AETHER_PACKAGES
-        self.assertEqual({key: graph[key] for key in frozen}, frozen)
         location = "https://github.com/superuser404notfound/"
-        truehd = {"version": "3.1.0", "revision": "73bee84d7ac7b8619db570e36490b92761fe91a6", "location": location + "LibTrueHD"}
+        beta2 = self.tag == MODULE.NATIVE_058_BETA2_TAG
+        if beta2:
+            self.assertEqual({key: pin["version"] for key, pin in graph.items()},
+                             {"aetherengine": "7.82.0", "ffmpegbuild": "4.1.3", "libdovi": "2.2.0", "smbclient": "0.3.1"})
+            truehd = {"version": "3.2.1", "revision": "75d2090039f09a52ac7bcc81e78fb2dafb1371af", "location": location + "LibTrueHD"}
+        else:
+            self.assertEqual({key: graph[key] for key in frozen}, frozen)
+            truehd = {"version": "3.1.0", "revision": "73bee84d7ac7b8619db570e36490b92761fe91a6", "location": location + "LibTrueHD"}
 
         def changed(key, **fields):
             return {**graph, key: {**graph[key], **fields}}
@@ -1182,7 +1375,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 ("graph recorded pinned without a pin", graph, {"libtruehd": "pinned"}),
                 ("LibTrueHD pin recorded absent", {**graph, "libtruehd": truehd}, absent),
                 ("unknown trait state", graph, {"libtruehd": "skipped"}),
-                ("drifted FFmpegBuild patch", changed("ffmpegbuild", version="3.11.2", revision="d" * 40), absent),
+                ("drifted FFmpegBuild patch", changed("ffmpegbuild", version="4.1.4" if beta2 else "3.11.2", revision="d" * 40), absent),
                 ("next FFmpegBuild minor", changed("ffmpegbuild", version="3.12.0",
                                                    revision="4eba12172680a357542368e36afce1b42d4c47bf"), absent),
                 ("FFmpegBuild from another owner", changed("ffmpegbuild", location="https://github.com/someone-else/FFmpegBuild"),
@@ -1192,14 +1385,14 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 ("missing FFmpegBuild", missing("ffmpegbuild"), absent),
                 ("missing SMBClient", missing("smbclient"), absent),
                 ("missing LibDovi", missing("libdovi"), absent),
-                ("next AetherEngine patch", changed("aetherengine", version="7.53.1",
+                ("next AetherEngine patch", changed("aetherengine", version="7.82.1" if beta2 else "7.53.1",
                                                     revision="0839aeee18dd0818c5c307a3c5ecba8ea3161b22"), absent),
-                ("next LibDovi minor", changed("libdovi", version="2.2.0",
+                ("next LibDovi minor", changed("libdovi", version="2.3.0" if beta2 else "2.2.0",
                                                revision="caff700968700467c089a3f38c8b4180620518b5"), absent),
                 ("an extra package", {**graph, "unrelated": graph["smbclient"]}, absent)):
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, "resolution source or pins"):
                 self.check_aether(packages, trait_gated)
-        for other in (*self.prior, self.tag + "-candidate.4"):
+        for other in self.rejected_apple_refs():
             wrong_ref, natives = self.aether_contents(graph, absent, self.tag)
             wrong_ref["aether-resolved.json"] = MODULE.canonical(
                 {**json.loads(wrong_ref["aether-resolved.json"]), "ref": "refs/tags/" + other})
@@ -1222,6 +1415,308 @@ class NativeBeta058Contract(NativeBeta12Contract):
         with mock.patch.object(MODULE, "aether_resolutions", return_value=((frozen, None), (dict(frozen), None))):
             with self.assertRaisesRegex(ValueError, "resolution source or pins"):
                 self.check_aether(frozen, None)
+
+
+class NativeBeta058Beta2Contract(NativeBeta058Contract):
+    """Build 306 uses the original Apple job on candidate 4 and Android job on candidate 6."""
+
+    tag = "v0.5.8-beta.2"
+    dispatch_step = "Verify protected Beta 2 artifact-only dispatch"
+    candidate = "v0.5.8-beta.2-candidate.6"
+    apple_candidate = "v0.5.8-beta.2-candidate.4"
+    alternates = ("v0.5.8-beta.2-candidate.2", "v0.5.8-beta.2-candidate.3",
+                  "v0.5.8-beta.2-candidate.4", "v0.5.8-beta.2-candidate.5")
+    unreviewed = "v0.5.8-beta.2-candidate.7"
+
+    @property
+    def aether_graph(self):
+        return MODULE.BETA058_2_AETHER_PACKAGES
+
+    def test_compose_resolution_is_identical_before_tests_and_release(self):
+        step = "Prepare verified Kotlin Compose plugin for Android CI"
+        for filename in ("android-release.yml", "release-packaging-validation.yml"):
+            with self.subTest(workflow=filename):
+                workflow = (ROOT / ".github/workflows" / filename).read_text()
+                marker = "      - name: " + step + "\n"
+                self.assertEqual(workflow.count(marker), 1)
+                before, after = workflow.split(marker)
+                self.assertIn("uses: gradle/actions/setup-gradle@", before)
+                self.assertNotIn("./gradlew ", before)
+                self.assertNotIn("scripts/test-android-native-sync-host.sh", before)
+                self.assertTrue(after.startswith("        run: bash scripts/prepare-android-compose-ci.sh\n\n"))
+        required, _ = MODULE.job_contract("android", self.tag)
+        self.assertIn(step, required)
+        self.assertNotIn(step, MODULE.job_contract("android", NativeBeta058Contract.tag)[0])
+
+    def test_compose_preparation_rejects_bad_bytes_and_unavailable_markers(self):
+        script = ROOT / "scripts/prepare-android-compose-ci.sh"
+        for failure in ("tamper", "missing"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
+                sandbox = Path(temp)
+                curl = sandbox / "curl"
+                curl.write_text("""#!/bin/bash
+set -eu
+echo "$@" >> "$RUNNER_TEMP/attempts"
+if [[ "$FAILURE" == missing ]]; then exit 22; fi
+while [[ "$1" != -o ]]; do shift; done
+printf 'invalid marker' > "$2"
+""")
+                curl.chmod(0o700)
+                env = {"GITHUB_ACTIONS": "true", "RUNNER_TEMP": temp, "GRADLE_USER_HOME": temp,
+                       "PATH": temp + os.pathsep + os.environ["PATH"], "FAILURE": failure}
+                result = subprocess.run(["bash", str(script)], cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((sandbox / "init.d").exists())
+                attempts = (sandbox / "attempts").read_text().splitlines()
+                self.assertIn("https://maven-central.storage-download.googleapis.com/maven2/", attempts[0])
+                self.assertEqual(len(attempts), 2 if failure == "missing" else 1)
+                if failure == "missing":
+                    self.assertIn("https://repo.maven.apache.org/maven2/", attempts[1])
+
+    def test_ci_mirrors_both_plugin_and_project_transitive_resolution(self):
+        prepare = (ROOT / "scripts/prepare-android-compose-ci.sh").read_text()
+        init = prepare.split("<<'GRADLE'\n", 1)[1].split("\nGRADLE", 1)[0]
+        self.assertIn("[settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories]", init)
+        self.assertLess(init.index("repos.google()"), init.index("repos.maven {"))
+        self.assertIn('url = "https://maven-central.storage-download.googleapis.com/maven2/"', init)
+        self.assertIn('includeVersion("org.jetbrains.kotlin", "compose-compiler-gradle-plugin", "2.5.0")', init)
+
+    def test_android_release_builds_both_editions_with_one_compiler_at_a_time(self):
+        # Full and Play both compile the TV UI. Parallel release compilers exhausted the runner heap.
+        for filename, step in (("android-release.yml", "Build release APKs and Play bundle"),
+                               ("release-packaging-validation.yml", "Build Full+Play release packages with the ephemeral identity")):
+            with self.subTest(workflow=filename):
+                workflow = (ROOT / ".github/workflows" / filename).read_text()
+                block = workflow.split("      - name: " + step + "\n", 1)[1].split("\n      - name:", 1)[0]
+                command = block.split("        run: ./gradlew ", 1)[1].splitlines()[0].split()
+                self.assertEqual(command, [":app:assembleFullRelease", ":app:assemblePlayRelease", ":app:bundlePlayRelease",
+                                           "--no-daemon", "--max-workers=1", "--no-parallel",
+                                           "-Pkotlin.compiler.execution.strategy=in-process", "--stacktrace"])
+
+    def test_beta_2_rejects_beta_1_pins(self):
+        absent = {"libtruehd": "absent"}
+        with self.assertRaisesRegex(ValueError, "resolution source or pins"):
+            self.check_aether(MODULE.BETA058_AETHER_PACKAGES, absent)
+        with self.assertRaisesRegex(ValueError, "resolution source or pins"):
+            self.check_aether(self.aether_graph, absent, NativeBeta058Contract.tag)
+
+    prior = {**NativeBeta058Contract.prior,
+             NativeBeta058Contract.candidate: NativeBeta058Contract.frozen_source,
+             "v0.5.8-beta.2-candidate.1": "44375796520459fee7cdf55e4715fa81d0177f0a",
+             "v0.5.8-beta.2-candidate.2": "808fb9722360c5cbb9afd08b5a0a89b4e3be53c8",
+             "v0.5.8-beta.2-candidate.3": "c249b71e3f96576c4b6551bd671bee24ae3ae55b",
+             "v0.5.8-beta.2-candidate.4": "5c9ea91bef90d1d081b694aa777f54bc7543a5c1",
+             "v0.5.8-beta.2-candidate.5": "b537769078f6d94debcfd02d6deed6b1bcb9823d"}
+    frozen_source = None
+    build = "306"
+    engine = "e398eb352b9396ae02e86557a9edd191d51065e9"
+    jni_totals = (119, 64)
+    preflight_mode = "beta058-2-candidate-preflight"
+    rejected_candidates = ("1", "2", "3", "4", "5", "7", "9")
+
+    def test_protected_regressions_require_both_engine_capabilities_after_digest_from_candidate_3(self):
+        workflow = (ROOT / ".github/workflows/android-release.yml").read_text()
+        step = workflow.split("      - name: " + MODULE.BETA14_ANDROID_REGRESSIONS + "\n", 1)[1].split("\n      - name:", 1)[0]
+        setup = step[step.index("          suites=("):step.index("          ./gradlew ")]
+        # Exercise the actual release shell through selection of the Gradle filters. The
+        # fixture only supplies bytes for the pre-test digest check, never a JNI result.
+        probe = textwrap.dedent(setup) + r"""
+[[ " ${filters[*]} " == *" --tests com.vortx.android.engine.NativeDurableWatchReceiptJniTest "* ]]
+python3 -c 'import os; print(*(os.environ.get(k, "absent") for k in ("VORTX_JNI_SYNC", "VORTX_EXPECT_ARCHIVE_REPLAY", "VORTX_EXPECT_EDITION_RESUME")))'
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            library = Path(temp) / "fixture"
+            library.write_bytes(b"host digest fixture")
+            env = {"PATH": os.environ["PATH"], "VORTX_JNI_LIBRARY": str(library),
+                   "VORTX_JNI_EXPECTED_SHA256": hashlib.sha256(library.read_bytes()).hexdigest()}
+            for ref, expected in ((self.candidate, "1 1 1"), ("v0.5.8-beta.2-candidate.5", "1 1 1"),
+                                  ("v0.5.8-beta.2-candidate.4", "1 1 1"),
+                                  ("v0.5.8-beta.2-candidate.3", "1 1 1"),
+                                  ("v0.5.8-beta.2-candidate.2", "1 absent absent"),
+                                  ("v0.5.8-beta.2-candidate.1", "1 absent absent"),
+                                  (NativeBeta058Contract.candidate, "1 absent absent")):
+                env["GITHUB_REF"] = "refs/tags/" + ref
+                with self.subTest(ref=ref):
+                    result = subprocess.run(["bash", "-euc", probe], cwd=temp, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+            for ref in ("v0.5.8-beta.2-candidate.3", "v0.5.8-beta.2-candidate.4",
+                        "v0.5.8-beta.2-candidate.5", self.candidate):
+                env.update(GITHUB_REF="refs/tags/" + ref, VORTX_JNI_EXPECTED_SHA256="0" * 64)
+                with self.subTest(bad_digest=ref):
+                    self.assertNotEqual(subprocess.run(["bash", "-euc", probe], cwd=temp, env=env,
+                                                       capture_output=True).returncode, 0)
+
+    def test_beta_1_and_2_reject_exchanged_jni_rosters_even_with_the_correct_engine(self):
+        for current, other in ((self, NativeBeta058Contract), (NativeBeta058Contract, self)):
+            classes, subset, _, _ = MODULE.jni_tables(other.tag)
+            evidence = self.jni_contents(current.tag, self.source, classes, subset, current.engine)
+            with self.subTest(tag=current.tag), self.assertRaisesRegex(ValueError, "exact host JNI result"):
+                MODULE.protected_android_gate(evidence, current.tag, self.source)
+
+    def test_beta_2_rejects_replaced_mutation_even_when_counts_and_xml_hashes_match(self):
+        classes, subset, _, _ = MODULE.jni_tables(self.tag)
+        xml = f"TEST-{MODULE.MUTATION_JNI_CLASS}.xml"
+        report = "reports/native-sync-host/host-jni-accepted.json"
+        for method in MODULE.BETA058_2_MUTATION_CASES:
+            evidence = self.jni_contents(self.tag, self.source, classes, subset, self.engine)
+            location = "test-results/testPlayDebugUnitTest/" + xml
+            evidence[location] = evidence[location].replace(method.encode(), b"replacement")
+            accepted = json.loads(evidence[report].replace(method.encode(), b"replacement"))
+            accepted["junitXmlSha256"][xml] = hashlib.sha256(evidence[location]).hexdigest()
+            evidence[report] = json.dumps(accepted).encode()
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "Beta 2 mutation cases missing"):
+                MODULE.protected_android_gate(evidence, self.tag, self.source)
+
+    def test_beta_1_and_2_reject_exchanged_native_pins_and_host_compilers(self):
+        self.assertEqual(MODULE.NATIVE_058_BETA2_ENGINE, self.engine)
+        for current, other, wrong_toolchain in (
+                (self, NativeBeta058Contract, "nightly-2026-07-19"),
+                (NativeBeta058Contract, self, "nightly-2026-12-13")):
+            classes, subset, _, _ = MODULE.jni_tables(current.tag)
+            for engine, compiler in ((other.engine, None), (current.engine, wrong_toolchain)):
+                evidence = self.jni_contents(current.tag, self.source, classes, subset, engine, compiler)
+                with self.subTest(tag=current.tag, engine=engine, compiler=compiler), self.assertRaisesRegex(
+                        ValueError, "host JNI identity"):
+                    MODULE.protected_android_gate(evidence, current.tag, self.source)
+
+    def test_beta_1_and_2_require_their_own_dispatch_and_preflight(self):
+        for current, other in ((self, NativeBeta058Contract), (NativeBeta058Contract, self)):
+            required, _ = MODULE.job_contract("apple", current.tag)
+            self.assertIn(current.dispatch_step, required)
+            self.assertNotIn(other.dispatch_step, required)
+            self.assertNotEqual(MODULE.build_tag(current.tag), other.candidate)
+            self.assertNotEqual(MODULE.candidate_receipt({"tag": current.tag})["mode"], other.preflight_mode)
+
+
+class Build306Originals(unittest.TestCase):
+    tag = "v0.5.8-beta.2"
+
+    def test_only_the_two_original_builds_can_be_paired(self):
+        for lane, (suffix, commit, run, job) in {
+                "apple": ("4", "5c9ea91bef90d1d081b694aa777f54bc7543a5c1", 49422154529, 152125103275),
+                "android": ("6", "1acd7d7ce35ffd63c5df44ba41a426c154330db9", 49486567629, 152342632511)}.items():
+            expected = MODULE.BUILD_306[lane]
+            self.assertEqual(MODULE.build_tag(self.tag, lane), self.tag + "-candidate." + suffix)
+            self.assertEqual((expected["sourceCommit"], expected["runId"], expected["attempt"], expected["jobId"]),
+                             (commit, run, 1, job))
+            record = {key: value for key, value in expected.items() if key not in ("tagObjectSha", "sourceTree")}
+            MODULE.check_306_original(lane, record)
+            self.assertGreater(record["artifactId"], 0)
+            self.assertGreater(record["artifactSize"], 0)
+            self.assertRegex(record["artifactSha256"], r"^[0-9a-f]{64}$")
+            for key, value in record.items():
+                changed = value + 1 if isinstance(value, int) else "0" * len(value)
+                with self.subTest(lane=lane, key=key), self.assertRaisesRegex(ValueError, "original Build 306"):
+                    MODULE.check_306_original(lane, {**record, key: changed})
+
+    def test_manifest_records_the_two_actual_build_sources_and_the_separate_verification_commit(self):
+        rows = MODULE.BUILD_306
+        final = "c" * 40
+        args = MODULE.argparse.Namespace(tag=self.tag, source_commit=final, release_id=9, repo_root=ROOT, bundletool=None)
+        pointers = {lane: {k: row[k] for k in ("runId", "attempt", "artifactId")} for lane, row in rows.items()}
+        def original(lane, pointer, tag, source, names, work):
+            self.assertEqual((source, pointer), (rows[lane]["sourceCommit"], pointers[lane]))
+            proof = {"sdkHeaderSha256": "h", "sdkArchiveSha256": "l", "fullLiveAbi": {"headerSha256": "h"},
+                     "coordinatorSha256": source}
+            return Path(lane), {**pointer, "sourceCommit": source, "protectedNativeGate": proof}
+        def tools(root, source, tag, checkout):
+            self.assertFalse(checkout)
+            return {"scripts/run-protected-account-backup-abi.py": source}
+        inputs = {"inputs": [{"kind": "header", "sha256": "h"},
+                             {"kind": "engine", "sha256": "l", "slice": "macos-arm64"}]}
+        with mock.patch.object(MODULE, "source_contract", return_value=("306", {"final": final})), \
+                mock.patch.object(MODULE, "check_tag"), mock.patch.object(MODULE, "check_build_tags"), \
+                mock.patch.object(MODULE, "source_tools", side_effect=tools), \
+                mock.patch.object(MODULE, "authenticate_build", side_effect=original) as auth, \
+                mock.patch.object(MODULE, "read_json", return_value=inputs), \
+                mock.patch.object(MODULE, "inspect_apple", return_value=([], {})) as apple, \
+                mock.patch.object(MODULE, "inspect_android", return_value=([], {})) as android:
+            result, _ = MODULE.build_manifest(args, pointers, {}, None, ROOT)
+            self.assertEqual((result["sourceCommit"], result["sourceFileSha256"]), (final, {"final": final}))
+            for lane, inspection in (("apple", apple), ("android", android)):
+                build = result["builds"][lane]
+                self.assertEqual(inspection.call_args.args[3], rows[lane]["sourceCommit"])
+                for key in ("sourceCommit", "sourceTree", "tagObjectSha"):
+                    self.assertEqual(build[key], rows[lane][key])
+                self.assertEqual(build["sourceFileSha256"], tools(ROOT, rows[lane]["sourceCommit"], self.tag, False))
+            self.assertEqual(apple.call_args.args[6], result["builds"]["apple"]["sourceFileSha256"])
+            auth.reset_mock()
+            for lane in rows:
+                for key in pointers[lane]:
+                    wrong = copy.deepcopy(pointers)
+                    wrong[lane][key] += 1
+                    with self.subTest(lane=lane, key=key), self.assertRaisesRegex(ValueError, "original Build 306"):
+                        MODULE.build_manifest(args, wrong, {}, None, ROOT, candidate_only=True)
+            auth.assert_not_called()
+
+    def test_both_annotated_objects_and_their_exact_commit_targets_are_mandatory(self):
+        responses = {}
+        for original in MODULE.BUILD_306.values():
+            tag, obj = original["headBranch"], original["tagObjectSha"]
+            responses["git/ref/tags/" + tag] = {"ref": "refs/tags/" + tag, "object": {"type": "tag", "sha": obj}}
+            responses["git/tags/" + obj] = {"sha": obj, "tag": tag,
+                                            "object": {"type": "commit", "sha": original["sourceCommit"]}}
+        with mock.patch.object(MODULE, "api", side_effect=responses.__getitem__):
+            MODULE.check_build_tags(self.tag, "b" * 40)
+            for endpoint, row in responses.items():
+                for field in ("sha", "type"):
+                    with self.subTest(endpoint=endpoint, field=field), mock.patch.dict(row["object"], {field: "bad"}), \
+                            self.assertRaisesRegex(ValueError, "Build 306"):
+                        MODULE.check_build_tags(self.tag, "b" * 40)
+
+    def test_unrelated_tree_entry_or_new_mode_is_never_a_verification_only_change(self):
+        def entry(name, oid=b"1", mode=b"100644"):
+            return mode + b" blob " + oid * 40 + b"\t" + name + b"\0"
+        def tree(oid=b"1"):
+            return b"".join(entry(path, oid) for path in sorted(MODULE.BUILD_306_CI)) + product
+        product = entry(b"app/Player.swift")
+        good = tree()
+        with mock.patch.object(MODULE, "BUILD_306_PRODUCT", hashlib.sha256(product).hexdigest()):
+            self.assertEqual(set(MODULE.check_306_tree(good)), MODULE.BUILD_306_CI)
+            helper = MODULE.BUILD_306_COMPOSE + b"\0"
+            self.assertEqual(MODULE.check_306_tree(good + helper, compose=True), MODULE.check_306_tree(good))
+            for other in (b"", helper * 2, helper.replace(b"100644", b"100755"),
+                          helper.replace(b"6696", b"7696"), helper.replace(b"prepare", b"rename")):
+                with self.subTest(helper=other[:24]), self.assertRaisesRegex(ValueError, "Build 306"):
+                    MODULE.check_306_tree(good + other, compose=True)
+            with self.assertRaisesRegex(ValueError, "Build 306"):
+                MODULE.check_306_tree(good + helper)
+            for bad in (good.replace(product, entry(b"app/Player.swift", b"2")),
+                        good + entry(b"android/new.kt"), good.replace(product, b""),
+                        good.replace(b"100644", b"100755", 1), good.replace(b"100644", b"120000", 1),
+                        good.replace(b".github/", b"rogue/", 1)):
+                with self.subTest(change=bad[:40]), self.assertRaisesRegex(ValueError, "Build 306"):
+                    MODULE.check_306_tree(bad)
+
+    def test_release_must_be_directly_on_android_with_only_the_verifier_and_tests_changed(self):
+        apple, android = (MODULE.BUILD_306[name] for name in ("apple", "android"))
+        final = "c" * 40
+        revisions = {android["sourceCommit"] + "^1": MODULE.BUILD_306_INTERMEDIATE,
+                     MODULE.BUILD_306_INTERMEDIATE + "^1": apple["sourceCommit"],
+                     final + "^1": android["sourceCommit"],
+                     **{row["sourceCommit"] + "^{tree}": row["sourceTree"] for row in (apple, android)}}
+        first = {path: b"1" for path in MODULE.BUILD_306_CI}
+        second = {path: b"2" for path in first}
+        last = {**second, b"scripts/verify-ci-direct-beta.py": b"3", b"scripts/tests/test_ci_direct_beta.py": b"3"}
+        trees = {apple["sourceCommit"]: first, android["sourceCommit"]: second, final: last}
+        def git(args, **kw):
+            self.assertEqual(args[:3], ["git", "-C", str(ROOT)])
+            return revisions[args[-1]] if args[3] == "rev-parse" else args[-1]
+        with mock.patch.object(subprocess, "check_output", side_effect=git), \
+                mock.patch.object(MODULE, "check_306_tree", side_effect=lambda ref, *, compose: trees[ref]):
+            MODULE.check_306_sources(ROOT, final)
+            for ref in revisions:
+                with self.subTest(ref=ref), mock.patch.dict(revisions, {ref: "0" * 40}), \
+                        self.assertRaisesRegex(ValueError, "Build 306"):
+                    MODULE.check_306_sources(ROOT, final)
+            for tree, key, value in ((second, b".github/workflows/android-release.yml", b"1"),
+                                     (last, b".github/workflows/android-release.yml", b"4"),
+                                     (last, b"scripts/verify-ci-direct-beta.py", b"2")):
+                with self.subTest(key=key), mock.patch.dict(tree, {key: value}), \
+                        self.assertRaisesRegex(ValueError, "Build 306"):
+                    MODULE.check_306_sources(ROOT, final)
+
 
 if __name__ == "__main__":
     unittest.main()

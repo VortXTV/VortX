@@ -1,0 +1,146 @@
+package com.vortx.android.engine
+
+import com.vortx.android.debrid.DebridOwnerScope
+import com.vortx.android.debrid.DebridOwnerToken
+import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.debrid.ProviderRenewal
+import com.vortx.android.model.Episode
+import com.vortx.android.model.Playable
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.model.StreamSource
+import com.vortx.android.usenet.UsenetReleaseMemory
+import org.junit.Assert.*
+import org.junit.Test
+
+class WatchedReleaseProofTest {
+    private val installation = SourceInstallation()
+    private val row = StreamSource("video#1", "Home", "Show 1080p WEB-DL English", url = "https://media.invalid/1",
+        bingeGroup = "release", nativePlaybackToken = "live", sourceInstallation = installation,
+        videoHash = "a".repeat(16), videoSize = 600_000L)
+    private val group = StreamGroup("Home", listOf(row), "https://addon.invalid/key")
+    private val mounted = Playable(row.url!!, "Show", watchPartyVideoId = "one")
+    private fun capture(source: StreamSource = row, height: Int = 1080, audio: String? = "en") =
+        WatchedRelease.capture(source, mounted, height, audio, 2L)
+
+    @Test fun missingEvidenceCannotAuthorizeAnAutomaticReplacement() {
+        assertNull(capture(height = 0))
+        assertNull(capture(row.copy(bingeGroup = " ")))
+        assertNull(capture(row.copy(sourceInstallation = null)))
+        assertNull(capture(row.copy(nativePlaybackToken = null)))
+        assertNull(capture(row.copy(title = "Show 1080p"), audio = null))
+        assertNull(capture(row.copy(title = "Show 1080p French"), audio = "en"))
+        assertNotNull(capture())
+    }
+
+    @Test fun ambiguousOrIncompleteMetadataCannotAdvanceOrReuseTheSameTarget() {
+        val first = Episode("1", "A", 1, 1)
+        val second = Episode("2", "B", 1, 2)
+        val special = Episode("0", "Special", 0, 1)
+        val later = Episode("3", "C", 2, 1)
+        assertEquals(second, automaticSuccessor(listOf(second, first, special), "1"))
+        assertEquals(later, automaticSuccessor(listOf(later, first, second), "2"))
+        for (bad in listOf(second.copy(id = first.id), second.copy(id = " "), second.copy(episode = 3),
+            second.copy(episode = 0), second.copy(season = 2), second.copy(season = 3, episode = 1))) {
+            assertNull(automaticSuccessor(listOf(first, bad), first.id))
+        }
+        assertNull(automaticSuccessor(listOf(first, second, second.copy(id = "alias")), first.id))
+        assertNull(automaticSuccessor(listOf(first, second, first.copy(id = "alias")), first.id))
+    }
+
+    @Test fun onlyTheSameProvenFileCanRecoverAndFailuresExpireWithoutPoisoningAProvider() {
+        val proof = requireNotNull(capture())
+        val alternate = row.copy(id = "b", nativePlaybackToken = "new", url = "https://media.invalid/2")
+        val ledger = FailedReleaseRows()
+        fun choices(source: StreamSource, now: Long = 1L) =
+            proof.eligible(listOf(group.copy(streams = listOf(source))), sameEpisode = true,
+                cacheRevision = 2L, releases = UsenetReleaseMemory.Snapshot.EMPTY, failed = { ledger.contains("one", it, now) })
+        assertEquals(listOf(alternate), choices(alternate).single().streams)
+        assertTrue(choices(alternate.copy(videoSize = 5)).isEmpty())
+        assertTrue(choices(alternate.copy(videoHash = "b".repeat(16))).isEmpty())
+        assertTrue(choices(alternate.copy(videoHash = null, videoSize = null)).isEmpty())
+        assertTrue(choices(alternate.copy(fileIdx = 1)).isEmpty())
+        assertTrue(choices(alternate.copy(sourceInstallation = SourceInstallation())).isEmpty())
+        ledger.record("one", alternate, 1L)
+        assertTrue(choices(alternate).isEmpty())
+        assertFalse(ledger.contains("two", alternate, 2L))
+        assertFalse(ledger.contains("one", row, 2L))
+        assertEquals(listOf(alternate), choices(alternate, 600_000L).single().streams)
+    }
+
+    @Test fun providerRetryRequiresTheSameAcceptedTransferAndFileReceipt() {
+        val hash = "a".repeat(40)
+        val torrent = row.copy(isTorrent = true, infoHash = hash, url = null, fileIdx = 1)
+        fun receipt(fileId: Int) = ProviderRenewal(
+            DebridOwnerToken(DebridOwnerScope.SignedOutLocal, 1L), 2L, "viewer", false,
+            hash, null, 1, null, 11, DebridResolver.DebridFile(fileId, "file.mkv", "file.mkv", 600_000L))
+        val original = mounted.copy(providerRenewal = receipt(3))
+        val proof = requireNotNull(WatchedRelease.capture(torrent, original, 1080, "en", 2L))
+        assertEquals(listOf(torrent), proof.eligible(listOf(group.copy(streams = listOf(torrent))),
+            true, 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }.single().streams)
+        assertTrue(proof.permits(original.copy(url = "https://media.invalid/refreshed")))
+        assertFalse(proof.permits(original.copy(providerRenewal = receipt(4))))
+        assertFalse(proof.permits(original.copy(providerRenewal = null)))
+        assertFalse(proof.permits(original.copy(isTorrent = true)))
+        assertFalse(proof.permits(original.copy(providerAdmission = { false })))
+    }
+
+    @Test fun opaqueLinksAndCacheLabelsDoNotProveInstantTransport() {
+        assertNull(capture(row.copy(url = "opaque")))
+        val labelled = row.copy(title = "Show 1080p WEB-DL English [TB+]", isTorrent = true, infoHash = "a".repeat(40))
+        assertNull(capture(labelled))
+        assertNull(capture(labelled.copy(url = null, accountConfirmedCacheRevision = 1L)))
+        val confirmed = labelled.copy(url = null, accountConfirmedCacheRevision = 2L)
+        assertNotNull(capture(confirmed))
+    }
+
+    @Test fun subtitleContextDoesNotProveAudioAtCaptureOrAdvance() {
+        val proof = requireNotNull(capture())
+        for (tags in listOf("French audio English subtitles", "English Subs", "Subs: English", "English.cc",
+            "Englishman", "French dub with English hard-subs", "English / French", "VOSTFR English")) {
+            val mixed = row.copy(title = "Show 1080p WEB-DL $tags")
+            assertNull(tags, capture(mixed, audio = "en"))
+            assertNull(tags, capture(mixed, audio = null))
+            val alternate = mixed.copy(id = "another", nativePlaybackToken = "next", videoHash = null,
+                url = "https://media.invalid/next")
+            assertTrue(tags, proof.eligible(listOf(group.copy(streams = listOf(alternate))), false, 2L,
+                UsenetReleaseMemory.Snapshot.EMPTY) { false }.isEmpty())
+        }
+        assertNotNull(capture(row.copy(title = "Show 1080p WEB-DL English Audio")))
+    }
+
+    @Test fun hashCaseCannotDisguiseTheSameFileAsANewEpisode() {
+        val torrentHash = "e".repeat(40)
+        for (source in listOf(row, row.copy(infoHash = torrentHash, fileIdx = 3, videoHash = null,
+            url = null, isTorrent = true, accountConfirmedCacheRevision = 2L))) {
+            val proof = requireNotNull(capture(source))
+            val repeated = source.copy(id = "another", nativePlaybackToken = "next",
+                url = source.url?.let { "https://media.invalid/rotated" },
+                videoHash = source.videoHash?.uppercase(), infoHash = source.infoHash?.uppercase())
+            fun admits(item: StreamSource) = proof.eligible(listOf(group.copy(streams = listOf(item))),
+                false, 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }.isNotEmpty()
+            assertFalse(admits(repeated))
+            if (source.fileIdx != null) assertTrue(admits(repeated.copy(fileIdx = 4)))
+        }
+    }
+
+    @Test fun measuredClassSurvivesFreshPlaybackAndEachKindOfAutomaticRetry() {
+        val vm = java.io.File("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt").readText()
+        assertTrue(vm.contains("BingeQualityAdmission.decodedResolutionClass(width, height)"))
+        assertTrue(vm.contains("mount.decodedClass != measuredClass"))
+        assertEquals(4, vm.split("selection?.qualityFloor(").size - 1)
+        assertEquals(4, vm.split("inheritedAudioIntent = selection?.inheritedAudioIntent").size - 1)
+    }
+
+    @Test fun admissionBindsMeteringOwnerAndAudioAndRejectsAStaleResult() {
+        val owner = Any()
+        val access = AutomaticAccess(owner, 3L, "en", 10L, false)
+        assertTrue(access.accepts(access.copy()))
+        assertFalse(access.accepts(access.copy(profile = Any())))
+        assertFalse(access.accepts(access.copy(metered = true)))
+        assertFalse(access.accepts(access.copy(audioRevision = 4L)))
+        assertFalse(access.accepts(access.copy(language = "fr")))
+        assertFalse(access.accepts(access.copy(credentialRevision = 11L)))
+        assertFalse(access.accepts(null))
+    }
+}

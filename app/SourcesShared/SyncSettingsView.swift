@@ -365,11 +365,19 @@ struct SyncSettingsView: View {
                 syncing = false
                 authentication.finishManualSync(lease, accountID: sync.account?.id)
             case .noConflict:
-                let pushed = await sync.pushThisDevice()
+                // Waits behind an upload or receive already running for this account, so a queued
+                // push reads as waiting, not as a failure. The lease keeps the screen held meanwhile.
+                let outcome = await sync.pushThisDeviceForSyncNow()
                 guard authentication.manualSyncIsCurrent(lease, accountID: sync.account?.id) else { return }
-                syncNote = pushed || sync.backupUploadFailure != nil
-                    ? nil
-                    : "Couldn't sync your latest changes. They are still saved on this device. Try again."
+                switch outcome {
+                case .completed: syncNote = nil
+                case .pending: syncNote = "Your changes are still waiting to sync. Try again shortly."
+                case .failed:
+                    // A live upload failure has its own row; do not copy it into a stale note.
+                    syncNote = sync.backupUploadFailure != nil
+                        ? nil
+                        : "Couldn't sync your latest changes. They are still saved on this device. Try again."
+                }
                 syncing = false
                 authentication.finishManualSync(lease, accountID: sync.account?.id)
             }

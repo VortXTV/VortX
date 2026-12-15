@@ -67,11 +67,27 @@ struct PlaybackMeta: Sendable {
     let episode: Int?
 }
 
+struct CoreStreamBehaviorHints: Sendable, Equatable {
+    var videoSize: Int64? = nil
+}
+
 struct CoreStream: Sendable, Equatable {
     let id: String
-    let url: URL?
-    let requestHeaders: [String: String]?
+    var url: String?
+    var requestHeaders: [String: String]?
     let fixtureVideoID: String
+    var behaviorHints: CoreStreamBehaviorHints? = nil
+    var infoHash: String?
+    var fileIdx: Int?
+    var sources: [String]?
+    var nzbUrl: String?
+    var nzbUrls: [String]?
+    var servers: [String]?
+    var fileMustInclude: String?
+    var externalUrl: String?
+    var ytId: String?
+    var vortxProvider: String?
+    var isCommunityJavaScriptProvider: Bool { vortxProvider?.hasPrefix("jsplugin:") == true }
 }
 
 struct CoreStreamSourceGroup: Sendable {
@@ -79,6 +95,15 @@ struct CoreStreamSourceGroup: Sendable {
 }
 
 final class PreparedTorrentEngineLease: @unchecked Sendable {}
+
+// Mirrors production: only a raw torrent is gated by its head warm.
+enum PreparedTorrentAdmissionPolicy {
+    static func admitsWarm(rawTorrent: Bool, bytes: Int, elapsed: TimeInterval) -> Bool {
+        !rawTorrent || bytes > 0
+    }
+
+    static func keepWarmTailRange(totalLength: Int?, headBytes: Int) -> ClosedRange<Int>? { nil }
+}
 
 final class VortXPreparedRemuxAttachment: @unchecked Sendable {
     init(handle: VortXPreparedRemuxHandle, ownerIdentity: VortXPreparedRemuxOwnerIdentity) {}
@@ -104,6 +129,16 @@ struct PlayerEpisodeStream: Sendable {
     let preparationRequest: NextEpisodePreparationRequest
     let torrentPreparationLease: PreparedTorrentEngineLease?
     let preparedRemux: VortXPreparedRemuxAttachment?
+    // Mirrors production: a defaulted last field, so the baseline preparer's initializer still compiles.
+    var supplyingAddon: String? = nil
+    var preparedAlternatives: [CoreStreamSourceGroup] = []
+    var transport: PreparedTransport? = nil
+}
+
+enum PreparedEpisodeRewarm: Sendable {
+    case refreshed(PlayerEpisodeStream)
+    case unconfirmed(failureStatus: Int?)
+    case rejectedTorrent
 }
 
 struct DebridEpisode: Sendable {
@@ -123,6 +158,12 @@ struct EpisodeSourceOwner: @unchecked Sendable {
 
     var isCurrent: Bool { current() }
 
+    // This harness isolates transport ownership after the source policy stage.
+    func automaticGroups(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Choice?,
+                         season: Int?, episode: Int?) -> [CoreStreamSourceGroup] {
+        groups
+    }
+
     func sources(for episodeID: String) -> [StreamSource] {
         sources
     }
@@ -141,6 +182,7 @@ enum SeriesSourceSticky {
         let source: StickySource
         let audioLanguage: String?
         var resolution: Int? = nil
+        var keepsInstantSource = false
         fileprivate let revision: Int
     }
 
@@ -270,7 +312,7 @@ private final class AuxiliaryProbe: @unchecked Sendable {
         let videoID = target.key.split(separator: "|").dropFirst(2).first.map(String.init) ?? "unknown"
         let stream = CoreStream(
             id: "aux-\(kind)-\(ordinal)-\(videoID)",
-            url: URL(string: "http://fixture.test/\(videoID)/\(kind)")!,
+            url: "http://fixture.test/\(videoID)/\(kind)",
             requestHeaders: nil,
             fixtureVideoID: videoID
         )
@@ -397,20 +439,29 @@ private final class ProbeRegistry: @unchecked Sendable {
 
 private enum FixtureWorld {
     static let probes = ProbeRegistry()
-    static let resolver = ResolverGate()
+    // Hold a metadata read so cancellation and ABA races do not depend on a provider side effect.
+    static let metadata = MetadataGate()
+    static let media = MediaCalls()
+    @MainActor static var rankedInput: [CoreStream] = []
 
     static func reset(heldCalls: Set<Int>, successorStartsSettled: Bool = false) async {
         probes.reset(successorStartsSettled: successorStartsSettled)
         SeriesSourceSticky.set(addon: "source-a")
-        await resolver.reset(heldCalls: heldCalls)
+        await metadata.reset(heldCalls: heldCalls)
     }
 }
 
-private actor ResolverGate {
+private actor MediaCalls {
+    private var events: [String] = []
+    func record(_ event: String) { events.append(event) }
+    func reset() { events.removeAll() }
+    func snapshot() -> [String] { events }
+}
+
+private actor MetadataGate {
     struct Call: Sendable {
         let ordinal: Int
         let videoID: String
-        let streamID: String
     }
 
     private var calls: [Call] = []
@@ -422,14 +473,14 @@ private actor ResolverGate {
         waiters = [:]
     }
 
-    func resolve(candidate: CoreStream) async -> CoreStream {
+    func read(videoID: String) async -> Double {
         let ordinal = calls.count + 1
-        calls.append(.init(ordinal: ordinal, videoID: candidate.fixtureVideoID, streamID: candidate.id))
-        guard heldCalls.contains(ordinal) else { return candidate }
+        calls.append(.init(ordinal: ordinal, videoID: videoID))
+        guard heldCalls.contains(ordinal) else { return 0 }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             waiters[ordinal, default: []].append(continuation)
         }
-        return candidate
+        return 0
     }
 
     func release(_ ordinal: Int) {
@@ -525,10 +576,7 @@ enum AuxiliarySourcePipeline {
 @MainActor
 func warmFetchEpisodeSourceGroups(sources: [StreamSource], request: NextEpisodePreparationRequest,
                                   wantedAddon: String?) async -> [CoreStreamSourceGroup] {
-    // All candidates in this fixture arrive through the auxiliary publishers. This is intentional:
-    // clearing a successor's populated snapshots must make the successor fail, not fall back to a raw
-    // source candidate and mask the ownership regression.
-    []
+    FixtureWorld.rankedInput.isEmpty ? [] : [.init(streams: FixtureWorld.rankedInput)]
 }
 
 @MainActor
@@ -552,11 +600,13 @@ enum StreamRanking {
     static func rankedCandidates(_ groups: [CoreStreamSourceGroup], continuity: String?, binge: String?,
                                  pin: ResolvedPin?, sticky: StickySource, stickyAuthoritative: Bool,
                                  preserveChosenRelease: Bool, desiredAudioLanguage: String?,
-                                 qualityFloor: Int? = nil,
+                                 qualityFloor: Int? = nil, keepInstantSource: Bool = false, strictEpisode: Bool = false,
                                  providerPenalty: (String) -> Int, debridCachedHashes: Set<String>) -> [CoreStream] {
         groups.flatMap(\.streams)
     }
 
+    static func episodeAlternatives(_ groups: [CoreStreamSourceGroup], ranked: [CoreStream],
+                                    selected: CoreStream) -> [CoreStreamSourceGroup] { [] }
     static func continuityLanguageMismatch(_ stream: CoreStream, desired: String?) -> Bool { false }
     static func signature(_ stream: CoreStream) -> String { stream.id }
     static func isDolbyVision(_ signature: String) -> Bool { false }
@@ -566,14 +616,28 @@ enum ProviderHealth {
     static func penaltyActive(addonName: String) -> Int { 0 }
 }
 
+enum DiagnosticsLog {
+    static func log(_ category: String, _ message: String) {}
+}
+
+enum VXProbeRedaction {
+    static func identityToken(_ raw: String?) -> String { raw == nil ? "-" : "<id>" }
+}
+
+enum BingePickDiagnostics {
+    static func chosenAddonRows(_ groups: [CoreStreamSourceGroup], chosenAddon: String?, desiredAudio: String?,
+                                debridCachedHashes: Set<String>) -> String? { nil }
+    static func supplyingAddon(of stream: CoreStream, in groups: [CoreStreamSourceGroup], chosenAddon: String?) -> String? { nil }
+}
+
 @MainActor
 func iOSResolveRankedEpisodeCandidate(_ candidates: [CoreStream], episode: DebridEpisode?,
-                                      waitForLocalUsenetNode: Bool, deadline: TimeInterval,
+                                      requireInstant: Bool = false, waitForLocalUsenetNode: Bool, deadline: TimeInterval,
                                       stillCurrent: @escaping () -> Bool)
     async -> (stream: CoreStream, url: URL, ref: String?)? {
     guard let candidate = candidates.first else { return nil }
-    let resolved = await FixtureWorld.resolver.resolve(candidate: candidate)
-    return (resolved, resolved.url!, nil)
+    await FixtureWorld.media.record("playback resolver")
+    return (candidate, candidate.url.flatMap { URL(string: $0) } ?? URL(string: "https://fixture.invalid/play")!, nil)
 }
 
 enum VortXPreparedRemuxCallerPolicy {
@@ -583,7 +647,7 @@ enum VortXPreparedRemuxCallerPolicy {
     static func mode(avPlayerActive: Bool, mountIsOnDevice: Bool, rawTorrent: Bool,
                      dolbyVision: Bool, dolbyVisionRemuxEligible: Bool,
                      plainRemuxEligible: Bool) -> Mode? { nil }
-    static func transportWarmPath(preparedMode: Mode?) -> WarmPath { .none }
+    static func transportWarmPath(preparedMode: Mode?) -> WarmPath { .prefixRange }
 }
 
 enum PlayerEngineRouter {
@@ -596,17 +660,60 @@ enum AVPlayerEngineController {
                                       mode: VortXPreparedRemuxCallerPolicy.Mode?,
                                       startAtSeconds: Double,
                                       ownerIdentity: VortXPreparedRemuxOwnerIdentity)
-        async -> VortXPreparedRemuxHandle? { nil }
+        async -> VortXPreparedRemuxHandle? {
+        await FixtureWorld.media.record("remux")
+        return nil
+    }
 }
 
 enum BoundedRangeWarmup {
-    struct Result: Sendable {}
-    static func fetch(_ request: URLRequest, limit: Int) async throws -> Result { .init() }
+    struct Result: Sendable {
+        var byteCount = 0
+        var totalLength: Int? = nil
+    }
+    enum WarmupError: Error, Equatable {
+        case rangeNotHonored(statusCode: Int)
+        case transport
+    }
+    struct Receipt: Sendable {
+        struct Hop: Sendable {
+            let statusCode: Int
+            let fromHost: String
+            let toHost: String
+        }
+        var statusCode: Int? = nil
+        var hops: [Hop] = []
+        var finalURL: URL? = nil
+        var contentType: String? = nil
+        var totalLength: Int? = nil
+        var logFields: String { "-" }
+        static func mediaType(_ raw: String?) -> String? { raw }
+    }
+    struct Probe: Sendable {
+        let result: Swift.Result<Result, WarmupError>
+        let receipt: Receipt
+    }
+    // Inert: the fixture never warms a real link, so every probe proves nothing.
+    static func probe(_ request: URLRequest, limit: Int) async -> Probe {
+        await FixtureWorld.media.record("range probe")
+        return Probe(result: .failure(.transport), receipt: Receipt())
+    }
+    static func fetch(_ request: URLRequest, limit: Int,
+                      report: (@Sendable (Receipt) -> Void)? = nil) async throws -> Result {
+        await FixtureWorld.media.record("range fetch")
+        return .init()
+    }
+    static func fetch(_ request: URLRequest, range: ClosedRange<Int>,
+                      report: (@Sendable (Receipt) -> Void)? = nil) async throws -> Result {
+        await FixtureWorld.media.record("range fetch")
+        return .init()
+    }
 }
 
 func prepareWarmTorrentEngine(_ stream: CoreStream,
                               request: NextEpisodePreparationRequest) async -> PreparedTorrentEngineLease? {
-    nil
+    await FixtureWorld.media.record("torrent")
+    return nil
 }
 
 func retireWarmTorrentEngine(_ lease: PreparedTorrentEngineLease, reason: String) {}
@@ -626,10 +733,10 @@ private func fixtureContext(videos: [CoreVideo]) -> iOSNextEpisodePreparationCon
         continuity: nil,
         binge: nil,
         pin: nil,
-        cachedHashes: [],
+        cachedHashes: ["cached"],
         signedInToVortX: false,
         videos: { videos },
-        resumeOffset: { _ in 0 },
+        resumeOffset: { await FixtureWorld.metadata.read(videoID: $0.videoId) },
         isCurrent: { true }
     )
 }
@@ -685,6 +792,10 @@ private enum NextEpisodePreparationAttemptTests {
             CoreVideo(id: "E3", season: 1, episode: 3, episodeNumber: 3, thumbnail: nil)
         ]
 
+        #if !PREPARATION_OWNERSHIP_BASELINE
+        await noSpeculativeMedia(videos: videos)
+        await expiredMetadataDoesNotPublish(videos: videos)
+        #endif
         await coreHeldCancellationRace(videos: videos)
         await immediateSameKeyRearm(videos: videos)
         await abaRearm(videos: videos)
@@ -694,12 +805,96 @@ private enum NextEpisodePreparationAttemptTests {
         print("PASS  all next-episode attempt ownership checks (\(passed) assertions)")
     }
 
+    #if !PREPARATION_OWNERSHIP_BASELINE
+    private static func expiredMetadataDoesNotPublish(videos: [CoreVideo]) async {
+        await FixtureWorld.reset(heldCalls: [1], successorStartsSettled: true)
+        let (preparer, context) = makePreparerAndContext(videos: videos)
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.25
+        let attempt = NextEpisodePreparationRequest(episodeID: "E2", attemptSequence: 1,
+            deadline: deadline, nearCredits: false, protectedTorrentHash: nil)
+        let held = launch(preparer, request: attempt, context: context)
+        expect(await waitUntil({ await FixtureWorld.metadata.callsSnapshot().count == 1 }),
+               "the same owner reaches the held resume metadata read before expiry")
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        await FixtureWorld.metadata.release(1)
+        expect(await held.value == nil,
+               "late resume metadata cannot publish a pick without a cancellation or replacement")
+        let retry = await preparer.warm(request(episodeID: "E2", sequence: 2), context: context)
+        expect(retry?.meta.videoId == "E2", "an expired attempt leaves the next owner free to prepare")
+    }
+
+    private static func noSpeculativeMedia(videos: [CoreVideo]) async {
+        await FixtureWorld.reset(heldCalls: [], successorStartsSettled: true)
+        await FixtureWorld.media.reset()
+        let (preparer, context) = makePreparerAndContext(videos: videos)
+        let direct = CoreStream(id: "chosen", url: "https://fixture.invalid/item.mkv",
+                                requestHeaders: nil, fixtureVideoID: "E2")
+        let lower = CoreStream(id: "other", url: "https://fixture.invalid/lower.mkv",
+                               requestHeaders: nil, fixtureVideoID: "E2")
+        var retainedCount = 0
+        var wrongPick = 0
+        var unauthorizedRefreshes = 0
+        for step in 0..<100 {
+            SeriesSourceSticky.set(addon: "source-\(step)")
+            let attempt = request(episodeID: "E2", sequence: step + 1)
+            var candidate = direct
+            switch step % 20 {
+            case 0: break
+            case 1: candidate.infoHash = "cached"
+            case 2: candidate.url = nil; candidate.infoHash = "cached"
+            case 3: candidate.url = nil; candidate.nzbUrl = "https://fixture.invalid/item.nzb"
+            case 4: candidate.nzbUrls = ["https://fixture.invalid/item.nzb"]
+            case 5: candidate.ytId = "trailer"
+            case 6: candidate.vortxProvider = "jsplugin:fixture"
+            case 7: candidate.url = "file:///unknown.mkv"
+            case 8: candidate.fileIdx = 0
+            case 9: candidate.url = "https://fixture@fixture.invalid/opaque"
+            case 10: candidate.sources = ["tracker:fixture.invalid"]
+            case 11: candidate.servers = ["fixture.invalid"]
+            case 12: candidate.externalUrl = "https://fixture.invalid/external"
+            case 13: candidate.fileMustInclude = "episode"
+            case 14: candidate.url = "magnet:?fixture"
+            case 15: candidate.url = "https://fixture.invalid/path?signature=synthetic"
+            case 16: candidate.requestHeaders = ["Authorization": "fixture"]
+            case 17: candidate.url = "https://fixture.invalid/opaque"
+            case 18: candidate.url = "https://fixture.invalid/redirect"
+            default: candidate.vortxProvider = "00000000-0000-0000-0000-000000000000"
+            }
+            FixtureWorld.rankedInput = [candidate, lower]
+            let result = await preparer.warm(attempt, context: context)
+            if let result {
+                if result.stream != candidate || result.url.absoluteString != candidate.url
+                    || (step % 20 != 0 && step % 20 < 15) { wrongPick += 1 }
+                retainedCount += 1
+                _ = await preparer.rewarm(result, request: attempt, context: context)
+            }
+            let old = PlayerEpisodeStream(stream: candidate, url: URL(string: direct.url!)!,
+                meta: PlaybackMeta(libraryId: "fixture-series", videoId: "E2", type: "series",
+                    name: "Fixture", poster: nil, season: 1, episode: 2),
+                title: "E2", resume: 0, debridRef: "already-owned", engineAddonBase: nil,
+                preparationRequest: attempt, torrentPreparationLease: nil, preparedRemux: nil)
+            if case .refreshed = await preparer.rewarm(old, request: attempt, context: context) {
+                unauthorizedRefreshes += 1
+            }
+            preparer.cancel()
+        }
+        FixtureWorld.rankedInput = []
+        let calls = await FixtureWorld.media.snapshot()
+        expect(calls.isEmpty, "100 ownership changes make zero playback resolver, range, remux or torrent calls (observed \(calls.count))")
+        expect(unauthorizedRefreshes == 0, "retained provider data cannot authorize a refresh")
+        expect(retainedCount == 30 && wrongPick == 0,
+               "retain direct selection metadata only, never skip a denied winner to choose another release")
+    }
+    #endif
+
     private static func coreHeldCancellationRace(videos: [CoreVideo]) async {
         await FixtureWorld.reset(heldCalls: [1])
         let (preparer, context) = makePreparerAndContext(videos: videos)
         let old = launch(preparer, request: request(episodeID: "E2", sequence: 2, generation: 10), context: context)
-        expect(await waitUntil({ await FixtureWorld.resolver.callsSnapshot().count == 1 }),
-               "old E2 attempt 2 reaches the non-cooperative resolver")
+        expect(await waitUntil({ await FixtureWorld.metadata.callsSnapshot().count == 1 }),
+               "old E2 attempt 2 reaches the non-cooperative resume read")
         expect(await waitUntil({ FixtureWorld.probes.allProbes().count == 3 }),
                "old attempt has three production-owned auxiliary publishers")
 
@@ -707,7 +902,7 @@ private enum NextEpisodePreparationAttemptTests {
         let successor = launch(preparer, request: request(episodeID: "E2", sequence: 1, generation: 11), context: context)
         expect(await waitUntil({ FixtureWorld.probes.successorIsLoadingAndPopulated() }),
                "source-change rearm creates populated/loading successor snapshots")
-        await FixtureWorld.resolver.release(1)
+        await FixtureWorld.metadata.release(1)
         let oldResult = await old.value
         expect(oldResult == nil, "late cancelled old attempt cannot publish a stream")
         expect(!FixtureWorld.probes.successorWasCleared(),
@@ -725,17 +920,17 @@ private enum NextEpisodePreparationAttemptTests {
         await FixtureWorld.reset(heldCalls: [1, 2], successorStartsSettled: true)
         let (preparer, context) = makePreparerAndContext(videos: videos)
         let first = launch(preparer, request: request(episodeID: "E2", sequence: 1, generation: 20), context: context)
-        expect(await waitUntil({ await FixtureWorld.resolver.callsSnapshot().count == 1 }),
-               "same-key first invocation reaches resolver")
+        expect(await waitUntil({ await FixtureWorld.metadata.callsSnapshot().count == 1 }),
+               "same-key first invocation reaches the resume read")
         await MainActor.run { preparer.cancel() }
         let second = launch(preparer, request: request(episodeID: "E2", sequence: 1, generation: 21), context: context)
-        expect(await waitUntil({ await FixtureWorld.resolver.callsSnapshot().count == 2 }),
-               "same-key rearm is a distinct resolver invocation")
-        await FixtureWorld.resolver.release(1)
+        expect(await waitUntil({ await FixtureWorld.metadata.callsSnapshot().count == 2 }),
+               "same-key rearm is a distinct metadata read")
+        await FixtureWorld.metadata.release(1)
         expect(await first.value == nil, "cancelled same-key predecessor remains rejected when released")
         expect(!FixtureWorld.probes.successorWasCleared(),
                "released same-key predecessor cannot clear successor state")
-        await FixtureWorld.resolver.release(2)
+        await FixtureWorld.metadata.release(2)
         let secondResult = await second.value
         expect(secondResult?.preparationRequest.preparedRemuxGeneration == 21,
                "same-key rearm retains the replacement remux generation")
@@ -745,17 +940,17 @@ private enum NextEpisodePreparationAttemptTests {
         await FixtureWorld.reset(heldCalls: [1], successorStartsSettled: true)
         let (preparer, context) = makePreparerAndContext(videos: videos)
         let e2Old = launch(preparer, request: request(episodeID: "E2", sequence: 1), context: context)
-        expect(await waitUntil({ await FixtureWorld.resolver.callsSnapshot().count == 1 }),
-               "ABA old E2 reaches resolver")
+        expect(await waitUntil({ await FixtureWorld.metadata.callsSnapshot().count == 1 }),
+               "ABA old E2 reaches the resume read")
         let e3 = launch(preparer, request: request(episodeID: "E3", sequence: 1), context: context)
         let e3Result = await e3.value
         expect(e3Result?.meta.videoId == "E3", "E2 to other episode rearm publishes E3")
         let e2New = launch(preparer, request: request(episodeID: "E2", sequence: 1), context: context)
         let e2Result = await e2New.value
         expect(e2Result?.meta.videoId == "E2", "other episode back to E2 publishes a fresh E2")
-        expect(await FixtureWorld.resolver.callsSnapshot().count == 3,
+        expect(await FixtureWorld.metadata.callsSnapshot().count == 3,
                "E2 to other to E2 uses three distinct invocations")
-        await FixtureWorld.resolver.release(1)
+        await FixtureWorld.metadata.release(1)
         expect(await e2Old.value == nil, "the oldest ABA E2 completion remains rejected")
     }
 
@@ -763,15 +958,15 @@ private enum NextEpisodePreparationAttemptTests {
         await FixtureWorld.reset(heldCalls: [1], successorStartsSettled: true)
         let (preparer, context) = makePreparerAndContext(videos: videos)
         let old = launch(preparer, request: request(episodeID: "E2", sequence: 1, generation: 30), context: context)
-        expect(await waitUntil({ await FixtureWorld.resolver.callsSnapshot().count == 1 }),
-               "generation baseline reaches resolver")
+        expect(await waitUntil({ await FixtureWorld.metadata.callsSnapshot().count == 1 }),
+               "generation baseline reaches the resume read")
         let replacement = launch(preparer, request: request(episodeID: "E2", sequence: 1, generation: 31), context: context)
-        expect(await waitUntil({ await FixtureWorld.resolver.callsSnapshot().count == 2 }),
+        expect(await waitUntil({ await FixtureWorld.metadata.callsSnapshot().count == 2 }),
                "changed preparedRemuxGeneration does not reuse the old task")
         let result = await replacement.value
         expect(result?.preparationRequest.preparedRemuxGeneration == 31,
                "prepared stream carries the changed remux generation")
-        await FixtureWorld.resolver.release(1)
+        await FixtureWorld.metadata.release(1)
         expect(await old.value == nil, "late generation-baseline completion is rejected")
     }
 
@@ -779,17 +974,17 @@ private enum NextEpisodePreparationAttemptTests {
         await FixtureWorld.reset(heldCalls: [1, 2], successorStartsSettled: true)
         let (preparer, context) = makePreparerAndContext(videos: videos)
         let old = launch(preparer, request: request(episodeID: "E2", sequence: 1, generation: 40), context: context)
-        expect(await waitUntil({ await FixtureWorld.resolver.callsSnapshot().count == 1 }),
-               "cancel-late-old baseline reaches resolver")
+        expect(await waitUntil({ await FixtureWorld.metadata.callsSnapshot().count == 1 }),
+               "cancel-late-old baseline reaches the resume read")
         await MainActor.run { preparer.cancel() }
         let current = launch(preparer, request: request(episodeID: "E2", sequence: 1, generation: 41), context: context)
-        expect(await waitUntil({ await FixtureWorld.resolver.callsSnapshot().count == 2 }),
-               "cancel() permits the replacement task to reach resolver")
-        await FixtureWorld.resolver.release(1)
+        expect(await waitUntil({ await FixtureWorld.metadata.callsSnapshot().count == 2 }),
+               "cancel() permits the replacement task to reach the resume read")
+        await FixtureWorld.metadata.release(1)
         expect(await old.value == nil, "late old completion after cancel() is rejected")
-        // The new resolver is still held. If old completion retired the active owner, the replacement
+        // The new resume read is still held. If old completion retired the active owner, the replacement
         // would be unable to finish with its own prepared stream after the final release.
-        await FixtureWorld.resolver.release(2)
+        await FixtureWorld.metadata.release(2)
         let currentResult = await current.value
         expect(currentResult?.preparationRequest.preparedRemuxGeneration == 41,
                "late old completion cannot cancel the active replacement")

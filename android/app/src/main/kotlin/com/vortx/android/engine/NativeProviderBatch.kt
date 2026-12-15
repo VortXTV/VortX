@@ -9,6 +9,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal const val NATIVE_PROVIDER_METADATA_BUDGET_MS = 20_000L
 internal const val NATIVE_PROVIDER_STREAM_BUDGET_MS = 40_000L
@@ -19,6 +20,11 @@ internal fun nativeProviderBudgetMs(resource: VortxResourceRequest.Resource): Lo
     else NATIVE_PROVIDER_METADATA_BUDGET_MS
 internal const val NATIVE_PROVIDER_BODY_BYTES = 8_388_608L
 internal const val NATIVE_RESOURCE_RESULT_BYTES = 33_554_432L
+
+/** Only the already running metadata peer may fill an empty description. Keep a second
+ * clear of the detail screen's twelve-second watchdog, even for a late first answer. */
+internal fun episodePeerWaitMs(requestAgeMs: Long, firstAgeMs: Long): Long =
+    minOf(450L - firstAgeMs, 11_000L - requestAgeMs).coerceAtLeast(0L)
 
 /** A series progress write must carry an actual video target, never a guessed title-level fallback. */
 internal fun nativePlaybackIdentityCanRecord(context: com.vortx.android.model.PlaybackContext): Boolean =
@@ -47,7 +53,9 @@ internal class NativeProviderResultBudget(private val limit: Long = NATIVE_RESOU
                 group
             }
         }
-    })
+    }).also { admitted ->
+        if (page.rowCounts != null && admitted.groups == page.groups) admitted.rowCounts = page.rowCounts
+    }
 }
 
 /** Ten independent host calls at most: eight streams and two metadata, each queue admitted in registry order.
@@ -58,6 +66,7 @@ internal class NativeProviderResultBudget(private val limit: Long = NATIVE_RESOU
 internal suspend fun collectNativeProviderBatch(
     legs: List<NativeProviderLeg>,
     load: suspend (NativeProviderLeg) -> VortxResourceSnapshot,
+    remainingPeerMs: (() -> Long?)? = null,
     onUpdate: suspend (NativeProviderUpdate) -> Unit,
 ) = coroutineScope {
     if (legs.isEmpty()) { onUpdate(NativeProviderUpdate(emptyList(), 0, 0)); return@coroutineScope }
@@ -71,7 +80,11 @@ internal suspend fun collectNativeProviderBatch(
     // leg is considered, so admission follows registry order on any dispatcher instead of a race between
     // threads (a fast later provider used to be queried ahead of the user's earlier ones). A leg starts on
     // the caller only until its load suspends, which a native load always does.
-    val jobs = legs.mapIndexed { index, leg -> launch(start = CoroutineStart.UNDISPATCHED) {
+    // A detail-only request keeps the same two active slots, but defers its next queued start
+    // until the consumer has decided whether the last receipt is already usable.
+    if (remainingPeerMs != null) require(legs.all { it.request.resource == VortxResourceRequest.Resource.META })
+    fun start(index: Int) = launch(start = CoroutineStart.UNDISPATCHED) {
+        val leg = legs[index]
         val permits = if (leg.request.resource == VortxResourceRequest.Resource.STREAM) streams else metadata
         val result = try { Result.success(permits.withPermit { load(leg) }) }
         catch (error: CancellationException) {
@@ -83,10 +96,15 @@ internal suspend fun collectNativeProviderBatch(
         catch (error: Exception) { Result.failure(error) }
         catch (error: LinkageError) { Result.failure(error) }
         settled.send(index to result)
-    } }
+    }
+    val jobs = MutableList(if (remainingPeerMs == null) legs.size else minOf(2, legs.size), ::start)
     try {
-        repeat(legs.size) { completed ->
-            val (index, result) = settled.receive()
+        for (completed in legs.indices) {
+            val wait = remainingPeerMs?.invoke()
+            if (wait != null && (wait <= 0 || completed == jobs.size)) break
+            if (completed > 0 && wait == null && jobs.size < legs.size) jobs += start(jobs.size)
+            val (index, result) = if (wait == null) settled.receive()
+                else withTimeoutOrNull(wait) { settled.receive() } ?: break
             result.getOrNull()?.let { page -> pages[index] = budget.admit(page) }
             val resource = legs[index].request.resource
             settledByResource[resource] = (settledByResource[resource] ?: 0) + 1

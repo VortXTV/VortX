@@ -1,12 +1,16 @@
 package com.vortx.android.engine
 
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.singularity.SourceIndexServeSource
 import com.vortx.android.sources.ResolvedPin
 import com.vortx.android.sources.ProviderHealth
 import com.vortx.android.sources.SeriesSourceSticky
+import com.vortx.android.sources.SourceLimits
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.torbox.TorBoxSearchSource
 import com.vortx.android.usenet.UsenetOutcomeLookups
@@ -19,11 +23,42 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+
+// Warm only later publications of a request that already has an in-player source picker.
+// Capture preferences on Main. The assembler owns the expensive full sort on Dispatchers.Default.
+internal class PlayerSourceOrder {
+    data class Input(
+        val generation: Long, val limit: Int, val prefs: SourcePrefsSnapshot,
+        val pin: ResolvedPin?, val sticky: SeriesSourceSticky.Preference?, val unhealthy: Set<String>,
+    )
+    private class Result(val input: Input, val groups: List<StreamGroup>, val rows: List<StreamSource>)
+
+    @Volatile private var requested: Input? = null
+    @Volatile private var prepared: Result? = null
+
+    fun lookup(input: Input, groups: List<StreamGroup>): List<StreamSource>? {
+        requested = input
+        // Reference identity also rejects a revoked/filtered pool or an equal-looking earlier publication.
+        return prepared?.takeIf { it.groups === groups && it.input == input }?.rows
+    }
+
+    fun prepare(generation: Long, groups: List<StreamGroup>) {
+        prepared = null
+        val input = requested?.takeIf { it.generation == generation } ?: return
+        // Release verdicts and swarm limits may expire between assembly and display. Use live ranking there.
+        if (input.prefs.limits.active || groups.sumOf { it.streams.size } <= input.limit ||
+            groups.any { group -> group.streams.any { it.isUsenet } }) return
+        val rows = StreamRanking.rankedCandidates(groups, continuity = null, pin = input.pin, sticky = input.sticky,
+            providerPenalty = { it.trim().lowercase() in input.unhealthy }, prefs = input.prefs)
+        prepared = Result(input, groups, rows.take(input.limit))
+    }
+}
 
 data class SourceContributorSettlement(
     val requestGeneration: Long = -1L,
@@ -63,7 +98,9 @@ class SourceListModel(
     private val scope: CoroutineScope,
     private val coalesceMs: Long = COALESCE_MS,
     private val sourceSticky: SeriesSourceSticky? = null,
+    private val comparisonType: MediaType? = null,
 ) {
+    internal val playerOrder = PlayerSourceOrder()
     private val _state = MutableStateFlow(SourceListState())
 
     /// The assembled, filtered, ranked source list, ready to render. Replaced atomically per rebuild.
@@ -80,6 +117,15 @@ class SourceListModel(
     private var communityJs: CommunityJsProviderSource? = null
     private var job: Job? = null
     private var publishedSignature: Signature? = null
+    @Volatile private var comparison: VortxRankingShadow.Input? = null
+
+    internal fun comparePublishedOrder(state: SourceListState, current: () -> Boolean) {
+        val input = comparison ?: return
+        if (input.displayed !== state.groups) return
+        VortxRankingShadow.shared.compare(scope, input) {
+            comparison === input && _state.value === state && current()
+        }
+    }
 
     /// The view-owned ranking inputs the assembly needs, the Kotlin analogue of Apple's `Context` struct.
     /// [prefs] is the FROZEN [SourcePrefsSnapshot] the off-thread rank reads (never a live store); [contentId]
@@ -99,6 +145,9 @@ class SourceListModel(
         val contentId: String? = null, // canonical auxiliary target id
         val titleMatch: SourceTitleMatch.Target? = null, // the opened title, for the title-match filter (#172)
         val titleMatchThreshold: Int = 0, // SourcePreferencesStore.titleMatchThreshold; 0 = off
+        // Restrict only the automatic pick. The viewer can still choose any normally visible row.
+        val keepInstantSource: Boolean = false,
+        val automaticBinge: Boolean = false,
     )
 
     // ---- Binding + input setters ----
@@ -115,6 +164,20 @@ class SourceListModel(
         this.communityJs = communityJs
         job = scope.launch(Dispatchers.Default) {
             rebuild() // immediate first paint
+            // One expiry per active observation. A setting, title or publication change cancels the wait.
+            launch {
+                combine(context, torbox.streams) { ctx, rows -> ctx to rows }.collectLatest { (ctx, rows) ->
+                    val id = ctx.contentId ?: return@collectLatest
+                    if (!ctx.prefs.limits.hasRules("")) return@collectLatest
+                    val snapshot = torbox.snapshotFor(id)
+                    if (snapshot.streams !== rows) return@collectLatest
+                    val observed = rows.minOfOrNull { (it.measurement as? SourceMeasurement.Swarm)?.observedMs ?: Long.MAX_VALUE }
+                        ?.takeIf { it != Long.MAX_VALUE } ?: return@collectLatest
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - observed
+                    kotlinx.coroutines.delay((SourceLimits.SWARM_WINDOW_MS - elapsed).coerceAtLeast(0L))
+                    if (context.value == ctx) torbox.expireWaitingEvidence(id, ctx.requestGeneration, snapshot.epoch)
+                }
+            }
             val baseChanges = combine(
                 rawGroups,
                 mediaServerGroups,
@@ -155,7 +218,7 @@ class SourceListModel(
         // This method is called by DetailViewModel on Main. Snapshot the preferences here before the background
         // assembly starts, matching Apple's main-actor snapshot and keeping SharedPreferences out of ranking.
         val sticky = if (ctx.streamId != null && ctx.metaId.isNotEmpty()) {
-            sourceSticky?.preference(ctx.metaId) ?: ctx.sticky
+            if (ctx.automaticBinge) ctx.sticky else sourceSticky?.preference(ctx.metaId) ?: ctx.sticky
         } else {
             null
         }
@@ -201,6 +264,8 @@ class SourceListModel(
         val tb = torbox ?: return
         val sing = singularity ?: return
         val js = communityJs
+        val mode = VortxRankingShadow.shared.mode()
+        val compareOwner = if (mode != null) PlaybackOwnerEpoch.capture() else null
         val ctx = context.value
         val raw = rawGroups.value
         val media = mediaServerGroups.value
@@ -237,13 +302,20 @@ class SourceListModel(
 
         // The repository has already attached any authorized pool rows to raw. A second frontend snapshot
         // carries no repository binding authority and must never be merged into the live list.
-        val assembled = assemble(raw, torboxSnapshot.streams, emptyList(), jsSnapshot.streams, media, ctx, releases).copy(
+        var eligible: List<StreamGroup>? = null
+        val assembled = assemble(raw, torboxSnapshot.streams, emptyList(), jsSnapshot.streams, media, ctx, releases,
+            onEligible = if (compareOwner != null) { groups -> eligible = groups } else null,
+        ).copy(
             torboxEpoch = torboxSnapshot.epoch,
             singularityEpoch = singularitySnapshot.epoch,
             communityJsEpoch = jsSnapshot.epoch,
             rawGroupsHash = raw.hashCode(),
             mediaServerGroupsHash = media.hashCode(),
         )
+        comparison = if (compareOwner == null || mode == null) null else eligible?.takeIf(VortxRankingShadow::bounded)?.let {
+            VortxRankingShadow.capture(it, assembled.groups, compareOwner, mode, comparisonType, ctx.streamId)
+        }
+        playerOrder.prepare(assembled.requestGeneration, assembled.groups)
         _state.value = assembled
     }
 
@@ -259,6 +331,10 @@ class SourceListModel(
         ctx.pin?.let { "${it.scope}:${it.pin.label}:${it.pin.bingeGroup}" },
         ctx.sticky?.addon,
         ctx.sticky?.bingeGroup,
+        ctx.sticky?.resolution,
+        ctx.sticky?.watchedClass,
+        ctx.keepInstantSource,
+        ctx.automaticBinge,
         ctx.unhealthyAddons.sorted().joinToString(","),
         ctx.prefs.cacheTag,
         ctx.directLinksOnly,
@@ -320,6 +396,7 @@ class SourceListModel(
             mediaServerGroups: List<StreamGroup>,
             ctx: Context,
             releases: UsenetReleaseMemory.Snapshot = UsenetReleaseMemory.Snapshot.EMPTY,
+            onEligible: ((List<StreamGroup>) -> Unit)? = null,
         ): SourceListState {
             // Repository-authorized pool groups already travel in raw and remain visible. Contribution
             // eligibility is a separate boundary below, so displaying raw cannot recapture pooled rows.
@@ -339,6 +416,7 @@ class SourceListModel(
             )
 
             assembled = displayGroups(assembled, ctx)
+            if (!ctx.prefs.useAddonOrder) onEligible?.invoke(assembled)
 
             // Install the frozen snapshot so tiers()/resolutionOptions() (which read the installed reading) and
             // the explicit-prefs rankedGroups()/best() all rank against the SAME frozen copy, never a live
@@ -355,6 +433,8 @@ class SourceListModel(
                 providerPenalty = { addon -> addon.trim().lowercase() in ctx.unhealthyAddons },
                 prefs = ctx.prefs,
                 releases = releases,
+                keepInstantSource = ctx.keepInstantSource,
+                automaticBinge = ctx.automaticBinge,
             )
             val tiers = StreamRanking.tiers(ranked)
             val resolutionOptions = StreamRanking.resolutionOptions(ranked)

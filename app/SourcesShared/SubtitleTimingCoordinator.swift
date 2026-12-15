@@ -390,6 +390,10 @@ final class SubtitleTimingCoordinator: ObservableObject {
 
     func revealLines(earlier: Bool) { linePicker?.reveal(earlier: earlier) }
 
+    /// A remote's search of the line picker: it lists the matching lines and the remote moves only through
+    /// them. Touch and pointer keep their search in the view and pick from `listing(query:)`.
+    func searchLines(_ text: String) { linePicker?.search(text) }
+
     /// Picks line `index` of the picker. A change or a refusal closes the picker; true when playback resumes
     /// (the tool's own control made the pause).
     @discardableResult
@@ -450,7 +454,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
     private func readLines() {
         lineTicket &+= 1
         guard let picker = linePicker else { return }
-        linePicker = SubtitleLinePicker(tool: picker.tool)
+        linePicker = SubtitleLinePicker(tool: picker.tool, query: picker.query)
         lineListState = machine.state
         guard let current = mounting, let start = machine.toolStart, let read = lineReader(start.base, for: current) else {
             linePicker?.listArrived(SubtitleLineList(subtitleKey: mounting?.subtitleKey ?? "", cues: [], handSeconds: 0))

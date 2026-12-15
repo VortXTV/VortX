@@ -30,12 +30,9 @@ actor PlexProvider: MediaServerProviding {
         guard !candidates.isEmpty else { return nil }
         self.token = config.apiKey
         self.serverId = config.id
-        self.serverName = config.displayName
+        self.serverName = MediaServerResolve.label(config.displayName, token: config.apiKey) ?? "Plex"
         self.urls = candidates
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 30
-        self.session = URLSession(configuration: cfg)
+        self.session = MediaServerAuth.client
     }
 
     // MARK: Decodable shapes (only the fields we read)
@@ -51,85 +48,219 @@ actor PlexProvider: MediaServerProviding {
         let year: Int?
         let index: Int?             // episode number for an episode
         let parentIndex: Int?       // season number for an episode
+        let grandparentRatingKey: String?
+        let scalarGUID: String?
         let guid: [GuidEntry]?
-        let media: [Media]?
+        let editionTitle: String?
+        let media: [MediaDeclaration]?
         enum CodingKeys: String, CodingKey {
-            case ratingKey, title, type, year, index, parentIndex
-            case guid = "Guid", media = "Media"
+            case ratingKey, title, type, year, index, parentIndex, editionTitle
+            case grandparentRatingKey, scalarGUID = "guid", guid = "Guid", media = "Media"
         }
-        var guids: [String] { (guid ?? []).compactMap { $0.id } }
+        /// The scalar legacy guid and newer Guid array may coexist. Every
+        /// declaration in the requested namespace must agree, even on search.
+        func matches(_ expected: String, allowMissing: Bool) -> Bool {
+            let target = String(expected.prefix { $0 != ":" })
+            var found = false
+            var values = (guid ?? []).compactMap { $0.id }
+            if let scalarGUID { values.append(scalarGUID) }
+            for value in values {
+                let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                let scheme = text.prefix { $0 != ":" }
+                let namespace: String
+                switch scheme.lowercased() {
+                case "com.plexapp.agents.imdb": namespace = "imdb"
+                case "com.plexapp.agents.themoviedb": namespace = "tmdb"
+                default: namespace = scheme.lowercased()
+                }
+                guard namespace == target else { continue }
+                guard namespace + String(text.dropFirst(scheme.count)) == expected else { return false }
+                found = true
+            }
+            return found || allowMissing
+        }
     }
     private struct GuidEntry: Decodable { let id: String? }
+    /// PMS sends ids as numbers and, in some libraries, decimal strings.
+    private struct Identifier: Decodable {
+        let raw: String
+        init(from decoder: Decoder) throws {
+            let box = try decoder.singleValueContainer()
+            if let value = try? box.decode(Int64.self), value > 0 { raw = String(value); return }
+            let text = try box.decode(String.self)
+            guard let value = Int64(text), value > 0, String(value) == text else {
+                throw DecodingError.dataCorruptedError(in: box, debugDescription: "Invalid server id")
+            }
+            raw = text
+        }
+    }
+    /// A rejected split edition still establishes that its component files
+    /// must not be offered as separate full-length versions. Read claims
+    /// independently of duration, size, visibility and other optional facts.
+    private struct MediaDeclaration: Decodable {
+        let entry: MediaServerEntry<Media>
+        let parts: Set<String>
+        private enum Key: String, CodingKey { case part = "Part" }
+        private struct Claim: Decodable {
+            let ids: Set<String>
+            private enum Key: String, CodingKey { case id, key }
+            init(from decoder: Decoder) throws {
+                var claims = Set<String>()
+                if let fields = try? decoder.container(keyedBy: Key.self) {
+                    if let id = try? fields.decode(Identifier.self, forKey: .id) { claims.insert(id.raw) }
+                    if let path = try? fields.decode(String.self, forKey: .key), path.hasPrefix("/library/parts/"),
+                       let segment = path.dropFirst("/library/parts/".count).split(separator: "/").first,
+                       let id = Int64(segment), id > 0 { claims.insert(String(id)) }
+                }
+                ids = claims
+            }
+        }
+        init(from decoder: Decoder) throws {
+            entry = try MediaServerEntry<Media>(from: decoder)
+            let box = try? decoder.container(keyedBy: Key.self)
+            let claims = (try? box?.decode([Claim].self, forKey: .part)) ?? []
+            parts = Set(claims.flatMap { $0.ids })
+        }
+    }
+
     private struct Media: Decodable {
-        let videoResolution: String?
-        let container: String?
+        let id: Identifier
+        let videoResolution, container: String?
+        let width, height: Int?
+        let duration, bitrate: Int64?
         let part: [Part]?
-        enum CodingKeys: String, CodingKey { case videoResolution, container, part = "Part" }
+        enum CodingKeys: String, CodingKey {
+            case id, videoResolution, container, width, height, duration, bitrate, part = "Part"
+        }
     }
     private struct Part: Decodable {
-        let key: String?
-        let file: String?
+        let id: Identifier?
+        let key, file, container: String?
         let size: Int64?
-        let container: String?
+        let accessible, exists: Bool?
+        let stream: [Track]?
+        enum CodingKeys: String, CodingKey {
+            case id, key, file, container, size, accessible, exists, stream = "Stream"
+        }
+    }
+    private struct Track: Decodable {
+        let streamType, DOVIProfile: Int?
+        let key, colorTrc, profile: String?
     }
 
     // MARK: Lookup
 
-    func findByImdb(_ id: String, season: Int?, episode: Int?) async throws -> MediaServerHit? {
-        guard let guid = Self.plexGuid(for: id) else { return nil }
-
-        if season == nil || episode == nil {
-            let items = try await libraryAll(guid: guid)
-            guard let match = items.first(where: { $0.guids.contains(guid) && $0.media?.first?.part?.first?.key != nil }) else { return nil }
-            return hit(for: match)
-        }
-        // Series: resolve the show by guid, then its SxEy leaf.
-        let shows = try await libraryAll(guid: guid)
-        guard let show = shows.first(where: { $0.guids.contains(guid) }), let ratingKey = show.ratingKey else { return nil }
-        return try await self.episode(showRatingKey: ratingKey, season: season!, episode: episode!)
+    func findByImdb(_ id: String, season: Int?, episode: Int?) async throws -> MediaServerMatches {
+        guard let guid = Self.plexGuid(for: id) else { return .init() }
+        let items = try await libraryAll(guid: guid)
+        let matches = items.filter { $0.matches(guid, allowMissing: false) }
+        return try await resolve(matches, season: season, episode: episode)
     }
 
-    func findByTitle(_ title: String, year: Int?, season: Int?, episode: Int?) async throws -> MediaServerHit? {
+    func findByTitle(_ title: String, year: Int?, season: Int?, episode: Int?,
+                     expectedID: String?) async throws -> MediaServerMatches {
         let term = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return nil }
+        guard !term.isEmpty else { return .init() }
         let results = try await search(query: term)
-        func yearOK(_ m: Metadatum) -> Bool { year == nil || m.year == nil || m.year == year }
-
-        if season == nil || episode == nil {
-            guard let match = results.first(where: { ($0.type == "movie") && yearOK($0) && $0.media?.first?.part?.first?.key != nil }) else { return nil }
-            return hit(for: match)
+        let guid = expectedID.flatMap(Self.plexGuid)
+        let matches = results.filter { entry in
+            guard entry.type == (season == nil ? "movie" : "show"),
+                  entry.title?.caseInsensitiveCompare(term) == .orderedSame,
+                  year == nil || entry.year == year else { return false }
+            guard let guid else { return true }
+            return entry.matches(guid, allowMissing: true)
         }
-        guard let show = results.first(where: { $0.type == "show" && yearOK($0) }), let ratingKey = show.ratingKey else { return nil }
-        return try await self.episode(showRatingKey: ratingKey, season: season!, episode: episode!)
+        guard matches.count <= 1 else { return .init(omitted: true) }
+        return try await resolve(matches, season: season, episode: episode)
     }
 
-    /// Resolve the SxEy leaf inside a show and build its hit.
-    private func episode(showRatingKey: String, season: Int, episode: Int) async throws -> MediaServerHit? {
-        let leaves = try await allLeaves(showRatingKey: showRatingKey)
-        let scored = leaves.compactMap { m -> (Metadatum, Int)? in
-            let s = MediaServerResolve.episodeMatchScore(parentIndex: m.parentIndex, index: m.index, season: season, episode: episode)
-            return s > 0 ? (m, s) : nil
-        }
-        guard let best = scored.max(by: { $0.1 < $1.1 })?.0 else { return nil }
-        return hit(for: best)
+    private func resolve(_ items: [Metadatum], season: Int?, episode: Int?) async throws -> MediaServerMatches {
+        guard let season, let episode else { return hits(for: items.filter { $0.type == "movie" }) }
+        let shows = items.filter { $0.type == "show" }
+        guard shows.count == 1, let id = shows.first?.ratingKey,
+              MediaServerResolve.validID(id), !id.contains(token) else { return .init(omitted: !shows.isEmpty) }
+        let leaves = try await allLeaves(showRatingKey: id)
+        var result = hits(for: leaves.filter {
+            $0.type == "episode" && $0.parentIndex == season && $0.index == episode
+                && ($0.grandparentRatingKey == nil || $0.grandparentRatingKey == id)
+        })
+        result.matchedSeries = true
+        return result
     }
 
     // MARK: Hit assembly
 
-    private func hit(for m: Metadatum) -> MediaServerHit? {
-        guard let base = workingBase, let media = m.media?.first, let part = media.part?.first, let key = part.key,
+    private func hits(for items: [Metadatum]) -> MediaServerMatches {
+        var matches = MediaServerMatches()
+        var claims: [String: Int] = [:]
+        for item in items {
+            for declaration in item.media ?? [] {
+                for part in declaration.parts { claims[part, default: 0] += 1 }
+            }
+        }
+        for item in items {
+            guard let id = item.ratingKey, MediaServerResolve.validID(id), !id.contains(token),
+                  let versions = item.media, !versions.isEmpty else { matches.omitted = true; continue }
+            matches.record(versions.map(\.entry), itemID: id)
+            for version in versions {
+                guard let media = version.entry.value, version.parts.count == 1,
+                      let partID = version.parts.first, claims[partID] == 1 else { matches.omitted = true; continue }
+                matches.include(hit(item, id: id, media: media))
+            }
+        }
+        matches.rejectAmbiguous()
+        return matches
+    }
+
+    private func hit(_ item: Metadatum, id: String, media: Media) -> MediaServerHit? {
+        // Parts are consecutive pieces of ONE edition. The current player
+        // cannot guarantee a continuous timeline or resume across their joins.
+        guard let base = workingBase, !media.id.raw.contains(token),
+              let parts = media.part, parts.count == 1, let part = parts.first,
+              part.accessible != false, part.exists != false, (part.size ?? 1) > 0,
+              (media.duration ?? 0) >= 0, (media.bitrate ?? 0) >= 0,
+              MediaServerResolve.usableContainer(media.container),
+              MediaServerResolve.usableContainer(part.container),
+              MediaServerResolve.usableContainer(part.file.map { ($0 as NSString).pathExtension }),
+              let key = part.key, key.hasPrefix("/library/parts/"),
+              !key.contains(where: { "?#\\%".contains($0) }),
+              MediaServerResolve.usableContainer((key as NSString).pathExtension) else { return nil }
+        let components = key.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count >= 5, components.dropFirst().allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              let partNumber = Int64(components[3]), partNumber > 0, String(partNumber) == components[3],
+              part.id?.raw == String(partNumber),
               let url = streamURL(base: base, partKey: key) else { return nil }
-        let container = part.container ?? media.container
-        let resolution = Self.plexHeight(media.videoResolution)
-        let coarseType = (m.type == "episode") ? "episode" : "movie"
-        let fileName = part.file.map { ($0 as NSString).lastPathComponent }
-        return MediaServerHit(kind: kind, itemId: m.ratingKey ?? key, name: m.title ?? "Plex", type: coarseType,
-                              container: container, resolution: resolution, streamURL: url,
-                              serverId: serverId, serverName: serverName, sizeBytes: part.size, fileName: fileName)
+        let bps = media.bitrate?.multipliedReportingOverflow(by: 1_000)
+        guard bps?.overflow != true else { return nil }
+        let video = part.stream?.first { $0.streamType == 1 }
+        let range: String?
+        switch video?.colorTrc {
+        case "arib-std-b67": range = "HLG"
+        case "smpte2084": range = "PQ"
+        default: range = nil
+        }
+        let profile = video?.DOVIProfile.map { "Dolby Vision profile \($0)" } ?? video?.profile
+        let subtitles = part.stream?.filter { $0.streamType == 3 && $0.key?.isEmpty == false }.count ?? 0
+        let resolution = MediaServerResolve.resolution(media.width, media.height) ?? Self.plexHeight(media.videoResolution)
+        return MediaServerHit(kind: kind, itemId: id, name: MediaServerResolve.label(item.title, token: token) ?? "Plex",
+            type: item.type == "episode" ? "episode" : "movie",
+            container: MediaServerResolve.label(part.container ?? media.container, token: token),
+            resolution: resolution, streamURL: url, serverId: serverId, serverName: serverName,
+            sizeBytes: part.size, fileName: MediaServerResolve.label(part.file.map { ($0 as NSString).lastPathComponent }, token: token),
+            editionID: media.id.raw, editionName: MediaServerResolve.label(item.editionTitle, token: token),
+            durationMS: media.duration.flatMap { $0 > 0 ? $0 : nil }, externalSubtitleCount: subtitles,
+            formatDetails: MediaServerResolve.format(width: media.width, height: media.height,
+                range: range, profile: profile, bitrate: bps?.partialValue, subtitles: subtitles, token: token))
     }
 
     private func streamURL(base: String, partKey: String) -> URL? {
-        guard var comps = URLComponents(string: "\(base)\(partKey)") else { return nil }
+        guard partKey.hasPrefix("/"), !partKey.hasPrefix("//"), !partKey.contains(token),
+              var comps = URLComponents(string: "\(base)\(partKey)"),
+              let root = URL(string: base), let url = comps.url,
+              CommunityGatewayTransportPolicy.sameOrigin(root, url),
+              url.user == nil, url.password == nil, url.fragment == nil,
+              !(comps.queryItems ?? []).contains(where: { $0.name.lowercased() == "x-plex-token" })
+        else { return nil }
         var q = comps.queryItems ?? []
         q.append(URLQueryItem(name: "X-Plex-Token", value: token))
         comps.queryItems = q
@@ -171,12 +302,14 @@ actor PlexProvider: MediaServerProviding {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.setValue("VortX", forHTTPHeaderField: "X-Plex-Product")
             req.setValue(MediaServerStore.plexClientIdentifier, forHTTPHeaderField: "X-Plex-Client-Identifier")
+            guard !Task.isCancelled, await MediaServerCoordinator.requestAllowed() else { throw CancellationError() }
             guard let (data, response) = try? await session.data(for: req),
                   let code = (response as? HTTPURLResponse)?.statusCode else { lastError = .providerError("network"); continue }
-            if code == 401 || code == 403 { throw MediaServerError.authFailed }
+            if code == 401 { throw MediaServerError.authFailed }
+            if code == 403 { throw MediaServerError.accessDenied }
             guard (200...299).contains(code) else { lastError = .providerError("HTTP \(code)"); continue }
             workingBase = base
-            guard let decoded = try? JSONDecoder().decode(Container.self, from: data) else { return [] }
+            guard let decoded = try? JSONDecoder().decode(Container.self, from: data) else { throw MediaServerError.providerError("invalid response") }
             return decoded.mediaContainer?.metadata ?? []
         }
         throw lastError
@@ -203,8 +336,7 @@ actor PlexProvider: MediaServerProviding {
         case "1080": return 1080
         case "720":  return 720
         case "480":  return 480
-        case "sd":   return 480
-        default:     return Int(s)
+        default:     return nil
         }
     }
 }

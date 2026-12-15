@@ -26,6 +26,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 
+internal fun preparedProfileChanged(before: UserProfile?, after: UserProfile?, pickerBefore: Boolean, pickerAfter: Boolean): Boolean =
+    before?.id != after?.id || before?.isKids != after?.isKids || before?.pin != after?.pin || pickerBefore != pickerAfter
+
 /** One process lane for actual direct profile, overlay and tombstone writes. */
 internal object RestoreProfileDirectWriters {
     internal class Reservation {
@@ -142,8 +145,9 @@ internal fun playlistScopeTransition(
  * isolation becomes real the moment a switch happens.
  */
 class ProfileStore private constructor(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
 
     private val overlay = WatchOverlayStore(prefs)
     private val restoreProfileGeneration = AtomicLong()
@@ -159,13 +163,22 @@ class ProfileStore private constructor(context: Context) {
 
     // ---- Observable-ish state (plain fields; callers on the main thread, mirroring Apple's @Published) ----
 
+    // Only prepared playback needs this extra lifetime. A roster rename or appearance save
+    // must not interrupt playback, and no PIN value or digest leaves this comparison.
+    @Volatile private var preparedProfileToken = Any()
+    internal val preparedPlaybackAccess: Any?
+        get() = preparedProfileToken.takeIf { active != null && !needsPicker }
+
     var profiles: List<UserProfile> = emptyList()
         private set(value) {
             noteRestoreProfileWrite()
             // Compare only the selected identity/binding, never the whole preference/roster DTO.
             val changesOwner = captureActiveProfileBinding(field, activeID) != captureActiveProfileBinding(value, activeID)
+            val before = active
+            val pickerBefore = needsPicker
             if (changesOwner) com.vortx.android.player.PlaybackOwnerEpoch.transition { field = value }
             else field = value
+            if (preparedProfileChanged(before, active, pickerBefore, needsPicker)) preparedProfileToken = Any()
         }
     var activeID: String? = null
         private set(value) {
@@ -181,6 +194,11 @@ class ProfileStore private constructor(context: Context) {
     internal val pickerRoster = _pickerRoster.asStateFlow()
     private var launchSelection: PickerLaunchSelection? = null
     private var pickedThisLaunch: Boolean = false
+        set(value) {
+            val pickerBefore = needsPicker
+            field = value
+            if (pickerBefore != needsPicker) preparedProfileToken = Any()
+        }
     /** An admitted selection is not a completed account handoff, including on a one-profile device. */
     @Volatile internal var selectionPending: Boolean = false
         set(value) {
@@ -189,7 +207,9 @@ class ProfileStore private constructor(context: Context) {
                 restoreSelectionWriters.incrementAndGet()
                 try {
                     noteRestoreProfileWrite()
+                    val changed = field != value
                     field = value
+                    if (changed) preparedProfileToken = Any()
                 } finally {
                     restoreSelectionWriters.decrementAndGet()
                 }
@@ -823,9 +843,20 @@ class ProfileStore private constructor(context: Context) {
 
     /** Remove a profile (never the last one). Mirrors Apple `remove`. */
     fun remove(profile: UserProfile): SwitchOutcome? = withDirectProfileWrite {
+        val priorityOwner = LastStreamStore.confirmedOwner()
         applyNativeProjection(checkNotNull(nativeGateway).remove(profile.id))
-        // The removed profile's saved source and per-series subtitle choices must not outlive it. The settings
-        // file refuses edits while an account Restore holds it; they then stay unreadable to every other owner.
+        com.vortx.android.model.TrackPreferencesStore.forgetPriorities(appContext, priorityOwner, profile.id)
+        com.vortx.android.player.forgetCaptionLooks(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        acknowledgedNativeAccount?.id?.takeIf { account ->
+            account.isNotBlank() && profiles.none { it.id == profile.id }
+        }?.let {
+            com.vortx.android.downloads.DownloadCaptions.removeViewer(appContext.noBackupFilesDir,
+                com.vortx.android.downloads.ServerDownloads.owner(it, profile.id))
+        }
+        com.vortx.android.player.forgetSavedSoundPreset(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        // The removed profile's saved source, per-series subtitle choices and remembered source list chips must not
+        // outlive it. The settings file refuses edits while an account Restore holds it; they then stay unreadable
+        // to every other owner.
         try {
             LastStreamStore.forget(prefs, profile.id)
         } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
@@ -834,7 +865,14 @@ class ProfileStore private constructor(context: Context) {
             com.vortx.android.sources.SeriesSubtitleMemory.forget(prefs, profile.id)
         } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
         }
+        try {
+            com.vortx.android.sources.SourceQuickFilterMemory.forget(prefs, profile.id)
+            com.vortx.android.ui.badges.forgetSourceBadges(prefs, profile.id)
+        } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
+        }
         com.vortx.android.player.subtitles.SubtitleTimingMemory.purgeProfile(prefs, profile.id)
+        // Its Live TV favourites, recent channels and reminders go too: the next profile could take its id.
+        com.vortx.android.iptv.LiveTVPreferences.forgetProfile(appContext, profile.id)
         SwitchOutcome.SameAccount
     }
 
@@ -1084,7 +1122,7 @@ class ProfileStore private constructor(context: Context) {
     private fun samePlayback(a: PlaybackPrefs?, b: PlaybackPrefs?): Boolean {
         if (a == null || b == null) return a == b
         return a.copy(maxFileSizeGB = null) == b.copy(maxFileSizeGB = null) &&
-            a.maxFileSizeGB?.toFloat() == b.maxFileSizeGB?.toFloat()
+            sameStoredFileLimit(a.maxFileSizeGB, b.maxFileSizeGB)
     }
 
     // ---- Persistence ----
@@ -1575,6 +1613,13 @@ class ProfileStore private constructor(context: Context) {
         /** The shared instance, or null before [init] (safe for early-boot wiring lambdas). */
         fun sharedOrNull(): ProfileStore? = instance
     }
+}
+
+/** Compare the values at the precision used by SharedPreferences, preserving an absent limit. */
+internal fun sameStoredFileLimit(left: Double?, right: Double?): Boolean = when {
+    left == null -> right == null
+    right == null -> false
+    else -> left.toFloat() == right.toFloat()
 }
 
 /** Pure clock fold shared by field selection and the persisted high-water mark. */

@@ -25,19 +25,18 @@ function block(source, marker) {
   }
   throw new Error(`Unterminated declaration ${marker}`);
 }
-const theme = read('app/SourcesShared/Theme.swift');
 const manager = read('app/SourcesShared/ThemeManager.swift');
 const root = read('app/SourcesiOS/iOSRootView.swift');
-const accents = manager.slice(manager.indexOf('static let accents: [AccentOption] = ['), manager.indexOf('\n    private var option:'));
+const accents = manager.slice(manager.indexOf('nonisolated static let accents: [AccentOption] = ['), manager.indexOf('\n    private var option:'));
 if ((accents.match(/AccentOption\(id:/g) || []).length !== 9) throw new Error('Nine current source accents required');
 const shellAdopted = root.includes('struct CinemaCompactNavigationShell<');
 if(!shellAdopted) throw Error('Shipping shared shell missing');
 const shell = block(root, 'struct CinemaCompactNavigationShell<');
-const members = ['private var option:', 'var accent:', 'var accentBright:', 'var onAccent:',
-  'private var accentLuminance:', 'var canvas:', 'var surface1:', 'var surface2:', 'var surface3:',
-  'var hairline:', 'var glassVeil:', 'private func tintedDark('].map(marker => block(manager, marker)).join('\n');
+// Exercise the production palette and its ink calculation without reading defaults.
+const appearance = manager.slice(manager.indexOf('    struct LocalAppearance {'), manager.indexOf('    @Published var accentID:'));
+const members = manager.slice(manager.indexOf('    private var option:'), manager.lastIndexOf('}'));
 const generated = `import SwiftUI\nimport AppKit\n
-private func themeRGB(_ r: Double, _ g: Double, _ b: Double) -> Color { Color(.sRGB, red:r, green:g, blue:b, opacity:1) }
+${block(manager, 'private func themeRGB(')}
 ${block(manager, 'struct AccentOption:')}
 // Inert RAM-only ObservableObject palette compatibility; actual production color members follow.
 @MainActor final class ThemeManager: ObservableObject {
@@ -45,26 +44,33 @@ ${block(manager, 'struct AccentOption:')}
   @Published var accentID = "vortx"
   @Published var oled = true
   let textScale = 1.0
+  ${appearance}
   ${accents}
   ${members}
 }
-enum Theme { ${['enum Palette', 'enum Space', 'enum Radius', '@MainActor enum Typography', 'enum Motion'].map(x => block(theme,x)).join('\n')} }
 ${shell}
 ${block(root, 'struct CinemaTabBarChrome<')}
 ${block(root, 'struct CinemaCompactTabLabel:')}
 `;
 fs.writeFileSync(path.join(out, 'ProductionControls.swift'), generated);
-const files = ['app/SourcesShared/GlassStyle.swift','app/SourcesShared/ChipButtonStyle.swift','app/SourcesShared/Theme.swift',
-  'app/SourcesShared/ThemeManager.swift','app/SourcesiOS/iOSRootView.swift'];
+// Compile the whole Theme with the same collaborators as the glass-tier gate.
+// This includes GlassDeviceTier and its real preference and accessibility readers.
+const swiftInputs = [
+  'app/SourcesShared/GlassStyle.swift', 'app/SourcesShared/ChipButtonStyle.swift', 'app/SourcesShared/Theme.swift',
+  'app/SourcesShared/VisualEffects.swift', 'app/SourcesShared/ReducedMotion.swift', 'app/Sources/Player/PerformanceMode.swift',
+  'app/Tests/ProfileGlassControlRenderingTests.swift'
+];
+const files = [...swiftInputs, 'app/SourcesShared/ThemeManager.swift', 'app/SourcesiOS/iOSRootView.swift'];
 const hashes = Object.fromEntries(files.map(file => [file, crypto.createHash('sha256').update(read(file)).digest('hex')]));
 fs.writeFileSync(path.join(out, 'profile-controls-extraction.json'), JSON.stringify({
   sourceHead:cp.execFileSync('git',['-C',repo,'rev-parse','HEAD'],{encoding:'utf8'}).trim(), hashes,
   shellOrigin:shellAdopted?'shipping production declaration':'generated proposal pending integration',
-  note:'Actual GlassStyle and ChipButtonStyle compiled as files; exact extracted Theme/root components with RAM-only ObservableObject palette. Public underscored SDK accessibility setters are fixture-only. No device/native navigation receipt.'
+  note:'Production Theme, GlassStyle and ChipButtonStyle compiled as files with extracted root components and a RAM-only ObservableObject palette. Public underscored SDK accessibility setters are fixture-only. No device/native navigation receipt.'
 },null,2)+'\n');
-process.stdout.write(`Prepared only: ${out}\nCompile serially after root grants compiler slot with ProductionControls.swift, current GlassStyle.swift, current ChipButtonStyle.swift, and ProfileGlassControlRenderingTests.swift.\n`);
+process.stdout.write(`Profile glass fixture: ${out}\n`);
 
-const args=['swiftc','-j','2','-Onone','-parse-as-library',path.join(out,'ProductionControls.swift'),path.join(repo,'app/SourcesShared/GlassStyle.swift'),path.join(repo,'app/SourcesShared/ChipButtonStyle.swift'),path.join(repo,'app/SourcesShared/VisualEffects.swift'),path.join(repo,'app/SourcesShared/ReducedMotion.swift'),path.join(repo,'app/Tests/ProfileGlassControlRenderingTests.swift'),'-o',path.join(out,'fixture')];
+const args = ['swiftc', '-j', '1', '-Onone', '-parse-as-library', '-swift-version', '6', '-strict-concurrency=complete',
+  path.join(out, 'ProductionControls.swift'), ...swiftInputs.map(file => path.join(repo, file)), '-o', path.join(out, 'fixture')];
 const built=cp.spawnSync('xcrun',args,{encoding:'utf8'});fs.writeFileSync(path.join(out,'compiler.log'),(built.stdout??'')+(built.stderr??''));
 if(built.status!==0){process.stderr.write(built.stderr??'');process.exit(1);}
 const run=cp.spawnSync(path.join(out,'fixture'),[repo,out],{encoding:'utf8'});fs.writeFileSync(path.join(out,'runtime.log'),(run.stdout??'')+(run.stderr??''));

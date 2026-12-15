@@ -70,3 +70,33 @@ This is only for the official VortX app. Removing the quarantine flag does not n
 A coordinated release and a direct-download beta are published by different workflows. A direct-download beta does not change stable update feeds, download routing, the website or backend services.
 
 Pull-request packaging checks run without release secrets. They use fixture data and, for Android signing exercises, a temporary keystore, so they cannot prove the shipping engine, the production signer or playback on a device. The Apple pull-request check generates the native-only project and checks compiling, linking and bundling for all four app targets, including both VortX Lite simulator architectures, using clearly marked stand-ins for the engine and the Mac helper. Those stand-ins are not the real engine and cannot be used by a release build. Engine behaviour is tested separately against the engine source. Apple sideload and ad-hoc checks are never described as Developer ID notarization or App Store acceptance.
+
+### Publish notes first for a future beta
+
+Use this route for a GitHub **prerelease** when the source and notes can go public before the packages. Each platform attaches independently after its own CI checks and release approval. This route leaves Latest, AltStore, Android redirects and deployment unchanged. Use the coordinated draft route when those channels need to move together.
+
+1. Land the release workflows on `main` first. Review the exact final `vX.Y.Z-beta.N` tag and add its entry to `PACKAGES_BY_REF` in `scripts/verify-protected-apple-aether.py` and the matching test roster in `scripts/tests/test_protected_apple_aether.py`. The first supported policy uses the reviewed Aether 7.82 graph, engine revision and native test rosters. Review those checks again before changing engines or package pins. All six Apple targets and Android must agree on the version and a build above 306. Build 306, earlier tags, candidates and stable releases stay on their existing paths.
+2. On the reviewed source, set `TAG` to that final tag. Run `python3 -B scripts/verify_prerelease_build.py preflight "$TAG"`. Put both HTML comments it prints on separate lines in the notes. Include the build number in the title and opening lines. Tell readers that each platform's packages appear under Assets as its checks finish. Leave out other distribution, platform and channel markers.
+3. After source review, create the protected tag on the approved commit reachable from `main`. Ensure `engine-ci` allows the reviewed tag and `release-approval` allows the completion workflow on `main`. This route requires mutable prerelease assets. Use the draft route if the repository locks published assets.
+4. Set `SHA` to the full reviewed commit, `TITLE` to the release title and `NOTES` to the prepared notes file. Confirm that the existing tag peels to `SHA`. Publish the notes and GitHub source archives once, then verify that **Verify the opted-in public prerelease before platform attachments** succeeds.
+
+```bash
+repo=VortXTV/VortX
+gh release create "$TAG" --repo "$repo" --verify-tag --target "$SHA" \
+  --prerelease --latest=false --title "$TITLE" --notes-file "$NOTES"
+```
+
+5. Dispatch both builds against the same tag and numeric release ID. Keep the Apple `release_tag` blank and Android `release_tag` equal to `TAG`. The `prerelease_id` input is separate from the Apple draft's `release_id`. Keep all other inputs at their defaults.
+
+```bash
+rid="$(gh api "repos/$repo/releases/tags/$TAG" --jq .id)"
+gh workflow run release-tvos.yml --repo "$repo" --ref "$TAG" -f prerelease_id="$rid"
+gh workflow run android-release.yml --repo "$repo" --ref "$TAG" \
+  -f prerelease_id="$rid" -f release_tag="$TAG" -f publish_release=false
+```
+
+6. Review the `engine-ci` deployments. Each successful run starts **Attach verified prerelease assets**. Review its `release-approval` deployment after the read-only verifier and `validate-output` jobs pass. If GitHub suppresses the verified plan or tag, `validate-output` fails before approval. Inspect the verifier logs for skipped outputs before retrying. The writer checks the tag, build, original run and authenticated ZIP again, adds only missing files and hashes every public download. Look for four Apple packages, three Android packages, `SHA256SUMS-apple.txt`, `SHA256SUMS-android.txt`, `VortX-apple-CI.json` and `VortX-android-CI.json`.
+
+**If a build fails**, its packages stay pending. Start a fresh dispatch for that platform on the same unchanged tag and ID once the problem is resolved. If the source must change, cut a new beta. **If attachment fails**, rerun the failed attachment workflow against the original successful run while its evidence is available. Matching existing files are safe to retry. A changed tag, release state, attempt, verifier, marker, missing receipt, partial GitHub asset or conflicting digest stops the job. Investigate conflicts before proceeding. The workflow never overwrites files, changes notes, publishes a draft or promotes a release.
+
+Run `python3 -B scripts/tests/test_prerelease_assets.py` for offline fixtures. When the writer changes, review it and update its SHA-256 pin in `.github/workflows/prerelease-assets.yml` in the same change.

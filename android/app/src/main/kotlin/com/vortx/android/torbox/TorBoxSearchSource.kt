@@ -5,9 +5,11 @@ import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.debrid.DebridService
 import com.vortx.android.debrid.ProviderCircuitBreaker
 import com.vortx.android.engine.SourceContributorSettlement
+import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.CanonicalContentIdentity
+import com.vortx.android.sources.SourceLimits
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -93,7 +95,7 @@ object TorBoxSearch {
         val link: String?,
         val size: Long?,
         val seeders: Int?,
-        val age: String?,
+        val measurement: SourceMeasurement.Swarm?,
         val type: String?,
         val cached: Boolean?,
     )
@@ -271,8 +273,9 @@ object TorBoxSearch {
                             it.code == 429 -> Result(emptyList(), rateLimited = true, transportError = false)
                             !it.isSuccessful -> Result(emptyList(), rateLimited = false, transportError = false)
                             else -> {
-                                val items = parseItems(it.body?.string().orEmpty())
-                                Result(items.mapNotNull(::streamFrom), rateLimited = false, transportError = false)
+                                val rows = decodeStreams(it.body?.string().orEmpty(),
+                                    checkedTorrents = kind == "torrents" && checkedResponse(request, it))
+                                Result(rows, rateLimited = false, transportError = false)
                             }
                         }
                     }
@@ -289,22 +292,39 @@ object TorBoxSearch {
         if (!issued) complete(Result(emptyList(), rateLimited = false, transportError = false))
     }
 
+    // A redirect or intermediary can return displayable rows but cannot attest to an account cache miss.
+    internal fun checkedResponse(issued: Request, response: Response): Boolean {
+        val url = issued.url
+        val auth = issued.header("Authorization") ?: return false
+        return response.code == 200 && response.priorResponse == null && response.cacheResponse == null &&
+            issued.method == "GET" && response.request.method == issued.method && response.request.url == url &&
+            url.isHttps && url.host == BASE.removePrefix("https://") && url.port == 443 &&
+            url.encodedPath.startsWith("/torrents/imdb_id:") && url.queryParameterValues("check_cache") == listOf("true") &&
+            auth.startsWith("Bearer ") && auth.length > 7 && response.request.header("Authorization") == auth
+    }
+
+    private fun validEnvelope(o: JSONObject): Boolean =
+        (!o.has("success") || o.opt("success") == true) && (!o.has("ok") || o.opt("ok") == true) &&
+            (o.isNull("error") || o.opt("error") == false) && o.isNull("errors") &&
+            (!o.has("status") || o.opt("status").let { it == "success" || it == "ok" || it == 200 })
+
     /// Tolerant org.json decode of the `data.nzbs` + `data.torrents` arrays. One bad field must not sink the
     /// whole response, so every read is defensive and `size` rides as a number OR a numeric string.
-    private fun parseItems(body: String): List<Item> {
+    private fun parseItems(body: String, checkedTorrents: Boolean): List<Item> {
         val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
         val data = root.optJSONObject("data") ?: return emptyList()
         val out = ArrayList<Item>()
         appendArray(data.optJSONArray("nzbs"), out)
-        appendArray(data.optJSONArray("torrents"), out)
+        appendArray(data.optJSONArray("torrents"), out, checkedTorrents && validEnvelope(root) && validEnvelope(data))
         return out
     }
 
-    internal fun decodeStreams(body: String): List<StreamSource> =
-        parseItems(body).mapNotNull { streamFrom(it) }
+    internal fun decodeStreams(body: String, checkedTorrents: Boolean = false): List<StreamSource> =
+        parseItems(body, checkedTorrents).mapNotNull { streamFrom(it) }
 
-    private fun appendArray(arr: JSONArray?, into: MutableList<Item>) {
+    private fun appendArray(arr: JSONArray?, into: MutableList<Item>, checkedTorrents: Boolean = false) {
         if (arr == null) return
+        val observedMs = if (checkedTorrents) android.os.SystemClock.elapsedRealtime() else null
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val knownSeeders = if (o.has("last_known_seeders") && !o.isNull("last_known_seeders")) {
@@ -322,13 +342,51 @@ object TorBoxSearch {
                     link = o.optStringOrNull("link"),
                     size = parseSize(o.opt("size")),
                     seeders = if (knownSeeders >= 0) knownSeeders else null,
-                    age = o.optStringOrNull("age"),
+                    measurement = observedMs?.let { waitingObservation(o, it) },
                     type = o.optStringOrNull("type"),
                     cached = if (o.has("cached") && !o.isNull("cached")) o.optBoolean("cached") else null,
                 ),
             )
         }
     }
+
+    // Only the existing authenticated torrent search asks for cache status. Neither the fallback
+    // nor a missing or coerced Boolean establishes a waiting torrent.
+    private fun waitingObservation(row: JSONObject, observedMs: Long): SourceMeasurement.Swarm? {
+        if (!validEnvelope(row) || row.opt("cached") != false || !row.isNull("type") && row.opt("type") != "torrent") return null
+        val hash = row.opt("hash") as? String ?: return null
+        if (!exactHash.matches(hash) || !row.isNull("nzb") || !row.isNull("url") || !row.isNull("link") ||
+            !row.isNull("externalUrl") || !row.isNull("ytId") || !row.isNull("nzbUrl")) return null
+        if (!row.isNull("magnet")) {
+            val magnet = row.opt("magnet") as? String ?: return null
+            if (magnet.length > 8192 || !magnet.startsWith("magnet:?", ignoreCase = true)) return null
+            val topic = magnet.substringAfter('?').split('&').singleOrNull { it.startsWith("xt=", ignoreCase = true) }
+            if (!topic.equals("xt=urn:btih:$hash", ignoreCase = true)) return null
+        }
+        val seeds = when (val count = row.opt("last_known_seeders")) {
+            is Int -> count.toLong()
+            is Long -> count
+            else -> null
+        }?.takeIf { it >= 0 }
+        // Accept only explicit whole-second ISO durations or exact UTC instants. Numeric ages
+        // have no unit, and formatted relative labels can be rounded.
+        val age = (row.opt("age") as? String)?.takeIf { it.length in 1..48 }?.let { value ->
+            runCatching {
+                if (value.startsWith("P")) {
+                    if ('-' in value || '+' in value) null else java.time.Duration.parse(value)
+                        .takeIf { !it.isNegative && it.nano == 0 && it.seconds < java.time.Instant.now().epochSecond }?.seconds
+                } else {
+                    val now = java.time.Instant.now().epochSecond
+                    val published = java.time.Instant.parse(value)
+                    if (published.nano == 0 && published.epochSecond in 1L..now) now - published.epochSecond else null
+                }
+            }.getOrNull()
+        }
+        if (seeds == null && age == null) return null
+        return SourceMeasurement.Swarm(hash.lowercase(), observedMs, seeds, age)
+    }
+
+    private val exactHash = Regex("[0-9a-fA-F]{40}")
 
     /// `size` coerces from a JSON number OR a numeric string (the index emits both), null when absent/garbage.
     private fun parseSize(raw: Any?): Long? = when (raw) {
@@ -366,7 +424,8 @@ object TorBoxSearch {
         if (!hash.isNullOrEmpty()) {
             val seeders = item.seeders?.let { " · 👤 $it" }.orEmpty()
             val desc = "TorBox Search$sizeSuffix$seeders$cachedSuffix"
-            return makeTorrent(name = displayName, description = desc, infoHash = hash.lowercase())
+            return makeTorrent(name = displayName, description = desc, infoHash = hash.lowercase(),
+                measurement = item.measurement)
         }
         return null
     }
@@ -387,13 +446,16 @@ object TorBoxSearch {
     /// verbatim) and the [StreamSource.infoHash] the ranker tiers on. [StreamSource.isTorrent] = true so the
     /// ranker classifies it as a torrent (Android has no `sources` trackers field, so magnet trackers are
     /// dropped; the debrid resolve keys on the infohash alone).
-    private fun makeTorrent(name: String, description: String, infoHash: String): StreamSource = StreamSource(
+    private fun makeTorrent(
+        name: String, description: String, infoHash: String, measurement: SourceMeasurement.Swarm?,
+    ): StreamSource = StreamSource(
         id = "$infoHash#$name#$description",
         addon = GROUP_ADDON,
         title = name,
         description = description,
         isTorrent = true,
         infoHash = infoHash,
+        measurement = measurement,
     )
 
     /// A usenet search stream: a non-null [StreamSource.nzbUrl] with no [StreamSource.url] makes the ranker
@@ -739,6 +801,40 @@ class TorBoxSearchSource private constructor(
     }
 
     fun streamsFor(contentId: String?): List<StreamSource> = snapshotFor(contentId).streams
+
+    internal fun expireWaitingEvidence(
+        contentId: String, generation: Long, epoch: Int, nowMs: Long = android.os.SystemClock.elapsedRealtime(),
+    ) {
+        synchronized(stateLock) {
+            if (contentId != shownKey || contentId != publishedContentId || generation != shownGeneration ||
+                epochCounter.get() != epoch) return
+            val rows = _streams.value
+            val updated = rows.map { row ->
+                val observation = row.measurement as? SourceMeasurement.Swarm
+                if (observation != null && nowMs - observation.observedMs >= SourceLimits.SWARM_WINDOW_MS)
+                    row.copy(measurement = null) else row
+            }
+            if (updated == rows) return
+            cache[contentId] = updated
+            publishLocked(updated)
+        }
+    }
+
+    // A positive account result supersedes an earlier search miss. Retire only the waiting
+    // observation, never reclassify this row or mint a playback or cache credential.
+    internal fun retireWaitingEvidence(contentId: String?, generation: Long, revision: Long, ready: Set<String>) {
+        if (contentId == null || ready.isEmpty() || revision < 0L) return
+        synchronized(stateLock) {
+            if (contentId != shownKey || contentId != publishedContentId || generation != shownGeneration ||
+                revision != activeCredentialRevision) return
+            val rows = _streams.value
+            fun superseded(row: StreamSource) = (row.measurement as? SourceMeasurement.Swarm)?.hash?.let(ready::contains) == true
+            if (rows.none(::superseded)) return
+            val updated = rows.map { row -> if (superseded(row)) row.copy(measurement = null) else row }
+            cache[contentId] = updated
+            publishLocked(updated)
+        }
+    }
 
     /// Empty the PUBLISHED results (and the shown-key, so a later refresh for the same title re-publishes from
     /// cache instead of being deduped into staying empty) WITHOUT touching the session cache, the in-flight

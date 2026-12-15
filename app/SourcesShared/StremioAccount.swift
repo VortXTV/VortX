@@ -342,6 +342,8 @@ final class StremioAccount: ObservableObject {
                 switch incomplete.reason {
                 case .pendingMetadata:
                     message = "The connection and add-ons were saved. Library and history import is waiting for episode metadata. Refresh and retry the import."
+                case .backupUnconfirmed:
+                    message = "The connection and add-ons were saved. Once your VortX backup has synced, choose Refresh Stremio import to bring in your library and history."
                 case .importUnavailable:
                     message = "The connection and add-ons were saved, but the library and history import could not be confirmed. Refresh and retry the import."
                 }
@@ -399,6 +401,8 @@ final class StremioAccount: ObservableObject {
                 switch incomplete.reason {
                 case .pendingMetadata:
                     message = "The connection and add-ons were saved. Library and history import is waiting for episode metadata. Refresh and retry the import."
+                case .backupUnconfirmed:
+                    message = "The connection and add-ons were saved. Once your VortX backup has synced, choose Refresh Stremio import to bring in your library and history."
                 case .importUnavailable:
                     message = "The connection and add-ons were saved, but the library and history import could not be confirmed. Refresh and retry the import."
                 }

@@ -69,6 +69,7 @@ import com.vortx.android.model.DiscoverResult
 import com.vortx.android.model.LibraryFilters
 import com.vortx.android.model.LibraryResult
 import com.vortx.android.model.LiveTypes
+import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.model.MetaItem
 import com.vortx.android.player.AudioOutputMode
 import com.vortx.android.profile.ProfileStore
@@ -295,7 +296,7 @@ fun LibraryScreen(
     onPreviouslyWatched: (() -> Unit)? = null,
     onSmartCollections: (() -> Unit)? = null,
     onNetworkShares: (() -> Unit)? = null,
-    onRandomPlay: (MetaItem) -> Unit = onDirectResume,
+    onRandomPlay: (MetaItem, () -> Boolean) -> Unit = { item, _ -> onDirectResume(item) },
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val landingState by landingViewModel.state.collectAsStateWithLifecycle()
@@ -349,7 +350,10 @@ fun LibraryScreen(
                 state = randomPick,
                 onPick = viewModel::pickRandom,
                 onOpen = { viewModel.randomPickForAction(onItem) },
-                onPlay = { viewModel.randomPickForAction(onRandomPlay) },
+                onPlay = {
+                    val gesture = captureProviderGesture()
+                    viewModel.randomPickForAction { item -> onRandomPlay(item, gesture) }
+                },
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -705,7 +709,7 @@ fun SettingsScreen(
     }
     // Live download count + size, recomputed when the index changes rather than sampled once, so the row tracks a
     // transfer that finishes while Settings is open.
-    val downloadRecords by DownloadStore.records.collectAsStateWithLifecycle()
+    val downloadRecords = com.vortx.android.downloads.visibleDownloads()
     val downloadsValue = if (downloadRecords.isEmpty()) {
         "None"
     } else {

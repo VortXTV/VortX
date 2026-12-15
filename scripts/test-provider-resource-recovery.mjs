@@ -43,7 +43,8 @@ const modelMarkers = [
   'struct CoreMeta:', 'struct CoreMetaSelection:', 'struct CoreMetaDetails:', 'struct CoreMetaEntry:',
   'struct CoreMetaItem:', 'struct CoreMetaBehaviorHints:', 'struct CoreLink:', 'struct CoreVideo:',
   'extension Array where Element == CoreVideo {', 'extension ISO8601DateFormatter {',
-  'struct CoreStreamGroup:', 'struct PlayerLoadToken:', 'struct PlayerLoadProvenanceState {',
+  'struct CoreStreamGroup:', 'struct PlayerLoadToken:',
+  mode === 'baseline' ? 'struct PlayerLoadProvenanceState {' : 'struct PlayerLoadProvenanceState: Sendable {',
   'enum EpisodePlaybackIdentity {', 'struct CoreStream:', 'struct CoreStreamBehaviorHints:', 'struct CoreProxyHeaders:'
 ];
 const episodeMarkers = ['struct AppleCWSeriesEpisode:', 'struct AppleCWSeriesInventory:',

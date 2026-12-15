@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="patterns_title">Imported exclusions</string>
+    <string name="patterns_scope">For this profile on this device. Matches follow Hide it or Rank it down in Smart source selection. Add-on order skips ranking. Kids profiles always hide matches. Manual keywords remain separate.</string>
+    <string name="patterns_open">Manage list</string>
+    <string name="patterns_count">%1$d of %2$d terms active</string>
+    <string name="patterns_unavailable">The list is unavailable. Check the active profile and try again.</string>
+    <string name="patterns_guide">Type or paste up to 32 terms, one per line. Use up to 48 letters, numbers, spaces, dots, underscores, plus signs or hyphens per term. Matching ignores case and treats punctuation literally.</string>
+    <string name="patterns_input">Terms to avoid</string>
+    <string name="patterns_preview">Preview changes</string>
+    <string name="patterns_invalid">Check each line and include at least one letter or number per term. Links and regular expressions are unsupported. Your saved list is unchanged.</string>
+    <string name="patterns_too_large">That edit exceeds 2,048 characters. Shorten it and try again. Your saved list is unchanged.</string>
+    <string name="patterns_changes">Added %1$d · Removed %2$d</string>
+    <string name="patterns_removed">Leaving the list — %1$s</string>
+    <string name="patterns_explain">Turn off a term to ignore it here, even if it comes back in a later update. Review the list below before applying.</string>
+    <string name="patterns_absent">Currently absent. Turn on to forget this exception.</string>
+    <string name="patterns_new">New term</string>
+    <string name="patterns_full">You can keep up to 32 exceptions. Turn on a term to free up space.</string>
+    <string name="patterns_apply">Apply list and exceptions</string>
+    <string name="patterns_saved">Changes saved.</string>
+    <string name="patterns_failed">Could not complete this action. Check the current profile and try again.</string>
+    <string name="patterns_copy">Copy saved list without exceptions</string>
+    <string name="patterns_copied">Saved terms copied. Paste them into Imported exclusions on your other device.</string>
+    <string name="patterns_remove">Remove list…</string>
+    <string name="patterns_confirm">Remove every imported term and local exception for this profile? Your manual keywords will stay in place.</string>
+    <string name="patterns_confirm_remove">Remove list and exceptions</string>
+</resources>

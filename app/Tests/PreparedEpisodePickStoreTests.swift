@@ -46,14 +46,31 @@ struct PreparedEpisodePickStoreTests {
             finished: String? = "tt0001:2:10",
             stickyMatches: Bool = true,
             torrentsDisabled: Bool = false,
-            after age: TimeInterval = 60
+            after age: TimeInterval = 60,
+            activeIsKids: Bool = false
         ) -> PreparedEpisodePickPolicy.Decision {
             PreparedEpisodePickPolicy.upNextDecision(
                 pick: value, seriesID: seriesID, finishedVideoID: finished,
                 stickyMatches: stickyMatches, torrentsDisabled: torrentsDisabled,
-                now: preparedAt.addingTimeInterval(age)
+                now: preparedAt.addingTimeInterval(age), activeIsKids: activeIsKids
             )
         }
+
+        // Persisted choices must describe the supplied row, not just the requested one.
+        var fresh = pick()
+        expect(!fresh.matchesSource(sourceClass: "instant"), "a legacy pick cannot prove the watched source")
+        fresh.supplyingAddon = "addon"
+        fresh.watchedClass = "instant"
+        expect(fresh.matchesSource(sourceClass: "instant"), "the watched supplier, release and class survived")
+        var fallback = fresh
+        fallback.supplyingAddon = "Other"
+        fallback.bingeGroup = "group-b"
+        expect(!fallback.matchesSource(sourceClass: "instant"),
+               "a pick from another installation or release cannot use the watched anchor")
+        expect(!fresh.matchesSource(sourceClass: "peerToPeer"), "a changed class disallows the cached pick")
+        fresh.torrent = true
+        expect(!fresh.matchesSource(sourceClass: "instant"),
+               "an instant series cannot resume an Up next torrent")
 
         // Up next direct-start decision.
         expect(decide(pick()) == .startDirectly, "a fresh pick for the finished episode's successor starts directly")
@@ -108,6 +125,181 @@ struct PreparedEpisodePickStoreTests {
             decide(pick(debridService: "realdebrid", infoHash: nil), after: 26 * 3_600) == .fallback("stale"),
             "debrid provenance without the file hash cannot be re-minted"
         )
+
+        // Kids: a pick is started only on a profile with the Kids setting it was ranked under, because the Kids
+        // content guard runs inside the ranking.
+        expect(
+            decide(pick(), activeIsKids: true) == .fallback("kids"),
+            "a pick ranked without the Kids guard never starts on a Kids profile"
+        )
+        var kidsPick = pick()
+        kidsPick.preparedForKids = true
+        expect(decide(kidsPick, activeIsKids: true) == .startDirectly,
+               "a pick ranked on the Kids profile starts on it")
+        expect(decide(kidsPick, activeIsKids: false) == .fallback("kids"),
+               "a pick ranked under another Kids setting is retired the other way too")
+        expect(decide(pick(), activeIsKids: false) == .startDirectly,
+               "an older pick with no Kids record still starts on an ordinary profile")
+        expect(decide(kidsPick) == .fallback("kids") && decide(pick()) == .startDirectly,
+               "only ordinary picks start under an ordinary profile")
+        expect(
+            decide(pick(), seriesID: "tt0002", activeIsKids: true) == .fallback("series"),
+            "the identity checks still come first"
+        )
+
+        // The manual source choice a pick was ranked under, read through one helper on every Apple device.
+        var anchored = pick()
+        anchored.supplyingAddon = "Addon"
+        anchored.watchedClass = "instant"
+        expect(
+            anchored.matchesChoice(addon: "Addon", bingeGroup: "group-a", audioLanguage: "en", resolution: 1080,
+                                   watchedClass: "instant"),
+            "the same add-on, release, language, resolution floor and class match"
+        )
+        expect(
+            !anchored.matchesChoice(addon: "Other", bingeGroup: "group-a", audioLanguage: "en", resolution: 1080,
+                                    watchedClass: "instant")
+                && !anchored.matchesChoice(addon: "Addon", bingeGroup: "group-b", audioLanguage: "en",
+                                           resolution: 1080, watchedClass: "instant")
+                && !anchored.matchesChoice(addon: "Addon", bingeGroup: "group-a", audioLanguage: "de",
+                                           resolution: 1080, watchedClass: "instant"),
+            "a changed add-on, release or language retires the pick"
+        )
+        expect(
+            !anchored.matchesChoice(addon: "Addon", bingeGroup: "group-a", audioLanguage: "en", resolution: 2160,
+                                    watchedClass: "instant"),
+            "a raised resolution floor retires a pick ranked under the lower one"
+        )
+        var instantTorrent = anchored
+        instantTorrent.torrent = true
+        expect(
+            !instantTorrent.matchesChoice(addon: "Addon", bingeGroup: "group-a", audioLanguage: "en",
+                                          resolution: 1080, watchedClass: "instant"),
+            "the binge keep-source rule holds: an instant series never starts a torrent pick"
+        )
+        expect(
+            !pick().matchesChoice(addon: "Addon", bingeGroup: "group-a", audioLanguage: "en", resolution: 1080,
+                                  watchedClass: "instant"),
+            "a pick with no recorded supplier proves nothing about the watched source"
+        )
+
+        // The press decision: the keep-source check and the Kids check both run inside the shared policy, from
+        // the series' current choice and the active profile's Kids setting, so no caller can leave either out.
+        let watched = PreparedEpisodePickPolicy.KeepSourceChoice(
+            addon: "Addon", bingeGroup: "group-a", audioLanguage: "en", resolution: 1080, watchedClass: "instant"
+        )
+        func press(
+            _ value: PreparedEpisodePick?,
+            choice: PreparedEpisodePickPolicy.KeepSourceChoice = watched,
+            activeIsKids: Bool = false
+        ) -> PreparedEpisodePickPolicy.Decision {
+            PreparedEpisodePickPolicy.upNextDecision(
+                pick: value, seriesID: "tt0001", finishedVideoID: "tt0001:2:10", choice: choice,
+                torrentsDisabled: false, now: preparedAt.addingTimeInterval(60), activeIsKids: activeIsKids
+            )
+        }
+        expect(press(anchored) == .startDirectly, "a pick ranked under the current choice and Kids setting starts")
+        expect(press(nil) == .fallback("noPick"), "a press with no pick opens the detail page")
+        expect(press(anchored, activeIsKids: true) == .fallback("kids"),
+               "a press on a Kids profile never starts a pick ranked without the Kids guard")
+        var ordinary = anchored
+        ordinary.preparedForKids = false
+        expect(press(ordinary, activeIsKids: true) == .fallback("kids"),
+               "the iOS Up next press cannot reuse an ordinary pick after Kids is switched on")
+        var kidsAnchored = anchored
+        kidsAnchored.preparedForKids = true
+        expect(press(kidsAnchored, activeIsKids: true) == .startDirectly
+                   && press(kidsAnchored) == .fallback("kids"),
+               "a press checks the Kids setting both ways")
+        expect(
+            press(anchored, choice: .init(addon: "Other", bingeGroup: "group-a", audioLanguage: "en",
+                                          resolution: 1080, watchedClass: "instant")) == .fallback("stickyChanged")
+                && press(anchored, choice: .init(addon: "Addon", bingeGroup: "group-b", audioLanguage: "en",
+                                                 resolution: 1080, watchedClass: "instant")) == .fallback("stickyChanged")
+                && press(anchored, choice: .init(addon: "Addon", bingeGroup: "group-a", audioLanguage: "de",
+                                                 resolution: 1080, watchedClass: "instant")) == .fallback("stickyChanged"),
+            "a press after the add-on, release or language changed opens the detail page"
+        )
+        expect(
+            press(anchored, choice: .init(addon: "Addon", bingeGroup: "group-a", audioLanguage: "en",
+                                          resolution: 2160, watchedClass: "instant")) == .fallback("stickyChanged"),
+            "a press never starts a pick ranked under a lower resolution floor"
+        )
+        expect(
+            press(anchored, choice: .init(addon: "Addon", bingeGroup: "group-a", audioLanguage: "en",
+                                          resolution: 1080, watchedClass: "peerToPeer")) == .fallback("stickyChanged")
+                && press(instantTorrent) == .fallback("stickyChanged"),
+            "a press keeps the watched class: an instant series never starts a torrent pick"
+        )
+        expect(press(pick()) == .fallback("stickyChanged"),
+               "a press never starts a pick that cannot prove its supplier")
+
+        // Only a link that outlives the player is kept for Up next.
+        expect(
+            PreparedEpisodePickPolicy.isPersistable(
+                url: URL(string: "https://cdn.example.invalid/e11.mkv")!, processOwnedLink: false
+            ),
+            "a remote link is kept"
+        )
+        expect(
+            PreparedEpisodePickPolicy.isPersistable(
+                url: URL(string: "http://127.0.0.1:11470/abc/3")!, processOwnedLink: false
+            ),
+            "the local engine's torrent link is kept, as Continue Watching keeps it"
+        )
+        expect(
+            !PreparedEpisodePickPolicy.isPersistable(
+                url: URL(string: "http://127.0.0.1:8090/nzb/stream")!, processOwnedLink: true
+            ),
+            "a link owned by this player's own lease dies at exit and is never kept"
+        )
+        expect(
+            !PreparedEpisodePickPolicy.isPersistable(url: URL(fileURLWithPath: "/tmp/e11.mkv"), processOwnedLink: false)
+                && !PreparedEpisodePickPolicy.isPersistable(
+                    url: URL(string: "magnet:?xt=urn:btih:abc")!, processOwnedLink: false
+                ),
+            "a file or a non web link is never kept"
+        )
+
+        // The start itself: the profile it was pressed under, no picker or PIN owed, and one start at a time.
+        let lockID = UUID()
+        let lock = PreparedEpisodePickPolicy.ProfileLock(profileID: lockID, pin: "1234", isKids: false)
+        func admits(
+            _ current: PreparedEpisodePickPolicy.ProfileLock?,
+            captured: PreparedEpisodePickPolicy.ProfileLock? = lock,
+            pickerOwed: Bool = false,
+            playerPresented: Bool = false
+        ) -> Bool {
+            PreparedEpisodePickPolicy.admitsUpNextStart(
+                captured: captured, current: current, pickerOwed: pickerOwed, playerPresented: playerPresented
+            )
+        }
+        expect(!Mirror(reflecting: lock).children.contains { type(of: $0.value) == String?.self },
+               "the captured lock never holds the profile PIN string")
+        expect(admits(.init(profileID: lockID, pin: "1234", isKids: false)),
+               "a fresh capture of the same profile and PIN still matches")
+        expect(admits(lock), "the same profile with nothing owed starts")
+        expect(!admits(.init(profileID: UUID(), pin: "1234", isKids: false)), "another profile never starts it")
+        expect(!admits(.init(profileID: lockID, pin: "9999", isKids: false))
+                   && !admits(.init(profileID: lockID, pin: nil, isKids: false)),
+               "a PIN added, changed or removed since the press stops the start")
+        expect(!admits(.init(profileID: lockID, pin: "1234", isKids: true)),
+               "a profile made Kids since the press stops the start")
+        expect(!admits(lock, pickerOwed: true), "an owed profile picker or PIN comes first")
+        expect(!admits(lock, playerPresented: true),
+               "a second start never runs while a player is up, keeping Apple TV to one start's memory")
+        expect(!admits(nil) && !admits(lock, captured: nil), "an unsettled profile never starts")
+        expect(PreparedEpisodePickPolicy.maxConcurrentStarts == 1, "Up next starts one player at a time")
+
+        // An older device-local blob, written before the Kids record existed, still decodes.
+        let legacyJSON = """
+        {"tt0001":{"seriesID":"tt0001","originVideoID":"tt0001:2:10","videoID":"tt0001:2:11",
+        "url":"https://cdn.example.invalid/e11.mkv","title":"Episode 11","name":"Show","type":"series",
+        "torrent":false,"preparedAt":0}}
+        """
+        let legacy = try? JSONDecoder().decode([String: PreparedEpisodePick].self, from: Data(legacyJSON.utf8))
+        expect(legacy?["tt0001"]?.preparedForKids == nil && legacy?["tt0001"]?.videoID == "tt0001:2:11",
+               "a pick saved before the Kids record decodes with no Kids record")
 
         // Per-profile, per-series persistence across player exit.
         let suite = "vortx.test.preparedEpisodePick.\(UUID().uuidString)"

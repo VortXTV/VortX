@@ -23,12 +23,82 @@ import Foundation
         precondition(P.precedes(pinned: false, priority: 2, rank: 1, offset: 1, meetsFloor: false,
                                otherPinned: false, otherPriority: 0, otherRank: 100_000, otherOffset: 0, otherMeetsFloor: true),
                      "the floor never moves the binge off the chosen add-on")
-        precondition(P.precedes(pinned: false, priority: 0, rank: 1, offset: 1, meetsFloor: true,
-                               otherPinned: false, otherPriority: 0, otherRank: 100_000, otherOffset: 0, otherMeetsFloor: false),
-                     "with the chosen add-on absent, a release at the chosen resolution still leads")
+        precondition(!P.precedes(pinned: false, priority: 0, rank: 1, offset: 1, meetsFloor: true,
+                                otherPinned: false, otherPriority: 0, otherRank: 100_000, otherOffset: 0, otherMeetsFloor: false),
+                     "with the chosen add-on absent, the label floor does not reorder: the source-type tier and cache order decide")
+        precondition(P.precedes(pinned: false, priority: 0, rank: 100_000, offset: 1, meetsFloor: false,
+                               otherPinned: false, otherPriority: 0, otherRank: 1, otherOffset: 0, otherMeetsFloor: true),
+                     "outside the chosen add-on a cached debrid row labelled below the floor beats a raw torrent labelled at it")
+        precondition(P.precedes(pinned: false, priority: 2, rank: 1, offset: 1, meetsFloor: true,
+                               otherPinned: false, otherPriority: 2, otherRank: 100_000, otherOffset: 0, otherMeetsFloor: false),
+                     "inside the chosen add-on the floor still orders its own rows")
         precondition(!P.precedes(pinned: false, priority: 3, rank: 1, offset: 1, meetsFloor: true,
                                 otherPinned: true, otherPriority: 0, otherRank: 1, otherOffset: 0, otherMeetsFloor: false),
                      "an explicit pin stays authoritative over the floor")
+        // Source class: after a non-P2P episode an automatic pick never takes a raw P2P torrent while any
+        // non-P2P row exists. Every row is instant unless the caller asked to keep the class, so the orders above hold.
+        precondition(P.precedes(pinned: false, priority: 0, rank: 1, offset: 1,
+                               otherPinned: false, otherPriority: 3, otherRank: 100_000, otherOffset: 0,
+                               instant: true, otherInstant: false),
+                     "an instant row beats the chosen add-on's own raw torrent after an instant episode")
+        precondition(P.precedes(pinned: false, priority: 0, rank: 1, offset: 1,
+                               otherPinned: true, otherPriority: 0, otherRank: 1, otherOffset: 0,
+                               instant: true, otherInstant: false),
+                     "a pinned raw torrent still yields to an instant row after an instant episode")
+        precondition(P.precedes(pinned: false, priority: 3, rank: 1, offset: 1,
+                               otherPinned: false, otherPriority: 0, otherRank: 100_000, otherOffset: 0,
+                               instant: false, otherInstant: false),
+                     "between raw torrents the chosen release still leads")
+        precondition(!P.precedes(pinned: false, priority: 0, rank: 1, offset: 1,
+                                otherPinned: false, otherPriority: 0, otherRank: 1, otherOffset: 0,
+                                languageCompatible: false, otherLanguageCompatible: true,
+                                instant: true, otherInstant: false),
+                     "the chosen audio language still comes first")
+        // Automatic next-episode order: after the chosen audio language, the watched add-on and release lead the
+        // watched source class, the viewer's pin and the generic rank. Android ranks in the same order.
+        func automatic(_ a: (language: Bool, instant: Bool, pinned: Bool, watched: Bool, rank: Int, offset: Int),
+                       _ b: (language: Bool, instant: Bool, pinned: Bool, watched: Bool, rank: Int, offset: Int)) -> Bool {
+            P.precedesAutomatic(languageCompatible: a.language, instant: a.instant, pinned: a.pinned, watched: a.watched,
+                                rank: a.rank, offset: a.offset, otherLanguageCompatible: b.language,
+                                otherInstant: b.instant, otherPinned: b.pinned, otherWatched: b.watched,
+                                otherRank: b.rank, otherOffset: b.offset)
+        }
+        precondition(automatic((true, true, false, true, 1, 3), (true, true, false, false, 100_000, 0)),
+                     "the watched release beats any generic cache, tier or quality score")
+        precondition(automatic((true, true, false, false, 2, 1), (true, true, false, false, 1, 0)),
+                     "without the watched release the generic rank decides")
+        precondition(automatic((true, true, false, true, 1, 1), (true, true, true, false, 1, 0)),
+                     "the watched release leads the viewer's pin on another add-on")
+        precondition(automatic((true, true, true, false, 1, 1), (true, true, false, false, 100_000, 0)),
+                     "the viewer's pin leads the fallback")
+        precondition(automatic((true, false, false, true, 1, 1), (true, true, false, false, 100_000, 0)),
+                     "the watched release leads as a hash of unknown cache state; the resolver proves its debrid link")
+        precondition(automatic((true, true, false, false, 1, 1), (true, false, true, false, 100_000, 0)),
+                     "after a non-P2P episode a non-P2P row beats a pinned raw torrent outside the watched release")
+        precondition(automatic((true, false, false, false, 1, 1), (false, true, true, true, 100_000, 0)),
+                     "the chosen audio language comes first")
+        precondition(automatic((true, true, false, true, 1, 0), (true, true, false, true, 1, 1)),
+                     "ties keep list order")
+        precondition(P.isWatchedRelease(addon: "aiostreams", bingeGroup: "rel-A", signatureMatches: false,
+                                        watchedAddon: "AIOStreams", watchedRelease: "rel-A", unhealthy: false)
+                     && !P.isWatchedRelease(addon: "Other", bingeGroup: "rel-A", signatureMatches: true,
+                                            watchedAddon: "AIOStreams", watchedRelease: "rel-A", unhealthy: false)
+                     && !P.isWatchedRelease(addon: "AIOStreams", bingeGroup: "rel-B", signatureMatches: true,
+                                            watchedAddon: "AIOStreams", watchedRelease: "rel-A", unhealthy: false),
+                     "a known release is the watched add-on's row in that opaque release, never a signature match")
+        precondition(P.isWatchedRelease(addon: "Any", bingeGroup: "rel-A", signatureMatches: false,
+                                        watchedAddon: nil, watchedRelease: "rel-A", unhealthy: false),
+                     "with no watched add-on the opaque release alone identifies it")
+        precondition(P.isWatchedRelease(addon: "AIOStreams", bingeGroup: nil, signatureMatches: true,
+                                        watchedAddon: "aiostreams", watchedRelease: nil, unhealthy: false)
+                     && !P.isWatchedRelease(addon: "AIOStreams", bingeGroup: nil, signatureMatches: false,
+                                            watchedAddon: "AIOStreams", watchedRelease: nil, unhealthy: false)
+                     && !P.isWatchedRelease(addon: "Other", bingeGroup: nil, signatureMatches: true,
+                                            watchedAddon: "AIOStreams", watchedRelease: nil, unhealthy: false),
+                     "with no release, the watched add-on's row with the watched signature stands in for it")
+        precondition(!P.isWatchedRelease(addon: "AIOStreams", bingeGroup: "rel-A", signatureMatches: true,
+                                         watchedAddon: "AIOStreams", watchedRelease: "rel-A", unhealthy: true),
+                     "a provider that just failed holds no release")
         precondition(P.meetsFloor(resolution: 1080, floor: 1080) && P.meetsFloor(resolution: 2160, floor: 1080)
                      && !P.meetsFloor(resolution: 720, floor: 1080) && P.meetsFloor(resolution: 480, floor: nil)
                      && P.meetsFloor(resolution: 0, floor: 0),
@@ -49,7 +119,76 @@ import Foundation
         precondition(!playPath.contains("SeriesSourceSticky.record(seriesKey: meta.id, addon: sourceAddon")
                      && !playPath.contains("SeriesSourceSticky.record(seriesKey: meta.id, addon: sourceOrigin?.addon"),
                      "launch cannot persist a source before accepted playback")
+        // Every automatic binge lane ranks with the watched source class: prepare, the cold advance, the
+        // preload, the episode panel and the Continue Watching resolver. Fresh picks and downloads never do.
+        let tvPlayer = try String(contentsOfFile: paths[0], encoding: .utf8)
+        precondition(tvPlayer.components(separatedBy: "keepInstantSource: choice?.keepsInstantSource == true").count >= 3
+                     && tvPlayer.contains("keepInstantSource: keepInstantSource,"),
+                     "tvOS cold advance and preload keep the watched source class")
+        // One pin per automatic lane, so reverting any single lane to the non-strict ranking fails on its own.
+        func section(_ text: String, from start: String, to end: String) -> String {
+            guard let tail = text.components(separatedBy: start).dropFirst().first else { return "" }
+            return tail.components(separatedBy: end).first ?? ""
+        }
+        let tvColdAdvance = section(tvPlayer, from: "// Keep this in lockstep with resolvePreloadedEpisode.",
+                                    to: "let hint = episodeHint(for: newMeta)")
+        precondition(tvColdAdvance.contains("qualityFloor: choice?.resolution,")
+                     && tvColdAdvance.contains("keepInstantSource: choice?.keepsInstantSource == true,")
+                     && tvColdAdvance.contains("strictEpisode: true,"),
+                     "the tvOS cold end-of-episode advance ranks through the strict automatic order")
+        let tvPreload = section(tvPlayer, from: "Preload of the NEXT episode is an",
+                                to: "for candidate in candidates where")
+        precondition(tvPreload.contains("keepInstantSource: keepInstantSource,")
+                     && tvPreload.contains("strictEpisode: true,"),
+                     "the tvOS next-episode preload ranks through the strict automatic order")
+        let applePlayer = try String(contentsOfFile: "app/Sources/PlayerScreen.swift", encoding: .utf8)
+        for (name, player) in [("tvOS", tvPlayer), ("iOS and macOS", applePlayer)] {
+            let failover = section(player, from: "private func failoverPick(", to: "\n    }\n")
+            precondition(failover.contains("qualityFloor: choice.resolution,")
+                         && failover.contains("keepInstantSource: keepInstant, strictEpisode: true,"),
+                         "\(name) mid-play failover of a series ranks through the strict automatic order")
+            // The first frame anchors the binge to the source on screen: its add-on, release, label and picture.
+            let anchor = section(player, from: "private func rememberWatchedSourceClass(seriesKey key: String) {",
+                                 to: "invalidate")
+            precondition(anchor.contains("let stream = currentStream")
+                         && anchor.contains("seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,")
+                         && anchor.contains("decodedResolution: decoded, labelResolution: label, addon: origin?.addon")
+                         && anchor.contains("bingeGroup: stream?.behaviorHints?.bingeGroup")
+                         && anchor.contains("installation: origin?.installation")
+                         && anchor.contains("displayedHeight: summary?.height"),
+                         "\(name) anchors the series to its actual installation, release and measured picture")
+            precondition(anchor.contains("seriesItemAnchored = origin != nil")
+                         && player.contains("WatchedRelease.mountedOrigin("),
+                         "\(name) records only a proven scoped mount after its first frame")
+            let untried = section(player, from: "private func nextUntriedStream() -> CoreStream? {", to: "let remaining =")
+            precondition(untried.contains("guard let key = seriesStickyKey")
+                         && untried.contains("seriesItemAnchored || decodedQualityGateApplies")
+                         && untried.contains("origin.installation == choice.installation")
+                         && untried.contains("proof.groups(currentSourceGroups, directOnly: true)")
+                         && !failover.contains("StreamRanking.best("),
+                         "\(name) requires a current scoped mount even before first frame and never uses an unscoped fallback")
+            precondition(player.contains("nativeUsenetLease?.isClosed == true")
+                         && player.contains("waitGeneration ==") && player.contains("waitEpisode =="),
+                         "\(name) retires closed local leases and stale lookup waits")
+            precondition(player.components(separatedBy: "seriesItemAnchored = false").count
+                         == player.components(separatedBy: "currentPickWasExplicit = ").count,
+                         "\(name) clears the first-frame anchor mark at every load start")
+        }
+        precondition(detail.contains("keepInstantSource: preserveChosenRelease && choice.keepsInstantSource")
+                     && detail.contains("keepInstantSource: choice.keepsInstantSource,"),
+                     "iOS Continue Watching resolver and detail advance keep the watched source class")
+        let preparer = try String(contentsOfFile: "app/SourcesiOS/iOSNextEpisodePreparer.swift", encoding: .utf8)
+        let panel = try String(contentsOfFile: "app/SourcesTV/TVEpisodePanel.swift", encoding: .utf8)
+        precondition(preparer.contains("strictEpisode: true") && panel.contains("strictEpisode: true")
+                     && detail.contains("strictEpisode: preserveChosenRelease")
+                     && detail.contains("strictEpisode: true")
+                     && preparer.contains("EpisodePreparationSelection(best)")
+                     && !preparer.contains("iOSResolveRankedEpisodeCandidate(")
+                     && preparer.contains("keepInstantSource: choice.keepsInstantSource")
+                     && panel.contains("keepInstantSource: choice.keepsInstantSource"),
+                     "the next-episode preparer and the tvOS episode panel keep the watched source class")
         let batch = try String(contentsOfFile: paths[2], encoding: .utf8)
+        precondition(!batch.contains("keepInstantSource"), "downloads are not binge picks")
         precondition(batch.contains("sticky: job.sticky"))
         precondition(batch.contains("let downloadCandidates = candidates.filter { job.downloadOwner.allows($0) }"),
                      "batch candidates must retain the captured download owner")

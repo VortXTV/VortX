@@ -1247,6 +1247,7 @@ enum TMDBClient {
         let collection: CollectionResult
         let currentTMDBID: Int
         let datedParts: [MetaPreview]
+        let libraryFranchise: LibraryFranchise?
     }
 
     /// The TMDB collection a MOVIE belongs to (the `belongs_to_collection` on /movie/{id}), with every entry
@@ -1269,14 +1270,16 @@ enum TMDBClient {
         guard let found = await collectionWithPosition(imdbID: imdbID, type: type),
               let currentTMDBID = found.currentTMDBID else { return nil }
         return CollectionChronology(collection: found.collection, currentTMDBID: currentTMDBID,
-                                    datedParts: found.collection.parts.filter { found.datedIDs.contains($0.id) })
+                                    datedParts: found.collection.parts.filter { found.datedIDs.contains($0.id) },
+                                    libraryFranchise: found.libraryFranchise)
     }
 
     /// Shared loader for the two public collection calls: the collection in release order plus
     /// the matched movie's TMDB id (nil when /find missed, which leaves only the rail).
     private static func collectionWithPosition(
         imdbID: String, type: String
-    ) async -> (collection: CollectionResult, currentTMDBID: Int?, datedIDs: Set<String>)? {
+    ) async -> (collection: CollectionResult, currentTMDBID: Int?, datedIDs: Set<String>,
+                libraryFranchise: LibraryFranchise?)? {
         guard type != "series", imdbID.hasPrefix("tt") else { return nil }
         let key = ApiKeys.effectiveTMDBKey()
         guard let found = await get("/find/\(imdbID)?external_source=imdb_id&api_key=\(key)"),
@@ -1312,7 +1315,8 @@ enum TMDBClient {
                   date.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else { return nil }
             return "tmdb:\(tid)"
         })
-        return (CollectionResult(id: collectionID, name: name, parts: previews), tmdbID, datedIDs)
+        let franchise = LibraryFranchise.verified(imdb: imdbID, find: found, movie: movie, payload: payload)
+        return (CollectionResult(id: collectionID, name: name, parts: previews), tmdbID, datedIDs, franchise)
     }
 
     /// The framed "Part of the <X> Collection" header from a TMDB collection name. TMDB names already end in

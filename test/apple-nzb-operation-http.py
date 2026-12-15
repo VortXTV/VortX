@@ -18,15 +18,22 @@ engine_failures = {
     "indexer-refused-legacy": (502, {"error": "nzb_indexer_error"}),
     "indexer-bad-code": (502, {"error": "nzb_indexer_error", "indexerCode": True}),
     "indexer-http": (502, {"error": "nzb_indexer_http_429"}),
-    "segment-gap": (502, {"error": "nzb_segment_gap"}),
-    "article-missing": (502, {"error": "article_missing"}),
-    "provider-timeout": (504, {"error": "provider_timeout"}),
+    "segment-gap": (502, {"error": "nzb_segment_gap", "postHash": "b" * 64}),
+    "conflict": (502, {"error": "missing_on_every_provider", "postHash": "b" * 64, "key": "conflict"}),
+    "unknown-post": (502, {"error": "article_missing"}),
+    "other-post": (502, {"error": "missing_on_every_provider", "postHash": "c" * 64}),
+    "article-missing": (502, {"error": "article_missing", "postHash": "b" * 64}),
+    "bare-timeout": (504, {}),
+    "wrong-status": (400, {"error": "provider_timeout"}),
+    "denied": (400, {"error": "invalid_request"}),
+    "all-missing": (502, {"error": "missing_on_every_provider", "postHash": "b" * 64}),
+    "provider-timeout": (504, {"error": "provider_timeout", "postHash": "b" * 64}),
     "echo": (502, {"error": "https://fixture.invalid/get?apikey=fixture-secret"}),
 }
 capabilities = {
     "version": 1, "raw": True, "multipartYenc": True, "checksumsRequired": True,
     "archives": ["rar4-store", "rar5-store", "7z-copy"],
-    "operationCancellation": True, "operationIdFormat": "uuid",
+    "operationCancellation": True, "operationIdFormat": "uuid", "segmentHealth": 1, "outcomes": {"version": 2},
     "selection": {"fileIdx": True, "fileMustInclude": True, "episode": True,
                   "fileIdxOrder": "nzb-media-or-archive-entry-order", "regexSyntax": "bare-or-js-ims"},
 }
@@ -71,6 +78,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with lock:
             creates.append(value)
         scenario = value["nzbUrls"][0].split("/")[-1]
+        if scenario.startswith("pair-"):
+            # Two independent fixed outcomes. No credential from the request is echoed.
+            first, second = scenario[5:].split("_")
+            scenario = first if "@one.invalid:" in value["servers"][0] else second
         if scenario == "pending":
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
@@ -96,6 +107,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(200, {"missing": "key"})
         elif scenario in engine_failures:
             self.reply(*engine_failures[scenario])
+        elif scenario == "ready-memory":
+            self.reply(200, {"key": "key-" + operation, "postHash": "d" * 64})
+        elif scenario == "health-gap":
+            result = {"key": operation.replace("-", "").lower()}
+            if value.get("segmentHealth") is True:
+                result["segmentHealth"] = {"missingParts": 1}
+            self.reply(200, result)
         else:
             self.reply(200, {"key": "key-" + operation})
 

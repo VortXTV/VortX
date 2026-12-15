@@ -16,12 +16,17 @@ import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -33,15 +38,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.R
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
+import com.vortx.android.ui.components.CatalogLayoutEditorState
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.components.catalogLayoutChangeMessage
+import com.vortx.android.ui.components.catalogLayoutTitle
+import com.vortx.android.ui.components.rememberCatalogLayoutEditorState
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlin.math.roundToInt
@@ -60,8 +74,25 @@ fun CustomizeHomeScreen(
     var draggingKey by remember { mutableStateOf<String?>(null) }
     var dragOffset by remember { mutableStateOf(0f) }
     val rowHeightPx = with(LocalDensity.current) { (ROW_HEIGHT_DP + ROW_GAP_DP).dp.toPx() }
+    val catalogs = rememberCatalogLayoutEditorState()
+    val snackbars = remember { SnackbarHostState() }
+    val change = catalogs?.lastChange
+    val changeMessage = change?.let { catalogLayoutChangeMessage(it) }
+    val undoLabel = stringResource(R.string.catalog_layout_undo)
+    LaunchedEffect(change) {
+        // A newer edit restarts this effect, which replaces the older prompt.
+        val editor = catalogs ?: return@LaunchedEffect
+        val message = changeMessage ?: return@LaunchedEffect
+        val result = snackbars.showSnackbar(message, actionLabel = undoLabel, withDismissAction = true,
+            duration = SnackbarDuration.Long)
+        when {
+            result == SnackbarResult.ActionPerformed -> editor.undo()
+            editor.lastChange == change -> editor.dismissUndo()
+        }
+    }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbars) },
         topBar = {
             TopAppBar(
                 title = { Text("Customize Home", style = VortXTheme.type.cardTitle) },
@@ -154,6 +185,101 @@ fun CustomizeHomeScreen(
                     }
                 }
             }
+            catalogs?.let { CatalogLayoutSection(it) }
+        }
+    }
+}
+
+/** Per-catalog hide and order for this profile, the same synced layout Apple's catalog editor writes. */
+@Composable
+private fun CatalogLayoutSection(editor: CatalogLayoutEditorState) {
+    val entries = editor.entries
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(top = VortXTheme.spacing.lg),
+        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+    ) {
+        Text(
+            stringResource(R.string.catalog_layout_section_title),
+            style = VortXTheme.type.sectionTitle,
+            modifier = Modifier.semantics { heading() },
+        )
+        Text(
+            stringResource(R.string.catalog_layout_section_body),
+            style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
+        )
+        val problem = editor.loadProblem.takeIf { editor.addons == null }
+        val status = when {
+            problem == CatalogLayoutEditorState.LoadProblem.SIGN_IN -> R.string.catalog_layout_sign_in
+            problem != null -> R.string.catalog_layout_load_failed
+            editor.addons == null -> R.string.catalog_layout_loading
+            entries.isEmpty() -> R.string.catalog_layout_empty
+            else -> null
+        }
+        if (status != null) {
+            Text(stringResource(status), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            // Signing in happens elsewhere; Customize Home loads again when the viewer comes back.
+            if (problem == CatalogLayoutEditorState.LoadProblem.FAILED) {
+                val retryDescription = stringResource(R.string.catalog_layout_retry_description)
+                TextButton(onClick = editor::retry, modifier = Modifier.semantics { contentDescription = retryDescription }) {
+                    Text(stringResource(R.string.catalog_layout_retry))
+                }
+            }
+            return@Column
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
+            TextButton(onClick = editor::groupByAddon) { Text(stringResource(R.string.catalog_layout_group)) }
+            TextButton(onClick = editor::resetOrder, enabled = editor.hasSavedOrder) {
+                Text(stringResource(R.string.catalog_layout_reset))
+            }
+        }
+        entries.forEachIndexed { index, entry ->
+            key(entry.key) { CatalogLayoutRow(editor, entry, index, isLast = index == entries.lastIndex) }
+        }
+    }
+}
+
+@Composable
+private fun CatalogLayoutRow(editor: CatalogLayoutEditorState, entry: com.vortx.android.home.CatalogLayoutEditor.Entry,
+                             index: Int, isLast: Boolean) {
+    val title = catalogLayoutTitle(entry)
+    val shown = !entry.hidden
+    val rowDescription = stringResource(
+        if (shown) R.string.catalog_layout_row_description else R.string.catalog_layout_row_hidden_description,
+        title, entry.addonName,
+    )
+    SurfaceCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = VortXTheme.spacing.md, end = VortXTheme.spacing.xs,
+                top = VortXTheme.spacing.xs, bottom = VortXTheme.spacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+        ) {
+            Column(modifier = Modifier.weight(1f).semantics { contentDescription = rowDescription }) {
+                Text(
+                    title,
+                    style = VortXTheme.type.cardTitle.copy(
+                        color = if (shown) VortXTheme.colors.textPrimary else VortXTheme.colors.textTertiary,
+                    ),
+                )
+                Text(entry.addonName, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+            }
+            IconButton(onClick = { editor.move(index, -1) }, enabled = index > 0) {
+                Icon(VortXIcons.chevronUp,
+                    contentDescription = stringResource(R.string.catalog_layout_move_up_description, title))
+            }
+            IconButton(onClick = { editor.move(index, 1) }, enabled = !isLast) {
+                Icon(VortXIcons.chevronDown,
+                    contentDescription = stringResource(R.string.catalog_layout_move_down_description, title))
+            }
+            val toggleDescription = stringResource(
+                if (shown) R.string.catalog_layout_hide_description else R.string.catalog_layout_show_description, title,
+            )
+            Switch(
+                checked = shown,
+                onCheckedChange = { editor.toggle(entry) },
+                modifier = Modifier.semantics { contentDescription = toggleDescription },
+            )
         }
     }
 }

@@ -3,6 +3,9 @@ package com.vortx.android.iptv
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.model.MetaItem
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.LiveTypes
 import com.vortx.android.ui.UiState
@@ -41,6 +44,25 @@ class LiveViewModel internal constructor(
 
     private val scope: CoroutineScope get() = scopeOverride ?: viewModelScope
     private var collectJob: Job? = null
+    private var boardOwner: ContinueWatchingOwner? = null
+
+    internal fun channelVisit(item: MetaItem, generation: Long): LiveChannelVisit? {
+        val epoch = PlaybackOwnerEpoch.capture() ?: return null
+        val board = state.value as? UiState.Success ?: return null
+        val owner = boardOwner ?: return null
+        if (board.data.none { row -> row.items.any { it === item } } || repo.continueWatchingOwner() != owner) return null
+        return LiveChannelVisit(this, owner, generation, item, board) {
+            boardOwner == owner && state.value === board && repo.continueWatchingOwner() == owner &&
+                PlaybackOwnerEpoch.isCurrent(epoch)
+        }
+    }
+
+    internal fun admitsChannel(visit: LiveChannelVisit, item: MetaItem): Boolean {
+        if (visit.vm !== this || !visit.current()) return false
+        val row = visit.board.data.firstOrNull { catalog -> catalog.items.any { it === item } } ?: return false
+        val admitted = repo.admitClientHomeRows(listOf(row.copy(items = listOf(item))), visit.owner).getOrNull()
+        return admitted?.singleOrNull()?.items?.singleOrNull() == item && visit.current()
+    }
 
     init {
         load()
@@ -57,6 +79,7 @@ class LiveViewModel internal constructor(
 
     fun load() {
         collectJob?.cancel()
+        boardOwner = null
         _state.value = UiState.Loading
         collectJob = scope.launch {
             val reducer = HomeUpdateReducer()
@@ -81,6 +104,7 @@ class LiveViewModel internal constructor(
                     // sign-out clear), so reaching here means the board has content to classify.
                     val reduced = reducer.reduce(update) ?: return@collect
                     val liveRows = (reduced as UiState.Success).data.filter(::isLiveRow)
+                    boardOwner = update.owner.takeIf { liveRows.isNotEmpty() && it.profileId == update.profileId }
                     when {
                         liveRows.isNotEmpty() -> _state.value = UiState.Success(liveRows)
                         // Empty live set is a real, settled answer only once the WHOLE board has loaded

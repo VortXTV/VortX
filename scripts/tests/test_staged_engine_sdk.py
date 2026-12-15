@@ -105,7 +105,7 @@ class StagedMacOSSourceContract(unittest.TestCase):
         ):
             self.assertIn(token, BUILDER)
         self.assertLess(BUILDER.index("destination must be fresh and absent"), BUILDER.index('source "$REPO_ROOT/scripts/native-rust-toolchain-env.sh"'))
-        self.assertLess(BUILDER.index("destination must be fresh and absent"), BUILDER.index("rustup +nightly-2026-07-19 target add"))
+        self.assertLess(BUILDER.index("destination must be fresh and absent"), BUILDER.index("rustup +nightly-2026-12-13 target add"))
 
     def test_staged_only_options_without_mode_fail_before_resolver(self):
         builder_path = str(SCRIPTS / "build-ffi-xcframework.sh")
@@ -139,7 +139,7 @@ class StagedMacOSSourceContract(unittest.TestCase):
         self.assertNotIn("target add", staged)
         self.assertNotIn("iphoneos", staged)
         self.assertNotIn("appletvos", staged)
-        self.assertEqual(len(re.findall(r"cargo \+nightly-2026-07-19 build", staged)), 1)
+        self.assertEqual(len(re.findall(r"cargo \+nightly-2026-12-13 build", staged)), 1)
         self.assertEqual(len(re.findall(r"--target aarch64-apple-darwin", staged)), 1)
         self.assertIn("$STAGED_PRELOCALIZE_ROOT/VortxEngine", BUILDER)
         self.assertIn("$STAGED_OUT_ROOT/VortxEngine.xcframework", BUILDER)
@@ -168,6 +168,13 @@ while IFS=' ' read -r slice triple; do
             ARTIFACT,
         )
         self.assertIn('done <<< "$NATIVE_SLICES"', ARTIFACT)
+
+    def test_unexpected_native_exports_fail_without_printing_their_names(self):
+        for script in (BUILDER, ABI):
+            diagnostic, = (line for line in script.splitlines() if 'echo "unexpected public native exports' in line)
+            self.assertIn('-z "$unexpected"', diagnostic)
+            self.assertIn('exit 1', diagnostic)
+            self.assertNotIn('$unexpected', diagnostic.split('echo ', 1)[1])
 
     def test_staged_abi_verifier_is_explicit_and_keeps_full_apple_gate(self):
         self.assertIn('platform" == apple-macos-arm64-staged', ABI)

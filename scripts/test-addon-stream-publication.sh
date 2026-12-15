@@ -379,7 +379,7 @@ nice -n 15 node "$publication_supervisor" run 60 "$publication_test_dir/compile-
   /usr/bin/xcrun swiftc -parse-as-library -warnings-as-errors -whole-module-optimization \
   -swift-version "$publication_swift_version" -strict-concurrency=complete -j 1 -num-threads 1 \
   -module-cache-path "$publication_test_dir/module-cache" \
-  -D VORTX_NATIVE_DATA_ENGINE "${publication_guarded_flags[@]}" \
+  -D DEBUG -D VORTX_NATIVE_DATA_ENGINE "${publication_guarded_flags[@]}" \
   "$publication_test_dir/Collaborators.swift" \
   "$publication_test_dir/inputs/app/SourcesShared/CoreModels.swift" \
   "$publication_test_dir/ProductionPublication.swift" \

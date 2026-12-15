@@ -2,16 +2,11 @@ import Foundation
 
 // The runner inserts the actual production display methods and all three consumer
 // expressions. Only state, source values and parsing counters are fixture collaborators.
-private struct CoreStream {
-    let id: String
-    let token: String
-    let size: Double
-    let seeders: Int
-}
-private struct CoreStreamSourceGroup {
-    let id: String
-    let addon: String
-    let streams: [CoreStream]
+// Transport hints distinguish records that deliberately share CoreStream.id.
+private extension CoreStream {
+    var token: String { behaviorHints!.filename! }
+    var size: Double { Double(fileIdx! % 7) }
+    var seeders: Int { fileIdx! % 9 - 1 }
 }
 @MainActor private enum StreamRanking {
     static var sizeReads: [String: Int] = [:]
@@ -29,10 +24,21 @@ private struct CoreStreamSourceGroup {
 
 // PRODUCTION_ROWS
 @MainActor private struct ProductionSourceList {
+    #if PINNED_BASELINE
     var groups: [CoreStreamSourceGroup]
+    var renderLimit = 100
+    #else
+    // Vary the initial page size to exercise the unchanged production planner at 0 and 2.
+    static var sourceWindowInitial = 100
+    var sourceWindow = SourceResultWindow()
+    var sourceRows: [SourceQuickFilterPolicy.Group]
+    var renderLimit: Int {
+        get { Self.sourceWindowInitial }
+        set { Self.sourceWindowInitial = newValue }
+    }
+    #endif
     var sourceFilter: String?
     var collapsed: Set<String> = []
-    var renderLimit = 100
     var sortMode: SourceSort = .best
     // PRODUCTION_METHODS
     func plan() -> (groups: [WindowedGroup], shown: Int, expandable: Int) { windowedPlan }
@@ -76,8 +82,8 @@ private final class ProductionDiagnosticConsumers {
     }
     static func streams(_ prefix: String, count: Int) -> [CoreStream] {
         (0..<count).map { index in
-            CoreStream(id: "row-\(index / 2)", token: "\(prefix)-\(index)",
-                       size: Double(index % 7), seeders: index % 9 - 1)
+            let data = Data(#"{"url":"https://example.invalid/row-\#(index / 2)","fileIdx":\#(index),"behaviorHints":{"filename":"\#(prefix)-\#(index)"}}"#.utf8)
+            return try! JSONDecoder().decode(CoreStream.self, from: data)
         }
     }
     static func expected(_ streams: [CoreStream], mode: ProductionSourceList.SourceSort) -> [String] {
@@ -123,19 +129,32 @@ private final class ProductionDiagnosticConsumers {
             CoreStreamSourceGroup(id: "base-two", addon: "Two", streams: later),
             CoreStreamSourceGroup(id: "base-three", addon: "Three", streams: streams("third", count: 300)),
         ]
+        check(first[0].id == first[1].id && first[0] != first[1], "fixture has repeated IDs with distinct records")
+        #if PINNED_BASELINE
+        let identities = groups.map(\.addon)
+        #else
+        let identities = groups.map(\.id)
+        // Distinct installs can have the same display name.
+        let displays = [groups[0], groups[1], CoreStreamSourceGroup(id: identities[2], addon: groups[0].addon, streams: groups[2].streams)]
+        let index = SourceQuickFilterPolicy.Index(groups: displays, reportedTags: { _ in [] })
+        #endif
         for mode in ProductionSourceList.SourceSort.allCases {
+            #if PINNED_BASELINE
             var list = ProductionSourceList(groups: groups, sortMode: mode)
+            #else
+            var list = ProductionSourceList(sourceRows: index.groups, sortMode: mode)
+            #endif
             StreamRanking.reset()
             let plan = list.plan()
             check(plan.shown == 100 && plan.expandable == 2_040, "\(mode) row and expandable budgets")
-            check(plan.groups.map(\.id) == ["One", "Two", "Three"], "\(mode) keeps budget-exhausted headers")
+            check(plan.groups.map(\.id) == identities, "\(mode) keeps budget-exhausted headers")
             check(plan.groups.map { $0.group.id } == groups.map(\.id), "\(mode) preserves transport identities")
             // Under All every add-on shows its top rows: an equal share each, the remainder to the first.
             check(plan.groups.map(\.rows.count) == [34, 33, 33], "\(mode) shares the window across add-ons")
             check(zip(plan.groups, [first, later, streams("third", count: 300)]).allSatisfy { group, source in
                 group.rows.map { $0.stream.token } == Array(expected(source, mode: mode).prefix(group.rows.count))
             }, "\(mode) descending order and stable ties")
-            check(plan.groups.allSatisfy { Set($0.rows.map(\.id)).count == $0.rows.count }, "\(mode) repeated content IDs retain distinct row suffixes")
+            check(plan.groups.allSatisfy { Set($0.rows.map(\.id)).count == $0.rows.count }, "\(mode) repeated content IDs retain distinct row identities")
             let reads = mode == .size ? StreamRanking.sizeReads : StreamRanking.seederReads
             check(mode == .best ? reads.isEmpty : reads.count == 2_040 && reads.values.allSatisfy { $0 == 1 }, "\(mode) comparator keys parsed once per stream")
 
@@ -153,18 +172,49 @@ private final class ProductionDiagnosticConsumers {
             check(StreamRanking.sizeReads.isEmpty && StreamRanking.seederReads.isEmpty, "\(mode) zero budget performs no parsing")
 
             list.renderLimit = 100
-            list.collapsed = ["One"]
+            list.collapsed = [identities[0]]
             StreamRanking.reset()
             let collapsed = list.plan()
             check(collapsed.groups[0].rows.isEmpty && collapsed.shown == 100 && collapsed.expandable == 1_900, "\(mode) collapsed header spends no rows")
             check(collapsed.groups[1].rows.map { $0.stream.token } == Array(expected(later, mode: mode).prefix(50))
                   && collapsed.groups[2].rows.count == 50, "\(mode) expanded groups share the window")
 
-            list.sourceFilter = "Three"
+            list.sourceFilter = identities[2]
             let filtered = list.plan()
-            check(filtered.groups.map(\.id) == ["Three"] && filtered.shown == 100 && filtered.expandable == 300, "\(mode) addon filter preserves counts")
+            check(filtered.groups.map(\.id) == [identities[2]] && filtered.shown == 100 && filtered.expandable == 300, "\(mode) addon filter preserves counts")
+            #if PINNED_BASELINE
             list.renderLimit = 200
+            #else
+            list.sourceWindow.showMore(id: identities[2], shown: filtered.shown, total: filtered.expandable, step: 100)
+            #endif
             check(list.plan().shown == 200, "\(mode) show-more grows the same group window")
+            #if !PINNED_BASELINE
+            list.sourceFilter = nil
+            list.collapsed = []
+            let expanded = list.plan()
+            check(expanded.groups.map(\.rows.count) == [34, 33, 200], "\(mode) one group grows without taking siblings' rows")
+            check(zip(plan.groups, expanded.groups).allSatisfy { before, after in
+                before.rows == Array(after.rows.prefix(before.rows.count))
+            }, "\(mode) growth preserves sorted row identities")
+            list.sourceWindow.showAcross(expanded.groups.map { ($0.id, $0.rows.count, $0.group.streams.count) }, step: 100)
+            let shared = list.plan()
+            check(shared.groups.map(\.rows.count) == [68, 66, 233], "\(mode) shared growth spends one page on unseen rows")
+            list.collapsed = [identities[2]]
+            StreamRanking.reset()
+            let folded = list.plan()
+            check(folded.groups.map(\.rows.count) == [68, 66, 0] && folded.expandable == 1_740,
+                  "\(mode) collapse suppresses a previously expanded group")
+            check(!StreamRanking.sizeReads.keys.contains { $0.hasPrefix("third-") }
+                  && !StreamRanking.seederReads.keys.contains { $0.hasPrefix("third-") },
+                  "\(mode) collapsed group performs no parsing")
+            list.collapsed = []
+            let rebuilt = SourceQuickFilterPolicy.Index(groups: displays.reversed(), previous: index, reportedTags: { _ in [] })
+            list.sourceRows = rebuilt.groups
+            let reordered = list.plan()
+            check(reordered.groups.count == shared.groups.count && zip(shared.groups.reversed(), reordered.groups)
+                .allSatisfy { $0.id == $1.id && $0.rows == $1.rows },
+                  "\(mode) order changes preserve exact row IDs and expansion by group")
+            #endif
         }
     }
     static func main() {

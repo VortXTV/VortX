@@ -3330,11 +3330,11 @@ enum PlayerLiveContractTests {
         let playerScreenLoad = sourceSection(
             playerScreen,
             from: "private func loadIntoPlayer(",
-            to: "private func retryResumeSameSource()")
+            to: "\n    }")
         let tvPlayerLoad = sourceSection(
             tvPlayer,
             from: "private func loadIntoPlayer(",
-            to: "/// Switch the playing source")
+            to: "\n    }")
         let tvStallReload = sourceSection(
             tvPlayer,
             from: "private func reloadAtPlayhead()",
@@ -4204,19 +4204,20 @@ enum PlayerLiveContractTests {
                 "engine.loadFile(",
               ]))
         check("wiring: both surfaces provide a pre-mount origin and tvOS waits for async account resume",
-              playerScreen?.contains(".resumeOrigin(avSurfaceResumeOrigin ?? resumeSeconds)") == true
+              playerScreen?.contains(".resumeOrigin(avSurfaceResumeOrigin ?? episodeResumeOrigin)") == true
                   && tvPlayer?.contains("if let resumeOrigin = initialAVResumeOrigin") == true
                   && tvPlayer?.contains(".resumeOrigin(resumeOrigin)") == true
                   && tvPlayer?.contains("resumeSeconds = await account.resumeOffset(for: m)") == true)
+        func configuresBeforeAllLoads(_ body: String?, expectedLoads: Int) -> Bool {
+            guard let body else { return false }
+            let parts = body.components(separatedBy: "player.loadFile(")
+            return parts.count == expectedLoads + 1
+                && parts[0].contains("player.configureResumeOrigin(seconds: requestedResumeOrigin)")
+                && parts.dropLast().allSatisfy { $0.hasSuffix("candidateToken = ") }
+        }
         check("wiring: every in-place surface load configures origin before loadFile",
-              sourceContainsInOrder(playerScreenLoad, [
-                "player.configureResumeOrigin(seconds: requestedResumeOrigin)",
-                "player.loadFile(",
-              ])
-                  && sourceContainsInOrder(tvPlayerLoad, [
-                    "player.configureResumeOrigin(seconds: requestedResumeOrigin)",
-                    "candidateToken = player.loadFile(",
-                  ]))
+              configuresBeforeAllLoads(playerScreenLoad, expectedLoads: 1)
+                  && configuresBeforeAllLoads(tvPlayerLoad, expectedLoads: 4))
         check("wiring: tvOS preserves explicit subtitles across every automatic stall replacement",
               sourceContainsInOrder(tvStallReload, [
                   "let recoveryToken = coordinator.player is AVPlayerEngineController",

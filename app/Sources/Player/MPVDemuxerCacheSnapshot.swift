@@ -45,18 +45,41 @@ struct MPVDemuxerCacheSnapshot {
             }
             let value = list.pointee.values[index]
             switch key {
-            case "fw-bytes", "debug-low-level-seeks":
+            case "fw-bytes", "debug-low-level-seeks", "debug-byte-level-seeks":
                 if value.format == MPV_FORMAT_INT64, value.u.int64 >= 0,
                    let integer = Int(exactly: value.u.int64) { integers[key] = integer }
             case "debug-seeking":
                 if value.format == MPV_FORMAT_DOUBLE, value.u.double_.isFinite { doubles[key] = value.u.double_ }
-            case "underrun", "idle":
+            case "underrun", "idle", "eof":
                 if value.format == MPV_FORMAT_FLAG, value.u.flag == 0 || value.u.flag == 1 {
                     flags[key] = value.u.flag == 1
                 }
+            case "seekable-ranges":
+                if let start = Self.earliestRangeStart(value) { doubles["seekable-start"] = start }
             default: break
             }
         }
+    }
+
+    /// The earliest `start` of the cached seekable ranges, so a seek before it is known to leave the cache.
+    private static func earliestRangeStart(_ value: mpv_node) -> Double? {
+        guard value.format == MPV_FORMAT_NODE_ARRAY, let ranges = value.u.list,
+              ranges.pointee.num > 0, ranges.pointee.num <= 64, let entries = ranges.pointee.values else { return nil }
+        var earliest: Double?
+        for index in 0..<Int(ranges.pointee.num) {
+            let range = entries[index]
+            guard range.format == MPV_FORMAT_NODE_MAP, let map = range.u.list,
+                  map.pointee.num > 0, map.pointee.num <= 8,
+                  let keys = map.pointee.keys, let values = map.pointee.values else { continue }
+            for field in 0..<Int(map.pointee.num) {
+                guard let key = keys[field], String(cString: key) == "start" else { continue }
+                let start = values[field]
+                if start.format == MPV_FORMAT_DOUBLE, start.u.double_.isFinite {
+                    earliest = min(earliest ?? start.u.double_, start.u.double_)
+                }
+            }
+        }
+        return earliest
     }
 
     func integer(_ key: String) -> Int? { integers[key] }

@@ -6,6 +6,7 @@
 //   - an account-scoped journal of explicit edits, ACKed only after serialized successful writes.
 // vault.ts owns session persistence and encrypted transport. Journals carry no session/key/socket URL.
 
+import { BADGE_DEFAULTS, BADGE_KEYS } from "./sourceBadgeSettings";
 import { clearSession, validateSession, migrateSession, sessionOwner, startSessionAuthority, onSessionAuthority, captureSessionOwnership, completeAuthAttempt, fetchSync, connectSyncSocket, mutateSyncDoc, SyncUpgradeRequiredError, SyncSessionExpiredError, type Session, type AuthAttempt, type AuthResult } from "./vault";
 import {
   mergeInstalledAddons,
@@ -17,6 +18,8 @@ import {
   webProgressEntries,
   webProgressTombstones,
   installedUrls,
+  libraryItem,
+  libraryText,
   mergeLibrary,
   mergeContinueWatching,
   mergeLibraryForScope,
@@ -31,7 +34,10 @@ import {
 } from "./store";
 import {
   mergeSyncedProfiles,
+  bindBadgeAccount,
   profiles as localProfiles,
+  selectedStorageProfile,
+  temporaryGuestProfile,
   activeProfileId,
   isOwnerProfile,
   onProfilesChange,
@@ -52,13 +58,13 @@ import {
   mainProfileId,
 } from "./syncSettings";
 import { CINEMETA_URL, loadAddon } from "./addon";
-import type { MetaItem } from "./types";
 import { effectiveAddonRemovals, applyAddonIntents } from "./addonRemovals";
 import { projectNativeSync, type NativeSyncProjection } from "./nativeSyncProjection";
 import { HOST_MAX_CLOCK, applyHostIntent, createHostIntent, hostSettingField, watchlistField, watchlistValue, type HostIntent, type HostTarget } from "./nativeHostEdits";
 import { applyProfileIntent, createProfileIntent, profileIntentAcknowledged, applyAddonEventIntent, addonEventAcknowledged, addonIdentity, type ProfileIntent, type AddonEventIntent } from "./nativeBrowserEvents";
 import { canonicalJSON } from "./nativeProfileEvents";
 import { purgeAllSubtitleTiming } from "./subtitleTimingStore";
+import { purgeAllLiveMemory } from "./liveGuide";
 let appliedNativeProjection: NativeSyncProjection | null = null;
 function nativeSettingsTarget(profile: NativeSyncProjection["profiles"][number]): string { return `${profile.id}|${profile.binding}`; }
 
@@ -72,10 +78,14 @@ const listeners = new Set<Listener>();
 
 /** Vault has already recorded the historical transition before these fallible consumers run. */
 function setSession(next: Session | null): void {
-  // Saved subtitle timing is device-local and keyed by profile, and the owner's key is the same in every
-  // account: sign-out and another account adopting the browser remove it. Not the first hydration at launch.
+  // Saved subtitle timing and the Live TV memory are device-local and keyed by profile, and the owner's key is the
+  // same in every account: sign-out and another account adopting the browser remove them. Not the first hydration
+  // at launch.
   const previousAccount = cached === undefined ? undefined : cached?.account.id.toLowerCase() ?? null;
-  if (previousAccount !== undefined && previousAccount !== (next?.account.id.toLowerCase() ?? null)) purgeAllSubtitleTiming();
+  if (previousAccount !== undefined && previousAccount !== (next?.account.id.toLowerCase() ?? null)) {
+    purgeAllSubtitleTiming();
+    purgeAllLiveMemory();
+  }
   cached = next;
   try { bindSettingsSyncState(next); } catch { /* retained intents remain; authority is not rolled back */ }
   if (next && sessionOwner().mode === "blocked") {
@@ -160,10 +170,11 @@ function cwEntriesFrom(items: unknown): CWEntry[] {
   const arr = asObjArr(items);
   const out: CWEntry[] = [];
   arr.forEach((it, i) => {
-    if (typeof it.id !== "string" || typeof it.type !== "string" || typeof it.name !== "string") return;
-    const t = Number(it.t);
-    const d = Number(it.d);
-    if (!(t > 0) || !(d > 0) || t / d >= 0.95) return; // not started / already finished
+    const item = libraryItem(it);
+    if (!item || (it.v != null && it.v !== "" && !libraryText(it.v))) return;
+    const t = typeof it.t === "number" || typeof it.t === "string" ? Number(it.t) : NaN;
+    const d = typeof it.d === "number" || typeof it.d === "string" ? Number(it.d) : NaN;
+    if (!Number.isFinite(t) || !Number.isFinite(d) || t <= 0 || d <= 0 || t / d >= 0.95) return;
     // lastWatched may be an ISO string OR an epoch (seconds or ms). Missing/unparseable clocks retain
     // source order in the non-positive range. Never synthesize wall-clock freshness: doing that would
     // make an undated stale account row newer than a real local removal tombstone.
@@ -172,11 +183,8 @@ function cwEntriesFrom(items: unknown): CWEntry[] {
     else if (typeof it.lastWatched === "number") updatedAt = it.lastWatched < 1e12 ? it.lastWatched * 1000 : it.lastWatched;
     if (!Number.isFinite(updatedAt) || updatedAt <= 0) updatedAt = -i;
     out.push({
-      id: it.id,
-      type: it.type,
-      name: it.name,
-      poster: typeof it.poster === "string" ? it.poster : undefined,
-      resumeId: typeof it.v === "string" && it.v ? it.v : it.id, // overlay items carry the resume episode id
+      ...item,
+      resumeId: typeof it.v === "string" && it.v ? it.v : item.id, // overlay items carry the resume episode id
       position: t,
       duration: d,
       updatedAt,
@@ -196,7 +204,7 @@ function rosterFromDoc(vortx: Record<string, unknown>, doc: Record<string, unkno
     .map((p, i) => {
       const st = p.settings && typeof p.settings === "object" ? (p.settings as Record<string, unknown>) : {};
       const avatar = typeof st.avatar === "string" && st.avatar.trim() ? st.avatar.trim() : undefined;
-      return { id: String(p.id), name: String(p.name ?? `Profile ${i + 1}`), main: !!p.main || i === 0, avatar };
+      return { id: String(p.id), name: String(p.name ?? `Profile ${i + 1}`), main: !!p.main || i === 0, avatar, kids: st.isKids === true };
     });
   const mains = roster.filter((p) => p.main);
   if (mains.length > 1) {
@@ -216,8 +224,10 @@ function rosterFromDoc(vortx: Record<string, unknown>, doc: Record<string, unkno
       if (tombIds.has(id)) continue;
       if (e.deleted) { byId.delete(id); continue; }
       const base = byId.get(id);
-      if (base) byId.set(id, { ...base, name: typeof e.name === "string" && e.name ? e.name : base.name });
-      else byId.set(id, { id, name: String(e.name ?? "Profile"), main: false });
+      const settings = e.settings as Record<string, unknown> | undefined;
+      const kids = typeof settings?.isKids === "boolean" ? settings.isKids : base?.kids;
+      if (base) byId.set(id, { ...base, kids, name: typeof e.name === "string" && e.name ? e.name : base.name });
+      else byId.set(id, { id, name: String(e.name ?? "Profile"), main: false, kids });
     }
     roster = [...byId.values()];
   }
@@ -236,6 +246,7 @@ export function applySyncDoc(doc: Record<string, unknown> | null | undefined): b
 function applySyncDocument(doc: Record<string, unknown> | null | undefined): ProjectionOutcome {
   if (!doc || typeof doc !== "object") return "unavailable";
   discardTransferredIntents(settingsSyncState);
+  settingsSyncState.legacyBadgeProfile = false;
   if (Object.prototype.hasOwnProperty.call(doc, "nativeSync")) {
     try {
       const session = settingsSyncState.session;
@@ -257,6 +268,7 @@ function applySyncDocument(doc: Record<string, unknown> | null | undefined): Pro
   setNativeAccountProjection(null);
   setNativeProfiles("", null);
   withSuppressedUp(() => applySyncDocLocally(doc));
+  settingsSyncState.legacyBadgeProfile = mainProfileId(doc) !== null;
   return "applied";
 }
 
@@ -267,6 +279,19 @@ function nativeSettingsPatch(profile: NativeSyncProjection["profiles"][number]):
 function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, unknown>): void {
   const changed = JSON.stringify(appliedNativeProjection) !== JSON.stringify(view);
   appliedNativeProjection = view;
+  // A legacy look edit cannot migrate into a native profile with a different binding.
+  // Keep its local profile snapshot and retire only the unsupported outbound fields.
+  let retiredBadges = false;
+  for (const key of BADGE_KEYS) {
+    if (!settingsSyncState.pendingKeys.delete(key)) continue;
+    settingsSyncState.nativeSettingKeys.delete(key);
+    delete settingsSyncState.nativeSettingBindings[key];
+    retiredBadges = true;
+  }
+  if (retiredBadges) {
+    if (!settingsSyncState.pendingKeys.size) settingsSyncState.pendingSettings = null;
+    persistIntents(settingsSyncState);
+  }
   setNativeAccountProjection(view, () => ({
     addons: Object.values(settingsSyncState.addonIntents).filter((intent) =>
       intent.profileId === view.ownerProfileId && view.profiles.find((profile) => profile.main)?.binding === intent.binding),
@@ -397,8 +422,7 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
 
   // Owner library (vortx.library: [{id,name,type,poster,t,d,lastWatched,v,...}]). The app emits t/d in
   // seconds (the dashboard + now the web app derive Continue Watching from each item's progress).
-  const libItems = (Array.isArray(vortx.library) ? vortx.library : []) as Array<Record<string, unknown>>;
-  const libraryChanged = mergeLibrary(libItems as unknown as MetaItem[]);
+  const libraryChanged = mergeLibrary(vortx.library);
 
   // Apply bilateral timestamped removals BEFORE any live union so stale account/app rows cannot resurrect
   // a clear or >=95%-finished title. Older documents simply omit webProgress.removed.
@@ -418,7 +442,7 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
 
   // Continue Watching for the OWNER: derive from the synced library items' t/d progress, plus any explicit
   // vortx.continueWatching the app emits. cwEntriesFrom is shared with the per-profile hydration below.
-  if (mergeContinueWatching([...cwEntriesFrom(vortx.continueWatching), ...cwEntriesFrom(libItems)])) cwChanged = true;
+  if (mergeContinueWatching([...cwEntriesFrom(vortx.continueWatching), ...cwEntriesFrom(vortx.library)])) cwChanged = true;
 
   // Profiles roster + per-profile (byProfile) library/CW. Without this the webapp only ever showed the
   // local "You" profile and never the user's real synced roster, and secondary profiles had empty
@@ -435,7 +459,7 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
       // Apple writes the same timestamped canonical-key removals beside this profile's library. Fold them
       // before its live rows, in addition to webProgress.removed above, so either surface can dismiss safely.
       if (mergeContinueWatchingTombstonesForScope(pid, tombstonesFrom(rec.removed))) byProfileChanged = true;
-      if (mergeLibraryForScope(pid, asObjArr(rec.library) as unknown as MetaItem[])) byProfileChanged = true;
+      if (mergeLibraryForScope(pid, rec.library)) byProfileChanged = true;
       const cwSrc = Array.isArray(rec.continueWatching) ? rec.continueWatching : rec.library;
       if (mergeContinueWatchingForScope(pid, cwEntriesFrom(cwSrc))) byProfileChanged = true;
     }
@@ -737,6 +761,7 @@ const NATIVE_HOST_SETTING_DEFAULTS: Partial<Settings> = { autoplayTrailers: true
 // them on an identity change prevents account A from remaining live while account B is still hydrating.
 // Settings absent here are device-local and intentionally survive the transition.
 const ACCOUNT_SCOPED_SETTING_DEFAULTS: Partial<Settings> = {
+  ...BADGE_DEFAULTS,
   accentID: "vortx",
   background: "warm",
   textScale: 1,
@@ -762,7 +787,15 @@ const ACCOUNT_SCOPED_SETTING_DEFAULTS: Partial<Settings> = {
   subtitleEdge: "outline",
 };
 
+// Settings the account decides that this browser reads but never writes: Match words as patterns says how the
+// synced Hide and Require words read (see settingsPatchFromDoc). Reset with the account-scoped settings on an
+// identity change, and never queued for the account, so it is in none of the sync lists.
+const ACCOUNT_READ_SETTING_DEFAULTS: Partial<Settings> = {
+  keywordsAreRegex: false,
+};
+
 interface SettingsSyncState {
+  legacyBadgeProfile: boolean;
   session: Session | null;
   requiresStoredSession: boolean;
   ownsStoredSession: () => boolean;
@@ -1135,10 +1168,11 @@ function copySettings(settings: Settings): Settings {
   return { ...settings, sourceOrder: [...settings.sourceOrder] };
 }
 
-// profiles.ts deliberately owns only these six fields per profile. Every other Settings field is shared
+// profiles.ts owns these fields per profile. Every other Settings field is shared
 // account state even while an overlay is active.
 const PROFILE_SCOPED_SETTING_KEYS: readonly (keyof Settings)[] = [
   "accentID",
+  ...BADGE_KEYS,
   "background",
   "textScale",
   "audioLang",
@@ -1169,13 +1203,14 @@ function initialOwnerSettings(): Settings {
 function createSettingsSyncState(session: Session | null, ownerSnapshot?: Settings): SettingsSyncState {
   const requiresStoredSession = !!session && hasSessionDescriptor();
   const state: SettingsSyncState = {
+    legacyBadgeProfile: false,
     session,
     requiresStoredSession,
     ownsStoredSession: session ? captureStoredSession(session, requiresStoredSession) : () => true,
     suppressUpDepth: 0,
     pushTimer: undefined,
-    pendingKeys: new Set(),
-    nativeSettingKeys: new Set(),
+    pendingKeys: new Set<keyof Settings>(),
+    nativeSettingKeys: new Set<keyof Settings>(),
     nativeSettingBindings: {},
     retainedNativeSettings: {},
     pendingSettings: null,
@@ -1194,6 +1229,13 @@ settingsSyncState = createSettingsSyncState(null);
 
 function bindSettingsSyncState(session: Session | null): void {
   if (sameAccountScope(settingsSyncState.session, session)) {
+    // A missing session descriptor on reload can leave an account roster on disk.
+    // Clear only its badge choices. A genuinely local profile has no account digest.
+    if (!session && localProfiles()[0]?.badgeAccount) {
+      const badges = bindBadgeAccount(undefined);
+      withSuppressedUp(() => updateSettings(badges.active));
+      mergeOwnerSettings(badges.owner);
+    }
     if (!sameSession(settingsSyncState.session, session)) settingsSyncState.writeReconnectRequired = false;
     settingsSyncState.requiresStoredSession ||= !!session && hasSessionDescriptor();
     settingsSyncState.session = session;
@@ -1206,17 +1248,21 @@ function bindSettingsSyncState(session: Session | null): void {
   setNativeAccountProjection(null);
   setNativeProfiles("", null);
   releaseJournals(settingsSyncState);
+  const badges = bindBadgeAccount(session?.account.id);
   let resetSnapshot: Settings | undefined;
   withSuppressedUp(() => {
     resetSnapshot = updateSettings({
       ...ACCOUNT_SCOPED_SETTING_DEFAULTS,
+      ...ACCOUNT_READ_SETTING_DEFAULTS,
+      ...badges.active,
       ...nativeHostReset,
       sourceOrder: [...(ACCOUNT_SCOPED_SETTING_DEFAULTS.sourceOrder ?? [])],
     });
   });
-  settingsSyncState = createSettingsSyncState(session, resetSnapshot);
+  settingsSyncState = createSettingsSyncState(session, { ...resetSnapshot!, ...badges.owner });
   if (session) {
-    withSuppressedUp(() => updateSettings(settingsSyncState.ownerSettingsSnapshot));
+    const active = isOwnerProfile(activeProfileId()) ? {} : badges.active;
+    withSuppressedUp(() => updateSettings({ ...settingsSyncState.ownerSettingsSnapshot, ...active }));
     scheduleIntentPush(settingsSyncState, 350);
   }
 }
@@ -1746,9 +1792,10 @@ registerCwSyncPusher((hint) => {
   if (!currentSession()) return; // signed out: progress stays local
   if (!hint) return; // automatic writes only carry the explicit edit, never an inherited account store
   const state = settingsSyncState;
-  const scope = isOwnerProfile(activeProfileId()) ? "" : activeProfileId();
+  // Use the exact target of the accepted local edit. A second selection can fail
+  // or already name a different viewer by the time storage returns.
+  const { scope, binding } = hint;
   discardTransferredIntents(state);
-  const binding = appliedNativeProjection?.profiles.find((profile) => profile.id === activeProfileId())?.binding;
   const previous = state.progressIntents[scope];
   if (previous?.binding && binding !== previous.binding) state.progressIntents[`${scope}|${previous.binding}`] = { ...previous, scope };
   const prior = previous?.binding === binding ? previous : undefined;
@@ -1764,10 +1811,15 @@ registerCwSyncPusher((hint) => {
   persistIntents(state);
   scheduleIntentPush(state, WEBPROGRESS_PUSH_DELAY);
 }, () => {
-  const state = settingsSyncState, session = currentSession(), profileId = activeProfileId();
-  const binding = appliedNativeProjection?.profiles.find((profile) => profile.id === profileId)?.binding;
-  return () => state === settingsSyncState && sameAccountScope(state.session, session) && activeProfileId() === profileId &&
-    appliedNativeProjection?.profiles.find((profile) => profile.id === profileId)?.binding === binding;
+  const state = settingsSyncState, session = currentSession(), selected = selectedStorageProfile();
+  const guest = !selected && !session && sessionOwner().mode === "guest" ? temporaryGuestProfile() : null;
+  return () => {
+    if (state !== settingsSyncState || !sameAccountScope(state.session, session)) return false;
+    if (!selected) return !!guest && sessionOwner().mode === "guest" && temporaryGuestProfile() === guest;
+    const live = selectedStorageProfile();
+    return live?.id === selected.id && live.owner === selected.owner && live.nativeScope === selected.nativeScope &&
+      live.binding === selected.binding && live.kids === selected.kids;
+  };
 });
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => {
@@ -1985,10 +2037,13 @@ onSettingsChange((next) => {
     : mergeOwnerSettings(sharedSettingsPatch(next));
   const changedKeys = changedSettingKeys(previousOwner, ownerNext);
   if (!changedKeys.length) {
-    return; // the overlay changed only one of its six profile-scoped fields
+    return; // the overlay changed only its profile-scoped fields
   }
   rememberOwnerSettings(ownerNext);
-  const syncableKeys = syncableSettingsKeys(changedKeys).filter((key) => !appliedNativeProjection || !PROFILE_SCOPED_SETTING_KEYS.includes(key));
+  const syncableKeys = syncableSettingsKeys(changedKeys).filter((key) => {
+    if (BADGE_KEYS.some(badge => badge === key)) return state.legacyBadgeProfile;
+    return !appliedNativeProjection || !PROFILE_SCOPED_SETTING_KEYS.includes(key);
+  });
   if (!syncableKeys.length) return;
   const session = currentSession();
   if (!session || state !== settingsSyncState || !sameSession(state.session, session)) return;

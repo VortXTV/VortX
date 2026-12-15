@@ -23,7 +23,7 @@ struct ProbeValue<Value>: Sendable {
     }
 }
 
-struct PlaybackMeta { var libraryId = "tt-probe"; var season: Int? = 1; var episode: Int? = 2 }
+struct PlaybackMeta { var type = "series"; var libraryId = "tt-probe"; var season: Int? = 1; var episode: Int? = 2 }
 enum ProbePanel: String { case speed, subtitles, audio, video, quality, sources, episodes, chapters, sleep, playerSettings }
 final class ProbeEffects {
     var events: [String] = []
@@ -73,6 +73,7 @@ struct PlayerScreen {
     }()
     let effects = ProbeEffects()
     let scrubThumbnails = ProbeThumbnails()
+    func showScrubPreview(at time: Double) { scrubThumbnails.show(time: time) }
     var coordinator: ProbeCoordinator { ProbeCoordinator(player: effects) }
     @ProbeValue var hideTask: Task<Void, Never>? = nil
     @ProbeValue var isLive = false
@@ -105,7 +106,6 @@ struct PlayerScreen {
     var chapterFractions = [0.1, 0.5, 0.9]
     var skipSegments = [SkipSegment(kind: .intro, start: 0, end: 60),
                         SkipSegment(kind: .credits, start: 2_600, end: 2_700)]
-    var endsAtClock: String? = "Ends at 22:30"
     var speed = 1.0
     var audioTracks: [Int] = [1]
     var hasMultipleQualities = true
@@ -125,7 +125,10 @@ struct PlayerScreen {
     @ProbeValue var skipDBEditType = SkipDBSubmitView.SegmentType.intro
     @ProbeValue var skipDBShowEndTime = true
     @ProbeValue var skipDBSubmitResult: Bool? = nil
-    @ProbeValue var skipDBSubmitError: String? = nil
+    @ProbeValue var skipDBReceipt: String? = nil
+    var skipDBSubmitError: String? = nil
+    func skipDBIssue(_ meta: PlaybackMeta) -> String? { skipDBSubmitError }
+    func skipDBSummary(_ meta: PlaybackMeta) -> String? { "Send to VortX" }
     @ProbeValue var skipDBPreviewing = false
     @ProbeValue var skipDBPreviewReturnPosition: Double? = nil
     @ProbeValue var skipDBPreviewWasPaused = false
@@ -140,6 +143,17 @@ struct PlayerScreen {
     func scheduleHide() { effects.events.append("hide") }
     func openPanel(_ panel: ProbePanel) { effects.events.append(panel.rawValue) }
     func grabFrame() { effects.events.append("grab") }
+    final class TestPartyLobby {
+        var chatExpanded = false
+        func toggleChat(_ ticket: Int) {
+            precondition(ticket == 3)
+            chatExpanded.toggle()
+        }
+    }
+    let partyLobby = TestPartyLobby()
+    var playerChatTicket: Int?
+    func playerChatTicket(eligible: @autoclosure () -> Bool) -> Int? { eligible() ? playerChatTicket : nil }
+    func noteInteraction() { effects.events.append("interaction") }
     var currentWatchPartyContext: WatchPartyApplyContext? = nil
     func beginWatchParty() { effects.events.append("watchParty") }
     func publishWatchPartyControl(_ action: String, position: Double) {
@@ -150,7 +164,7 @@ struct PlayerScreen {
     func restartFromBeginning() { effects.events.append("restart") }
     func seedSkipDBEditor() { effects.events.append("seed-editor") }
     func engageLock() { effects.events.append("lock") }
-    func doSkipDBSubmit(meta: PlaybackMeta) async { effects.events.append("submit") }
+    func doSkipDBSubmit(meta: PlaybackMeta) { effects.events.append("submit") }
     func trickplayPopup(time: Double) -> some View { Text("\(time)") }
     func trickplayBubbleOffset(sliderWidth: CGFloat) -> CGFloat { 0 }
 }
@@ -225,6 +239,8 @@ enum PlayerBottomBarConstructionProbe {
                 }
             }
         }
+        precondition(SkipDBSubmitView.SegmentType.available(in: "movie") == [.intro, .outro, .preview])
+        precondition(SkipDBSubmitView.SegmentType.available(in: "series") == [.intro, .recap, .outro, .preview])
         // Exercise actual production editor closures even if a platform postpones child layout.
         for type in SkipDBSubmitView.SegmentType.allCases {
             for showEnd in [false, true] {
@@ -380,15 +396,45 @@ enum PlayerBottomBarConstructionProbe {
         precondition(!screen.touchOptionsActions.contains { ["restart", "editor"].contains($0.id) })
         screen.isLive = false
         screen.showSkipDBEdit = false
-        for width: CGFloat in [320, 390, 844, 1_024] {
+        screen.currentWatchPartyContext = WatchPartyApplyContext()
+        screen.playerChatTicket = 3
+        for width: CGFloat in [300, 320, 375, 390, 440, 568, 844, 1_024] {
             host(ProbeTouchChrome(screen: screen), width: width, height: width > 500 ? 390 : 700)
         }
+        #if os(iOS)
+        for width: CGFloat in [.nan, .infinity, -.infinity, -1, 0] {
+            precondition(PlayerTransportToolbar.inlineCount(width: width, count: 9) == 0)
+        }
+        precondition(PlayerTransportToolbar.inlineCount(width: .greatestFiniteMagnitude, count: 9) == 9)
+        for width: CGFloat in [236, 268, 288, 343, 358, 393, 408, 443, 444, 812] {
+            for count in 1...9 {
+                let shown = PlayerTransportToolbar.inlineCount(width: width, count: count)
+                let slots = shown + (shown < count ? 1 : 0)
+                precondition(shown >= min(2, count) && shown <= count)
+                precondition(CGFloat(slots * 44 + (slots - 1) * 6) <= width)
+                precondition(shown == count || CGFloat((slots + 1) * 44 + slots * 6) > width)
+            }
+        }
+        #endif
         host(ProbeTouchChrome.options(screen: screen), width: 300, height: 380)
     }
 
     static func verifyCallbacks() {
         let screen = PlayerScreen()
         let toolbar = screen.bottomTransportToolbar
+        precondition(toolbar.watchParty == nil && toolbar.partyChat == nil)
+        var joined = PlayerScreen()
+        joined.currentWatchPartyContext = WatchPartyApplyContext()
+        precondition(joined.bottomTransportToolbar.watchParty != nil && joined.bottomTransportToolbar.partyChat == nil)
+        joined.playerChatTicket = 3
+        precondition(joined.bottomTransportToolbar.partyChat?.title == "Show chat")
+        joined.bottomTransportToolbar.partyChat?.action()
+        precondition(joined.bottomTransportToolbar.partyChat?.title == "Hide chat")
+        joined.bottomTransportToolbar.partyChat?.action()
+        precondition(!joined.partyLobby.chatExpanded && joined.effects.events == ["interaction", "interaction"])
+        joined.currentWatchPartyContext = nil
+        let expired = joined.bottomTransportToolbar
+        precondition(expired.watchParty == nil && expired.partyChat == nil)
         let buttons = [toolbar.speed, toolbar.subtitles, toolbar.audio!, toolbar.aspect, toolbar.quality!,
                        toolbar.sources!, toolbar.episodes!, toolbar.chapters!, toolbar.grab, toolbar.sleep]
         precondition(buttons.map(\.title) == ["Speed", "Subtitles", "Audio", "Aspect", "Quality", "Sources", "Episodes", "Chapters", "Grab", "Sleep"])
@@ -445,7 +491,10 @@ struct ProbeTouchChrome: View {
                         PlaybackMetadataPill(id: "range", text: "HDR", systemImage: "sun.max", accessibilityLabel: "HDR"),
                         PlaybackMetadataPill(id: "audio", text: "EAC3 6ch", systemImage: "speaker.wave.3", accessibilityLabel: "EAC3 six channels")],
                     close: PlayerTouchIconButton(icon: "chevron.down", label: "Close player", action: {}),
-                    pictureInPicture: { AnyView(PlayerTouchIconButton(icon: "pip.enter", label: "Picture in Picture", action: {})) },
+                    pictureInPicture: { AnyView(HStack(spacing: 4) {
+                        PlayerTouchIconButton(icon: "tv", label: "Cast", action: {})
+                        PlayerTouchIconButton(icon: "pip.enter", label: "Picture in Picture", action: {})
+                    }) },
                     aspect: PlayerTouchAspectButton(mode: "original", toggle: {}, select: { _ in }),
                     fullscreen: PlayerTouchIconButton(icon: "arrow.up.left.and.arrow.down.right", label: "Fullscreen", action: {}),
                     options: PlayerTouchOptionsButton(presented: .constant(false),
@@ -480,7 +529,9 @@ final class PlayerBottomBarProbeDelegate: NSObject, UIApplicationDelegate {
             if !visualOnly { PlayerBottomBarConstructionProbe.run() }
             if ProcessInfo.processInfo.environment["PLAYER_PROBE_SCREENSHOT"] == "1" {
                 UserDefaults.standard.set("wave", forKey: SeekBarStyle.storageKey)
-                let screen = PlayerScreen()
+                var screen = PlayerScreen()
+                screen.currentWatchPartyContext = WatchPartyApplyContext()
+                screen.playerChatTicket = 3
                 screen.timePosClock.position = 900
                 PlayerBottomBarConstructionProbe.host(ProbeTouchChrome(screen: screen),
                     width: UIScreen.main.bounds.width, height: UIScreen.main.bounds.height)

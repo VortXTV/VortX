@@ -60,10 +60,13 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platform-tools platforms;android-37.0 build-tools;36.0.0 cmake;4.1.2"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;4.1.2"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Prepare verified Kotlin Compose plugin for Android CI
+        run: bash scripts/prepare-android-compose-ci.sh
 
       - name: Install Android NDK (must match ndkVersion in app/build.gradle.kts)
         run: |
@@ -124,7 +127,7 @@ jobs:
           VORTX_KEYSTORE_PASSWORD: vortx-adhoc-ci-store
           VORTX_KEY_ALIAS: adhoc-release
           VORTX_KEY_PASSWORD: vortx-adhoc-ci-store
-        run: ./gradlew :app:assembleFullRelease :app:assemblePlayRelease :app:bundlePlayRelease --no-daemon --stacktrace
+        run: ./gradlew :app:assembleFullRelease :app:assemblePlayRelease :app:bundlePlayRelease --no-daemon --max-workers=1 --no-parallel -Pkotlin.compiler.execution.strategy=in-process --stacktrace
 
       - name: Check player startup caller contracts
         run: |
@@ -188,6 +191,20 @@ jobs:
           --tests com.vortx.android.sync.NativeAccountAttemptTest
           --tests com.vortx.android.engine.NativeWatchedMigrationProducerTest
           --tests com.vortx.android.sync.VortXSyncManagerStaleAddonEnvelopeTest
+          --tests com.vortx.android.sync.VortXSyncManagerBackupSchedulerTest
+          --tests com.vortx.android.engine.NativeNzbSourcesTest
+          --tests com.vortx.android.engine.NativeProviderBatchTest
+          --tests com.vortx.android.engine.NativeXperienceCatalogSourceTest
+          --tests com.vortx.android.engine.VortxNativeSessionTest
+          --tests com.vortx.android.engine.NativeSourceIndexRepositoryTest
+          --tests com.vortx.android.engine.NativeXperienceWriteTest
+          --tests com.vortx.android.engine.SourceListTargetSettlementTest
+          --tests com.vortx.android.library.NativeWatchlistStoreTest
+          --tests com.vortx.android.integrations.ProviderCredentialRaceSourceContractTest
+          --tests com.vortx.android.security.FailClosedCredentialStoreSourceContractTest
+          --tests com.vortx.android.trickplay.CommunityTrickplayConsentContractTest
+          --tests com.vortx.android.ui.tv.TvDebridCloudSearchContractTest
+          --tests com.vortx.android.ui.viewmodel.AndroidParityIntegrationContractTest
           --tests com.vortx.android.ui.viewmodel.PlaybackResolveFenceTest
           --tests com.vortx.android.ui.randompick.RandomPickPolicyTest
           --tests com.vortx.android.ui.randompick.RandomLibraryPickModelTest
@@ -222,8 +239,93 @@ jobs:
           --tests com.vortx.android.usenet.UsenetVerdictAccountScopeTest
           --tests com.vortx.android.usenet.NativeNzbTransportTest
           --tests com.vortx.android.engine.StreamRankingUsenetVerdictTest
+          --tests com.vortx.android.engine.StreamRankingKeepInstantSourceTest
+          --tests com.vortx.android.sources.SeriesSourceStickyWatchedClassTest
+          --tests com.vortx.android.ui.viewmodel.WantedAddonPreparationBudgetTest
+          --tests com.vortx.android.player.BingeQualityAdmissionTest
+          --tests com.vortx.android.player.PlayerScreenAutoSkipContractTest
+          --tests com.vortx.android.player.PlayerSourceSwitchingTest
+          --tests com.vortx.android.player.NextEpisodePreloadPolicyTest
+          --tests com.vortx.android.ui.viewmodel.PreparedEpisodeSlotTest
+          --tests com.vortx.android.engine.StreamingServerSelectionTest
+          --tests com.vortx.android.ui.viewmodel.PreparedSlotFreshnessAtCreditsTest
           --tests com.vortx.android.engine.SourceListVerdictLabelsTest
           --tests com.vortx.android.ui.components.SourceRowSpokenStateTest
+          --tests com.vortx.android.ambient.AmbientIdleControllerTest
+          --tests com.vortx.android.backup.PlayerTimeSettingsBackupTest
+          --tests com.vortx.android.cast.CastHistoryTransactionTest
+          --tests com.vortx.android.catalog.SpokenLanguagesClientTest
+          --tests com.vortx.android.config.LanguageIndexFlagParityTest
+          --tests com.vortx.android.debrid.DebridPlaybackProvenanceTest
+          --tests com.vortx.android.debrid.TorBoxUsenetWaitPresentationTest
+          --tests com.vortx.android.debrid.TorBoxUsenetWaitTest
+          --tests com.vortx.android.deeplink.VortXDeepLinkTest
+          --tests com.vortx.android.deeplink.VortXLinkGateTest
+          --tests com.vortx.android.deeplink.VortXLinkStartTest
+          --tests com.vortx.android.deeplink.VortXLinkVectorsTest
+          --tests com.vortx.android.downloads.OfflinePlaybackIdentityTest
+          --tests com.vortx.android.engine.AddonManifestResourcesTest
+          --tests com.vortx.android.engine.SourcePreferenceVectorsTest
+          --tests com.vortx.android.engine.SourceRowFactsFixtureTest
+          --tests com.vortx.android.home.CatalogLayoutEditorTest
+          --tests com.vortx.android.home.ImportedCatalogsTest
+          --tests com.vortx.android.imports.MdbListMyListsModelTest
+          --tests com.vortx.android.imports.MdbListUserListsFixtureTest
+          --tests com.vortx.android.iptv.LiveTVPreferencesAccountOwnerTest
+          --tests com.vortx.android.iptv.LiveTVPreferencesTest
+          --tests com.vortx.android.network.NetworkSharesTest
+          --tests com.vortx.android.nzb.NzbIndexerClientCapsTest
+          --tests com.vortx.android.nzb.NzbIndexerTestTransportTest
+          --tests com.vortx.android.pairing.SendToTvEnvelopeTest
+          --tests com.vortx.android.player.BingePrefetchHandoffTest
+          --tests com.vortx.android.player.BingePrefetchScreenWiringTest
+          --tests com.vortx.android.player.ControllerActionTableTest
+          --tests com.vortx.android.player.PlayerHoldGestureChainTest
+          --tests com.vortx.android.player.PlayerHoldToSpeedTest
+          --tests com.vortx.android.player.PlayerKeyboardShortcutTest
+          --tests com.vortx.android.player.PlayerRecoveryParityTest
+          --tests com.vortx.android.player.PlayerSubtitleDropWiringTest
+          --tests com.vortx.android.player.PlayerTimeChromeTest
+          --tests com.vortx.android.player.PlayerTimeLabelTest
+          --tests com.vortx.android.player.PlayerTimeLabelWiringTest
+          --tests com.vortx.android.player.PlayerTvFocusContractTest
+          --tests com.vortx.android.player.SessionAudioPresetRecipeTest
+          --tests com.vortx.android.player.SubtitleLinePickerRowsTest
+          --tests com.vortx.android.player.SubtitleTimingChromeContractTest
+          --tests com.vortx.android.player.extras.PlayerHandoffResultTest
+          --tests com.vortx.android.player.subtitles.SubtitleFileDropTest
+          --tests com.vortx.android.player.subtitles.SubtitleTimingMathTest
+          --tests com.vortx.android.player.subtitles.SubtitleTimingToolsTest
+          --tests com.vortx.android.profile.CatalogKeyFixtureTest
+          --tests com.vortx.android.remote.DeviceLinkWireTest
+          --tests com.vortx.android.security.CredentialBackupRulesTest
+          --tests com.vortx.android.singularity.LanguageIndexClientTest
+          --tests com.vortx.android.singularity.LanguageIndexConsentTest
+          --tests com.vortx.android.singularity.TitleLanguageObservationsTest
+          --tests com.vortx.android.singularity.TitleLanguageRowTest
+          --tests com.vortx.android.sources.SourceQuickFilterMemoryAccountOwnerTest
+          --tests com.vortx.android.sources.SourceSearchTest
+          --tests com.vortx.android.sources.VerifiedTrackFactsTest
+          --tests com.vortx.android.ui.PreparedUpNextWiringContractTest
+          --tests com.vortx.android.ui.TitleLanguageChipsWiringContractTest
+          --tests com.vortx.android.ui.VortXLinkShellWiringContractTest
+          --tests com.vortx.android.ui.badges.SourceBadgeBackupTest
+          --tests com.vortx.android.ui.badges.SourceBadgeContractTest
+          --tests com.vortx.android.ui.components.CatalogLayoutEditorStateTest
+          --tests com.vortx.android.ui.components.CatalogLayoutNoteTimingTest
+          --tests com.vortx.android.ui.components.SourceSearchFieldTalkBackTest
+          --tests com.vortx.android.ui.screens.NzbIndexerTestCopyTest
+          --tests com.vortx.android.ui.theme.AccentInkContrastTest
+          --tests com.vortx.android.ui.theme.ThemeFileCopyTest
+          --tests com.vortx.android.ui.theme.ThemeFileTest
+          --tests com.vortx.android.ui.tv.TvAmbientFeedTest
+          --tests com.vortx.android.ui.tv.TvCommunityTrickplayNavigationContractTest
+          --tests com.vortx.android.ui.tv.TvDetailInitialFocusTest
+          --tests com.vortx.android.ui.tv.TvTorBoxWaitPlacementTest
+          --tests com.vortx.android.ui.viewmodel.CatalogLayoutApplyTest
+          --tests com.vortx.android.ui.viewmodel.DetailTorBoxWaitsTest
+          --tests com.vortx.android.ui.viewmodel.PreparedEpisodePickStoreTest
+          --tests com.vortx.android.ui.viewmodel.PreparedEpisodeSlotRewarmTest
           --tests 'com.vortx.android.engine.NativeOwnAccountSourcesTest.malformed own row is held without losing valid siblings or raw source bytes'
           --no-daemon --stacktrace
 
@@ -284,6 +386,15 @@ jobs:
           -Pvortx.nativeEngine=true -Pvortx.nativeResourceHost=true
           --tests com.vortx.android.player.mpv.MpvMetadataLoadIdentityTest
           --tests com.vortx.android.player.mpv.MpvSessionAudioRouteTest
+          --tests com.vortx.android.player.mpv.MpvExternalAudioLoadContractTest
+          --tests com.vortx.android.cast.CastHistoryTransactionTest
+          --tests com.vortx.android.downloads.OfflinePlaybackIdentityTest
+          --tests com.vortx.android.player.BingePrefetchScreenWiringTest
+          --tests com.vortx.android.player.PlayerRecoveryParityTest
+          --tests com.vortx.android.player.mpv.MpvKeptOpenPositionTest
+          --tests com.vortx.android.player.mpv.MpvPrefetchHandoffWiringTest
+          --tests com.vortx.android.player.mpv.MpvSeamBridgeTest
+          --tests com.vortx.android.player.mpv.MpvSubtitleVisibilityReloadTest
           --no-daemon --stacktrace
 
       - name: Retain current-source recovery test execution and skips
@@ -434,8 +545,8 @@ jobs:
       # generation here observes the same generator the release lane uses.
       - name: Install pinned XcodeGen
         env:
-          XCODEGEN_VERSION: "2.46.0"
-          XCODEGEN_SHA256: "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806"
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
         run: |
           set -euo pipefail
           workdir="$RUNNER_TEMP/xcodegen"

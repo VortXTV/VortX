@@ -186,7 +186,7 @@ struct ProfilePickerView: View {
                                     .padding(.bottom, 12)
                                     .accessibilityHidden(true)
                             }
-                            Text(isEditing ? "Edit profiles" : "Who's watching?")
+                            Text(isEditing ? String(localized: "Edit profiles") : String(localized: "Who's watching?"))
                                 .modifier(ProfilePickerText(size: layout.headingTextSize, style: .title2, design: .rounded))
                                 .foregroundStyle(.white)
                                 .multilineTextAlignment(.center)
@@ -216,7 +216,7 @@ struct ProfilePickerView: View {
                                     .background(.red.opacity(0.22), in: RoundedRectangle(cornerRadius: 16))
                                     .accessibilityIdentifier("profile-picker-error")
                                 Button("Account settings") { openAccountHelp() }
-                                    .buttonStyle(.bordered)
+                                    .buttonStyle(ChipButtonStyle(profileTinted: true))
                                     .tint(.white)
                             }
                             profileGrid(layout: layout)
@@ -295,12 +295,12 @@ struct ProfilePickerView: View {
                                        authentication: accountAuthentication)
                 .environmentObject(VortXSyncManager.shared)
         }
+        .disabled(!pickerPresentation.permitsPresentation())
         .profileCover(item: $toolsRoute) { route in
             ProfilePickerToolsView(route: route,
                 services: .live(restore: .live, accountGrant: route.accountFiles)) { closeTools(route.id) }
         }
         .onAppear { manualPINInteraction.appear(isActive: scenePhase == .active) }
-        .disabled(!pickerPresentation.permitsPresentation())
         .interactiveDismissDisabled(profileAction.isRunning || accountAuthentication.blocksDismissal)
         .task(id: artworkTaskKey) {
             guard artworkIsVisible else {
@@ -407,18 +407,21 @@ struct ProfilePickerView: View {
     private func openTools() {
         let manualAdmission = pickerPresentation.permitsTools
         guard pinTarget == nil, manualAdmission() else { return }
+        if let previous = toolsRoute { closeTools(previous.id) }
         let routeID = UUID()
-        let grant = diagnosticGrant().limiting { [self] in self.toolsRoute?.id == routeID }
+        // A copy of this picker captured before presentation can still see a nil route
+        // during SwiftUI updates. The presented cover owns this one-way admission instead.
+        let routeAdmission = ProfilePickerToolsRouteAdmission(isForeground: scenePhase == .active)
+        let grant = diagnosticGrant().limiting { routeAdmission.isPresented }
         let credential = CredentialScopeRegistry.shared.capture()
         let originalOwner: ProfilePickerToolsController.Owner?
         if nativeSync.isSignedIn, let account = nativeSync.account,
            let canonical = CredentialScope(canonicalRemoteAccountID: account.id), credential.scope == canonical {
             originalOwner = .init(credential: credential, accountID: account.id)
         } else { originalOwner = nil }
-        let routeAdmission = ProfilePickerToolsRouteAdmission(isForeground: scenePhase == .active)
         let fileGrant = ProfilePickerToolsAccountGrant(owner: originalOwner, admission: { [self] in
             // No diagnostic failure exception grants account files. PIN and foreground remain live.
-            manualAdmission() && self.pinTarget == nil && self.toolsRoute?.id == routeID && routeAdmission.permits
+            manualAdmission() && self.pinTarget == nil && routeAdmission.permits
         })
         deferredSelection.cancel()
         profileAction.cancel(preservingFailure: true)
@@ -1062,8 +1065,8 @@ private struct ProfileAvatarTile: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(ProfilePickerButtonStyle(outline: false))
-        .accessibilityLabel(isEditing ? "Edit \(profile.name)" : profile.name)
-        .accessibilityValue(profile.hasPin ? "PIN required" : (isCurrent ? "Current profile" : ""))
+        .accessibilityLabel(isEditing ? String(localized: "Edit \(profile.name)") : profile.name)
+        .accessibilityValue(profile.hasPin ? String(localized: "PIN required") : (isCurrent ? String(localized: "Current profile") : ""))
         .accessibilityIdentifier("profile-tile-\(profile.id.uuidString)")
     }
 }
@@ -1120,14 +1123,14 @@ private struct ProfilePickerActionTile: View {
                 Image(systemName: symbol).font(.system(size: side * 0.40, weight: .light))
                     .frame(width: side, height: side)
                     .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: side * 0.23, style: .continuous))
-                Text(title).modifier(ProfilePickerText(size: nameTextSize, style: .headline))
+                Text(LocalizedStringKey(title)).modifier(ProfilePickerText(size: nameTextSize, style: .headline))
             }
             .foregroundStyle(.white)
             .frame(width: side, alignment: .top)
             .contentShape(Rectangle())
         }
         .buttonStyle(ProfilePickerButtonStyle())
-        .accessibilityLabel(title == "Add" ? "Add profile" : title)
+        .accessibilityLabel(LocalizedStringKey(title == "Add" ? "Add Profile" : title))
     }
 }
 
@@ -1177,7 +1180,7 @@ struct ProfileAccountRecoveryView: View {
                 Text("VortX account").font(.title2.bold())
                 Spacer()
                 Button("Done") { dismissIfAllowed() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ChipButtonStyle(profileTinted: true))
                     .disabled(authentication.blocksDismissal)
             }
             .padding()
@@ -1322,7 +1325,7 @@ struct ProfileEditorView: View {
                 // wider than the phone and it clipped on BOTH edges ("ile", "ED Black"). LazyVStack is
                 // greedy on width and pins the column to the viewport. (Systemic fix S1.)
                 LazyVStack(alignment: .leading, spacing: usesWideEditorLayout ? Theme.Space.xl : Theme.Space.md) {
-                    Text(isNew ? "New Profile" : "Edit \(original.name)")
+                    Text(isNew ? String(localized: "New Profile") : String(localized: "Edit \(original.name)"))
                         .font(Theme.Typography.screenTitle)
                         .foregroundStyle(Theme.Palette.textPrimary)
 

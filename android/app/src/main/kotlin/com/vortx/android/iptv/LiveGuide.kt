@@ -2,9 +2,12 @@ package com.vortx.android.iptv
 
 import com.vortx.android.model.Catalog
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.OffsetDateTime
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,9 +23,21 @@ import org.json.JSONObject
  * the schedule each live channel's add-on publishes in its meta (`videos`, one per programme, `released` = start;
  * the VortX IPTV converter fills it from the playlist's XMLTV). Schedules load lazily for the rows on screen.
  */
-data class LiveGuideChannel(val id: String, val type: String, val name: String, val logo: String?, val addonBase: String)
+data class LiveGuideChannel(val id: String, val type: String, val name: String, val logo: String?, val addonBase: String) {
+    // The manifest can include an account credential. Never put it, or an add-on's video ID, in a reminder.
+    val stationKey: String by lazy { guideDigest("${addonBase.length}:$addonBase${type.length}:$type$id") }
+}
 
-data class LiveGuideProgramme(val id: String, val title: String, val startMs: Long, val endMs: Long, val overview: String?) {
+private fun guideDigest(value: String): String =
+    MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).toHexString()
+
+data class LiveGuideOccurrence internal constructor(val station: String, val event: String)
+
+data class LiveGuideProgramme(
+    val id: String, val title: String, val startMs: Long, val endMs: Long, val overview: String?,
+    val occurrence: LiveGuideOccurrence? = null,
+    val stationKey: String? = occurrence?.station,
+) {
     fun isOn(nowMs: Long): Boolean = nowMs in startMs until endMs
 }
 
@@ -44,24 +59,46 @@ object LiveGuidePolicy {
     private const val HALF_HOUR_MS = 1_800_000L
 
     /** Programmes from a channel's `videos`, in start order; each ends where the next begins, the last runs an hour. */
-    fun programmes(videos: JSONArray?): List<LiveGuideProgramme> {
+    fun programmes(
+        videos: JSONArray?, station: LiveGuideChannel? = null, attributed: Boolean = true,
+    ): List<LiveGuideProgramme> {
         if (videos == null) return emptyList()
+        fun providerId(video: JSONObject) = (video.opt("id") as? String)?.takeIf {
+            it.isNotBlank() && it == it.trim() && it != station?.id && !it.equals("null", ignoreCase = true)
+        }
+        // Count before discarding malformed times. Even an undated repeat makes the ID ambiguous.
+        val ids = HashSet<String>()
+        val repeated = HashSet<String>()
         val dated = (0 until videos.length()).mapNotNull { index ->
             val video = videos.optJSONObject(index) ?: return@mapNotNull null
+            providerId(video)?.let { if (!ids.add(it)) repeated.add(it) }
             val start = parseTime(video.optString("released")) ?: return@mapNotNull null
             video to start
         }.sortedBy { it.second }
+        val starts = dated.groupingBy { it.second }.eachCount()
+        val ends = starts.keys.zipWithNext().toMap()
         return dated.mapIndexed { index, (video, start) ->
-            val next = dated.drop(index + 1).firstOrNull { it.second > start }?.second
             val title = (video.optString("title").ifBlank { video.optString("name") }).trim()
+            val event = providerId(video)
+            val occurrence = if (attributed && station != null && event != null && event !in repeated && starts[start] == 1)
+                LiveGuideOccurrence(station.stationKey, guideDigest("${station.stationKey}:$event")) else null
             LiveGuideProgramme(
                 id = video.optString("id").ifEmpty { "p$index" },
                 title = title.ifEmpty { "Programme" },
                 startMs = start,
-                endMs = next ?: (start + DEFAULT_LENGTH_MS),
+                endMs = ends[start] ?: (start + DEFAULT_LENGTH_MS),
                 overview = video.optString("overview").takeIf { it.isNotBlank() },
+                occurrence = occurrence, stationKey = station?.stationKey,
             )
         }
+    }
+
+    /** Look only at the visible station's loaded schedule, even when browsing another time window. */
+    fun preview(channel: LiveGuideChannel, programmes: List<LiveGuideProgramme>, now: Long):
+        Pair<LiveGuideProgramme?, LiveGuideProgramme?> {
+        val slots = programmes.filter { it.stationKey == channel.stationKey && it.startMs < it.endMs }
+        val nextStart = slots.filter { it.startMs > now }.minOfOrNull { it.startMs }
+        return slots.singleOrNull { it.isOn(now) } to slots.singleOrNull { it.startMs == nextStart }
     }
 
     /** The window the guide opens on: from the current half hour, [hours] long. */
@@ -109,11 +146,19 @@ object LiveGuidePolicy {
         return "${base}meta/${pathSegment(channel.type)}/${pathSegment(channel.id)}.json"
     }
 
+    /** Neither provider nor catalogue IDs may be guessed when a configured value contains a separator. */
+    internal fun manifest(catalog: Catalog): String? {
+        val parts = catalog.id.split('|', limit = 4)
+        if (parts.size != 3 || parts.any { it.isBlank() } || parts[0] == "/manifest.json" ||
+            !parts[0].endsWith("/manifest.json") || catalog.type?.let { it != parts[1] } == true) return null
+        return parts[0]
+    }
+
     /** Unique channels from the live catalog rows (id `<add-on manifest URL>|<type>|<catalog>`), in row order. */
     fun channels(catalogs: List<Catalog>): List<LiveGuideChannel> {
         val seen = HashSet<String>()
         return catalogs.flatMap { catalog ->
-            val base = catalog.id.substringBefore('|')
+            val base = manifest(catalog).orEmpty()
             catalog.items.mapNotNull { item ->
                 if (!seen.add("${item.type.id}|${item.id}")) return@mapNotNull null
                 LiveGuideChannel(item.id, item.type.id, item.name, item.logo ?: item.poster, base)
@@ -136,6 +181,7 @@ object LiveGuidePolicy {
 /** Loads channel schedules on demand, a few at a time, and keeps them for a while (Apple `LiveGuideModel`). */
 class LiveGuideLoader(
     private val scope: CoroutineScope,
+    private val onLoaded: (LiveGuideChannel, List<LiveGuideProgramme>) -> Unit = { _, _ -> },
     private val fetch: suspend (String) -> String? = { url ->
         IPTVHttp.request("GET", url, timeoutMs = 15_000).takeIf { it.isSuccess }?.body
     },
@@ -152,15 +198,18 @@ class LiveGuideLoader(
     private val permits = Semaphore(MAX_CONCURRENT)
 
     fun request(channel: LiveGuideChannel, nowMs: Long = System.currentTimeMillis()) {
-        val current = _schedules.value[channel.id]
+        val key = channel.stationKey
+        val current = _schedules.value[key]
         if (current == Schedule.Loading) return
-        val at = synchronized(fetchedAt) { fetchedAt[channel.id] }
-        if (current != null && at != null && nowMs - at < FRESH_FOR_MS) return
-        _schedules.update { it + (channel.id to Schedule.Loading) }
+        val at = synchronized(fetchedAt) { fetchedAt[key] }
+        if (current != null && at != null && nowMs - at in 0L until FRESH_FOR_MS) return
+        _schedules.update { it + (key to Schedule.Loading) }
         scope.launch {
             val schedule = permits.withPermit { load(channel) }
-            synchronized(fetchedAt) { fetchedAt[channel.id] = System.currentTimeMillis() }
-            _schedules.update { it + (channel.id to schedule) }
+            currentCoroutineContext().ensureActive()
+            synchronized(fetchedAt) { fetchedAt[key] = System.currentTimeMillis() }
+            if (schedule is Schedule.Loaded) onLoaded(channel, schedule.programmes)
+            _schedules.update { it + (key to schedule) }
         }
     }
 
@@ -173,8 +222,12 @@ class LiveGuideLoader(
         } catch (_: Exception) {
             null
         } ?: return Schedule.Unavailable
-        val videos = runCatching { JSONObject(body).optJSONObject("meta")?.optJSONArray("videos") }.getOrNull()
-        val programmes = LiveGuidePolicy.programmes(videos)
+        val meta = runCatching { JSONObject(body).optJSONObject("meta") }.getOrNull() ?: return Schedule.Unavailable
+        // Older guides omit identity. Keep their rows usable, but never move a reminder based on them.
+        if ((meta.has("id") && meta.opt("id") != channel.id) ||
+            (meta.has("type") && meta.opt("type") != channel.type)) return Schedule.Unavailable
+        val attributed = meta.opt("id") == channel.id && meta.opt("type") == channel.type
+        val programmes = LiveGuidePolicy.programmes(meta.optJSONArray("videos"), channel, attributed)
         return if (programmes.isEmpty()) Schedule.Unavailable else Schedule.Loaded(programmes)
     }
 

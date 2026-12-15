@@ -54,8 +54,10 @@ class NetworkShareClient(private val http: OkHttpClient = DEFAULT_CLIENT) {
     }
 
     /** The visible contents of [folder] (folders first, then videos). */
-    suspend fun list(folder: String, kind: NetworkShareKind, root: String, login: Login): List<NetworkShareEntry> {
-        val outcome = if (kind == NetworkShareKind.WEBDAV) propfind(folder, root, login) else getIndex(folder, root, login)
+    suspend fun list(folder: String, kind: NetworkShareKind, root: String, login: Login,
+                     current: () -> Boolean = { true }): List<NetworkShareEntry> {
+        val outcome = if (kind == NetworkShareKind.WEBDAV) propfind(folder, root, login, current)
+            else getIndex(folder, root, login, current)
         return when (outcome) {
             is Outcome.Listing -> NetworkSharePolicy.visible(outcome.entries)
             Outcome.Unauthorized -> throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
@@ -69,10 +71,11 @@ class NetworkShareClient(private val http: OkHttpClient = DEFAULT_CLIENT) {
      * so the player starts at the final address and never carries the login to another host. HEAD first; a server
      * that refuses it gets a one-byte ranged GET whose body is never read.
      */
-    suspend fun resolveForPlayback(file: String, root: String, login: Login): String = withContext(Dispatchers.IO) {
+    suspend fun resolveForPlayback(file: String, root: String, login: Login,
+                                   current: () -> Boolean = { true }): String = withContext(Dispatchers.IO) {
         if (!NetworkSharePolicy.isInside(file, root)) throw NetworkShareException(NetworkShareException.Reason.REDIRECTED_AWAY)
-        var probe = probe(file, root, login, head = true)
-        if (probe.first == 405 || probe.first == 501) probe = probe(file, root, login, head = false)
+        var probe = probe(file, root, login, current, head = true)
+        if (probe.first == 405 || probe.first == 501) probe = probe(file, root, login, current, head = false)
         when (probe.first) {
             401, 403 -> throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
             in 300..399 -> throw NetworkShareException(NetworkShareException.Reason.REDIRECTED_AWAY)
@@ -82,12 +85,13 @@ class NetworkShareClient(private val http: OkHttpClient = DEFAULT_CLIENT) {
     }
 
     /** (status, final URL) for [file], following redirects only within the share. */
-    private fun probe(file: String, root: String, login: Login, head: Boolean): Pair<Int, String> {
+    private fun probe(file: String, root: String, login: Login, current: () -> Boolean, head: Boolean): Pair<Int, String> {
         var url = file
         repeat(MAX_REDIRECTS + 1) {
             val builder = Request.Builder().url(url)
             NetworkSharePolicy.headers(url, root, login.username, login.password).forEach { (name, value) -> builder.header(name, value) }
             val request = if (head) builder.head().build() else builder.header("Range", "bytes=0-0").get().build()
+            if (!current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
             val response = try { http.newCall(request).execute() } catch (_: IOException) {
                 throw NetworkShareException(NetworkShareException.Reason.UNREACHABLE)
             }
@@ -101,13 +105,13 @@ class NetworkShareClient(private val http: OkHttpClient = DEFAULT_CLIENT) {
         return 310 to url
     }
 
-    private suspend fun propfind(folder: String, root: String, login: Login): Outcome =
-        perform(folder, root, login, method = "PROPFIND") { body, status, url ->
+    private suspend fun propfind(folder: String, root: String, login: Login, current: () -> Boolean = { true }): Outcome =
+        perform(folder, root, login, current, method = "PROPFIND") { body, status, url ->
             if (status != 207) null else NetworkSharePolicy.parseWebDav(body, url, root)
         }
 
-    private suspend fun getIndex(folder: String, root: String, login: Login): Outcome =
-        perform(folder, root, login, method = "GET") { body, status, url ->
+    private suspend fun getIndex(folder: String, root: String, login: Login, current: () -> Boolean = { true }): Outcome =
+        perform(folder, root, login, current, method = "GET") { body, status, url ->
             if (status != 200 || !body.contains("<a ", ignoreCase = true)) null
             else NetworkSharePolicy.parseHtmlIndex(body, url, root)
         }
@@ -116,11 +120,13 @@ class NetworkShareClient(private val http: OkHttpClient = DEFAULT_CLIENT) {
         start: String,
         root: String,
         login: Login,
+        current: () -> Boolean,
         method: String,
         parse: (body: String, status: Int, url: String) -> List<NetworkShareEntry>?,
     ): Outcome = withContext(Dispatchers.IO) {
         var url = start
         repeat(MAX_REDIRECTS + 1) {
+            if (!current() || !NetworkSharePolicy.isInside(url, root)) return@withContext Outcome.NotAListing
             val request = runCatching { build(url, root, login, method) }.getOrNull() ?: return@withContext Outcome.Unreachable
             val response = try { http.newCall(request).execute() } catch (_: IOException) { return@withContext Outcome.Unreachable }
             response.use {

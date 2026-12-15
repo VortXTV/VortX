@@ -4,6 +4,9 @@ import SwiftUI
 /// browser that plays a video straight from the share (WebDAV or a web folder), no media server needed.
 struct TVNetworkSharesView: View {
     @ObservedObject private var store = NetworkShareStore.shared
+    @ObservedObject private var profiles = ProfileStore.shared
+    @State private var nextcloud: NextcloudTVViewer?
+    @State private var signInNeeded = false
     @State private var adding = false
     @State private var removing: NetworkShare?
 
@@ -16,6 +19,19 @@ struct TVNetworkSharesView: View {
                     .frame(maxWidth: 1100, alignment: .leading)
                 Button { adding = true } label: { Label("Add a share", systemImage: "plus") }
                     .buttonStyle(ChipButtonStyle(selected: false))
+                if profiles.active?.isKids == false && !profiles.needsPicker {
+                    Button {
+                        nextcloud = NextcloudTVViewer.capture()
+                        signInNeeded = nextcloud == nil
+                    } label: {
+                        Label("Browse Nextcloud with your phone", systemImage: "qrcode")
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: false))
+                    if signInNeeded {
+                        Text("Sign in to VortX and finish choosing a profile to connect.")
+                            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                    }
+                }
                 if store.shares.isEmpty {
                     Text("No shares yet. On a Synology, QNAP or TrueNAS, turn on its WebDAV service and add that address here.")
                         .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary)
@@ -37,6 +53,7 @@ struct TVNetworkSharesView: View {
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .sheet(isPresented: $adding) { TVAddNetworkShareView() }
+        .sheet(item: $nextcloud) { NextcloudTVView(viewer: $0) }
         .confirmationDialog("Remove this share?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible) {
             Button("Remove", role: .destructive) { if let share = removing { store.remove(share) }; removing = nil }
@@ -53,7 +70,12 @@ struct TVNetworkFolderView: View {
     let folder: URL?
     let title: String
     @EnvironmentObject private var presenter: PlayerPresenter
-    @State private var entries: [NetworkShareEntry]?
+    @ObservedObject private var store = NetworkShareStore.shared
+    @State private var folderListing: NetworkShareListing?
+    private var entries: [NetworkShareEntry]? { folderListing?.rows }
+    private var listingViewer: NetworkShareViewer? { folderListing?.viewer }
+    @State private var listingID = UUID()
+    @State private var playTask: Task<Void, Never>?
     @State private var errorMessage: String?
     @State private var playMessage: String?
 
@@ -68,7 +90,11 @@ struct TVNetworkFolderView: View {
                     Text(errorMessage).font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                     Button { Task { await load() } } label: { Label("Try again", systemImage: "arrow.clockwise") }
                         .buttonStyle(ChipButtonStyle(selected: false))
-                } else if let entries {
+                } else if let entries, let viewer = listingViewer, viewer == .current() {
+                    NetworkShareMatchingControls(listing: $folderListing) {
+                        playTask?.cancel()
+                        listingID = UUID()
+                    }
                     if entries.isEmpty {
                         Text("No folders or videos here.").font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                     }
@@ -79,13 +105,24 @@ struct TVNetworkFolderView: View {
                             }
                             .vortxCardButton()
                         } else {
+                            let episode = entry.matching.flatMap { store.mode($0, viewer: viewer) == .enabled ? entry.episode : nil }
+                            let series = episode.map { store.seriesName(entry, viewer: viewer) ?? $0.title }
                             Button { play(entry) } label: {
-                                TVNetworkShareRow(icon: "play.rectangle.fill", title: entry.name,
-                                                  detail: entry.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) })
+                                TVNetworkShareRow(icon: "play.rectangle.fill",
+                                    title: series.map { $0 + " · " + (episode?.code ?? "") } ?? entry.name,
+                                    detail: series == nil ? entry.size.map {
+                                        ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                                    } : entry.name)
                             }
                             .vortxCardButton()
+                            if let scan = entry.matching, episode != nil {
+                                NetworkShareSeriesEditor(entry: entry, viewer: viewer).id(scan.id)
+                            }
                         }
                     }
+                } else if folderListing != nil {
+                    Button("Reopen this folder") { Task { await load() } }
+                        .buttonStyle(ChipButtonStyle(selected: false))
                 } else {
                     ProgressView().tint(Theme.Palette.textSecondary)
                 }
@@ -95,25 +132,45 @@ struct TVNetworkFolderView: View {
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .task(id: folder) { await load() }
+        .onDisappear { playTask?.cancel(); listingID = UUID() }
     }
 
-    private func load() async {
+    @MainActor private func load() async {
+        playTask?.cancel()
+        let request = UUID()
+        listingID = request
+        folderListing = nil
+        let viewer = NetworkShareViewer.current()
         errorMessage = nil
-        do { entries = try await NetworkShareStore.shared.list(share, folder: folder) }
-        catch { errorMessage = (error as? NetworkShareError)?.message ?? NetworkShareError.unreachable.message }
+        do {
+            let listing = try await store.list(share, folder: folder, viewer: viewer)
+            guard !Task.isCancelled, listingID == request, viewer == .current(),
+                  NetworkShareStore.shared.shares.contains(share) else { return }
+            folderListing = listing
+        } catch {
+            guard !Task.isCancelled, listingID == request else { return }
+            errorMessage = (error as? NetworkShareError)?.message ?? NetworkShareError.unreachable.message
+        }
     }
 
-    /// Resolves the file's final address first (redirects only within the share), so the player never takes
-    /// the login anywhere else.
-    private func play(_ entry: NetworkShareEntry) {
+    @MainActor private func play(_ entry: NetworkShareEntry) {
+        guard let viewer = listingViewer, viewer == .current(), entries?.contains(entry) == true else {
+            playMessage = String(localized: "Reopen this folder to play its videos.")
+            return
+        }
+        playTask?.cancel()
         playMessage = nil
-        Task {
+        let listing = listingID
+        playTask = Task { @MainActor in
             do {
-                let target = try await NetworkShareStore.shared.playbackTarget(share, for: entry.url)
+                let target = try await NetworkShareStore.shared.playbackTarget(share, for: entry, viewer: viewer)
+                guard !Task.isCancelled, listingID == listing, viewer == .current(), entries?.contains(entry) == true,
+                      NetworkShareStore.shared.shares.contains(share) else { return }
                 // smb:// plays only through libmpv (its FFmpeg carries the SMB protocol), never AVPlayer.
                 presenter.request = PlaybackRequest(url: target.url, title: entry.name, headers: target.headers,
-                                                    forceMPV: share.kind == .smb)
+                                                    forceMPV: share.kind == .smb, shareCaptions: target.captions)
             } catch {
+                guard !Task.isCancelled, listingID == listing else { return }
                 playMessage = (error as? NetworkShareError)?.message ?? NetworkShareError.unreachable.message
             }
         }

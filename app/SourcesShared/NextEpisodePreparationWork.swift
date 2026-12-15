@@ -11,7 +11,7 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
     /// A season-pack preload may share the engine that is feeding the current episode. Cleanup must not remove
     /// that hash; the ordinary source-switch/exit lifecycle remains its owner.
     let protectedTorrentHash: String?
-    /// Player-owned generation minted before source work begins. Unlike the 34-second source deadline, this
+    /// Player-owned generation minted before source work begins. Unlike the source deadline, this
     /// identity survives while an already-selected local AVPlayer remux waits for the one producer slot.
     let preparedRemuxGeneration: UInt64
     /// Snapshot of the mounted playback route. The detail resolver has no player controller of its own, so it
@@ -227,7 +227,19 @@ enum PreloadProviderRotation {
 
 /// Shared source and phase budgets for tvOS and iOS/macOS next-episode preparation.
 enum NextEpisodePreparationBudget {
-    static let attemptTimeout: TimeInterval = 34
+    /// Background preparation's window for the remembered add-on, inside its attempt deadline.
+    static let wantedAddonFetchBudget: TimeInterval = 40
+    static let attemptTimeout = wantedAddonFetchBudget + wantedAddonResolutionReserve
+    /// The viewer is waiting during a cold advance. The remembered add-on gets at most this much of the
+    /// episode resolution budget, so about 40 of its 65 s stay for resolving and starting the source.
+    static let foregroundWantedAddonFetchBudget: TimeInterval = 25
+    /// The settlement window of a foreground (cold) episode resolution. Every caller is a cold advance or an
+    /// in-player alternatives fill measured from `EpisodeResolutionBudget.startedAt`.
+    static func sourceWindow(wantedAddon: String?, ordinary: TimeInterval) -> TimeInterval {
+        guard let wantedAddon, !wantedAddon.isEmpty else { return ordinary }
+        return max(ordinary, foregroundWantedAddonFetchBudget)
+    }
+
     static let addonConcurrencyLimit = 5
     static let addonFetchBudget: TimeInterval = 14
     static let minimumResolutionBudget: TimeInterval = 20
@@ -240,6 +252,21 @@ enum NextEpisodePreparationBudget {
     static let addonRequestTimeout: TimeInterval = 6
     static let stickyAddonRequestTimeout: TimeInterval = 13
     static let providerRotationStride = addonConcurrencyLimit * 4
+    /// Seconds of a preparation attempt held back for ranking, resolving and warming the winner when the
+    /// remembered add-on may answer after the shared batch. Inside the 50 s attempt it leaves that add-on about
+    /// 40 s, instead of 13 s, against aggregator lists measured at 16 to 36 s. Every other add-on keeps the 6 s
+    /// request cap and the 14 s batch.
+    static let wantedAddonResolutionReserve: TimeInterval = 10
+
+    /// How long the remembered add-on may answer: the time to the attempt deadline less the resolution
+    /// reserve. Nil when there is no reserve or that window would not outlast the shared batch, in which case
+    /// the remembered add-on stays in the batch with `stickyAddonRequestTimeout`.
+    static func wantedAddonWindow(batch: TimeInterval, untilDeadline: TimeInterval,
+                                  reserve: TimeInterval?) -> TimeInterval? {
+        guard let reserve else { return nil }
+        let window = untilDeadline - reserve
+        return window > batch ? window : nil
+    }
 
     static func requestTimeout(addon: String, wantedAddon: String?) -> TimeInterval {
         let isWanted = wantedAddon.map {

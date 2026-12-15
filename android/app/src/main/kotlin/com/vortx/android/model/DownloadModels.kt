@@ -3,6 +3,9 @@ package com.vortx.android.model
 import com.vortx.android.downloads.DownloadedSeasonBoundary
 import java.util.UUID
 
+/** Non-replayable digests. A transfer always requires a new selection and an in-memory grant. */
+data class ServerOriginalReference(val owner: String, val edition: String)
+
 /**
  * Offline downloads: the device-local data model. The Android port of Apple
  * `app/SourcesShared/DownloadModels.swift`. A download is a physical file on ONE device plus a row in the
@@ -111,6 +114,7 @@ data class DownloadRecord(
     val transferRetryCount: Int = 0,
     /** An optional exact canonical season boundary retained only in the local download index. */
     val seasonBoundary: DownloadedSeasonBoundary? = null,
+    val serverOriginal: ServerOriginalReference? = null,
 ) {
     /** Display title, episode-aware (matches the streaming episode title format). */
     val displayTitle: String

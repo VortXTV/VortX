@@ -37,6 +37,18 @@ enum SourceIndexLifecycleClock {
     }
 }
 
+// The prepared subtitle-contribution admission reaches three more app types. Inert here: this harness never
+// starts a contribution task.
+enum CredentialScopeRegistry { struct Capture: Sendable {} }
+
+enum LegacyWatchOwnership { enum TaskAdmission { case stale } }
+
+extension SourceIndexLifecycleClock {
+    static func resumeContributionTask(_ task: URLSessionTask, ifCurrent lifecycle: SourceIndexLifecycleSnapshot,
+                                       credential: CredentialScopeRegistry.Capture,
+                                       applicationEpoch: UUID) -> LegacyWatchOwnership.TaskAdmission { .stale }
+}
+
 // MARK: - Harness
 
 nonisolated(unsafe) var failures = 0
@@ -72,10 +84,23 @@ let escapeHatches: [(key: String, bakedDefault: Bool, site: String)] = [
     ("dvRemuxSubtitles",          true,  "VortXMKVRemuxStream.swift:518"),
     ("plainRemux",                true,  "PlayerEngineRouter.swift:326"),
     ("avPlayerDefault",           true,  "PlayerEngineRouter.swift:346"),
+    // The ambient screen (AmbientScreen.swift, rules in AmbientIdleController.swift). Baked ON; false stops it
+    // on every Apple TV without shipping a build, whatever the viewer chose in Settings.
+    ("ambientScreen",             true,  "AmbientScreen.swift"),
     // Found by an exhaustive read-vs-decoded key diff, not in the original report: the same defect on the
     // two paths that CONTRIBUTE user data upstream, where a working kill switch matters most.
     ("subtitleUpload",            true,  "SubtitlePoolClient.swift:426"),
     ("languageIndexContribute",   true,  "LanguageIndexClient.swift:180"),
+    // The binge final transport (libmpv opens the prepared next episode's resolved media URL). Baked ON;
+    // false sends every advance back through the add-on link without shipping a build.
+    ("bingeFinalTransport",       true,  "PreparedTransportPolicy.swift"),
+    // The libmpv prefetch handoff (the next episode opens while the current one ends). Baked ON for Mac,
+    // iPhone and iPad and OFF for Apple TV (BingePrefetchConfig.bakedDefault); a remote value flips any of them.
+    ("bingePrefetchHandoff",      true,  "BingePrefetchHandoff.swift"),
+    ("sourceOrderComparison",     false, "SourceListModel.swift"),
+    ("sourceGradeComparison",     false, "SourceOrderComparison.swift"),
+    ("protectedUsenetControl",   false, "VortxNativeServer.swift"),
+    ("usenetSegmentHealth",       false, "UsenetProvider.swift"),
 ]
 
 /// A LITERAL transcription of the set-vs-absent idiom in `PlayerEngineRouter.plainRemuxEnabled` /
@@ -208,6 +233,18 @@ struct RemoteConfigValidationTests {
                    "\(hatch.key): an explicit null is treated as ABSENT, not as false")
         }
 
+        // A malformed experiment flag must not discard a valid update to another switch.
+        for key in ["sourceOrderComparison", "sourceGradeComparison", "usenetSegmentHealth", "protectedUsenetControl"] {
+            let companion = key == "sourceOrderComparison" ? "usenetSegmentHealth" : "sourceOrderComparison"
+            for bad in ["1", #""true""#, "[]", "{}"] {
+                let config = resolved(#"{"master":{"remoteConfigEnabled":false},"features":{"\#(key)":\#(bad),"\#(companion)":false,"plainRemux":false}}"#)
+                expect(!config.remoteConfigEnabled && !config.isFeatureOn(companion, default: true)
+                       && !config.isFeatureOn("plainRemux", default: true)
+                       && !config.isFeatureOn(key, default: false) && config.isFeatureOn(key, default: true),
+                       "\(key) ignores malformed values while preserving other switches and the master flag")
+            }
+        }
+
         // ---- The PlayerEngineRouter two-probe idiom, across all three states ----
         // It distinguishes an explicitly-set false from an absent key by comparing two probes. That idiom is
         // correct and had to keep working once the keys began decoding: before the fix its "present" branch
@@ -229,8 +266,10 @@ struct RemoteConfigValidationTests {
         // one of the fields again, this goes red.
         let allOff = #"""
         {"features":{"tvosSpdif":false,"dvWindowConsumptionAnchor":false,"dvRemuxMultiAudio":false,
+        "ambientScreen":false,
         "dvRemuxSubtitles":false,"plainRemux":false,"avPlayerDefault":false,"subtitleUpload":false,
-        "languageIndexContribute":false}}
+        "languageIndexContribute":false,
+        "bingeFinalTransport":false,"bingePrefetchHandoff":false,"sourceOrderComparison":false,"sourceGradeComparison":false,"usenetSegmentHealth":false,"protectedUsenetControl":false}}
         """#
         expect(fingerprint(resolved(allOff)) != emptyFingerprint,
                "REGRESSION GUARD: a config turning every one of these switches OFF is no longer identical to an empty config")
@@ -242,8 +281,10 @@ struct RemoteConfigValidationTests {
         // merely being filled with one constant.
         let allOn = #"""
         {"features":{"tvosSpdif":true,"dvWindowConsumptionAnchor":true,"dvRemuxMultiAudio":true,
+        "ambientScreen":true,
         "dvRemuxSubtitles":true,"plainRemux":true,"avPlayerDefault":true,"subtitleUpload":true,
-        "languageIndexContribute":true}}
+        "languageIndexContribute":true,
+        "bingeFinalTransport":true,"bingePrefetchHandoff":true,"sourceOrderComparison":true,"sourceGradeComparison":true,"usenetSegmentHealth":true,"protectedUsenetControl":true}}
         """#
         for hatch in escapeHatches {
             expect(resolved(allOn).isFeatureOn(hatch.key, default: false) == true,

@@ -6,13 +6,19 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Group
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,6 +37,8 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -46,6 +54,8 @@ import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.party.WatchPartyRoom
+import com.vortx.android.party.partyActionDescription
 import com.vortx.android.profile.ProfileSelectionRequest
 import com.vortx.android.sync.VortXSyncManager
 import com.vortx.android.ui.prefs.TabBarPrefs
@@ -53,6 +63,7 @@ import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.DebridLibraryScreen
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.network.HomeWithPinnedFolders
 import com.vortx.android.ui.viewmodel.AddonPairingViewModel
 import com.vortx.android.ui.viewmodel.AddonStoreViewModel
 import com.vortx.android.ui.viewmodel.AddonsViewModel
@@ -109,13 +120,15 @@ fun TvShell(
     onPlayLocal: (Playable) -> Unit = {},
     syncManager: VortXSyncManager? = null,
     onProfileSelected: (ProfileSelectionRequest) -> Unit = {},
-    onDirectResume: (MetaItem) -> Unit = onItem,
+    onRandomPlay: (MetaItem, () -> Boolean) -> Unit = { item, _ -> onItem(item) },
     onImportedCollections: ((Boolean) -> Unit)? = null,
     importedCollectionsOpen: Boolean = false,
     importedFromHome: Boolean = true,
     importedReturnSignal: Int = 0,
     onOpenProfilePickerTools: (() -> Unit)? = null,
     onLocalResume: (MetaItem) -> Unit = onItem,
+    partyRoom: WatchPartyRoom? = null,
+    onLiveItem: (LiveViewModel, MetaItem) -> Unit = { _, item -> onItem(item) },
 ) {
     val appContext = LocalContext.current.applicationContext
     // Bumped when the active tab is re-selected on the rail. A depth-aware destination (Add-ons) pops its own
@@ -233,13 +246,14 @@ fun TvShell(
                 .focusProperties { canFocus = !modalVisible },
         ) {
             TvNavRail(
-            destinations = destinations,
-            selected = destination,
-            // Re-selecting the active tab pops that tab's own stack to root (Add-ons); switching tabs moves.
-            onSelect = { dest ->
-                if (dest == TvDestination.LIBRARY && libraryRoute != TvLibraryRoute.LANDING) closeLibraryRoute()
-                if (dest == destination) reselectSignal++ else changeDestination(dest)
-            },
+                destinations = destinations,
+                selected = destination,
+                partyRoom = partyRoom,
+                // Re-selecting the active tab pops Add-ons to root or scrolls a catalog to the top.
+                onSelect = { dest ->
+                    if (dest == TvDestination.LIBRARY && libraryRoute != TvLibraryRoute.LANDING) closeLibraryRoute()
+                    if (dest == destination) reselectSignal++ else changeDestination(dest)
+                },
             )
             Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
             // Only the selected destination's ViewModel is instantiated (lazily inside the branch); each is
@@ -250,6 +264,7 @@ fun TvShell(
                     if (mergeHomeDiscover && !hiddenTabs.hideDiscover) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),
+                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                         ) {
                             TvFilterChip("Featured", selected = !homeBrowseSelected, onClick = { homeBrowseSelected = false })
@@ -258,10 +273,11 @@ fun TvShell(
                     }
                     if (mergeHomeDiscover && homeBrowseSelected && !hiddenTabs.hideDiscover) {
                         TvDiscoverScreen(viewModel<DiscoverViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), signedIn = signedIn, reselectSignal = reselectSignal)
-                    } else {
+                    } else HomeWithPinnedFolders(tv = true, onPlay = onPlayDownloaded) {
                         TvHomeScreen(viewModel<HomeViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), reselectSignal = reselectSignal,
                             onImportedCollections = onImportedCollections?.let { open -> { open(true) } },
                             importedReturnSignal = if (importedFromHome) importedReturnSignal else 0,
+                            partyRoom = partyRoom,
                             onLocalResume = onLocalResume)
                     }
                 }
@@ -272,8 +288,10 @@ fun TvShell(
                         signedIn = signedIn,
                         reselectSignal = reselectSignal,
                     )
-                TvDestination.LIVE ->
-                    TvLiveScreen(viewModel<LiveViewModel>(factory = factory), onItem)
+                TvDestination.LIVE -> {
+                    val vm = viewModel<LiveViewModel>(factory = factory)
+                    TvLiveScreen(vm, { onLiveItem(vm, it) })
+                }
                 TvDestination.LIBRARY -> {
                     val landingViewModel = viewModel<LibraryLandingViewModel>(factory = factory)
                     Box(modifier = Modifier.fillMaxSize()) {
@@ -282,7 +300,7 @@ fun TvShell(
                             viewModel = viewModel<LibraryViewModel>(factory = factory),
                             landingViewModel = landingViewModel,
                             onItem = onItem,
-                            onDirectResume = onDirectResume,
+                            onRandomPlay = onRandomPlay,
                             onLocalResume = onLocalResume,
                             pickerActive = libraryRoute == TvLibraryRoute.LANDING,
                             onDownloads = { openLibraryRoute(TvLibraryRoute.DOWNLOADS) },
@@ -312,7 +330,7 @@ fun TvShell(
                             onItem = onItem,
                         )
                         TvLibraryRoute.SMART_COLLECTIONS -> TvSmartCollectionsScreen(onBack = ::closeLibraryRoute, onItem = onItem)
-                        TvLibraryRoute.NETWORK_SHARES -> TvNetworkSharesScreen(onBack = ::closeLibraryRoute, onPlay = onPlayLocal)
+                        TvLibraryRoute.NETWORK_SHARES -> TvNetworkSharesScreen(onBack = ::closeLibraryRoute, onPlay = onPlayDownloaded)
                     }
                     }
                 }
@@ -385,39 +403,34 @@ fun TvShell(
     }
 }
 
-/// The left focus rail. Five focusable [Surface] items; the current destination reads accent-tinted, the
-/// focused one lights the accent ring and pulls its label bright -- the two signals a viewer needs to tell
-/// "where am I" from "where will the D-pad go" apart at 10 feet. Selection is on center-click (not on focus)
-/// so passing focus THROUGH the rail toward the content never yanks the whole surface out from under the
-/// viewer.
+/** Focus can scroll past Settings on shorter sets. Only an explicit press opens the room. */
 @Composable
-private fun TvNavRail(
+internal fun TvNavRail(
     destinations: List<TvDestination>,
     selected: TvDestination,
+    partyRoom: WatchPartyRoom?,
     onSelect: (TvDestination) -> Unit,
 ) {
     val colors = VortXTheme.colors
-    Column(
-        modifier = Modifier
-            .fillMaxHeight()
-            .width(TvDimens.railWidth)
-            .background(colors.surface1)
-            .padding(vertical = TvDimens.edge, horizontal = VortXTheme.spacing.sm),
+    LazyColumn(
+        modifier = Modifier.fillMaxHeight().width(TvDimens.railWidth).background(colors.surface1),
+        contentPadding = PaddingValues(vertical = TvDimens.edge, horizontal = VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
     ) {
-        destinations.forEach { dest ->
-            TvNavItem(
-                destination = dest,
-                selected = dest == selected,
-                onClick = { onSelect(dest) },
-            )
+        items(destinations, key = { it.name }) { dest ->
+            TvNavItem(dest.label, dest.icon, selected = dest == selected, onClick = { onSelect(dest) })
+        }
+        if (partyRoom != null) item(key = "watch-party") {
+            val state by partyRoom.session.state.collectAsStateWithLifecycle()
+            TvNavItem(label = "Watch Party", icon = Icons.Filled.Group, selected = false,
+                description = state.partyActionDescription, onClick = partyRoom::open)
         }
     }
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun TvNavItem(destination: TvDestination, selected: Boolean, onClick: () -> Unit) {
+private fun TvNavItem(label: String, icon: ImageVector, selected: Boolean, description: String? = null, onClick: () -> Unit) {
     val colors = VortXTheme.colors
     var focused by remember { mutableStateOf(false) }
     // Colors are set explicitly off (focused, selected) rather than leaned on the tv content-color local,
@@ -432,7 +445,8 @@ private fun TvNavItem(destination: TvDestination, selected: Boolean, onClick: ()
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .onFocusChanged { focused = it.isFocused },
+            .onFocusChanged { focused = it.isFocused }
+            .semantics { if (description != null) stateDescription = description },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = if (selected) colors.surface3 else Color.Transparent,
@@ -452,13 +466,41 @@ private fun TvNavItem(destination: TvDestination, selected: Boolean, onClick: ()
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(destination.icon, contentDescription = null, tint = content)
+            Icon(icon, contentDescription = null, tint = content)
             Spacer(Modifier.width(14.dp))
             Text(
-                text = destination.label,
+                text = label,
                 style = VortXTheme.type.body.copy(color = content),
                 maxLines = 1,
             )
+        }
+    }
+}
+
+/** Secondary title and Home action. Keep the player control independent of the TV browse style. */
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+internal fun TvWatchPartyAction(room: WatchPartyRoom) {
+    val state by room.session.state.collectAsStateWithLifecycle()
+    var focused by remember(room) { mutableStateOf(false) }
+    val ink = if (focused) Color.Black else Color.White
+    Surface(
+        onClick = room::open,
+        modifier = Modifier.onFocusChanged { focused = it.isFocused }
+            .semantics { stateDescription = state.partyActionDescription },
+        shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.pill),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = Color.Black.copy(alpha = 0.58f),
+            contentColor = Color.White,
+            focusedContainerColor = Color.White,
+            focusedContentColor = Color.Black,
+        ),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
+    ) {
+        Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Filled.Group, contentDescription = null, modifier = Modifier.size(18.dp), tint = ink)
+            Text("Watch Party", style = VortXTheme.type.label.copy(color = ink), maxLines = 1)
         }
     }
 }
@@ -480,6 +522,7 @@ private fun TvAddonsDestination(
     modifier: Modifier = Modifier,
 ) {
     var route by remember { mutableStateOf(TvAddonsRoute.ROOT) }
+    var pairingViewer by remember(repo) { mutableStateOf<Any?>(null) }
     LaunchedEffect(reselectSignal) { route = TvAddonsRoute.ROOT }
     when (route) {
         TvAddonsRoute.STORE -> {
@@ -490,7 +533,8 @@ private fun TvAddonsDestination(
         TvAddonsRoute.PAIRING -> {
             BackHandler { route = TvAddonsRoute.ROOT }
             val pairingVm: AddonPairingViewModel = viewModel(factory = StremioXViewModelFactory(repo = repo))
-            TvAddonPairingScreen(viewModel = pairingVm, onBack = { route = TvAddonsRoute.ROOT }, modifier = modifier)
+            TvAddonPairingScreen(viewModel = pairingVm, viewerToken = pairingViewer,
+                onBack = { route = TvAddonsRoute.ROOT }, modifier = modifier)
         }
         TvAddonsRoute.ACCOUNT -> {
             BackHandler { route = TvAddonsRoute.ROOT }
@@ -502,7 +546,7 @@ private fun TvAddonsDestination(
                 viewModel = addonsVm,
                 onBack = onExit,
                 onDiscover = { route = TvAddonsRoute.STORE },
-                onInstallByQr = { route = TvAddonsRoute.PAIRING },
+                onInstallByQr = { pairingViewer = it; route = TvAddonsRoute.PAIRING },
                 onOpenAccount = if (syncManager != null) ({ route = TvAddonsRoute.ACCOUNT }) else null,
                 modifier = modifier,
             )

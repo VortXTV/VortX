@@ -1,0 +1,364 @@
+package com.vortx.android.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.R
+import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.iptv.LiveChannelKey
+import com.vortx.android.iptv.LiveChannelVisit
+import com.vortx.android.iptv.LivePlayerChannel
+import com.vortx.android.iptv.LiveViewModel
+import com.vortx.android.iptv.isGuideChannel
+import com.vortx.android.iptv.liveNeighbours
+import com.vortx.android.model.Playable
+import com.vortx.android.profile.ProfileStore
+import com.vortx.android.iptv.LiveChannelKeys
+import com.vortx.android.iptv.LiveChannelNumberEntry
+import com.vortx.android.iptv.LiveChannelNumbers
+import com.vortx.android.iptv.LiveGuideChannel
+import com.vortx.android.iptv.LiveGuideLoader
+import com.vortx.android.iptv.LiveGuideProgramme
+import com.vortx.android.iptv.LiveReminder
+import com.vortx.android.iptv.LiveReminderPolicy
+import com.vortx.android.iptv.LiveTVPreferences
+import com.vortx.android.model.Catalog
+import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.theme.VortXTheme
+import java.text.DateFormat
+import java.util.Date
+import kotlinx.coroutines.delay
+
+// Live TV controls shared by the phone and Android TV list and guide screens: the profile's Live TV memory as
+// Compose state, the typed channel number, the reminder banner's body, and the channel menu with the same choices
+// as TalkBack actions. The rules live in iptv/LiveTVPreferences.kt.
+
+/** A listed channel's key in the Live TV memory (the guide's `LiveGuideChannel.key`). */
+val MetaItem.liveKey: String get() = LiveChannelKey.make(type.id, id)
+
+/** Every live channel by its key, first listing wins (the guide's rule). */
+fun liveChannelItems(rows: List<Catalog>): Map<String, MetaItem> {
+    val result = LinkedHashMap<String, MetaItem>()
+    rows.forEach { row -> row.items.forEach { result.putIfAbsent(it.liveKey, it) } }
+    return result
+}
+
+/** The app's Live TV memory, which follows the active profile. */
+@Composable
+fun rememberLiveTVPreferences(): LiveTVPreferences {
+    val context = LocalContext.current.applicationContext
+    // Read again on every Live screen: the device owner may have changed (another account, or a sign-out) since
+    // the memory was read, and another owner's lists must not show.
+    return remember { LiveTVPreferences.shared(context).also { it.refresh() } }
+}
+
+/** Keep the mounted player's original owner and line-up. Never fetch a channel to populate the menu. */
+@Composable
+internal fun playerChannelSteps(
+    visit: LiveChannelVisit?,
+    detail: MetaItem?,
+    playable: Playable,
+    owner: ContinueWatchingOwner?,
+    profiles: ProfileStore?,
+    onRoute: (Long) -> Boolean,
+    ownsMount: () -> Boolean,
+    open: (LiveViewModel, MetaItem) -> Unit,
+): List<LivePlayerChannel> {
+    if (visit == null || detail == null || profiles == null || !playable.isGuideChannel(detail) ||
+        visit.owner != owner || visit.item.id != detail.id || visit.item.type != detail.type) return emptyList()
+    val board by visit.vm.state.collectAsStateWithLifecycle()
+    if (board !== visit.board) return emptyList()
+    val live = rememberLiveTVPreferences()
+    val original = live.state.collectAsStateWithLifecycle().value
+    val profile = profiles.active ?: return emptyList()
+    val access = profiles.preparedPlaybackAccess ?: return emptyList()
+    fun eligible() = profiles.preparedPlaybackAccess === access && !profile.isKids && profiles.active == profile &&
+        profile.id == visit.owner.profileId && original.profileId == profile.id && live.isCurrent(original) &&
+        onRoute(visit.generation)
+    if (!eligible()) return emptyList()
+    val neighbours = remember(visit) { liveNeighbours(visit.board.data, visit.item) }
+    return neighbours.map { (forward, item) ->
+        LivePlayerChannel(forward, item.name, visit.item) { exit ->
+            if (eligible() && ownsMount() && visit.vm.admitsChannel(visit, item) && eligible() && ownsMount()) {
+                exit()
+                if (eligible() && visit.current() && live.recordOpened(original, item.liveKey) && eligible()) open(visit.vm, item)
+            }
+        }
+    }
+}
+
+/** Retire outstanding schedule reads with the station list or viewer that issued them. */
+@Composable
+internal fun rememberLiveGuideLoader(
+    channels: List<LiveGuideChannel>, live: LiveTVPreferences, state: LiveTVPreferences.State,
+): LiveGuideLoader = androidx.compose.runtime.key(channels, live, state.binding) {
+    val scope = rememberCoroutineScope()
+    remember {
+        LiveGuideLoader(scope, onLoaded = { channel, programmes ->
+            live.reconcile(state, channel, programmes)
+        })
+    }
+}
+
+/** Digits typed on a remote's number keys, and the channel they open after a pause (or at once when unambiguous). */
+@Stable
+class LiveNumberInput internal constructor() {
+    var entry by mutableStateOf(LiveChannelNumberEntry())
+        private set
+    var missing by mutableStateOf<Int?>(null)
+        private set
+    internal var channels: List<LiveGuideChannel> = emptyList()
+    internal var open: (LiveGuideChannel) -> Unit = {}
+
+    val isShowing: Boolean get() = entry.isActive || missing != null
+
+    /** The channel the digits so far would open, for the on-screen preview. */
+    val preview: LiveGuideChannel? get() = entry.number?.let { LiveChannelNumbers.channel(it, channels) }
+
+    /** Handles a key; true when it was a number key. */
+    fun onKey(keyCode: Int): Boolean {
+        val digit = LiveChannelKeys.digit(keyCode) ?: return false
+        missing = null
+        val (next, step) = entry.type(digit, System.currentTimeMillis(), channels.size)
+        entry = next
+        if (step is LiveChannelNumberEntry.Step.Ready) commit()
+        return true
+    }
+
+    fun commit() {
+        val number = entry.number
+        entry = LiveChannelNumberEntry()
+        if (number == null) return
+        val channel = LiveChannelNumbers.channel(number, channels)
+        if (channel != null) open(channel) else missing = number
+    }
+
+    fun cancel() {
+        entry = LiveChannelNumberEntry()
+        missing = null
+    }
+
+    internal fun clearMissing() {
+        missing = null
+    }
+}
+
+@Composable
+fun rememberLiveNumberInput(channels: List<LiveGuideChannel>, open: (LiveGuideChannel) -> Unit): LiveNumberInput {
+    val input = remember { LiveNumberInput() }
+    SideEffect {
+        input.channels = channels
+        input.open = open
+    }
+    LaunchedEffect(input.entry) {
+        if (input.entry.isActive) {
+            delay(LiveChannelNumberEntry.TIMEOUT_MS)
+            input.commit()
+        }
+    }
+    LaunchedEffect(input.missing) {
+        if (input.missing != null) {
+            delay(MISSING_NUMBER_MS)
+            input.clearMissing()
+        }
+    }
+    return input
+}
+
+/** The typed number in the corner: the digits, and the channel they open or that no channel has that number. */
+@Composable
+fun LiveNumberOverlay(input: LiveNumberInput, modifier: Modifier = Modifier) {
+    if (!input.isShowing) return
+    val colors = VortXTheme.colors
+    val missing = input.missing
+    val caption = when {
+        missing != null -> stringResource(R.string.live_no_channel, missing)
+        input.preview != null -> input.preview?.name.orEmpty()
+        else -> stringResource(R.string.live_channel_number)
+    }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surface2)
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Assertive },
+        horizontalAlignment = Alignment.End,
+    ) {
+        Text(input.entry.digits.ifEmpty { missing?.toString().orEmpty() },
+            style = VortXTheme.type.screenTitle.copy(fontSize = 40.sp, fontWeight = FontWeight.Bold, color = colors.textPrimary))
+        Text(caption, style = VortXTheme.type.label.copy(color = colors.textSecondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** The first reminder that is due now, rechecked every 15 seconds while the screen is up. */
+@Composable
+fun rememberDueReminder(live: LiveTVPreferences): Pair<LiveReminder, Long>? {
+    val state by live.state.collectAsStateWithLifecycle()
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = System.currentTimeMillis()
+            live.refresh(now)
+            delay(BANNER_TICK_MS)
+        }
+    }
+    if (!live.isCurrent(state)) return null
+    val reminder = LiveReminderPolicy.due(state.reminders, now).firstOrNull() ?: return null
+    return reminder to now
+}
+
+/**
+ * The banner for a reminded programme, from two minutes before it starts until it ends. In-app only, so no
+ * notification permission. TalkBack reads it once as it appears; [actions] holds the Watch and Dismiss buttons.
+ * [available] says whether the channel is listed right now (its catalog may still be loading, or its add-on was
+ * removed): when it is not, the banner says so and the screen offers only Dismiss.
+ */
+@Composable
+fun LiveReminderBanner(
+    reminder: LiveReminder,
+    nowMs: Long,
+    modifier: Modifier = Modifier,
+    available: Boolean = true,
+    actions: @Composable RowScope.() -> Unit,
+) {
+    val colors = VortXTheme.colors
+    val time = remember(reminder.startMs) { DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(reminder.startMs)) }
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surface1)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(Icons.Filled.Notifications, contentDescription = null, tint = colors.accentBright, modifier = Modifier.size(24.dp))
+        Column(modifier = Modifier.weight(1f).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }) {
+            Text(stringResource(if (reminder.startMs <= nowMs) R.string.live_on_now else R.string.live_starting_soon),
+                style = VortXTheme.type.label.copy(color = colors.accentBright, fontWeight = FontWeight.SemiBold))
+            Text(reminder.title, style = VortXTheme.type.cardTitle.copy(color = colors.textPrimary), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(stringResource(R.string.live_reminder_channel_time, reminder.channelName, time),
+                style = VortXTheme.type.label.copy(color = colors.textSecondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!available) {
+                Text(stringResource(R.string.live_channel_unavailable),
+                    style = VortXTheme.type.label.copy(color = colors.textTertiary), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        actions()
+    }
+}
+
+/**
+ * The channel's menu: watch it, set or cancel a reminder for a programme that has not started, and add or remove
+ * the favourite. Opened by a long press (holding Select on a remote).
+ */
+@Composable
+fun LiveChannelMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    key: String,
+    name: String,
+    state: LiveTVPreferences.State,
+    live: LiveTVPreferences,
+    programme: LiveGuideProgramme? = null,
+    nowMs: Long = System.currentTimeMillis(),
+    preview: Pair<LiveGuideProgramme?, LiveGuideProgramme?>? = null,
+    onWatch: (() -> Unit)? = null,
+) {
+    val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) && state.canToggle(key, it) }
+    val reminded = remindable != null && state.reminded(key, remindable)
+    val favourite = key in state.favourites
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        if (preview != null && live.isCurrent(state)) {
+            val time = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
+            preview.first?.let { current ->
+                Text(stringResource(R.string.live_guide_now, current.title), modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = VortXTheme.type.label, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            preview.second?.let { next ->
+                Text(stringResource(R.string.live_guide_next, time.format(Date(next.startMs)), next.title),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = VortXTheme.type.label, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        onWatch?.let { watch ->
+            DropdownMenuItem(text = { Text(stringResource(R.string.live_watch_now)) }, onClick = { onDismiss(); watch() })
+        }
+        if (remindable != null) {
+            DropdownMenuItem(
+                text = { Text(stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)) },
+                onClick = { onDismiss(); toggleReminder(live, state, key, name, remindable) },
+            )
+        }
+        DropdownMenuItem(
+            text = { Text(stringResource(if (favourite) R.string.live_remove_favourite else R.string.live_add_favourite)) },
+            onClick = { onDismiss(); live.toggleFavourite(key) },
+        )
+    }
+}
+
+/** The same choices as [LiveChannelMenu], as TalkBack actions on the channel or programme. */
+@Composable
+fun liveChannelActions(
+    key: String,
+    name: String,
+    state: LiveTVPreferences.State,
+    live: LiveTVPreferences,
+    programme: LiveGuideProgramme? = null,
+    nowMs: Long = System.currentTimeMillis(),
+): List<CustomAccessibilityAction> {
+    val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) && state.canToggle(key, it) }
+    val reminded = remindable != null && state.reminded(key, remindable)
+    val reminderLabel = stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)
+    val favouriteLabel = stringResource(if (key in state.favourites) R.string.live_remove_favourite else R.string.live_add_favourite)
+    return buildList {
+        if (remindable != null) add(CustomAccessibilityAction(reminderLabel) { toggleReminder(live, state, key, name, remindable); true })
+        add(CustomAccessibilityAction(favouriteLabel) { live.toggleFavourite(key); true })
+    }
+}
+
+private fun toggleReminder(
+    live: LiveTVPreferences, state: LiveTVPreferences.State, key: String, name: String, programme: LiveGuideProgramme,
+) {
+    val now = System.currentTimeMillis()
+    if (!LiveReminderPolicy.canRemind(programme, now)) return
+    live.toggleReminder(LiveReminder(key, name, programme.title, programme.startMs, programme.endMs,
+        programme.occurrence, programme.stationKey), now, state)
+}
+
+private const val MISSING_NUMBER_MS = 2_000L
+private const val BANNER_TICK_MS = 15_000L

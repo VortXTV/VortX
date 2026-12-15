@@ -189,6 +189,64 @@ import Foundation
                 onCurrentSession: true, onCurrentClient: true, at: 208))
         reconnect.begin(owner: other, position: 5, duration: 60)
         check("fresh explicit load has no previous reconnect attempt", reconnect.reconnectDeadline == nil && !reconnect.suspended)
+        let start = GoogleCastStartPolicy.self
+        check("buffering alone cannot take playback away from the local engine",
+              !start.canTransfer(playing: false, paused: false, currentReceipt: true))
+        check("a playable state from a foreign load cannot take over",
+              !start.canTransfer(playing: true, paused: false, currentReceipt: false))
+        check("the owned receiver can take over playing or paused",
+              start.canTransfer(playing: true, paused: false, currentReceipt: true)
+                && start.canTransfer(playing: false, paused: true, currentReceipt: true))
+        check("a dismissed device picker is not a playback failure",
+              start.timeout(attemptedConnection: false, loadIssued: false) == nil)
+        check("receiver connection and media failure have distinct guidance",
+              start.timeout(attemptedConnection: true, loadIssued: false)?.contains("Wi-Fi") == true &&
+              start.timeout(attemptedConnection: false, loadIssued: true)?.contains("source") == true)
+
+        typealias Captions = GoogleCastCaptionPolicy
+        let chosen = Captions.Selection.primary(id: 2, revision: 4, language: "en", title: "English")
+        let english = Captions.Track(id: 11, kind: .caption, language: "EN", title: "English")
+        let audio = Captions.Track(id: 13, kind: .other)
+        let otherText = Captions.Track(id: 15, kind: .text)
+        func offer(_ selection: Captions.Selection? = nil, tracks: [Captions.Track]? = nil,
+                   active: [Int]? = [13], current: Captions.Selection? = nil) -> Captions.Action {
+            let captured = selection ?? chosen
+            return Captions.action(for: captured, current: current ?? captured, owner: owner,
+                                   tracks: tracks ?? [english, audio], active: active)
+        }
+        let french = Captions.Selection.primary(id: 8, revision: 5, language: "fr", title: "French")
+        for active in [[13], [13, 11]] {
+            check("a selection changed during connection cannot publish an old offer or active claim",
+                  offer(active: active, current: .off) == .off &&
+                  offer(active: active, current: french) == .unavailable &&
+                  offer(active: active, current: .localOnly) == .unavailable &&
+                  offer(active: active, current: .primary(id: 2, revision: 8, language: "en", title: "English")) == .unavailable)
+        }
+        check("only the receiver's own matching caption ID joins the active audio",
+              offer() == .offer(owner: owner, ids: [13, 11]))
+        check("an already active caption stays untouched", offer(active: [11, 13]) == .active)
+        check("a different active text track is never replaced silently",
+              offer(tracks: [english, otherText, audio], active: [13, 15]) == .unavailable)
+        check("explicit Off and local-only subtitles never offer a remote change",
+              offer(.off) == .off && offer(.localOnly) == .unavailable)
+        check("no guesses about other active tracks or duplicate identifiers",
+              offer(active: nil) == .unavailable && offer(active: [99]) == .unavailable &&
+              offer(active: [13, 13]) == .unavailable && offer(tracks: [english, audio, audio]) == .unavailable &&
+              offer(tracks: (0...128).map { .init(id: $0, kind: .other) } + [english]) == .unavailable)
+        check("a receiver subtitle URL, ambiguous language and different title cannot match",
+              offer(tracks: [audio, .init(id: 11, kind: .text, language: "en", title: "English")]) == .unavailable &&
+              offer(tracks: [audio, english, .init(id: 12, kind: .caption, language: "en", title: "English")]) == .unavailable &&
+              offer(.primary(id: 2, revision: 4, language: "en", title: "Commentary")) == .unavailable &&
+              offer(.primary(id: 2, revision: 4, language: "", title: "English")) == .unavailable)
+        check("stale receiver, local Off, replacement and ABA selection reject the old button",
+              !Captions.permits(offer(), now: .offer(owner: other, ids: [13, 11]), selected: chosen, current: chosen) &&
+              !Captions.permits(offer(), now: offer(), selected: chosen, current: .off) &&
+              !Captions.permits(offer(), now: offer(), selected: chosen,
+                  current: .primary(id: 3, revision: 4, language: "en", title: "English")) &&
+              !Captions.permits(offer(), now: offer(), selected: chosen,
+                  current: .primary(id: 2, revision: 5, language: "en", title: "English")) &&
+              Captions.permits(offer(), now: offer(), selected: chosen, current: chosen))
+
         let native = URL(string:"http://127.0.0.1:53144")!
         let source = native.appendingPathComponent("\(hash)/0")
         check("relay pins actual native port", CastTorrentRelayPolicy.sourceIsPinned(source, nativeBase:native))

@@ -9,6 +9,10 @@ private enum VortXSyncCrypto {
     // Encryption is the fixture aperture; upload/verdict/witness/ACK are production code.
     static func sealDocument(dataKey: Data, plaintext: Data, accountId: String, version: Int, writeV2: Bool) -> String? { plaintext.base64EncodedString() }
 }
+private enum VortxSyncSignpost {
+    // Instruments intervals are not under test here.
+    static func interval<Result>(_ name: StaticString, _ body: () throws -> Result) rethrows -> Result { try body() }
+}
 private enum DiagnosticsLog { static func log(_ category: String, _ message: String) {} }
 @MainActor private final class ProviderHarness {
     // These existing fixtures do not run a concurrent account-file restore.

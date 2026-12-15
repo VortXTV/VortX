@@ -2,6 +2,8 @@ package com.vortx.android.ui.screens
 
 import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.res.stringResource
+import com.vortx.android.R
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -45,6 +47,7 @@ import com.vortx.android.integrations.TraktAuthException
 import com.vortx.android.model.MirrorSettings
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.components.TraktListsAction
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.CancellationException
@@ -76,6 +79,10 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
         }
         ImportRoute.List -> {
             ListImportScreen(onBack = { route = ImportRoute.None }, modifier = modifier)
+            return
+        }
+        ImportRoute.MdbList -> {
+            MdbListListsScreen(onBack = { route = ImportRoute.None }, modifier = modifier)
             return
         }
         ImportRoute.None -> Unit
@@ -148,6 +155,11 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
                 description = "Paste a public Letterboxd, MDBList, or Trakt list link and browse it as a Home row.",
                 onClick = { route = ImportRoute.List },
             )
+            NavCard(
+                title = stringResource(R.string.mdblist_lists_card_title),
+                description = stringResource(R.string.mdblist_lists_card_body),
+                onClick = { route = ImportRoute.MdbList },
+            )
 
             // Stremio mirror: per-category control of whether VortX tracks a connected Stremio account. Default
             // OFF for all three = VortX owns its own add-ons / library / Continue Watching. Mirrors the Apple
@@ -199,6 +211,8 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
                     )
                 },
             )
+
+            if (traktState is ConnectUi.Connected) TraktListsAction()
 
             ProviderCard(
                 name = "SIMKL",
@@ -492,7 +506,7 @@ internal sealed interface ConnectUi {
 }
 
 /// The in-place import sub-routes reached from the cards at the top of the Integrations screen.
-private enum class ImportRoute { None, Stremio, Nuvio, List }
+private enum class ImportRoute { None, Stremio, Nuvio, List, MdbList }
 
 /// A tappable settings card that opens a sub-screen (title + description + trailing chevron), matching the
 /// Apple Integrations cards (Nuvio / List import) that push a NavigationLink destination.

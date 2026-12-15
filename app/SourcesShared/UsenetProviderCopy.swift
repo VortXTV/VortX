@@ -16,7 +16,7 @@ enum UsenetProviderCopy {
     /// The note for VortX Lite, where saved servers are never used for playback.
     static let liteNote = "VortX Lite plays usenet through TorBox only. It cannot stream from your own usenet servers, so servers saved here are not used for playback on this device. Add a TorBox key under Debrid services to play NZB sources."
 
-    private static let deviceDescription = "Add your own usenet provider servers to play NZB sources on this device, streamed straight from your providers. Enabled servers are tried in list order, and each one can supply the articles the others lack."
+    private static let deviceDescription = "Add your own usenet provider servers to play NZB sources on this device, streamed straight from your providers."
     private static let loginStorage = "Your logins stay on this device in the keychain and are never included in backups or synced."
     private static let debridSeparation = "This is separate from debrid; you can use either or both."
 
@@ -31,4 +31,14 @@ enum UsenetProviderCopy {
 
     /// The line under the Settings link, or nil where the device streams usenet itself.
     static var settingsNote: String? { playsOnDevice ? nil : liteNote }
+
+    static func restrictionNote(canRequestLimits: Bool, active: Bool) -> String? {
+        guard playsOnDevice else { return nil }
+        if canRequestLimits {
+            return "If your player cannot enforce every enabled server role, it pauses playback from all saved servers. Turn off restricted servers to use just your unmetered primaries."
+        }
+        return active
+            ? "Saved Usenet playback is paused. Turn off all backup, metered and blocked servers to use your unmetered primaries. Your logins stay saved."
+            : "On this device, enabling a backup, metered or blocked server pauses playback from all saved servers, including your primaries."
+    }
 }

@@ -1,9 +1,24 @@
 import Foundation
 
+/// One explicit sound choice per profile. During account adoption the device
+/// stamp can be missing or unclaimed, so even a matching profile UUID must wait.
+@MainActor enum DeviceAudioPresetSlot {
+    static let audioPresetPrefix = "vortx.audio.savedPreset."
+
+    static func key(profile: UUID, account: UUID?, defaults: UserDefaults) -> String? {
+        let owner = account?.uuidString.lowercased() ?? DevicePlaybackMemory.signedOutOwner
+        guard defaults.string(forKey: DevicePlaybackMemory.ownerKey) == owner else { return nil }
+        return audioPresetPrefix + profile.uuidString
+    }
+}
+
 /// Playback material that only this device remembers: the stream each title last played, the prepared
-/// next-episode pick, the subtitle timings a viewer set by hand, the subtitle on and off choice per series and
-/// the pending external player handoffs. An entry can carry a resolved address, the request headers its add-on
-/// requires and debrid identifiers, all obtained with one account's own keys.
+/// next-episode pick, the subtitle timings a viewer set by hand, the subtitle on and off choice per series, the
+/// source list chips Remember filters keeps, the Live TV favourites, recent channels and reminders, the pending
+/// external player handoffs, the usenet releases found missing or played, and the tracks a player verified
+/// inside each file it opened. An entry can
+/// carry a resolved address, the request headers its add-on requires and debrid identifiers, all obtained with
+/// one account's own keys; the Live TV memory names the channels and programmes one account's viewers chose.
 ///
 /// The owner profile id is the same fixed value in every account (`UserProfile.ownerID`), so a per-profile
 /// key alone does not keep two accounts on one device apart. This is the one purge for the whole class:
@@ -27,11 +42,11 @@ enum DevicePlaybackMemory {
     /// One saved value per profile: `<prefix><profile id>`, plus any suffixed copy kept under the same key.
     static let profileKeyPrefixes = [
         LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
-        SeriesSubtitleMemory.keyPrefix,
-    ]
-    /// Device-wide values of the same class: the pending external player handoffs, and the usenet releases
-    /// this device remembers as missing everywhere or played.
-    static let deviceKeys = [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey]
+        SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
+    ] + LiveTVPreferences.profileKeyPrefixes
+    /// Device-wide values of the same class: the pending external player handoffs, the usenet releases this
+    /// device remembers as missing everywhere or played, and the verified track facts of the files it played.
+    static let deviceKeys = [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey]
     /// Who the memory belongs to: an account id, `signedOutOwner` or `unclaimedOwner`. Absent means a build
     /// that recorded no owner wrote it.
     static let ownerKey = "vortx.devicePlaybackMemory.owner"
@@ -113,11 +128,19 @@ enum DevicePlaybackMemory {
         // answer from it and the next write would restore what was purged.
         LastStreamStore.invalidateCache()
         SeriesSubtitleMemory.invalidateCache()
+        // The Live TV store publishes the active profile's lists to the Live screens and saves a whole list on each
+        // change, so it reads them again: the next account's owner profile sees, and extends, only its own.
+        LiveTVPreferences.shared.reload()
         // The release memory writes its whole value back the same way, from its own save queue. Forgetting
         // through it orders that save after any it already queued, so an older save cannot put back what this
         // removed. The local engine's device-wide book of releases goes too, asked off the main thread.
         if defaults === UserDefaults.standard, isOwned(UsenetReleaseMemory.storeKey) {
             UsenetReleaseMemory.shared.forgetAtAccountBoundary()
+        }
+        // The verified track facts keep an in-memory view and save the whole value from their own queue in the
+        // same way: forgetting through the store drops the view and orders its save after any already queued.
+        if defaults === UserDefaults.standard, isOwned(VerifiedTrackFactsStore.storeKey) {
+            VerifiedTrackFactsStore.shared.forgetAll()
         }
     }
 }

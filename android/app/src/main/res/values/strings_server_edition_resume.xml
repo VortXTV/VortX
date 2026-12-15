@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="server_edition_resume_title">Resume the same server file</string>
+    <string name="server_edition_resume_detail">Select the last server file again to resume if VortX can verify the version. This lasts until you switch profiles, change server settings or restart the app.</string>
+    <string name="server_edition_resume_unavailable">Resume for server files is currently unavailable.</string>
+</resources>

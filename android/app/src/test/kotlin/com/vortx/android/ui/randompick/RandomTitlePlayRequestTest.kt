@@ -23,6 +23,56 @@ class RandomTitlePlayRequestTest {
         generation: Long = 5L,
     ) = value.isCurrent(currentOwner, currentProfile, needsPicker, type, id, generation)
 
+    @Test fun delayedPlayNeverRebindsAnOldGestureAfterOwnerOrCredentialChanges() {
+        var ownerGeneration = 7L
+        var revision = 10L
+        fun gesture(): () -> Boolean {
+            val capturedOwner = ownerGeneration
+            val capturedRevision = revision
+            return { ownerGeneration == capturedOwner && revision == capturedRevision }
+        }
+        assertTrue(request.providerGesture == null)
+        for (random in listOf(true, false)) {
+            val pending = request.copy(randomPlay = random, providerGesture = gesture())
+            val consumed = pending.copy(consumed = true)
+            assertTrue(pending.sameIntent(consumed))
+            assertFalse(pending.sameIntent(consumed.copy(providerGesture = gesture())))
+            val permit = requireNotNull(consumed.providerGesture)
+            assertTrue(permit())
+            ownerGeneration++
+            assertFalse(permit())
+            ownerGeneration++
+            assertFalse(permit())
+            val replacement = request.copy(randomPlay = random, providerGesture = gesture())
+            val current = requireNotNull(replacement.copy(consumed = true).providerGesture)
+            assertTrue(current())
+            revision++
+            assertFalse(current())
+            revision++
+            assertFalse(current())
+        }
+        val quick = QuickWatchRequest(request.type, request.id, request.detailGeneration, gesture())
+        assertTrue(quick.matches(request.type, request.id, request.detailGeneration))
+        assertFalse(quick.matches(request.type, request.id, request.detailGeneration + 1))
+        assertFalse(quick.matches(request.type, "another", request.detailGeneration))
+        assertTrue(quick.providerGesture())
+        revision++
+        assertFalse(quick.providerGesture())
+        revision++
+        assertFalse(quick.providerGesture())
+    }
+
+    @Test fun onlyTheDeliberateRandomPlayRequestRetainsItsOriginAcrossConsumption() {
+        val deliberate = request.copy(randomPlay = true)
+        val consumed = deliberate.copy(consumed = true)
+        assertFalse(request.randomPlay)
+        assertTrue(consumed.randomPlay)
+        assertTrue(deliberate.sameIntent(consumed))
+        assertFalse(request.sameIntent(consumed))
+        assertFalse(accepts(value = consumed, generation = 7L))
+        assertFalse(accepts(value = consumed, currentOwner = owner.copy(revision = 8)))
+    }
+
     @Test fun `only exact live route is admitted`() {
         assertTrue(accepts())
         assertFalse(accepts(type = MediaType.MOVIE))
@@ -83,17 +133,18 @@ class RandomTitlePlayRequestTest {
         assertFalse(consumptionIsBound(source.replace("request.sameIntent(pendingLibraryPlay) &&", "")))
         assertFalse(consumptionIsBound(source.replace("routeGeneration == detailGeneration &&", "")))
         assertFalse(consumptionIsBound(source.replace("pendingLibraryPlay?.consumed != false", "false")))
+        assertFalse(consumptionIsBound(source.replace("?: return@consume false", "")))
         assertFalse(consumptionIsBound(source.replace("val request = libraryPlayRequest", "val request = pendingLibraryPlay")))
     }
 
     private fun consumptionIsBound(source: String): Boolean {
-        val callback = source.substringAfter("onAutoWatchConsumed = {", "")
+        val callback = source.substringAfter("onAutoWatchConsumed = consume@{", "")
             .substringBefore("onAutoWatchCancelled = {")
-        val guard = callback.substringBefore("if (!ownsRoute || request == null || pendingLibraryPlay?.consumed != false)")
+        val guard = callback.substringBefore("if (!ownsRoute || pendingLibraryPlay?.consumed != false)")
         val rejection = callback.substringAfter(
-            "if (!ownsRoute || request == null || pendingLibraryPlay?.consumed != false) {", "",
+            "if (!ownsRoute || pendingLibraryPlay?.consumed != false) {", "",
         ).substringBefore("} else {")
-        return guard.contains("val request = libraryPlayRequest") &&
+        return guard.contains("val request = libraryPlayRequest ?: return@consume false") &&
             guard.contains("request.sameIntent(pendingLibraryPlay) &&") &&
             guard.contains("routeGeneration == detailGeneration &&") &&
             guard.contains("detail?.type == current.type && detail?.id == current.id") &&

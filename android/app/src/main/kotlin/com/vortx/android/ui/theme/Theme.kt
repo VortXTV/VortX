@@ -15,18 +15,20 @@ import androidx.compose.runtime.CompositionLocalProvider
 ///     of the M3 baseline purple.
 ///
 /// The app is dark-only by design (DESIGN-SYSTEM.md §1: "the chrome is warm monochrome and recedes" —
-/// there is no light variant to switch to), so [accentId]/[oled] are the only live inputs; there is no
-/// `isSystemInDarkTheme()` branch to a light scheme.
+/// there is no light variant to switch to). A local palette can override [accentId] and [oled].
+/// There is no `isSystemInDarkTheme()` branch to a light scheme.
 @Composable
 fun VortXTheme(
     accentId: String = VortXAccents.default.id,
     oled: Boolean = false,
     materialYou: Boolean = false,
+    useProfileTheme: Boolean = true,
     content: @Composable () -> Unit,
 ) {
-    @Suppress("UNUSED_VARIABLE") val systemDark = isSystemInDarkTheme() // read, not branched on — see kdoc above
+    isSystemInDarkTheme()
     val accent = if (materialYou) materialYouAccent() else VortXAccents.byId(accentId)
-    val colors = vortxColors(accent, oled)
+    val local = if (useProfileTheme && !materialYou) rememberProfileTheme() else null
+    val colors = local?.palette?.colors ?: vortxColors(accent, oled)
     val typeScale = vortxTypeScale(colors)
 
     val materialColorScheme = darkColorScheme(
@@ -52,6 +54,7 @@ fun VortXTheme(
     val effects = com.vortx.android.ui.prefs.rememberVisualEffects()
     val context = androidx.compose.ui.platform.LocalContext.current
     CompositionLocalProvider(
+        LocalProfileTheme provides local,
         LocalVortXColors provides colors,
         LocalVortXTypeScale provides typeScale,
         com.vortx.android.ui.prefs.LocalVisualEffects provides effects,

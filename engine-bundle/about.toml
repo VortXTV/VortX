@@ -1,0 +1,24 @@
+# cargo-about configuration for the VortX engine third-party notices.
+#
+# `cargo about generate --format json` runs with this file once per engine dependency graph, and
+# scripts/generate-engine-notices.py turns that JSON into ENGINE-THIRD-PARTY-NOTICES.txt.
+#
+# Only the listed grants may be selected. Order expresses preference for dual-licensed crates.
+# The generator also refuses any expression naming a GPL, LGPL or AGPL option.
+#
+# Exclude unpublished workspace packages and build and development dependencies.
+#
+# Keep all settings at top level so a caller can append `targets = [...]` for each graph.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }

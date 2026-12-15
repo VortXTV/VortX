@@ -43,7 +43,7 @@ struct TrailerRequest: Identifiable, Equatable {
 
     /// The public YouTube watch link, for surfaces that open trailers externally.
     var watchURL: URL? {
-        youTubeID.flatMap { URL(string: "https://www.youtube.com/watch?v=\($0)") }
+        Self.videoID(youTubeID).flatMap { URL(string: "https://www.youtube.com/watch?v=\($0)") }
     }
 
     /// The FULL-trailer NATIVE playback URL (owner FINAL architecture, HARD): a direct (non-YouTube) trailer
@@ -59,24 +59,80 @@ struct TrailerRequest: Identifiable, Equatable {
     /// (user-lang -> en -> original/any) matches the client pick. The shape MATCHES tvOS `resolveFullTrailerURL`
     /// exactly so a warmed resolve is shared across platforms.
     func nativeFullTrailerURL(preferredYouTubeID: String? = nil, languageCode: String? = nil) -> URL? {
-        if let directURL { return directURL }
-        let yt = (preferredYouTubeID?.isEmpty == false ? preferredYouTubeID : youTubeID)
-        // The remote resolver (trailer.vortx.tv) works on EVERY scheme incl Lite, so no embedded-server gate.
-        guard let yt, !yt.isEmpty else { return nil }
+        if let direct = Self.directVideoURL(directURL?.absoluteString) { return direct }
+        guard let yt = Self.videoID(preferredYouTubeID) ?? Self.videoID(youTubeID) else { return nil }
         var c = URLComponents(string: "\(StremioServer.trailerResolverBase)/yt/\(yt)")
         let lang = (languageCode?.isEmpty == false) ? languageCode : nil
         if let lang { c?.queryItems = [URLQueryItem(name: "lang", value: lang)] }
         return c?.url
     }
 
-    /// Build from a resolved meta: prefer a direct (non-YouTube) trailer stream url, else fall
-    /// back to the YouTube id (`trailerStreams` ytId, or a "Trailer" link). Nil when neither exists.
-    static func from(meta: CoreMetaItem) -> TrailerRequest? {
-        let direct = (meta.trailerStreams ?? [])
-            .compactMap { $0.ytId == nil ? $0.url : nil }
-            .compactMap { URL(string: $0) }
-            .first
-        let yt = meta.trailerYouTubeID
+    /// This is a syntactic allow-list for a single progressive media file. The trailer
+    /// player does not receive credentials, headers, manifests or arbitrary URL schemes.
+    private static func directVideoURL(_ raw: String?) -> URL? {
+        guard let raw, raw.utf8.count <= 2048, raw.hasPrefix("https://"),
+              raw.utf8.allSatisfy({ (33...126).contains($0) }),
+              !raw.lowercased().contains(".m3u8"), // matches the player router, including double suffixes
+              !raw.replacingOccurrences(of: "%20", with: "").contains("%"),
+              !raw.contains("\\"), !raw.contains("@"),
+              let parts = URLComponents(string: raw), parts.port == nil || parts.port == 443, parts.user == nil,
+              parts.password == nil, parts.query == nil, parts.fragment == nil,
+              let host = parts.host?.lowercased(), host.utf8.count <= 253,
+              raw.dropFirst(8).prefix(while: { $0 != "/" }).lowercased() == host + (parts.port == nil ? "" : ":443"),
+              let url = parts.url, url.absoluteString == raw,
+              ["mp4", "m4v", "mov", "webm"].contains(url.pathExtension.lowercased()),
+              !parts.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2, let suffix = labels.last, suffix.count >= 2,
+              suffix.utf8.allSatisfy({ (97...122).contains($0) }),
+              !["local", "localdomain", "lan", "localhost", "internal", "home", "arpa", "onion", "corp"].contains(String(suffix)),
+              labels.allSatisfy({ label in
+                  (1...63).contains(label.count) && label.first != "-" && label.last != "-"
+                      && label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+              }) else { return nil }
+        return url
+    }
+
+    static func videoID(_ raw: String?) -> String? {
+        guard let raw, raw.utf8.count == 11, raw.utf8.allSatisfy({
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+        }) else { return nil }
+        return raw
+    }
+
+    private static func linkedVideoID(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        if let bare = videoID(raw) { return bare }
+        // Legacy links only contribute a validated ID. The supplied URL is never opened.
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host?.lowercased(), url.user == nil, url.password == nil,
+              ["youtu.be", "www.youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com"].contains(host)
+        else { return nil }
+        return videoID(CoreMetaItem.youTubeID(from: raw))
+    }
+
+    /// Direct add-on links are considered only on the explicit Trailer action. A new
+    /// link cannot start a hero preview or replace an existing ambient stream.
+    static func from(meta: CoreMetaItem, explicit: Bool = false) -> TrailerRequest? {
+        let streams = meta.trailerStreams ?? []
+        let links = (meta.links ?? []).filter { $0.category.caseInsensitiveCompare("Trailer") == .orderedSame }
+        // A second listing cannot strip a stream's provider, proxy headers or alternate source.
+        func key(_ url: URL) -> String { (url.host ?? "").lowercased() + url.path }
+        let restricted = Set(streams.compactMap { stream -> String? in
+            guard stream.ytId != nil || stream.infoHash != nil || stream.nzbUrl != nil || stream.nzbUrls != nil
+                    || stream.externalUrl != nil || stream.vortxProvider != nil || stream.behaviorHints?.proxyHeaders != nil
+            else { return nil }
+            return directVideoURL(stream.url).map(key)
+        })
+        func admitted(_ raw: String?) -> URL? {
+            guard let url = directVideoURL(raw), !restricted.contains(key(url)) else { return nil }
+            return url
+        }
+        let streamURL = streams.lazy.compactMap { admitted($0.url) }.first
+        let direct = streamURL ?? (explicit ? links.lazy.compactMap { admitted($0.url) }.first : nil)
+        let yt = streams.lazy.compactMap { videoID($0.ytId) }.first
+            ?? links.lazy.compactMap { linkedVideoID($0.url) }.first
+            ?? links.lazy.compactMap { linkedVideoID($0.name) }.first
         guard direct != nil || yt != nil else { return nil }
         // 4-digit year from releaseInfo ("2024", "2024-2025", "2024-") so /clip can disambiguate the right
         // film/series; nil if not parseable. type is movie/series.

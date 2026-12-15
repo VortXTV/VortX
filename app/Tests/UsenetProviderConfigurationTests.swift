@@ -20,8 +20,11 @@ private enum UsenetProviderConfigurationTests {
         try legacyDecodeKeepsEveryField()
         try malformedAndFuturePayloadsAreDroppedFailSoft()
         try encodedPayloadValidationIsFailClosed()
+        try restrictedListsRefuseOlderReaders()
+        try backupCannotBecomeOrdinary()
         try emptyAndDisabledListsYieldNoEnabledServers()
         try enabledOrderIsPriorityOrder()
+        try oldPlainLoginsStayEditableWithoutBeingUsed()
         try savedServersSubmitAsOneOrderedCreateAfterAddon()
         try exactIdentitiesDedupeWithinSavedAndAgainstAddon()
         try exclusionsAndLegacySingleServerAPIRemainIntact()
@@ -79,6 +82,76 @@ private enum UsenetProviderConfigurationTests {
                   "save encoding rejects URL-form hosts")
     }
 
+    private static func restrictedListsRefuseOlderReaders() throws {
+        let unrestricted = server("ordinary", host: "one.example")
+        var disabled = server("disabled", host: "two.example", enabled: false)
+        disabled.usage = .metered
+        var blocked = server("blocked", host: "three.example")
+        blocked.usage = .blocked
+        var original = UsenetProviderServerList(servers: [unrestricted, disabled, blocked])
+        let encoded = try unwrap(original.encoded())
+        var document = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        try check(document["version"] as? Int == 3, "v2 readers ignore restrictions, so restricted lists must use v3")
+        var rows = document["servers"] as! [[String: Any]]
+        try check(rows.map { $0["automaticUse"] as? String } == ["unmetered", "metered", "blocked"],
+                  "v3 explicitly declares each account including disabled servers")
+        let restored = try unwrap(UsenetProviderServerList.decode(encoded))
+        try check(restored.servers == original.servers, "v3 preserves every account and field")
+        rows[2].removeValue(forKey: "automaticUse")
+        document["servers"] = rows
+        let missing = try JSONSerialization.data(withJSONObject: document)
+        try check(UsenetProviderServerList.decode(missing) == nil, "missing v3 choices cannot silently grant permission")
+        original.servers[2].usage = .unmetered
+        let disabledOnly = try unwrap(UsenetProviderServerList.decode(try unwrap(original.encoded())))
+        try check(disabledOnly.version == 3, "an older reader could re-enable a disabled restricted account")
+        original.servers[1].usage = .unmetered
+        let ordinary = try unwrap(original.encoded())
+        let ordinaryDocument = try JSONSerialization.jsonObject(with: ordinary) as! [String: Any]
+        let ordinaryRows = ordinaryDocument["servers"] as! [[String: Any]]
+        try check(ordinaryDocument["version"] as? Int == 2 && ordinaryRows.allSatisfy { $0["automaticUse"] == nil },
+                  "removing the last restriction restores the original v2 format")
+        try check(UsenetProviderServerList.decode(ordinary)?.servers == original.servers,
+                  "returning to v2 keeps credentials and priority intact")
+        var unguarded = document
+        unguarded["servers"] = ordinaryRows
+        let malformed = try JSONSerialization.data(withJSONObject: unguarded)
+        try check(UsenetProviderServerList.decode(malformed) == nil, "v3 cannot lack policy evidence")
+        print("PASS restricted v3, disabled retention, strict policy and lossless return to v2")
+    }
+
+    private static func backupCannotBecomeOrdinary() throws {
+        enum PreviousUse: String, Decodable { case unmetered, metered, blocked }
+        struct PreviousReader: Decodable {
+            struct Row: Decodable { var automaticUse: PreviousUse? }
+            var servers: [Row]
+        }
+        let primary = server("primary", host: "primary.invalid")
+        var backup = server("backup", host: "backup.invalid")
+        try check(UsenetProviderServer.AutomaticUse(rawValue: "backup") != nil, "missing backup role")
+        backup.usage = try unwrap(UsenetProviderServer.AutomaticUse(rawValue: "backup"))
+        let document = try unwrap(UsenetProviderServerList(servers: [backup, primary]).encoded())
+        let read = try unwrap(UsenetProviderServerList.decode(document))
+        try check(read.version == 3 && read.servers == [backup, primary], "backup keeps its identity and order")
+        try check(read.firstEnabledCredentials == nil && UsenetProviderServerList.lookupURLs(read.servers).isEmpty,
+                  "a backup must not enter a legacy credential or unlabelled lookup")
+        try check((try? JSONDecoder().decode(PreviousReader.self, from: document)) == nil,
+                  "the previous policy decoder must refuse the new choice")
+        var downgraded = try JSONSerialization.jsonObject(with: document) as! [String: Any]
+        downgraded["version"] = 2
+        let v2 = try JSONSerialization.data(withJSONObject: downgraded)
+        try check(UsenetProviderServerList.decode(v2) == nil, "v2 cannot carry backup authority")
+        let unversioned = try JSONEncoder().encode(backup)
+        try check(UsenetProviderServerList.decode(unversioned) == nil, "a detached backup row cannot masquerade as a legacy login")
+        let paused = try unwrap(UsenetProviderServerList(servers: [backup]).encoded())
+        try check(UsenetProviderServerList.decode(paused)?.firstEnabledCredentials == nil,
+                  "removing the primary keeps backup editable and paused")
+        backup.enabled = false
+        let disabled = try unwrap(UsenetProviderServerList.decode(try unwrap(UsenetProviderServerList(servers: [primary, backup]).encoded())))
+        try check(disabled.version == 3 && disabled.servers == [primary, backup] &&
+                  disabled.firstEnabledCredentials?.host == primary.host, "disabled backup stays restricted and leaves the primary alone")
+        print("PASS saved backup identity, v2 and old-reader refusal, disabled and primary removal")
+    }
+
     private static func emptyAndDisabledListsYieldNoEnabledServers() throws {
         let empty = try decode(#"{"version":2,"servers":[]}"#)
         try check(empty.servers.isEmpty == true, "an explicitly empty server list decodes")
@@ -97,6 +170,43 @@ private enum UsenetProviderConfigurationTests {
         ])
         try check(list.enabledServers.map(\.name) == ["second", "third"],
                   "enabled servers keep array (priority) order with disabled ones skipped in place")
+    }
+
+    private static func oldPlainLoginsStayEditableWithoutBeingUsed() throws {
+        var old = server("Old", host: "old.example")
+        old.useSSL = false
+        old.port = 119
+        let first = server("First", host: "secure.example")
+        let second = server("Second", host: "second.example")
+        let saved = UsenetProviderServerList(servers: [old, first, second])
+        let payload = try unwrap(saved.encoded())
+        let restored = try unwrap(UsenetProviderServerList.decode(payload))
+        try check(restored.servers == saved.servers, "keep untouched settings and credentials for repair")
+        try check(restored.enabledServers.count == 3, "blocking a login must not imply that no provider was configured")
+        try check(restored.firstEnabledCredentials?.host == first.host, "skip a plain login without losing encrypted backups")
+        let legacy = #"{"host":"news.example","port":119,"username":"u","password":"p","maxConnections":4,"useSSL":false}"#
+        let migrated = try unwrap(UsenetProviderServerList.decode(Data(legacy.utf8)))
+        try check(migrated.firstEnabledCredentials == nil, "a lone plain legacy entry cannot authorise playback")
+        try check(migrated.servers.first?.password == "p", "keep the saved password for the same server")
+        try check(UsenetProviderServerList.lookupURLs(restored.enabledServers).isEmpty,
+                  "an incomplete provider list cannot mark a release missing everywhere")
+        try check(UsenetProviderServerList.lookupURLs([second, first]) == [second.nntpServerURL, first.nntpServerURL],
+                  "a complete lookup keeps priority")
+        var disabled = old
+        disabled.enabled = false
+        try check(UsenetProviderServerList.lookupURLs([disabled, first]) == [first.nntpServerURL],
+                  "disabling the paused login restores the complete lookup")
+        try check(old.suggestedSecurePort == 563 && old.port == 119 && !old.useSSL,
+                  "suggest a secure default without editing the old account")
+        try check(old.canKeepPassword(host: "OLD.EXAMPLE", port: 563, username: old.username),
+                  "keep the existing login during the same server's secure upgrade")
+        try check(!old.canKeepPassword(host: "new.example", port: 563, username: old.username)
+                  && !old.canKeepPassword(host: old.host, port: 564, username: old.username)
+                  && !old.canKeepPassword(host: old.host, port: 563, username: "other"),
+                  "do not carry a saved login to a different destination or user")
+        old.port = 8989
+        try check(old.suggestedSecurePort == 8989 && !old.canKeepPassword(host: old.host, port: 563, username: old.username),
+                  "preserve the custom port and require the password if the port changes")
     }
 
     // MARK: Routing

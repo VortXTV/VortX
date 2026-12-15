@@ -1,5 +1,6 @@
 package com.vortx.android.ui.screens
 
+import com.vortx.android.ui.badges.SourceBadgeSettings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -40,6 +41,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.prefs.AppLanguage
 import com.vortx.android.ui.prefs.AppearancePrefs
+import com.vortx.android.ui.theme.LocalProfileTheme
 import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
@@ -52,6 +54,7 @@ fun AppearanceScreen(
     onCustomizeHome: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    isTv: Boolean = false,
 ) {
     val appearance by prefs.state.collectAsStateWithLifecycle()
     val percent = (appearance.textScale * 100).roundToInt()
@@ -76,7 +79,15 @@ fun AppearanceScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
-            SettingsSection(
+            val localTheme = LocalProfileTheme.current
+            ThemeImportControls(localTheme, isTv)
+            if (!isTv) com.vortx.android.party.WatchPartySetting { label, detail, checked, change ->
+                SettingsSection(title = "Navigation", footer = detail) {
+                    ToggleRow(label, null, checked, change)
+                }
+            }
+            val showProfileColors = localTheme == null || (localTheme.loaded && localTheme.palette == null)
+            if (showProfileColors) SettingsSection(
                 title = "Accent",
                 footer = "Changes apply immediately to selection, focus, progress, and primary actions.",
             ) {
@@ -98,7 +109,9 @@ fun AppearanceScreen(
                 }
             }
 
-            SettingsSection(
+            SourceBadgeSettings(isTv)
+
+            if (showProfileColors) SettingsSection(
                 title = "Background",
                 footer = "OLED Black uses true black for the canvas and neutral dark surfaces.",
             ) {

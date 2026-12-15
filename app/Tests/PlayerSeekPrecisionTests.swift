@@ -2,7 +2,7 @@ import Foundation
 
 // Compiles the maintained seek-precision policy with the real segment model. Skipping an intro, recap,
 // credits or preview and jumping to a chapter aim at a marked boundary, so they must land on it exactly.
-// Scrubbing and every other seek keep the engine's fast landing on the nearest keyframe.
+// Party seeks must also match across engines. Ordinary scrubbing still lands on the nearest keyframe.
 @main @MainActor enum PlayerSeekPrecisionTests {
     static var checks = 0
     static func check(_ condition: Bool, _ message: String) {
@@ -21,7 +21,10 @@ import Foundation
         for reason in ["chapter", "chapter-previous", "chapter-next"] {
             check(PlayerSeekPrecision.landsExactly(reason: reason), "a \(reason) jump lands on the chapter mark")
         }
-        for reason in ["scrub", "relative", "restart", "system-seek", "watch-party", "watch-party-sync",
+        for reason in ["watch-party", "watch-party-sync"] {
+            check(PlayerSeekPrecision.landsExactly(reason: reason), "a \(reason) correction lands at the shared time")
+        }
+        for reason in ["scrub", "relative", "restart", "system-seek", "watch-party-extra",
                        "cast-disconnect", "preview-start", "preview-end", "preview-exit", "editor-start",
                        "editor-end", "", "skipper", "chapters"] {
             check(!PlayerSeekPrecision.landsExactly(reason: reason),

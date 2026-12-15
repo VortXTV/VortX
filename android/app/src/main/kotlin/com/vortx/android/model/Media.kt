@@ -307,6 +307,23 @@ data class MetaDetail(
     val trailerYouTubeId: String? = null,
     val relations: List<MediaRelation> = emptyList(),
 ) {
+    // A peer's episode list belongs only to this detail request. Copying or serialising the
+    // model must not turn its manual choices into history, completion or autoplay evidence.
+    @Transient private var episodeChoices: (() -> List<Episode>)? = null
+    internal val supplementalEpisodes: List<Episode> get() = episodeChoices?.invoke().orEmpty()
+    internal val hasEpisodeChoices: Boolean get() = episodeChoices != null
+    internal fun withEpisodeChoices(current: () -> List<Episode>): MetaDetail =
+        copy().also { it.episodeChoices = current }
+
+    // A library tick can see a newer stream page. Keep the displayed description and its
+    // manual-only status until this screen makes a new metadata request.
+    internal fun refreshingLibrary(fresh: MetaDetail): MetaDetail {
+        val choices = episodeChoices ?: return fresh
+        if (fresh.id != id || fresh.type != type) return this
+        return copy(libraryItem = fresh.libraryItem, watchedVideoIds = fresh.watchedVideoIds)
+            .also { it.episodeChoices = choices }
+    }
+
     /// All episodes ordered (season, then episode, then id) across EVERY season -- the list handed to
     /// the player so auto-advance rolls past the season boundary. Mirrors Apple
     /// `CoreMetaItem.orderedEpisodes`.
@@ -450,6 +467,9 @@ data class LibraryItemInfo(
     val resumeLabel: String? get() = resumeTimecode(resumeSeconds)
 }
 
+/** Opaque process-local object. The repository creates a new one for each owner and installed configuration. */
+class SourceInstallation internal constructor(internal val usenetRouteSlot: String? = null)
+
 /// A single playable source for a title, mirroring the engine's `CoreStream`. The UI shows
 /// [addon] (which add-on returned it), the human [title]/[description] the add-on wrote, and the
 /// [quality] tier the ranking derived. [isTorrent] flips the row icon and adds a TORRENT badge,
@@ -463,9 +483,8 @@ data class StreamSource(
     val isTorrent: Boolean = false,
     /// True for a DIRECT-PLAY copy resolved from the user's own media server (Plex / Jellyfin / Emby). The
     /// ranker gives these their own top tier (direct-play from your own box is instant + the original file),
-    /// the Android analogue of the Apple `CoreStream.vortxProvider` provenance marker. The [id] handle is the
-    /// self-authenticating direct stream URL, so the engine's resolve() plays it straight through. Default
-    /// false keeps every add-on-sourced stream unchanged.
+    /// the Android analogue of the Apple `CoreStream.vortxProvider` provenance marker. The opaque [id]
+    /// carries no transport credentials and cannot authorise playback.
     val isMediaServer: Boolean = false,
     /// The engine's `StreamSource` (`#[serde(untagged)]` + flattened) fields, decoded optionally so a
     /// stream missing any of them (every torrent/direct/YouTube source) still parses. Mirror of Apple
@@ -518,7 +537,30 @@ data class StreamSource(
      * vault revision). Never provider-decoded, persisted, inferred from text, or used as play authority.
      */
     @Transient val accountConfirmedCacheRevision: Long? = null,
+    @Transient val sourceInstallation: SourceInstallation? = null,
+    @Transient val measurement: SourceMeasurement? = null,
+    @Transient internal val serverDecoderRow: String? = null,
 ) {
+    internal val hasServerDecoders: Boolean get() = isMediaServer && !nativePlaybackToken.isNullOrBlank() &&
+        !vortxProvider.isNullOrBlank() && serverDecoderRow == id
+
+    // Some wire readers coerce strings and fractions to an index. Only an explicit integer can
+    // identify a file for list comparisons. Outside the constructor so this never changes row identity.
+    @Transient internal var indexedTorrentEvidence: Int? = null
+        private set
+
+    internal fun withDeclaredIndex(value: Any?): StreamSource = apply {
+        if (isTorrent && fileIdx != null && fileIdx >= 0 &&
+            ((value is Int && value == fileIdx) || (value is Long && value == fileIdx.toLong()))) {
+            indexedTorrentEvidence = fileIdx
+        }
+    }
+
+    internal fun withIndexedTorrentEvidence(from: StreamSource): StreamSource = apply {
+        if (isTorrent && infoHash == from.infoHash && fileIdx == from.fileIdx)
+            indexedTorrentEvidence = from.indexedTorrentEvidence
+    }
+
     override fun toString(): String =
         "StreamSource(id=${if (isUsenet) "<usenet>" else id}, addon=$addon, title=$title, url=${redactedTransportUrl(url)}, " +
             "requestHeaderCount=${requestHeaders.size}, externalSubtitleCount=${externalSubtitleTracks.size})"
@@ -585,6 +627,20 @@ class ExternalSubtitle(
 
     override fun toString(): String =
         "ExternalSubtitle(url=${redactedTransportUrl(url)}, language=$language, name=$name, headerCount=${headers.size})"
+}
+
+/** Evidence from the exact result that created this row. Never populated by the add-on decoder. */
+sealed class SourceMeasurement {
+    internal data class File(
+        val sourceId: String, val provider: String, val type: String, val height: Int, val bytes: Long,
+        val durationMs: Long?, val durationTicks: Long?,
+    ) : SourceMeasurement()
+
+    internal data class Swarm(
+        val hash: String, val observedMs: Long, val seeders: Long?, val ageSeconds: Long?,
+    ) : SourceMeasurement()
+
+    final override fun toString() = "SourceMeasurement"
 }
 
 private fun redactedTransportUrl(raw: String?): String? {
@@ -737,7 +793,32 @@ data class Playable(
     val subtitleMetadata: SubtitleRequestMetadata = SubtitleRequestMetadata(),
     /** Exact device-selected torrent route, carried by its resolver only; never restored from an add-on URL. */
     val streamingServerRoute: com.vortx.android.engine.StreamingServerRoute? = null,
+    /// The remembered resolution floor an AUTOMATIC binge pick was chosen against. Non-null only for an
+    /// automatically picked next episode of a series with a recorded floor; the player checks the decoded
+    /// size against it once at the first frame ([com.vortx.android.player.BingeQualityAdmission]). Manual
+    /// picks, in-player source switches, movies and trailers carry null, so they are never judged.
+    val bingeQualityFloor: Int? = null,
+    /** Real decoded lines from the preceding accepted mount. Width classes cannot lower this bound. */
+    val bingeMeasuredHeight: Int? = null,
+    /** Cross-load preference for automatic continuations only. Never persist engine track ids. */
+    @Transient val inheritedAudioIntent: com.vortx.android.player.PlaybackAudioIntent? = null,
+    /** Preserved by a host copy, unique to one resolved player. Never persisted or logged. */
+    @Transient val mountIdentity: Any? = null,
+    /// The final media URL a prepared next episode's probe captured for exactly [url] (Apple
+    /// `PreparedTransport`). Only libmpv opens it, only for a headerless link, and falls back once to [url] if
+    /// it fails before the first frame. [url] stays the identity for progress, scrobble, sticky source, history
+    /// and subtitles. In memory only: never persisted, synced or logged, and left out of [toString].
+    val transportUrl: String? = null,
+    /// When [transportUrl] was captured (the [com.vortx.android.player.warm.PreparedTransportPolicy] clock), so a
+    /// prefetch arm that froze it can age it out like any capture. In memory only, like [transportUrl].
+    val transportResolvedAtMs: Long? = null,
+    /// Opaque, in-memory proof for the provider file accepted by this player. Not logged or synced.
+    val providerRenewal: com.vortx.android.debrid.ProviderRenewal? = null,
+    private val providerAdmission: (() -> Boolean)? = null,
+    @Transient val torrentObservation: com.vortx.android.engine.LocalTorrentObservation? = null,
 ) {
+    internal fun providerIsCurrent(): Boolean = runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)
+
     override fun toString(): String =
         "Playable(url=${redactedTransportUrl(url)}, title=$title, viaStreamingServer=$viaStreamingServer, " +
             "isTorrent=$isTorrent, headerCount=${headers.size}, externalSubtitleCount=${externalSubtitleTracks.size}, " +

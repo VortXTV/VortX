@@ -1,0 +1,277 @@
+import SwiftUI
+import Combine
+
+// The Live TV list and guide controls shared by Apple TV, iPhone, iPad and Mac: the profile binding for the
+// Live TV memory, the channel menu (favourites and reminders), the reminder banner and the typed channel
+// number. The rules live in LiveTVPreferences.swift.
+
+extension View {
+    /// Keeps the Live TV memory on the active profile; favourites, recents and reminders are per profile.
+    func liveTVProfileBinding() -> some View { modifier(LiveTVProfileBinding()) }
+
+    /// The channel's menu: add or remove the favourite, and for a programme that has not started, a reminder.
+    /// A long press on Apple TV and iPhone, a right click on Mac, and the same choices as VoiceOver actions.
+    func liveChannelMenu(key: String, name: String, programme: LiveGuideProgramme? = nil, now: Date = Date(),
+                         onPreview: (() -> Void)? = nil, onWatch: (() -> Void)? = nil) -> some View {
+        modifier(LiveChannelMenu(key: key, name: name, programme: programme, now: now, onPreview: onPreview, onWatch: onWatch))
+    }
+}
+
+private struct LiveTVProfileBinding: ViewModifier {
+    func body(content: Content) -> some View {
+        content.onReceive(ProfileStore.shared.$activeID) { id in
+            LiveTVPreferences.shared.bind(profileID: id?.uuidString ?? "default")
+        }
+    }
+}
+
+private struct LiveChannelMenu: ViewModifier {
+    let key: String
+    let name: String
+    let programme: LiveGuideProgramme?
+    let now: Date
+    let onPreview: (() -> Void)?
+    let onWatch: (() -> Void)?
+    @ObservedObject private var live = LiveTVPreferences.shared
+
+    private var remindable: LiveGuideProgramme? {
+        guard let programme, LiveReminderPolicy.canRemind(programme, now: now) else { return nil }
+        return programme
+    }
+
+    func body(content: Content) -> some View {
+        let favourite = live.isFavourite(key)
+        let programme = remindable
+        let reminded = programme.map { live.hasReminder(channelKey: key, start: $0.start) } ?? false
+        return content
+            .contextMenu {
+                if let onWatch {
+                    Button(action: onWatch) { Label("Watch now", systemImage: "play.fill") }
+                }
+                if let onPreview {
+                    Button(action: onPreview) { Label("Programme details", systemImage: "info.circle") }
+                }
+                if let programme {
+                    Button { toggleReminder(programme) } label: {
+                        reminded ? Label("Cancel reminder", systemImage: "bell.slash") : Label("Remind me", systemImage: "bell")
+                    }
+                }
+                Button { live.toggleFavourite(key) } label: {
+                    favourite ? Label("Remove from favourites", systemImage: "star.slash")
+                        : Label("Add to favourites", systemImage: "star")
+                }
+            }
+            .accessibilityActions {
+                if let onPreview {
+                    Button(action: onPreview) { Text("Programme details") }
+                }
+                if let programme {
+                    Button { toggleReminder(programme) } label: { reminded ? Text("Cancel reminder") : Text("Remind me") }
+                }
+                Button { live.toggleFavourite(key) } label: {
+                    favourite ? Text("Remove from favourites") : Text("Add to favourites")
+                }
+            }
+    }
+
+    private func toggleReminder(_ programme: LiveGuideProgramme) {
+        live.toggleReminder(LiveReminder(channelKey: key, channelName: name, title: programme.title,
+                                         start: programme.start, end: programme.end))
+    }
+}
+
+/// The banner for a reminded programme, from two minutes before it starts until it ends: Watch opens the
+/// channel, Dismiss forgets the reminder. Watch shows only while the channel is listed (its catalog may still be
+/// loading, or its add-on was removed), and the screen uses the reminder up only once the channel opens
+/// (`LiveTVPreferences.watchReminder`). In-app only, with no notification permission. VoiceOver hears it once.
+struct LiveReminderBanner: View {
+    /// Whether the channel with this key is listed right now, so Watch can open it.
+    let canWatch: (String) -> Bool
+    let onWatch: (LiveReminder) -> Void
+
+    @ObservedObject private var live = LiveTVPreferences.shared
+    @State private var now = Date()
+    @State private var announced: Set<String> = []
+    private let tick = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Group {
+            if let reminder = live.dueReminders(now: now).first {
+                banner(reminder)
+            }
+        }
+        .onReceive(tick) { now = $0 }
+        .onAppear { now = Date() }
+    }
+
+    private func banner(_ reminder: LiveReminder) -> some View {
+        let started = reminder.start <= now
+        let watchable = canWatch(reminder.channelKey)
+        let time = reminder.start.formatted(date: .omitted, time: .shortened)
+        return HStack(spacing: Theme.Space.sm) {
+            Image(systemName: "bell.fill").foregroundStyle(Theme.Palette.accent).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                (started ? Text("On now") : Text("Starting soon"))
+                    .font(Theme.Typography.label.weight(.semibold)).foregroundStyle(Theme.Palette.accent)
+                Text(reminder.title).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+                Text("\(reminder.channelName) at \(time)").font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+                if !watchable {
+                    Text("This channel is not available right now").font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textTertiary).lineLimit(1)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: Theme.Space.sm)
+            if canWatch(reminder.channelKey) {
+                Button { onWatch(reminder) } label: { Label("Watch", systemImage: "play.fill") }
+                    .buttonStyle(ChipButtonStyle(selected: true))
+            }
+            Button { live.dismissReminder(reminder) } label: { Label("Dismiss", systemImage: "xmark") }
+                .buttonStyle(ChipButtonStyle(selected: !watchable))
+        }
+        .padding(Theme.Space.sm)
+        .background(Theme.Palette.surface1, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .onAppear { announce(reminder, started: started) }
+    }
+
+    private func announce(_ reminder: LiveReminder, started: Bool) {
+        guard announced.insert(reminder.id).inserted else { return }
+        let text = started ? String(localized: "On now: \(reminder.title) on \(reminder.channelName)")
+            : String(localized: "Starting soon: \(reminder.title) on \(reminder.channelName)")
+        if #available(iOS 17.0, macOS 14.0, tvOS 17.0, *) {
+            AccessibilityNotification.Announcement(text).post()
+        }
+    }
+}
+
+/// The digits being typed for a channel number, and what they will open. Typing pauses for a moment, or a
+/// number that cannot grow any longer, opens the channel; a number with no channel says so briefly.
+@MainActor
+final class LiveChannelNumberModel: ObservableObject {
+    @Published private(set) var entry = LiveChannelNumberEntry()
+    @Published private(set) var missing: Int?
+
+    private var channels: [LiveGuideChannel] = []
+    private var open: ((LiveGuideChannel) -> Void)?
+    private var waiting: Task<Void, Never>?
+    private var clearing: Task<Void, Never>?
+
+    var isShowing: Bool { entry.isActive || missing != nil }
+
+    /// The channel the digits typed so far would open, for the on-screen preview.
+    var preview: LiveGuideChannel? { entry.number.flatMap { LiveChannelNumbers.channel(number: $0, in: channels) } }
+
+    func type(_ digit: Int, channels: [LiveGuideChannel], open: @escaping (LiveGuideChannel) -> Void) {
+        self.channels = channels
+        self.open = open
+        missing = nil
+        switch entry.type(digit, now: Date(), channelCount: channels.count) {
+        case .ready: commit()
+        case .waiting: wait()
+        }
+    }
+
+    func deleteLast() {
+        entry.deleteLast()
+        if entry.isActive { wait() } else { waiting?.cancel() }
+    }
+
+    func cancel() {
+        waiting?.cancel()
+        clearing?.cancel()
+        entry.clear()
+        missing = nil
+    }
+
+    func commit() {
+        waiting?.cancel()
+        guard let number = entry.take() else { return }
+        if let channel = LiveChannelNumbers.channel(number: number, in: channels) {
+            open?(channel)
+        } else {
+            missing = number
+            clearing?.cancel()
+            clearing = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+                self?.missing = nil
+            }
+        }
+    }
+
+    private func wait() {
+        waiting?.cancel()
+        waiting = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(LiveChannelNumberEntry.timeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.commit()
+        }
+    }
+}
+
+/// The typed number in the corner: the digits, and the channel they open or that no channel has that number.
+struct LiveChannelNumberOverlay: View {
+    @ObservedObject var model: LiveChannelNumberModel
+
+    var body: some View {
+        if model.isShowing {
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(verbatim: model.entry.isActive ? model.entry.digits : String(model.missing ?? 0))
+                    .font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(Theme.Palette.textPrimary)
+                caption.font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+            }
+            .padding(Theme.Space.sm)
+            .background(Theme.Palette.surface1, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.updatesFrequently)
+            .allowsHitTesting(false)
+        }
+    }
+
+    private var caption: Text {
+        if let missing = model.missing { return Text("No channel \(String(missing))") }
+        if let channel = model.preview { return Text(channel.name) }
+        return Text("Channel number")
+    }
+}
+
+#if os(macOS)
+/// Typing digits on a Mac keyboard in the guide jumps to that channel number; Return opens it at once, Delete
+/// takes back a digit and Escape clears the number (and is left alone when nothing is being typed).
+struct LiveChannelNumberKeys: ViewModifier {
+    @ObservedObject var model: LiveChannelNumberModel
+    let channels: [LiveGuideChannel]
+    let open: (LiveGuideChannel) -> Void
+    @FocusState private var focused: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .focusable()
+            .focusEffectDisabled()
+            .focused($focused)
+            .onKeyPress(characters: .decimalDigits, phases: .down) { press in
+                guard let digit = press.characters.first?.wholeNumberValue else { return .ignored }
+                model.type(digit, channels: channels, open: open)
+                return .handled
+            }
+            .onKeyPress(.return) {
+                guard model.entry.isActive else { return .ignored }
+                model.commit()
+                return .handled
+            }
+            .onKeyPress(.delete) {
+                guard model.entry.isActive else { return .ignored }
+                model.deleteLast()
+                return .handled
+            }
+            .onKeyPress(.escape) {
+                guard model.isShowing else { return .ignored }
+                model.cancel()
+                return .handled
+            }
+            .onAppear { focused = true }
+    }
+}
+#endif

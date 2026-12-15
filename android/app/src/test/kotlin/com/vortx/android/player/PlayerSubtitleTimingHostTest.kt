@@ -120,6 +120,39 @@ class PlayerSubtitleTimingHostTest {
         assertTrue(host.ui.value.fits.isEmpty())
     }
 
+    @Test fun keepingOpeningAndForgettingDownloadedCaptionsNeitherWakeThePoolNorApplyItsOffsets() = runBlocking {
+        val port = FakePort()
+        val media3 = everything.copy(playerCanCheck = false, embeddedDelay = false)
+        val (host, _) = host(port, media3)
+        val request = PlayerSubtitleSelection(Any(), Any(), null)
+        // With consent and a thin inventory the initial lookup can return before a file is picked.
+        host.communityShift(2_000)
+        val off = host.ui.value.communityExternalActive
+        assertFalse(off)
+        host.mount("file:chosen", SubtitleKind.FILE, eligible = true, record = null, request = request,
+            localDownload = true) { port.calls += "chosen" }
+        assertTrue(host.ui.value.externalActive)
+        assertTrue(host.ui.value.localDownload)
+        assertEquals(off, host.ui.value.communityExternalActive)
+        host.subtitleOff()
+        assertEquals(off, host.ui.value.communityExternalActive)
+        host.mount(DOWNLOAD_CAPTION_KEY, SubtitleKind.FILE, eligible = false, record = null, request = request) {
+            port.calls += "reopened"
+        }
+        host.updateCapabilities(media3)
+        host.communityShift(4_000)
+        assertTrue(host.ui.value.externalActive)
+        assertTrue(host.ui.value.localDownload)
+        assertEquals(off, host.ui.value.communityExternalActive)
+        assertEquals(listOf("reset", "chosen", "reset", "reopened"), port.calls)
+        host.subtitleOff()
+        assertEquals(off, host.ui.value.communityExternalActive)
+        // The original shift still belongs to ordinary network subtitles. A late result must not replace it.
+        host.mount("addon:online", SubtitleKind.ADDON, eligible = true, record = null, request = request) {}
+        assertTrue(host.ui.value.communityExternalActive)
+        assertEquals("delay 2.0", port.calls.last())
+    }
+
     @Test fun anUnconfirmedResetMountsTheFileWithNoAttempt() = runBlocking {
         val port = FakePort().apply { resetConfirms = false }
         val (host, session) = host(port)

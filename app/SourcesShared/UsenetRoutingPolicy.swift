@@ -53,8 +53,9 @@ enum UsenetRoutingPolicy {
     }
 
     /// Testable sequential transport seam. A cancelled task is never converted into the next provider
-    /// attempt; every other create failure is allowed to advance exactly one route.
+    /// attempt. A control refusal can end the sequence before another provider is tried.
     static func firstSuccessful<T: Sendable>(_ attempts: [LocalAttempt],
+                                             terminal: @Sendable (Error) -> Bool = { _ in false },
                                              create: @escaping @Sendable (LocalAttempt) async throws -> T) async throws -> (DebridUsenetRoute, T)? {
         for attempt in attempts {
             try Task.checkCancellation()
@@ -66,6 +67,7 @@ enum UsenetRoutingPolicy {
                 throw CancellationError()
             } catch {
                 try Task.checkCancellation()
+                if terminal(error) { throw error }
             }
         }
         return nil

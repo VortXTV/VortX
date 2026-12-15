@@ -9,8 +9,9 @@
 //     <a>/<button>, so a geometry-based "nearest focusable in the pressed direction" walk drives them.
 //   - OK / Enter activates the focused element (synthesizes a click, which the app's delegated body click
 //     handler + native anchors already handle).
-//   - BACK (webOS keyCode 461, Tizen 10009) is context-aware: close the player, else leave Detail, else
-//     head to Home, else exit the app to the launcher. Mirrors the app's own Escape handling in main.ts.
+//   - BACK (webOS keyCode 461, Tizen 10009) is context-aware: in the player it closes an open menu, then hides
+//     a visible control bar, then closes the player; else leave Detail, else head to Home, else exit the app to
+//     the launcher. Mirrors the app's own Escape handling in main.ts.
 //   - A `tv` class on <html> so tv.css applies the overscan-safe, 10-foot presentation.
 //
 // The HTML5 <video> + hls.js playback path is untouched: while the player overlay is open this layer
@@ -19,6 +20,7 @@
 
 import { el } from "./dom";
 import { isPlayerOpen, dismissPlayerSurface, close as closePlayer } from "./player";
+import { hidePlayerControls } from "./playerControls";
 import { navigate, parseRoute } from "./router";
 
 // TV remote key codes that are not the standard arrows/Enter. webOS and Tizen each send their own BACK.
@@ -67,11 +69,15 @@ function isTextInput(node: EventTarget | null): boolean {
   return node.isContentEditable;
 }
 
-/** The focus scope for the current surface. Player open -> [] (yield entirely). Detail overlay active ->
+/** The focus scope for the current surface. Player open -> [] (yield entirely). A chooser, preview or Detail overlay ->
  *  just the overlay (so the D-pad can't wander onto the surface behind it). Otherwise the persistent
  *  shell: brand, main content, and the tabbar. */
 function scopeRoots(): HTMLElement[] {
   if (isPlayerOpen()) return [];
+  const chooser = el("source-badge-chooser");
+  if (chooser) return [chooser];
+  const preview = el("discover-preview");
+  if (preview) return [preview];
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) return [detail];
   const roots: HTMLElement[] = [];
@@ -160,17 +166,29 @@ function preferredFocus(roots: HTMLElement[]): HTMLElement | null {
   if (!detailActive) {
     const entry = pick(".featured .btn-primary") ?? pick("a.poster");
     if (entry) return entry;
+  } else {
+    // The title page opens on Play (or the episode to play), not on whatever comes first, such as Episodes.
+    const play = pick(".btn-primary:not([disabled])");
+    if (play) return play;
   }
   const activeTab = document.querySelector<HTMLElement>(".tab.active");
   if (activeTab && roots.some((root) => root.contains(activeTab)) && isDisplayed(activeTab)) return activeTab;
   return focusablesIn(roots)[0] ?? null;
 }
 
+/** The focused element when it is on the surface the viewer sees (inside the current scope and displayed), else
+ *  null: nothing focused, a node torn out by a repaint, or a poster left behind under the title page. */
+function seatedIn(roots: HTMLElement[]): HTMLElement | null {
+  const ae = document.activeElement;
+  if (!(ae instanceof HTMLElement) || ae === document.body) return null;
+  return roots.some((r) => r.contains(ae)) && isDisplayed(ae) ? ae : null;
+}
+
 /** Ensure a sane focus target exists inside the current scope (so the first D-pad press lands somewhere).
  *  Returns the currently focused element when it is still valid. */
 function ensureSeated(roots: HTMLElement[]): HTMLElement | null {
-  const ae = document.activeElement as HTMLElement | null;
-  if (ae && ae !== document.body && roots.some((r) => r.contains(ae)) && isDisplayed(ae)) return ae;
+  const seated = seatedIn(roots);
+  if (seated) return seated;
   const target = preferredFocus(roots);
   if (target) focusEl(target);
   return target;
@@ -197,24 +215,32 @@ function move(dir: Dir): void {
   if (best) focusEl(best);
 }
 
-/** BACK: close the player's innermost open surface (a menu, a subtitle timing tool), else the player, else
- *  leave Detail, else head to Home, else exit to the launcher. Mirrors the Escape handling in playerControls.ts
- *  and main.ts, extended with the top-level exit a TV Back button needs. */
-function back(): void {
+/** BACK: close the player's innermost open surface (a menu, a subtitle timing tool), else hide its visible
+ *  control bar (as a TV viewer expects, so one press never ends playback they only wanted to tidy), else the
+ *  player, else leave Detail, else head to Home, else exit to the launcher. Mirrors the Escape handling in
+ *  playerControls.ts and main.ts, extended with the top-level exit a TV Back button needs. `canExit` is false in
+ *  a browser tab, where Home has nowhere further back; the return says whether anything happened. */
+function back(canExit = true): boolean {
   if (isPlayerOpen()) {
-    if (!dismissPlayerSurface()) closePlayer();
-    return;
+    if (!dismissPlayerSurface() && !hidePlayerControls()) closePlayer();
+    return true;
   }
+  const keep = el("source-badge-chooser")?.querySelector<HTMLElement>('[data-choice="keep"]');
+  if (keep) { keep.click(); return true; }
+  const previewBack = el("discover-preview")?.querySelector<HTMLElement>('[data-preview="back"]');
+  if (previewBack) { previewBack.click(); return true; }
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) {
     navigate({ name: "home" });
-    return;
+    return true;
   }
   if (parseRoute().name !== "home") {
     navigate({ name: "home" });
-    return;
+    return true;
   }
+  if (!canExit) return false;
   exitApp();
+  return true;
 }
 
 /** Return to the platform launcher from Home. Each TV exposes its own exit; window.close() is the webOS
@@ -251,7 +277,8 @@ function onKeydown(e: KeyboardEvent): void {
   ) {
     e.preventDefault();
     e.stopPropagation();
-    back();
+    // One press dismisses one player surface, even when the remote repeats while held.
+    if (!e.repeat || !isPlayerOpen()) back();
     return;
   }
 
@@ -276,11 +303,40 @@ function onKeydown(e: KeyboardEvent): void {
       if (editing) return; // native submit / on-screen keyboard
       e.preventDefault();
       e.stopPropagation();
+      // TV capture clicks before the list can cancel a held OK. A redraw or Back to top can move focus.
+      if (e.repeat) {
+        const action = (document.activeElement as HTMLElement | null)?.dataset?.action;
+        if (el("source-badge-chooser") || document.activeElement?.closest(".source-results") ||
+            action === "toggle-sources" || action === "show-filtered" || action === "play-stream") return;
+      }
       (document.activeElement as HTMLElement | null)?.click();
       return;
     default:
       return;
   }
+}
+
+const CONTROLLER_DIRECTIONS: Readonly<Record<string, Dir>> = { moveUp: "up", moveDown: "down", moveLeft: "left", moveRight: "right" };
+
+/** A game controller's choose, back and move presses (controllerInput.ts). Unlike the remote keys above this
+ *  works in the browser build too, so it never waits for the TV layer; only Back from Home leaves the app, and
+ *  only on a TV. Over the player this layer only handles Back. A press that finds focus off the surface the
+ *  viewer sees (nothing focused yet, a repainted page, or
+ *  a poster left behind when its title page opened over it) only seats focus, so it never presses something hidden.
+ *  Returns whether the press was used. */
+export function controllerNavigate(action: string): boolean {
+  if (action === "back") return back(active);
+  if (isPlayerOpen()) return false;
+  const roots = scopeRoots();
+  if (!roots.length) return false;
+  const dir = CONTROLLER_DIRECTIONS[action];
+  if (action !== "select" && !dir) return false;
+  if ((dir === "left" || dir === "right") && isTextInput(document.activeElement)) return false; // caret movement
+  const current = seatedIn(roots);
+  if (!current) return !!ensureSeated(roots);
+  if (action === "select") current.click();
+  else move(dir);
+  return true;
 }
 
 /** Re-seat focus after a surface re-render tore the focused node out of the DOM. Debounced to a frame so

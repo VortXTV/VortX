@@ -8,6 +8,7 @@ import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.Episode
 import com.vortx.android.data.*
 import com.vortx.android.player.*
+import com.vortx.android.player.warm.SourceWarmer
 import com.vortx.android.sources.SourceRequestFence
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -49,8 +50,10 @@ class PreparedEpisodeSlotTest {
             fetches++
             emit(StreamLoadUpdate(groups, 1, 1, terminal = true))
         }
+        var resolveFor: (suspend (StreamSource) -> Result<Playable>)? = null
         override suspend fun resolve(source: StreamSource): Result<Playable> {
             resolves++
+            resolveFor?.let { return it(source) }
             return Result.success(resolveAction())
         }
         override fun adopt(): SourcePreparationAdoption? {
@@ -64,6 +67,99 @@ class PreparedEpisodeSlotTest {
         override fun close() { if (!adopted && current) { current = false; closes++ } }
     }
 
+    @Test fun speculativeWinnerKeepsMetadataButCannotFallThroughToAProviderOrAnotherChoice() = runTest {
+        var owner = 0
+        val staged = mutableListOf<Int>()
+        repeat(100) { focus ->
+            val preparation = Preparation()
+            val direct = preparation.source
+            preparation.resolveAction = { Playable(requireNotNull(direct.url), direct.title) }
+            val candidates = listOf(direct, direct.copy(isTorrent = true, infoHash = "a".repeat(40)),
+                direct.copy(infoHash = "hash"), direct.copy(fileIdx = 0), direct.copy(nzbUrl = "nzb"),
+                direct.copy(nzbUrls = listOf("nzb")), direct.copy(ytId = "clip"), direct.copy(externalUrl = "link"),
+                direct.copy(communityJsTransport = true), direct.copy(usenetKnownHash = "hash"),
+                direct.copy(usenetServers = listOf("server")), direct.copy(fileMustInclude = "file"))
+            val pick = candidates[focus % candidates.size]
+            val slot = PreparedEpisodeSlot<Int>({ it == owner },
+                warmTorrent = { error("unexpected torrent warm") },
+                transportUserAgent = { "fixture".takeIf { SourceWarmer.canReadMediaBeforePlay } },
+                probeTransport = { _, _ -> error("unexpected speculative media read") })
+            val ticket = slot.begin(++owner)
+            if (focus % 7 == 0) owner++
+            val ok = slot.prepare(ticket, "episode", preparation, {
+                if (focus % 5 == 0) owner++
+                pick.takeIf(SourceWarmer::canStageLocally)
+            }, alternates = {
+                if (focus % 8 == 0) owner++
+                listOf(direct)
+            })
+            val allowed = focus % 7 != 0 && focus % 5 != 0 && focus % 8 != 0 && pick === direct
+            assertEquals(if (focus % 7 == 0) 0 else 1, preparation.fetches)
+            assertEquals(allowed, ok)
+            assertEquals(if (allowed) 1 else 0, preparation.resolves)
+            if (ok) staged += focus
+            slot.invalidate()
+            assertEquals(1, preparation.closes)
+        }
+        assertEquals(listOf(12, 36), staged)
+    }
+
+    @Test fun instantPlaybackRejectsResolvedPeerBeforeWarmingAndReleasesExactlyOnce() = runTest {
+        val preparation = Preparation()
+        preparation.resolveAction = { Playable("http://fixture.invalid/resolved", "Claimed cached", isTorrent = true,
+            playbackLease = AutoCloseable { preparation.leaseCloses++ }) }
+        var warms = 0
+        val slot = PreparedEpisodeSlot<Long>({ true }, warmTorrent = { warms++; true })
+        assertFalse(slot.prepare(slot.begin(1), "episode-2", preparation, { preparation.source },
+            admitResolved = { !it.isTorrent }))
+        assertEquals(0, warms)
+        assertFalse(slot.hasReady("episode-2"))
+        slot.invalidate()
+        assertEquals(1, preparation.leaseCloses)
+        assertEquals(1, preparation.closes)
+    }
+
+    @Test fun anInstantPreparationMovesPastARefusedWatchedHashToTheNextRankedRow() = runTest {
+        // The watched release's hash leads the instant binge; the debrid service cannot serve it, so the preparation
+        // keeps the next ranked row rather than leaving the next episode to the source list.
+        val preparation = Preparation()
+        val watchedHash = StreamSource("watched", "Fixture", "Prepared 1080p", isTorrent = true, infoHash = "a".repeat(40))
+        val tried = mutableListOf<String>()
+        preparation.resolveFor = { source ->
+            tried += source.id
+            if (source.isTorrent) Result.failure(IllegalStateException("no cached link"))
+            else Result.success(Playable("https://fixture.invalid/video", "Prepared",
+                playbackLease = AutoCloseable { preparation.leaseCloses++ }))
+        }
+        val slot = PreparedEpisodeSlot<Long>({ true }, warmTorrent = { error("a direct link is never warmed") })
+        assertTrue(slot.prepare(slot.begin(1), "episode-2", preparation, { watchedHash },
+            admitResolved = { !it.isTorrent }, alternates = { listOf(watchedHash, preparation.source) }))
+        assertEquals(listOf("watched", "source"), tried)
+        val claim = requireNotNull(slot.claim("episode-2"))
+        assertEquals("source", claim.episode.source.id)
+        claim.episode.close()
+        assertEquals(1, preparation.leaseCloses)
+        // Without alternates the refusal ends the preparation, as before.
+        val single = Preparation().also { it.resolveFor = { Result.failure(IllegalStateException("no cached link")) } }
+        assertFalse(slot.prepare(slot.begin(2), "episode-2", single, { watchedHash }, admitResolved = { !it.isTorrent }))
+        assertEquals(1, single.resolves)
+    }
+
+    @Test fun aRawTorrentIsNeverReadyUntilItsExactTransportPassesTheWarm() = runTest {
+        for (fast in listOf(true, false)) {
+            val preparation = Preparation()
+            preparation.resolveAction = { Playable("http://fixture.invalid/file", "Raw", isTorrent = true,
+                playbackLease = AutoCloseable { preparation.leaseCloses++ }) }
+            var warmed = ""
+            val slot = PreparedEpisodeSlot<Long>({ true }, warmTorrent = { warmed = it.url; fast })
+            assertEquals(fast, slot.prepare(slot.begin(1), "episode-2", preparation, { preparation.source }))
+            assertEquals("http://fixture.invalid/file", warmed)
+            assertEquals(fast, slot.hasReady("episode-2"))
+            slot.invalidate()
+            assertEquals(1, preparation.leaseCloses)
+        }
+    }
+
     @Test fun automaticAndManualPreparedHandoffsConsumeOnceWithoutNewProviderOrResolverCalls() = runBlocking {
         for (automatic in listOf(false, true)) {
             val slot = PreparedEpisodeSlot<Long>({ it == 1L })
@@ -73,6 +169,7 @@ class PreparedEpisodeSlotTest {
             val claim = requireNotNull(slot.claim("episode-2"))
             assertNull(slot.claim("episode-2"))
             var installedGroups = emptyList<StreamGroup>()
+            var published = 0
             var history = 0
             var outgoingCloses = 0
             val coordinator = PlayerSourceSwitchCoordinator()
@@ -82,7 +179,8 @@ class PreparedEpisodeSlotTest {
                 Episode("episode-2", "Second", 1, 2), requireNotNull(coordinator.beginRequest(outer)), automatic)
             var host = pendingState
             val resolution = preparedEpisodeHandoff(claim.episode, commitGate = PlayerSourceSwitchCommitGate(),
-                isCurrent = { slot.accepts(ticket) }, install = { installedGroups = it }, rollback = {})
+                isCurrent = { slot.accepts(ticket) }, install = { installedGroups = it }, rollback = {},
+                onPublished = { published++ })
             resolveAndApplyPlayerEpisodeSwitch(coordinator, requireNotNull(host.pendingEpisodeSwitch),
                 resolver = { Result.success(resolution) }, currentState = { host }, publishState = { accepted, acknowledge ->
                     assertEquals("Outgoing intact for automatic=$automatic", 0, outgoingCloses)
@@ -97,6 +195,7 @@ class PreparedEpisodeSlotTest {
             assertEquals(listOf("https://fixture.invalid/subtitle.vtt"), host.playable.externalSubtitles)
             assertEquals(1, history)
             assertEquals(preparation.groups, installedGroups)
+            assertEquals(1, published)
             assertEquals(1, preparation.fetches)
             assertEquals(1, preparation.resolves)
             assertEquals(1, preparation.adoptions)
@@ -118,7 +217,8 @@ class PreparedEpisodeSlotTest {
         var history = 0
         var outgoingCloses = 0
         val resolution = preparedEpisodeHandoff(claim.episode, commitGate = PlayerSourceSwitchCommitGate(),
-            isCurrent = { slot.accepts(ticket) }, install = { installs++ }, rollback = {})
+            isCurrent = { slot.accepts(ticket) }, install = { installs++ }, rollback = {},
+            onPublished = { installs++ })
         val coordinator = PlayerSourceSwitchCoordinator()
         val outer = coordinator.replaceOuterSession()
         val outgoing = Playable("https://fixture.invalid/old", "Old", startPositionMs = 900,
@@ -152,7 +252,8 @@ class PreparedEpisodeSlotTest {
         val gate = PlayerSourceSwitchCommitGate().also { it.invalidate() }
         var installs = 0
         val resolution = preparedEpisodeHandoff(claim.episode, commitGate = gate, isCurrent = { slot.accepts(ticket) },
-            install = { installs++ }, rollback = {})
+            install = { installs++ }, rollback = {},
+            onPublished = { installs++ })
         assertFalse(resolution.commitIfCurrent { true })
         resolution.discard(); claim.episode.close(); slot.invalidate()
         assertEquals(0, installs)
@@ -162,17 +263,22 @@ class PreparedEpisodeSlotTest {
     }
 
     @Test fun ownerSourceAudioAndCredentialABARejectLatePreparedPublication() = runBlocking {
-        for (dimension in listOf("owner", "profile", "source", "audio", "credential", "debrid", "generation")) {
+        for (dimension in listOf("owner", "profile", "source", "audio", "credential", "debrid", "generation",
+            "kids", "pin", "picker", "playbackOwner")) {
             val fence = SourceRequestFence("profile-a")
             val initial = PreparedEpisodeAuthority("episode-2", "profile-a",
                 ContinueWatchingOwner("profile-a", "account-a", "principal-a", true, 1),
                 fence.begin("profile-a", "episode-1"), 1,
-                DebridOwnerToken(DebridOwnerScope.Account("account-a"), 1), 1, 1)
+                DebridOwnerToken(DebridOwnerScope.Account("account-a"), 1), 1, 1,
+                PreparedEpisodeAccess(PlaybackOwnerToken(), Any(), false, false, null))
             var current = initial
             val slot = PreparedEpisodeSlot<PreparedEpisodeAuthority>({ it.accepts(current) })
             val preparation = Preparation()
             preparation.resolveAction = {
                 current = when (dimension) {
+                    "kids" -> initial.copy(access = initial.access.copy(kids = true))
+                    "pin", "picker" -> initial.copy(access = initial.access.copy(profile = Any()))
+                    "playbackOwner" -> initial.copy(access = initial.access.copy(owner = PlaybackOwnerToken()))
                     "owner" -> initial.copy(owner = initial.owner.copy(accountSlot = "account-b", revision = 2))
                     "profile" -> initial.copy(profileId = "profile-b", owner = initial.owner.copy(profileId = "profile-b", revision = 2))
                     "source" -> initial.copy(sourceRequest = fence.begin("profile-a", "episode-9"))
@@ -183,6 +289,8 @@ class PreparedEpisodeSlotTest {
                 }
                 assertFalse(initial.accepts(current))
                 current = when (dimension) {
+                    "kids", "pin", "picker" -> initial.copy(access = initial.access.copy(profile = Any()))
+                    "playbackOwner" -> initial.copy(access = initial.access.copy(owner = PlaybackOwnerToken()))
                     "owner", "profile" -> initial.copy(owner = initial.owner.copy(revision = 3))
                     "source" -> initial.copy(sourceRequest = fence.begin("profile-a", "episode-1"))
                     "audio" -> initial.copy(audioRevision = 3)

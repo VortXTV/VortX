@@ -10,5 +10,11 @@ import android.content.Context
 object MpvEngineFactory {
     const val isBundled: Boolean = false
 
+    /// The identity a prepared final URL is captured with on this flavor: the agent Media3's HTTP stack sends
+    /// when no agent is set (the platform `http.agent`). [ExoPlayerEngine] sets exactly this agent when it opens a
+    /// captured final URL, so the probe and the open carry the same identity, and it reopens the add-on link once
+    /// when that URL fails before anything played. Null (no agent on this runtime) never probes.
+    val transportUserAgent: String? get() = System.getProperty("http.agent")?.takeIf { it.isNotBlank() }
+
     fun create(context: Context): PlayerEngine? = null
 }

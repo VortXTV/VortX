@@ -35,11 +35,35 @@ class TvAddonsContractTest {
         val addons = readProjectFile("src/main/kotlin/com/vortx/android/ui/tv/TvAddonsScreen.kt")
         assertTrue(addons.contains("latestInstalled.map(InstalledAddon::transportUrl)"))
         assertTrue(addons.contains("tvAddonMove(latestUrls, transportUrl, direction)"))
-        assertTrue(addons.contains("viewModel.applyOrder(result.order)"))
+        assertTrue(addons.contains("viewModel.applyOrder(result.order, viewer)"))
         assertTrue(addons.contains("key = InstalledAddon::transportUrl"))
         assertTrue(addons.contains("FocusRequester()"))
         assertTrue(addons.contains("enabled = canMoveUp"))
         assertTrue(addons.contains("enabled = canMoveDown"))
+    }
+
+    @Test
+    fun `shared viewers keep personal controls and never see Main editing or retained store install actions`() {
+        fun ui(file: String) = readProjectFile("src/main/kotlin/com/vortx/android/ui/$file.kt")
+        val phone = ui("screens/AddonsScreen")
+        val tv = ui("tv/TvAddonsScreen")
+        for (body in listOf(phone, tv)) {
+            assertTrue(body.contains("viewer?.canEdit == true"))
+            assertTrue(body.contains("R.string.addon_shared_profile"))
+            assertTrue(body.contains("viewModel.toggleAddon(addon, viewer)"))
+            assertTrue(body.contains("if (canEdit"))
+            assertTrue(body.contains("viewModel::recheckHealth"))
+        }
+        assertTrue(phone.contains("if (canEdit && !addon.isProtected && !addon.isOfficial)"))
+        assertTrue(phone.contains("if (canEdit && !addon.isProtected)"))
+        assertTrue(phone.contains("if (canEdit && addon.isConfigurable)"))
+        assertTrue(tv.contains("onConfigure = if (canEdit && addon.isConfigurable)"))
+        for (body in listOf(ui("screens/AddonStoreScreen"), ui("tv/TvAddonExtras"))) {
+            assertTrue(body.contains("viewer?.canEdit == true"))
+            assertTrue(body.contains("viewModel.install(addon, viewer)"))
+        }
+        assertTrue(ui("screens/AddonPairingScreen").contains("viewModel.stop("))
+        assertTrue(ui("screens/ImportScreens").contains("viewer.repo.installAddon(url)"))
     }
 
     @Test

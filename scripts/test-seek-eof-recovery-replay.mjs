@@ -23,24 +23,34 @@ const helpers=text=>['private func handleExhaustedSeekEOFRecovery(','private fun
 const production=[block(policy,'struct SeekEOFRecoveryExhaustion:'),block(policy,'struct SeekEOFTerminalParkPolicy<'),block(policy,'enum SeekEOFRecoveryContinuationPolicy'),block(policy,'struct SeekEOFRecoveryPolicy<')].join('\n');
 const baselinePath=option('--baseline-witness');
 const controllerFixture=candidate?fs.readFileSync(candidate+'ControllerTests.swift','utf8'):fs.readFileSync(path.join(root,'app/Tests/SeekEOFControllerExtractionTests.swift'),'utf8');
+// The fixture runs on the main actor. Keep the production bodies intact, including both queue hops.
 const controllerMethods=[
- 'private func acceptsCurrentSeekEvent(', 'private func acceptsCurrentTerminalSeekEvent(',
- 'private func acceptsCurrentPosition(', 'private func emit(', 'private func emitEndFileEOF(',
+ 'private nonisolated func acceptsCurrentSeekEvent(', 'private nonisolated func acceptsCurrentTerminalSeekEvent(',
+ 'private nonisolated func acceptsCurrentPosition(', 'private nonisolated func emit(', 'private func emitEndFileEOF(',
+ 'private nonisolated func previewSeekStormHasFailed(', 'private func deliversKeptOpenPosition(', 'private func claimEndOfFile(',
  'private func handleEndFileEOF(', 'func parkAfterExhaustedSeekEOF(',
  'private func failSeekEOFRecovery(', 'func play()', 'var requestedPauseIntent:',
  'func pause()', 'func togglePause()'
-].map(marker=>block(controller,marker).replace('private func ','func ')).join('\n');
+].map(marker=>block(controller,marker).replace(/^private (?:nonisolated )?func /,'func ')).join('\n');
 function dispatchBefore(marker){const end=controller.indexOf(marker);if(end<0)throw Error(marker);
  const start=controller.lastIndexOf('DispatchQueue.main.async { [weak self] in',end);
  return block(controller.slice(start),'DispatchQueue.main.async { [weak self] in');}
-const loadGuard='        loadTokenLock.unlock()\n        if commandResult >= 0 {\n            if !preservingSeekEOFRecovery {';
+// Only load diagnostics may sit between the unlock and the accepted-command guard.
+const loadGuard='        '+block(controller,'loadTokenLock.unlock()\n        if narratesLoad {')+
+ '\n        if commandResult >= 0 {\n            if !preservingSeekEOFRecovery {';
 const loadGuardAt=controller.indexOf(loadGuard);
 if(loadGuardAt<0)throw Error('Missing exact accepted-load admission boundary');
 const loadGuardStart=controller.indexOf('if commandResult >= 0 {',loadGuardAt);
 const loadGuardEnd=controller.indexOf('            seekEOFReloadSource =',loadGuardStart);
+if(loadGuardEnd<0)throw Error('Missing accepted-load reset boundary');
 const loadAdmission=controller.slice(loadGuardStart,loadGuardEnd).trimEnd()+'\n}';
 const nativeReplay=controllerFixture
- .replace('/* __PRODUCTION_SETTLEMENT__ */',[block(completion,'struct MPVSeekSettlementEvidence:'),block(completion,'struct MPVSeekSettlementPolicy<')].join('\n'))
+ .replace('/* __PRODUCTION_SETTLEMENT__ */',[
+  block(completion,'struct MPVSeekSettlementEvidence:'),block(completion,'struct MPVSeekSettlementPolicy<'),
+  block(completion,'enum MPVKeptOpenPositionPolicy'),
+  block(read('app/SourcesShared/BingePrefetchHandoff.swift'),'struct MPVEOFDedupe<'),
+  block(read('app/Sources/Player/MPVPreviewSeekStormPolicy.swift'),'struct MPVPreviewSeekStormPolicy<')
+ ].join('\n'))
  .replace('/* __PRODUCTION_CONTROLLER_METHODS__ */',controllerMethods)
  .replace('/* __PRODUCTION_RAW_EOF__ */',dispatchBefore('self.handleEndFileEOF(loadToken: loadToken, seekEvidence: rawTerminalSeekEvidence)'))
  .replace('/* __PRODUCTION_RAW_ERROR__ */',dispatchBefore('reason: "reopen failed before seek restoration"'))
@@ -65,7 +75,8 @@ contract(controller.includes('settled: self.acceptsSettledPosition(rawSeekEviden
 contract(controller.includes('if !preservingSeekEOFRecovery {\n                seekEOFRecoveryTimeout?.cancel(); seekEOFRecoveryTimeout = nil\n                seekEOFRecovery.reset()'),'automatic internal reopen preserves budget, accepted fresh load resets it');
 for(const view of views){
  const eof=view.slice(view.indexOf('case MPVProperty.endFileEof:'),view.indexOf('case MPVProperty.endFileEof:')+6500);
- contract(eof.indexOf('rejectPrematureEOFIfNeeded')<eof.indexOf('markedWatched'),'completion evidence precedes watched/advance');
+ const gate=eof.indexOf('rejectPrematureEOFIfNeeded');
+ contract(gate>=0&&gate<eof.indexOf('markedWatched'),'completion evidence precedes watched/advance');
  const helper=block(view,'private func handleExhaustedSeekEOFRecovery(');
  contract(!helper.includes('markPlaybackWatched')&&!helper.includes('finishedWatching')&&!helper.includes('reportProgress'),'exhaustion does not invent persistence/completion');
  contract(view.includes('handleExhaustedSeekEOFRecovery(exhaustion, loadToken: loadToken)'),'typed inner timeout wired before generic error ladder');

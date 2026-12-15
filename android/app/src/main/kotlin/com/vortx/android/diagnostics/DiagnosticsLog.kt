@@ -63,8 +63,12 @@ object DiagnosticsLog {
         log("diagnostics", "probe_logging=${if (enabled) "on" else "off"}")
     }
 
+    /** Unit tests set this to read each [log] call as "category message"; the app never sets it. */
+    @Volatile internal var linesForTest: MutableList<String>? = null
+
     /** One always-on line, mirrored into the exportable log while Diagnostic logging is on. Never blocks. */
     fun log(category: String, message: String) {
+        linesForTest?.let { lines -> synchronized(lines) { lines += "$category $message" } }
         val dir = cacheDir ?: return
         val line = line(category, message)
         val mirror = probeEnabled

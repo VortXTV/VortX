@@ -99,6 +99,7 @@ class UsenetReleaseMemory(
 
     /** The engine's answers, in memory only, keyed by link digest like the saved memory. */
     private data class Engine(
+        val session: java.lang.ref.WeakReference<ProtectedNzbRuntime.Session>? = null,
         /** Every link the engine answered for; a null value when it holds no verdict for it. */
         val answers: Map<String, EngineVerdict?> = emptyMap(),
         /** Links a play attempt may have changed in the engine's book: asked again, not trusted meanwhile. */
@@ -123,12 +124,14 @@ class UsenetReleaseMemory(
         private val links: Map<String, String>,
         private val releases: Map<String, Record>,
         private val engine: Map<String, EngineVerdict?>,
+        private val active: () -> Boolean = { true },
+        private val current: () -> Boolean = { true },
         private val clock: () -> Long,
     ) {
-        val isEmpty: Boolean get() = releases.isEmpty() && engine.values.all { it == null }
+        val isEmpty: Boolean get() = !current() || (releases.isEmpty() && (!active() || engine.values.all { it == null }))
 
         fun verdict(urls: List<String>): Verdict? =
-            if (isEmpty) null else verdict(links, releases, engine, urls.map(::linkKey), clock())
+            if (isEmpty) null else verdict(links, releases, if (active()) engine else emptyMap(), urls.map(::linkKey), clock())
 
         companion object {
             val EMPTY = Snapshot(0, null, emptyMap(), emptyMap(), emptyMap()) { 0L }
@@ -174,13 +177,22 @@ class UsenetReleaseMemory(
     val changesFlow: StateFlow<Long> = revisions.asStateFlow()
     val revision: Long get() = synchronized(lock) { changes }
     /** This device's own marks plus the engine verdicts the open lists were told about. */
-    val recordCount: Int get() = synchronized(lock) { visible().releases.size + engine.answers.values.count { it != null } }
+    private fun Engine.live() = session == null || session.get()?.readable() == true
+    val recordCount: Int get() = synchronized(lock) {
+        visible().releases.size + if (engine.live()) engine.answers.values.count { it != null } else 0
+    }
 
     fun snapshot(): Snapshot = synchronized(lock) {
-        val current = visible()
-        captured?.takeIf { it.owner == current.owner }
-            ?: Snapshot(changes, current.owner, current.links.mapValues { it.value.post }, current.releases, engine.answers, now)
+        val reader = owner()
+        val current = visible(reader)
+        captured?.takeIf { it.owner == current.owner } ?: run {
+            val proof = engine.session
+            val generation = engine.generation
+            Snapshot(changes, current.owner, current.links.mapValues { it.value.post }, current.releases, engine.answers,
+                { proof == null || proof.get()?.readable() == true },
+                { owner() == reader && engineGeneration == generation }, now)
                 .also { captured = it }
+        }
     }
 
     /**
@@ -198,8 +210,8 @@ class UsenetReleaseMemory(
     }
 
     /** The memory as the current owner sees it: its own, or an empty one when another owner saved it. Under [lock]. */
-    private fun visible(): State {
-        val current = ownerKey(owner())
+    private fun visible(reader: String = owner()): State {
+        val current = ownerKey(reader)
         return if (state.owner == current) state else State(owner = current)
     }
 
@@ -230,15 +242,18 @@ class UsenetReleaseMemory(
      * A usenet provider was added or changed: what was missing everywhere may be found now. The engine judges its
      * own book against the new providers, so every list asks it again.
      */
-    fun clearDead() {
-        dropEngineAnswers()
+    fun clearDead() = synchronized(lock) {
+        // An inline collector may capture a snapshot at either publication. Retire local rows
+        // before advancing the generation so no retained snapshot combines new scope with old rows.
         mutate { current, _ -> current.copy(releases = current.releases.filterValues { it.verdict != Verdict.DEAD }) }
+        dropEngineAnswers()
     }
 
     /** The viewer's "Forget remembered releases". */
-    fun forgetAll() {
-        dropEngineAnswers()
+    fun forgetAll() = synchronized(lock) {
+        RepairOptIn.local.revoke()
         mutate { current, _ -> State(owner = current.owner) }
+        changeEngine { Engine(generation = it.generation + 1) }
     }
 
     /**
@@ -249,12 +264,29 @@ class UsenetReleaseMemory(
      * every open list.
      */
     internal fun remember(urls: List<String>, attempts: List<NativeNzbTransport.ReleaseReport?>, opened: Boolean) {
-        if (attempts.all { it == null }) return
+        val last = attempts.lastOrNull() ?: return
+        val hash = validPostHash(last.postHash) ?: return
+        // A stream key alone says nothing about the post. A failed subset may not associate
+        // this link with a different post's verdict, even when the last route reported missing.
+        if (opened) {
+            if (!last.opened) return
+        } else if (attempts.any { it == null || !it.missingOnEveryProvider || it.postHash != hash }) return
         engineAnswersStale(urls)
-        val last = attempts.lastOrNull()
-        val hash = attempts.mapNotNull { it?.postHash }.lastOrNull()
-        if (opened && last != null && last.opened) recordOpened(urls, last.postHash)
-        else if (hash != null) link(urls, hash)
+        if (opened) recordOpened(urls, hash) else link(urls, hash)
+    }
+
+    internal fun rememberProtected(session: ProtectedNzbRuntime.Session, generation: Long, urls: List<String>,
+        attempts: List<NativeNzbTransport.ReleaseReport?>, opened: Boolean) = synchronized(ownerLock) {
+        synchronized(lock) {
+            if (accepts(session, generation)) remember(urls, attempts, opened)
+        }
+    }
+
+    internal fun rememberCurrent(expectedOwner: String, generation: Long, urls: List<String>,
+        attempts: List<NativeNzbTransport.ReleaseReport?>, opened: Boolean) = synchronized(ownerLock) {
+        synchronized(lock) {
+            if (owner() == expectedOwner && engine.generation == generation) remember(urls, attempts, opened)
+        }
     }
 
     // ---- Engine answers (in memory only) ----
@@ -267,10 +299,52 @@ class UsenetReleaseMemory(
      * the engine names another post for than this device tied it to is no longer tied to that post.
      */
     fun applyEngineAnswers(answers: List<EngineAnswer>, generation: Long? = null) {
+        applyAnswers(answers, generation, null)
+    }
+
+    internal fun forgetProtected(expected: String, generation: Long, admit: () -> Boolean, fence: () -> Unit): Boolean =
+        synchronized(ownerLock) {
+            synchronized(lock) {
+                if (owner() != expected || engine.generation != generation || !admit()) return false
+                // A later legacy launch must not bring the device-wide book back after an explicit forget.
+                if (forgetOwed == null) {
+                    val debt = UUID.randomUUID().toString()
+                    if (runCatching { storage.writeForgetOwed(debt) }.isFailure) return false
+                    forgetOwed = debt
+                }
+                fence()
+                forgetAll()
+                protectedOwnerChanged()
+                true
+            }
+        }
+
+    internal fun protectedOwnerChanged() {
+        marksMissing = false
+        ownerChanged()
+    }
+
+    internal fun accepts(session: ProtectedNzbRuntime.Session, generation: Long): Boolean = synchronized(lock) {
+        session.readable() && session.authority.memoryOwner == owner() && engine.generation == generation
+    }
+
+    internal fun applyProtected(session: ProtectedNzbRuntime.Session, generation: Long,
+        answers: List<EngineAnswer>): Boolean = synchronized(ownerLock) {
+        synchronized(lock) {
+            if (!accepts(session, generation)) return false
+            // This fresh, owner-isolated book cannot discharge an older, durable forget obligation.
+            applyAnswers(answers, generation, session)
+            if (!accepts(session, generation)) return false
+            marksMissing = true
+            true
+        }
+    }
+
+    private fun applyAnswers(answers: List<EngineAnswer>, generation: Long?, session: ProtectedNzbRuntime.Session?) {
         var taken = true
         changeEngine { engine ->
             // While a forget is owed the answers may come from the previous account's book: nothing is taken.
-            if (forgetOwed != null || (generation != null && generation != engine.generation)) {
+            if ((session == null && forgetOwed != null) || (generation != null && generation != engine.generation)) {
                 taken = false
                 return@changeEngine engine
             }
@@ -283,12 +357,15 @@ class UsenetReleaseMemory(
                 validPostHash(answer.postHash)?.let { posts[key] = it }
                 next[key] = answer.verdict?.let { EngineVerdict(it, answer.at * 1000, answer.expires * 1000) }
             }
-            engine.copy(answers = next, stale = stale, posts = if (posts.size > ENGINE_CAPACITY) emptyMap() else posts)
+            engine.copy(session = session?.let { java.lang.ref.WeakReference(it) }, answers = next, stale = stale,
+                posts = if (posts.size > ENGINE_CAPACITY) emptyMap() else posts)
         }
         if (!taken) return
         val named = answers.mapNotNull { answer -> postKey(answer.postHash)?.let { linkKey(answer.url) to it } }
         if (named.isEmpty()) return
         mutate { current, _ ->
+            if (generation != null && (generation != engine.generation ||
+                (session != null && !accepts(session, generation)))) return@mutate current
             val links = current.links.toMutableMap()
             for ((link, post) in named) if (links[link]?.let { it.post != post } == true) links.remove(link)
             current.copy(links = links)
@@ -296,7 +373,7 @@ class UsenetReleaseMemory(
     }
 
     /** Whether the local engine last asked marks releases missing on every provider. */
-    val engineMarksMissing: Boolean get() = marksMissing
+    val engineMarksMissing: Boolean get() = synchronized(lock) { marksMissing && engine.live() }
 
     /** What the local engine said about release outcomes: it answered (true) or does not advertise them. */
     fun noteEngineMarksMissing(marks: Boolean) { marksMissing = marks }
@@ -367,7 +444,7 @@ class UsenetReleaseMemory(
     /** The full post hash each link is known to reach, in order, for a lookup by post. */
     fun knownPostHashes(urls: List<String>): List<String?> {
         val keys = urls.map(::linkKey)
-        return synchronized(lock) { keys.map { engine.posts[it] } }
+        return synchronized(lock) { keys.map { if (engine.live()) engine.posts[it] else null } }
     }
 
     private fun dropEngineAnswers() = changeEngine { engine ->

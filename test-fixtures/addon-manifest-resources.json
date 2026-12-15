@@ -1,0 +1,249 @@
+{
+  "version": 1,
+  "about": "Shared add-on manifest resource vectors for Apple and Android. A manifest may declare player and library resources (tracking add-ons). VortX recognises them so it can describe the add-on, but it never calls them: only catalog, meta, stream and subtitles are fetched today. Resource names match exactly, as the add-on protocol spells them. Every manifest here is synthetic.",
+  "actedOn": [
+    "catalog",
+    "meta",
+    "stream",
+    "subtitles"
+  ],
+  "cases": [
+    {
+      "name": "string and object forms with tracker resources",
+      "manifest": {
+        "id": "org.example.tracker",
+        "name": "Example tracker",
+        "version": "1.0.0",
+        "types": [
+          "movie",
+          "series"
+        ],
+        "catalogs": [],
+        "resources": [
+          "catalog",
+          {
+            "name": "meta",
+            "types": [
+              "movie"
+            ],
+            "idPrefixes": [
+              "tt"
+            ]
+          },
+          "stream",
+          "subtitles",
+          "addon_catalog",
+          "player",
+          {
+            "name": "library",
+            "types": [
+              "movie",
+              "series"
+            ]
+          },
+          "watched",
+          {
+            "types": [
+              "movie"
+            ]
+          },
+          7,
+          {
+            "name": ""
+          }
+        ]
+      },
+      "expected": [
+        {
+          "name": "catalog",
+          "kind": "catalog",
+          "types": [],
+          "idPrefixes": []
+        },
+        {
+          "name": "meta",
+          "kind": "meta",
+          "types": [
+            "movie"
+          ],
+          "idPrefixes": [
+            "tt"
+          ]
+        },
+        {
+          "name": "stream",
+          "kind": "stream",
+          "types": [],
+          "idPrefixes": []
+        },
+        {
+          "name": "subtitles",
+          "kind": "subtitles",
+          "types": [],
+          "idPrefixes": []
+        },
+        {
+          "name": "addon_catalog",
+          "kind": "addon_catalog",
+          "types": [],
+          "idPrefixes": []
+        },
+        {
+          "name": "player",
+          "kind": "player",
+          "types": [],
+          "idPrefixes": []
+        },
+        {
+          "name": "library",
+          "kind": "library",
+          "types": [
+            "movie",
+            "series"
+          ],
+          "idPrefixes": []
+        },
+        {
+          "name": "watched",
+          "kind": null,
+          "types": [],
+          "idPrefixes": []
+        }
+      ],
+      "declaresPlayer": true,
+      "declaresLibrary": true,
+      "unknown": [
+        "watched"
+      ],
+      "actedOn": [
+        "catalog",
+        "meta",
+        "stream",
+        "subtitles"
+      ]
+    },
+    {
+      "name": "plain stream add-on",
+      "manifest": {
+        "id": "org.example.streams",
+        "name": "Example streams",
+        "resources": [
+          "stream"
+        ],
+        "types": [
+          "movie"
+        ],
+        "catalogs": []
+      },
+      "expected": [
+        {
+          "name": "stream",
+          "kind": "stream",
+          "types": [],
+          "idPrefixes": []
+        }
+      ],
+      "declaresPlayer": false,
+      "declaresLibrary": false,
+      "unknown": [],
+      "actedOn": [
+        "stream"
+      ]
+    },
+    {
+      "name": "tracker only",
+      "manifest": {
+        "id": "org.example.scrobbler",
+        "name": "Example scrobbler",
+        "resources": [
+          {
+            "name": "player",
+            "types": [
+              "movie",
+              "series"
+            ]
+          },
+          "library"
+        ],
+        "types": [
+          "movie",
+          "series"
+        ],
+        "catalogs": []
+      },
+      "expected": [
+        {
+          "name": "player",
+          "kind": "player",
+          "types": [
+            "movie",
+            "series"
+          ],
+          "idPrefixes": []
+        },
+        {
+          "name": "library",
+          "kind": "library",
+          "types": [],
+          "idPrefixes": []
+        }
+      ],
+      "declaresPlayer": true,
+      "declaresLibrary": true,
+      "unknown": [],
+      "actedOn": []
+    },
+    {
+      "name": "names match exactly",
+      "manifest": {
+        "id": "org.example.case",
+        "name": "Example case",
+        "resources": [
+          "Player",
+          " library",
+          "STREAM"
+        ]
+      },
+      "expected": [
+        {
+          "name": "Player",
+          "kind": null,
+          "types": [],
+          "idPrefixes": []
+        },
+        {
+          "name": " library",
+          "kind": null,
+          "types": [],
+          "idPrefixes": []
+        },
+        {
+          "name": "STREAM",
+          "kind": null,
+          "types": [],
+          "idPrefixes": []
+        }
+      ],
+      "declaresPlayer": false,
+      "declaresLibrary": false,
+      "unknown": [
+        "Player",
+        " library",
+        "STREAM"
+      ],
+      "actedOn": []
+    },
+    {
+      "name": "no resources",
+      "manifest": {
+        "id": "org.example.empty",
+        "name": "Example empty"
+      },
+      "expected": [],
+      "declaresPlayer": false,
+      "declaresLibrary": false,
+      "unknown": [],
+      "actedOn": []
+    }
+  ]
+}

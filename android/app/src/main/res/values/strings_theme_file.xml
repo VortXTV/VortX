@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Theme files, version 1: why a file was refused, what VortX changed while reading it, and how each setting is
+     named inside a note. Word for word the same as Apple (ThemeFileCopy.swift) and the web (themeFile.ts); the
+     shared fixture scripts/fixtures/theme-file-v1.json keeps all three equal (ThemeFileCopyTest). Not shown yet:
+     they are ready for the import screen that comes with applying themes. -->
+<resources>
+    <string name="theme_file_refusal_too_large">This theme file is too big. Theme files can be up to 64 KB.</string>
+    <string name="theme_file_refusal_unreadable">This isn\'t a theme file VortX can read.</string>
+    <string name="theme_file_refusal_newer_version">This theme was made for a newer version of VortX. Update VortX to use it.</string>
+    <string name="theme_file_refusal_no_accent">This theme has no accent colour, so VortX can\'t use it.</string>
+    <string name="theme_file_note_name_missing">This theme had no name, so it\'s called Untitled theme.</string>
+    <string name="theme_file_note_name_shortened">The theme\'s name was shortened to 40 characters.</string>
+    <string name="theme_file_note_author_shortened">The creator\'s name was shortened to 40 characters.</string>
+    <string name="theme_file_note_invalid_value">VortX couldn\'t read the %1$s in this theme, so it used the default.</string>
+    <string name="theme_file_note_oled_canvas">True black keeps the background black, so this theme\'s background colour wasn\'t used.</string>
+    <string name="theme_file_note_contrast_darkened">The %1$s was too light for text to stay easy to read, so it was made darker.</string>
+    <string name="theme_file_note_contrast_lightened">The %1$s was too dark to stand out clearly, so it was made lighter.</string>
+    <string name="theme_file_note_range_adjusted">The %1$s was outside the range VortX supports, so it was set to the nearest value.</string>
+    <string name="theme_file_note_fixed_colors">VortX keeps its own text, warning and status colours, so the theme\'s versions weren\'t used.</string>
+    <string name="theme_file_note_not_used">Some parts of this file aren\'t used by VortX themes, so they were left out.</string>
+    <string name="theme_file_note_web_css_too_large">The custom web styles were over 16 KB, so they were left out.</string>
+    <string name="theme_file_note_web_css_import">Custom web styles can\'t load other style sheets, so those lines were removed.</string>
+    <string name="theme_file_note_web_css_links">Custom web styles can only use built in images, so links to other files were removed.</string>
+    <string name="theme_file_note_web_css_rules">Some @ rules in the custom web styles aren\'t supported, so they were removed.</string>
+    <string name="theme_file_note_web_css_functions">Some functions in the custom web styles aren\'t supported, so they were removed.</string>
+    <string name="theme_file_note_web_css_escapes">Backslash escapes outside quotes were removed from the custom web styles.</string>
+    <string name="theme_file_note_web_css_characters">Some characters that can\'t be used in custom web styles were removed.</string>
+    <string name="theme_file_field_author">creator\'s name</string>
+    <string name="theme_file_field_chrome">background style</string>
+    <string name="theme_file_field_depth">depth setting</string>
+    <string name="theme_file_field_text_scale">text size</string>
+    <string name="theme_file_field_corner_scale">corner rounding</string>
+    <string name="theme_file_field_web_css">custom web styles</string>
+    <string name="theme_file_field_accent">accent colour</string>
+    <string name="theme_file_field_accent_bright">accent glow colour</string>
+    <string name="theme_file_field_canvas">background colour</string>
+    <string name="theme_file_field_surface_1">panel colour</string>
+    <string name="theme_file_field_surface_2">button colour</string>
+    <string name="theme_file_field_surface_3">highlight colour</string>
+    <string name="theme_file_field_hairline">divider colour</string>
+    <string name="theme_file_field_focus_ring">focus ring colour</string>
+    <string name="theme_file_field_player_accent">player accent colour</string>
+</resources>

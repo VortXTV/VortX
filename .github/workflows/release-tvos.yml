@@ -1,4 +1,5 @@
 name: Release apps (iOS + tvOS + macOS)
+run-name: ${{ inputs.prerelease_id != '' && format('VortX prerelease {0}', inputs.prerelease_id) || '' }}
 
 # Builds the iOS + tvOS IPAs and the native macOS app from source on GitHub's
 # runners and hands the immutable bytes to the draft release lane (issue #7). The app sources, scripts
@@ -33,6 +34,11 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
+      prerelease_id:
+        description: "Optional public incremental beta ID. Dispatch on the exact reviewed beta tag with release_tag blank and publication off."
+        required: false
+        type: string
+        default: ""
       publish_existing_055:
         description: "One-shot, independently reviewed publication recovery for the existing 0.5.5/274 CI bytes. No app build. Only the pinned v0.5.5-publication.1 operational tag is admitted."
         required: false
@@ -102,7 +108,7 @@ permissions:
 jobs:
   publish-existing-055:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.publish_existing_055 == true &&
+      github.event_name == 'workflow_dispatch' && inputs.prerelease_id == '' && inputs.publish_existing_055 == true &&
       github.repository == 'VortXTV/VortX' && github.ref == 'refs/tags/v0.5.5-publication.1' &&
       inputs.release_tag == '' && inputs.resume_handoff == '' && inputs.recovery_source_commit == '' &&
       inputs.publish_release != true && inputs.tvos_test_only != true && inputs.native_only == true
@@ -212,7 +218,7 @@ jobs:
       VORTX_NATIVE_ONLY: ${{ github.event_name != 'workflow_dispatch' || inputs.native_only }}
       BUILD_SOURCE_SHA: ${{ inputs.recovery_source_commit || github.sha }}
       # Normal new app sources advance independently of admitted historical recovery cuts.
-      NORMAL_NATIVE_REVISION: 4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac
+      NORMAL_NATIVE_REVISION: e398eb352b9396ae02e86557a9edd191d51065e9
     # GitHub-owned actions are SHA-pinned too (a mutable tag -- even on an actions/* repo -- can be
     # repointed, and this job holds ENGINE_REPO_TOKEN + the release secrets). Each pin carries the
     # tag it resolved from.
@@ -229,6 +235,19 @@ jobs:
       # disk cleanup below, which compares real paths, keeps it.
       - name: Select the newest Xcode on the runner
         run: bash scripts/select-release-xcode.sh
+
+      - name: Bind the incremental prerelease to this exact dispatch
+        if: inputs.prerelease_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = VortXTV/VortX
+          test "$GITHUB_REF_TYPE" = tag
+          test "$(git rev-parse HEAD^{commit})" = "$GITHUB_SHA"
+          python3 -B scripts/verify_prerelease_build.py dispatch apple
 
       # Retain this historical step name: coordinator resumes authenticate it in original runs.
       - name: Validate immutable Beta 1 source recovery
@@ -327,7 +346,7 @@ jobs:
           [ "$(git rev-parse HEAD)" = "$BUILD_SOURCE_SHA" ] && [ -z "$(git status --porcelain)" ] || exit 1
           if [ -z "$RECOVERY_SOURCE" ]; then
             [ "$BUILD_SOURCE_SHA" = "$GITHUB_SHA" ] && [ "$RECOVERY_OUTCOME" = skipped ] && [ -z "$ADMITTED_SOURCE$ADMITTED_NATIVE_REVISION" ] || exit 1
-            [ "$NORMAL_NATIVE_REVISION" = 4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac ] || exit 1
+            [ "$NORMAL_NATIVE_REVISION" = e398eb352b9396ae02e86557a9edd191d51065e9 ] || exit 1
             NATIVE_REVISION="$NORMAL_NATIVE_REVISION"
           else
             [ "$RECOVERY_OUTCOME" = success ] && [ "$RECOVERY_SOURCE" = "$BUILD_SOURCE_SHA" ] && [ "$ADMITTED_SOURCE" = "$BUILD_SOURCE_SHA" ] || exit 1
@@ -369,6 +388,12 @@ jobs:
             {release_tag:"",recovery_source_commit:"",resume_handoff:"",
              mpvkit_artifacts_url:"",mpvkit_artifacts_sha256:"",release_id:"",altstore_note:""} as $empty_strings |
             ["native_only","publish_release","publish_existing_055","tvos_test_only","apple_only"] as $booleans |
+            # Keep the frozen 12-field dispatch for all non-incremental builds.
+            (if ($inputs | has("prerelease_id")) and $inputs.prerelease_id != "" then
+                if ($inputs.prerelease_id | type) == "string" and ($inputs.prerelease_id | test("^[1-9][0-9]*$"))
+                then {prerelease_id:$inputs.prerelease_id} else error("invalid prerelease ID") end
+             else {} end) as $incremental |
+            ($inputs | del(.prerelease_id)) as $inputs |
             if ($inputs | type) != "object" or
                ((($inputs | keys) - ($booleans + ($empty_strings | keys))) | length) != 0 or
                any($booleans[]; . as $key | ($inputs | has($key) | not) or
@@ -377,7 +402,7 @@ jobs:
                    ($inputs[$key] | type) != "string")
             then error("artifact-only dispatch has unknown, missing, or mistyped inputs")
             else {schemaVersion:1,event:$event,ref:$ref,sourceCommit:$source,workflowCommit:$workflow,
-                  runId:$run,attempt:$attempt,inputs:($empty_strings + $inputs)}
+                  runId:$run,attempt:$attempt,inputs:($empty_strings + $inputs + $incremental)}
             end' \
             > out/native-ci-dispatch.json
 
@@ -463,6 +488,31 @@ jobs:
               python3 -B -c "import runpy; runpy.run_path('scripts/verify-protected-apple-aether.py')['identity']()" ;;
           esac
 
+      - name: Verify protected Beta 2 artifact-only dispatch
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF:$RELEASE_TAG" in
+            refs/tags/v0.5.8-beta.2:*|*:v0.5.8-beta.2)
+              echo "::error::0.5.8 Beta 2 packages must come from the exact protected candidate"; exit 1 ;;
+            refs/tags/v0.5.8-beta.2-candidate.*:*|*:v0.5.8-beta.2-candidate.*)
+              test "$GITHUB_EVENT_NAME" = workflow_dispatch && test "$GITHUB_REPOSITORY" = VortXTV/VortX &&
+                { test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.1 ||
+                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.2 ||
+                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.3 ||
+                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.4 ||
+                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.5 ||
+                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.6; } &&
+                test -z "$RELEASE_TAG" && test "$BUILD_SOURCE_SHA" = "$GITHUB_SHA" || exit 1
+              jq -e '.inputs == {
+                native_only:true, publish_release:false, publish_existing_055:false,
+                tvos_test_only:false, apple_only:false, release_tag:"", recovery_source_commit:"",
+                resume_handoff:"", mpvkit_artifacts_url:"", mpvkit_artifacts_sha256:"", release_id:"", altstore_note:""
+              }' out/native-ci-dispatch.json >/dev/null
+              python3 -B -c "import runpy; runpy.run_path('scripts/verify-protected-apple-aether.py')['identity']()" ;;
+          esac
+
       - name: Verify protected stable 0.5.7 dispatch
         if: github.ref == 'refs/tags/v0.5.7' || inputs.release_tag == 'v0.5.7'
         env:
@@ -471,6 +521,7 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF" = refs/tags/v0.5.7
           jq -e '
+            (if .prerelease_id == "" then del(.prerelease_id) else . end) |
             ({recovery_source_commit:"", resume_handoff:"", mpvkit_artifacts_url:"",
               mpvkit_artifacts_sha256:"", altstore_note:""} + .) as $actual |
             ($actual.release_id | type == "string" and test("^[1-9][0-9]*$")) and
@@ -483,9 +534,15 @@ jobs:
           python3 -B -c "import runpy; runpy.run_path('scripts/verify-protected-apple-aether.py')['identity']()"
 
       - name: Verify protected Apple legacy archive recovery
-        if: github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
-          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3'
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.5' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.6'
         timeout-minutes: 10
         run: bash scripts/test-native-migration-phase-a.sh bootstrap
 
@@ -584,9 +641,15 @@ jobs:
           echo "tvos_sdk=$TVOS_SDK" >> "$GITHUB_OUTPUT"
 
       - name: Verify protected Apple update checking and presentation
-        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
-          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3'
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.5' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.6'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -599,9 +662,15 @@ jobs:
           echo 'Apple update checker and presentation contracts: verified'
 
       - name: Verify protected Apple trailer seek containment
-        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
-          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3'
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.5' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.6'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -613,9 +682,15 @@ jobs:
           "$work/preview-seek-tests"
 
       - name: Verify protected Apple short playback history
-        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
-          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3'
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.5' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.6'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -646,9 +721,9 @@ jobs:
 
       - name: Install XcodeGen (pinned release artifact, sha256-verified)
         env:
-          XCODEGEN_VERSION: "2.46.0"
-          # sha256 of yonaskolb/XcodeGen 2.46.0's xcodegen.zip (computed from the release asset).
-          XCODEGEN_SHA256: "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806"
+          XCODEGEN_VERSION: "2.49.1"
+          # sha256 of yonaskolb/XcodeGen 2.49.1's xcodegen.zip (computed from the release asset).
+          XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
         run: |
           set -euo pipefail
           # `brew install xcodegen` installs whatever the formula's HEAD resolves to -- a MOVING
@@ -667,13 +742,17 @@ jobs:
           echo "$workdir/xcodegen/bin" >> "$GITHUB_PATH"
 
       - name: Rust nightly with rust-src (tvOS is a tier 3 target)
-        # Dated nightly, matching the engines' rust-toolchain.toml pin: the xcframework scripts run
-        # cargo with --manifest-path from repo root, so the engines' directory-based toolchain pin
-        # cannot govern them; the scripts select +nightly-2026-07-19 explicitly and this step installs
-        # exactly that toolchain. A floating `nightly` here would rebuild with a different rustc daily.
+        # The recovered app uses its frozen builder. Keep the live ABI probe on the same compiler.
         run: |
-          rustup toolchain install nightly-2026-07-19 --profile minimal --component rust-src
-          rustup +nightly-2026-07-19 target add aarch64-apple-ios aarch64-apple-ios-sim
+          set -euo pipefail
+          case "$VORTX_ENGINE_SOURCE_REVISION" in
+            e398eb352b9396ae02e86557a9edd191d51065e9) toolchain=nightly-2026-12-13 ;;
+            0c201563c6aa54eeb0545b55ad01582c0c3bcae3) toolchain=nightly-2026-07-19 ;;
+            *) echo "::error::no reviewed toolchain for this native revision"; exit 1 ;;
+          esac
+          rustup toolchain install "$toolchain" --profile minimal --component rust-src
+          rustup "+$toolchain" target add aarch64-apple-ios aarch64-apple-ios-sim
+          echo "NATIVE_RUST_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
 
       - name: Cache cargo
         id: cache-cargo
@@ -734,6 +813,8 @@ jobs:
           # The authenticated normal selection requires the new ABI on ALL five slices.
           # Admitted immutable recovery sources retain their original resource-host gate.
           case "$EXPECTED_NATIVE_REVISION" in
+            e398eb352b9396ae02e86557a9edd191d51065e9)
+              ./scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework protected-server ;;
             4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac)
               ./scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework owner-history ;;
             2ea2e0f27dd2e53b7b28228435ca35a70f92831f)
@@ -760,7 +841,7 @@ jobs:
         # verifier's OSO check falls back to the rust toolchain's llvm-nm; install it here so it is
         # present on cold AND warm runs (the verifier still runs on a cache hit).
         run: |
-          rustup component add llvm-tools-preview 2>/dev/null || true
+          rustup "+$NATIVE_RUST_TOOLCHAIN" component add llvm-tools-preview 2>/dev/null || true
           ./scripts/verify-apple-engine-artifacts.sh
 
       # Persist only the already-proved native SDK component, not an app/test result.
@@ -783,10 +864,10 @@ jobs:
           # This remains a strict disk-backed checkpoint gate, including Complete file
           # protection; an unavailable protection class fails rather than weakening it.
           source "$PWD/scripts/native-rust-toolchain-env.sh"
-          NATIVE_RUST_LLVM_PATH="$(native_rust_llvm_library_path nightly-2026-07-19)"
+          NATIVE_RUST_LLVM_PATH="$(native_rust_llvm_library_path "$NATIVE_RUST_TOOLCHAIN")"
           DYLD_LIBRARY_PATH="$NATIVE_RUST_LLVM_PATH" \
           MACOSX_DEPLOYMENT_TARGET=14.0 \
-            cargo +nightly-2026-07-19 build --locked \
+            cargo "+$NATIVE_RUST_TOOLCHAIN" build --locked \
             --manifest-path vortx-core/Cargo.toml -p vortx-ffi \
             --no-default-features --features resource-host --release --target aarch64-apple-darwin
           VORTX_FFI_HEADER="$PWD/app/Vendor/VortxEngine.xcframework/macos-arm64/Headers/vortx/vortx_ffi.h" \
@@ -969,6 +1050,7 @@ jobs:
         id: aether_release
         if: github.event_name == 'workflow_dispatch' && inputs.recovery_source_commit == ''
         env:
+          PRERELEASE_ID: ${{ inputs.prerelease_id }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
@@ -982,11 +1064,13 @@ jobs:
             *) echo "::error::unexpected Aether release mode '$MODE'"; exit 1 ;;
           esac
           if [ "$GITHUB_REF" != refs/tags/v0.5.7 ]; then
-            jq -e '.inputs == {
+            jq -e --arg id "$PRERELEASE_ID" '
+              (if $id == "" then {} else {prerelease_id:$id} end) as $incremental |
+              .inputs == ($incremental + {
               native_only:true, publish_release:false, publish_existing_055:false,
               tvos_test_only:false, apple_only:false, release_tag:"", recovery_source_commit:"",
               resume_handoff:"", mpvkit_artifacts_url:"", mpvkit_artifacts_sha256:"", release_id:"", altstore_note:""
-            }' out/native-ci-dispatch.json >/dev/null
+            })' out/native-ci-dispatch.json >/dev/null
           fi
           test "$BUILD_SOURCE_SHA" = "$GITHUB_SHA"
           PACKAGES="$(mktemp -d "$RUNNER_TEMP/aether-protected-packages.XXXXXXXX")"
@@ -1550,39 +1634,68 @@ jobs:
           # weak-links MetalFX itself (@_weakLinked at both import sites), whatever the SDK. This check stays
           # as the guard for every Mach-O in a shipped tvOS bundle (app, extensions and embedded frameworks
           # such as VortXAetherKit): each may load MetalFX only as LC_LOAD_WEAK_DYLIB.
-          assert_metalfx_weak_only() {
+          assert_metalfx_weak_only() (
             label="$1"
             bundle="$2"
             if [ ! -d "$bundle" ]; then
               echo "::error::$label bundle is missing at $bundle"
               return 1
             fi
+            # Check traversal before trusting even the first result. Process substitution hides find errors.
+            files="$(mktemp "${TMPDIR:-/tmp}/metalfx.XXXXXXXX")" || return 1
+            trap 'rm -f "$files"' EXIT
+            if ! find "$bundle" -type f -print0 > "$files" || ! printf '\0' >> "$files"; then
+              echo "::error::$label could not enumerate every file in $bundle"
+              return 1
+            fi
             machos=0
             weak=0
+            complete=0
             while IFS= read -r -d '' file; do
-              case "$(/usr/bin/file -b "$file")" in *Mach-O*) ;; *) continue ;; esac
+              # Only the extra NUL after a complete list can yield an empty path.
+              if [ -z "$file" ]; then complete=1; break; fi
+              if ! kind="$(/usr/bin/file -bE "$file")" || [ -z "$kind" ]; then
+                echo "::error::$label could not classify ${file#"$bundle"/}"
+                return 1
+              fi
+              case "$kind" in *Mach-O*) ;; *) continue ;; esac
               machos=$((machos + 1))
               if ! load_commands="$(otool -l "$file" 2>&1)"; then
                 echo "::error::$label ${file#"$bundle"/} is not a readable Mach-O: $load_commands"
                 return 1
               fi
-              metalfx="$(printf '%s\n' "$load_commands" | /usr/bin/awk '
-                $1 == "cmd" { cmd = $2; next }
-                $1 == "name" && $2 ~ /\/MetalFX\.framework\// { print cmd }
-              ')"
+              if ! metalfx="$(/usr/bin/awk '
+                $1 == "Load" && $2 == "command" { cmd = ""; next }
+                $1 == "cmd" && $2 ~ /^LC_/ { cmd = $2; seen = 1; next }
+                $1 == "name" && $2 ~ /\/MetalFX\.framework\// {
+                  if (!cmd) exit 1
+                  print cmd
+                }
+                END { if (!seen) exit 1 }
+              ' <<<"$load_commands")"; then
+                echo "::error::$label could not parse load commands in ${file#"$bundle"/}"
+                return 1
+              fi
               [ -n "$metalfx" ] || continue
               if grep -qvx 'LC_LOAD_WEAK_DYLIB' <<<"$metalfx"; then
                 echo "::error::$label ${file#"$bundle"/} loads MetalFX strongly ($(tr '\n' ' ' <<<"$metalfx"))"
                 return 1
+              elif [ "$?" -ne 1 ]; then
+                echo "::error::$label could not check the MetalFX load in ${file#"$bundle"/}"
+                return 1
               fi
               weak=$((weak + 1))
-            done < <(find "$bundle" -type f -print0)
+            done < "$files"
+            if [ "$complete" -ne 1 ]; then
+              echo "::error::$label file list was truncated"
+              return 1
+            fi
             if [ "$machos" -eq 0 ]; then
               echo "::error::$label has no Mach-O files under $bundle"
               return 1
             fi
             echo "$label MetalFX: $weak of $machos Mach-O files load it, all weakly"
-          }
+          )
 
           assert_tvos_build_version \
             "VortXTV" \
@@ -1854,7 +1967,7 @@ jobs:
       release_id: ${{ steps.identity.outputs.release_id }}
       apple_only: ${{ steps.identity.outputs.apple_only }}
     if: >-
-      always() && !cancelled() && github.event_name == 'workflow_dispatch' &&
+      always() && !cancelled() && github.event_name == 'workflow_dispatch' && !inputs.prerelease_id &&
       github.ref != 'refs/tags/v0.5.6-beta.13' && inputs.release_tag != 'v0.5.6-beta.13' &&
       !startsWith(github.ref, 'refs/tags/v0.5.6-beta.13-candidate.') &&
       !startsWith(inputs.release_tag, 'v0.5.6-beta.13-candidate.') &&
@@ -1867,6 +1980,9 @@ jobs:
       github.ref != 'refs/tags/v0.5.8-beta.1' && inputs.release_tag != 'v0.5.8-beta.1' &&
       !startsWith(github.ref, 'refs/tags/v0.5.8-beta.1-candidate.') &&
       !startsWith(inputs.release_tag, 'v0.5.8-beta.1-candidate.') &&
+      github.ref != 'refs/tags/v0.5.8-beta.2' && inputs.release_tag != 'v0.5.8-beta.2' &&
+      !startsWith(github.ref, 'refs/tags/v0.5.8-beta.2-candidate.') &&
+      !startsWith(inputs.release_tag, 'v0.5.8-beta.2-candidate.') &&
       inputs.release_tag != '' && inputs.tvos_test_only != true && inputs.native_only == true && (
         (inputs.resume_handoff == '' && needs.build-tvos.result == 'success' &&
           (github.ref == format('refs/tags/{0}', inputs.release_tag) || (github.ref == 'refs/heads/main' && inputs.recovery_source_commit != ''))) ||
@@ -2743,6 +2859,24 @@ jobs:
   # Neither path attaches assets, mutates main, promotes a feed, or republishes.
   # A separate opt-in lane below accepts only a local Apple direct-test manifest and verifies
   # the published bytes/routes; it never invokes the package builder or the feed coordinator.
+  verify-incremental-beta:
+    if: >-
+      github.event_name == 'release' &&
+      contains(github.event.release.body, 'vortx-distribution: incremental-beta')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the opted-in public prerelease before platform attachments
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/verify_prerelease_build.py published
+
   verify-direct-apple-test:
     if: >-
       github.event_name == 'release' &&
@@ -2828,7 +2962,7 @@ jobs:
         if: github.event.release.tag_name != 'v0.5.6-beta.11'
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0"
       - name: Verify original CI handoffs and all public beta bytes without feed writes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -2880,8 +3014,8 @@ jobs:
             https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar \
             --output "$WORK_DIR/bundletool.jar"
           echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $WORK_DIR/bundletool.jar" | shasum -a 256 --check
-          export APKSIGNER_BIN="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          export AAPT2_BIN="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          export APKSIGNER_BIN="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          export AAPT2_BIN="$ANDROID_HOME/build-tools/37.0.0/aapt2"
           python3 scripts/verify-ci-direct-beta.py verify-published \
             --tag "$EVENT_TAG" --source-commit "$GITHUB_SHA" --release-id "$RELEASE_ID" \
             --repo-root "$GITHUB_WORKSPACE" --work-dir "$WORK_DIR" \
@@ -2892,6 +3026,7 @@ jobs:
     if: >-
       always() && (
         (github.event_name == 'release' &&
+        !contains(github.event.release.body, 'vortx-distribution: incremental-beta') &&
         !contains(github.event.release.body, 'vortx-distribution: direct-test') &&
         !contains(github.event.release.body, 'vortx-distribution: hosted-direct-beta') &&
         !startsWith(github.event.release.tag_name, 'vendor-')) ||

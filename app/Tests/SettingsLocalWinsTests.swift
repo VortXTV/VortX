@@ -7,24 +7,36 @@
 //
 // VortX's Apple app has no Xcode unit-test bundle (verification is build + on-device, per repo convention), so
 // this follows the SettingsBackupSecretsTests / ExternalSyncToggleSyncTests convention: a self-contained executable
-// compiled with the system toolchain, with the REAL sources compiled in and only the app types SettingsBackup
-// transitively references (Keychain aside) stubbed so the file links standalone.
+// compiled with the system toolchain. Use the same real subtitle owner declarations as the backup-secrets
+// check, and a fresh defaults domain because this test replaces and removes its entire persistent domain.
 //
-//     xcrun swiftc -o /tmp/slwtest \
+// From the repository root in bash:
+//     set -eu
+//     mkdir -p app/build
+//     out=$(mktemp -d "$PWD/app/build/settings-local-wins.XXXXXX")
+//     test_id="tv.vortx.tests.settings-local-wins.$(uuidgen)"
+//     plutil -create xml1 "$out/Info.plist"
+//     plutil -insert CFBundleIdentifier -string "$test_id" "$out/Info.plist"
+//     node scripts/extract-subtitle-proof-hosts.cjs "$PWD" full-shells "$out/ProofHosts.swift" >"$out/proofs.json"
+//     xcrun swiftc -swift-version 5 -parse-as-library -j 1 -num-threads 1 -whole-module-optimization \
+//         -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$out/Info.plist" \
 //         app/SourcesShared/SettingsDirtyKeys.swift \
 //         app/SourcesShared/TabBarPrefs.swift \
+//         app/SourcesShared/ContinueWatchingPreferences.swift \
 //         app/SourcesShared/ProfileDiscoveryPreferences.swift \
+//         app/SourcesShared/LegacySyncRetention.swift \
 //         app/SourcesShared/SettingsBackup.swift \
 //         app/SourcesShared/CredentialScope.swift \
 //         app/SourcesShared/Keychain.swift \
-//         app/Tests/SettingsLocalWinsTests.swift && /tmp/slwtest
+//         "$out/ProofHosts.swift" app/Tests/SettingsLocalWinsTests.swift -o "$out/checks"
+//     VORTX_SETTINGS_TEST_BUNDLE_ID="$test_id" "$out/checks"
 //
 // The stubs below SHADOW the real app types of the same name (exactly as SettingsBackupSecretsTests notes):
-// they exist only so SettingsBackup.swift links standalone, and no test calls into them.
+// restore calls the inert pre-apply hook here. The executable does not reload the app's live stores.
 
 import Foundation
 
-// MARK: - Stubs (only what SettingsBackup.restore / .reloadLiveStores reference; no test calls them)
+// MARK: - Stubs (only what SettingsBackup.restore / .reloadLiveStores reference)
 
 enum MoatConsent { static let key = "stremiox.moat.consent" }
 enum SourceIndexClient { static let serveKey = "stremiox.sourceindex.serve" }
@@ -84,6 +96,13 @@ func testValuesEqual() {
 // MARK: - 2. SettingsDirtyKeys: the differ (only USER-facing syncable keys are tracked)
 
 func testDifferTracksOnlySyncableChanges() {
+    let imported = "vortx.localTheme.v1.account.profile"
+    expect(!SettingsBackup.isSyncable(imported), "imported palettes stay out of backups and sync")
+    let importedChanges = SettingsDirtyKeys.changedSyncableKeys(from: [:], to: [imported: "local"], isSyncable: SettingsBackup.isSyncable)
+    expect(importedChanges.isEmpty, "applying an imported theme cannot queue a profile setting for sync")
+    let fromFile = SettingsBackup.fileDomain([imported: "not portable", "stremiox.theme.accent": "ocean"], badgeOwnerPrefix: "account.")
+    expect(fromFile[imported] == nil && fromFile["stremiox.theme.accent"] as? String == "ocean",
+           "backups keep the built-in theme setting alone")
     // A toggle flip on a syncable key is caught; an equal key is not; a device-local key is NEVER tracked even
     // when it changed (the differ must not mark a per-device key dirty, or a pull would stop applying peers').
     let old: [String: Any] = [kToggle: false, kSibling: "poster.vortx.tv", kDeviceLocal: 1000]
@@ -178,8 +197,7 @@ func testFreshInstallRestoreIsUnchanged() {
 
 // MARK: - 6. End-to-end: mergedSyncBlob still honors #145 absence-is-not-deletion (fix must not disturb it)
 
-func testAbsenceIsNotDeletionPreserved() {
-    let bundleID = Bundle.main.bundleIdentifier ?? "unknown"
+func testAbsenceIsNotDeletionPreserved(bundleID: String) {
     let kAcctOnly = "stremiox.someAcctOnlyKey"
     let kLocal = "stremiox.someLocalKey"
 
@@ -287,16 +305,28 @@ func testFullClobberSurvivalNarrative() {
 @main
 struct SettingsLocalWinsTests {
     static func main() async {
+        let prefix = "tv.vortx.tests.settings-local-wins."
+        guard let bundleID = Bundle.main.bundleIdentifier,
+              bundleID == ProcessInfo.processInfo.environment["VORTX_SETTINGS_TEST_BUNDLE_ID"],
+              bundleID.hasPrefix(prefix), UUID(uuidString: String(bundleID.dropFirst(prefix.count))) != nil else {
+            print("REFUSED: expected the isolated settings test bundle identifier")
+            exit(2)
+        }
+        guard (UserDefaults.standard.persistentDomain(forName: bundleID) ?? [:]).isEmpty else {
+            print("REFUSED: the test defaults domain must be empty")
+            exit(2)
+        }
         testValuesEqual()
         testDifferTracksOnlySyncableChanges()
         testMarkAndClearPushed()
-        testAbsenceIsNotDeletionPreserved()
+        testAbsenceIsNotDeletionPreserved(bundleID: bundleID)
         await MainActor.run {
             testPullApplySkipsDirtyKey()
             testFreshInstallRestoreIsUnchanged()
             testProfileProjectionKeysStayOutOfAccountSync()
             testFullClobberSurvivalNarrative()
         }
+        UserDefaults.standard.removePersistentDomain(forName: bundleID)
 
         if failures.isEmpty {
             print("PASS: \(checks) checks")

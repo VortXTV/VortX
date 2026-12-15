@@ -3,7 +3,13 @@ package com.vortx.android.model
 import android.content.Context
 import android.content.res.Resources
 import com.vortx.android.BuildConfig
+import com.vortx.android.VortXApplication
 import com.vortx.android.player.subtitles.SubtitleTimingContract
+import com.vortx.android.profile.LastStreamStore
+import com.vortx.android.profile.ProfileStore
+import com.vortx.android.profile.UserProfile
+import com.vortx.android.sync.SessionOwnerSnapshot
+import java.security.MessageDigest
 
 /**
  * Player audio/subtitle auto-selection preferences plus the video upscaling preset. The Android port of
@@ -21,9 +27,15 @@ data class TrackPreferences(
     val subtitleLanguages: List<String>,
     /** What subtitles to show when you DID get your preferred audio language. */
     val forcedPolicy: ForcedPolicy,
-    /** Track titles containing any of these (case-insensitive) are never auto-picked (e.g. "commentary"). */
+    /** Track titles to skip. Opting into tagged SDH captions exempts only the literal SDH term. */
     val rejectTerms: List<String>,
+    val audioRole: AudioRole = AudioRole.ANY,
+    val preferDefaultAudio: Boolean = false,
+    val preferSdh: Boolean = false,
+    val followPlayingAudio: Boolean = false,
 ) {
+    enum class AudioRole { ANY, DESCRIPTION, HEARING_IMPAIRED }
+
     /** Subtitle policy once the preferred audio language was obtained. Storage strings match Apple's rawValues. */
     enum class ForcedPolicy(val storageValue: String, val label: String) {
         OFF("off", "Off"),               // never auto-show subtitles once you have your audio language
@@ -129,28 +141,51 @@ enum class VideoUpscaling(val storageValue: String, val label: String, val detai
  * default preset. Anime4K is effective on the full flavor and falls back to the default on the play flavor
  * (no libmpv); either way the stored value remains intact for cross-platform round trips.
  */
-class TrackPreferencesStore(
+class TrackPreferencesStore internal constructor(
     context: Context,
-    private val isConstrainedDevice: Boolean = false,
+    private val isConstrainedDevice: Boolean,
+    private val currentViewer: () -> TrackPreferenceViewer?,
 ) {
+    constructor(context: Context, isConstrainedDevice: Boolean = false) :
+        this(context, isConstrainedDevice, trackViewerReader(context.applicationContext))
+
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+    private val viewer = currentViewer()
+    private val priorities by lazy { context.applicationContext.getSharedPreferences(PRIORITIES_FILE, Context.MODE_PRIVATE) }
+    internal val canEditPriorities: Boolean get() = viewer != null && viewer == currentViewer()
 
     /** Current preferences: device languages plus sensible defaults until the user customizes them. */
     val current: TrackPreferences
-        get() = TrackPreferences(
-            audioLanguages = list(prefs.getString(KEY_AUDIO, null)) ?: TrackPreferences.deviceLanguages,
-            subtitleLanguages = list(prefs.getString(KEY_SUBTITLE, null)) ?: TrackPreferences.deviceLanguages,
-            forcedPolicy = TrackPreferences.ForcedPolicy.fromStorage(prefs.getString(KEY_FORCED, null)),
-            rejectTerms = list(prefs.getString(KEY_REJECT, null)) ?: listOf("commentary", "sdh"),
-        )
+        get() {
+            val saved = viewer?.takeIf { it == currentViewer() }?.let { priorities.getStringSet(it.key, null) }.orEmpty()
+            return TrackPreferences(
+                audioLanguages = list(prefs.getString(KEY_AUDIO, null)) ?: TrackPreferences.deviceLanguages,
+                subtitleLanguages = list(prefs.getString(KEY_SUBTITLE, null)) ?: TrackPreferences.deviceLanguages,
+                forcedPolicy = TrackPreferences.ForcedPolicy.fromStorage(prefs.getString(KEY_FORCED, null)),
+                rejectTerms = list(prefs.getString(KEY_REJECT, null)) ?: listOf("commentary", "sdh"),
+                audioRole = TrackPreferences.AudioRole.entries.singleOrNull { it.name in saved } ?: TrackPreferences.AudioRole.ANY,
+                preferDefaultAudio = "defaultAudio" in saved,
+                preferSdh = "sdh" in saved,
+                followPlayingAudio = "followAudio" in saved,
+            )
+        }
 
     fun save(p: TrackPreferences) {
+        if (viewer != currentViewer()) return
         prefs.edit()
             .putString(KEY_AUDIO, p.audioLanguages.joinToString(","))
             .putString(KEY_SUBTITLE, p.subtitleLanguages.joinToString(","))
             .putString(KEY_FORCED, p.forcedPolicy.storageValue)
             .putString(KEY_REJECT, p.rejectTerms.joinToString(","))
             .apply()
+        if (viewer == null || viewer != currentViewer()) return
+        val saved = buildSet {
+            if (p.audioRole != TrackPreferences.AudioRole.ANY) add(p.audioRole.name)
+            if (p.preferDefaultAudio) add("defaultAudio")
+            if (p.preferSdh) add("sdh")
+            if (p.followPlayingAudio) add("followAudio")
+        }
+        priorities.edit().putStringSet(viewer.key, saved.takeIf { it.isNotEmpty() }).apply()
     }
 
     /**
@@ -266,6 +301,14 @@ class TrackPreferencesStore(
         const val KEY_SUBTITLE = "stremiox.tracks.subLangs"
         const val KEY_FORCED = "stremiox.tracks.forced"
         const val KEY_REJECT = "stremiox.tracks.reject"
+        // Separate from the flat settings projection, native sync and portable settings backup.
+        internal const val PRIORITIES_FILE = "vortx_track_priorities"
+
+        internal fun forgetPriorities(context: Context, owner: String?, profile: String) {
+            if (owner.isNullOrBlank() || profile.isBlank()) return
+            context.getSharedPreferences(PRIORITIES_FILE, Context.MODE_PRIVATE).edit()
+                .remove(trackViewerKey(owner, profile)).apply()
+        }
         const val KEY_SUB_ONLY_PREFERRED = "stremiox.tracks.subOnlyPreferred"
         const val KEY_PREFER_ADDON_SUBTITLES = "stremiox.tracks.preferAddonSubtitles"
         const val KEY_AUTO_SUBTITLE_TIMING = "stremiox.tracks.autoSubtitleTiming"
@@ -273,5 +316,30 @@ class TrackPreferencesStore(
         const val KEY_AUTOPLAY_TRAILERS = "stremiox.autoplayTrailers"
         const val KEY_UPSCALING = "stremiox.videoUpscaling"
         const val KEY_TRAILER_LANG = "stremiox.trailerLanguage"
+    }
+}
+
+/** A profile can reappear under the same account. Old controls must not edit the new mount. */
+internal data class TrackPreferenceViewer(val key: String, val generation: Long, val access: Any?)
+
+internal fun trackViewerKey(owner: String, profile: String): String =
+    MessageDigest.getInstance("SHA-256").digest("tracks|${owner.length}|$owner|$profile".toByteArray())
+        .joinToString("") { "%02x".format(it) }
+
+private fun trackViewerReader(app: Context): () -> TrackPreferenceViewer? = reader@{
+    val owner = LastStreamStore.confirmedOwner() ?: return@reader null
+    val session = (app as? VortXApplication)?.syncManager?.sessionOwnerPresentation?.value ?: return@reader null
+    when (session) {
+        is SessionOwnerSnapshot.Account -> {
+            val store = ProfileStore.sharedOrNull() ?: return@reader null
+            val roster = store.pickerRoster.value ?: return@reader null
+            if (owner != session.id || roster.account != session) return@reader null
+            val access = roster.comparisonAccess(store.profiles, store.active, store.needsPicker, roster.activeID)
+                ?: return@reader null
+            TrackPreferenceViewer(trackViewerKey(owner, roster.activeID), session.generation, access)
+        }
+        is SessionOwnerSnapshot.SignedOutLocal -> if (owner == "signed-out")
+            TrackPreferenceViewer(trackViewerKey(owner, UserProfile.OWNER_ID), session.generation, null) else null
+        is SessionOwnerSnapshot.UnknownOrUnavailable -> null
     }
 }

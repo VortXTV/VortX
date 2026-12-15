@@ -17,6 +17,7 @@ import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicReference
 
 /** Device-local evidence from an exact canonical TV season pair. No account or playback credential. */
+@ConsistentCopyVisibility
 data class DownloadedSeasonBoundary internal constructor(
     val contentId: String,
     val originVideoId: String,
@@ -99,7 +100,7 @@ internal data class DownloadedRollover(
                 origin.matches(it) && boundary.matchesOrigin(it) &&
                     it.seasonBoundary == boundary && it.state == DownloadState.COMPLETED
             } != false) &&
-            records.any { successor.matches(it) && boundary.matchesNext(it) }
+            ServerDownloads.implicitCopies(records).any { successor.matches(it) && boundary.matchesNext(it) }
 }
 
 /** Captures the original route refresh independently from the account/profile playback epoch. */
@@ -203,7 +204,7 @@ internal suspend fun refreshDownloadedSeasonBoundaries(
     refreshMutex.withLock {
         for (contentId in contentIds) {
             if (!current()) return@withLock
-            val rows = DownloadStore.records.value.filter {
+            val rows = ServerDownloads.visibleRows(DownloadStore.records.value).filter {
                 it.type == "series" && it.contentId == contentId && it.state != DownloadState.FAILED
             }
             val bySeason = rows.groupBy { it.season }

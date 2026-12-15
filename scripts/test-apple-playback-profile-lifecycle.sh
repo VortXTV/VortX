@@ -61,6 +61,16 @@ const configure=between(controller,'        configureLiveMode(live)','        le
 const cache=between(controller,'        // Apply before load admission','        // `loadfile replace`',loadStart);
 const command=between(controller,'        var commandNode = mpv_node()','        let entryID:',loadStart);
 const settlement=between(controller,'        if commandResult >= 0 {\n            if !preservingSeekEOFRecovery','\n        return issuedToken',loadStart);
+// Exercise the real native admission branch for this macOS fixture's ordinary
+// URL. Only the enclosing types are stand-ins. No protected server is started.
+const transfersLease=settlement.includes('UsenetNodeClient.OperationLease.nativeAdmission');
+const leaseFields=transfersLease ? between(controller, '    weak var nativePlaybackLease:',
+    '\n    private func admitsNativeLoad(') : '';
+const leaseSupport=transfersLease ? `enum UsenetNodeClient {
+    final class OperationLease {
+${declaration(read('app/SourcesShared/UsenetNodeClient.swift'), '        static func nativeAdmission(for url: URL, lease: OperationLease?)')}
+    }
+}` : '';
 function continuation(s) {
   return between(s,'            let mounted = await awaitReplacementMPVMount(for: handoff)','            if followedDeadInput');
 }
@@ -103,6 +113,7 @@ ${declaration(shared,'struct PlaybackIdleTimerLease')}
 ${declaration(cachePolicy,'struct SeekEOFTerminalParkPolicy')}
 ${snapshot}
 ${native}
+${leaseSupport}
 
 // Fake only the native API and unrelated collaborators. The mode configuration, command call,
 // admission branch and native-node snapshot implementation are production statements.
@@ -151,6 +162,7 @@ struct InitializationFailure {
 }
 struct SeekEOFReloadSource { let url:URL; let headers:[String:String]?; let live:Bool; let audioSidecar:URL? }
 @MainActor final class MPVMetalViewController {
+${leaseFields}
     var mpv:OpaquePointer?=OpaquePointer(bitPattern:1)
     var configuredLiveMode=false
     var activeLoadToken:PlayerLoadToken?=PlayerLoadToken()
@@ -176,6 +188,9 @@ struct SeekEOFReloadSource { let url:URL; let headers:[String:String]?; let live
     let defaultBackBufferCap="24MiB"
     func finishCacheFlushFlight(_ value:Int,sampleLiveState:Bool) {}
     func armDiskCacheReadaheadRamp() {}
+    // Binge prefetch collaborators: nothing is armed in this fixture, so the cap writes through unclamped.
+    func completeBingePrefetchReplace(url:String,owner:PlayerLoadToken) {}
+    func writeDemuxerMaxBytes(_ requested:String) { setString("demuxer-max-bytes",requested) }
     func checkError(_ status:Int32) { precondition(status>=0) }
     func getString(_ name:String)->String? { if case let .scalar(value)?=NativePort.shared.values[name] { return value }; return nil }
     private func setString(_ name:String,_ value:String) {
@@ -201,6 +216,7 @@ ${declaration(controller,'    private func configureLiveMode(_ live: Bool)')}
         let headers:[String:String]?=nil, audioSidecar:URL?=nil
         let args=[url.absoluteString,"replace"]
         let preservingSeekEOFRecovery=false
+        let finalTransportOrigin:URL?=nil
         let appliedCap="256MiB"
 ${handleGuard}
         ${capture}
@@ -212,9 +228,14 @@ ${settlement}
     }
 }
 @MainActor final class UIApplication { static let shared=UIApplication(); var isIdleTimerDisabled=false }
+@MainActor final class UIScreen { var brightness: CGFloat = 0.5 }
+${player.includes('private struct PlayerBrightnessLease') ? declaration(player, 'private struct PlayerBrightnessLease') : ''}
 ${idle}
 @MainActor final class IdlePresentation {
     let playbackIdleTimerOwner=UUID()
+    func adjust(_ screen: UIScreen, level: Double) {
+        ${idle.includes('static func adjustBrightness') ? 'IOSPlaybackIdleTimer.adjustBrightness(playbackIdleTimerOwner, screen: screen, level: level)' : ''}
+    }
     func appear() {
 ${lifecycle.appear}
     }
@@ -263,5 +284,6 @@ nice -n 15 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=c
 shasum -a 256 app/Sources/Player/MPVMetalViewController.swift app/Sources/Player/MPVTLSOptions.swift \
     app/Sources/Player/CacheShedPolicy.swift app/Sources/PlayerScreen.swift app/SourcesTV/TVPlayerView.swift \
     app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift app/SourcesShared/CoreModels.swift \
+    app/SourcesShared/UsenetNodeClient.swift \
     app/Tests/ApplePlaybackProfileLifecycleTests.swift "$test_dir/Generated.swift" \
     scripts/test-apple-playback-profile-lifecycle.sh

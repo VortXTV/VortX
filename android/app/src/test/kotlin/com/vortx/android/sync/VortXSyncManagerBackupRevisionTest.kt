@@ -24,6 +24,15 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
+/** Main is set before the fixture is built, so the fixture's dispatcher shares Main's test scheduler. When the
+ * fixture cannot be built (a plain unit run has no JNI runtime), Main is reset before the failure leaves, so no
+ * later test class inherits this class's scheduler. Once built, each scenario's finally resets Main. */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun <T> buildBackupFixtureOnTestMain(build: () -> T): T {
+    Dispatchers.setMain(UnconfinedTestDispatcher())
+    return try { build() } catch (failure: Throwable) { Dispatchers.resetMain(); throw failure }
+}
+
 /** Actual manager encryption, lease, native merge/checkpoint, and exact ACK against a strict-newer
  * CAS backup service. The peer uses a second real native runtime; no provider/user account calls. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -127,9 +136,10 @@ class VortXSyncManagerBackupRevisionTest {
         override fun close() { local.retire(); peer.retire(); NativeProviderAccess.unbindForTest(); directory.deleteRecursively() }
     }
 
+    private fun fixtureOnTestMain(): Fixture = buildBackupFixtureOnTestMain { Fixture() }
+
     @Test fun `stale prepared peer cannot overwrite winner and fresh merged base survives cold reopen`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.start(); fixture.localEdit()
             fixture.injected = { attempt -> if (attempt == 1) fixture.peerWins() }
@@ -149,8 +159,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `rejected winner echo cannot relabel a candidate derived from a different fresh base`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.start(); fixture.localEdit(); fixture.echoed = 900_000L
             fixture.injected = { attempt ->
@@ -167,8 +176,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `stale GET retries never promote stale payload and retain pending until fresh merge`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.start(); fixture.localEdit()
             fixture.frozenGet = fixture.revision to JSONObject(fixture.cloud.toString())
@@ -189,8 +197,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `failed rebuild keeps pending intent and never blindly resends stale candidate`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.start(); fixture.localEdit()
             fixture.injected = { fixture.peerWins(); fixture.failGet = true }
@@ -202,8 +209,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `invalid pull revisions cannot apply upload or acknowledge local intent`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.start(); fixture.localEdit()
             for (invalid in listOf("41", -1L, 40.5, JSONObject.NULL, java.math.BigDecimal("9007199254740991.1"), Long.MAX_VALUE)) {
@@ -217,8 +223,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `largest safe base is readable but cannot overflow into a push or pending ACK`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.revision = BackupRevisionPolicy.MAX_VERSION
             fixture.start(); fixture.localEdit()
@@ -230,8 +235,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `account replacement during recovery cannot send or acknowledge under new lease`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.start(); fixture.localEdit()
             val oldSession = fixture.local.session()
@@ -250,8 +254,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `native authenticated absence creates at zero with null witness`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.cloudAbsent = true
             fixture.start()
@@ -262,8 +265,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `native absent row race remerges the winning seed before next proposal`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.cloudAbsent = true
             fixture.injected = { if (it == 1) {
@@ -278,8 +280,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `lost accepted native response preserves intent and fresh retry merges intervening winner`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.start(); fixture.localEdit(); fixture.loseAcceptedResponse = true
             assertFalse(fixture.manager.syncUp())
@@ -294,8 +295,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `native upgrade required stops retries without acknowledging or stamping success`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.start(); fixture.localEdit()
             fixture.putFailure = 426 to JSONObject().put("error", "upgrade_required").put("accepted", false)
@@ -309,8 +309,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `same account reauthentication while PUT waits cannot acknowledge retired lease`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.start(); fixture.localEdit()
             val oldSession = fixture.local.session()
@@ -330,8 +329,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `retired native installation cannot acknowledge a candidate accepted during remount`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.start(); fixture.localEdit()
             fixture.injected = {
@@ -346,8 +344,7 @@ class VortXSyncManagerBackupRevisionTest {
     }
 
     @Test fun `ACKed provider-only rollback arms durable repair and restores cold peer without native differences`() = runBlocking {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        val fixture = Fixture()
+        val fixture = fixtureOnTestMain()
         try {
             fixture.start()
             // Seed an ACKed secure register directly: no local edit callback or pending provider intent.

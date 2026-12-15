@@ -49,6 +49,16 @@ internal enum class UsenetLocalFailure {
     }
 }
 
+/** A configured login that could not be tried. Reasons and copy never carry data from the provider. */
+internal enum class UsenetLoginBlock(val reason: String, val message: String) {
+    RESTRICTED("saved_usage_restricted",
+        "Check Usenet servers in Settings. Enable an unmetered primary. If your player cannot enforce these limits, disable backup, metered and excluded servers or choose another source."),
+    TLS_REQUIRED("secure_login_required",
+        "A Usenet login needs TLS. Check the secure port in Settings under Usenet servers, or choose another source."),
+    STORE_UNAVAILABLE("provider_store_unavailable",
+        "Your saved Usenet accounts could not be read. Please try again."),
+}
+
 /** What to tell the viewer, chosen only from the engine's fixed codes. Mirrors the Apple `UsenetFailureMessage`. */
 internal object UsenetFailureMessages {
     const val TORBOX_NOT_TRIED = "TorBox wasn't tried because you use your own usenet providers."
@@ -71,7 +81,7 @@ internal object UsenetFailureMessages {
         UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER ->
             "This release is no longer available on any of your usenet providers. Try another release."
         UsenetLocalFailure.TOO_LARGE -> "This release is too large to open on this device right now. Try another release."
-        UsenetLocalFailure.OTHER -> null
+        UsenetLocalFailure.OTHER -> UsenetLoginBlock.entries.firstOrNull { it.reason == reason }?.message
     }
 
     /** The viewer-facing text for an own-provider failure, or null to keep the transport's own error. */
@@ -99,11 +109,26 @@ internal object UsenetFailureMessages {
  * way TorBox can fix. Process memory only, never persisted, synced or logged; the key is held as a digest.
  */
 internal object UsenetFallbackCreates {
+    /** Claimed downloads, whether or not TorBox has acknowledged their create yet. */
     private val claimed = HashSet<Triple<Any, String, String>>()
+    /** Claims an acknowledged create used up. Only these stay claimed for good. */
+    private val spent = HashSet<Triple<Any, String, String>>()
 
-    /** True exactly once per account and NZB. */
+    /** True exactly once per account and NZB, unless a claim is given back unspent. */
     fun claim(scope: Any, apiKey: String, nzb: String): Boolean =
         synchronized(claimed) { claimed.add(Triple(scope, digest(apiKey), nzb)) }
+
+    /** TorBox acknowledged a create for this NZB, so a claim on it is used up. */
+    fun spend(scope: Any, apiKey: String, nzb: String) {
+        val entry = Triple(scope, digest(apiKey), nzb)
+        synchronized(claimed) { if (entry in claimed) spent.add(entry) }
+    }
+
+    /** Gives back a claim no acknowledged create used (the create failed, was refused, or never ran). */
+    fun release(scope: Any, apiKey: String, nzb: String) {
+        val entry = Triple(scope, digest(apiKey), nzb)
+        synchronized(claimed) { if (entry !in spent) claimed.remove(entry) }
+    }
 
     private fun digest(value: String): String =
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }

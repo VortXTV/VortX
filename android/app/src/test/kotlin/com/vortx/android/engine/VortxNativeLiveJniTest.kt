@@ -205,8 +205,8 @@ class VortxNativeLiveJniTest {
         val checkpoints = VortxEncryptedCheckpointStore(directory) { key }
         val account = SessionOwnerSnapshot.Account("00000000-0000-0000-0000-000000000123", 4)
         var current: SessionOwnerSnapshot.Account? = account
-        var mutations = 0
-        fun coordinator() = NativeAccountCoordinator(bindings(), checkpoints, { noNetwork }, { current == it }, { it() }, {}, { mutations++ })
+        val mutations = java.util.concurrent.atomic.AtomicInteger()
+        fun coordinator() = NativeAccountCoordinator(bindings(), checkpoints, { noNetwork }, { current == it }, { it() }, {}, { mutations.incrementAndGet() })
         val owner = UserProfile(id = "00000000-0000-0000-0000-000000000111", name = "Historical owner", avatar = "star", isOwner = true)
         val doc = JSONObject().put("vortx", JSONObject().put("roster", JSONArray().put(owner.encode()
             .put("auth", "never-copy-secret-profile-auth").put("dataKey", "never-copy-secret-profile-key"))).put("rosterModified", 123.5)
@@ -217,7 +217,7 @@ class VortxNativeLiveJniTest {
             assertTrue(runtime.applyDocument(account, doc) { current == account })
             val first = runtime.session().read().owner
             assertEquals("account.00000000-0000-0000-0000-000000000123", first.scope.accountID)
-            assertEquals(0, mutations)
+            assertEquals(0, mutations.get())
             val retained = runtime.session().read().state.getJSONObject("legacyImportMaterial").toString()
             assertEquals(123.5, JSONObject(retained).getDouble("rosterModifiedSeconds"), 0.0)
             assertFalse(runtime.session().read().state.toString().contains("never-copy-secret"))
@@ -234,7 +234,7 @@ class VortxNativeLiveJniTest {
             assertEquals(guest.id, runtime.session().read().owner.profileID)
             profiles.remove(guest.id)
             assertEquals(owner.id, runtime.session().read().owner.profileID)
-            assertTrue(mutations >= 4)
+            assertTrue(mutations.get() >= 4)
             val exported = runtime.exportDocument(account)!!
             assertEquals("moon", exported.roster.single().avatar)
             assertFalse(exported.nativeSync.has("activeProfileId"))
@@ -296,6 +296,12 @@ class VortxNativeLiveJniTest {
             // Unsupported website aggregates no longer invalidate otherwise valid native data.
             // They remain exact, durable pending source rather than being applied or acknowledged.
             val nativeBeforeDeferred = JSONObject(runtime.session().read().state.getJSONObject("nativeSync").toString())
+            fun assertCheckpointMatches(gateway: NativeAccountCoordinator, committed: String?) {
+                // Object iteration order can differ from the sorted checkpoint encoding.
+                // Preserve array order, numeric tokens and all members in the comparison.
+                val presentation = gateway.session().read().state.toString().toByteArray(Charsets.UTF_8)
+                assertTrue(OHJson.equal(presentation, requireNotNull(committed).toByteArray(Charsets.UTF_8)))
+            }
             for (raw in listOf(
                 JSONObject().put(owner.id, JSONObject().put("name", "Pending web edit")),
                 JSONArray(),
@@ -313,7 +319,7 @@ class VortxNativeLiveJniTest {
                 }
                 assertTrue(runtime.applyDocument(account, deferred) { true })
                 assertDeferred(runtime)
-                assertEquals(runtime.session().read().state.toString(), checkpoints.read(scope))
+                assertCheckpointMatches(runtime, checkpoints.read(scope))
                 runtime.retire(); runtime = coordinator()
                 assertTrue(runtime.applyDocument(account, deferred) { true })
                 assertDeferred(runtime)
@@ -328,7 +334,7 @@ class VortxNativeLiveJniTest {
                 try {
                     assertTrue(first.applyDocument(account, deferred) { true })
                     assertDeferred(first)
-                    assertEquals(first.session().read().state.toString(), firstStore.committed)
+                    assertCheckpointMatches(first, firstStore.committed)
                 } finally { first.retire() }
             }
             // Old-client legacy deltas are held by the kernel (never fatal, never adopted); a carrier

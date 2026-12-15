@@ -375,6 +375,36 @@ final class CoreBridge: ObservableObject {
         guard nativePublishedAccountGeneration == epoch else { return nil }
         return .init(profileID: profile, credential: capture, sessionGeneration: nativeInstallGeneration, accountGeneration: epoch)
     }
+    #if os(tvOS)
+    var hasUnappliedTopShelfProfile: Bool { nativeFacade?.topShelfProjection != nil }
+
+    /// If the merge committed but publication failed, clear immediately. The
+    /// next successful projection can still satisfy the queued refresh.
+    @MainActor private func protectTopShelfAfterMerge(_ facade: VortxNativeCoreFacade) {
+        guard nativeFacade === facade, facade.topShelfProjection != nil else { return }
+        TopShelfSnapshotWriter.publishCurrent()
+    }
+
+    /// Only schedules a fresh, gated publication. Never grants reads or mutations
+    /// while the normal native playback binding is unavailable during a merge.
+    func deferTopShelfRefresh(profileID: UUID, matching target: PlaybackMutationTarget?,
+                              refresh: @escaping @MainActor @Sendable () -> Void) -> Bool {
+        nativeFacadeLock.withLock {
+            guard let selection = ProfileSelectionRead.snapshot(),
+                  selection.activeID == profileID, selection.activeProfile?.id == profileID,
+                  let capture = nativeCredentialCapture, CredentialScopeRegistry.shared.isCurrent(capture),
+                  let facade = nativeFacadeStorage, let account = nativePublishedAccountGeneration else { return false }
+            if let target {
+                let binding = PlaybackMutationOwnershipPolicy.NativeBinding(
+                    profileID: profileID, credential: capture,
+                    sessionGeneration: nativeInstallGeneration, accountGeneration: account)
+                guard PlaybackMutationOwnershipPolicy.allowsNative(target, binding: binding) else { return false }
+            }
+            return facade.whenTopShelfSyncSettles(profileID: profileID, account: account, refresh: refresh)
+        }
+    }
+    #endif
+
     private func nativePlaybackBinding(_ target: PlaybackMutationTarget) -> (VortxNativeCoreFacade, UUID)? {
         return nativeFacadeLock.withLock {
             guard let binding = currentNativePlaybackBinding(),
@@ -456,23 +486,53 @@ final class CoreBridge: ObservableObject {
         _ = facade.dispatchForProfile(.object(["type": .string("remove_from_continue_watching"), "metaId": .string(id)]), profileID: profile.uuidString, expectedAccountGeneration: epoch)
     }
 
+    /// Account ownership alone does not prove add-on ownership. A secondary with an independent
+    /// account can still use Main's installations, which this shortcut must never reorder.
+    @MainActor func nativeAddonOrderGeneration(for profile: UserProfile) -> UUID? {
+        let id = profile.id.uuidString
+        guard !enginePublicationBlocked, !profile.isKids, let facade = nativeFacade,
+              let registry = facade.registryBinding, registry.profileID == id,
+              profile.isOwner == (registry.scope.ownerProfileID == id),
+              let state = facade.profileSnapshot()?.state, state["activeProfileId"] == .string(id),
+              let record = state["roster"]?["profiles"]?[id], record["owner"] == .bool(profile.isOwner),
+              record["deleted"] != .bool(true), record["parental"]?["kids"] == .bool(false),
+              let account = try? VortxNativeProfiles.expectedBinding(state: state, profileID: profile.id).account,
+              record["account"] == account, case .string(let kind) = account["kind"],
+              case .string(let grant) = record["addons"] else { return nil }
+        switch (profile.isOwner, profile.usesOwnAccount, kind, grant) {
+        case (true, false, "local_only", "own"), (true, false, "local_only", "share_primary"),
+             (false, true, "own", "own"), (false, false, "local_only", "share_primary"):
+            break
+        case (false, false, "shared", "share_primary") where account["value"] == .string(registry.scope.ownerProfileID):
+            break
+        default: return nil
+        }
+        return facade.addonOrderIsCurrent(addonsForManagement.map(\.transportUrl), registry: registry) ? registry.generation : nil
+    }
+
     @MainActor @discardableResult
-    func reorderAddonsForActiveProfile(_ urls: [String], profileID: UUID) -> Bool {
+    func reorderAddonsForActiveProfile(_ urls: [String], profileID: UUID, expectedGeneration: UUID? = nil) -> Bool {
         guard ProfileStore.shared.activeID == profileID, !enginePublicationBlocked,
               let facade = nativeFacadeLock.withLock({ () -> VortxNativeCoreFacade? in
                   guard let capture = nativeCredentialCapture, CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
                   return nativeFacadeStorage
               }) else { return false }
-        return facade.reorderAddonURLs(urls, profileID: profileID.uuidString)
+        return facade.reorderAddonURLs(urls, profileID: profileID.uuidString, expectedGeneration: expectedGeneration)
     }
 
     @MainActor
     func mergeNativeSyncDocument(_ remote: VortxJSON?, capture: CredentialScopeRegistry.Capture, legacyMaterial: Data) async throws -> VortxJSON {
         guard CredentialScopeRegistry.shared.isCurrent(capture), !enginePublicationBlocked,
               let facade = nativeFacadeLock.withLock({ nativeCredentialCapture == capture ? nativeFacadeStorage : nil }) else { throw VortxNativeError.closed }
+        #if os(tvOS)
+        defer { protectTopShelfAfterMerge(facade) }
+        #endif
         let document = try await facade.mergeSyncDocument(remote, legacyMaterial: legacyMaterial)
         guard CredentialScopeRegistry.shared.isCurrent(capture), !enginePublicationBlocked,
               nativeFacadeLock.withLock({ nativeFacadeStorage === facade && nativeCredentialCapture == capture }) else { throw VortxNativeError.superseded }
+        #if os(tvOS)
+        if remote != nil { try refreshNativeProfiles() }
+        #endif
         return document
     }
     @MainActor
@@ -500,6 +560,9 @@ final class CoreBridge: ObservableObject {
             DiagnosticsLog.log("sync", "operation=native_account_merge result=failed stage=profile_baseline reason=\(VortxNativeError.diagnosticCode(error))")
             throw error
         }
+        #if os(tvOS)
+        defer { protectTopShelfAfterMerge(facade) }
+        #endif
         let cloudCommit = publicationSource.map { VortxNativeHostFieldCommitLatch(source: sourceAuthority ?? $0) }
         let commitSource: (any VortxMutationAuthority)? = cloudCommit.map { $0 as any VortxMutationAuthority } ?? sourceAuthority
         let document = try await withTaskCancellationHandler {
@@ -519,7 +582,13 @@ final class CoreBridge: ObservableObject {
     }
     @MainActor
     private func refreshNativeProfiles(reloadCredentials: Bool = true) throws {
-        guard let facade = nativeFacade, let snapshot = facade.profileSnapshot() else { throw VortxNativeError.closed }
+        guard let facade = nativeFacade else { throw VortxNativeError.closed }
+        #if os(tvOS)
+        // Read this before the snapshot. A newer commit between the two
+        // reads keeps its own fence until its projection runs.
+        let shelfProjection = facade.topShelfProjection
+        #endif
+        guard let snapshot = facade.profileSnapshot() else { throw VortxNativeError.closed }
         if let capture = nativeFacadeLock.withLock({ nativeCredentialCapture }), let binding = facade.watchlistBinding {
             let sourceFence = facade.captureSourceFence()
             try VortXSyncManager.shared.publishNativeWatchedPending(facade.authenticatedSourceArchive,
@@ -567,6 +636,9 @@ final class CoreBridge: ObservableObject {
                     && ProfileStore.shared.activeKeychainAccount == slot
             }
         }
+        #if os(tvOS)
+        facade.didApplyShelfProjection(shelfProjection)
+        #endif
     }
     @MainActor
     func saveNativeProfile(_ profile: UserProfile, creating: Bool, target: PlaybackMutationTarget,
@@ -972,6 +1044,31 @@ final class CoreBridge: ObservableObject {
                                 && (try? Self.readNativeCredential(selectorKey)) == selection
                                 && (try? Self.readNativeCredential(selectedSlot)) == token
                         })
+                        if !facade.hasOwnerHistorySession {
+                            // Even a refresh of identical add-ons advances their revision. The first
+                            // history import needs that revision in the backup. Its upload also runs
+                            // a native merge, so it must finish BEFORE taking the single FIFO read.
+                            stage = "backup"
+                            try postOwnACK.withActive {}
+                            guard ProfileStore.shared.activeKeychainAccount == selectedSlot else {
+                                throw VortxNativeError.superseded
+                            }
+                            // Record our own secure selection before the merge refreshes profiles.
+                            // A credential reload relay here would retire the login that just selected it.
+                            try refreshNativeProfiles(reloadCredentials: false)
+                            try postOwnACK.withActive {}
+                            let backup = await VortXSyncManager.shared.confirmOwnerAddonUpload(credentialCapture: capture)
+                            try postOwnACK.withActive {}
+                            guard nativePlaybackBinding(.native(target.binding))?.0 === facade else {
+                                throw VortxNativeError.superseded
+                            }
+                            guard backup == .completed else {
+                                let reason = backup == .pending ? "pending" : "failed"
+                                DiagnosticsLog.log("stremio-import", "history=held stage=backup reason=\(reason)")
+                                throw OwnerHistoryLoginPreparation.Incomplete(reason: .backupUnconfirmed)
+                            }
+                            stage = "capture"
+                        }
                         let acknowledged = try await facade.captureOwnerHistoryLoginRead(receipt: ownAddonACK,
                             verifiedUID: uid, sourceAuthority: postOwnACK)
                         stage = "export"
@@ -6752,6 +6849,9 @@ extension CoreBridge {
               prepared.acknowledged.originalRead === original.acknowledged.originalRead,
               nativeWatchlistTargetIsCurrent(original.owner),
               original.owner.facade.registryBinding == original.registry else { throw VortxNativeError.superseded }
+        #if os(tvOS)
+        defer { protectTopShelfAfterMerge(original.owner.facade) }
+        #endif
         let accepted = try await original.owner.facade.mergeOwnerHistoryPeer(prepared, hostEdits: hostEdits)
         // Continuation publication precedes the member's defer/finish. Wait for that
         // actual task to settle before taking an export read; never race its running slot.
@@ -8164,6 +8264,7 @@ extension CoreBridge {
         let scope = NZBIndexerStore.captureScope()
         let document = NZBIndexerStore.load(scope: scope)
         guard !document.enabled.isEmpty, let meta = details.meta else { return }
+        let activityScope = NZBIndexerActivity.permits(scope) ? scope : nil
         let streamID = details.selected?.streamPath?.id
         let key = NZBIndexerResultKey(owner: scope.identity, profileID: scope.profileID,
             revision: document.revision, titleID: meta.id, streamID: streamID)
@@ -8181,7 +8282,7 @@ extension CoreBridge {
         // Do not terminalize an episode whose inventory has not arrived yet.
         if query.isSeries, query.season == nil || query.episode == nil { return }
         let configs = document.enabled.compactMap { config -> (NZBIndexerConfig, String)? in
-            NZBIndexerStore.apiKey(for: config.id, scope: scope).map { (config, $0) }
+            NZBIndexerStore.apiKey(for: config.id, scope: scope, expectedRevision: document.revision).map { (config, $0) }
         }
         guard !configs.isEmpty, isCurrent(), lifecycleIsCurrent(),
               nzbIndexerGeneration == beforeCancellation else { return }
@@ -8214,7 +8315,9 @@ extension CoreBridge {
                     group.addTask {
                         guard !Task.isCancelled,
                               let releases = try? await NZBIndexerClient.search(config: config,
-                                  apiKey: apiKey, search: query) else { return nil }
+                                  apiKey: apiKey, search: query, scope: activityScope, revision: document.revision, isCurrent: {
+                                      ownsIndexer() && NZBIndexerStore.isCurrent(scope, revision: document.revision)
+                                  }) else { return nil }
                         let streams = releases.compactMap { Self.nzbIndexerStream($0, indexerName: config.name) }
                         return streams.isEmpty ? nil : (index, CoreStreamSourceGroup(
                             id: "nzbindexer:" + config.id, addon: config.name, streams: streams))
@@ -8407,5 +8510,124 @@ extension CoreBridge {
             && current.binding.profileID == owner.profileKey
             && current.binding.profileGeneration == owner.profileGeneration
             && nativeWatchlistTargetIsCurrent(current)
+    }
+}
+
+// MARK: - Explicit per-series subtitle choices in the signed-in profile
+extension CoreBridge {
+    struct SeriesSubtitleOffer {
+        let choice: SeriesSubtitleShare
+        fileprivate let viewer: NativeWatchlistTarget
+        fileprivate let series: String
+        fileprivate let field: String
+        fileprivate let baseline: VortxJSON?
+    }
+
+    @MainActor private func seriesSubtitleViewerIsCurrent(_ viewer: NativeWatchlistTarget) -> Bool {
+        let sync = VortXSyncManager.shared
+        guard case .account(let account) = viewer.owner.credential.scope, sync.isSignedIn,
+              sync.account?.id == account.uuidString.lowercased(),
+              sync.accountRestoreState != .restoring, sync.accountRestoreState != .failed,
+              let profile = ProfileStore.shared.active, profile.id == viewer.owner.profileID,
+              !profile.isKids, !profile.usesOwnAccount,
+              viewer.binding.scope.account == viewer.owner.credential.namespace,
+              nativeWatchlistTargetIsCurrent(viewer) else { return false }
+        // This lock-only check verifies the published profile header and denies queued
+        // profile transitions. It reads no playlists or resource registry.
+        return viewer.facade.capturedPlaylistBindingIsCurrent(expected: viewer.binding)
+    }
+
+    /// Inspect just this one register in the acknowledged local projection. A missing carrier
+    /// is not permission to create a field. Opening Subtitle Settings must never start a pull.
+    @MainActor func seriesSubtitleOffer(series: String, target: PlaybackMutationTarget) -> SeriesSubtitleOffer? {
+        guard let viewer = captureNativeWatchlistTarget(), case .account(let account) = viewer.owner.credential.scope,
+              PlaybackMutationOwnershipPolicy.allowsNative(target, binding: viewer.owner),
+              let field = SeriesSubtitleShare.field(account: account, profile: viewer.owner.profileID, series: series),
+              let snapshot = viewer.facade.profileSnapshot(), snapshot.generation == viewer.binding.accountGeneration,
+              snapshot.state["activeProfileId"] == .string(viewer.binding.profileID),
+              snapshot.host["schemaVersion"] == .integer(1) || snapshot.host["schemaVersion"] == .unsigned(1),
+              snapshot.host["scope"] == .string(viewer.binding.scope.account),
+              snapshot.host["ownerProfileId"] == .string(viewer.binding.scope.ownerProfileID),
+              case .object(let profiles) = snapshot.host["profiles"] else { return nil }
+        var baseline: VortxJSON?
+        if let entry = profiles[viewer.binding.profileID] {
+            guard case .object(let fields) = entry["fields"] else { return nil }
+            baseline = fields[field]
+        }
+        var saved: String?
+        if let baseline {
+            guard case .object(let register) = baseline, register.count == 3,
+                  case .string(let actor) = register["actor"], VortxNativeHostPreferences.validActor(actor)
+            else { return nil }
+            switch register["clock"] {
+            case .integer(let n) where n >= 0 && UInt64(n) <= VortxNativeHostPreferences.maxClock: break
+            case .unsigned(let n) where n <= VortxNativeHostPreferences.maxClock: break
+            default: return nil
+            }
+            switch register["value"] {
+            case .string(let value): saved = value
+            case .null: break
+            default: return nil
+            }
+        }
+        guard seriesSubtitleViewerIsCurrent(viewer),
+              let choice = SeriesSubtitleShare(local: SeriesSubtitleMemory.choice(for: series), saved: saved),
+              !choice.actions.isEmpty else { return nil }
+        return .init(choice: choice, viewer: viewer, series: series, field: field, baseline: baseline)
+    }
+
+    /// Use copies a semantic choice into device memory for the next load. Save and Remove
+    /// change one clocked profile field through the existing authenticated checkpoint and FIFO.
+    @MainActor func performSeriesSubtitleAction(_ action: SeriesSubtitleShare.Action, offer: SeriesSubtitleOffer,
+                                                holdForCurrentLoad: (SeriesSubtitleChoice?) -> Void,
+                                                playerIsCurrent: @MainActor () -> Bool) async -> String? {
+        @MainActor func current() -> Bool {
+            playerIsCurrent() && seriesSubtitleViewerIsCurrent(offer.viewer)
+        }
+        @MainActor func unchanged() -> Bool {
+            guard current(), let fresh = seriesSubtitleOffer(series: offer.series, target: .native(offer.viewer.owner))
+            else { return false }
+            return fresh.field == offer.field && fresh.choice == offer.choice
+                && VortxNativeHostFieldEvidence.json(fresh.baseline, offer.baseline)
+        }
+        let retry = "Check the latest subtitle choice and try again."
+        guard offer.choice.actions.contains(action), unchanged() else { return current() ? retry : nil }
+        if action == .use {
+            guard offer.choice.adopt(series: offer.series, profile: offer.viewer.owner.profileID,
+                                     holdForCurrentLoad: holdForCurrentLoad) else { return retry }
+            return "This device will use the saved choice on the next load."
+        }
+        let value: VortxJSON
+        if action == .remove {
+            value = .null
+        } else {
+            guard let wire = offer.choice.localValue else { return retry }
+            value = .string(wire)
+        }
+        do {
+            let target = try captureNativeXperienceTarget()
+            defer { retireNativeXperienceTarget(target) }
+            guard current() else { return nil }
+            let budget = try await prepareNativeXperienceExportBudget(target: target)
+            try Task.checkCancellation()
+            guard unchanged(), nativeXperienceTargetIsCurrent(target) else { return current() ? retry : nil }
+            let edit = VortxNativeHostFieldEdit(field: offer.field, expectedRegister: offer.baseline, value: value)
+            _ = try await target.owner.facade.setCapturedHostProfileField(edit,
+                expected: target.owner.binding, registry: target.registry,
+                sourceAuthority: target.authority, checkpointValidator: budget,
+                admission: { fields in
+                    if edit.value != .null, fields[edit.field]?["value"] == nil || fields[edit.field]?["value"] == .null {
+                        let count = fields.lazy.filter {
+                            $0.key.hasPrefix(SeriesSubtitleShare.prefix) && $0.value["value"] != .null
+                        }.prefix(200).count
+                        guard count < 200 else { throw VortxNativeError.invalidSnapshot }
+                    }
+                })
+            guard current(), nativeXperienceTargetIsCurrent(target) else { return nil }
+            return action == .remove ? "Removal queued for profile sync. Device choice kept."
+                                     : "Subtitle choice queued for profile sync."
+        } catch {
+            return current() ? retry : nil
+        }
     }
 }

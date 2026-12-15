@@ -5,7 +5,7 @@ import java.io.File
 import org.json.JSONObject
 
 // Synthetic collaborator boundary only. No network, filesystem, credentials, TTL, or Android services.
-data class StoredSpan(val kind: String, val startMs: Int?, val endMs: Int?)
+data class StoredSpan(val kind: String, val startMs: Int?, val endMs: Int?, val confidence: Double? = null)
 
 class SkipTimestampStore(val file: File) {
     data class Entry(val fetchedAt: Long, val spans: List<StoredSpan>, val introEstimateMs: Int? = null) {
@@ -14,12 +14,14 @@ class SkipTimestampStore(val file: File) {
     private val rows = linkedMapOf<String, Entry>()
     val reads = mutableListOf<String>()
     val writes = mutableListOf<Pair<String, Entry>>()
+    var onEstimate: (() -> Unit)? = null
     suspend fun entry(key: String): Entry? { reads += key; return rows[key] }
+    suspend fun introEstimate(key: String): Int? = entry(key)?.introEstimateMs.also { onEstimate?.invoke() }
     suspend fun store(entry: Entry, key: String) { writes += key to entry; rows[key] = entry }
     suspend fun invalidate(key: String) { rows.remove(key) }
     fun seed(key: String, entry: Entry) { rows[key] = entry }
     fun snapshot(): Map<String, Entry> = rows.toMap()
-    fun reset() { rows.clear(); reads.clear(); writes.clear() }
+    fun reset() { rows.clear(); reads.clear(); writes.clear(); onEstimate = null }
 }
 
 // Same conserved helper semantics as actual SkipTimestampStore.kt; persistence is deliberately omitted.

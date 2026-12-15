@@ -122,6 +122,28 @@ object SettingsBackup {
         // Network shares are addresses on this device's network with passwords in this device's encrypted
         // store, so a synced copy would arrive as a share that cannot log in.
         "vortx.networkShares.list",
+        // Remember filters belongs to this device (Apple twin lists the same). The pinned engine's website parser
+        // also rejects unknown synced keys. The chips it keeps are per profile, in DEVICE_LOCAL_KEY_PREFIXES.
+        "vortx.streams.rememberQuickFilters",
+        // Settings > Game controller (ControllerActionTable.SETTING_KEY): chosen for the controller paired with THIS
+        // device, and the pinned engine's website parser rejects unknown synced keys (Apple twin lists the same).
+        "vortx.input.controllerEnabled",
+        // Settings > Ambient screen (AmbientIdleController): whether this television shows ambient when idle, after
+        // how long, and with personal or generic art. Chosen for the screen in this room, and the pinned engine's
+        // website parser rejects unknown synced keys (Apple twin lists the same).
+        "vortx.ambient.enabled",
+        "vortx.ambient.delayMinutes",
+        "vortx.ambient.genericArt",
+        // My MDBList lists (MdbListUserLists.SHOWN_LISTS_KEY): which of the viewer's own MDBList lists show as
+        // Home rows. The ids belong to the MDBList key on THIS device, and the pinned engine's website parser
+        // rejects unknown synced keys (Apple twin lists the same).
+        "vortx.mdblist.shownLists",
+        // The player time label, clock and hold speed (PlayerTimeLabel keys, shared with Apple and the web): chosen for
+        // THIS device's player, like the effects above. Apple's deviceLocalKeys takes the same three once its settings
+        // write them (scripts/tests/test_player_time_label_twins.py holds both lists to that).
+        "vortx.player.timeLabelMode",
+        "vortx.player.showClock",
+        "vortx.player.holdSpeed",
     )
 
     /** Per-account sync bookkeeping and Keychain mutation state belong only to the current device. */
@@ -132,14 +154,25 @@ object SettingsBackup {
         "stremiox.seriesSubtitleMemory.",
         // Per-profile hand subtitle timing (SubtitleTimingMemory), device-local on every app.
         "vortx.subtitleTiming.v3.",
+        // Per-profile source list chips Remember filters keeps (SourceQuickFilterMemory); device-local like Apple's.
+        "vortx.streams.savedQuickFilters.",
+        // Measured playback limits are specific to this device, account and profile.
+        "vortx.streams.sourceLimits.",
+        // Per-profile next episodes this device prepared for Up next (PreparedEpisodePickStore); Apple lists the same.
+        "stremiox.preparedEpisodePick.",
     )
 
     /** Old Keychain fallback slots contain credentials and must be scrubbed from pulled blobs. */
     private val SECRET_KEY_PREFIXES = listOf("kcfallback.")
 
+    // Source badge preferences can travel in a local file only. Never add them to native global events.
+    private val badgeNamespaces = listOf("vortx.streams.badgeStyle", "vortx.streams.badgeStyleChooserSeen", "vortx.streams.badgeTints")
+    private fun isBadgeKey(key: String): Boolean = badgeNamespaces.any { key == it || key.startsWith("$it.") }
+    private val badgeFileKey = Regex("""vortx\.streams\.badge(?:Style|StyleChooserSeen|Tints)\.[0-9a-f]{64}""")
+
     /** An app preference that is also safe to sync. Apple `SettingsBackup.swift:117-123`. */
     fun isSyncable(key: String): Boolean =
-        isAppPref(key) &&
+        isAppPref(key) && !isBadgeKey(key) &&
             !DEVICE_LOCAL_KEYS.contains(key) &&
             key !in com.vortx.android.profile.ProfileDiscoveryPreferencesStore.activeProjectionKeys &&
             DEVICE_LOCAL_KEY_PREFIXES.none { key.startsWith(it) } &&
@@ -193,10 +226,17 @@ object SettingsBackup {
      * `SettingsBackup.swift:108-121`. Returns null for Apple's `notABackup` / `corruptPayload` cases, which
      * are expected inputs (the blob arrives over the network), not programming errors.
      */
-    fun decodeDomain(data: ByteArray): Map<String, Any>? {
+    fun decodeDomain(data: ByteArray): Map<String, Any>? =
+        readDomain(data, localFile = false)?.filterKeys(::isSyncable)
+
+    /** Only a local file preview needs the original keys, including unsupported and protected fields. */
+    internal fun localFileSource(data: ByteArray): Map<String, Any>? = readDomain(data, localFile = true)
+
+    private fun readDomain(data: ByteArray, localFile: Boolean): Map<String, Any>? {
         val env = runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull() ?: return null
         if (!hasString(env, "format") || env.getString("format") != FORMAT_TAG) return null
         if (!hasJsonInt(env, "schema")) return null
+        if (localFile && env.getLong("schema") != SCHEMA.toLong()) return null
         if (!hasString(env, "app")) return null
         if (!hasString(env, "bundleID")) return null
         if (!hasAppleIso8601Date(env, "createdAt")) return null
@@ -209,7 +249,7 @@ object SettingsBackup {
         val out = LinkedHashMap<String, Any>()
         for ((k, v) in decoded) {
             val key = k as? String ?: continue
-            if (v != null && isSyncable(key)) out[key] = v
+            if (v != null) out[key] = v
         }
         return out
     }
@@ -340,7 +380,18 @@ object SettingsBackup {
         // key it does not carry at the account's value, so a device missing a setting never wipes the account's
         // copy (the same asymmetric read-merge Apple's `mergedSyncBlob` / `apiKeys` use). Roster keys are written
         // AFTER this, so they always win their own slots; [deviceSettings] never carries a roster key.
-        base.putAll(deviceSettings)
+        base.putAll(deviceSettings.filterKeys { !isBadgeKey(it) })
+        // A local file may also name these keys in its type manifest. Preserve unrelated type hints.
+        val manifest = base[BACKUP_TYPES_KEY] as? String
+        if (manifest != null && manifest.contains("vortx.streams.badge")) {
+            val types = runCatching { JSONObject(manifest) }.getOrNull()
+            if (types == null) {
+                base.remove(BACKUP_TYPES_KEY)
+            } else {
+                types.keys().asSequence().filter(::isBadgeKey).toList().forEach(types::remove)
+                base[BACKUP_TYPES_KEY] = types.toString()
+            }
+        }
 
         // The roster rides as plist DATA of UTF-8 JSON, matching JSONEncoder().encode(profiles) on Apple.
         if (rawRosterJson != null && UserProfile.decodeRoster(rawRosterJson) != roster) return null
@@ -548,18 +599,22 @@ object SettingsBackup {
         bundleId: String,
         app: String = "VortX",
         now: Date = Date(),
+        badgeKeys: Set<String> = emptySet(),
     ): ByteArray? {
         val domain = LinkedHashMap<String, Any>()
         val types = JSONObject()
         for ((key, raw) in all) {
-            if (raw == null || key == BACKUP_TYPES_KEY || !isSyncable(key)) continue
+            if (raw == null || key == BACKUP_TYPES_KEY) continue
+            val localBadge = key in badgeKeys && badgeFileKey.matches(key)
+            if (!isSyncable(key) && !localBadge) continue
             // Apple stores ordered rails as an array; Android's typed getter expects a JSON string.
             // Carry the native array on the wire without turning it into an unordered string set.
             val (value, code) = if (SYNCABLE_SETTING_TYPES[key] == SettingType.JSON_STRING_ARRAY) {
                 (jsonStrings(raw as? String ?: continue) ?: continue) to "J"
             } else encodeBackupEntry(raw) ?: continue
             domain[key] = value
-            types.put(key, code)
+            // Badge strings and booleans already round-trip exactly in the plist. Keep this manifest portable.
+            if (!localBadge) types.put(key, code)
         }
         if (domain.isEmpty()) return null
         domain[BACKUP_TYPES_KEY] = types.toString()
@@ -572,13 +627,18 @@ object SettingsBackup {
      * is the caller's responsibility: it must only `put` these keys and never `clear`, so keys absent from the
      * backup keep their current values (Apple `restore`'s never-wipe contract).
      */
-    fun restoreValues(bytes: ByteArray): Map<String, BackupValue>? {
-        val domain = decodeDomain(bytes) ?: return null
+    fun restoreValues(bytes: ByteArray, badgeKeys: Set<String> = emptySet()): Map<String, BackupValue>? {
+        val source = readDomain(bytes, localFile = false) ?: return null
+        return restoreFields(source, badgeKeys)
+    }
+
+    internal fun restoreFields(domain: Map<String, Any>, badgeKeys: Set<String>): Map<String, BackupValue> {
         val types = runCatching { JSONObject(domain[BACKUP_TYPES_KEY] as? String ?: "{}") }
             .getOrDefault(JSONObject())
         val out = LinkedHashMap<String, BackupValue>()
         for ((key, value) in domain) {
-            if (key == BACKUP_TYPES_KEY || !isSyncable(key)) continue
+            if (key == BACKUP_TYPES_KEY) continue
+            if (!isSyncable(key) && !(key in badgeKeys && badgeFileKey.matches(key))) continue
             val decoded = if (SYNCABLE_SETTING_TYPES[key] == SettingType.JSON_STRING_ARRAY) {
                 // Accept Apple arrays and pre-adapter Android backups, never partial malformed arrays.
                 val strings = if (value is String) jsonStrings(value) else strictStrings(value)

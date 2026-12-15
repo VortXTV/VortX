@@ -14,6 +14,8 @@ val androidAbis = rootProject.extra["vortxAndroidAbis"] as List<String>
 android {
     namespace = "com.vortx.android.player.mpv.seam"
     compileSdk = 37
+    compileSdkMinor = 2
+    buildToolsVersion = "37.0.0"
     // Same NDK as the app's own pin (android/app/build.gradle.kts). Without this, AGP falls back to
     // its default NDK on machines with several installed -- the seam would then be built by a
     // different toolchain than everything else in the app.

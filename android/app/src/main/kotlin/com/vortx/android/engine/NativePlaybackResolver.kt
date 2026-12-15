@@ -4,14 +4,35 @@ import android.content.Context
 import com.vortx.android.debrid.DebridCoordinator
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.debrid.ProviderRenewal
+import com.vortx.android.debrid.ProviderSource
+import com.vortx.android.debrid.TorBoxUsenetWaitElement
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.SubtitleRequestMetadata
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.usenet.UsenetProviderStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+/** Resolution-scoped and inherited by provider coroutines. Never attached to a source row or persisted. */
+private object InstantBinge : AbstractCoroutineContextElement(Key) {
+    object Key : CoroutineContext.Key<InstantBinge>
+}
+
+internal suspend fun <T> withBingeTransport(instantOnly: Boolean, resolve: suspend () -> T): T =
+    if (instantOnly) withContext(InstantBinge) { resolve() } else resolve()
+
+internal suspend fun requirePeerFallbackAllowed() {
+    check(currentCoroutineContext()[InstantBinge.Key] == null) {
+        "This episode has no matching cached link. Choose a source to continue."
+    }
+}
 
 /** Platform resolution only. Credentials stay in their existing owner-scoped secure stores. */
 internal fun interface NativePlaybackResolver {
@@ -66,6 +87,25 @@ internal fun nativeDirectPlayable(source: StreamSource): Playable? {
         communityJsTransport = source.communityJsTransport)
 }
 
+/** Full polling stays on the resolver worker. A UI handoff rechecks only the original mount and
+ * owner revision, never the presentation JSON, the transient source selection or the resolve Job. */
+internal class NativePlaybackLifetime(
+    private val mounted: () -> VortxNativeSession,
+    private val session: VortxNativeSession,
+    private val owner: VortxNativeOwner,
+) : () -> Boolean {
+    override fun invoke() = try { mounted() === session && session.accepts(owner) } catch (_: Exception) { false }
+    fun retained() = mounted() === session && session.retainsPlaybackOwner(owner)
+}
+
+/** Preserve all three proofs only for embedded media. Other routes keep their original admission. */
+internal fun mediaAdmission(provider: (() -> Boolean)?, local: (() -> Boolean)?,
+    playbackIsCurrent: () -> Boolean): (() -> Boolean)? {
+    if (local == null) return provider
+    val live = if (playbackIsCurrent is NativePlaybackLifetime) playbackIsCurrent::retained else playbackIsCurrent
+    return { provider?.invoke() != false && live() && local() }
+}
+
 internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackResolver {
     private val context = context.applicationContext
     private val keys by lazy { DebridKeys(this.context) }
@@ -84,22 +124,50 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
     override suspend fun resolve(source: StreamSource, episode: Episode?, isCurrent: () -> Boolean,
         playbackIsCurrent: () -> Boolean, permitsUsenetFallbackCreate: Boolean): Playable {
         if (!isCurrent()) throw CancellationException("Playback owner changed")
+        val guarded = VortxServer.protectedRuntime
+        val epoch = if (guarded != null || source.isTorrent) PlaybackOwnerEpoch.capture() else null
         // Capture the user choice before debrid/network work. Never adopt a newer server after I/O.
         val selectedServer = if (source.isTorrent) StreamingServerSelectionStore.instance(context).capture() else null
         val direct = nativeDirectPlayable(source)
+        val retry = currentCoroutineContext()[ProviderRenewal]
+        var localAdmission: (() -> Boolean)? = null
         val playable = when {
+            retry != null -> {
+                val renewed = if (source.isUsenet) {
+                    val target = source.usenetResolveTarget(episode)
+                    val hashes = target.knownHash?.let(::listOf) ?: target.nzbUrls.map(resolver::usenetIdentifier)
+                    resolver.renewPlaying(retry, true, hashes, target.episode, target.fileIdx, target.fileMustInclude,
+                        source.sourceInstallation?.usenetRouteSlot)
+                } else {
+                    check(source.isTorrent)
+                    val target = source.debridResolveTarget(source.id.substringBefore('#'), episode)
+                    resolver.renewPlaying(retry, false, listOf(target.infoHash), target.episode, target.fileIdx, null)
+                }
+                Playable(renewed, source.title)
+            }
             direct != null -> direct
             source.isUsenet -> {
                 val target = source.usenetResolveTarget(episode)
+                // The viewer's TorBox wait, handed down by the detail page; only a tapped source ever reads it.
+                val tappedWait = if (permitsUsenetFallbackCreate) currentCoroutineContext()[TorBoxUsenetWaitElement]?.wait else null
                 val result = try {
                     coordinator.resolvePlaybackRef(DebridCoordinator.DebridCandidate(nzbUrl = target.nzbUrl,
-                        nzbUrls = target.nzbUrls, usenetServers = target.servers,
+                        nzbUrls = target.nzbUrls, usenetServers = target.servers, source = source,
                         usenetKnownHash = target.knownHash, fileMustInclude = target.fileMustInclude, fileIdx = target.fileIdx), target.episode,
-                        playbackIsCurrent = isCurrent, playbackLifetimeIsCurrent = playbackIsCurrent,
+                        playbackIsCurrent = {
+                            isCurrent() && (guarded == null || (epoch != null && PlaybackOwnerEpoch.isCurrent(epoch)))
+                        }, usenetWait = tappedWait,
+                        playbackLifetimeIsCurrent = playbackIsCurrent,
                         permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (error: Exception) { throw usenetPlaybackFailure(error) }
                     ?: throw usenetPlaybackFailure(DebridResolver.DebridException.NoKey)
+                localAdmission = result.localAdmission
+                if (guarded != null && result.isNativeFile && (epoch == null || !PlaybackOwnerEpoch.isCurrent(epoch) ||
+                        localAdmission?.invoke() != true || !isCurrent() || !playbackIsCurrent())) {
+                    result.progressiveSession?.close()
+                    throw CancellationException("Playback owner changed")
+                }
                 Playable(result.url, source.title, playbackLease = result.progressiveSession)
             }
             source.isTorrent -> {
@@ -109,6 +177,36 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                 val url = resolver.resolve(infoHash = target.infoHash, episode = target.episode, fileIdx = target.fileIdx)
                 if (url != null) Playable(url, source.title)
                 else {
+                    // A "cached" marker is only a hint. Never create a P2P route on an automatic cache miss.
+                    requirePeerFallbackAllowed()
+                    currentCoroutineContext()[PeerDownloadSelection]?.let { selection ->
+                        val lifetime = playbackIsCurrent as? NativePlaybackLifetime
+                        fun embedded() = !VortxServer.protectedTrial && VortxServer.protectedRuntime == null &&
+                            VortxServer.streamingEnabled(context) &&
+                            StreamingServerSelectionStore.instance(context).capture() == null
+                        val profiles = com.vortx.android.profile.ProfileStore.sharedOrNull()
+                        val access = profiles?.preparedPlaybackAccess
+                        val account = keys.ownerToken()
+                        val revision = DebridKeys.credentialRevision.value
+                        val services = account?.let(keys::torrentServices)
+                        if (epoch == null || selectedServer != null || guarded != null || lifetime == null ||
+                            account == null || services == null || profiles == null || access == null ||
+                            !PeerDownloadSelection.noProvider(services, services.first)) {
+                            throw IllegalStateException("Choose a direct file or an indexed torrent on the built-in server.")
+                        }
+                        fun retained() = lifetime.retained() && embedded() && profiles.preparedPlaybackAccess === access &&
+                            profiles.active?.isKids == false && revision == DebridKeys.credentialRevision.value
+                        fun permitted() = peerAdmission {
+                            retained() && PeerDownloadSelection.noProvider(keys.torrentServices(account), services.first)
+                        }
+                        if (!isCurrent() || !peerAdmission { retained() && selection.selected() }) {
+                            throw IllegalStateException("Choose Download again from Sources.")
+                        }
+                        throw PeerDownloadOffer(epoch, target.infoHash.lowercase(), checkNotNull(target.fileIdx),
+                            selection, ::retained, ::permitted)
+                    }
+                    if (!isCurrent() || !com.vortx.android.debrid.claimProviderPlay())
+                        throw DebridResolver.DebridException.NotCached
                     val fallbackFileIdx = checkNotNull(nativeTorrentFallbackFileIndex(target.fileIdx, episode != null)) {
                         "This source could not be resolved for the selected episode. Choose another source or check your debrid account."
                     }
@@ -116,15 +214,31 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                         resolveSelectedStreamingServerTorrent(selectedServer, target.infoHash, fallbackFileIdx,
                             source.title, isCurrent, playbackIsCurrent)
                     } else {
-                        val base = if (VortxServer.streamingEnabled(context)) VortxServer.startIfNeeded(context) else null
+                        if (guarded != null && (epoch == null || !PlaybackOwnerEpoch.isCurrent(epoch)))
+                            throw CancellationException("Playback owner changed")
+                        val base = when {
+                            !VortxServer.streamingEnabled(context) -> null
+                            guarded == null -> VortxServer.awaitStartIfNeeded(context)
+                            else -> guarded.await()?.takeIf { it.authority.epoch === epoch }?.let {
+                                localAdmission = it::mediaCurrent
+                                it.origin
+                            }
+                        }
                         checkNotNull(base) { "Native torrent server is unavailable; configure debrid or choose a streaming server in Playback settings" }
-                        Playable("$base/${target.infoHash.lowercase()}/${fallbackFileIdx}", source.title, viaStreamingServer = true, isTorrent = true)
+                        if (guarded != null && (localAdmission?.invoke() != true ||
+                                !isCurrent() || !playbackIsCurrent())) throw CancellationException("Playback owner changed")
+                        val hash = target.infoHash.lowercase()
+                        Playable("$base/$hash/$fallbackFileIdx", source.title, viaStreamingServer = true, isTorrent = true,
+                            torrentObservation = VortxServer.transferObservation(base, hash, fallbackFileIdx, epoch))
                     }
                 }
             }
             else -> throw UnsupportedOperationException("This native source type cannot be resolved")
         }
-        return playable.copy(isDolbyVision = StreamRanking.isDolbyVision(source), isAtmos = StreamRanking.isAtmos(source),
+        val provider = currentCoroutineContext()[ProviderSource]
+        return playable.copy(providerRenewal = retry ?: provider?.renewal,
+            providerAdmission = mediaAdmission(provider?.admission, localAdmission, playbackIsCurrent),
+            isDolbyVision = StreamRanking.isDolbyVision(source), isAtmos = StreamRanking.isAtmos(source),
             subtitleMetadata = SubtitleRequestMetadata(source.filename, source.videoHash, source.videoSize))
     }
 }

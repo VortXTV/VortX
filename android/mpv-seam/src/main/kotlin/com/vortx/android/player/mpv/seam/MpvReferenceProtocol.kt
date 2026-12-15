@@ -40,6 +40,7 @@ class MpvReferenceNode internal constructor(
 data class MpvReferenceTiming(val startMs: Long, val endMs: Long)
 
 /** Version 2 separates a hidden embedded reference from the viewer's visible primary choice. */
+@ConsistentCopyVisibility
 data class MpvReferenceCapture internal constructor(
     val intent: Long,
     val entry: Long,
@@ -57,6 +58,7 @@ data class MpvReferenceCapture internal constructor(
     )
 }
 
+@ConsistentCopyVisibility
 data class MpvReferenceReceipt internal constructor(
     val capture: MpvReferenceCapture,
     val grant: Long,

@@ -117,10 +117,10 @@ enum MoveSeeding {
         return String(format: String(localized: "Last synced %@"), rel)
     }
 
-    // MARK: Shared copy (one source for the launch nag + both Settings banners)
+    // MARK: Shared backup and sync copy
 
-    static let headline = String(localized: "VortX is moving to a new home soon")
-    static let message = String(localized: "Sign in to your VortX account so your profiles, watch history, library, and settings carry over. Everything is end-to-end encrypted and restores automatically after the move.")
+    static let headline = String(localized: "Back up your VortX data")
+    static let message = String(localized: "Sign in to sync your profiles, watch history, library and settings across devices.")
     /// Show the backup claim only after the manager says the accepted account sync has no
     /// locally pending settings. A successful transport can still leave a change waiting, so
     /// the pending copy must win over the reassuring headline in that state.

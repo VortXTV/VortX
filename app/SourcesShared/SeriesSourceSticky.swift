@@ -10,13 +10,11 @@ import os
 /// on the app-owned add-on NAME (`manifest.name`, identical in the preload's groups and the engine's) rather
 /// than on `bingeGroup` structure, which `SourceIndexContract` forbids parsing.
 ///
-/// It is a PREFERENCE, never a lock: the read side is `StreamRanking.stickyBonus`, a score bonus the player's
-/// invisible failover hops straight off when the remembered source turns out to be dead. Restricting the next
-/// episode to the remembered add-on would be exactly the fail-closed shape MIS-260731-03 forbids - the add-on
-/// that has nothing for episode N+1 would strand the viewer.
-///
-/// Only MANUAL source picks are recorded. Audio is observed from accepted playback or an explicit track pick.
-/// Writing source provenance on every auto-next would teach automatic fallback, and writes here
+/// An automatic episode transition must respect the known add-on, release and source class. Every accepted
+/// first frame anchors them to the source on screen: a viewer's pick seeds the add-on, release, class and
+/// floor, and an automatic first frame from another add-on or release (a fallback, a failover hop, Watch Now)
+/// re-anchors them, so the binge follows what is actually watched (`recordWatchedClass`).
+/// Audio and decoded dimensions also come from accepted playback. Writes here
 /// deliberately do NOT call `StreamRanking.invalidateCaches()`: the sticky preference is applied OUTSIDE the
 /// score memo, so the memo stays valid and the 32768-entry cache that exists to keep re-ranks off the main
 /// thread is never dropped.
@@ -34,6 +32,18 @@ enum SeriesSourceSticky {
         var audioLanguage: String? = nil
         /// The chosen release's resolution, a floor for later episodes so one fallback cannot lower the binge.
         var resolution: Int? = nil
+        /// The source class of the episode being watched, observed at its accepted first frame.
+        var watchedClass: WatchedClass? = nil
+        var installation: String? = nil
+        var measuredResolution: Int? = nil
+        var displayedHeight: Int? = nil
+    }
+
+    /// After an episode played from a non-P2P source, automatic episodes must stay off P2P.
+    /// A hash resolved through debrid is a direct link.
+    enum WatchedClass: String, Codable, Sendable {
+        case instant
+        case peerToPeer
     }
 
     struct Snapshot: Equatable, Sendable {
@@ -43,7 +53,39 @@ enum SeriesSourceSticky {
         let bingeGroup: String?
         let audioLanguage: String?
         let resolution: Int?
+        var watchedClass: WatchedClass? = nil
+        var installation: String? = nil
+        var measuredResolution: Int? = nil
+        var displayedHeight: Int? = nil
         var source: (addon: String?, bingeGroup: String?) { (addon, bingeGroup) }
+        /// Automatic resolution requires a non-P2P transport for this series.
+        var keepsInstantSource: Bool { watchedClass == .instant }
+    }
+
+    /// The class of the file that just rendered. A raw torrent row the debrid service resolved plays as a
+    /// debrid link; the local torrent engine serving the file is peer to peer whatever the row looked like.
+    static func watchedClass(isTorrent: Bool, debridResolved: Bool, servedByTorrentEngine: Bool) -> WatchedClass {
+        servedByTorrentEngine || (isTorrent && !debridResolved) ? .peerToPeer : .instant
+    }
+
+    /// The anchor a mid-play failover ranks against. After the playing item's own first frame the stored anchor
+    /// is that item (`recordWatchedClass`). Before it, only a binge continuation was picked against the stored
+    /// anchor; a viewer's pick, a resume or a fresh start follows the source just chosen (its add-on, release,
+    /// label floor and class), never a floor or class an earlier session left behind.
+    static func failoverAnchor(stored: Snapshot, itemAnchored: Bool, bingeContinuation: Bool,
+                               playing: (addon: String?, bingeGroup: String?), label: Int?,
+                               playingClass: WatchedClass) -> Snapshot {
+        if itemAnchored || bingeContinuation { return stored }
+        return Snapshot(seriesKey: stored.seriesKey, profile: stored.profile, addon: playing.addon,
+                        bingeGroup: playing.bingeGroup, audioLanguage: stored.audioLanguage, resolution: label,
+                        watchedClass: playingClass)
+    }
+
+    /// An automatic pick must never teach an instant series to leave instant sources.
+    /// Only an explicit selection can replace that class with P2P.
+    static func shouldRecordWatchedClass(_ observed: WatchedClass, existing: WatchedClass?, explicit: Bool) -> Bool {
+        guard existing != observed else { return false }
+        return explicit || existing == nil || observed == .instant
     }
 
     /// One immutable selection context follows the asynchronous prepare/resolve transaction.
@@ -65,7 +107,9 @@ enum SeriesSourceSticky {
         let choice = choices[seriesKey]
         return Snapshot(seriesKey: seriesKey, profile: profile, addon: choice?.addon,
                         bingeGroup: choice?.bingeGroup, audioLanguage: choice?.audioLanguage,
-                        resolution: choice?.resolution)
+                        resolution: choice?.resolution, watchedClass: choice?.watchedClass,
+                        installation: choice?.installation, measuredResolution: choice?.measuredResolution,
+                        displayedHeight: choice?.displayedHeight)
     }
 
     @MainActor
@@ -152,8 +196,16 @@ enum SeriesSourceSticky {
         let (profile, existing) = loaded()
         var dict = existing
         dict[seriesKey] = Choice(addon: addon, bingeGroup: bingeGroup, ts: Date(),
-                                 audioLanguage: existing[seriesKey]?.audioLanguage, resolution: resolution)
-        if dict.count > maxSeries {   // cap per profile, least recently chosen out
+                                 audioLanguage: existing[seriesKey]?.audioLanguage, resolution: resolution,
+                                 watchedClass: existing[seriesKey]?.watchedClass)
+        store(dict, profile: profile)
+    }
+
+    /// Cap per profile (least recently chosen out), then cache and persist in this owner turn.
+    @MainActor
+    private static func store(_ choices: [String: Choice], profile: String) {
+        var dict = choices
+        if dict.count > maxSeries {
             dict = Dictionary(uniqueKeysWithValues:
                 dict.sorted { $0.value.ts > $1.value.ts }.prefix(keepSeries).map { ($0.key, $0.value) })
         }
@@ -175,15 +227,102 @@ enum SeriesSourceSticky {
         choice.audioLanguage = language
         choice.ts = Date()
         dict[seriesKey] = choice
-        if dict.count > maxSeries {
-            dict = Dictionary(uniqueKeysWithValues:
-                dict.sorted { $0.value.ts > $1.value.ts }.prefix(keepSeries).map { ($0.key, $0.value) })
+        store(dict, profile: profile)
+    }
+
+    /// Capture the accepted episode in one owner turn: the binge follows what is on screen. A first frame
+    /// from another add-on or release, automatic or chosen, re-anchors the add-on, release, class and floor
+    /// to that source, so a stale remembered pick never steers the next episode away from it. A viewer's pick
+    /// takes its decoded picture as the floor (its label when the size is unknown). An automatic anchor's
+    /// floor is the picture actually watched, never above its own label, so the release on screen stays
+    /// admissible and passes the decoded check on its next episode; with no known size it keeps the watched
+    /// floor and only a first anchor takes its label. On the anchored release an automatic episode may raise
+    /// the floor, up to its label, but never lower it. A source with no known add-on is not anchorable: it
+    /// can record its class under the class rule, but an automatic one never moves the floor.
+    @MainActor @discardableResult
+    static func recordWatchedClass(seriesKey: String, watchedClass: WatchedClass, explicit: Bool,
+                                   decodedResolution: Int? = nil, labelResolution: Int? = nil,
+                                   addon: String? = nil, bingeGroup: String? = nil,
+                                   installation: String? = nil, displayedHeight: Int? = nil) -> Bool {
+        guard !seriesKey.isEmpty else { return false }
+        let (profile, existing) = loaded()
+        let previous = existing[seriesKey]
+        var choice = previous ?? Choice(addon: nil, bingeGroup: nil, ts: Date())
+        let decoded = decodedResolution.flatMap { $0 > 0 ? $0 : nil }
+        let label = labelResolution.flatMap { $0 > 0 ? $0 : nil }
+        let release = bingeGroup.flatMap { $0.isEmpty ? nil : $0 }
+        switch anchorChange(choice, addon: addon, bingeGroup: release) {
+        case .reanchor(let addon):
+            choice.addon = addon
+            choice.bingeGroup = release
+            choice.watchedClass = watchedClass
+            choice.resolution = explicit ? (decoded ?? label)
+                : anchoredFloor(decoded: decoded, label: label, watched: choice.resolution)
+        case .sameSource:
+            if choice.bingeGroup?.isEmpty != false, let release { choice.bingeGroup = release }
+            fallthrough
+        case .unanchored:
+            if shouldRecordWatchedClass(watchedClass, existing: choice.watchedClass, explicit: explicit) {
+                choice.watchedClass = watchedClass
+            }
+            let anchored = explicit || addon.map { !$0.isEmpty } == true
+            let watched = explicit ? decoded : decoded.map { lower($0, label) }
+            if anchored, let watched, explicit || floorLines(watched) > floorLines(choice.resolution) {
+                choice.resolution = watched
+            }
         }
-        cachedProfile = profile
-        cache = dict
-        if let data = try? JSONEncoder().encode(dict) {
-            UserDefaults.standard.set(data, forKey: key(profile))
+        if let installation {
+            // An unidentified current mount must never borrow an older install or release.
+            choice.installation = installation
+            choice.addon = addon
+            choice.bingeGroup = release
+            choice.measuredResolution = decoded
+            choice.displayedHeight = displayedHeight.flatMap { $0 > 0 ? $0 : nil }
         }
+        guard previous?.installation != choice.installation || previous?.measuredResolution != choice.measuredResolution
+                || previous?.displayedHeight != choice.displayedHeight
+                || previous?.watchedClass != choice.watchedClass || previous?.resolution != choice.resolution
+            || previous?.addon != choice.addon || previous?.bingeGroup != choice.bingeGroup else { return false }
+        var dict = existing
+        choice.ts = Date()
+        dict[seriesKey] = choice
+        store(dict, profile: profile)
+        return true
+    }
+
+    private enum AnchorChange: Equatable {
+        case reanchor(addon: String)
+        case sameSource
+        case unanchored
+    }
+
+    /// Whether an accepted source is the anchored one. A remembered pick with no release learns the
+    /// release from its own add-on; a different add-on, or a different or missing release, is a new anchor.
+    private static func anchorChange(_ choice: Choice, addon: String?, bingeGroup: String?) -> AnchorChange {
+        guard let addon, !addon.isEmpty else { return .unanchored }
+        guard let anchored = choice.addon, !anchored.isEmpty,
+              anchored.caseInsensitiveCompare(addon) == .orderedSame else { return .reanchor(addon: addon) }
+        let anchoredRelease = choice.bingeGroup.flatMap { $0.isEmpty ? nil : $0 }
+        return anchoredRelease == nil || anchoredRelease == bingeGroup ? .sameSource : .reanchor(addon: addon)
+    }
+
+    /// Lines of a recorded floor, with the 4000 sentinel read as 2160 and no floor as zero.
+    private static func floorLines(_ resolution: Int?) -> Int {
+        resolution == 4000 ? 2160 : (resolution ?? 0)
+    }
+
+    /// The lower of a resolution and an optional cap, by lines; no cap leaves it as is.
+    private static func lower(_ resolution: Int, _ cap: Int?) -> Int {
+        guard let cap else { return resolution }
+        return floorLines(cap) < floorLines(resolution) ? cap : resolution
+    }
+
+    /// An automatic new anchor's floor: its decoded picture capped at its label; with no known size, the
+    /// watched floor capped at its label, or the label alone when nothing was watched yet.
+    private static func anchoredFloor(decoded: Int?, label: Int?, watched: Int?) -> Int? {
+        if let decoded { return lower(decoded, label) }
+        guard let watched else { return label }
+        return lower(watched, label)
     }
 
     /// The remembered pick for `seriesKey`, in the shape `StreamRanking.best` / `rankedCandidates` take.

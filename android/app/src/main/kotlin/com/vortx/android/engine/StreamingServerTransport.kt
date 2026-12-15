@@ -3,12 +3,14 @@ package com.vortx.android.engine
 import com.vortx.android.cast.CastEligibility
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.Proxy
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import com.vortx.android.model.Playable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
@@ -41,6 +43,62 @@ object StreamingServerTransport {
         }).build()
 
     private val createClient = client.newBuilder().readTimeout(75, TimeUnit.SECONDS).callTimeout(75, TimeUnit.SECONDS).build()
+
+    // Never probe an add-on URL. Use the captured streaming-server route or the active native
+    // loopback server. Both clients forbid redirects and enforce the same six-second total limit.
+    private const val WARM_BYTES = 8 * 1024 * 1024
+    private val localWarmClient by lazy { client.newBuilder().dns(Dns.SYSTEM).build() }
+
+    internal fun readWarmHead(status: Int, range: String?, input: InputStream,
+                              current: () -> Boolean, elapsedMs: () -> Long): Boolean {
+        val prefix = "bytes 0-${WARM_BYTES - 1}/"
+        if (status != 206 || range == null || !range.startsWith(prefix, ignoreCase = true)) return false
+        val total = range.substring(prefix.length)
+        if (total != "*" && (total.toLongOrNull() ?: 0L) < WARM_BYTES) return false
+        val chunk = ByteArray(32 * 1024)
+        var left = WARM_BYTES
+        while (left > 0) {
+            if (!current() || elapsedMs() > 6_000L) return false
+            val count = input.read(chunk, 0, minOf(chunk.size, left))
+            if (count <= 0) return false
+            left -= count
+        }
+        return current() && elapsedMs() <= 6_000L
+    }
+
+    internal suspend fun warmPreparedTorrent(playable: Playable): Boolean {
+        if (!playable.isTorrent || !playable.viaStreamingServer) return false
+        val route = playable.streamingServerRoute
+        fun current(): Boolean {
+            if (route != null) return route.permits(playable.url)
+            val base = VortxServer.baseUrlOrNull() ?: return false
+            return base.startsWith("http://127.0.0.1:") && playable.url.startsWith("$base/") &&
+                Regex("[a-f0-9]{40}/[0-9]+").matches(playable.url.removePrefix("$base/"))
+        }
+        if (!current()) return false
+        val request = Request.Builder().url(playable.url)
+            .header("Range", "bytes=0-${WARM_BYTES - 1}").header("Accept-Encoding", "identity").build()
+        val server = if (route == null) localWarmClient else client
+        val startedAt = System.nanoTime()
+        val warmed = suspendCancellableCoroutine<Boolean> { continuation ->
+            val call = server.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, error: IOException) = continuation.resume(false)
+                override fun onResponse(call: Call, response: Response) {
+                    val ready = try {
+                        response.use {
+                            readWarmHead(it.code, it.header("Content-Range"), it.body.byteStream(),
+                                current = { continuation.isActive && !call.isCanceled() },
+                                elapsedMs = { (System.nanoTime() - startedAt) / 1_000_000L })
+                        }
+                    } catch (_: IOException) { false }
+                    continuation.resume(ready)
+                }
+            })
+        }
+        return warmed && current()
+    }
 
     suspend fun probe(raw: String): Boolean {
         val base = StreamingServerSelection.normalizedBase(raw) ?: return false

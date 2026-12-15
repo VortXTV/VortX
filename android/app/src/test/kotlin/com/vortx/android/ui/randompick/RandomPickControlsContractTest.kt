@@ -34,14 +34,14 @@ class RandomPickControlsContractTest {
             assertTrue(source.contains("viewModel.playback.value !== playback"))
             assertTrue(source.contains("ready.playable.playbackLease?.close()"))
             assertTrue(source.contains("if (!onAutoWatchConsumed()) return@LaunchedEffect"))
-            assertTrue(source.contains("viewModel.playBestWhen(autoWatchAdmission)"))
+            assertTrue(source.contains("viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay)"))
         }
     }
 
     @Test fun deliberatePhoneBrowsingRetiresPendingRandomPlaybackBeforeNavigation() {
         val phone = source("ui/screens/DetailScreen.kt")
         val handlers = listOf(
-            phone.substringAfter("onOpenTitle = { item ->", "").substringBefore("modifier =") to "titleTarget = item",
+            phone.substringAfter("onOpenTitle = { item ->", "").substringBefore("modifier =") to "openNested(item)",
             phone.substringAfter("val openRelated: (MetaItem) -> Unit = { item ->", "").substringBefore("// Per-title") to "relatedLookupFence.begin()",
             phone.substringAfter("onPersonTap = { person ->", "").substringBefore("SeasonSelector(") to "personTarget = person",
         )
@@ -54,6 +54,14 @@ class RandomPickControlsContractTest {
             assertTrue("Browse must retire any pending episode pick after route admission", retire > cancel)
             assertTrue("Browse must retire its pending pick before navigation", navigate > retire)
         }
+        val nested = phone.substringAfter("fun openNested(item: MetaItem) {", "").substringBefore("}")
+        assertTrue("The party shell owns nested navigation only in an active room", nested.contains(
+            "if (onPartyTitle != null && partyRoom?.session?.activeRoom() == true) onPartyTitle(item)",
+        ))
+        assertTrue("Ordinary browsing opens the local detail", nested.contains("else titleTarget = item"))
+        assertTrue("A superseded related lookup cannot navigate", handlers[1].first.contains(
+            "if (relatedLookupFence.accepts(generation)) openNested(resolved)",
+        ))
         assertTrue("Unspecified queue callbacks retain manual cancellation", phone.contains(
             "onQueueInteraction: () -> Boolean = onAutoWatchCancelled,",
         ))

@@ -54,11 +54,18 @@ check.require(
     "Auto and language choices restore the Audio parent instead of the playing source"
 )
 
+let motionURL = root.appendingPathComponent("app/SourcesShared/ReducedMotion.swift")
+let motionSource = (try? String(contentsOf: motionURL, encoding: .utf8)) ?? ""
+let motion = section(motionSource, from: "@propertyWrapper\nstruct ReducedMotion: DynamicProperty {", to: "\n}") ?? ""
+let controlButton = section(player, from: "private func ctrlButton(", to: "\n    }") ?? ""
 check.require(
-    player.contains("@Environment(\\.accessibilityReduceMotion) private var accessibilityReduceMotion")
+    player.contains("@ReducedMotion private var accessibilityReduceMotion")
+        && motion.contains("@Environment(\\.accessibilityReduceMotion) private var system")
+        && motion.contains("@Environment(\\.effectsMotionReduced) private var app")
+        && motion.contains("var wrappedValue: Bool { system || app }")
         && player.contains(".transition(accessibilityReduceMotion ? .identity : .move(edge: .trailing))")
         && player.contains("if accessibilityReduceMotion {\n                            proxy.scrollTo(optionRow, anchor: .center)")
-        && player.contains(".scaleEffect(accessibilityReduceMotion ? 1.0"),
+        && controlButton.contains(".scaleEffect(accessibilityReduceMotion ? 1.0 : "),
     "Reduce Motion suppresses panel movement, animated scrolling, and focus scaling"
 )
 
@@ -82,7 +89,10 @@ check.require(
     "episode loading and playback recovery publish status announcements"
 )
 
-let catcher = section(player, from: "private struct RemoteCatcher", to: "private extension") ?? String(player.suffix(20_000))
+// The catcher runs to the end of the file when no private extension follows it; a fixed-size tail of the file
+// stopped covering it once the catcher grew.
+let catcher = section(player, from: "private struct RemoteCatcher", to: "private extension")
+    ?? player.range(of: "private struct RemoteCatcher").map { String(player[$0.lowerBound...]) } ?? ""
 check.require(
     catcher.contains("ActionAccessibilityElement: UIAccessibilityElement")
         && catcher.contains("override func accessibilityActivate() -> Bool")

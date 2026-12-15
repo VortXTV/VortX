@@ -11,6 +11,7 @@ import com.vortx.android.player.queue.PlaybackQueueEntry
 import com.vortx.android.player.queue.PlaybackQueueModel
 import com.vortx.android.player.queue.PlaybackQueuePersistence
 import com.vortx.android.player.queue.PlaybackQueueStore
+import com.vortx.android.player.queue.QueueOrderAction
 import com.vortx.android.sync.NativePlaylistProfileGateway
 import java.util.ArrayDeque
 import java.util.UUID
@@ -574,6 +575,34 @@ class SavedPlaylistStoreTest {
         assertEquals(SavedPlaylistWriteResult.Superseded, replaceResult.await())
         assertEquals(0, gateway.writes)
         assertEquals(listOf("Original", "Newer"), queue.state.value.entries.map { it.item.name })
+        store.close()
+    }
+
+    @Test fun aVisibleRepeatCycleCannotReplaceAPlaylistWithSpentRowsOrAnEmptyQueue() = runTest {
+        val id = "00000000-0000-0000-0000-000000000311"
+        val field = NativePlaylist.field(UUID.fromString(id))
+        val gateway = FakeGateway(accountID, profileID, actorID, JSONObject()
+            .put(field, register(NativePlaylist.encodedValue(document(id, "Original")))))
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, { owner }, dispatcher)
+        queue.bindOwner(owner)
+        runCurrent()
+        assertTrue(queue.add(owner, queueEntry(1).item))
+        val store = SavedPlaylistStore(gateway, queue, this, { owner }, dispatcher)
+        runCurrent()
+        val catalog = requireNotNull(store.catalog(owner))
+        val handle = catalog.playlists.single().handle
+        val before = requireNotNull(store.captureReplaceFromQueue(owner, handle))
+        assertTrue(queue.toggleOrder(queue.state.value, QueueOrderAction.REPEAT_ALL))
+        val pending = async { store.commit(before) }
+        runCurrent()
+        assertEquals(SavedPlaylistWriteResult.Superseded, pending.await())
+        assertTrue(queue.consumeAfterAccepted(requireNotNull(queue.first(owner))))
+        assertTrue(queue.state.value.savedEntries.isEmpty())
+        assertEquals(1, queue.state.value.entries.size)
+        assertNull(store.captureCreateFromQueue(owner, catalog.creationHandle, "Copy"))
+        assertNull(store.captureReplaceFromQueue(owner, handle))
+        assertEquals(0, gateway.writes)
         store.close()
     }
 

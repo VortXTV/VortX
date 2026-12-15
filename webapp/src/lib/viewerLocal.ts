@@ -1,0 +1,58 @@
+import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { captionStyleProfile } from "./store";
+import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
+
+// A visible A → B → A change must retire A's old controls even before a storage event arrives.
+let profileGeneration = 0;
+let observed: string | null = null;
+export function viewerStorageChanged(event: StorageEvent): boolean {
+  const key = event.key;
+  return key === null || key === "vortx.web.profiles.v1" || key === "vortx.web.activeProfile.v1" ||
+    key?.startsWith("vortx.web.activeProfile.v1.");
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("vortx:profile-changed", () => { profileGeneration++; });
+  // Events can arrive after the selection already switched back. Retire before mounted views refresh.
+  window.addEventListener("storage", event => { if (viewerStorageChanged(event)) profileGeneration++; });
+}
+
+function observe(identity: string | null) {
+  if (identity !== observed) profileGeneration++;
+  observed = identity;
+}
+
+/** Device-only preferences share one positive profile selection, including the account projection's
+ *  binding and storage slot. Keep the original caption digest intact, with a distinct domain for each preference. */
+export function viewerLocal(namespace: "caption-style" | "playback-rate" | "source-marks" | "saved-moments" | "playback-sample" | "bad-source-auto-retry" | "theme-colours") {
+  const { session, revision, mode } = sessionOwner();
+  if (mode === "blocked") { observe(null); return null; }
+  const accountId = session?.account.id;
+  const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
+  function selection() {
+    const before = profileGeneration;
+    try {
+      const profile = captionStyleProfile(accountId);
+      if (profile && owns()) {
+        const live = sessionOwner();
+        if (before === profileGeneration && live.revision === revision && live.mode === mode && live.session?.account.id === accountId) {
+          observe(JSON.stringify([mode, revision, accountId, profile.id, profile.binding, profile.slot]));
+          return profile;
+        }
+      }
+    } catch { /* An unreadable selection also retires previously visible controls. */ }
+    observe(null);
+    return null;
+  }
+  const profile = selection();
+  if (!profile) return null;
+  const generation = profileGeneration;
+  const hash = canonicalJSONHashSync([accountId ?? null, profile.id, profile.binding ?? null, profile.slot], namespace + "-v1");
+  return {
+    id: profile.id, binding: profile.binding,
+    key: "vortx.web." + namespace + "." + hash,
+    current() {
+      return generation === profileGeneration && !!selection() && generation === profileGeneration;
+    },
+  };
+}

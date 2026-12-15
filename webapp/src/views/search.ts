@@ -1,3 +1,4 @@
+import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
 import { fetchSearchPage, searchableRefs, type CatalogRef } from "../lib/addon";
 import { discoverTypes } from "./discover";
@@ -47,8 +48,20 @@ interface SearchPaging {
   refs: SearchRefPage[];
   seen: Set<string>;
   loading: boolean;
+  current: () => boolean;
+  grid: HTMLElement;
 }
 let paging: SearchPaging | null = null;
+
+// Keep one searchable catalogue per type. An explicit order decides both which one and which
+// results come first, without sending a query to any additional provider.
+function searchOrder(addons: Addon[]) {
+  const order = addonOrder(addons, "search");
+  const types = discoverTypes(order.addons);
+  const refs = searchableRefs(order.addons, types.length ? types : ["movie", "series"]);
+  if (order.custom) refs.sort((a, b) => order.addons.indexOf(a.addon) - order.addons.indexOf(b.addon));
+  return { ...order, refs };
+}
 
 /** Fetch the next page from every not-yet-exhausted searchable catalog; return only the fresh metas. */
 async function fetchPage(p: SearchPaging): Promise<MetaItem[]> {
@@ -93,52 +106,68 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
   if (record) addRecentSearch(query);
   grid.innerHTML = `<p class="muted">Searching for “${escapeHtml(query)}”…</p>`;
   if (wrap) wrap.innerHTML = "";
-  const types = discoverTypes(addons);
-  const refs = searchableRefs(addons, types.length ? types : ["movie", "series"]);
+  const { refs, custom, current } = searchOrder(addons);
   const p: SearchPaging = {
     token,
     query,
     refs: refs.map((ref) => ({ ref, skip: 0, done: false })),
     seen: new Set<string>(),
-    loading: false,
+    loading: true,
+    current,
+    grid,
   };
   paging = p;
   if (!refs.length) {
     grid.innerHTML = `<p class="muted">No search-capable add-on is installed yet. Add one on the Add-ons page.</p>`;
     return;
   }
-  // Fire every searchable catalog at once and append each one's fresh results AS IT RESOLVES, so the page
-  // is not held hostage by the slowest add-on (the old Promise.all-then-render could take ~30s).
+  // Request in parallel. Wait for the initial skips before offering another page.
   let painted = false;
   let settled = 0;
+  // Ordered searches paint each ready prefix once. The default still streams on arrival.
+  const ready = new Map<number, MetaItem[]>();
+  let next = 0;
   await Promise.all(
-    p.refs.map(async (r) => {
+    p.refs.map(async (r, index) => {
       let metas: MetaItem[] = [];
       try {
         metas = await fetchSearchPage(r.ref, p.query, 0);
       } catch {
         metas = [];
       }
-      if (p !== paging || token !== searchReqToken) return; // a newer query superseded this one
+      if (p !== paging || token !== searchReqToken || document.getElementById("search-grid") !== grid) return;
+      if (!p.current()) {
+        grid.textContent = "Add-ons changed. Search again to refresh.";
+        return;
+      }
       if (!metas.length) r.done = true;
       else {
         r.lastFirstId = metas[0]?.id;
         r.skip += metas.length;
       }
-      const fresh = metas.filter((m) => !p.seen.has(m.id));
-      fresh.forEach((m) => p.seen.add(m.id));
+      ready.set(custom ? index : next, metas);
+      const fresh: MetaItem[] = [];
+      while (ready.has(next)) {
+        for (const meta of ready.get(next)!) {
+          if (p.seen.has(meta.id)) continue;
+          p.seen.add(meta.id);
+          fresh.push(meta);
+        }
+        ready.delete(next++);
+      }
       if (fresh.length) {
         if (!painted) {
           painted = true;
           grid.innerHTML = "";
         }
-        grid.insertAdjacentHTML("beforeend", fresh.map(posterCard).join(""));
+        grid.insertAdjacentHTML("beforeend", fresh.map(item => posterCard(item)).join(""));
       }
       settled++;
       if (settled === p.refs.length && !painted) {
         grid.innerHTML = `<p class="muted">No results for “${escapeHtml(query)}”.</p>`;
       }
-      if (wrap) wrap.innerHTML = moreButton(p);
+      if (settled === p.refs.length) p.loading = false;
+      if (wrap && !p.loading) wrap.innerHTML = moreButton(p);
     }),
   );
 }
@@ -146,13 +175,13 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
 /** Append the next page across the active query's catalogs (the Load more click handler). */
 export async function loadMoreSearch(): Promise<void> {
   const p = paging;
-  if (!p || p.loading || p.token !== searchReqToken) return;
+  if (!p || p.loading || p.token !== searchReqToken || document.getElementById("search-grid") !== p.grid || !p.current()) return;
   p.loading = true;
   const fresh = await fetchPage(p);
   p.loading = false;
-  if (p !== paging || p.token !== searchReqToken) return; // a new query superseded this page
-  const grid = document.getElementById("search-grid");
-  if (grid && fresh.length) grid.insertAdjacentHTML("beforeend", fresh.map(posterCard).join(""));
+  if (p !== paging || p.token !== searchReqToken || !p.current()) return; // a new query superseded this page
+  if (document.getElementById("search-grid") !== p.grid) return;
+  if (fresh.length) p.grid.insertAdjacentHTML("beforeend", fresh.map(item => posterCard(item)).join(""));
   const wrap = document.getElementById("search-more-wrap");
   if (wrap) wrap.innerHTML = moreButton(p);
 }
@@ -166,19 +195,20 @@ let suggestToken = 0;
 
 /** Top title suggestions for `query` from the first one or two searchable catalogs (fast; suggestions do
  *  not need every source). De-duped by id, capped at `limit`. [] on any failure. */
-async function fetchSuggestions(addons: Addon[], query: string, limit = 6): Promise<MetaItem[]> {
-  const types = discoverTypes(addons);
-  const refs = searchableRefs(addons, types.length ? types : ["movie", "series"]);
+async function fetchSuggestions(addons: Addon[], query: string, limit = 6): Promise<MetaItem[] | null> {
+  const { refs, current } = searchOrder(addons);
   if (!refs.length) return [];
   const seen = new Set<string>();
   const out: MetaItem[] = [];
   for (const ref of refs.slice(0, 2)) {
+    if (!current()) return null;
     let metas: MetaItem[] = [];
     try {
       metas = await fetchSearchPage(ref, query, 0);
     } catch {
       metas = [];
     }
+    if (!current()) return null;
     for (const m of metas) {
       if (seen.has(m.id)) continue;
       seen.add(m.id);
@@ -230,8 +260,9 @@ export async function updateSearchSuggestions(addons: Addon[], query: string): P
   const recentHtml = recents.slice(0, 5).map(recentRow).join("");
   paintSuggest(recentHtml); // instant: recents first
   if (!q) return;
+  const panel = document.getElementById("search-suggest");
   const titles = await fetchSuggestions(addons, q);
-  if (token !== suggestToken) return; // a newer keystroke superseded this lookup
+  if (!titles || token !== suggestToken || document.getElementById("search-suggest") !== panel) return; // a newer keystroke superseded this lookup
   paintSuggest(recentHtml + titles.map(titleRow).join(""));
 }
 

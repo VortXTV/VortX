@@ -25,16 +25,19 @@ struct TestAddon { var transportUrl: String }
 final class CoreBridge {
     static let shared = CoreBridge()
     var addons: [TestAddon] = []
-    var nativeOrderWrites = 0
-    func reorderAddonsForActiveProfile(_ urls: [String], profileID: UUID) { nativeOrderWrites += 1 }
+    var nativeOrders: [([String], UUID)] = []
+    func reorderAddonsForActiveProfile(_ urls: [String], profileID: UUID, expectedGeneration: UUID? = nil) {
+        nativeOrders.append((urls, profileID))
+    }
+    var target = PlaybackMutationTarget()
+    func captureNativePlaybackTarget() -> PlaybackMutationTarget { target }
 }
-#if VORTX_NATIVE_DATA_ENGINE
-/// Native-only collaborators of the extracted `capturePlayback`, shaped like production's
-/// `NativePreferenceIntentStore.Group` and `PlaybackMutationTarget` parameters.
+// The shipping capture and order paths now use native ownership with or without the compiler flag.
 enum NativePreferenceGroup: Hashable { case playback, discovery, theme }
-struct FixturePlaybackTarget {}
-extension CoreBridge { func captureNativePlaybackTarget() -> FixturePlaybackTarget { FixturePlaybackTarget() } }
-#endif
+struct PlaybackMutationTarget: Equatable {
+    let generation = UUID()
+    func stillOwnsCurrentContext(core: CoreBridge) -> Bool { core.target == self }
+}
 final class ProfileStore {
     var profiles: [UserProfile] = []
     var activeID: UUID?
@@ -45,21 +48,23 @@ final class ProfileStore {
     func update(_ profile: UserProfile) {
         profiles[profiles.firstIndex(where: { $0.id == profile.id })!] = profile
         writes += 1
-        if let active { applyAddonPreferences(active) }
+        if let active { publish(active) }
     }
-    #if VORTX_NATIVE_DATA_ENGINE
-    // A mounted native session whose projection is current but has not yet published this profile's
-    // playback: a capture is then an ordinary playback-group edit, recorded for the assertions below.
+    var nativeProjectionTarget: PlaybackMutationTarget?
     var nativePublishedPlayback: UserProfile.PlaybackPrefs?
+    var nativePublishedPlaybackSource: NativePlaybackProjectionSource?
     var editedGroups: [Set<NativePreferenceGroup>] = []
-    func nativePlaybackProjectionRepresents(_ profile: UserProfile) -> Bool { false }
+    func publish(_ profile: UserProfile) {
+        applyAddonPreferences(profile)
+        nativeProjectionTarget = CoreBridge.shared.captureNativePlaybackTarget()
+        nativePublishedPlayback = currentPlaybackPrefs()
+        nativePublishedPlaybackSource = .init(playback: profile.playback, addonPreferences: profile.addonPreferences)
+    }
     func nativePreferenceIsLocalRevert(_ profile: UserProfile, group: NativePreferenceGroup) -> Bool { false }
-    func nativePreferenceProjectionMatches(_ target: FixturePlaybackTarget) -> Bool { true }
     func update(_ profile: UserProfile, editedPreferenceGroups: Set<NativePreferenceGroup>) {
         editedGroups.append(editedPreferenceGroups)
         update(profile)
     }
-    #endif
     func currentPlaybackPrefs() -> UserProfile.PlaybackPrefs {
         var prefs = active?.playback ?? Self.playback()
         prefs.sourceTypeOrder = UserDefaults.standard.string(forKey: SourcePreferences.orderKey)?.components(separatedBy: ",")
@@ -68,8 +73,9 @@ final class ProfileStore {
     }
     func selectForTest(_ profile: UserProfile) {
         if active != nil { capturePlayback() }
+        CoreBridge.shared.target = PlaybackMutationTarget()
         activeID = profile.id
-        applyAddonPreferences(active!)
+        publish(active!)
     }
     static func playback(types: [String] = ["debrid", "torrent"], useOrder: Bool = false) -> UserProfile.PlaybackPrefs {
         UserProfile.PlaybackPrefs(audioLang: "en", subtitleLang: "en", forcedPolicy: "forced", subFont: "system",
@@ -117,11 +123,11 @@ final class ProfileStore {
         owner.playback = ProfileStore.playback(types: ["torrent", "debrid"], useOrder: true)
         store.update(owner)
         VortXSyncManager.appliedAddonOrder = [c, b, a]
-        #if VORTX_NATIVE_DATA_ENGINE
         let inheritedOrder: [String] = [] // the input descriptors already carry native kernel order
-        #else
-        let inheritedOrder = [c, b, a]
-        #endif
+        precondition(VortXSyncManager.orderedByApplied([a, b, c], url: { $0 }) == [a, b, c],
+                     "a stale account mirror cannot reorder live descriptors")
+        precondition(VortXSyncManager.orderedByApplied([c, b, a], url: { $0 }) == [c, b, a],
+                     "the inherited list follows an updated native order")
         precondition(store.isAddonDisabledForActive(base: b) && !store.isAddonDisabledForActive(base: a))
         precondition(store.effectiveAddonRanking(for: store.active!).sourceTypeOrder == ["torrent", "debrid"])
         precondition(ProfileStore.activeAddonOrder(accountOrder: VortXSyncManager.appliedAddonOrder) == inheritedOrder)
@@ -138,6 +144,7 @@ final class ProfileStore {
         precondition(VortXSyncManager.appliedAddonOrder == installedOrder && VortXSyncManager.shared.accountWrites == 0,
                      "shared-profile reorder never writes owner order or installed roster")
         precondition(ProfileStore.activeAddonOrder(accountOrder: installedOrder) == [b, a, c])
+        precondition(VortXSyncManager.orderedByApplied([c, b, a], url: { $0 }) == [b, a, c])
         let customWire = try JSONEncoder().encode(store.active!)
         let restored = try JSONDecoder().decode(UserProfile.self, from: customWire)
         precondition(restored == store.active!, "sync and backup round trip")
@@ -147,31 +154,38 @@ final class ProfileStore {
         store.resetAddonRankingToMain()
         precondition(store.activeInheritsAddonRanking)
         precondition(ProfileStore.activeAddonOrder(accountOrder: installedOrder) == inheritedOrder)
+        precondition(VortXSyncManager.orderedByApplied([c, b, a], url: { $0 }) == [c, b, a])
         let resetWire = try JSONSerialization.jsonObject(with: JSONEncoder().encode(store.active!)) as! [String: Any]
         let resetPrefs = resetWire["addonPreferences"] as! [String: Any]
         precondition(resetPrefs["rankingOverride"] == nil && resetPrefs["disabledAddonURLsOverride"] == nil,
                      "reset removes both optional overrides from the sync/backup wire")
 
         // A real edit to the existing Source Order controls creates a ranking-only override.
+        let writesBeforeCapture = store.writes
+        store.capturePlayback()
+        precondition(store.writes == writesBeforeCapture, "unchanged playback keeps inherited fields nil")
         UserDefaults.standard.set("debrid,torrent", forKey: SourcePreferences.orderKey)
+        let target = CoreBridge.shared.target
+        CoreBridge.shared.target = PlaybackMutationTarget()
+        store.capturePlayback()
+        precondition(store.writes == writesBeforeCapture && store.activeInheritsAddonRanking,
+                     "capture must still represent the active projection")
+        CoreBridge.shared.target = target
         store.capturePlayback()
         precondition(!store.activeInheritsAddonRanking && store.activeInheritsAddonVisibility)
         precondition(store.active!.addonPreferences?.rankingOverride?.sourceTypeOrder == ["debrid", "torrent"])
-        #if VORTX_NATIVE_DATA_ENGINE
-        precondition(store.editedGroups.last == [.playback], "a native capture is attributed to the playback group")
-        #endif
+        precondition(store.writes == writesBeforeCapture + 1 && store.editedGroups.last == [.playback],
+                     "a native capture is attributed to the playback group")
         store.selectForTest(owner)
         let writesBeforeStale = store.writes
         store.setAddonOrder([b, a], for: child.id)
         precondition(store.writes == writesBeforeStale && VortXSyncManager.shared.accountWrites == 0,
                      "late reorder from outgoing profile is rejected")
         store.setAddonOrder([a, c, b], for: owner.id)
-        #if VORTX_NATIVE_DATA_ENGINE
-        precondition(CoreBridge.shared.nativeOrderWrites == 1 && VortXSyncManager.shared.accountWrites == 0,
+        precondition(CoreBridge.shared.nativeOrders.count == 1 && VortXSyncManager.shared.accountWrites == 0,
                      "native Main reorder uses the explicit native boundary only")
-        #else
-        precondition(VortXSyncManager.shared.accountWrites == 1, "Main keeps account reorder behavior")
-        #endif
+        precondition(CoreBridge.shared.nativeOrders[0].0 == [a, c, b] && CoreBridge.shared.nativeOrders[0].1 == owner.id,
+                     "Main keeps the exact requested account order and owner")
 
         let own = UserProfile(name: "Separate", avatar: "🌻", usesOwnAccount: true,
             playback: ProfileStore.playback(types: ["debrid", "torrent"], useOrder: false))

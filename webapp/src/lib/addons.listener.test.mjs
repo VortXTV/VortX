@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { existsSync, readFileSync } from "node:fs";
+import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 
 registerHooks({
@@ -14,6 +14,8 @@ registerHooks({
   },
 });
 
+const { Storage, session, seedOwned, storageEvent } = await import("./auth-adoption.fixtures.mjs");
+globalThis.sessionStorage = new Storage();
 const values = new Map();
 globalThis.localStorage = {
   getItem: (key) => (values.has(key) ? values.get(key) : null),
@@ -92,4 +94,293 @@ test("account recovery gives the Add-ons form an actionable refusal and keeps it
   } finally {
     setNativeAccountProjection(null);
   }
+});
+
+const { createFakeDom, FakeEvent } = await import("./fixtures/fakeDom.mjs");
+const { installedUrls, loadInstalledAddons, registerAddonsSyncPusher } = await import("./store.ts");
+const { activeProfileId } = await import("./profiles.ts");
+const collection = "https://api.strem.io/addonscollection.json";
+const transportUrl = "https://films.example.org/manifest.json";
+const listing = { transportUrl, manifest: {
+  id: "public", name: "Films <em>for all</em>", description: '<img src="https://images.example.org/tracker">',
+  logo: "https://images.example.org/never", types: ["movie"],
+} };
+const installed = "vortx.web.addons.v1";
+const turn = () => new Promise(resolve => setImmediate(resolve));
+const find = (root, action) => root.querySelector('[data-directory="' + action + '"]');
+const click = (root, action) => {
+  const button = find(root, action);
+  assert.ok(button, "directory control " + action);
+  button.click();
+  return button;
+};
+
+function directory(t, respond) {
+  globalThis.HTMLElement = class {};
+  const { document } = createFakeDom({ Base: HTMLElement });
+  globalThis.document = document;
+  t.after(() => { delete globalThis.document; });
+  const host = document.createElement("main");
+  document.body.appendChild(host);
+  const calls = [], pushes = [];
+  let changes = 0;
+  registerAddonsSyncPusher(edit => pushes.push(edit));
+  const render = (addons = []) => { renderAddons(host, addons, () => { changes++; }); wireAddons(host); };
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return respond(url, calls.length);
+  };
+  t.after(() => {
+    registerAddonsSyncPusher(null);
+    setNativeAccountProjection(null);
+    values.delete(installed);
+    delete globalThis.fetch;
+  });
+  render();
+  return { host, render, calls, pushes, changes: () => changes };
+}
+
+test("community browsing discloses the recipient before any request, filters locally and requires review then Install", async t => {
+  const other = { transportUrl: "https://audio.example.org/manifest.json", manifest: { id: "audio", name: "Audio" } };
+  const { host, calls, changes, pushes } = directory(t, url => Response.json(url === collection
+    ? [listing, other, { ...listing, transportUrl: transportUrl.replace("films", "FILMS") }]
+    : { id: "public", name: "Real manifest", types: ["movie"] }));
+  const draft = host.querySelector("#addon-url");
+  draft.value = "https://manual.example.org/personal/manifest.json";
+  const section = host.querySelector("#community-addons");
+  assert.ok(section, "optional directory is mounted");
+  assert.match(section.textContent, /api\.strem\.io/);
+  assert.match(section.textContent, /IP address/);
+  assert.equal(calls.length, 0);
+  click(host, "load");
+  await turn();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, collection);
+  assert.equal(section.querySelectorAll('[data-directory="review"]').length, 2, "duplicate addresses collapse");
+  assert.ok(section.textContent.includes("Films <em>for all</em>"));
+  assert.equal(section.querySelector("img, a, em"), null);
+  assert.ok(!section.innerHTML.includes(listing.manifest.logo));
+  assert.ok(!section.innerHTML.includes(transportUrl));
+  const search = section.querySelector('input[type="search"]');
+  search.value = "films";
+  search.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.equal(section.querySelectorAll('[data-directory="review"]').length, 1);
+  assert.equal(find(section, "install"), null);
+  click(host, "review");
+  assert.match(section.textContent, /films\.example\.org/);
+  assert.match(section.textContent, /searches|titles/);
+  assert.equal(calls.length, 1);
+  assert.equal(values.has(installed), false);
+  assert.equal(changes(), 0);
+  assert.equal(pushes.length, 0);
+  const confirm = click(host, "install");
+  confirm.click();
+  await turn();
+  assert.deepEqual(calls.map(call => call.url), [collection, transportUrl]);
+  for (const { init } of calls) {
+    assert.equal(init.credentials, "omit");
+    assert.equal(init.referrerPolicy, "no-referrer");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.cache, "no-store");
+    assert.ok(init.signal);
+  }
+  assert.ok(installedUrls().includes(transportUrl));
+  assert.equal(changes(), 1);
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].descriptor.manifest.name, "Real manifest");
+  assert.equal(draft.value, "https://manual.example.org/personal/manifest.json");
+});
+
+test("the directory refuses unsafe addresses, untrusted redirects, malformed or oversized collections and permits retry", async t => {
+  const bad = ["http://films.example.org", "https://localhost", "https://printer.local", "https://dev.internal",
+    "https://127.1", "https://169.254.169.254", "https://[::1]", "https://10.0.0.1", "https://192.168.1.1",
+    "https://who:secret@films.example.org", "https://films.example.org:9999", "https://films.example.org/#bad",
+    "https://films.example.org/?key=secret", "https://films.example.org/%2e%2e", "https://other.example.org\\@films.example.org"];
+  const responses = [
+    new Response(null, { status: 503 }), new Response("not JSON"), Response.json({ addons: [listing] }),
+    Object.assign(Object.create(null), { ok: true, redirected: true, body: Response.json([listing]).body }),
+    new Response(JSON.stringify([listing]), { headers: { "Content-Length": "9000000" } }),
+    new Response(JSON.stringify([listing]) + " ".repeat(4 * 1024 * 1024)),
+    Response.json([null, {}, ...bad.map(url => ({ ...listing, transportUrl: url + "/manifest.json" }))]),
+    Response.json([listing]),
+  ];
+  const { host, calls } = directory(t, () => responses.shift());
+  while (responses.length > 1) {
+    click(host, "load");
+    await turn();
+    assert.equal(find(host, "review"), null);
+    assert.match(host.querySelector("#community-addons").textContent, /unavailable|couldn.t load|try again/i);
+  }
+  click(host, "load");
+  await turn();
+  assert.ok(find(host, "review"));
+  assert.ok(calls.every(call => call.url === collection));
+});
+
+test("a rejected, mismatched or oversized manifest never installs, even after a listing was reviewed", async t => {
+  const { host, calls, pushes, changes } = directory(t, (_, n) => [
+    () => Response.json([listing]),
+    () => Response.json({ id: "public", name: "Bad", resources: {} }),
+    () => Response.json({ id: "different", name: "Another provider" }),
+    () => new Response(JSON.stringify(listing.manifest) + " ".repeat(1024 * 1024)),
+  ][n - 1]());
+  click(host, "load");
+  await turn();
+  click(host, "review");
+  for (let i = 0; i < 3; i++) {
+    click(host, "install");
+    await turn();
+    assert.equal(calls.at(-1).url, transportUrl);
+    assert.match(host.querySelector("#community-addons").textContent, /couldn.t install|could not install/i);
+    assert.equal(values.has(installed), false);
+    assert.equal(pushes.length, 0);
+    assert.equal(changes(), 0);
+  }
+  assert.equal(calls.length, 4);
+});
+
+test("close and rerender retire directory requests and late installs without disturbing manual entry", async t => {
+  const first = Promise.withResolvers(), manifest = Promise.withResolvers();
+  const { host, calls, changes, pushes, render } = directory(t, (_, n) =>
+    n === 1 ? first.promise : n === 2 ? Response.json([listing]) : manifest.promise);
+  click(host, "load");
+  click(host, "close");
+  assert.equal(calls[0].init.signal.aborted, true);
+  click(host, "load");
+  await turn();
+  first.resolve(Response.json([{ ...listing, manifest: { ...listing.manifest, name: "Stale entry" } }]));
+  await turn();
+  assert.doesNotMatch(host.textContent, /Stale entry/);
+  const input = host.querySelector('input[type="search"]');
+  input.value = "films";
+  input.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.ok(find(host, "review"), "a retired response cannot replace the list used by a new search");
+  click(host, "review");
+  click(host, "install");
+  render();
+  assert.equal(calls[2].init.signal.aborted, true);
+  manifest.resolve(Response.json(listing.manifest));
+  await turn();
+  assert.equal(values.has(installed), false);
+  assert.equal(pushes.length, 0);
+  assert.equal(changes(), 0);
+});
+
+test("a stale local profile id must not silently turn into a guest owner approval", async t => {
+  const { host, calls } = directory(t, () => Response.json([listing]));
+  const key = "vortx.web.activeProfile.v1";
+  values.set(key, "removed-profile");
+  try {
+    click(host, "load");
+    await turn();
+    assert.equal(calls.length, 0);
+  } finally { values.delete(key); }
+});
+
+test("real Add-ons route reuses the reviewed response without fetching its manifest or artwork again", async t => {
+  const manual = "https://existing.example.org/manifest.json";
+  values.set(installed, JSON.stringify([manual]));
+  let communityRequests = 0;
+  const { host, calls } = directory(t, url => {
+    if (url === collection) return Response.json([listing]);
+    if (url !== transportUrl) return Response.json({ id: "existing", name: "Already installed" });
+    if (++communityRequests > 1) return Response.json({ id: "changed", name: "Unexpected replacement" });
+    return Response.json({ id: "public", name: "Checked listing", logo: "https://logos.example.org/contact" });
+  });
+  const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  const routes = main.slice(main.indexOf("async function renderRoute("), main.indexOf("/** Wire the search box:"));
+  const none = () => {};
+  const deps = { disposeLogin: none, disposeApprove: none, disposeFeatured: none, isPlayerOpen: () => false,
+    markActiveNav: none, pageTitle: none, document: {}, setDetailVisible: none, mainHost: () => host,
+    parseRoute: () => ({ name: "addons" }), renderAddons, wireAddons, loadInstalledAddons };
+  const entry = Function(...Object.keys(deps), "let addons = [], addonReloadGeneration = 0;" +
+    stripTypeScriptTypes(routes, { mode: "strip" }) + ";return {renderRoute, read: () => addons};")(...Object.values(deps));
+  await entry.renderRoute(deps.parseRoute());
+  click(host, "load"); await turn(); click(host, "review"); click(host, "install");
+  await turn();
+  assert.equal(communityRequests, 1, "reload and automatic health must use the admitted manifest");
+  assert.equal(entry.read().find(a => a.transportUrl === transportUrl)?.manifest.id, "public");
+  assert.match(host.textContent, /Checked listing/);
+  assert.doesNotMatch(host.innerHTML, /logos\.example\.org|Unexpected replacement/);
+  assert.equal(calls.filter(call => call.url === manual).length, 2, "manual add-ons still load and receive their health check");
+});
+
+test("a public route distinguishes same-host entries through review without exposing a configured path", async t => {
+  const rows = ["films", "series", "user-secret/opaque-ID-012345678901234567890"].map(path => ({
+    ...listing, transportUrl: "https://shared.example.org/" + path + "/manifest.json",
+  }));
+  const { host, calls } = directory(t, () => Response.json(rows));
+  click(host, "load"); await turn();
+  const section = host.querySelector("#community-addons");
+  assert.match(section.textContent, /shared\.example\.org\/films\/manifest\.json/);
+  assert.match(section.textContent, /shared\.example\.org\/series\/manifest\.json/);
+  assert.doesNotMatch(section.innerHTML, /user-secret|opaque-ID/);
+  section.querySelectorAll('[data-directory="review"]')[1].click();
+  assert.match(section.textContent, /shared\.example\.org\/series\/manifest\.json/);
+  assert.doesNotMatch(section.textContent, /shared\.example\.org\/films/);
+  assert.equal(calls.length, 1);
+});
+
+test("a failed guest save cannot announce an installation or request a reload", async t => {
+  const { host, changes, pushes } = directory(t, url => Response.json(url === collection ? [listing] : listing.manifest));
+  const set = localStorage.setItem;
+  localStorage.setItem = (k, v) => { if (k === installed) throw new Error("quota"); set(k, v); };
+  try {
+    click(host, "load"); await turn(); click(host, "review"); click(host, "install"); await turn();
+    assert.equal(changes(), 0);
+    assert.equal(pushes.length, 0);
+    assert.equal(values.has(installed), false);
+    assert.match(host.textContent, /couldn.t install|could not install/i);
+  } finally { localStorage.setItem = set; }
+});
+
+test("disabled and installed rows stay unavailable and a rebound or restricted viewer cannot use the old listing", async t => {
+  const id = activeProfileId();
+  const { setNativeProfiles } = await import("./profiles.ts");
+  const { startSessionAuthority, sessionOwner } = await import("./vault.ts");
+  globalThis.window = new EventTarget();
+  startSessionAuthority();
+  const { host, render, calls } = directory(t, () => Response.json([listing]));
+  values.set(installed, JSON.stringify([transportUrl]));
+  render(); click(host, "load"); await turn();
+  assert.equal(find(host, "review"), null);
+  values.delete(installed);
+  seedOwned(session("fixture"));
+  storageEvent();
+  assert.equal(sessionOwner().mode, "persisted");
+  t.after(() => { setNativeProfiles("", null); delete globalThis.window; });
+  const project = (binding, changes = {}) => {
+    const scope = "account.fixture";
+    setNativeProfiles(scope, [{ id, name: "Viewer", binding, look: {}, restricted: false }]);
+    setNativeAccountProjection({
+      scope, profiles: [{ id, binding, main: true, settings: { disabledAddons: [] }, ...changes }],
+      addonsByProfile: { [id]: [] }, addonOrderByProfile: { [id]: [] },
+    });
+  };
+  for (const flags of [{ locked: true }, { kids: true }, { pending: true }]) {
+    project("one", flags); render();
+    assert.equal(find(host, "load"), null);
+  }
+  project("one", { settings: { disabledAddons: [transportUrl] } });
+  render(); click(host, "load"); await turn();
+  assert.equal(find(host, "review"), null);
+  project("one");
+  render(); click(host, "load"); await turn(); click(host, "review");
+  const old = host.querySelector("#addon-form");
+  host.querySelector("#addon-url").value = "https://manual.example.org/personal/manifest.json";
+  project("two");
+  click(host, "install");
+  old.dispatchEvent(new FakeEvent("submit", { bubbles: true }));
+  await turn();
+  assert.equal(calls.length, 3, "a rebound profile cannot submit either old form");
+  render();
+  assert.ok(!host.querySelector("#addon-url").value, "a personal draft cannot follow a rebound profile");
+  host.querySelector("#addon-url").value = "https://manual.example.org/private/manifest.json";
+  project("two", { kids: true }); render();
+  assert.ok(!host.querySelector("#addon-url").value, "a restricted profile cannot receive the previous draft");
+  project("two"); render(); click(host, "load"); await turn(); click(host, "review");
+  values.delete("vortx.session.v1");
+  click(host, "install");
+  assert.equal(calls.length, 4, "missing account authority prevents the request before a storage event");
+  assert.ok(calls.every(call => call.url === collection));
 });

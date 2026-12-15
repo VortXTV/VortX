@@ -5,14 +5,21 @@ preset_root="$(cd "$preset_script_dir/.." && pwd)"
 mkdir -p "$preset_root/app/build"
 preset_receipt="$(mktemp -d "$preset_root/app/build/player-session-audio-presets.XXXXXX")"
 preset_phase="input-conservation"
+# The one recipe table (Normal, Dialogue, Night) the Swift test replays; scripts/tests/test_audio_recipe_twins.py,
+# run below, pins the Kotlin enum, the Android mpv seam and its host harness to the same file.
+preset_recipes="$preset_root/scripts/tests/fixtures/audio-recipes-v1.json"
 preset_sources=(
+  "$preset_recipes"
   "$preset_root/app/SourcesShared/PlayerSessionAudioPreset.swift"
+  "$preset_root/app/SourcesShared/SavedPlayerAudioPreset.swift"
+  "$preset_root/app/SourcesShared/DevicePlaybackMemory.swift"
   "$preset_root/app/Sources/Player/MPVMetalViewController.swift"
   "$preset_root/app/Sources/PlayerScreen.swift"
   "$preset_root/app/SourcesTV/TVPlayerView.swift"
   "$preset_root/app/Tests/PlayerSessionAudioPresetTests.swift"
   "$preset_root/scripts/test-player-session-audio-presets.sh"
   "$preset_root/scripts/test-apple-playback-recovery.sh"
+  "$preset_root/scripts/tests/test_audio_recipe_twins.py"
 )
 preset_finish() {
   local preset_status=$?
@@ -52,6 +59,10 @@ export VECLIB_MAXIMUM_THREADS=1
 export SWIFTPM_MAXIMUM_CONCURRENT_OPERATIONS=1
 export UV_THREADPOOL_SIZE=1
 printf 'compiler_jobs=1\ncompiler_threads=1\nOMP_NUM_THREADS=1\nVECLIB_MAXIMUM_THREADS=1\nSWIFTPM_MAXIMUM_CONCURRENT_OPERATIONS=1\nUV_THREADPOOL_SIZE=1\nprivate_module_cache=%s\n' "$preset_receipt/module-cache" > "$preset_receipt/resources.txt"
+# Source and fixture checks only. CI reaches this runner through scripts/test-apple-playback-recovery.sh, so the
+# Android seam, its harness, the Kotlin numbers and both menus' player names are checked on every Apple run.
+preset_phase="recipe-twins"
+nice -n 15 python3 -B "$preset_root/scripts/tests/test_audio_recipe_twins.py" 2>&1 | tee "$preset_receipt/recipe-twins.log"
 preset_phase="source-contracts-and-extraction"
 node --input-type=module - "$preset_root" "$preset_receipt" <<'NODE' 2>&1 | tee "$preset_receipt/source-contracts.log"
 import assert from 'node:assert/strict';
@@ -79,7 +90,8 @@ function declaration(source, signature) {
 }
 const paths = ['app/SourcesShared/PlayerSessionAudioPreset.swift',
   'app/Sources/Player/MPVMetalViewController.swift', 'app/Sources/PlayerScreen.swift',
-  'app/SourcesTV/TVPlayerView.swift', 'app/Tests/PlayerSessionAudioPresetTests.swift'];
+  'app/SourcesTV/TVPlayerView.swift', 'app/Tests/PlayerSessionAudioPresetTests.swift',
+  'app/SourcesShared/DevicePlaybackMemory.swift', 'app/SourcesShared/SavedPlayerAudioPreset.swift'];
 const mpv = read(paths[1]);
 const availability = declaration(mpv, 'func sessionAudioPresetUnavailableReason(for preset: PlayerSessionAudioPreset)');
 const adapter = declaration(mpv, 'func setSessionAudioPreset(_ preset: PlayerSessionAudioPreset)');
@@ -105,11 +117,26 @@ for (const signature of ['func setupMpv()', 'func stop()']) {
 for (const path of paths.slice(2, 4)) {
   const source = read(path);
   const rows = declaration(source, path.includes('SourcesTV') ? 'private var audioPresetRows: [OptionRow]' : 'private var audioPresetRows: [Row]');
+  // The note comes from the shared state and names the player the source is on (AVPlayer, AetherEngine, or a
+  // VortX Player that is not ready yet). Never a menu-local literal, and never the note that names no player.
   assert(rows.length < 2200 && rows.includes('PlayerSessionAudioPreset.allCases') &&
-    rows.includes('PlayerSessionAudioPresetState.avPlayerUnavailable') &&
-    rows.includes('isEnabled: unavailable == nil'), 'same shared three presets, explicit AV unavailable');
+    rows.includes('PlayerSessionAudioPresetState.unavailableNote(on: isAetherEngineActive ? .aetherEngine : ' +
+      '(isAVPlayerActive ? .avPlayer : .vortxPlayer))') &&
+    !rows.includes('avPlayerUnavailable') &&
+    rows.includes('isEnabled: unavailable == nil'), 'same shared three presets, the note names the player in use');
   assert(rows.includes('(coordinator.player as? MPVMetalViewController)?.setSessionAudioPreset(preset)'),
     'activation resolves current controller rather than a captured retired engine');
+  assert(rows.includes('rows.append(contentsOf: savedAudioPresetRows)'), 'explicit saved choices in both live sound menus');
+  const savedRows = declaration(source, 'private var savedAudioPresetRows:');
+  for (const marker of ['SavedPlayerAudioPreset.choices(', 'playbackSessionID == session', 'playbackMutationTarget == viewer',
+      'pendingAdvance == nil', 'supersededAdvance == nil', '!hasUncommittedIssuedMedia', '!switchingEpisode',
+      'hasStartedPlaying', 'current.activeLoadToken', 'assetSanityAttempt.isAccepted(owner: load)',
+      'coordinator.player as? MPVMetalViewController', 'choice.perform()',
+      path.includes('SourcesTV') ? '!leftPlayback' : '!playbackExited']) {
+    assert(savedRows.includes(marker), 'sound menu must recheck ' + marker);
+  }
+  if (path.includes('SourcesTV')) assert(savedRows.includes('audio.preset.local.'), 'saved actions have stable TV focus identities');
+  else assert(savedRows.includes('!googleCast.state.owned'), 'no hidden local recall during Cast');
   const menu = declaration(source, path.includes('SourcesTV') ? 'private var optionRows: [OptionRow]' : 'private func rows(for p: Panel)');
   const start = menu.indexOf('case .audioSettings:');
   const end = menu.indexOf(path.includes('SourcesTV') ? 'case .subtitles:' : 'case .quality:', start);
@@ -122,7 +149,17 @@ for (const path of paths.slice(2, 4)) {
     assert(rows.includes('accessibilityID: "audio.preset.\\(preset.rawValue)"'), 'stable per-preset TV focus identity');
   }
 }
+const saved = read(paths[6]);
+for (const marker of ['sessionAudioPresetUnavailableReason(for:', 'setSessionAudioPreset(', 'nativeNavigationTargetIsCurrent(',
+    'stillOwnsCurrentContext(core:', 'engine.activeLoadToken == load', 'controller() === engine', 'DeviceAudioPresetSlot.key(']) {
+  assert(saved.includes(marker), 'saved presets require ' + marker);
+}
+for (const marker of ['setVolume(', 'setMuted(', 'setAudioDelay(', 'setAudioOutputMode(', 'command(', 'setAudioTrack(', '.graph', 'DiagnosticsLog']) {
+  assert(!saved.includes(marker), 'a saved choice cannot directly call ' + marker);
+}
+const slot = declaration(read(paths[5]), '@MainActor enum DeviceAudioPresetSlot');
 const fixture = `import Foundation
+${slot}
 @MainActor final class MPVPlaybackProfileOption {
     static var allowsSnapshot = true
     static var restoreStatus: Int32 = 0
@@ -141,6 +178,7 @@ const fixture = `import Foundation
 @MainActor final class AudioPresetControllerFixture {
     var mpv: OpaquePointer? = OpaquePointer(bitPattern: 1)
     var startMuted = false
+    var activeLoadToken: Int? = 1
     var loaded = true
     var spdif: String? = ""
     private(set) var sessionAudioPreset = PlayerSessionAudioPresetState()
@@ -170,8 +208,23 @@ preset_phase="compile"
 nice -n 15 xcrun swiftc -j 1 -num-threads 1 -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
   -module-cache-path "$preset_receipt/module-cache" \
   -parse-as-library "$preset_root/app/SourcesShared/PlayerSessionAudioPreset.swift" \
+  "$preset_root/app/SourcesShared/SavedPlayerAudioPreset.swift" \
   "$preset_receipt/ActualSessionAudioAdapter.swift" "$preset_root/app/Tests/PlayerSessionAudioPresetTests.swift" \
   -o "$preset_receipt/checks" 2>&1 | tee "$preset_receipt/compile.log"
 preset_phase="checks"
-nice -n 15 "$preset_receipt/checks" 2>&1 | tee "$preset_receipt/checks.log"
+nice -n 15 "$preset_receipt/checks" "$preset_recipes" 2>&1 | tee "$preset_receipt/checks.log"
+# The app targets compile the shared file on every Apple platform; Lite builds it with the embedded server off.
+preset_phase="platform-typecheck"
+preset_typecheck() {
+  local sdk=$1 target=$2
+  shift 2
+  nice -n 15 xcrun --sdk "$sdk" swiftc -typecheck -parse-as-library -swift-version 6 -strict-concurrency=complete \
+    -warnings-as-errors -module-cache-path "$preset_receipt/module-cache" -target "$target" "$@" \
+    "$preset_root/app/SourcesShared/PlayerSessionAudioPreset.swift"
+  printf 'type-checked: %s %s\n' "$target" "$*"
+}
+preset_typecheck appletvos arm64-apple-tvos18.0 2>&1 | tee -a "$preset_receipt/typecheck.log"
+preset_typecheck appletvos arm64-apple-tvos18.0 -D VORTX_NO_EMBEDDED_SERVER 2>&1 | tee -a "$preset_receipt/typecheck.log"
+preset_typecheck iphoneos arm64-apple-ios16.0 2>&1 | tee -a "$preset_receipt/typecheck.log"
+preset_typecheck macosx arm64-apple-macos14.0 2>&1 | tee -a "$preset_receipt/typecheck.log"
 preset_phase="complete"

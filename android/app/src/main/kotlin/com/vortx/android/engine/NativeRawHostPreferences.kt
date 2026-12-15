@@ -232,6 +232,12 @@ internal object NativeRawHostPreferences {
         if (peopleAt(path)) return patchPeople(raw, before, after)
         val previous = JSONObject("{\"v\":" + OHJson.utf8(before) + "}").get("v")
         val next = JSONObject("{\"v\":" + OHJson.utf8(after) + "}").get("v")
+        // The account reader can project -0.0 as 0 while org.json retains -0 in a
+        // collections array. Equivalent views of an unchanged import can only keep
+        // the complete original register. A remote winner was handled above.
+        if (path.size == 5 && path[0] == "document" && path[1] == "profiles" && path[3] == "fields" &&
+            path[4].startsWith(IMPORT_PREFIX) && previous is JSONObject && next is JSONObject &&
+            projectionEqual(previous, next) && projectionEqual(jsonValue(raw), previous)) return raw.copyOf()
         if (next == JSONObject.NULL && previous is JSONObject && path.size == 6 && path[0] == "document" &&
             path[1] == "profiles" && path[3] == "fields" && path[5] == "value" && raw.firstOrNull() == '{'.code.toByte() &&
             NativeHostPreferences.explicitRecordTombstone(path[4], previous)) {

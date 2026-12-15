@@ -379,6 +379,26 @@ class DebridKeys private constructor(
             }
         }
 
+    /** Burn before issuance. The authenticated vault owns the only production persistence path. */
+    internal fun reserveSubmission(service: DebridService, expected: DebridCredentialSnapshot,
+                                   profile: String?, release: String): Boolean = synchronized(CREDENTIAL_STATE_LOCK) {
+        val owner = expected.owner ?: return@synchronized false
+        if (expected.key.isBlank() || credentialSnapshot(service) != expected) return@synchronized false
+        if (nativeMode) {
+            val account = owner.nativeAccount() ?: return@synchronized false
+            return@synchronized profile != null &&
+                NativeProviderAccess.reserveSubmission(account, service.id, expected.revision, profile, release)
+        }
+        // The injected JVM store has no native session. Use its same lock and proof lifetime.
+        val slot = "provider.submissions." + com.vortx.android.integrations.ProviderSubmissionReceipt.digest(owner.scope.storageSuffix)
+        val before = store.snapshot(slot)
+        if (before.availability != DebridStorageAvailability.AVAILABLE) return@synchronized false
+        val after = com.vortx.android.integrations.ProviderSubmissionReceipt.reserve(before.values[slot],
+            System.currentTimeMillis(), expected.revision.toString(), owner.scope.storageSuffix,
+            profile ?: owner.scope.storageSuffix, service.id, release) ?: return@synchronized false
+        store.write(mapOf(slot to after)) && store.snapshot(slot).values[slot] == after
+    }
+
     /** Current revision after observing any account-owner transition. */
     internal fun currentCredentialRevision(): Long = synchronized(CREDENTIAL_STATE_LOCK) {
         if (nativeMode) return@synchronized NativeProviderAccess.read(emptySet())?.revision ?: -1
@@ -445,11 +465,23 @@ class DebridKeys private constructor(
     /// must use this result rather than claiming that a mutation was saved. The instance monitor stays outside
     /// the process migration lock, matching every other two-lock path, and neither lock spans suspension.
     @Synchronized
-    fun setKey(service: DebridService, value: String): Boolean = setKeyLocked(service, value, null)
+    fun setKey(service: DebridService, value: String): Boolean = forgettingTorBoxWaits(service, value) {
+        setKeyLocked(service, value, null)
+    }
 
     @Synchronized
     internal fun setKey(service: DebridService, value: String, expected: DebridOwnerToken): Boolean =
-        setKeyLocked(service, value, expected)
+        forgettingTorBoxWaits(service, value) { setKeyLocked(service, value, expected) }
+
+    /** Another TorBox key is another TorBox account: its waits and their final words no longer apply. */
+    private inline fun forgettingTorBoxWaits(service: DebridService, value: String, write: () -> Boolean): Boolean {
+        val previous = if (service == DebridService.TOR_BOX) key(service) else null
+        val written = write()
+        if (written && service == DebridService.TOR_BOX && previous != value.trim()) {
+            TorBoxUsenetWaitBoard.shared.clearAll()
+        }
+        return written
+    }
 
     private fun setKeyLocked(service: DebridService, value: String, expected: DebridOwnerToken?): Boolean {
         if (nativeMode) {
@@ -574,6 +606,22 @@ class DebridKeys private constructor(
         service: DebridService,
         owner: DebridOwnerToken,
     ): Boolean = key(service, owner).isNotEmpty()
+
+    /** Read all configured service names from a single current vault observation. Null is unknown,
+     *  distinct from a healthy account with no configured services. Never expose a key to the UI. */
+    internal fun torrentServices(owner: DebridOwnerToken): Pair<Long, List<DebridService>>? {
+        // A signed-out owner has no authenticated credential revision and cannot claim Play.
+        val account = owner.nativeAccount() ?: return null
+        if (!isCurrent(owner)) return null
+        if (!nativeMode) {
+            val revision = currentCredentialRevision()
+            val services = configuredServices(owner)
+            return (revision to services).takeIf { revision >= 0 && isCurrent(owner) && currentCredentialRevision() == revision }
+        }
+        val read = NativeProviderAccess.read(DebridService.entries.map { it.id }.toSet(), account) ?: return null
+        if (read.owner != account || read.revision < 0 || !isCurrent(owner)) return null
+        return read.revision to DebridService.entries.filter { !read.values[it.id].isNullOrEmpty() }
+    }
 
     internal fun configuredServices(owner: DebridOwnerToken): List<DebridService> {
         if (!isCurrent(owner)) return emptyList()
@@ -1008,6 +1056,9 @@ class DebridKeys private constructor(
             } else if (observedCredentialOwner != owner) {
                 observedCredentialOwner = owner
                 advanceCredentialRevisionLocked()
+                // No TorBox wait outlives the account that began it. Forgetting is enough under this lock: each wait's
+                // own look is fenced by account and ends it.
+                TorBoxUsenetWaitBoard.shared.forgetAll()
             }
         }
 

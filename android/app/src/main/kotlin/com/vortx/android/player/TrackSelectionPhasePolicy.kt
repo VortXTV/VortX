@@ -1,5 +1,8 @@
 package com.vortx.android.player
 
+/** Attach a reason to its intended row only. The player can still be confirming a different choice. */
+internal data class TrackChoice(val id: Int, val reason: Int)
+
 /**
  * Per-loaded-engine admission for the initial automatic track choices.
  *
@@ -17,6 +20,10 @@ internal data class TrackSelectionPhases(
     val subtitle: DefaultTrackPhase = DefaultTrackPhase.WAITING_FOR_INVENTORY,
     val addonAttempted: Boolean = false,
     val poolAttempted: Boolean = false,
+    val audioChoice: TrackChoice? = null,
+    val subtitleChoice: TrackChoice? = null,
+    val audioMatch: Boolean? = null,
+    val automaticAddon: Boolean = false,
 ) {
     fun automaticDefaults(
         hasSelectableAudio: Boolean,
@@ -33,7 +40,16 @@ internal data class TrackSelectionPhases(
 
     fun holdAudio(): TrackSelectionPhases = copy(audio = DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION)
 
-    fun holdSubtitle(): TrackSelectionPhases = copy(subtitle = DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION)
+    fun holdSubtitle(): TrackSelectionPhases = copy(subtitle = DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION,
+        automaticAddon = false, subtitleChoice = null)
+
+    /** Only a confirmed audio-language change may reopen automatic subtitles. Never reopen manual Off. */
+    fun followAudio(matches: Boolean?): TrackSelectionPhases {
+        if (matches == null || matches == audioMatch ||
+            (subtitle == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION && !automaticAddon)) return this
+        return copy(audioMatch = matches, subtitle = DefaultTrackPhase.WAITING_FOR_INVENTORY,
+            addonAttempted = false, poolAttempted = false, automaticAddon = false, subtitleChoice = null)
+    }
 
     /**
      * The automatic add-on fallback may proceed after audio's default is settled.  It must not replace a
@@ -66,7 +82,7 @@ internal data class TrackSelectionPhases(
     fun recordAddonAttempt(): TrackSelectionPhases = copy(addonAttempted = true)
 
     /** An automatic add-on was selected to fulfil the profile preference, so preserve it like a user pick. */
-    fun recordAddonSelection(): TrackSelectionPhases = holdSubtitle().recordAddonAttempt()
+    fun recordAddonSelection(): TrackSelectionPhases = holdSubtitle().copy(addonAttempted = true, automaticAddon = true)
 }
 
 internal enum class DefaultTrackPhase {

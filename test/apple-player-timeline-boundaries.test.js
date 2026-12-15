@@ -106,8 +106,9 @@ test("toolbar and editor do not expose repeated opaque button or editor-section 
     assert(source.includes("action: @escaping () -> Void) -> PlayerControlButton"));
     const toolbar = source.slice(source.indexOf("private struct PlayerTransportToolbar:"),
         source.indexOf("private struct PlayerLiveIndicator:"));
-    // Ten fixed and optional controls plus the dark-shipped Watch Party slot (d44b3ce61), all nominal.
-    assert.equal((toolbar.match(/: PlayerControlButton/g) || []).length, 11);
+    // Ten fixed and optional controls plus separate Watch Party and active chat slots.
+    assert.equal((toolbar.match(/: PlayerControlButton/g) || []).length, 12);
+    assert(toolbar.includes("let partyChat: PlayerControlButton?"), "Only an active chat gets a sidebar toggle");
     assert(toolbar.includes("let watchParty: PlayerControlButton?"), "Watch Party stays an optional nominal control");
     const editor = source.slice(source.indexOf("private struct PlayerSkipEditorLayout:"),
         source.indexOf("private struct PlayerBottomBarLayout:"));
@@ -185,7 +186,8 @@ test("pinch owns its multi-touch cycle without also delivering a tap", () => {
         assert(interaction.includes(contract), "retained actual touch ownership: " + contract);
     }
     const ownership = section("private struct PlayerVideoTouchPolicy<", "\n}\n");
-    assert(ownership.includes("expectedCycle == cycle, !multiTouchOwned, !tapDelivered"));
+    // Neither a completed hold nor a swipe may also toggle the controls.
+    assert(ownership.includes("expectedCycle == cycle, !multiTouchOwned, !holdOwned, !swipeOwned, !tapDelivered"));
     assert(ownership.includes("expectedCycle == cycle, multiTouchOwned, !pinchDelivered"));
     const enabled = source.slice(source.indexOf("private var touchPinchEnabled:"),
         source.indexOf("private func applyVideoSize("));

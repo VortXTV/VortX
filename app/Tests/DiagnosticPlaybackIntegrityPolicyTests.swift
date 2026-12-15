@@ -25,6 +25,8 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
         testMismatchRecoveryDeliversOriginalResume()
         testAcceptedDurationSideEffectOwnership()
         testIssuedPendingEpisodeReentryOwnership()
+        testAutomaticPickQualityFloor()
+        testQualityFloorHopWiring()
         print("DiagnosticPlaybackIntegrityPolicyTests: \(passed)/\(passed) passed")
     }
 
@@ -867,5 +869,185 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
             ),
             "a terminal pending episode is not restored"
         )
+    }
+
+    /// An automatic binge pick whose decoded picture falls below the chosen
+    /// resolution floor is rejected at its first frame. The incident file claimed 1080p and decoded 640x480.
+    private static func testAutomaticPickQualityFloor() {
+        typealias P = EpisodicAssetSanityPolicy
+        let incident = evidence(claimedResolutionRank: 1080, actualWidth: 640, actualHeight: 480,
+                                framesPerSecond: 23.976, durationSeconds: 1414, audioTrackCount: 2)
+        var late = EpisodicAssetSanityAttempt<Int>()
+        late.begin(owner: 8)
+        let unknown = evidence(claimedResolutionRank: 0, actualWidth: 0, actualHeight: 0)
+        expect(late.evaluate(owner: 8, evidence: unknown, awaitingPicture: true) == .waiting,
+               "an unlabelled automatic pick with a floor waits for its decoded dimensions")
+        expect(late.evaluate(owner: 7, evidence: incident, awaitingPicture: true) == .stale,
+               "a previous load cannot settle the incoming frame")
+        expect(late.evaluate(owner: 8, evidence: incident, awaitingPicture: true) == .accepted,
+               "the first known size reaches the quality gate exactly once")
+        late.begin(owner: 9)
+        expect(late.evaluate(owner: 9, evidence: unknown, awaitingPicture: true) == .waiting
+               && late.acceptIncompleteEvidence(owner: 9) == .accepted,
+               "a genuinely unknown size still times out on the current load")
+        expect(P.verdict(for: incident) == .accept, "fixture: the preview check alone accepts the incident file")
+        expect(P.qualityVerdict(evidence: incident, floor: 1080, automatic: true) == .reject,
+               "an automatic pick decoding 640x480 under a 1080 floor is rejected")
+        expect(P.qualityVerdict(evidence: incident, floor: 1080, automatic: false) == .accept,
+               "a manual pick is exempt")
+        expect(P.qualityVerdict(evidence: incident, floor: nil, automatic: true) == .accept
+               && P.qualityVerdict(evidence: incident, floor: 0, automatic: true) == .accept,
+               "no floor, no check")
+        for (width, height) in [(1440, 1080), (1920, 800), (1916, 796)] {
+            expect(P.qualityVerdict(evidence: evidence(actualWidth: width, actualHeight: height), floor: 1080,
+                                    automatic: true) == .accept,
+                   "\(width)x\(height) passes a 1080 floor (scope, 4:3 and slight crops count by their full rung)")
+        }
+        // Decoded class = max(class by width, class by height). Width buckets: 3200 and wider is 2160, 1800 and
+        // wider is 1080, 1200 and wider is 720. There is no 1440 width bucket, so an ultrawide 1080p frame
+        // stays 1080 and only a real 1440-line picture reaches 1440.
+        for (width, height, expected) in [
+            (1920, 800, 1080), (1916, 796, 1080), (1440, 1080, 1080), (2560, 1080, 1080), (3440, 1080, 2160),
+            (3840, 1600, 2160), (3840, 2160, 2160), (2560, 1440, 1440), (1920, 1080, 1080),
+            (1280, 534, 720), (1276, 534, 720), (1280, 720, 720), (1024, 576, 576), (854, 480, 480), (640, 480, 480)
+        ] {
+            expect(P.decodedResolutionClass(width: width, height: height) == expected,
+                   "decoded class of \(width)x\(height) is \(expected)")
+        }
+        for explicitPick in [false, true] {
+            for resume in [false, true] {
+                for inPlayerAdvance in [false, true] {
+                    expect(P.gatesDecodedQuality(explicitPick: explicitPick, resume: resume,
+                                                 inPlayerAdvance: inPlayerAdvance)
+                           == (!explicitPick && !resume && inPlayerAdvance),
+                           "only an automatic pick for an episode reached in the player meets the decoded floor")
+                }
+            }
+        }
+        expect(P.decodedFloor(width: 2560, height: 1080) == 1080,
+               "an ultrawide 1080p episode records a 1080 floor, never 1440")
+        let ultrawideFloor = P.decodedFloor(width: 2560, height: 1080)
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 1920, actualHeight: 1080), floor: ultrawideFloor,
+                                automatic: true) == .accept
+               && P.qualityVerdict(evidence: evidence(actualWidth: 2560, actualHeight: 1080), floor: 1080,
+                                   automatic: true) == .accept,
+               "after an ultrawide 1080p episode, the same release's 1920x1080 and 2560x1080 files both pass")
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 2560, actualHeight: 1080), floor: 1440,
+                                automatic: true) == .reject,
+               "an ultrawide 1080p frame does not reach a real 1440 floor")
+        for (width, height) in [(1280, 720), (1276, 534), (720, 576), (854, 480), (640, 360)] {
+            expect(P.qualityVerdict(evidence: evidence(actualWidth: width, actualHeight: height), floor: 1080,
+                                    automatic: true) == .reject,
+                   "\(width)x\(height) is below a 1080 floor")
+        }
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 1920, actualHeight: 1080), floor: 4000, automatic: true) == .reject
+               && P.qualityVerdict(evidence: evidence(actualWidth: 3840, actualHeight: 1600), floor: 4000, automatic: true) == .accept,
+               "a 4K floor requires 2160-line equivalent video")
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 854, actualHeight: 480), floor: 720, automatic: true) == .reject,
+               "a 720 floor rejects a 480 file")
+        expect(P.decodedFloor(width: 1440, height: 1080) == 1080
+            && P.decodedFloor(width: 1916, height: 796) == 1080
+            && P.decodedFloor(width: 1276, height: 534) == 720
+            && P.decodedFloor(width: 640, height: 480) == 480
+            && P.decodedFloor(width: 0, height: 1080) == nil,
+            "the outgoing frame sets a crop-tolerant floor only with known dimensions")
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 3840, actualHeight: 1600), floor: 2160,
+                               automatic: true, minimumHeight: 2160) == .reject
+               && P.qualityVerdict(evidence: evidence(actualWidth: 3840, actualHeight: 1600), floor: 2160,
+                                   automatic: true, minimumHeight: 1600) == .accept
+               && P.qualityVerdict(evidence: evidence(actualWidth: 0, actualHeight: 0), floor: 2160,
+                                   automatic: true, minimumHeight: 1600) == .reject
+               && P.qualityVerdict(evidence: evidence(actualWidth: 1920, actualHeight: 720), floor: 2160,
+                                   automatic: false, minimumHeight: 1600) == .accept,
+               "the same width class cannot hide a drop from a displayed height of 2160")
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 0, actualHeight: 0), floor: 1080, automatic: true) == .accept,
+               "unknown dimensions fail open")
+        expect(P.qualityVerdict(evidence: evidence(isLive: true, actualWidth: 640, actualHeight: 480), floor: 1080, automatic: true) == .accept
+               && P.qualityVerdict(evidence: evidence(isTrailer: true, actualWidth: 640, actualHeight: 480), floor: 1080, automatic: true) == .accept,
+               "live and trailers are exempt")
+        for (rung, step) in [(4000, 4), (2160, 4), (1440, 3), (1080, 3), (720, 2), (576, 1), (540, 1), (480, 1), (360, 0), (0, 0)] {
+            expect(P.qualityStep(rung) == step, "the floor ladder: \(rung) is rung \(step)")
+        }
+        expect(P.recovery(explicitPick: false, continueWatching: false, hasAlternative: true,
+                          originalResumeSeconds: 0) == .hop(originalResumeSeconds: 0),
+               "the rejection reuses the existing recovery hop for an automatic pick with an alternative")
+        expect(P.recovery(explicitPick: false, continueWatching: false, hasAlternative: false,
+                          originalResumeSeconds: 0) == .showMismatch,
+               "with no alternative the recovery requests a manual choice")
+    }
+
+    /// The quality floor runs at the one accepted-frame transition on both Apple players, hops at most once
+    /// per advance or manual pick, and never commits a rejected episode.
+    private static func testQualityFloorHopWiring() {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        for path in ["app/Sources/PlayerScreen.swift", "app/SourcesTV/TVPlayerView.swift"] {
+            let source = try! String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+            let gate = source.components(separatedBy: "private func hopIfBelowQualityFloor").last!
+                .components(separatedBy: "\n    private func ").first!
+            expect(source.contains("private func hopIfBelowQualityFloor"), "\(path): the quality floor gate exists")
+            expect(gate.contains("EpisodicAssetSanityPolicy.qualityVerdict(")
+                   && gate.contains("automatic: decodedQualityGateApplies"),
+                   "\(path): only binge picks are checked; a manual pick, a resume and a fresh start are exempt")
+            expect(source.contains("EpisodicAssetSanityPolicy.gatesDecodedQuality(\n            explicitPick: currentPickWasExplicit, resume: currentPlaybackIsResume,\n            inPlayerAdvance: currentEpisodeIsInPlayerAdvance\n        )"),
+                   "\(path): the gate scope is the shared policy over the pick, the resume and the in-player advance")
+            expect(source.contains("@State private var currentEpisodeIsInPlayerAdvance = false")
+                   && source.components(separatedBy: "currentEpisodeIsInPlayerAdvance = false").count - 1 == 1,
+                   "\(path): a player starts outside the binge, and once it advances in place it stays there")
+            let settleScope = source.components(separatedBy: "private func settleAssetSanityIfPossible").last!
+                .components(separatedBy: "private func recheckParkedAssetAfterTelemetry").first!
+            expect(settleScope.contains("awaitingPicture: decodedQualityGateApplies\n"),
+                   "\(path): only a gated pick waits for the decoded picture before it commits")
+            expect(gate.contains("let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil")
+                   && gate.contains("qualityFloorHopUsed = true"),
+                   "\(path): at most one quality hop per advance")
+            expect(gate.contains("EpisodicAssetSanityPolicy.recovery(") && gate.contains("hasAlternative: hasAlternative")
+                   && gate.contains("allowBeyondFailureBudget: true"),
+                   "\(path): the rejection goes through the existing recovery hop")
+            expect(gate.contains("assetSanityAttempt.invalidate()") && gate.contains("presentTerminalLoadFailure()")
+                   && gate.contains("pendingAdvance?.terminal = true") && gate.contains("playbackDeadlineClock.isPaused"),
+                   "\(path): refused or exhausted quality recovery cannot commit a known downgrade")
+            expect(source.contains("let decoded = EpisodicAssetSanityPolicy.decodedFloor(")
+                   && source.contains("decodedResolution: decoded"),
+                   "\(path): the accepted decoder sets the next episode's baseline")
+            expect(!gate.contains("VXProbeRedaction") || gate.contains("VXProbeRedaction.identityToken"),
+                   "\(path): diagnostics carry no raw identity")
+            let settle = source.components(separatedBy: "private func settleAssetSanityIfPossible").last!
+                .components(separatedBy: "private func recheckParkedAssetAfterTelemetry").first!
+            expect(settle.contains("if outcome == .accepted, hopIfBelowQualityFloor(loadToken: loadToken, metadata: metadata) {"),
+                   "\(path): the gate runs once, at the accepted transition of the full first-frame validation")
+            let grace = source.components(separatedBy: "private func acceptIncompleteAssetSanityIfCurrent").last!
+                .components(separatedBy: "private func settleAssetSanityIfPossible").first!
+            expect(grace.contains("if latest == .accepted || outcome == .accepted,\n               hopIfBelowQualityFloor(loadToken: loadToken, metadata: nil) {"),
+                   "\(path): the bounded grace acceptance runs the same gate before committing")
+            expect(grace.range(of: "hopIfBelowQualityFloor")!.lowerBound < grace.range(of: "if pendingAdvance != nil {")!.lowerBound,
+                   "\(path): the gate runs before a parked advance can commit")
+            expect(source.contains("qualityFloorHopUsed = false"), "\(path): an advance or a manual pick earns a fresh quality hop")
+        }
+        let player = try! String(contentsOf: root.appendingPathComponent("app/Sources/PlayerScreen.swift"), encoding: .utf8)
+        let playerReset = player.components(separatedBy: "private func resetRuntimeForIssuedSourceSwitch").last!
+            .components(separatedBy: "\n    private func ").first!
+        expect(playerReset.contains("if userInitiated {\n            qualityFloorHopUsed = false"),
+               "iOS/macOS: only an advance or a manual pick resets the quality hop, never the hop itself")
+        let tv = try! String(contentsOf: root.appendingPathComponent("app/SourcesTV/TVPlayerView.swift"), encoding: .utf8)
+        let tvSourceReset = tv.components(separatedBy: "private func resetRuntimeForIssuedSourceSwitch").last!
+            .components(separatedBy: "\n    private func ").first!
+        let tvEpisodeReset = tv.components(separatedBy: "private func resetRuntimeForIssuedEpisode").last!
+            .components(separatedBy: "\n    private func ").first!
+        expect(tvSourceReset.contains("if userInitiated {\n            qualityFloorHopUsed = false")
+               && tvEpisodeReset.contains("qualityFloorHopUsed = false"),
+               "tvOS: an advance or a manual pick resets the quality hop, never the hop itself")
+        // LC-2: only an episode the player itself advanced to is a binge pick. Watch Now, Random Episode and
+        // Up Next on Home start a fresh player; an audio restart or a retry of the same episode keeps its scope.
+        let playerAdvance = player.components(separatedBy: "private func goToEpisode(").last!
+            .components(separatedBy: "\n    private func ").first!
+        expect(playerAdvance.contains("let advancesEpisode = videoId != curMeta?.videoId")
+               && playerAdvance.contains("if issued, advancesEpisode { currentEpisodeIsInPlayerAdvance = true }"),
+               "iOS/macOS: an issued in-place switch to another episode puts the player in the binge")
+        let tvAdvance = tv.components(separatedBy: "private func play(episode v: CoreVideo").last!
+            .components(separatedBy: "/// FIRST-FRAME COMMIT").first!
+        expect(tvAdvance.contains("let advancesEpisode = v.id != m.videoId")
+               && tvAdvance.components(separatedBy: "pendingAdvance?.issued = true\n").count - 1 == 2
+               && tvAdvance.components(separatedBy: "if advancesEpisode { currentEpisodeIsInPlayerAdvance = true }").count - 1 == 2,
+               "tvOS: both the prepared and the cold issue put the player in the binge")
     }
 }

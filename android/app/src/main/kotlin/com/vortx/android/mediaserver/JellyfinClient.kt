@@ -1,49 +1,51 @@
 package com.vortx.android.mediaserver
 
-import com.vortx.android.integrations.IntegrationsHttp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.UUID
 
 /// Jellyfin AUTH (Quick Connect + username/password) plus the Jellyfin-FAMILY resolver ([JellyfinProvider]).
-/// Kotlin port of the Jellyfin halves of `app/SourcesShared/MediaServerAuth.swift` +
-/// `MediaServerProvider.swift`. Jellyfin AND Emby share this REST surface (same `/Items` query,
-/// `AnyProviderIdEquals`, `/Videos/{id}/stream?static=true`, `X-Emby-Token` auth), so ONE provider serves
-/// both: [MediaServerCoordinator] builds it for `.jellyfin` and `.emby` alike and reads [MediaServerKind]
-/// from the config. Emby's DIFFERENT bit (the `X-Emby-Authorization` sign-in header) lives in [EmbyClient].
-///
+/// The resolver shares the Items surface but applies the linked product's authentication policy.
 /// The password entered for the username/password path is used only for the one AuthenticateByName exchange
 /// and never stored; only the returned access token is persisted (Keychain).
-object JellyfinClient {
-
-    const val APP_VERSION = "1"
+internal class JellyfinClient(private val http: MediaServerHttp = MediaServerHttp()) {
+    companion object {
+        const val APP_VERSION = "1"
+    }
 
     /// The pre-auth `MediaBrowser` header the QuickConnect / AuthenticateByName endpoints require to
     /// identify the client (no token: this is BEFORE sign-in). Mirrors the Apple `embyAuthHeader`.
-    fun clientAuthHeader(deviceId: String): String =
-        "MediaBrowser Client=\"VortX\", Device=\"VortX\", DeviceId=\"$deviceId\", Version=\"$APP_VERSION\""
+    fun clientAuthHeader(deviceId: String): String {
+        require(validServerField(deviceId)) { "Invalid server device." }
+        return "MediaBrowser Client=\"VortX\", Device=\"VortX\", DeviceId=\"$deviceId\", Version=\"$APP_VERSION\""
+    }
 
     // MARK: - Quick Connect
 
-    /// Is Quick Connect enabled on this server? Fail-soft: any error / non-2xx returns false so the flow
-    /// falls back to username + password.
+    /// Disabled/unsupported Quick Connect can use the password fallback. Disclose actual refusals.
     suspend fun quickConnectEnabled(base: String, deviceId: String): Boolean {
         val root = MediaServerResolve.normalizedBase(base) ?: return false
-        val resp = IntegrationsHttp.request(
+        val resp = http.request(
             method = "GET",
             urlString = "$root/QuickConnect/Enabled",
             headers = mapOf("Authorization" to clientAuthHeader(deviceId), "Accept" to "application/json"),
         )
-        if (!resp.isSuccess) return false
-        return resp.body.trim().equals("true", ignoreCase = true)
+        if (resp.status == 404 || resp.status == 405) return false
+        if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach the server.")
+        if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
+        return resp.body.trim().toBooleanStrictOrNull() ?: throw MediaServerAuthException.Decode
     }
 
     /// Initiate Quick Connect: returns the secret (polled by [awaitQuickConnect]) and the 6-digit code the
     /// user enters in their Jellyfin app/web.
     suspend fun initiateQuickConnect(base: String, deviceId: String): QuickConnectInit {
         val root = MediaServerResolve.normalizedBase(base) ?: throw MediaServerAuthException.BadUrl
-        val resp = IntegrationsHttp.request(
+        val resp = http.request(
             method = "POST",
             urlString = "$root/QuickConnect/Initiate",
             headers = mapOf("Authorization" to clientAuthHeader(deviceId), "Accept" to "application/json"),
@@ -51,9 +53,11 @@ object JellyfinClient {
         if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach the server.")
         if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
         val json = runCatching { JSONObject(resp.body) }.getOrNull() ?: throw MediaServerAuthException.Decode
-        val secret = json.optString("Secret")
-        val code = json.optString("Code")
-        if (secret.isEmpty()) throw MediaServerAuthException.Decode
+        val secret = json.opt("Secret") as? String ?: throw MediaServerAuthException.Decode
+        val code = json.opt("Code") as? String ?: throw MediaServerAuthException.Decode
+        if (secret.isBlank() || code.length !in 4..12 || code.any { it !in '0'..'9' } || secret in code ||
+            json.has("DeviceId") && json.opt("DeviceId") != deviceId)
+            throw MediaServerAuthException.Decode
         return QuickConnectInit(secret = secret, code = code)
     }
 
@@ -63,29 +67,48 @@ object JellyfinClient {
         base: String,
         secret: String,
         deviceId: String,
+        code: String,
         interval: Int = 3,
         expiresIn: Int = 300,
+        current: () -> Boolean = { true },
+        onPending: () -> Unit = {},
     ): MediaServerAuthResult {
         val root = MediaServerResolve.normalizedBase(base) ?: throw MediaServerAuthException.BadUrl
         val header = clientAuthHeader(deviceId)
-        val deadline = nowSeconds() + expiresIn
-        while (nowSeconds() < deadline) {
-            delay(maxOf(interval, 1) * 1000L)
-            val resp = IntegrationsHttp.request(
-                method = "GET",
-                urlString = "$root/QuickConnect/Connect?secret=${enc(secret)}",
-                headers = mapOf("Authorization" to header, "Accept" to "application/json"),
-            )
-            if (resp.isSuccess) {
-                val authed = runCatching { JSONObject(resp.body).optBoolean("Authenticated", false) }.getOrDefault(false)
-                if (authed) return authenticateWithQuickConnect(root, secret, deviceId)
-            }
+        suspend fun requireCurrent() {
+            currentCoroutineContext().ensureActive()
+            if (!current()) throw CancellationException("Sign-in retired")
         }
-        throw MediaServerAuthException.TimedOut
+        return withTimeoutOrNull(expiresIn * 1000L) {
+            requireCurrent()
+            while (true) {
+                delay(maxOf(interval, 1) * 1000L)
+                requireCurrent()
+                val resp = http.request(
+                    method = "GET",
+                    urlString = "$root/QuickConnect/Connect?secret=${enc(secret)}",
+                    headers = mapOf("Authorization" to header, "Accept" to "application/json"),
+                )
+                requireCurrent()
+                if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach the server.")
+                if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
+                val poll = runCatching { JSONObject(resp.body) }.getOrNull() ?: throw MediaServerAuthException.Decode
+                // Bind both pending and approved states to the exact displayed request.
+                if (poll.opt("Secret") != secret || poll.opt("Code") != code || poll.opt("DeviceId") != deviceId)
+                    throw MediaServerAuthException.Decode
+                val approved = poll.opt("Authenticated") as? Boolean ?: throw MediaServerAuthException.Decode
+                if (approved) break
+                onPending()
+            }
+            requireCurrent()
+            val result = authenticateWithQuickConnect(root, secret, deviceId)
+            requireCurrent()
+            result
+        } ?: throw MediaServerAuthException.TimedOut
     }
 
     private suspend fun authenticateWithQuickConnect(root: String, secret: String, deviceId: String): MediaServerAuthResult {
-        val resp = IntegrationsHttp.request(
+        val resp = http.request(
             method = "POST",
             urlString = "$root/Users/AuthenticateWithQuickConnect",
             headers = mapOf(
@@ -97,7 +120,7 @@ object JellyfinClient {
         )
         if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach the server.")
         if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
-        return authResult(resp.body, root)
+        return authResult(resp.body, root, deviceId)
     }
 
     // MARK: - Username / password (Jellyfin fallback AND Emby primary)
@@ -113,7 +136,7 @@ object JellyfinClient {
         deviceId: String,
     ): MediaServerAuthResult {
         val root = MediaServerResolve.normalizedBase(base) ?: throw MediaServerAuthException.BadUrl
-        val resp = IntegrationsHttp.request(
+        val resp = http.request(
             method = "POST",
             urlString = "$root/Users/AuthenticateByName",
             headers = mapOf(
@@ -125,7 +148,7 @@ object JellyfinClient {
         )
         if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach the server.")
         if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
-        return authResult(resp.body, root)
+        return authResult(resp.body, root, deviceId.takeIf { headerField == "Authorization" })
     }
 
     suspend fun authByPassword(base: String, username: String, password: String, deviceId: String): MediaServerAuthResult =
@@ -133,17 +156,21 @@ object JellyfinClient {
 
     // MARK: - Response mapping
 
-    private suspend fun authResult(body: String, base: String): MediaServerAuthResult {
+    private suspend fun authResult(body: String, base: String, device: String?): MediaServerAuthResult {
         val json = runCatching { JSONObject(body) }.getOrNull() ?: throw MediaServerAuthException.Decode
-        val token = json.optString("AccessToken")
-        if (token.isEmpty()) throw MediaServerAuthException.Decode
-        val userId = json.optJSONObject("User")?.optString("Id").orEmpty()
+        val token = (json.opt("AccessToken") as? String)?.takeIf(::validServerField)
+            ?: throw MediaServerAuthException.Decode
+        val user = json.optJSONObject("User") ?: throw MediaServerAuthException.Decode
+        val userId = (user.opt("Id") as? String)?.takeIf { it.isNotBlank() }
+            ?: throw MediaServerAuthException.Decode
+        if (device != null && deviceExcluded(user, device)) throw MediaServerAuthException.DeviceDenied
         val info = publicServerInfo(base)
         return MediaServerAuthResult(
             accessToken = token,
             userId = userId,
             serverId = json.optString("ServerId").takeIf { it.isNotEmpty() } ?: info?.first,
-            serverName = info?.second,
+            serverName = info?.second?.takeUnless { it.contains(token) },
+            authenticatedBase = base,
         )
     }
 
@@ -151,7 +178,7 @@ object JellyfinClient {
     /// `publicServerInfo`.
     suspend fun publicServerInfo(base: String): Pair<String?, String?>? {
         val root = MediaServerResolve.normalizedBase(base) ?: return null
-        val resp = IntegrationsHttp.request(
+        val resp = http.request(
             method = "GET",
             urlString = "$root/System/Info/Public",
             headers = mapOf("Accept" to "application/json"),
@@ -161,7 +188,6 @@ object JellyfinClient {
         return json.optString("Id").takeIf { it.isNotEmpty() } to json.optString("ServerName").takeIf { it.isNotEmpty() }
     }
 
-    private fun nowSeconds(): Long = System.currentTimeMillis() / 1000L
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 }
 
@@ -172,148 +198,179 @@ object JellyfinClient {
 /// AnyProviderIdEquals=imdb.{tt}`. IMPORTANT: `AnyProviderIdEquals` has a known reliability bug where it can
 /// return the WHOLE library, so we ALWAYS re-filter client-side on `ProviderIds.Imdb == tt` and never trust
 /// the server filter alone. Series resolve the SERIES by its id, then query its episodes and pick the SxEy
-/// child. Stream URL: `GET /Videos/{itemId}/stream?static=true&mediaSourceId=&container=&api_key=` (the
-/// original file, no transcode).
-class JellyfinProvider(private val config: MediaServerConfig) : MediaServerProvider {
+/// child. Jellyfin playback credentials belong exclusively to the local static-file reader.
+internal class JellyfinProvider(private val config: MediaServerConfig,
+                                private val http: MediaServerHttp = MediaServerHttp(),
+                                private val decoder: (JellyfinDecoder.Input) -> Boolean = JellyfinDecoder::supported) : MediaServerProvider {
 
     override val kind: MediaServerKind = config.kind
-    private val base: String = MediaServerResolve.normalizedBase(config.baseUrl) ?: config.baseUrl.trimEnd('/')
+    private val base: String = MediaServerResolve.normalizedBase(config.baseUrl).orEmpty()
     private val apiKey: String = config.apiKey
     private val userId: String = config.userId.trim()
     private val serverId: UUID = config.id
     private val serverName: String = config.displayName
+    // These capabilities and the item validator are opt-in fields on Jellyfin's item DTO.
+    private val fileFields = "ProviderIds,Path,MediaSources,MediaStreams" +
+        if (kind == MediaServerKind.JELLYFIN) ",Etag,PlayAccess,CanDownload" else ""
 
-    override suspend fun findByImdb(providerId: String, season: Int?, episode: Int?): MediaServerHit? {
-        val q = providerQuery(providerId) ?: return null
-        if (season == null || episode == null) {
-            val items = queryItems(
-                "Recursive" to "true",
-                "IncludeItemTypes" to "Movie,Episode",
-                "Fields" to "ProviderIds,Path,MediaSources",
-                "AnyProviderIdEquals" to q.equals,
-                "Limit" to "50",
-            )
-            val match = items.firstOrNull(q.verify) ?: return null
-            return hit(match)
-        }
-        val seriesItems = queryItems(
+    override suspend fun editionsByImdb(providerId: String, season: Int?, episode: Int?,
+        onMiss: suspend () -> List<MediaServerHit>): List<MediaServerHit> {
+        val q = providerQuery(providerId) ?: return onMiss()
+        val series = season != null && episode != null
+        val matches = queryItems(
             "Recursive" to "true",
-            "IncludeItemTypes" to "Series",
-            "Fields" to "ProviderIds",
+            "IncludeItemTypes" to if (series) "Series" else "Movie",
+            "Fields" to if (series) "ProviderIds" else fileFields,
             "AnyProviderIdEquals" to q.equals,
             "Limit" to "50",
-        )
-        val series = seriesItems.firstOrNull(q.verify) ?: return null
-        return episode(series.id, season, episode)
+        ).filter { q.matches(it, allowAbsent = false) }
+        if (matches.isEmpty()) return onMiss()
+        val exact = matches.singleOrNull()?.takeIf {
+            it.progressIds?.hasProgressProvider(providerId) == true
+        }
+        if (season == null || episode == null) return editions(matches.filter {
+            it.type == null || it.type.equals("Movie", true)
+        }).map { if (exact?.type == "Movie") it.copy(progressTitle = providerId) else it }
+        val show = matches.singleOrNull { it.type.equals("Series", true) } ?: return emptyList()
+        return episode(show.id, season, episode, providerId.takeIf { exact === show })
     }
 
-    override suspend fun findByTitle(title: String, year: Int?, season: Int?, episode: Int?): MediaServerHit? {
+    override suspend fun editionsByTitle(title: String, year: Int?, season: Int?, episode: Int?,
+        requestedId: String?): List<MediaServerHit> {
         val term = title.trim()
-        if (term.isEmpty()) return null
-        if (season == null || episode == null) {
-            val params = mutableListOf(
-                "Recursive" to "true",
-                "IncludeItemTypes" to "Movie",
-                "Fields" to "ProviderIds,Path,MediaSources",
-                "SearchTerm" to term,
-                "Limit" to "20",
-            )
-            if (year != null) params += "Years" to year.toString()
-            val items = queryItems(*params.toTypedArray())
-            val match = items.firstOrNull() ?: return null // SearchTerm is server-ranked; take the top
-            return hit(match)
-        }
+        if (term.isEmpty()) return emptyList()
+        val series = season != null && episode != null
+        val type = if (series) "Series" else "Movie"
         val params = mutableListOf(
             "Recursive" to "true",
-            "IncludeItemTypes" to "Series",
-            "Fields" to "ProviderIds",
+            "IncludeItemTypes" to type,
+            "Fields" to if (series) "ProviderIds" else fileFields,
             "SearchTerm" to term,
             "Limit" to "20",
         )
         if (year != null) params += "Years" to year.toString()
-        val seriesItems = queryItems(*params.toTypedArray())
-        val series = seriesItems.firstOrNull() ?: return null
-        return episode(series.id, season, episode)
+        val expected = requestedId?.let(::providerQuery)
+        val match = queryItems(*params.toTypedArray()).singleOrNull {
+            expected?.matches(it, allowAbsent = true) != false &&
+                it.name?.trim().equals(term, true) && it.type.equals(type, true) && (year == null || it.year == year)
+        } ?: return emptyList()
+        return if (season == null || episode == null) editions(listOf(match))
+            else episode(match.id, season, episode)
     }
 
-    private suspend fun episode(seriesId: String, season: Int, episode: Int): MediaServerHit? {
+    private suspend fun episode(seriesId: String, season: Int, episode: Int, progressTitle: String? = null): List<MediaServerHit> {
         val items = queryItems(
             "ParentId" to seriesId,
             "Recursive" to "true",
             "IncludeItemTypes" to "Episode",
-            "Fields" to "ProviderIds,Path,MediaSources",
+            "Fields" to fileFields,
             "Limit" to "1000",
-        )
-        val best = items
-            .mapNotNull { item ->
-                val s = MediaServerResolve.episodeMatchScore(item.parentIndex, item.index, season, episode)
-                if (s > 0) item to s else null
-            }
-            .maxByOrNull { it.second }?.first ?: return null
-        return hit(best)
+        ).filter { it.type.equals("Episode", true) }
+        val scores = items.groupBy { MediaServerResolve.episodeMatchScore(it.parentIndex, it.index, season, episode) }
+        val selected = scores[2] ?: listOfNotNull(scores[1]?.singleOrNull())
+        val exact = selected.singleOrNull()?.takeIf {
+            it.progressSeries == seriesId && it.parentIndex == season && it.index == episode
+        }
+        val hits = editions(selected)
+        if (progressTitle == null || exact == null) return hits
+        return hits.map { it.copy(progressTitle = progressTitle, progressSeries = seriesId,
+            progressSeason = season, progressEpisode = episode) }
     }
 
-    // MARK: Hit assembly
+    private fun editions(items: List<Item>): List<MediaServerHit> {
+        val uniqueItems = items.groupBy { it.id }.values.mapNotNull { it.singleOrNull() }
+        val hits = uniqueItems.flatMap { item ->
+            item.mediaSources.groupBy { it.serverId("Id") }.values.mapNotNull { versions ->
+                versions.singleOrNull()?.let { hit(item, it) }
+            }
+        }
+        return orderedEditions(hits, items.size > 1)
+    }
 
-    private fun hit(item: Item): MediaServerHit? {
-        val source = item.mediaSources.firstOrNull()
-        val container = source?.container
-        val resolution = source?.videoHeight
-        val url = streamUrl(item.id, source?.id, container) ?: return null
-        val coarseType = if (item.type.equals("episode", ignoreCase = true)) "episode" else "movie"
-        val fileName = source?.path?.substringAfterLast('/')?.takeIf { it.isNotEmpty() }
+    private fun hit(item: Item, source: JSONObject): MediaServerHit? {
+        val id = (source.opt("Id") as? String)?.takeIf { it == source.serverId("Id") } ?: return null
+        if (!source.singleServerPart() ||
+            (!source.isNull("SupportsDirectPlay") && source.opt("SupportsDirectPlay") != true) ||
+            (!source.isNull("RequiresOpening") && source.opt("RequiresOpening") != false)) return null
+        val container = (source.opt("Container") as? String).serverText(apiKey)
+        val url = streamUrl(item.id, id, container) ?: return null
+        val streams = source.optJSONArray("MediaStreams")
+        val video = (0 until (streams?.length() ?: 0)).mapNotNull { streams?.optJSONObject(it) }
+            .singleOrNull { it.optString("Type").equals("Video", true) && it.opt("IsExternal") != true }
+        val width = video?.serverDimension("Width")
+        val height = video?.serverDimension("Height")
+        val range = (video?.opt("VideoRangeType") as? String).serverText(apiKey)
+            ?: (video?.opt("VideoRange") as? String).serverText(apiKey)
+        val ticks = source.serverAmount("RunTimeTicks")?.takeIf { it > 0L }
         return MediaServerHit(
             kind = kind,
             itemId = item.id,
-            name = item.name ?: item.id,
-            type = coarseType,
+            name = item.name.serverText(apiKey) ?: "Server file",
+            type = if (item.type.equals("episode", true)) "episode" else "movie",
             container = container,
-            resolution = resolution,
+            resolution = serverResolution(width, height),
             streamUrl = url,
             serverId = serverId,
-            serverName = serverName,
-            sizeBytes = source?.size,
-            fileName = fileName,
+            serverName = serverName.serverText(apiKey) ?: "My Server",
+            sizeBytes = source.serverAmount("Size"),
+            fileName = serverFileLabel(source.opt("Path") as? String).serverText(apiKey),
+            mediaSourceId = id,
+            editionId = id,
+            partId = id,
+            mediaSourceCount = item.sourceCount,
+            editionLabel = (source.opt("Name") as? String).serverText(apiKey),
+            hasAlternateCuts = id != item.id,
+            width = width,
+            height = height,
+            videoRange = range,
+            videoProfile = (video?.opt("Profile") as? String).serverText(apiKey),
+            bitrate = source.serverAmount("Bitrate"),
+            durationMs = ticks?.div(10_000L)?.takeIf { it > 0L },
+            durationTicks = ticks,
+            canDownload = if (!source.isNull("CanDownload") && source.opt("CanDownload") != true)
+                false else item.canDownload,
+            itemVersion = item.etag,
+            decoderMatch = kind == MediaServerKind.JELLYFIN && item.canPlay && item.etag != null &&
+                item.sourceCount in 1..32 && item.mediaSources.count { (it.opt("Id") as? String).equals(id, ignoreCase = true) } == 1 &&
+                source.serverAmount("Size") != null && ticks != null && JellyfinDecoder.input(source)?.let(decoder) == true,
         )
     }
 
-    private fun streamUrl(itemId: String, mediaSourceId: String?, container: String?): String? {
-        if (base.isEmpty()) return null
+    internal fun streamUrl(itemId: String, mediaSourceId: String?, container: String?): String? {
+        if (base.isEmpty() || itemId == "." || itemId == "..") return null
         val params = buildString {
             append("static=true")
             if (!mediaSourceId.isNullOrEmpty()) append("&mediaSourceId=").append(enc(mediaSourceId))
             if (!container.isNullOrEmpty()) append("&container=").append(enc(container))
-            append("&api_key=").append(enc(apiKey))
+            if (kind == MediaServerKind.EMBY) append("&api_key=").append(enc(apiKey))
         }
-        return "$base/Videos/$itemId/stream?$params"
+        return "$base/Videos/${enc(itemId)}/stream?$params"
     }
 
     // MARK: HTTP + parsing
 
     private suspend fun queryItems(vararg extra: Pair<String, String>): List<Item> {
+        if (base.isEmpty() || kind == MediaServerKind.JELLYFIN && userId.isBlank())
+            throw MediaServerProviderException.AuthFailed
         val params = extra.toMutableList()
         if (userId.isNotEmpty()) params += "UserId" to userId
         params += "EnableTotalRecordCount" to "false"
         val query = params.joinToString("&") { "${enc(it.first)}=${enc(it.second)}" }
-        val resp = IntegrationsHttp.request(
+        val resp = http.request(
             method = "GET",
             urlString = "$base/Items?$query",
             headers = authHeaders(),
         )
-        if (resp.status == 401 || resp.status == 403) throw MediaServerProviderException.AuthFailed
-        if (!resp.isSuccess) return emptyList()
-        val root = runCatching { JSONObject(resp.body) }.getOrNull() ?: return emptyList()
-        val arr = root.optJSONArray("Items") ?: return emptyList()
-        return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::parseItem) }
+        requireServerAccess(resp.status)
+        if (!resp.isSuccess) throw MediaServerProviderException.ProviderError("Server lookup failed.")
+        val arr = runCatching { JSONObject(resp.body).getJSONArray("Items") }.getOrNull()
+            ?: throw MediaServerProviderException.ProviderError("Invalid server response.")
+        val strict = kind == MediaServerKind.JELLYFIN &&
+            runCatching { com.vortx.android.engine.OHJson.Obj(resp.body.toByteArray()) }.isSuccess
+        return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parseItem(it, strict) } }
     }
 
-    private fun authHeaders(): Map<String, String> = mapOf(
-        // Jellyfin's documented API-key scheme; only Token is required, the rest is advisory metadata.
-        "Authorization" to "MediaBrowser Token=\"$apiKey\", Client=\"VortX\", Device=\"VortX\", Version=\"${JellyfinClient.APP_VERSION}\"",
-        // Legacy fallback header for older servers that don't parse the scheme (harmless on modern ones).
-        "X-Emby-Token" to apiKey,
-        "Accept" to "application/json",
-    )
+    private fun authHeaders(): Map<String, String> = config.accessHeaders()
 
     private data class Item(
         val id: String,
@@ -322,69 +379,55 @@ class JellyfinProvider(private val config: MediaServerConfig) : MediaServerProvi
         val parentIndex: Int?,
         val index: Int?,
         val providerIds: Map<String, String>,
-        val mediaSources: List<Source>,
+        val year: Int?,
+        val sourceCount: Int,
+        val mediaSources: List<JSONObject>,
+        val canDownload: Boolean?,
+        val canPlay: Boolean,
+        val etag: String?,
+        val progressIds: JSONObject?,
+        val progressSeries: String?,
     )
 
-    private data class Source(
-        val id: String?,
-        val container: String?,
-        val path: String?,
-        val size: Long?,
-        val videoHeight: Int?,
-    )
-
-    private fun parseItem(o: JSONObject): Item? {
-        val id = o.optString("Id").takeIf { it.isNotEmpty() } ?: return null
+    private fun parseItem(o: JSONObject, strict: Boolean): Item? {
+        val id = (o.opt("Id") as? String)?.takeIf { it == o.serverId("Id") } ?: return null
         val providerIds = o.optJSONObject("ProviderIds")?.let { p ->
             p.keys().asSequence().associateWith { p.optString(it) }
         } ?: emptyMap()
-        val sources = o.optJSONArray("MediaSources")?.let { arr ->
-            (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parseSource) }
-        } ?: emptyList()
+        val sources = o.optJSONArray("MediaSources")
+        val direct = o.singleServerPart() && (o.isNull("PlayAccess") || o.opt("PlayAccess") == "Full") &&
+            (o.isNull("SupportsDirectPlay") || o.opt("SupportsDirectPlay") == true)
         return Item(
             id = id,
-            name = o.optString("Name").takeIf { it.isNotEmpty() },
-            type = o.optString("Type").takeIf { it.isNotEmpty() },
-            parentIndex = o.optIntOrNull("ParentIndexNumber"),
-            index = o.optIntOrNull("IndexNumber"),
+            name = o.opt("Name") as? String,
+            type = o.opt("Type") as? String,
+            parentIndex = o.serverIndex("ParentIndexNumber"),
+            progressIds = if (strict) o.optJSONObject("ProviderIds") else null,
+            progressSeries = if (strict) o.opt("SeriesId") as? String else null,
+            index = o.serverIndex("IndexNumber"),
             providerIds = providerIds,
-            mediaSources = sources,
+            year = o.serverIndex("ProductionYear"),
+            sourceCount = sources?.length() ?: 0,
+            mediaSources = if (direct && sources != null)
+                (0 until sources.length()).mapNotNull { sources.optJSONObject(it) } else emptyList(),
+            canDownload = o.opt("CanDownload") as? Boolean,
+            canPlay = o.opt("PlayAccess") == "Full" && (!o.has("MediaSourceCount") ||
+                o.opt("MediaSourceCount") == sources?.length()),
+            etag = if (kind == MediaServerKind.JELLYFIN) (o.opt("Etag") as? String)?.takeIf { it.isNotBlank() } else null,
         )
     }
 
-    private fun parseSource(o: JSONObject): Source {
-        val height = o.optJSONArray("MediaStreams")?.let { streams ->
-            (0 until streams.length())
-                .mapNotNull { streams.optJSONObject(it) }
-                .firstOrNull { it.optString("Type").equals("Video", ignoreCase = true) }
-                ?.optIntOrNull("Height")
+    private fun providerQuery(id: String): ProviderQuery? =
+        MediaServerResolve.parseImdb(id)?.let { ProviderQuery("imdb", it) }
+            ?: MediaServerResolve.parseTmdb(id)?.let { ProviderQuery("tmdb", it) }
+
+    private class ProviderQuery(val key: String, val expected: String) {
+        val equals = "$key.$expected"
+        fun matches(item: Item, allowAbsent: Boolean): Boolean {
+            val values = item.providerIds.filterKeys { it.equals(key, ignoreCase = true) }.values
+            return if (values.isEmpty()) allowAbsent else values.all { it == expected }
         }
-        return Source(
-            id = o.optString("Id").takeIf { it.isNotEmpty() },
-            container = o.optString("Container").takeIf { it.isNotEmpty() },
-            path = o.optString("Path").takeIf { it.isNotEmpty() },
-            size = o.optLongOrNull("Size"),
-            videoHeight = height,
-        )
     }
-
-    private fun providerId(item: Item, key: String): String? =
-        item.providerIds.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
-
-    /// Parse a VortX detail id into the Jellyfin `AnyProviderIdEquals` value + a client-side verifier (the
-    /// server filter has a known whole-library bug). Supports imdb (`tt...`) and tmdb (`tmdb:123`).
-    private fun providerQuery(id: String): ProviderQuery? {
-        val s = id.trim()
-        if (s.startsWith("tt")) return ProviderQuery("imdb.$s") { providerId(it, "imdb") == s }
-        if (s.startsWith("tmdb:")) {
-            val n = s.removePrefix("tmdb:")
-            if (n.isEmpty()) return null
-            return ProviderQuery("tmdb.$n") { providerId(it, "tmdb") == n }
-        }
-        return null
-    }
-
-    private inner class ProviderQuery(val equals: String, val verify: (Item) -> Boolean)
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 }

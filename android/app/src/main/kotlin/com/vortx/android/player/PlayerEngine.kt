@@ -5,8 +5,13 @@ import androidx.compose.ui.Modifier
 import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleTimingState
 import com.vortx.android.player.subtitles.TimedCue
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+
+/** A checked in-player choice. Its opaque scope cannot be reused on a new output or title. */
+@ConsistentCopyVisibility
+data class PlaybackOverride internal constructor(val enabled: Boolean, internal val scope: Any)
 
 /// The engine-agnostic seam the Compose chrome drives. Both players (libmpv and ExoPlayer) implement
 /// this, so [PlayerChrome] and [PlayerScreen] talk to ONE interface and never branch on which engine is
@@ -34,6 +39,27 @@ interface PlayerEngine {
     /** Bind ONCE before any load. A retired original owner requires a NEW engine, never rebinding. */
     fun bindPlaybackOwner(original: PlaybackOwnerToken): Boolean = false
 
+    /** Whether [load] would open [playable]'s prepared final URL. Only libmpv does; Media3 opens the add-on link. */
+    fun opensFinalTransport(playable: com.vortx.android.model.Playable): Boolean = false
+
+    /**
+     * The next episode's prefetch handoff ([BingePrefetchConfig]): whether this engine can open the prepared next
+     * episode ahead of the advance. Off for an engine that cannot; the player screen's arm gate reads it.
+     */
+    val supportsNextEpisodePrefetch: Boolean get() = false
+
+    /** Opens [next] ahead of the advance, once per playing file. The caller already applied the arm gate. */
+    fun armNextEpisodePrefetch(next: com.vortx.android.model.Playable): Boolean = false
+
+    /** A non-advance end of the arm (sleep at the end, exit, error, an advance to anything else). */
+    fun disarmNextEpisodePrefetch(reason: String) {}
+
+    /**
+     * True when this engine armed or started exactly [next]'s open, so the accepted advance keeps this engine and
+     * loads [next] here, adopting the open, instead of building a new engine with a cold open.
+     */
+    fun adoptsNextEpisodePrefetch(next: com.vortx.android.model.Playable): Boolean = false
+
     /** True only when this engine can shift subtitle presentation time while playback is live. */
     val subtitleDelayAvailable: Boolean get() = false
 
@@ -54,6 +80,9 @@ interface PlayerEngine {
 
     /** True only when this engine can shift audio presentation time while playback is live. */
     val audioDelayAvailable: Boolean get() = false
+
+    /** Currently configured output only. Ignore earlier device events and do not infer a receiver format. */
+    suspend fun readAudioOutput(routeChangedAtMs: Long, mediaDeviceId: Int?): AudioOutputReading? = null
 
     /** True only when this engine can force a live audio output policy. */
     val audioOutputModeAvailable: Boolean get() = false
@@ -217,6 +246,9 @@ interface PlayerEngine {
     /** The timing key of a subtitle track the app mounted in this load, or null for a track of the file itself. */
     fun mountedSubtitleKey(trackId: Int): String? = null
 
+    /** Only a sidecar provably bound to this load may be considered for receiver handoff. */
+    fun castSubtitleKey(trackId: Int): String? = mountedSubtitleKey(trackId)
+
     /// Mount and select the exact additional external subtitle file. Re-selecting a mounted file
     /// must not depend on inventory growth or its order. Subtitle timing is a separate command.
     fun addExternalSubtitle(url: String)
@@ -242,6 +274,12 @@ interface PlayerEngine {
     /// `SubtitleView` style). Both concrete engines override; the default is a no-op for any future engine
     /// that renders no subtitles. Mirrors Apple `applySubtitleStyle`.
     fun applySubtitleStyle() {}
+
+    fun captionOverride(): PlaybackOverride? = null
+    fun toggleCaptionOverride(shown: PlaybackOverride): Boolean = false
+    fun volumeBoost(): PlaybackOverride? = null
+    fun toggleVolumeBoost(shown: PlaybackOverride): Boolean = false
+    fun invalidateVolumeBoost() {}
 
     /// Re-read the persisted [LoudnessNormalizationSetting] and apply it to the live engine. The
     /// libmpv implementation refreshes its `af` property and re-runs the existing session-audio
@@ -280,6 +318,14 @@ interface PlayerEngine {
     /// A label -> value list of live playback stats (resolution, codecs, bitrate, hwdec) for a stats
     /// overlay. Both engines override with what their API exposes. Mirrors Apple `playbackStats`.
     fun playbackStats(): List<Pair<String, String>> = emptyList()
+
+    /// The decoded picture size (width to height) for the binge quality check, null until known. The default
+    /// reads the "Resolution" stats row; an engine with a cheaper read overrides it.
+    fun decodedVideoSize(): Pair<Int, Int>? = BingeQualityAdmission.decodedSize(playbackStats())
+
+    /// Where [decodedVideoSize] may be read. Null reads on the caller's thread (ExoPlayer's formats are
+    /// main-looper state); an engine whose reads are thread-safe names a background dispatcher.
+    val decodedSizeDispatcher: CoroutineDispatcher? get() = null
 
     /// The live source's frame rate + pixel size for the Match-Frame-Rate display switch ([AfrController]),
     /// or null when the engine has not decoded enough to know its own rate yet. Both concrete engines
@@ -353,6 +399,18 @@ data class PlayerTrack(
     /// deliberately omits (`TrackSelector.swift` notes it "carries no channel counts to break ties on").
     /// mpv `demux-channel-count` / ExoPlayer `Format.channelCount`.
     val channels: Int = 0,
+    val disposition: TrackDisposition = TrackDisposition(),
+    /** A supported audio stream of this input. A sidecar or unknown origin supplies no evidence. */
+    val fileAudio: Boolean = false,
+)
+
+/** True only for roles explicitly reported by the engine. Selection is a separate, mutable fact. */
+data class TrackDisposition(
+    val described: Boolean = false,
+    val hearingImpaired: Boolean = false,
+    val sdh: Boolean = false,
+    val commentary: Boolean = false,
+    val containerDefault: Boolean = false,
 )
 
 /// A single chapter marker from the container, for the chrome's chapter picker. `startMs` is the chapter

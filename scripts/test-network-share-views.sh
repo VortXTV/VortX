@@ -13,6 +13,8 @@ trap 'rm -rf "$dir"' EXIT
   printf '%s\n' 'enum VortxNativeHostPreferences {'
   sed -n '/^    static let forYouPrefix = /,/^    }$/p' app/SourcesShared/VortxNativeHostPreferences.swift
   printf '%s\n' '}'
+  # Supply only the unrelated curation types named by ForYouViewStubs.swift.
+  printf '%s\n' 'struct ForYouInterests {}' 'struct SmartCollection {}' 'struct CurationNativeEdit {}' 'struct VortxNativeHostFieldEdit {}'
 } > "$dir/support.swift"
 shared=(
   "$dir/support.swift" app/Tests/ForYouViewStubs.swift app/Tests/NetworkShareViewStubs.swift
@@ -25,7 +27,9 @@ check() {
   xcrun --sdk "$sdk" swiftc -typecheck -swift-version 5 -target "$target" "$@"
   printf 'type-checked: %s\n' "$target"
 }
-check appletvsimulator arm64-apple-tvos18.0-simulator "${shared[@]}" app/SourcesTV/TVNetworkSharesView.swift
+check appletvsimulator arm64-apple-tvos18.0-simulator "${shared[@]}" -D NEXTCLOUD_TV_SHARE_VIEWS \
+  app/SourcesShared/QRCodeImage.swift app/SourcesTV/NextcloudTVSession.swift app/SourcesTV/NextcloudTVWire.swift \
+  app/SourcesTV/NextcloudTVView.swift app/SourcesTV/TVNetworkSharesView.swift
 check iphonesimulator arm64-apple-ios16.0-simulator "${shared[@]}" app/SourcesiOS/iOSNetworkSharesView.swift
 check macosx arm64-apple-macos14.0 "${shared[@]}" app/SourcesiOS/iOSNetworkSharesView.swift
 echo "network share views: type-checked on tvOS, iOS and macOS"

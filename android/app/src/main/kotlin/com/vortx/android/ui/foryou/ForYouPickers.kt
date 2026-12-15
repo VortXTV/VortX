@@ -26,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -37,7 +38,6 @@ import com.vortx.android.foryou.ForYouExtra
 import com.vortx.android.foryou.ForYouGenre
 import com.vortx.android.foryou.ForYouInterests
 import com.vortx.android.foryou.ForYouPerson
-import com.vortx.android.foryou.ForYouRowsModel
 import com.vortx.android.foryou.ForYouStore
 import com.vortx.android.foryou.ForYouText
 import com.vortx.android.foryou.SmartCollection
@@ -162,14 +162,14 @@ fun ForYouPeoplePicker(people: List<ForYouPerson>, onChange: (List<ForYouPerson>
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SmartCollectionEditor(
+internal fun SmartCollectionEditor(
     opening: ForYouEditSession,
     existing: SmartCollection?,
-    watched: Set<String>,
+    collections: SmartCollectionsScreenState,
     chip: ForYouChip,
     edge: Dp,
     onFinish: () -> Unit,
-    preview: @Composable (items: List<MetaItem>, loading: Boolean) -> Unit,
+    preview: @Composable (items: List<MetaItem>) -> Unit,
 ) {
     val context = LocalContext.current
     val text = remember(context) { ForYouText(context) }
@@ -178,22 +178,24 @@ fun SmartCollectionEditor(
     var name by remember(opening) { mutableStateOf(existing?.name.orEmpty()) }
     var rules by remember(opening) { mutableStateOf(existing?.rules ?: SmartCollectionRules()) }
     var home by remember(opening) { mutableStateOf(existing?.home ?: true) }
-    var items by remember(opening) { mutableStateOf<List<MetaItem>>(emptyList()) }
-    var loading by remember(opening) { mutableStateOf(true) }
+    val query = collections.query(rules)
+    val row = collections.row(rules)
+    var requested by remember(opening, query) { mutableStateOf(false) }
+    val previewPending = requested && row.status != SmartResult.READY
     var saving by remember(opening) { mutableStateOf(false) }
     var error by remember(opening) { mutableStateOf<String?>(null) }
     var deleteIntent by remember(opening) { mutableStateOf<PreparedForYouWrite?>(null) }
     val nameFirst = stringResource(R.string.smart_collections_name_first)
     val yearOrder = stringResource(R.string.smart_collections_year_order)
     val failed = stringResource(R.string.smart_collections_save_failed)
-    LaunchedEffect(opening, rules) {
-        loading = true
-        if (items.isNotEmpty()) delay(500) // debounce chip bursts; the first preview runs at once
-        items = ForYouRowsModel.titles(rules)
-        loading = false
+    LaunchedEffect(opening, query, requested) {
+        if (requested) {
+            collections.requestPreview(rules) { opening.isActive() && collections.query(rules) == query }
+            requested = false
+        }
     }
     fun persist(intent: PreparedForYouWrite) {
-        if (saving) return
+        if (saving || !collections.isCurrent() || !opening.isActive()) return
         saving = true; error = null
         scope.launch {
             val result = ForYouStore.shared(context).execute(intent)
@@ -203,7 +205,6 @@ fun SmartCollectionEditor(
             }
         }
     }
-    val shown = if (rules.hideWatched) items.filterNot { it.id in watched } else items
     Column(
         modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = edge, vertical = VortXTheme.spacing.xl),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
@@ -244,7 +245,8 @@ fun SmartCollectionEditor(
         }
         ChipGroup(stringResource(R.string.smart_collections_rating)) {
             listOf(null, 6.0, 7.0, 8.0).forEach { rating ->
-                chip(rating?.let { "%.0f+".format(it) } ?: any, rules.minRating == rating, { rules = rules.copy(minRating = rating) }, null)
+                val selected = java.util.Objects.equals(rules.minRating, rating)
+                chip(rating?.let { "%.0f+".format(it) } ?: any, selected, { rules = rules.copy(minRating = rating) }, null)
             }
         }
         ChipGroup(stringResource(R.string.smart_collections_type)) {
@@ -264,16 +266,29 @@ fun SmartCollectionEditor(
             chip(stringResource(R.string.smart_collections_show_on_home), home, { home = !home }, null)
         }
         Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-            Eyebrow(when {
-                loading -> stringResource(R.string.smart_collections_finding)
-                shown.isEmpty() -> stringResource(R.string.smart_collections_preview_none)
-                else -> stringResource(R.string.smart_collections_preview_count, shown.size)
-            })
-            preview(shown, loading)
+            Text(stringResource(R.string.smart_preview_pool),
+                style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+            when (row.status) {
+                SmartResult.INVALID -> Eyebrow(yearOrder)
+                SmartResult.HISTORY_UNAVAILABLE -> Eyebrow(stringResource(R.string.smart_preview_history))
+                SmartResult.UNREQUESTED, SmartResult.FAILED -> if (!requested) {
+                    if (row.status == SmartResult.FAILED) Eyebrow(stringResource(R.string.smart_preview_failed))
+                    chip(stringResource(R.string.smart_preview_action), false, {
+                        if (opening.isActive() && collections.isCurrent()) requested = true
+                    }, null)
+                } else Eyebrow(stringResource(R.string.smart_collections_finding))
+                SmartResult.LOADING -> Eyebrow(stringResource(R.string.smart_collections_finding))
+                SmartResult.READY -> {
+                    Eyebrow(if (row.items.isEmpty()) stringResource(R.string.smart_preview_empty)
+                        else pluralStringResource(R.plurals.smart_preview_count, row.items.size, row.items.size))
+                    preview(row.items)
+                }
+            }
         }
         error?.let { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) }
         Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-            chip(stringResource(R.string.for_you_save), true, {
+            // A save would close this editor and restart the pending lookup as a new saved row.
+            if (!previewPending) chip(stringResource(R.string.for_you_save), true, {
                 val trimmed = name.trim()
                 val from = rules.yearFrom; val to = rules.yearTo
                 when {

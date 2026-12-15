@@ -62,6 +62,105 @@ enum SubtitleStyle {
         ("100", "100%", 1.0), ("80", "80%", 0.80), ("60", "60%", 0.60), ("40", "40%", 0.40),
     ]
 
+    enum Position: String, Codable, CaseIterable {
+        case bottom, raised, top
+        var mpv: String { self == .top ? "0" : self == .raised ? "65" : "100" }
+
+        /// Use the picture rather than the host height when moving a cue above the lower third.
+        func inset(height: CGFloat, letterbox: CGFloat, normal: CGFloat) -> CGFloat {
+            let bar = min(max(0, letterbox), height / 2)
+            let picture = max(0, height - 2 * bar)
+            let edge = min(normal, picture * 0.18)
+            return bar + (self == .raised ? max(edge, picture * 0.35) : edge)
+        }
+    }
+
+    enum Edge: String, Codable, CaseIterable { case automatic, strong, off }
+    enum Opacity: Int, Codable, CaseIterable { case full = 100, medium = 80, low = 60 }
+    enum Fill: Int, Codable, CaseIterable { case automatic = 0, light = 25, half = 50, dark = 75, solid = 100 }
+
+    struct Adjustments: Codable, Equatable {
+        var position = Position.bottom
+        var bold = false
+        var edge = Edge.automatic
+        var opacity = Opacity.full
+        var fill = Fill.automatic
+    }
+
+    /// The original six preferences retain their existing keys and profile capture path.
+    struct Look: Codable, Equatable {
+        var font = defaultFont
+        var size = defaultSize
+        var scale = 1.0
+        var color = defaultColor
+        var brightness = defaultBrightness
+        var background = defaultBackground
+        var adjustments = Adjustments()
+
+        static func read(_ adjustments: Adjustments, defaults: UserDefaults = .standard) -> Self {
+            Self(font: defaults.string(forKey: Key.font) ?? defaultFont,
+                 size: defaults.string(forKey: Key.size) ?? defaultSize,
+                 scale: defaults.object(forKey: Key.sizeScale) as? Double ?? 1,
+                 color: defaults.string(forKey: Key.color) ?? defaultColor,
+                 brightness: defaults.string(forKey: Key.brightness) ?? defaultBrightness,
+                 background: defaults.string(forKey: Key.background) ?? defaultBackground,
+                 adjustments: adjustments)
+        }
+
+        func apply(to defaults: UserDefaults) {
+            defaults.set(font, forKey: Key.font)
+            defaults.set(size, forKey: Key.size)
+            defaults.set(safeScale(scale), forKey: Key.sizeScale)
+            defaults.set(color, forKey: Key.color)
+            defaults.set(brightness, forKey: Key.brightness)
+            defaults.set(background, forKey: Key.background)
+        }
+
+        var baseSize: Int { sizes.first { $0.id == size }?.fontSize ?? sizes[1].fontSize }
+        var points: Int { Int((Double(baseSize) * safeScale(scale)).rounded()) }
+        var rgb: String {
+            let hex = colors.first { $0.id == color }?.hex ?? colors[0].hex
+            let factor = brightnessLevels.first { $0.id == brightness }?.factor ?? 1
+            return dimmedHex(hex, factor: factor)
+        }
+        var textAlpha: Double { Double(adjustments.opacity.rawValue) / 100 }
+        var boxAlpha: Double {
+            guard background == "shaded" || background == "box" else { return 0 }
+            if adjustments.fill == .automatic { return background == "box" ? 1 : 0.5 }
+            return Double(adjustments.fill.rawValue) / 100
+        }
+        var edgeWidth: Int {
+            switch background == "outline" ? adjustments.edge : .automatic {
+            case .automatic: return font == "classic" ? 3 : 2
+            case .strong: return 5
+            case .off: return 0
+            }
+        }
+    }
+
+    /// The extra controls and two saved looks live on this device under the account-qualified
+    /// profile key. Older rosters have no record and keep their existing appearance.
+    struct Local: Codable, Equatable {
+        var adjustments = Adjustments()
+        var first: Look?
+        var second: Look?
+
+        static let prefix = "stremiox.profile.subtitleLooks.v1."
+        static func read(_ viewer: String?, defaults: UserDefaults = .standard) -> Self {
+            guard let viewer, let data = defaults.data(forKey: prefix + viewer),
+                  let record = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+            return record
+        }
+        func store(_ viewer: String, defaults: UserDefaults = .standard) {
+            guard let data = try? JSONEncoder().encode(self) else { return }
+            defaults.set(data, forKey: Self.prefix + viewer)
+        }
+    }
+
+    static func safeScale(_ raw: Double) -> Double {
+        raw.isFinite ? min(max(raw, sizeScaleRange.lowerBound), sizeScaleRange.upperBound) : 1
+    }
+
     private static func current(_ key: String, _ fallback: String) -> String {
         UserDefaults.standard.string(forKey: key) ?? fallback
     }
@@ -71,7 +170,7 @@ enum SubtitleStyle {
     /// The fine size multiplier (default 1.0), clamped to range.
     static var sizeScale: Double {
         let raw = UserDefaults.standard.object(forKey: Key.sizeScale) as? Double ?? 1.0
-        return min(max(raw, sizeScaleRange.lowerBound), sizeScaleRange.upperBound)
+        return safeScale(raw)
     }
 
     /// The named base size times the fine multiplier, the value handed to mpv's sub-font-size.
@@ -87,14 +186,8 @@ enum SubtitleStyle {
         (brightnessLevels.first { $0.id == brightnessId } ?? brightnessLevels[0]).factor
     }
 
-    /// The chosen preset colour AFTER the brightness multiplier, i.e. the exact `#RRGGBB` handed to every
-    /// renderer (mpv `sub-color`, the AVPlayer overlay label, and the AVPlayer-native `AVTextStyleRule`). This
-    /// is the ONE chokepoint the two engines share, so dimming applied here reaches both consistently. At 100%
-    /// this is the untouched preset hex, so existing viewers see no change.
-    static var colorHex: String {
-        let base = (colors.first { $0.id == current(Key.color, defaultColor) } ?? colors[0]).hex
-        return dimmedHex(base, factor: brightnessFactor)
-    }
+    /// The current preset after the brightness multiplier, using the same conversion as the sample and renderers.
+    static var colorHex: String { Look.read(Adjustments()).rgb }
 
     /// Multiply each RGB channel of a `#RRGGBB` hex by `factor`, lowering luminance while preserving hue.
     /// `factor` is clamped to 0...1 (so a bad level can neither brighten past the preset nor go negative); at
@@ -119,8 +212,8 @@ enum SubtitleStyle {
     /// Modern briefly named it). Bundled fonts load as libass memory fonts and cannot fail;
     /// CoreText then only serves per-glyph fallback, whose worst case is tofu, never absence.
     /// The Modern look comes from the thin-outline + shadow treatment, not the face.
-    static var mpvFontName: String {
-        if fontId == "modern" { return "Noto Sans" }
+    static func mpvFontName(for font: String) -> String {
+        if font == "modern" { return "Noto Sans" }
         return cjkFontBundled ? "Noto Sans CJK KR" : "Noto Sans"
     }
 
@@ -163,23 +256,35 @@ enum SubtitleStyle {
     /// `sub-font-size` stays at the fixed 55px base and the named preset + fine multiplier fold into
     /// `sub-scale`; for text subs the effective size (base × scale) is byte-for-byte the same value the
     /// old mapping produced, so nothing about text rendering changes.
-    static var mpvOptions: [(String, String)] {
-        let basePreset = (sizes.first { $0.id == current(Key.size, defaultSize) } ?? sizes[1]).fontSize
-        let scale = (Double(basePreset) / 55.0) * sizeScale
+    static var mpvOptions: [(String, String)] { mpvOptions(for: .read(Adjustments())) }
+
+    static func mpvOptions(for look: Look) -> [(String, String)] {
+        let scale = (Double(look.baseSize) / 55.0) * safeScale(look.scale)
+        let position = look.adjustments.position
+        func hex(_ rgb: String, alpha: Double) -> String {
+            String(format: "#%02X", Int((255 * alpha).rounded())) + rgb.dropFirst()
+        }
+        let color = look.textAlpha == 1 ? look.rgb : hex(look.rgb, alpha: look.textAlpha)
         var opts: [(String, String)] = [
-            ("sub-font", mpvFontName),
+            ("sub-font", mpvFontName(for: look.font)),
             ("sub-font-size", "55"),
             ("sub-scale", String(format: "%.3f", scale)),
-            ("sub-color", colorHex),
+            ("sub-color", color),
+            ("sub-bold", look.adjustments.bold ? "yes" : "no"),
+            ("sub-pos", position.mpv),
+            ("secondary-sub-pos", position == .top ? "100" : "0"),
             ("sub-border-color", "#000000"),
+            ("sub-border-size", String(look.edgeWidth)),
         ]
-        if fontId == "modern" {
-            // Thin outline plus a soft offset shadow carries the contrast instead of a heavy border.
-            opts.append(("sub-border-size", "2"))
-        } else {
-            opts.append(("sub-border-size", "3"))
+        for (key, value) in mpvBackgroundOptions(background: look.background, font: look.font) {
+            if key == "sub-back-color", look.boxAlpha > 0 {
+                opts.append((key, hex("#000000", alpha: look.boxAlpha)))
+            } else if key == "sub-shadow-offset", look.boxAlpha == 0, look.edgeWidth == 0 {
+                opts.append((key, "0"))
+            } else {
+                opts.append((key, value))
+            }
         }
-        opts.append(contentsOf: mpvBackgroundOptions(background: backgroundId, font: fontId))
         return opts
     }
 }

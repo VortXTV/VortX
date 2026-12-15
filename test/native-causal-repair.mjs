@@ -9,6 +9,108 @@ import { join } from 'node:path';
 
 const run = promisify(execFile);
 const hash = value => createHash('sha256').update(value).digest('hex');
+// VortXSyncManager members extracted into the harness, the upload worker (requestSyncSoon) among them.
+const managerMarkers = [
+  '    private func dirtySettingsKey(', '    private var dirtySettings:', '    private var nativeDurablePushPending:', '    private var hasPendingPush:',
+  '    private func currentSyncableDomain(', '    private func refreshSettingsShadow(', '    private func noteLocalSettingsChange(',
+  '    private func observeDefaultsChange(', '    func nativeMutationDidCommit(', '    private func drainNativeMutationPush(', '    private func drainLocalRosterPush(',
+  '    func withRemoteApplySuppressed(', '    nonisolated static func suppressHousekeeping(', '    func requestSyncSoon(',
+  '    private func nativeGlobalEdits(', '    private func nativeGlobalValue(', '    private func nativeDirtySettingsForExport(', '    private func nativeDirtySettingIsExported(', '    private func nativePreferenceStampIsAttributed(',
+  '    private static var nativePreferenceProjectionKeys:',
+  '    private func clearPushedDirtySettings(', '    func syncUp(', '    private func finishSyncUp(', '    private func recoverInitialBackupWinner(',
+  // The worker waits for this account's upload or receive already in flight instead of colliding with it.
+  '    private func activeSyncOperation(', '    private func awaitSyncCompletion(_ operationID: UUID) async {',
+  '    private func mergeLocalIntoDoc(',
+  '    private func pushDerivedDoc(', '    private struct DerivedSyncDoc {', '    private func ensureNativeCheckpoint(',
+  '    private func freezePlaylistAckCandidate(', '    private func acknowledgeNativePlaylistCloudReceipts(',
+  '    private func isCurrentOwner(_ owner: NativePlaylistReceiptOwner)',
+  '    private struct NativePreferenceContext {', '    private func nativePreferenceContext(', '    nonisolated private static func makeNativePreferenceContext(',
+  '    nonisolated private static func nativePreferenceValue(', '    nonisolated private static func nativePreferenceSnapshot(',
+  '    func finishNativePreferenceIntents(', '    private func pendingNativePreferenceReceipts(', '    private func acknowledgeNativePreferenceCloud(',
+  '    private func replayNativePreferenceIntents(', '    private func mergedNativeProviderState(', '    private func mirrorNativeProviderKeys(',
+  '    private func acknowledgeNativeProviders(', '    private func persistMergedNativeProviders('
+];
+if (process.argv[2] === '--check-markers') {
+  // Needs no SDK. The worker is extracted whole, so each manager method it calls must be extracted
+  // too, or be supplied by the receive fixture this harness builds on, with argument labels that
+  // match the call; and each manager property those methods read must be declared somewhere too.
+  const source = await readFile('app/SourcesShared/VortXSyncManager.swift', 'utf8');
+  const start = source.indexOf('\n    func requestSyncSoon(');
+  const end = source.indexOf('\n    }', start + 1);
+  assert(start >= 0 && end > start, 'the upload worker is extractable');
+  const worker = source.slice(start, end);
+  const managerMethod = name => new RegExp(`\\n    (?:[@\\w]+ )*func ${name}\\(`).test(source);
+  const called = new Set([...worker.matchAll(/(?<![\w.])(?:self\.)?(\w+)\(/g)].map(match => match[1]).filter(managerMethod));
+  const declares = text => [...text.matchAll(/func (\w+)\(/g)].map(match => match[1]);
+  const fixtures = await Promise.all(['app/Tests/AppleSyncReceivePublicationPeer.swift', 'app/Tests/NativeCausalRepairHarness.swift.in',
+    'test/apple-sync-receive-publication.mjs'].map(path => readFile(path, 'utf8')));
+  const supplied = new Set([...declares(managerMarkers.join('\n')), ...fixtures.flatMap(declares)]);
+  const missing = [...called].filter(name => !supplied.has(name));
+  assert.deepEqual(missing, [], `the upload worker calls manager methods the harness does not extract: ${missing.join(', ')}`);
+
+  // The text inside the parenthesis that opens at `open`, or null when it never closes.
+  const enclosed = (text, open) => {
+    for (let depth = 0, at = open; at < text.length; at++) {
+      if ('([{'.includes(text[at])) depth++;
+      else if (')]}'.includes(text[at]) && --depth === 0) return text.slice(open + 1, at);
+    }
+    return null;
+  };
+  // Split a list at its top-level commas. Parameter lists also nest generic arguments; call arguments
+  // do not, where < and > are comparisons.
+  const topLevel = (list, generics = false) => {
+    const [opening, closing] = generics ? ['([{<', ')]}>'] : ['([{', ')]}'];
+    const parts = []; let depth = 0; let from = 0;
+    for (let at = 0; at < list.length; at++) {
+      if (opening.includes(list[at])) depth++;
+      else if (closing.includes(list[at]) && list[at - 1] !== '-') depth--;
+      else if (list[at] === ',' && depth === 0) { parts.push(list.slice(from, at)); from = at + 1; }
+    }
+    return list.trim() ? [...parts, list.slice(from)] : [];
+  };
+  // Each `func name(` in text with its parameter labels ('_' is unlabeled) and whether each has a default.
+  // Text that does not parse as a parameter list, such as a quoted marker, is skipped.
+  const signatures = (text, name) => [...text.matchAll(new RegExp(`func ${name}\\(`, 'g'))].flatMap(match => {
+    const inner = enclosed(text, match.index + match[0].length - 1);
+    if (inner === null) return [];
+    const params = topLevel(inner, true);
+    const labels = params.map(param => param.match(/^\s*(\w+)(?:\s+\w+)?\s*:/)?.[1]);
+    return labels.every(Boolean) ? [labels.map((label, index) => ({ label, optional: params[index].includes('=') }))] : [];
+  });
+  // Extraction markers are declaration prefixes; read the declaration each one selects from production.
+  const markerDeclarations = [...managerMarkers, ...[...fixtures[2].matchAll(/'( {4}(?:[@\w]+ )*func \w+\([^']*)'/g)].map(match => match[1])]
+    .map(marker => source.indexOf(marker)).filter(at => at >= 0).map(at => source.slice(at, source.indexOf('{', at)));
+  const accepts = (params, labels) => {
+    let next = 0;
+    for (const param of params) {
+      if (next < labels.length && labels[next] === param.label) next++;
+      else if (!param.optional) return false;
+    }
+    return next === labels.length;
+  };
+  const mismatched = [...called].flatMap(name => [...worker.matchAll(new RegExp(`(?<![\\w.])(?:self\\.)?${name}\\(`, 'g'))].map(match => {
+    const args = enclosed(worker, match.index + match[0].length - 1);
+    const labels = topLevel(args ?? '').map(arg => arg.match(/^\s*(\w+)\s*:(?!:)/)?.[1] ?? '_');
+    const candidates = [...markerDeclarations, ...fixtures].flatMap(text => signatures(text, name));
+    return candidates.some(params => accepts(params, labels)) ? null : `${name}(${labels.map(label => `${label}:`).join('')})`;
+  })).filter(Boolean);
+  assert.deepEqual(mismatched, [], `the upload worker calls overloads the harness does not extract: ${mismatched.join(', ')}`);
+
+  // Manager properties that the worker and the called methods extracted with it read, outside comments.
+  // Calls and argument labels are not property reads.
+  const managerProperties = new Set([...source.matchAll(/^ {4}(?:[@\w]+(?:\([^)\n]*\))? )*(?:var|let) (\w+)/gm)].map(match => match[1]));
+  const extracted = managerMarkers.filter(marker => declares(marker).some(name => called.has(name)))
+    .map(marker => source.slice(source.indexOf(marker), source.indexOf('\n    }', source.indexOf(marker) + 1)));
+  const code = text => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  const used = new Set([worker, ...extracted].map(code).flatMap(text => [...text.matchAll(/(?:(?<![\w.])|\bself\??\.)(\w+)\b(?!\s*\()(?!\s*:(?!:))/g)]
+    .map(match => match[1]).filter(name => managerProperties.has(name))));
+  const declared = new Set([...managerMarkers, ...fixtures]
+    .flatMap(text => [...text.matchAll(/\b(?:var|let) (\w+)/g)].map(match => match[1])));
+  const undeclared = [...used].filter(name => !declared.has(name)).sort();
+  assert.deepEqual(undeclared, [], `the upload worker's methods read manager properties the harness does not declare: ${undeclared.join(', ')}`);
+  console.log(`native causal repair: the upload worker's ${called.size} manager calls are all extracted or supplied with matching labels, and the ${used.size} manager properties they read are declared`);
+  process.exit(0);
+}
 if (process.argv[2] === '--extract') {
   const output = process.argv[3];
   await mkdir(output, { recursive: true });
@@ -102,25 +204,7 @@ if (process.argv[2] === '--extract') {
   replace('"pendingPush": manager.hasPendingPush', '"pendingPush": manager.fixtureState()["pending"]!');
   replace('manager.dirtySettings[CatalogPrefsStore.widthKey] != nil',
     '(manager.fixtureState()["dirty"] as? [String])?.contains(CatalogPrefsStore.widthKey) == true');
-  const markers = [
-    '    private func dirtySettingsKey(', '    private var dirtySettings:', '    private var nativeDurablePushPending:', '    private var hasPendingPush:',
-    '    private func currentSyncableDomain(', '    private func refreshSettingsShadow(', '    private func noteLocalSettingsChange(',
-    '    private func observeDefaultsChange(', '    func nativeMutationDidCommit(', '    private func drainNativeMutationPush(', '    private func drainLocalRosterPush(',
-    '    func withRemoteApplySuppressed(', '    nonisolated static func suppressHousekeeping(', '    func requestSyncSoon(',
-    '    private func nativeGlobalEdits(', '    private func nativeGlobalValue(', '    private func nativeDirtySettingsForExport(', '    private func nativeDirtySettingIsExported(', '    private func nativePreferenceStampIsAttributed(',
-    '    private static var nativePreferenceProjectionKeys:',
-    '    private func clearPushedDirtySettings(', '    func syncUp(', '    private func finishSyncUp(', '    private func recoverInitialBackupWinner(',
-    '    private func mergeLocalIntoDoc(',
-    '    private func pushDerivedDoc(', '    private struct DerivedSyncDoc {', '    private func ensureNativeCheckpoint(',
-    '    private func freezePlaylistAckCandidate(', '    private func acknowledgeNativePlaylistCloudReceipts(',
-    '    private func isCurrentOwner(_ owner: NativePlaylistReceiptOwner)',
-    '    private struct NativePreferenceContext {', '    private func nativePreferenceContext(', '    nonisolated private static func makeNativePreferenceContext(',
-    '    nonisolated private static func nativePreferenceValue(', '    nonisolated private static func nativePreferenceSnapshot(',
-    '    func finishNativePreferenceIntents(', '    private func pendingNativePreferenceReceipts(', '    private func acknowledgeNativePreferenceCloud(',
-    '    private func replayNativePreferenceIntents(', '    private func mergedNativeProviderState(', '    private func mirrorNativeProviderKeys(',
-    '    private func acknowledgeNativeProviders(', '    private func persistMergedNativeProviders('
-  ];
-  combined += '\nextension VortXSyncManager {\n' + markers.map(marker => member(source, 'app/SourcesShared/VortXSyncManager.swift', marker)).join('\n') + '\n}\n';
+  combined += '\nextension VortXSyncManager {\n' + managerMarkers.map(marker => member(source, 'app/SourcesShared/VortXSyncManager.swift', marker)).join('\n') + '\n}\n';
   const core = await production('app/SourcesShared/CoreBridge.swift');
   const coreMarkers = ['    func settleResidentNativeSession(', '    func nativeWatchlistTargetIsCurrent(',
     '    @MainActor func nativePlaylistReceiptOwnerIsCurrent('];

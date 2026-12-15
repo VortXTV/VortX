@@ -9,6 +9,9 @@ import AppKit
 /// (UIApplication) and macOS (NSWorkspace); tvOS does not compile this file (it cannot launch other
 /// apps and uses SourcesTV/ExternalPlayers.swift's own curated handoff instead).
 enum ExternalPlayer {
+    static let localOnly = "This source needs the built-in player. Choose a shareable source to use another app."
+    static let launchFailure = "The other player could not open. Check that it is installed. Playback stays in VortX."
+
     /// Exact identity for one external handoff request. A completion from another URL, playback
     /// session, episode generation, or engine load is stale and must not mutate the current player.
     struct HandoffIdentity<LoadToken: Hashable & Sendable>: Equatable, Sendable {
@@ -109,30 +112,51 @@ enum ExternalPlayer {
     /// Open `stream` in `target` and report the platform's actual asynchronous launch result. The
     /// completion is delivered on the main queue so callers can safely keep or dismiss the built-in
     /// player from it. Infuse starts at `startSeconds` (the saved resume point when nil) and reports its
-    /// stopping point back; `durationSeconds` is the runtime that position is saved against.
+    /// stopping point back; `durationSeconds` is the runtime that position is saved against. `subtitle` goes
+    /// only to Infuse, the one player here whose documentation names a subtitle parameter.
     @MainActor static func open(
         _ target: Target,
         stream: URL,
         metadata: PlaybackMeta? = nil,
         startSeconds: Double? = nil,
         durationSeconds: Double? = nil,
+        subtitle: ExternalSubtitle? = nil,
+        isCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let finish: @Sendable (Bool) -> Void = { launched in
             DispatchQueue.main.async { completion(launched) }
         }
-        guard target.isInstalled else {
+        guard isCurrent(), target.isInstalled else {
             finish(false)
             return
         }
         if target.id == infuseID {
+            let viewer = InfuseReturnCoordinator.captureViewer()
             Task { @MainActor in
-                guard let link = await InfuseReturnCoordinator.launchURL(
-                    stream: stream, meta: metadata, startSeconds: startSeconds, durationSeconds: durationSeconds) else {
-                    finish(false)
+                guard viewer(), isCurrent() else { return }
+                guard let prepared = await InfuseReturnCoordinator.launchURL(
+                    stream: stream, meta: metadata, startSeconds: startSeconds, durationSeconds: durationSeconds,
+                    subtitle: subtitle) else {
+                    if viewer(), isCurrent() { completion(false) }
                     return
                 }
-                launch(link, finish: finish)
+                guard viewer(), isCurrent() else {
+                    InfuseReturnCoordinator.abandon(prepared)
+                    return
+                }
+                guard subtitle?.isFresh(at: Date().timeIntervalSinceReferenceDate) != false else {
+                    InfuseReturnCoordinator.abandon(prepared)
+                    completion(false)
+                    return
+                }
+                launch(prepared.url) { launched in
+                    DispatchQueue.main.async {
+                        if !launched { InfuseReturnCoordinator.abandon(prepared) }
+                        guard viewer(), isCurrent() else { return }
+                        completion(launched)
+                    }
+                }
             }
             return
         }

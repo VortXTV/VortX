@@ -4,22 +4,31 @@ import android.content.Context
 import android.util.Log
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.StreamSource
+import com.vortx.android.usenet.AddonUsenetStore
+import com.vortx.android.usenet.AddonUsenetRoutes
+import com.vortx.android.usenet.AddonUsenetSelection
 import com.vortx.android.usenet.UsenetLocalResolver
 import com.vortx.android.usenet.NzbResult
 import com.vortx.android.usenet.UsenetProviderCredentials
 import com.vortx.android.usenet.UsenetProviderFallbackPolicy
 import com.vortx.android.usenet.UsenetProviderRead
 import com.vortx.android.usenet.UsenetProviderStore
+import com.vortx.android.usenet.UsenetPlaybackProviders
 import com.vortx.android.usenet.NativeNzbInputs
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.usenet.ProtectedNzbRuntime
+import com.vortx.android.usenet.ProtectedNzbCommands
 import com.vortx.android.usenet.NativeNzbRouting
 import com.vortx.android.usenet.NativeNzbTransport
 import com.vortx.android.usenet.UsenetFallbackCreates
+import com.vortx.android.usenet.UsenetLoginBlock
 import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.engine.VortxServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
@@ -62,9 +71,12 @@ internal class DebridCoordinator(
     private val resolver: DebridResolver,
     private val keys: DebridKeys,
     private val appContext: android.content.Context? = null,
-    private val usenetProviderStore: UsenetProviderStore? = null,
+    private val usenetProviderStore: UsenetPlaybackProviders? = null,
     private val nativeUsenetEnabled: Boolean = true,
     nzbTransport: NativeNzbTransport? = null,
+    private val protectedRuntime: ProtectedNzbRuntime? = VortxServer.protectedRuntime,
+    private val usenetNowNanos: () -> Long = System::nanoTime,
+    private val addonRoutes: AddonUsenetStore? = appContext?.let { AddonUsenetStore.instance(it) },
 ) {
     private val nativeNzbTransport by lazy { nzbTransport ?: NativeNzbTransport(serverBase = {
         val context = appContext ?: throw NativeNzbTransport.Unavailable()
@@ -104,8 +116,7 @@ internal class DebridCoordinator(
     /// The provenance of a natively-resolved debrid link: enough to regenerate a FRESH link straight from the
     /// provider (skipping the add step) when the minted URL has expired. Carried from the resolve site to the
     /// play-record so a Continue-Watching resume can [reresolve] the SAME source. [torrentId]/[fileId] are the
-    /// provider ids that avoid a re-add; [infoHash]/[fileIdx] let a provider re-add from scratch if the id is
-    /// gone. A usenet ref carries an empty [infoHash] (no reresolve id: the url alone plays). Mirrors the
+    /// provider ids checked against [infoHash] during renewal. A missing id cannot authorize a new job. A usenet ref carries an empty [infoHash] (no reresolve id: the url alone plays). Mirrors the
     /// Apple `DebridPlaybackRef`.
     data class DebridPlaybackRef(
         val url: String,
@@ -121,6 +132,8 @@ internal class DebridCoordinator(
         val isNativeFile: Boolean = false,
         /** Live native NNTP producer. This is intentionally non-persisted and must be closed on stale/drop. */
         val progressiveSession: AutoCloseable? = null,
+        val credentialRevision: Long? = null,
+        @Transient val localAdmission: (() -> Boolean)? = null,
     )
 
     /// A resolvable source the failover race operates on. The source-list assembly wave maps each ranked
@@ -155,7 +168,11 @@ internal class DebridCoordinator(
 
     /// A cache-check hit: which provider has the hash cached, plus the cached file list. Mirrors the Apple
     /// `cacheCheck` return `(service, files)`.
-    data class CacheHit(val service: DebridService, val files: List<DebridResolver.DebridFile>)
+    data class CacheHit(
+        val service: DebridService,
+        val files: List<DebridResolver.DebridFile>,
+        val confirmed: Set<DebridService> = setOf(service),
+    )
 
     /// The winning ([ref]) of a failover race PAIRED with the [candidate] it resolved from, so the caller can
     /// wire the engine / headers off the exact winning source. Mirrors the Apple `(ref, stream)`.
@@ -223,14 +240,8 @@ internal class DebridCoordinator(
             collected
         }
 
-        val out = LinkedHashMap<String, CacheHit>()
-        for (service in DebridService.entries) {
-            val map = maps[service] ?: continue
-            for ((hash, files) in map) {
-                if (files.isNotEmpty() && !out.containsKey(hash)) out[hash] = CacheHit(service, files)
-            }
-        }
-        return out.takeIf { keys.isCurrent(owner) }.orEmpty()
+        val hits = mergeTorrentCacheHits(hashes, maps)
+        return hits.takeIf { keys.isCurrent(owner) }.orEmpty()
     }
 
     /// Which of [nzbMd5s] the user's TorBox usenet account has cached (drives the usenet cache badge). The
@@ -261,8 +272,7 @@ internal class DebridCoordinator(
         trackers: List<String> = emptyList(),
     ): Pair<DebridResolver.ResolvedLink, DebridService> {
         val owner = keys.ownerToken() ?: throw DebridResolver.DebridException.NoKey
-        val chosen = service?.takeIf { keys.isConfigured(it, owner) }
-            ?: keys.configuredServices(owner).firstOrNull()
+        val chosen = service ?: keys.configuredServices(owner).firstOrNull()
             ?: throw DebridResolver.DebridException.NoKey
         val link = resolver.resolveWithIds(
             chosen,
@@ -286,9 +296,10 @@ internal class DebridCoordinator(
         fileId: Int?,
         fileIdx: Int?,
         episode: DebridResolver.Episode?,
-        expectedOwner: DebridOwnerToken? = null,
+        expectedOwner: DebridOwnerToken,
+        expectedCredentialRevision: Long?,
     ): String {
-        val owner = expectedOwner ?: keys.ownerToken() ?: throw DebridResolver.DebridException.NoKey
+        val owner = expectedOwner
         if (!keys.isCurrent(owner)) throw DebridResolver.DebridException.OwnerChanged
         if (!keys.isConfigured(service, owner)) throw DebridResolver.DebridException.NoKey
         return resolver.reresolveLink(
@@ -299,6 +310,7 @@ internal class DebridCoordinator(
             fileIdx,
             episode,
             owner,
+            expectedCredentialRevision,
         )
             .also {
                 if (!keys.isCurrent(owner)) throw DebridResolver.DebridException.OwnerChanged
@@ -319,16 +331,13 @@ internal class DebridCoordinator(
         if (!keys.isConfigured(DebridService.TOR_BOX, owner)) {
             throw DebridResolver.DebridException.NoKey
         }
-        return resolver.resolveUsenet(
-            nzbUrl,
-            knownHash,
-            fileMustInclude,
-            fileIdx,
-            episode,
-            owner,
-        )
+        val read = usenetProviderStore?.snapshot(owner)
+        val current = { keys.isCurrent(owner) && (read == null || usenetProviderStore.isCurrent(owner, read.revision)) }
+        return NativeNzbRouting.cloud(NativeNzbInputs.cloudOnly(read, emptyList()), current) { allowCreate ->
+            resolver.resolveUsenet(nzbUrl, knownHash, fileMustInclude, fileIdx, episode, owner, allowCreate = allowCreate)
+        }
             .also {
-                if (!keys.isCurrent(owner)) {
+                if (!current()) {
                     throw DebridResolver.DebridException.OwnerChanged
                 }
             }
@@ -361,11 +370,46 @@ internal class DebridCoordinator(
         expectedOwner: DebridOwnerToken? = null,
         playbackIsCurrent: () -> Boolean = { true },
         playbackLifetimeIsCurrent: () -> Boolean = { true },
+        /** A viewer waiting on TorBox for this tapped NZB, with live progress (TorBoxUsenetWaitBoard.begin). */
+        usenetWait: TorBoxUsenetWait? = null,
         permitsUsenetFallbackCreate: Boolean = false,
+    ): DebridPlaybackRef? = try {
+        resolvePlaybackRefOnce(candidate, episode, confirmedCachedHashes, confirmedUsenetURLs, expectedOwner,
+            playbackIsCurrent, playbackLifetimeIsCurrent, usenetWait, permitsUsenetFallbackCreate)
+    } finally {
+        // Every way out ends the wait, so no row keeps showing it: the viewer's own providers played it, TorBox was
+        // never asked, the account changed or the play was cancelled. The board keeps a final word TorBox already gave.
+        usenetWait?.onUpdate(TorBoxUsenetWait.Update.Ended)
+    }
+
+    private suspend fun resolvePlaybackRefOnce(
+        candidate: DebridCandidate,
+        episode: DebridResolver.Episode?,
+        confirmedCachedHashes: Set<String>?,
+        confirmedUsenetURLs: Set<String>?,
+        expectedOwner: DebridOwnerToken?,
+        playbackIsCurrent: () -> Boolean,
+        playbackLifetimeIsCurrent: () -> Boolean,
+        usenetWait: TorBoxUsenetWait?,
+        permitsUsenetFallbackCreate: Boolean,
     ): DebridPlaybackRef? {
+        val epoch = if (protectedRuntime != null) PlaybackOwnerEpoch.capture() else null
         val owner = expectedOwner ?: keys.ownerToken() ?: return null
         if (!keys.isCurrent(owner)) return null
-        if (nativeUsenetEnabled && !candidate.hasDirectUrl && candidate.usenetUrls.isNotEmpty()) {
+        val slot = candidate.source?.takeIf { it.isUsenet }?.sourceInstallation?.usenetRouteSlot
+        val selection = slot?.let { key ->
+            kotlinx.coroutines.withContext(Dispatchers.IO) { addonRoutes?.capture(key) }
+                ?: throw IllegalStateException("Could not read this add-on’s Usenet routes. Check Add-ons.")
+        }
+        val tapped = kotlinx.coroutines.currentCoroutineContext()[AddonUsenetSelection]
+        if (tapped != null && (selection == null || tapped.slot != selection.slot ||
+                !tapped.current() || tapped.routes != selection.routes)) {
+            throw IllegalStateException("Usenet routes changed. Select the source again.")
+        }
+        val routes = selection?.routes ?: AddonUsenetRoutes()
+        if (!routes.addon && !routes.saved && !routes.torBox)
+            throw IllegalStateException("Usenet routes are off for this add-on. Change them in Add-ons.")
+        if ((nativeUsenetEnabled || protectedRuntime != null) && !candidate.hasDirectUrl && candidate.usenetUrls.isNotEmpty()) {
             // This branch is exclusive: native mode never falls through to Kotlin NntpClient/ProgressiveSession.
             val providerRead = usenetProviderStore?.snapshot(owner)
             val providerRevision = when (providerRead) {
@@ -375,80 +419,137 @@ internal class DebridCoordinator(
                 null -> null
             }
             val credentialsCurrent = {
-                keys.isCurrent(owner) &&
+                selection?.current?.invoke() != false && keys.isCurrent(owner) &&
                     (providerRevision == null || usenetProviderStore?.isCurrent(owner, providerRevision) == true)
             }
-            val current = { playbackIsCurrent() && playbackLifetimeIsCurrent() && credentialsCurrent() }
+            val pinned = java.util.concurrent.atomic.AtomicReference<ProtectedNzbRuntime.Session?>()
+            val current = { playbackIsCurrent() && playbackLifetimeIsCurrent() && credentialsCurrent() &&
+                (protectedRuntime == null || (epoch != null && PlaybackOwnerEpoch.isCurrent(epoch) &&
+                    pinned.get()?.valid() != false)) }
             val playbackCurrent = { playbackLifetimeIsCurrent() && credentialsCurrent() }
             // What each own-provider attempt heard about the release, for this device's release memory.
             val releaseMemory = UsenetReleaseMemory.installed()
+            val memoryGeneration = releaseMemory?.engineGeneration
             val releaseAttempts = UsenetReleaseMemory.Attempts()
-            val hearRelease: (NativeNzbTransport.ReleaseReport) -> Unit = { report -> releaseAttempts.heard(report) }
+            // Filter whole routes before any provider gets a request, including pattern retries and
+            // the saved array's backup servers. A skipped array cannot imply cloud-only authority.
+            val addon = if (routes.addon) candidate.orderedUsenetServers else emptyList()
+            val rows = if (routes.saved) (providerRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()
+                else emptyList()
+            val allLocalRoutes = (routes.addon || candidate.orderedUsenetServers.isEmpty()) &&
+                (routes.saved || (providerRead != null && NativeNzbInputs.cloudOnly(providerRead, emptyList())))
+            val restricted = protectedRuntime?.let { NativeNzbInputs.RestrictedSaved.from(rows) }
+            val saved = restricted?.servers ?: NativeNzbInputs.saved(rows)
+            val loginBlock = if (routes.saved) NativeNzbInputs.savedLoginBlock(providerRead) else null
+            val fullSet = allLocalRoutes && loginBlock == null && NativeNzbInputs.eligibleServers(addon) == addon &&
+                NativeNzbInputs.eligibleServers(saved) == saved &&
+                candidate.source?.usenetServers.orEmpty().let { it.isEmpty() || it == addon }
+            val hearRelease: (NativeNzbTransport.ReleaseReport) -> Unit = { report ->
+                if (protectedRuntime == null || current()) releaseAttempts.heard(report)
+            }
+            fun remember(opened: Boolean) {
+                if (releaseMemory == null || memoryGeneration == null || !current()) return
+                if (!opened && (!fullSet || releaseAttempts.reports.size != listOf(addon, saved).count { it.isNotEmpty() })) return
+                if (protectedRuntime == null) releaseMemory.rememberCurrent(
+                    UsenetReleaseMemory.ownerOf((owner.scope as? DebridOwnerScope.Account)?.id), memoryGeneration,
+                    candidate.usenetUrls, releaseAttempts.reports, opened)
+                else pinned.get()?.takeIf { current() && it.admitted() }?.let {
+                    releaseMemory.rememberProtected(it, memoryGeneration, candidate.usenetUrls, releaseAttempts.reports, opened)
+                }
+            }
             val routed = try {
                 NativeNzbRouting.resolve(
                     mirrors = candidate.usenetUrls,
-                    addonServers = candidate.orderedUsenetServers,
-                    savedServers = NativeNzbInputs.saved((providerRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()),
+                    addonServers = addon,
+                    savedServers = saved,
+                    savedLoginBlock = loginBlock,
                     confirmedCached = confirmedUsenetURLs,
-                    torBoxConfigured = keys.isConfigured(DebridService.TOR_BOX, owner),
+                    torBoxConfigured = routes.torBox && keys.isConfigured(DebridService.TOR_BOX, owner),
+                    allLocalRoutes = allLocalRoutes,
+                    timeoutMs = usenetRouteTimeoutMs(usenetWait),
                     isCurrent = current,
+                    protectedLocal = protectedRuntime != null,
                     local = { urls, providers ->
+                        val budget = NativeNzbRouting.LocalBudget(nowNanos = usenetNowNanos)
                         releaseAttempts.begin()
+                        val route = this
                         val strict = NativeNzbTransport.Selection(candidate.fileIdx, candidate.fileMustInclude, episode?.season, episode?.episode)
-                        try {
-                            nativeNzbTransport.create(urls, providers, timeoutMs = 35_000, selection = strict,
-                                playbackIsCurrent = playbackCurrent, onRelease = hearRelease, isCurrent = current)
-                        } catch (unmatched: NativeNzbTransport.SelectionUnmatched) {
-                            // Our episode numbers matched no file: follow the add-on's own file pattern instead.
-                            val addonOnly = strict.addonPatternOnly ?: throw NativeNzbTransport.Unavailable()
-                            nativeNzbTransport.create(urls, providers, timeoutMs = 35_000, selection = addonOnly,
-                                playbackIsCurrent = playbackCurrent, onRelease = hearRelease, isCurrent = current)
+                        budget.select(strict, protectedRuntime != null, hearRelease) { file, remaining, report ->
+                            if (protectedRuntime == null) return@select nativeNzbTransport.create(urls, providers,
+                                timeoutMs = remaining, selection = file, playbackIsCurrent = playbackCurrent,
+                                onRelease = report, isCurrent = current)
+                            val session = pinned.get() ?: withTimeoutOrNull(remaining) { protectedRuntime.await() }
+                                ?: throw NativeNzbRouting.ControlUnavailable()
+                            val proof = session.authority
+                            if (proof.epoch !== epoch || proof.account != owner ||
+                                (providerRevision != null && providerRevision != proof.revision) || !current())
+                                throw NativeNzbRouting.ControlUnavailable()
+                            pinned.set(session)
+                            session.create(route, urls, providers, file, playbackCurrent, report, current,
+                                timeoutMs = budget.remainingMs(), budget = budget,
+                                restricted = restricted.takeIf { route == ProtectedNzbCommands.Route.SAVED }, completeSet = fullSet)
                         }
                     },
                     torBox = { url, allowCreate ->
                         try {
                             resolver.resolveUsenet(url, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx,
-                                episode, owner, allowCreate = allowCreate)
+                                episode, owner, allowCreate = allowCreate, wait = usenetWait, addonSelection = selection,
+                                onCreateIssued = { UsenetFallbackCreates.spend(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url) })
                         } catch (notCached: DebridResolver.DebridException.NotCached) {
                             // No TorBox job and none may start: the route reports the own providers' failure instead.
                             if (allowCreate) throw notCached else null
                         }
                     },
                     claimFallbackCreate = { url ->
-                        permitsUsenetFallbackCreate &&
+                        fullSet && permitsUsenetFallbackCreate &&
                             UsenetFallbackCreates.claim(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
+                    },
+                    releaseFallbackCreate = { url ->
+                        UsenetFallbackCreates.release(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
                     },
                 )
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
-                releaseMemory?.remember(candidate.usenetUrls, releaseAttempts.reports, opened = false)
+                remember(opened = false)
                 throw failure
             }
-            releaseMemory?.remember(candidate.usenetUrls, releaseAttempts.reports, opened = routed?.isLocal == true)
-            val result = routed ?: return null
-            if (!current()) {
-                result.lease.close()
-                throw CancellationException("Usenet playback owner changed")
+            try {
+                remember(opened = routed?.isLocal == true)
+                val result = routed ?: return null
+                if (!current()) throw CancellationException("Usenet playback owner changed")
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                return DebridPlaybackRef(result.url, DebridService.TOR_BOX, owner, "", null, null,
+                    candidate.fileIdx, episode, isNativeFile = result.isLocal, progressiveSession = result.lease,
+                    localAdmission = if (selection == null) result.localAdmission else {
+                        { selection.current() && result.localAdmission?.invoke() != false }
+                    })
+            } catch (failure: Throwable) {
+                routed?.lease?.close()
+                throw failure
             }
-            return DebridPlaybackRef(result.url, DebridService.TOR_BOX, owner, "", null, null,
-                candidate.fileIdx, episode, isNativeFile = result.isLocal, progressiveSession = result.lease)
         }
         // USENET first: saved native NNTP accounts are attempted in their explicit priority order, and only
         // after each has proven a usable progressive prefix do we return a local URL. TorBox cloud remains a
         // final fallback; a bare configured account never becomes a fake cache hit or a blank local URL.
         if (!candidate.hasDirectUrl && !candidate.nzbUrl.isNullOrBlank()) {
-            if (confirmedUsenetURLs != null && candidate.nzbUrl !in confirmedUsenetURLs) return null
             var nativeFailure: Throwable? = null
             val providerStore = usenetProviderStore
             val providerRead = providerStore?.snapshot(owner)
-            if (providerStore != null && providerRead is UsenetProviderRead.Available) {
+            val current = {
+                selection?.current?.invoke() != false && playbackIsCurrent() && playbackLifetimeIsCurrent() && keys.isCurrent(owner) &&
+                    (providerRead == null || providerStore.isCurrent(owner, providerRead.revision))
+            }
+            val loginBlock = (if (routes.saved) NativeNzbInputs.savedLoginBlock(providerRead) else null)
+                ?: UsenetLoginBlock.TLS_REQUIRED.takeIf {
+                    routes.addon && NativeNzbInputs.hasPlainLogin(candidate.orderedUsenetServers)
+                }
+            val cloudAllowed = routes.torBox && (confirmedUsenetURLs == null || candidate.nzbUrl in confirmedUsenetURLs)
+            if (routes.saved && providerStore != null && providerRead is UsenetProviderRead.Available) {
                 try {
                     val result = UsenetProviderFallbackPolicy.firstReady(
                         servers = providerRead.servers.servers,
-                        stillCurrent = {
-                            keys.isCurrent(owner) && providerStore.isCurrent(owner, providerRead.revision)
-                        },
+                        stillCurrent = current,
                         discard = { ready -> ready.native.cancel() },
                     ) { server ->
                         val native = nativeResolver(server.credentials).resolve(
@@ -461,7 +562,7 @@ internal class DebridCoordinator(
                             // Register while this provider attempt still owns the producer. A bind failure must
                             // close it and let firstReady advance to the next saved NNTP server.
                             val url = native.url
-                            if (!keys.isCurrent(owner) || !providerStore.isCurrent(owner, providerRead.revision)) {
+                            if (!current()) {
                                 throw CancellationException("Usenet owner or configuration changed")
                             }
                             ReadyNativeUsenet(native, url)
@@ -470,7 +571,7 @@ internal class DebridCoordinator(
                             throw error
                         }
                     }
-                    if (!keys.isCurrent(owner) || !providerStore.isCurrent(owner, providerRead.revision)) {
+                    if (!current()) {
                         result.native.cancel()
                         throw CancellationException("Usenet owner or configuration changed")
                     }
@@ -485,6 +586,7 @@ internal class DebridCoordinator(
                         episode = episode,
                         isNativeFile = true,
                         progressiveSession = result.native.progressiveSession,
+                        localAdmission = selection?.current,
                     )
                 } catch (cancel: CancellationException) {
                     throw cancel
@@ -496,17 +598,19 @@ internal class DebridCoordinator(
             // TorBox links are expected to mint quickly. It is intentionally last: every enabled saved NNTP
             // account got the same NZB/file/episode selection first, and failed sessions have been closed.
             var torBoxFailure: Throwable? = null
-            if (keys.isConfigured(DebridService.TOR_BOX, owner)) {
+            if (cloudAllowed && keys.isConfigured(DebridService.TOR_BOX, owner)) {
                 val torBoxResult = try {
                     withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                        val url = resolver.resolveUsenet(
-                            candidate.nzbUrl, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx, episode,
-                            owner,
-                        )
-                        if (!keys.isCurrent(owner)) return@withTimeoutOrNull null
+                        val cloudOnly = NativeNzbInputs.cloudOnly(providerRead, candidate.orderedUsenetServers)
+                        val url = NativeNzbRouting.cloud(cloudOnly, current) { allowCreate ->
+                            resolver.resolveUsenet(candidate.nzbUrl, candidate.usenetKnownHash, candidate.fileMustInclude,
+                                candidate.fileIdx, episode, owner, allowCreate = allowCreate, addonSelection = selection)
+                        }
+                        if (!current()) return@withTimeoutOrNull null
                         DebridPlaybackRef(
                             url = url, service = DebridService.TOR_BOX, owner = owner, infoHash = "",
                             torrentId = null, fileId = null, fileIdx = candidate.fileIdx, episode = episode,
+                            localAdmission = selection?.current,
                         )
                     }
                 } catch (cancel: CancellationException) {
@@ -518,7 +622,10 @@ internal class DebridCoordinator(
                 if (torBoxResult != null) return torBoxResult
                 if (torBoxFailure == null) torBoxFailure = DebridResolver.DebridException.NotReady
             }
-            if (nativeFailure != null && torBoxFailure == null && !keys.isConfigured(DebridService.TOR_BOX, owner)) {
+            if (loginBlock != null && (torBoxFailure == null || torBoxFailure === DebridResolver.DebridException.NotCached)) {
+                throw NativeNzbTransport.Unavailable(loginBlock.reason)
+            }
+            if (nativeFailure != null && torBoxFailure == null && (!routes.torBox || !keys.isConfigured(DebridService.TOR_BOX, owner))) {
                 throw nativeFailure
             }
             torBoxFailure?.let { throw it }
@@ -556,6 +663,7 @@ internal class DebridCoordinator(
                     infoHash = hash,
                     torrentId = link.torrentId,
                     fileId = link.fileId,
+                    credentialRevision = link.credentialRevision,
                     fileIdx = candidate.fileIdx,
                     episode = episode,
                 )
@@ -732,10 +840,8 @@ internal class DebridCoordinator(
     ///    so hand [storedUrl] straight back with `refreshed = true` (no reresolve round-trip). This keeps the
     ///    "quick pause then resume" case instant.
     ///  - Older than the window (or no mint timestamp): mint a FRESH link for the SAME file through the SAME
-    ///    provider via [reresolve] (on TorBox a single requestdl off the stored ids; others re-add from the
-    ///    infoHash) and return it with `refreshed = true`.
-    ///  - Same source genuinely unavailable (evicted / no key / reresolve throws): fall back to [storedUrl]
-    ///    with `refreshed = false`, letting the caller's own player failover take over only now.
+    ///    provider via [reresolve] only when the current account and transfer can verify its identity.
+    ///  - If it cannot be verified, return no link. Renewal never authorizes a new transfer.
     ///
     /// [linkSavedAtMillis] is the epoch-millis the stored link was minted (null when unknown). Never throws
     /// (except on real cancellation).
@@ -751,11 +857,12 @@ internal class DebridCoordinator(
         }
         // A direct link minted for a different account generation is never replayed, even inside the fresh
         // window. This catches A -> signed out -> A as well as A -> B because generation is mutation-based.
-        if (!keys.isCurrent(ref.owner)) {
+        if (!keys.isCurrent(ref.owner) || (ref.credentialRevision != null &&
+                keys.currentCredentialRevision() != ref.credentialRevision)) {
             return ResumeResolution("", refreshed = false)
         }
         if (ref.infoHash.isEmpty()) {
-            return if (keys.isCurrent(ref.owner)) {
+            return if (keys.isCurrent(ref.owner) && ref.localAdmission?.invoke() != false) {
                 ResumeResolution(storedUrl.orEmpty(), refreshed = false)
             } else {
                 ResumeResolution("", refreshed = false)
@@ -773,10 +880,8 @@ internal class DebridCoordinator(
                 }
             }
         }
-        // Key removed since the entry was recorded: skip the doomed reresolve and fall back to the stored link
-        // (Apple's reresolve throws .noKey here, caught to the same fallback).
-        if (!keys.isConfigured(ref.service, ref.owner)) {
-            return ResumeResolution(storedUrl.orEmpty(), refreshed = false)
+        if (!keys.isConfigured(ref.service, ref.owner) || ref.credentialRevision == null) {
+            return ResumeResolution("", refreshed = false)
         }
         // Older than the window (or no mint timestamp): mint a FRESH link for the SAME file, SAME provider.
         val fresh = try {
@@ -788,6 +893,7 @@ internal class DebridCoordinator(
                 ref.fileIdx,
                 ref.episode,
                 ref.owner,
+                ref.credentialRevision,
             )
         } catch (cancel: CancellationException) {
             throw cancel
@@ -795,10 +901,9 @@ internal class DebridCoordinator(
             Log.d(TAG, "CW resume reresolve failed for ${ref.service.displayName}: ${error.message}")
             null
         }
-        if (!keys.isCurrent(ref.owner)) return ResumeResolution("", refreshed = false)
-        if (fresh != null) return ResumeResolution(fresh, refreshed = true)
-        // Same source genuinely unavailable: fall back to the possibly-stale stored link.
-        return ResumeResolution(storedUrl.orEmpty(), refreshed = false)
+        if (!keys.isCurrent(ref.owner) || keys.currentCredentialRevision() != ref.credentialRevision)
+            return ResumeResolution("", refreshed = false)
+        return ResumeResolution(fresh.orEmpty(), refreshed = fresh != null)
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -851,7 +956,10 @@ internal class DebridCoordinator(
         if (!keys.isCurrent(owner)) throw DebridResolver.DebridException.OwnerChanged
         if (!keys.isConfigured(item.service, owner)) throw DebridResolver.DebridException.NoKey
         return resolver.resolveLibraryItem(item, owner).also {
-            if (!keys.isCurrent(owner)) throw DebridResolver.DebridException.OwnerChanged
+            // Revalidate after returning from IO, before a caller can mount the direct URL.
+            val current = keys.credentialSnapshot(item.service)
+            if (current.owner != owner || current.revision != item.credentialRevision || current.key.isEmpty())
+                throw DebridResolver.DebridException.OwnerChanged
         }
     }
 
@@ -871,3 +979,10 @@ internal class DebridCoordinator(
         const val FRESH_LINK_WINDOW_MS = 20L * 60L * 1_000L
     }
 }
+
+/**
+ * The usenet route's whole budget: own providers and TorBox's bounded check, plus a viewer's TorBox wait when one
+ * was passed, so the route never cuts a wait short of its own limit.
+ */
+internal fun usenetRouteTimeoutMs(wait: TorBoxUsenetWait?): Long =
+    NativeNzbRouting.DEFAULT_TIMEOUT_MS + (wait?.limitMs ?: 0L)

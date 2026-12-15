@@ -31,6 +31,23 @@ import Foundation
         precondition(!inventory.permitsCommit(owner: "E27-old"), "retired topology cannot admit a replacement")
         precondition(inventory.evaluate(owner: "E27-replacement", languages: ["eng", "jpn"], desired: "en", now: 101.2) == .accepted)
         precondition(inventory.permitsCommit(owner: "E27-replacement"))
+        for route in ["home", "recovery"] {
+            precondition(inventory.evaluate(owner: route, languages: ["eng", "hin"], desired: "hi", now: 100) == .accepted)
+            precondition(inventory.evaluate(owner: route, languages: ["eng"], desired: "hi", now: 101) == .mismatch)
+            precondition(!inventory.permitsCommit(owner: route))
+            precondition(inventory.evaluate(owner: route + "-late", languages: [], desired: "hi", now: 102) == .waiting)
+            precondition(inventory.evaluate(owner: route + "-late", languages: [], desired: "hi", now: 105) == .unavailable)
+            let parked = route + "-parked"
+            var effects = 0
+            for (time, tags) in [(100.0, [String]()), (100.2, []), (100.4, ["fra"])] {
+                _ = inventory.evaluate(owner: parked, languages: tags, desired: "hi", now: time)
+                if inventory.permitsCommit(owner: parked) { effects += 1 }
+            }
+            precondition(effects == 0, "a parked frame, duration, then wrong tracks cannot start playback")
+            precondition(inventory.evaluate(owner: parked + "-good", languages: [], desired: "hi", now: 101) == .waiting)
+            precondition(inventory.evaluate(owner: parked + "-good", languages: ["eng", "hin"], desired: "hi", now: 101.2) == .accepted)
+            precondition(inventory.permitsCommit(owner: parked + "-good") && !inventory.permitsCommit(owner: parked))
+        }
         precondition(inventory.evaluate(owner: "untagged", languages: [""], desired: "en", now: 102) == .accepted)
         precondition(inventory.evaluate(owner: "no-inventory", languages: [], desired: "en", now: 103) == .waiting)
         precondition(inventory.evaluate(owner: "no-inventory", languages: [], desired: "en", now: 105.999) == .waiting)
@@ -98,6 +115,180 @@ import Foundation
         let decoded = try JSONDecoder().decode(SeriesSourceSticky.Choice.self, from: old)
         precondition(decoded.addon == "legacy" && decoded.audioLanguage == nil,
                      "old source-only preferences remain decodable")
+        precondition(decoded.watchedClass == nil, "old preferences decode with no watched source class")
+
+        // Owner rule, source class: the class of the episode being watched is recorded at its accepted first
+        // frame and feeds automatic ranking. Only a raw torrent served peer to peer is P2P.
+        typealias W = SeriesSourceSticky.WatchedClass
+        precondition(SeriesSourceSticky.watchedClass(isTorrent: false, debridResolved: false, servedByTorrentEngine: false) == .instant,
+                     "debrid links, usenet, media servers and direct HTTP are instant")
+        precondition(SeriesSourceSticky.watchedClass(isTorrent: true, debridResolved: true, servedByTorrentEngine: false) == .instant,
+                     "a raw torrent the debrid service resolved is instant")
+        precondition(SeriesSourceSticky.watchedClass(isTorrent: true, debridResolved: false, servedByTorrentEngine: false) == .peerToPeer)
+        precondition(SeriesSourceSticky.watchedClass(isTorrent: false, debridResolved: false, servedByTorrentEngine: true) == .peerToPeer,
+                     "the local torrent engine serving the file is P2P whatever the row looked like")
+        for existing in [nil, W.instant, W.peerToPeer] {
+            for observed in [W.instant, W.peerToPeer] {
+                for explicit in [false, true] {
+                    let expected = existing != observed && (explicit || existing == nil || observed == .instant)
+                    precondition(SeriesSourceSticky.shouldRecordWatchedClass(observed, existing: existing, explicit: explicit) == expected,
+                                 "an automatic pick never moves an instant series to P2P; a viewer's pick or a first record does")
+                }
+            }
+        }
+        let observedSeries = "fixture-decoded-series"
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, addon: "Source", bingeGroup: "pack"))
+        let observed = SeriesSourceSticky.snapshot(for: observedSeries)
+        precondition(observed.resolution == 1080 && observed.addon == "Source" && observed.bingeGroup == "pack",
+                     "an unlabeled automatic launch captures the actual watched source and resolution")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 720, addon: "source", bingeGroup: "pack")
+            && SeriesSourceSticky.admits(observed), "the same watched release never lowers its floor automatically")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 2160)
+            && SeriesSourceSticky.admits(observed), "the floor never rises from a source that was not anchored")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 2160, addon: "Source", bingeGroup: "pack")
+            && SeriesSourceSticky.snapshot(for: observedSeries).resolution == 2160,
+            "the same watched release raises its floor from its decoded picture")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
+            explicit: true, decodedResolution: 720)
+            && SeriesSourceSticky.snapshot(for: observedSeries).resolution == 720,
+            "the viewer may choose a lower resolution and replace a misleading label")
+
+        // ADV-1: binge follows what is on screen. A manual pick of X/RX followed by an automatic start that
+        // lands on Y/RY (Watch Now, Random Episode, Up Next) re-anchors to Y/RY at its accepted first frame,
+        // with Y's class and real resolution. A stale manual pick never steers the binge away from it.
+        let anchorSeries = "fixture-anchor-series"
+        SeriesSourceSticky.record(seriesKey: anchorSeries, addon: "X", bingeGroup: "RX", resolution: 1080)
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: true, decodedResolution: 1080, addon: "X", bingeGroup: "RX"))
+        let manualAnchor = SeriesSourceSticky.currentSnapshot(for: anchorSeries)
+        precondition(manualAnchor.addon == "X" && manualAnchor.bingeGroup == "RX" && manualAnchor.resolution == 1080
+                     && manualAnchor.keepsInstantSource, "fixture: the manual pick is the anchor")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 2160, addon: "Y", bingeGroup: "RY"),
+            "an automatic start on another source changes the anchor")
+        let autoAnchor = SeriesSourceSticky.currentSnapshot(for: anchorSeries)
+        precondition(autoAnchor.addon == "Y" && autoAnchor.bingeGroup == "RY" && autoAnchor.resolution == 2160
+                     && autoAnchor.keepsInstantSource && !SeriesSourceSticky.admits(manualAnchor),
+                     "the automatic start re-anchors the add-on, release and floor to what is on screen")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, addon: "Y", bingeGroup: "RY")
+            && SeriesSourceSticky.admits(autoAnchor), "the re-anchored release keeps its floor on a lower automatic decode")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .peerToPeer,
+            explicit: false, decodedResolution: 720, addon: "Z", bingeGroup: nil),
+            "an automatic start on a third source re-anchors again")
+        let thirdAnchor = SeriesSourceSticky.currentSnapshot(for: anchorSeries)
+        precondition(thirdAnchor.addon == "Z" && thirdAnchor.bingeGroup == nil && thirdAnchor.resolution == 720
+                     && thirdAnchor.watchedClass == .peerToPeer,
+                     "the new anchor drops the old release and takes the watched class and real resolution")
+        // The floor is the picture actually watched, never above the anchor's own label, so the release that
+        // is playing stays admissible (by label) and passes the decoded check (by picture) on the next episode.
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, labelResolution: 1080, addon: "W", bingeGroup: "RW")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).addon == "W"
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 720,
+            "an automatic new anchor with unknown dimensions keeps the watched floor rather than its higher label")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, labelResolution: 1080, addon: "T", bingeGroup: "RT")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 1080,
+            "fixture: an automatic new anchor at a real 1080 raises the floor to it")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, labelResolution: 2160, addon: "S", bingeGroup: "RS")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).addon == "S"
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 1080,
+            "an automatic fallback labelled 2160 that decodes 1080 anchors the 1080 actually watched")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, labelResolution: 2160, addon: "S", bingeGroup: "RS")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 1080,
+            "the same mislabelled release keeps the 1080 floor its next episode decodes at")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 720, labelResolution: 1080, addon: "U", bingeGroup: "RU")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 720,
+            "an automatic new anchor that decodes below its label anchors the picture actually watched")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, addon: "V", bingeGroup: "RV")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).addon == "V"
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 720,
+            "an automatic new anchor with no known size keeps the watched floor")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, labelResolution: 720, addon: "L", bingeGroup: "RL")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 720,
+            "an automatic new anchor never sets a floor above its own label")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, labelResolution: 720, addon: "L", bingeGroup: "RL")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 720,
+            "the anchored release's decoded picture never lifts the floor above its own label")
+        let freshSeries = "fixture-fresh-anchor-series"
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: freshSeries, watchedClass: .instant,
+            explicit: false, labelResolution: 1080, addon: "W", bingeGroup: "RW")
+            && SeriesSourceSticky.currentSnapshot(for: freshSeries).resolution == 1080,
+            "with no watched floor yet, an automatic new anchor of unknown size takes its label")
+        // Same add-on, another release: an automatic fallback inside the watched add-on is a new anchor too.
+        let releaseSeries = "fixture-release-anchor-series"
+        SeriesSourceSticky.record(seriesKey: releaseSeries, addon: "X", bingeGroup: "RX", resolution: 1080)
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: releaseSeries, watchedClass: .instant,
+            explicit: true, decodedResolution: 1080, addon: "X", bingeGroup: "RX"))
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: releaseSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 720, labelResolution: 720, addon: "x", bingeGroup: "RY"),
+            "an automatic first frame from another release of the watched add-on re-anchors")
+        let releaseAnchor = SeriesSourceSticky.currentSnapshot(for: releaseSeries)
+        precondition(releaseAnchor.addon == "x" && releaseAnchor.bingeGroup == "RY" && releaseAnchor.resolution == 720,
+                     "the add-on keeps, the release and floor move to the one on screen")
+        // Mid-play failover ranks against the stored anchor only once the playing item has anchored it at its
+        // own first frame, or when the item was itself picked against it as a binge continuation. A viewer's
+        // pick, a resume or a fresh start that fails before its first frame follows the source just chosen.
+        let stored = SeriesSourceSticky.Snapshot(seriesKey: "fixture-failover", profile: "p", addon: "Old",
+                                                 bingeGroup: "R-old", audioLanguage: "en", resolution: 4000,
+                                                 watchedClass: .instant)
+        let chosen = SeriesSourceSticky.failoverAnchor(stored: stored, itemAnchored: false, bingeContinuation: false,
+                                                       playing: (addon: "New", bingeGroup: "R-new"), label: 1080,
+                                                       playingClass: .peerToPeer)
+        precondition(chosen.addon == "New" && chosen.bingeGroup == "R-new" && chosen.resolution == 1080
+                     && chosen.watchedClass == .peerToPeer && chosen.audioLanguage == "en"
+                     && chosen.seriesKey == stored.seriesKey && chosen.profile == stored.profile,
+                     "a start that fails before its first frame fails over from the source just chosen, not an older floor or class")
+        precondition(SeriesSourceSticky.failoverAnchor(stored: stored, itemAnchored: true, bingeContinuation: false,
+                                                       playing: (addon: "New", bingeGroup: "R-new"), label: 1080,
+                                                       playingClass: .peerToPeer) == stored,
+                     "after its first frame the stored anchor is the playing item")
+        precondition(SeriesSourceSticky.failoverAnchor(stored: stored, itemAnchored: false, bingeContinuation: true,
+                                                       playing: (addon: "New", bingeGroup: "R-new"), label: 1080,
+                                                       playingClass: .peerToPeer) == stored,
+                     "a binge continuation was picked against the stored anchor and fails over against it")
+        let classSeries = "fixture-class-series"
+        precondition(SeriesSourceSticky.snapshot(for: classSeries).watchedClass == nil
+                     && !SeriesSourceSticky.snapshot(for: classSeries).keepsInstantSource, "no record keeps no class")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: classSeries, watchedClass: .instant, explicit: false),
+                     "the first accepted frame records the class")
+        let instantChoice = SeriesSourceSticky.snapshot(for: classSeries)
+        precondition(instantChoice.watchedClass == .instant && instantChoice.keepsInstantSource
+                     && instantChoice.addon == nil && instantChoice.bingeGroup == nil,
+                     "the class alone never teaches a source")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: classSeries, watchedClass: .instant, explicit: false)
+                     && SeriesSourceSticky.admits(instantChoice), "an unchanged class writes nothing and keeps the prepared pick")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: classSeries, watchedClass: .peerToPeer, explicit: false)
+                     && SeriesSourceSticky.admits(instantChoice), "one forced torrent episode cannot teach the binge to leave instant sources")
+        SeriesSourceSticky.record(seriesKey: classSeries, addon: "Torrent add-on", bingeGroup: nil, resolution: 1080)
+        SeriesSourceSticky.recordAudio(seriesKey: classSeries, language: "eng")
+        precondition(SeriesSourceSticky.currentSnapshot(for: classSeries).watchedClass == .instant,
+                     "a manual re-pick and an audio change keep the class until the pick's own first frame")
+        let beforeManualTorrent = SeriesSourceSticky.currentSnapshot(for: classSeries)
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: classSeries, watchedClass: .peerToPeer, explicit: true),
+                     "the viewer's own torrent pick records P2P")
+        precondition(!SeriesSourceSticky.admits(beforeManualTorrent) && !SeriesSourceSticky.snapshot(for: classSeries).keepsInstantSource,
+                     "a class change retires a pick prepared under the old class")
+        let savedClass = try JSONDecoder().decode([String: SeriesSourceSticky.Choice].self,
+            from: UserDefaults.standard.data(forKey: "stremiox.seriesSourceSticky.\(profileA.uuidString)")!)
+        precondition(savedClass[classSeries]?.watchedClass == .peerToPeer && savedClass[classSeries]?.addon == "Torrent add-on"
+                     && savedClass[classSeries]?.resolution == 1080 && savedClass[classSeries]?.audioLanguage == "en",
+                     "the class persists in this owner turn beside the remembered pick")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: classSeries, watchedClass: .instant, explicit: false)
+                     && SeriesSourceSticky.snapshot(for: classSeries).keepsInstantSource,
+                     "an automatic instant episode moves the series back to instant")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: "", watchedClass: .instant, explicit: true))
 
         // Exercise the production asynchronous admission gate with a resolver that deliberately ignores
         // cancellation. The user changes audio while E2 is suspended; E2 is restarted immediately, not E3
@@ -148,12 +339,34 @@ import Foundation
             precondition(source.contains("restartEpisodeResolutionForAudioChoice(choice)"))
             precondition(source.contains("currentPickWasExplicit || SeriesSourceSticky.admits(incomingEpisodeChoice)"))
             precondition(source.contains("incomingAudioInventory.permitsCommit(owner: loadToken)"))
+            for boundary in ["settleAssetSanityIfPossible", "acceptIncompleteAssetSanityIfCurrent",
+                             "publishAssetSanityStartEffectsIfNeeded", "publishAcceptedDurationSideEffectsIfNeeded"] {
+                let body = source.components(separatedBy: "private func " + boundary + "(").last!
+                    .components(separatedBy: "private func").first!
+                precondition(body.contains("audioAllowsEffects(loadToken)"),
+                             "committed duration or tracks cannot bypass the held audio inventory in " + boundary)
+                if boundary == "settleAssetSanityIfPossible" {
+                    precondition(body.contains("recheckParkedAssetAfterTelemetry(loadToken: loadToken)"),
+                                 "late track and duration receipts re-enter admission")
+                }
+            }
             precondition(source.contains("assetSanityDeferredStartPosition = d\n                    guard admitIncomingEpisodeAudio"),
                          "an owned late track receipt must re-enter the held first frame")
             precondition(admission.contains("pendingAdvance?.loadToken == loadToken else { return }"),
                          "inventory timeout must not act on a replacement episode")
             precondition(!source.contains("if explicit { incomingEpisodeChoice = nil }"))
             precondition(!source.contains("rememberSeriesAudio(selectedSubtitle"))
+            precondition(source.contains("rememberWatchedSourceClass(seriesKey: key)\n        refreshTracks()"),
+                         "the watched source class is recorded at the accepted first frame")
+            let watched = source.components(separatedBy: "private func rememberWatchedSourceClass").last!
+                .components(separatedBy: "private func").first!
+            precondition(watched.contains("guard downloadedPlayback == nil else { return }")
+                         && watched.contains("debridResolved: curDebridRef != nil")
+                         && watched.contains("servedByTorrentEngine: currentTorrentHash != nil")
+                         && watched.contains("explicit: currentPickWasExplicit,")
+                         && watched.contains("decodedResolution: decoded")
+                         && watched.contains("labelResolution: label"),
+                         "the class comes from the rendered file, and only the viewer's own pick may record P2P over instant")
         }
         precondition(player.contains("initialSourceAddon"))
         precondition(player.contains("preparedEpisodeChoice == seriesStickyKey.map"))

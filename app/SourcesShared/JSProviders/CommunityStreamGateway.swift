@@ -24,6 +24,7 @@ final class CommunityStreamGateway: @unchecked Sendable {
     enum RouteScope: String, Sendable, Equatable {
         case community
         case debrid
+        case jellyfin
     }
 
     struct Route: Sendable, Equatable {
@@ -33,6 +34,7 @@ final class CommunityStreamGateway: @unchecked Sendable {
         let expiresAt: Date
         let hardExpiresAt: Date
         let providerID: String?
+        var linkedFile: LinkedFile?
     }
 
     private let lock = NSLock()
@@ -151,16 +153,86 @@ final class CommunityStreamGateway: @unchecked Sendable {
         return try register(upstream: upstream, headers: [:], providerID: nil, scope: .debrid)
     }
 
+    /// This route only accepts a prevalidated file. The URL, access token and
+    /// upstream headers never cross the player boundary. An owner change invalidates
+    /// both new seeks and an existing response before the next chunk is delivered.
+    final class LinkedFile: Sendable, Equatable {
+        let file: PinnedHTTPClient.JellyfinFile
+        let current: @MainActor @Sendable () -> Bool
+        let credential: @MainActor @Sendable () -> String?
+        let report: @MainActor @Sendable (Int) -> Void
+
+        init(file: PinnedHTTPClient.JellyfinFile, current: @escaping @MainActor @Sendable () -> Bool,
+             credential: @escaping @MainActor @Sendable () -> String?, report: @escaping @MainActor @Sendable (Int) -> Void) {
+            self.file = file
+            self.current = current
+            self.credential = credential
+            self.report = report
+        }
+
+        static func == (lhs: LinkedFile, rhs: LinkedFile) -> Bool { lhs === rhs }
+
+        func forward(method: String, range: String?, live: @escaping @Sendable () -> Bool,
+                     onHead: @escaping @Sendable (PinnedHTTPClient.ResponseHead) async throws -> Void,
+                     onBody: @escaping @Sendable (Data) async throws -> Void) async throws {
+            let owns: @Sendable () async -> Bool = { [self] in
+                guard live(), !Task.isCancelled else { return false }
+                return await current()
+            }
+            guard await owns(), let authorization = await credential() else { throw Failure.expired }
+            try await file.stream(method: method, range: range, authorization: authorization, current: owns) { [self] head in
+                guard await owns() else { throw Failure.expired }
+                if head.statusCode == 401 || head.statusCode == 403 { await report(head.statusCode) }
+                guard head.statusCode == 200 || head.statusCode == 206 else { throw Failure.invalidStream }
+                let type = (head.headers["content-type"] ?? "application/octet-stream").lowercased()
+                guard !type.contains("mpegurl"), !type.contains("dash+xml") else { throw Failure.invalidStream }
+                var headers = head.headers.filter { ["content-length", "content-range", "accept-ranges"].contains($0.key) }
+                headers["content-type"] = type.range(of: #"^video/[a-z0-9.+-]+$"#, options: .regularExpression) == nil
+                    ? "application/octet-stream" : type
+                headers["cache-control"] = "no-store"
+                try await onHead(.init(statusCode: head.statusCode, headers: headers))
+            } onBody: { bytes in
+                guard await owns() else { throw Failure.expired }
+                if method != "HEAD" { try await onBody(bytes) }
+            }
+        }
+    }
+
+    func registerJellyfin(_ file: LinkedFile) async throws -> URL {
+        #if MEDIA_SERVER_FIXTURES
+        lock.withLock { port = 18765 }
+        #else
+        try await start()
+        #endif
+        guard await file.current(), !Task.isCancelled else { throw Failure.expired }
+        return try register(upstream: file.file.url, headers: [:], providerID: nil, scope: .jellyfin, linkedFile: file)
+    }
+
+    /// A chooser inspection never renews a ticket. The transfer itself still
+    /// checks the linked owner, credential and route on every request.
+    func isCurrentJellyfinRoute(_ url: URL, now: Date = Date()) -> Bool {
+        lock.withLock {
+            let key = url.lastPathComponent
+            guard let port, url.absoluteString == "http://127.0.0.1:\(port)/jellyfin/\(key)",
+                  let route = routes[key], route.scope == .jellyfin, route.linkedFile != nil else { return false }
+            return route.expiresAt > now && route.hardExpiresAt > now
+        }
+    }
+
+    #if MEDIA_SERVER_FIXTURES
+    func linkedFileForFixture(_ url: URL) -> LinkedFile? { route(for: url.lastPathComponent)?.linkedFile }
+    #endif
+
     private func register(upstream: URL, headers: [String: String], providerID: String?, scope: RouteScope,
-                          now: Date = Date()) throws -> URL {
-        guard isAllowed(upstream, scope: scope) else { throw Failure.invalidStream }
+                          linkedFile: LinkedFile? = nil, now: Date = Date()) throws -> URL {
+        guard scope == .jellyfin ? linkedFile?.file.url == upstream : isAllowed(upstream, scope: scope) else { throw Failure.invalidStream }
         lock.lock()
         defer { lock.unlock() }
         pruneLocked(now: now)
         guard let port else { throw Failure.unavailable }
         if let token = routes.first(where: {
             $0.value.upstream == upstream && $0.value.headers == safeHeaders(headers)
-                && $0.value.providerID == providerID && $0.value.scope == scope
+                && $0.value.providerID == providerID && $0.value.scope == scope && $0.value.linkedFile == linkedFile
         })?.key {
             return URL(string: "http://127.0.0.1:\(port)/\(scope.rawValue)/\(token)")!
         }
@@ -169,7 +241,7 @@ final class CommunityStreamGateway: @unchecked Sendable {
         }
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         routes[token] = Route(upstream: upstream, headers: safeHeaders(headers), scope: scope, expiresAt: now.addingTimeInterval(routeLifetime),
-                              hardExpiresAt: now.addingTimeInterval(maximumRouteLifetime), providerID: providerID)
+                              hardExpiresAt: now.addingTimeInterval(maximumRouteLifetime), providerID: providerID, linkedFile: linkedFile)
         return URL(string: "http://127.0.0.1:\(port)/\(scope.rawValue)/\(token)")!
     }
 
@@ -276,6 +348,24 @@ final class CommunityStreamGateway: @unchecked Sendable {
 
     private func serve(_ connection: NWConnection, request: ClientRequest) async {
         guard let route = route(for: request.token), route.scope == request.scope else { reply(connection, status: "404 Not Found"); return }
+        if request.scope == .jellyfin {
+            guard let file = route.linkedFile else { reply(connection, status: "404 Not Found"); return }
+            let state = ForwardState(method: request.method, upstream: route.upstream, headers: [:], maximumPlaylistBytes: 0)
+            do {
+                try await file.forward(method: request.method, range: request.range, live: { [weak self] in
+                    self?.route(for: request.token)?.linkedFile === file
+                }, onHead: { [self] head in
+                    try await state.accept(head: head) { status, fields in
+                        try await self.sendHead(connection, status: status, headers: fields)
+                    }
+                }, onBody: { [self] bytes in try await self.sendBody(connection, body: bytes) })
+                connection.cancel()
+            } catch {
+                if state.hasSentHead { connection.cancel() }
+                else { reply(connection, status: "403 Forbidden") }
+            }
+            return
+        }
         var headers = route.headers
         if let range = request.range { headers["Range"] = range }
         do {
@@ -362,7 +452,7 @@ final class CommunityStreamGateway: @unchecked Sendable {
         // survive normal token rotation while a forgotten token still disappears deterministically.
         route = Route(upstream: route.upstream, headers: route.headers, scope: route.scope,
                       expiresAt: min(route.hardExpiresAt, now.addingTimeInterval(routeLifetime)),
-                      hardExpiresAt: route.hardExpiresAt, providerID: route.providerID)
+                      hardExpiresAt: route.hardExpiresAt, providerID: route.providerID, linkedFile: route.linkedFile)
         routes[token] = route
         return route
     }
@@ -421,6 +511,7 @@ final class CommunityStreamGateway: @unchecked Sendable {
 
     private func isAllowed(_ url: URL, scope: RouteScope) -> Bool {
         switch scope {
+        case .jellyfin: return false // Never permit URL-only registration or playlist children.
         case .community:
             return url.scheme?.lowercased() == "https" && JSProviderURLPolicy.default.isAllowed(url)
         case .debrid:

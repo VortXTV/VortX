@@ -41,6 +41,10 @@ struct SettingsView: View {
     // Per-tab bar visibility (#117): the four hideable tabs, one key each (TabBarPrefs). Home,
     // Add-ons, and Settings have no toggle so the app can never lose its anchor or this screen.
     @AppStorage(TabBarPrefs.hideLive) private var hideLiveTab = false
+    // Ambient screen (AmbientIdle): this television only, off until turned on.
+    @AppStorage(AmbientIdle.enabledKey) private var ambientEnabled = AmbientIdle.enabledDefault
+    @AppStorage(AmbientIdle.delayKey) private var ambientDelayMinutes = AmbientIdle.delayDefaultMinutes
+    @AppStorage(AmbientIdle.genericArtKey) private var ambientGenericArt = AmbientIdle.genericArtDefault
     @AppStorage(TabBarPrefs.hideDiscover) private var hideDiscoverTab = false
     @AppStorage(TabBarPrefs.hideLibrary) private var hideLibraryTab = false
     @AppStorage(TabBarPrefs.hideSearch) private var hideSearchTab = false
@@ -55,6 +59,7 @@ struct SettingsView: View {
     // Bumped when a PIN profile's shelf choice is stored. That choice lives under a per-profile key no @AppStorage
     // observes, so the row reads this to redraw with the value just stored.
     @State private var topShelfPinRevision = 0
+    @State private var topShelfRefreshStatus: String?
     @AppStorage("vortx.collections.refreshCadence") private var hubCadence = "daily"
     @AppStorage("vortx.detail.showFinancials") private var showFinancials = true
     @AppStorage("vortx.spoilerBlur") private var spoilerBlur = true
@@ -130,12 +135,26 @@ struct SettingsView: View {
     /// guard and the binge-boundary guard in TVPlayerView (and PlayerScreen, same key), so playback never
     /// pauses to ask and auto-advance always proceeds straight through. SAME key iOS/Mac binds.
     @AppStorage("vortx.stillWatchingPrompt") private var stillWatchingPromptEnabled = true
+    @AppStorage(BadSourceAutoRetrySetting.key) private var badSourceAutoRetry = BadSourceAutoRetrySetting.defaultEnabled
     @AppStorage("vortx.stillWatchingAfterEpisodes") private var stillWatchingAfterEpisodes = 4
+    /// Time label and Show clock: the time beside the progress bar (Total, Time left or Ends at) and the time of
+    /// day on the player bar. Kept on this device under the same keys as iPhone, iPad, Mac, Android and the web
+    /// (PlayerTimeLabel.swift). Apple TV has no press and hold, so its hold speed row lives on the other screens.
+    @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var timeLabelModeRaw = PlayerTimeLabelCore.defaultMode.rawValue
+    @AppStorage(PlayerTimeLabelCore.Keys.showClock) private var showPlayerClock = PlayerTimeLabelCore.defaultShowClock
+    /// Use a game controller: a controller's buttons in the player. Off by default and kept on this device under the
+    /// same key as Android and the web (ControllerActionTable). The description names the buttons of the
+    /// controller in use, read when it shows and whenever a controller connects or disconnects.
+    @AppStorage(ControllerActionTable.settingKey) private var controllerEnabled = ControllerActionTable.settingDefault
+    @State private var controllerFamily: ControllerGlyphFamily?
     // Default player volume 0-100 (D5): the level a new playback starts at. The in-player volume slider
     // writes this same key, so the last level persists; this picker sets it explicitly. SAME key as iOS/Mac.
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
     // Compact source rows (#117): parsed quality line instead of the raw release name. SAME key as iOS/Mac.
     @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
+    // Remember filters: the source list's chips carry to the next title for this profile on this device.
+    // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key iOS/Mac and Android bind.
+    @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
     // New-episode alerts (F5): a local notification at each upcoming episode's air time. Default ON. SAME key
     // the iOS view's NewEpisodeNotifications.enabledKey resolves to ("stremiox.notifyNewEpisodes"); that type
     // lives in a SourcesiOS file the tvOS target does not compile, so tvOS reads the raw key and requests
@@ -221,8 +240,6 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Settings").screenTitleStyle()
-                // Keep the move state visible above both categories and global search results.
-                seedingBanner
                 searchSection
                 if isSearching {
                     if !hasAnySettingsMatch { noSettingsMatchSection }
@@ -412,60 +429,46 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: Move seeding (Phase 0 of the com.vortx move)
-
-    /// The persistent Settings twin of the launch nag (MoveSeedingNagTV): while this Apple TV owes its
-    /// first VortX-account sync it prompts (the keyboard-free QR sign-in via LoginView, plus the QR
-    /// backup-direction flow); once seeded it confirms with the live last-sync time.
-    // Layout is the ORIGINAL inline builder (do not extract or wrap in an added VStack/Group: that
-    // changed the banner's proposed width, button width, and spatial-focus grouping). Type erasure is
-    // NOT applied here: the `section()` helper below returns AnyView, so this whole banner enters
-    // SettingsView.body as a single AnyView already, which is what bounds body's metadata. The nested
-    // conditional here forms only as `section`'s Content parameter, off body's own type. See
-    // DIS-260720-02 / FAIL-260720-114.
-    @ViewBuilder private var seedingBanner: some View {
-        section(String(localized: "Moving day")) {
-            if vortxSync.hasCompletedFirstSync {
-                HStack(spacing: Theme.Space.md) {
-                    Image(systemName: "checkmark.icloud.fill")
-                        .font(.system(size: 40)).foregroundStyle(Theme.Palette.accent)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(MoveSeeding.backedUpLine(
-                            synchronizationIsComplete: vortxSync.synchronizationIsComplete,
-                            pendingSettingsMessage: vortxSync.pendingSettingsMessage
-                        ))
-                            .font(Theme.Typography.body.weight(.semibold))
-                            .foregroundStyle(Theme.Palette.textPrimary)
-                        Text(MoveSeeding.lastSyncLine(vortxSync.lastSyncAt))
-                            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                    }
-                    Spacer(minLength: 0)
+    // Keep the live sync state with the backup actions, including changes still pending.
+    @ViewBuilder private var backupStatus: some View {
+        if vortxSync.hasCompletedFirstSync {
+            HStack(spacing: Theme.Space.md) {
+                Image(systemName: "checkmark.icloud.fill")
+                    .font(.system(size: 40)).foregroundStyle(Theme.Palette.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(MoveSeeding.backedUpLine(
+                        synchronizationIsComplete: vortxSync.synchronizationIsComplete,
+                        pendingSettingsMessage: vortxSync.pendingSettingsMessage
+                    ))
+                        .font(Theme.Typography.body.weight(.semibold))
+                        .foregroundStyle(Theme.Palette.textPrimary)
+                    Text(MoveSeeding.lastSyncLine(vortxSync.lastSyncAt))
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 }
-            } else {
-                Label(MoveSeeding.headline, systemImage: "shippingbox.fill")
-                    .font(Theme.Typography.body.weight(.semibold))
-                    .foregroundStyle(Theme.Palette.textPrimary)
-                Text(MoveSeeding.message)
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                if vortxSync.isSignedIn {
-                    // Signed in but the first round-trip has not landed yet: offer the manual kick.
-                    Button {
-                        Task { await vortxSync.pushThisDevice() }
-                    } label: {
-                        Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .buttonStyle(PrimaryActionStyle())
-                } else {
-                    NavigationLink { LoginView(account: account) } label: {
-                        Label("Sign in / Create account", systemImage: "person.crop.circle")
-                    }
-                    .buttonStyle(PrimaryActionStyle())
-                    NavigationLink { BackupExportView() } label: {
-                        Label("Back up this Apple TV", systemImage: "arrow.up.circle")
-                    }
-                    .buttonStyle(ChipButtonStyle(selected: false))
-                }
+                Spacer(minLength: 0)
             }
+        } else if vortxSync.isSignedIn {
+            Text(MoveSeeding.backedUpLine(
+                synchronizationIsComplete: false,
+                pendingSettingsMessage: vortxSync.pendingSettingsMessage
+            ))
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            Button {
+                Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }
+            } label: {
+                Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .buttonStyle(PrimaryActionStyle())
+        } else {
+            Label(MoveSeeding.headline, systemImage: "icloud")
+                .font(Theme.Typography.body.weight(.semibold))
+                .foregroundStyle(Theme.Palette.textPrimary)
+            Text(MoveSeeding.message)
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            NavigationLink { LoginView(account: account) } label: {
+                Label("Sign in / Create account", systemImage: "person.crop.circle")
+            }
+            .buttonStyle(PrimaryActionStyle())
         }
     }
 
@@ -678,6 +681,10 @@ struct SettingsView: View {
                 Label("Seek bar style", systemImage: "slider.horizontal.below.rectangle")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
+            NavigationLink { HostedPreviewSettings() } label: {
+                Label("Your preview server", systemImage: "photo.on.rectangle")
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
             choiceRow(String(localized: "Community scrub previews"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { communityTrickplay ? "1" : "0" }, set: { communityTrickplay = ($0 == "1") }))
             Text("Share and reuse scrub-preview thumbnails across the community, so previews appear instantly without each device regenerating them. Only the generated thumbnails are shared, never any account data.")
@@ -695,6 +702,10 @@ struct SettingsView: View {
                       selection: Binding(get: { autoAddLibrary ? "1" : "0" }, set: { autoAddLibrary = ($0 == "1") }))
             Text("Adds a title to your Library once about a minute of it has played, so it is easy to find again.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            choiceRow(String(localized: "Automatically retry failed sources"), [("0", "Off"), ("1", "On")],
+                      selection: Binding(get: { badSourceAutoRetry ? "1" : "0" }, set: { badSourceAutoRetry = ($0 == "1") }))
+            Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             choiceRow(String(localized: "Still watching prompt"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { stillWatchingPromptEnabled ? "1" : "0" }, set: { stillWatchingPromptEnabled = ($0 == "1") }))
             Text("Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.")
@@ -705,6 +716,25 @@ struct SettingsView: View {
                           selection: Binding(get: { String(max(1, stillWatchingAfterEpisodes)) },
                                              set: { stillWatchingAfterEpisodes = Int($0) ?? 4 }))
             }
+            choiceRow(PlayerTimeChrome.text("SETTING_TIME_LABEL"),
+                      PlayerTimeLabelCore.Mode.allCases.map { (id: $0.rawValue, label: PlayerTimeChrome.modeTitle($0)) },
+                      selection: Binding(get: { PlayerTimeLabelCore.parseTimeLabelMode(timeLabelModeRaw).rawValue },
+                                         set: { timeLabelModeRaw = $0 }))
+            Text(PlayerTimeChrome.text("SETTING_TIME_LABEL_DESCRIPTION"))
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            choiceRow(PlayerTimeChrome.text("SETTING_CLOCK"), [("0", "Off"), ("1", "On")],
+                      selection: Binding(get: { showPlayerClock ? "1" : "0" }, set: { showPlayerClock = ($0 == "1") }))
+            Text(PlayerTimeChrome.text("SETTING_CLOCK_DESCRIPTION"))
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            // The focus engine already moves, chooses and goes back with a controller; this switch adds its other
+            // buttons in the player.
+            choiceRow(PlayerControllerCopy.toggleLabel, [("0", "Off"), ("1", "On")],
+                      selection: Binding(get: { controllerEnabled ? "1" : "0" }, set: { controllerEnabled = ($0 == "1") }))
+            Text(PlayerControllerCopy.description(family: controllerFamily, platform: .appleTV))
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                .accessibilityLabel(PlayerControllerCopy.description(family: controllerFamily, platform: .appleTV, spoken: true))
+                .onAppear { controllerFamily = PlayerControllerPad.connectedFamily() }
+                .onReceive(PlayerControllerPad.changes) { _ in controllerFamily = PlayerControllerPad.connectedFamily() }
         }
     }
 
@@ -1002,6 +1032,7 @@ struct SettingsView: View {
     private var appearanceSection: some View {
         section("Appearance") {
             ContinueWatchingSettingsView()
+            WatchPartySettingsToggle()
             ThemeAccentPicker(selection: $theme.accentID).focusSection()
             ThemeBackgroundPicker(oled: $theme.oled).focusSection()
             Text("Accent recolors focus, selection, and progress across the app. OLED Black uses true black, best on AMOLED panels.")
@@ -1034,6 +1065,8 @@ struct SettingsView: View {
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
 
             topShelfSettings
+
+            ambientSettings
 
             choiceRow(String(localized: "Collections on Home"), [("1", "Show"), ("0", "Hide")],
                       selection: Binding(get: { catalogPrefs.showCollectionsHome ? "1" : "0" }, set: { catalogPrefs.showCollectionsHome = ($0 == "1") }))
@@ -1133,6 +1166,25 @@ struct SettingsView: View {
         }
     }
 
+    /// Settings > Appearance > Ambient screen. All three choices stay on this Apple TV.
+    @ViewBuilder private var ambientSettings: some View {
+        choiceRow(String(localized: "Ambient screen"), [("1", String(localized: "On")), ("0", String(localized: "Off"))],
+                  selection: Binding(get: { ambientEnabled ? "1" : "0" }, set: { ambientEnabled = ($0 == "1") }))
+        Text("When VortX sits untouched, show your shows full screen, slowly drifting and dimming. Select on a show you are watching resumes it; any other button just closes it. After an hour the Apple TV screen saver or sleep takes over. Never during playback.")
+            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        if ambientEnabled {
+            choiceRow(String(localized: "Start ambient after"),
+                      AmbientIdle.delayChoices.map { (id: String($0), label: String(localized: "\($0) min")) },
+                      selection: Binding(get: { String(AmbientIdle.delayMinutes(stored: ambientDelayMinutes)) },
+                                         set: { ambientDelayMinutes = AmbientIdle.delayMinutes(stored: Int($0)) }))
+            choiceRow(String(localized: "Ambient artwork"),
+                      [("0", String(localized: "My shows")), ("1", String(localized: "Generic"))],
+                      selection: Binding(get: { ambientGenericArt ? "1" : "0" }, set: { ambientGenericArt = ($0 == "1") }))
+            Text("Generic shows only the time over a plain background, so nothing you watch appears on the screen. A Kids profile only ever shows its own shows.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        }
+    }
+
     /// The Top Shelf rows: what tvOS shows on its OWN Home screen when VortX is focused, above the app grid. That
     /// screen is visible to the whole room the moment the TV wakes, without opening VortX and without passing the
     /// profile picker.
@@ -1193,14 +1245,34 @@ struct SettingsView: View {
                 Text("This profile has a PIN, and the TV Home screen is visible without it. VortX keeps this profile off that screen unless you choose Show. Changing or removing the PIN turns this off again.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
+            Button {
+                topShelfRefreshStatus = TopShelfSnapshotWriter.refreshFromSettings()
+            } label: {
+                Label("Refresh TV Home screen", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            if let topShelfRefreshStatus {
+                Text(topShelfRefreshStatus)
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
         } else {
-            Text("The TV Home screen shelf is part of VortX. VortX Lite does not include it.")
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if Self.isLite {
+                Text("The TV Home screen shelf is part of VortX. VortX Lite does not include it.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            } else {
+                missingShelfExtension
+            }
         }
     }
 
     /// Whether this app ships the Top Shelf extension. VortX Lite does not, by design.
     private static let shipsTopShelf = TopShelfSnapshot.topShelfBundle(for: .main) != nil
+    private static let isLite = TopShelfSnapshot.urlScheme == "vortx-lite"
+
+    private var missingShelfExtension: some View {
+        Text("This installation is missing the Top Shelf extension. Keep extensions enabled when signing and installing VortX.")
+            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+    }
 
     // MARK: Stream source preferences
 
@@ -1314,10 +1386,20 @@ struct SettingsView: View {
             Text("Max quality caps the resolution shown; Minimum quality hides sources below the floor. Sources with no stated resolution are kept unless the Stated quality chip is on.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
 
+            SourceBadgeSettings()
             // Compact source rows (#117): display-only (SAME vortx.streams.compactLabels key iOS/Mac binds).
             choiceRow(String(localized: "Compact source rows"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { compactStreamLabels ? "1" : "0" }, set: { compactStreamLabels = ($0 == "1") }))
             Text("Show each source as its parsed quality line (resolution, format, size) instead of the raw release name.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+
+            // Remember filters: device-local, per profile; turning it off forgets what was kept.
+            choiceRow(String(localized: "Remember filters"), [("0", "Off"), ("1", "On")],
+                      selection: Binding(get: { rememberQuickFilters ? "1" : "0" }, set: { (value: String) in
+                          rememberQuickFilters = (value == "1")
+                          if !rememberQuickFilters { SourceQuickFilterMemory.forgetAll() }
+                      }))
+            Text("Keep your Cache, range and codec choices in the source list for the next title, for this profile on this Apple TV. The search always starts empty.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
 
             // Pinned sources: long-press a source on any title to pin it; this clears them all. Shown only
@@ -1437,16 +1519,18 @@ struct SettingsView: View {
 
     private var subtitleSection: some View {
         section("Subtitle Style") {
+            SubtitleAppearanceSettings(base: .init(font: subFont, size: subSize, scale: SubtitleStyle.safeScale(subSizeScale),
+                                                     color: subColor, brightness: subBrightness, background: subBackground))
             choiceRow(String(localized: "Font"), SubtitleStyle.fonts.map { ($0.id, $0.label) }, selection: $subFont)
             choiceRow(String(localized: "Size"), SubtitleStyle.sizes.map { ($0.id, $0.label) }, selection: $subSize)
-            stepperRow(String(localized: "Fine size"), value: subSizeScale,
+            stepperRow(String(localized: "Fine size"), value: SubtitleStyle.safeScale(subSizeScale),
                        range: SubtitleStyle.sizeScaleRange,
                        onMinus: { adjustSubScale(-1) },
                        onPlus: { adjustSubScale(1) })
             choiceRow(String(localized: "Color"), SubtitleStyle.colors.map { ($0.id, $0.label) }, selection: $subColor)
             choiceRow(String(localized: "Brightness"), SubtitleStyle.brightnessLevels.map { ($0.id, $0.label) }, selection: $subBrightness)
             choiceRow("Background", SubtitleStyle.backgrounds.map { ($0.id, $0.label) }, selection: $subBackground)
-            Text("Styles the built-in player's subtitles. Pick which subtitle track to show from the player while watching.")
+            Text(SubtitleAppearanceActions.limits)
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
         }
     }
@@ -1586,7 +1670,7 @@ struct SettingsView: View {
     }
 
     private func adjustSubScale(_ direction: Int) {
-        let next = subSizeScale + Double(direction) * SubtitleStyle.sizeScaleStep
+        let next = SubtitleStyle.safeScale(subSizeScale) + Double(direction) * SubtitleStyle.sizeScaleStep
         let clamped = min(max(next, SubtitleStyle.sizeScaleRange.lowerBound), SubtitleStyle.sizeScaleRange.upperBound)
         subSizeScale = (clamped * 100).rounded() / 100
         ProfileStore.shared.capturePlayback()
@@ -1619,6 +1703,7 @@ struct SettingsView: View {
 
     private var backupSection: some View {
         section("Backup & Restore") {
+            backupStatus
             Text("A backup saves your profiles, theme, and player preferences so they travel with you and survive a future major update. On iPhone, iPad, and Mac you can save that to a file today.")
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
@@ -1858,50 +1943,10 @@ private struct AccentCircle: View {
     }
 }
 
-/// One tapped Upcoming row, routed to its detail page. `metaId` is the meta (series / movie) catalog id.
-private struct TVUpcomingSelection: Identifiable {
-    let metaId: String
-    let type: String
-    var id: String { metaId + "|" + type }
-}
-
-/// The Settings "Upcoming" entry: a self-contained calendar of the next air / release dates of the user's
-/// library AND watchlisted titles. Owns its own `ReleaseCalendarModel` (so it is reachable without visiting
-/// Home) and refreshes it via `refreshUpcoming`, which folds the local watchlist (`LibraryAutoAdd`) in beside
-/// the library. A tapped row opens that title's `DetailView` in a sheet with its own NavigationStack, so the
-/// detail page keeps the navigation context its internal source / episode links need.
 struct TVUpcomingScreen: View {
-    @EnvironmentObject private var core: CoreBridge
-    @EnvironmentObject private var account: StremioAccount
     @StateObject private var releaseCalendar = ReleaseCalendarModel()
-    @State private var selected: TVUpcomingSelection?
 
     var body: some View {
-        UpcomingView(model: releaseCalendar) { id, type in
-            selected = TVUpcomingSelection(metaId: id, type: type)
-        }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
-        .onAppear { refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: LibraryAutoAdd.watchlistChangedNote)) { _ in refresh() }
-        .onChange(of: core.library?.catalog.count ?? 0) { refresh() }
-        .onChange(of: account.addons.count) { refresh() }
-        .sheet(item: $selected) { sel in
-            NavigationStack { DetailView(type: sel.type, id: sel.metaId) }
-        }
-    }
-
-    /// Derived exactly like the Home `refreshReleaseCalendar`: series / movie library ids + names / posters and
-    /// the `providesMeta` add-on bases, handed to `refreshUpcoming` (which adds the watchlisted-not-in-library titles).
-    private func refresh() {
-        let catalog = core.library?.catalog ?? []
-        let bases = account.addons.filter { $0.providesMeta }.map(\.baseUrl)
-        let series = catalog.filter { $0.type == "series" }
-        let seriesNames = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let movies = catalog.filter { $0.type == "movie" }
-        let movieNames = Dictionary(movies.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let moviePosters = Dictionary(movies.compactMap { m in m.poster.map { (m.id, $0) } }, uniquingKeysWith: { a, _ in a })
-        releaseCalendar.refreshUpcoming(librarySeriesIDs: series.map(\.id), librarySeriesNames: seriesNames,
-                                        libraryMovieIDs: movies.map(\.id), libraryMovieNames: movieNames,
-                                        libraryMoviePosters: moviePosters, metaBases: bases)
+        UpcomingView(model: releaseCalendar)
     }
 }

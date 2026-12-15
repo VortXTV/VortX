@@ -44,6 +44,8 @@ import com.vortx.android.model.Playable
 import com.vortx.android.network.NetworkShare
 import com.vortx.android.network.NetworkShareStore
 import com.vortx.android.ui.components.Chip
+import com.vortx.android.ui.network.NetworkFolderPinControl
+import com.vortx.android.ui.network.NetworkShareBrowserState
 import com.vortx.android.ui.network.addReportingError
 import com.vortx.android.ui.network.rememberNetworkShareBrowser
 import com.vortx.android.ui.network.sizeLabel
@@ -60,11 +62,12 @@ import kotlinx.coroutines.launch
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NetworkSharesScreen(onBack: () -> Unit, onPlay: (Playable) -> Unit, modifier: Modifier = Modifier) {
-    val browser = rememberNetworkShareBrowser()
+fun NetworkSharesScreen(onBack: () -> Unit, onPlay: (Playable) -> Unit, modifier: Modifier = Modifier,
+                        homeBrowser: NetworkShareBrowserState? = null) {
+    val browser = homeBrowser ?: rememberNetworkShareBrowser()
     val shares by browser.store.shares.collectAsStateWithLifecycle()
-    var adding by remember { mutableStateOf(false) }
-    var removing by remember { mutableStateOf<NetworkShare?>(null) }
+    var adding by remember(browser) { mutableStateOf(false) }
+    var removing by remember(browser) { mutableStateOf<NetworkShare?>(null) }
     val leave = { if (!browser.back()) onBack() }
     BackHandler { leave() }
     val level = browser.current
@@ -73,6 +76,10 @@ fun NetworkSharesScreen(onBack: () -> Unit, onPlay: (Playable) -> Unit, modifier
             title = { Text(level?.title ?: "Network shares", style = VortXTheme.type.screenTitle) },
             navigationIcon = { IconButton(onClick = leave) { Icon(VortXIcons.back, "Back") } },
         )
+        if (browser.viewer == null) {
+            Note("Network shares are unavailable for this profile.")
+            return@Column
+        }
         LazyColumn(
             contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -91,6 +98,9 @@ fun NetworkSharesScreen(onBack: () -> Unit, onPlay: (Playable) -> Unit, modifier
                         trailing = { IconButton(onClick = { removing = share }) { Icon(Icons.Filled.Delete, "Remove ${share.name}") } })
                 }
             } else {
+                if (level.folder != null && (browser.entries != null || browser.error != null)) {
+                    item { NetworkFolderPinControl(browser, tv = false) }
+                }
                 browser.playError?.let { message ->
                     item { Text(message, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) }
                 }
@@ -115,11 +125,15 @@ fun NetworkSharesScreen(onBack: () -> Unit, onPlay: (Playable) -> Unit, modifier
     }
     if (adding) AddShareDialog(browser.store, onDone = { adding = false })
     removing?.let { share ->
+        var failed by remember(share) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { removing = null },
             title = { Text("Remove this share?") },
-            text = { Text("Its address and saved password are deleted from this device. Nothing on the share changes.") },
-            confirmButton = { TextButton(onClick = { browser.store.remove(share); removing = null }) { Text("Remove") } },
+            text = { Text(if (failed) "Couldn’t remove this share. Reopen Network shares and try again."
+                else "This deletes its address, saved password and all Home pins on this device. Files on the share stay unchanged.") },
+            confirmButton = { TextButton(onClick = {
+                if (browser.remove(share)) removing = null else failed = true
+            }) { Text("Remove") } },
             dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
         )
     }

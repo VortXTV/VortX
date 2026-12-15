@@ -81,11 +81,17 @@ class ExoPlayerEngineStatePolicyTest {
         val loadStart = source.indexOf("override fun load(playable: Playable)")
         val loadEnd = source.indexOf("override fun play()", startIndex = loadStart)
         val load = source.substring(loadStart, loadEnd)
-        val adaptiveBranch = load.indexOf("if (playable.audioUrl != null)")
+        val serverBranch = load.indexOf("if (server != null)")
 
-        assertTrue(load.indexOf("_state.value = freshPlayerStateForLoad()") in 0 until adaptiveBranch)
-        assertEquals(2, load.split("admittedResumePosition(playable.startPositionMs)").size - 1)
-        assertTrue(load.indexOf("val subtitleConfigs =") in 0 until adaptiveBranch)
+        assertTrue(load.indexOf("_state.value = freshPlayerStateForLoad()") in 0 until serverBranch)
+        assertTrue(load.indexOf("val subtitleConfigs =") in 0 until serverBranch)
+        assertEquals(3, load.split("admittedResumePosition(playable.startPositionMs)").size - 1)
+        loadRoutes(source).forEach { route ->
+            val prepare = route.indexOf("player.prepare()")
+            val resume = route.indexOf("(remountPositionMs ?: admittedResumePosition(playable.startPositionMs))?.let(player::seekTo)")
+            assertTrue(resume in 0 until prepare)
+            assertTrue(route.indexOf("createExternalSubtitleSources(subtitleConfigs,") in 0 until resume)
+        }
         assertTrue(source.contains("_state.value = _state.value.withPlaybackError()"))
         assertTrue(source.contains("_state.value = _state.value.withPlaybackStatus("))
     }
@@ -101,7 +107,13 @@ class ExoPlayerEngineStatePolicyTest {
         val source = readSource("ExoPlayerEngine.kt")
         assertTrue(source.contains("ExoSubtitleRemountIntent(player.currentPosition.coerceAtLeast(0L), player.playWhenReady)"))
         assertTrue(source.contains("load(updated, playWhenReady = intent.playWhenReady, remountPositionMs = intent.positionMs)"))
-        assertEquals(2, source.split("player.playWhenReady = playWhenReady").size - 1)
+        assertEquals(3, source.split("player.playWhenReady = playWhenReady").size - 1)
+        loadRoutes(source).forEach { route ->
+            val media = route.indexOf("player.setMediaSource(")
+            val intent = route.indexOf("player.playWhenReady = playWhenReady")
+            assertTrue(media in 0 until intent)
+            assertTrue(intent in 0 until route.indexOf("player.prepare()"))
+        }
         assertFalse(source.contains("player.playWhenReady = true"))
     }
 
@@ -291,15 +303,31 @@ class ExoPlayerEngineStatePolicyTest {
         val metadata = source.substring(metadataStart, metadataEnd)
         assertFalse(metadata.contains("player.videoFormat"))
         assertFalse(metadata.contains("player.audioFormat"))
-        assertEquals(2, source.split(".setTag(metadataLoad)").size - 1)
+        assertEquals(3, source.split(".setTag(metadataLoad)").size - 1)
+        loadRoutes(source).forEach { route ->
+            assertTrue(route.indexOf(".setTag(metadataLoad)") in 0 until route.indexOf("player.setMediaSource("))
+        }
         assertTrue(source.contains("player.addAnalyticsListener(metadataListener)"))
         assertTrue(source.contains("player.removeAnalyticsListener(metadataListener)"))
         val releaseStart = source.indexOf("override fun release()")
         val release = source.substring(releaseStart, source.indexOf("@Composable", releaseStart))
-        assertTrue(release.indexOf("metadataInputs.release()") < release.indexOf("player.release()"))
-        assertTrue(release.indexOf("copy(metadata = PlaybackMetadata())") < release.indexOf("player.release()"))
+        val retire = release.indexOf("metadataInputs.release()")
+        val clear = release.indexOf("copy(metadata = PlaybackMetadata(), startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)")
+        assertTrue(retire in 0 until clear)
+        assertTrue(clear in 0 until release.indexOf("player.release()"))
         assertTrue(source.contains("if (metadataInputs.isReleased) return"))
         assertTrue(source.contains("metadataInputs.fail()\n            _state.value = _state.value.withPlaybackError()"))
+    }
+
+    /** Check the leased server, split audio and ordinary routes independently. Duplicates cannot cover a missing path. */
+    private fun loadRoutes(source: String): List<String> {
+        val start = source.indexOf("private fun load(playable: Playable,")
+        val server = source.indexOf("if (server != null)", start)
+        val split = source.indexOf("if (playable.audioUrl != null)", server)
+        val ordinary = source.indexOf("val trailerUa =", split)
+        val end = source.indexOf("private fun createExternalSubtitleSources(", ordinary)
+        assertTrue(start >= 0 && start < server && server < split && split < ordinary && ordinary < end)
+        return listOf(source.substring(server, split), source.substring(split, ordinary), source.substring(ordinary, end))
     }
 
     private fun readSource(name: String): String {

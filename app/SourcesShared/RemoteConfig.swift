@@ -239,7 +239,7 @@ struct RemoteConfigData: Decodable {
         let torBoxSearch: Bool?        // TorBoxSearchSource master gate (baked OFF; remote ON re-enables it)
         let refindSources: Bool?       // "Re-find sources" control master gate (baked ON; backend kill switch)
         let communityJSPlugins: Bool?  // JSProviderSource master gate (baked OFF; ships dark, remote ON enables)
-        let watchParty: Bool?          // Watch Party entry points (baked OFF until its account-service routes are live)
+        let watchPartyBeta2: Bool?     // Only the verified beta may consult the room availability endpoint.
         let aetherEngine: Bool?        // AetherEngine player choice on every Apple app (baked ON; remote OFF is the kill switch)
         let skipVortxLayer: Bool?
         let aniSkip: Bool?
@@ -268,6 +268,29 @@ struct RemoteConfigData: Decodable {
         // The Apple TV Top Shelf spotlight. Baked ON; setting this false remotely shows the shelf as rows of
         // posters for everyone, without shipping a build. Read only by the Apple TV app.
         let topShelfSpotlight: Bool?
+        // The binge final transport: libmpv opens the prepared next episode's resolved media URL instead of
+        // replaying the add-on redirect (PreparedTransportPolicy). Baked ON; false keeps every advance on the
+        // add-on link, without shipping a build. Read by iOS, macOS and Apple TV; Android reads the same key.
+        let bingeFinalTransport: Bool?
+        // The libmpv prefetch handoff: the next episode opens while the current one ends
+        // (BingePrefetchHandoff.swift). Baked ON for Mac, iPhone and iPad and OFF for Apple TV
+        // (BingePrefetchConfig.bakedDefault); a remote value turns it on or off per fleet without a build.
+        // Android reads its own key (bingePrefetchHandoffAndroid), so this one never turns it on.
+        let bingePrefetchHandoff: Bool?
+        // A malformed optional switch must not discard unrelated updates or a master shutdown.
+        struct OptionalSwitch: Decodable {
+            let value: Bool?
+            init(from decoder: Decoder) {
+                value = try? decoder.singleValueContainer().decode(Bool.self)
+            }
+        }
+        let sourceOrderComparison: OptionalSwitch?
+        let sourceGradeComparison: OptionalSwitch?
+        let protectedUsenetControl: OptionalSwitch?
+        let usenetSegmentHealth: OptionalSwitch?
+        // Ambient screen (AmbientIdle.remoteFeature). Baked ON (the viewer still has to turn ambient on in
+        // Settings); a remote false stops it on every Apple TV without a build. Android reads the same key.
+        let ambientScreen: Bool?
     }
     struct Player: Decodable {
         struct ReadAhead: Decodable {
@@ -690,7 +713,14 @@ actor RemoteConfig {
     /// shipping-correct.
     nonisolated(unsafe) private static var _snapshot: ResolvedConfig = .baked
     nonisolated(unsafe) private static var subtitleContributionRevision: UInt64 = 0
+    nonisolated(unsafe) private static var protectedControlRevision = UUID()
     private static let snapshotLock = NSLock()
+
+    static var protectedUsenetGate: UUID? {
+        snapshotLock.lock(); defer { snapshotLock.unlock() }
+        return _snapshot.isFeatureOn("protectedUsenetControl", default: false) ? protectedControlRevision : nil
+    }
+
     static var snapshot: ResolvedConfig {
         snapshotLock.lock(); defer { snapshotLock.unlock() }
         return _snapshot
@@ -752,6 +782,10 @@ actor RemoteConfig {
             _snapshot.subtitleUploadMaxBytes != resolved.subtitleUploadMaxBytes ||
             _snapshot.endpoint("subtitles") != resolved.endpoint("subtitles") {
             subtitleContributionRevision &+= 1
+        }
+        if _snapshot.isFeatureOn("protectedUsenetControl", default: false) !=
+            resolved.isFeatureOn("protectedUsenetControl", default: false) {
+            protectedControlRevision = UUID()
         }
         _snapshot = resolved
         snapshotLock.unlock()
@@ -1069,7 +1103,7 @@ actor RemoteConfig {
             put("xrdbPosters", f.xrdbPosters)
             put("erdbPosters", f.erdbPosters)
             put("collectionsHub", f.collectionsHub)
-            put("watchParty", f.watchParty)
+            put("watchPartyBeta2", f.watchPartyBeta2)
             put("aetherEngine", f.aetherEngine)
             put("torBoxSearch", f.torBoxSearch)
             put("refindSources", f.refindSources)
@@ -1096,6 +1130,13 @@ actor RemoteConfig {
             put("sourceIndex", f.sourceIndex)
             put("dvEnhancementLayer", f.dvEnhancementLayer)
             put("topShelfSpotlight", f.topShelfSpotlight)
+            put("bingeFinalTransport", f.bingeFinalTransport)
+            put("bingePrefetchHandoff", f.bingePrefetchHandoff)
+            put("sourceOrderComparison", f.sourceOrderComparison?.value)
+            put("sourceGradeComparison", f.sourceGradeComparison?.value)
+            put("protectedUsenetControl", f.protectedUsenetControl?.value)
+            put("usenetSegmentHealth", f.usenetSegmentHealth?.value)
+            put("ambientScreen", f.ambientScreen)
         }
 
         return ResolvedConfig(

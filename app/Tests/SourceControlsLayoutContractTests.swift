@@ -18,9 +18,22 @@ enum SourceControlsLayoutContractTests {
         let glass = try String(contentsOfFile: "app/SourcesShared/GlassStyle.swift", encoding: .utf8)
         let chip = glass.components(separatedBy: "func vortxGlassChip(selected: Bool, tint: Color = Theme.Palette.accent) -> some View {")[1]
             .components(separatedBy: "/// A list-row / stream-row")[0]
-        precondition(chip.contains("hugsTightly: true"))
-        precondition(chip.contains("activeFill: selected ? tint.opacity(VortXGlass.chipSelectedAlpha) : nil"))
-        precondition(chip.contains("opaqueTVFill: Theme.Palette.surface2"))
+        precondition(chip.contains("VortXGlassControlModifier(shape: Capsule(style: .continuous), tint: tint,"))
+        precondition(chip.contains("cap: cap, active: selected, shadow: .flat"))
+        precondition(chip.contains("#if os(tvOS)\n        let cap = VortXGlassTier.tint"))
+        precondition(!chip.contains("opaqueTVFill") && !chip.contains(".overlay("))
+        let face = glass.components(separatedBy: "private struct VortXGlassControlModifier")[1]
+            .components(separatedBy: "extension View {")[0]
+        precondition(face.contains("reduceTransparency || contrast == .increased || !enabled"))
+        precondition(face.contains("VortXGlassGate.roleCap(.chrome), cap"))
+        precondition(face.contains("tint ?? Theme.Palette.accent") && face.contains("case .solid:"))
+        precondition(face.components(separatedBy: ".strokeBorder(").count == 2)
+        let chrome = try String(contentsOfFile: "app/SourcesShared/ChipButtonStyle.swift", encoding: .utf8)
+        precondition(chrome.contains("Color.clear.vortxGlassChip(selected: selected, tint:"))
+        precondition(!chrome.contains("Color.clear.vortxGlassControl("))
+        precondition(source.components(separatedBy: "max(0, compactBottomInset - geo.safeAreaInsets.bottom)").count == 3)
+        precondition(source.contains("episodeHeader(videos, count: visibleEpisodes.count)"))
+        precondition(source.contains("FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) { actions }"))
         let tabs = source.components(separatedBy: "private var sourceAddonTabs: some View {")[1]
             .components(separatedBy: "private func selectSourceAddon(_ addon: String?) {")[0]
         precondition(tabs.contains(".foregroundStyle(selected ? Theme.Palette.accent : Theme.Palette.textSecondary)"))

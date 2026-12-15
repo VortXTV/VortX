@@ -15,8 +15,49 @@
     <string name="player_startup_title">Starting playback</string>
     <string name="player_startup_loading">Starting playback…</string>
 
+    <string name="track_priority_title">Audio and caption preferences</string>
+    <string name="track_priority_detail">Language comes first. These preferences use tags supplied by the player. You can still choose any track during playback.</string>
+    <string name="track_role_any">No audio role preference</string>
+    <string name="track_role_description">Prefer audio description</string>
+    <string name="track_role_hearing">Prefer hearing-impaired audio</string>
+    <string name="track_default_audio">Prefer the default audio track</string>
+    <string name="track_default_audio_detail">When language and role match, use the file default before comparing speaker layouts.</string>
+    <string name="track_prefer_sdh">Prefer subtitles for deaf and hard-of-hearing viewers</string>
+    <string name="track_prefer_sdh_detail">Choose tagged SDH captions when full subtitles are on. This overrides the SDH exclusion for those captions only.</string>
+    <string name="track_follow_audio">Follow the playing audio</string>
+    <string name="track_follow_audio_detail">Use forced captions when the audio matches your first subtitle language. Otherwise show full subtitles. Your own subtitle choices stay in place.</string>
+    <string name="track_tag_description">Audio description</string>
+    <string name="track_tag_hearing">Hearing-impaired audio</string>
+    <string name="track_tag_sdh">SDH</string>
+    <string name="track_tag_commentary">Commentary</string>
+    <string name="track_tag_default">File default</string>
+    <string name="track_tag_forced">Forced</string>
+    <string name="track_reason_description">Preferred description</string>
+    <string name="track_reason_hearing">Preferred hearing support</string>
+    <string name="track_reason_language">Preferred language</string>
+    <string name="track_reason_linked">Matched subtitle preferences</string>
+    <string name="track_reason_player">Player selection</string>
+    <string name="track_reason_saved_audio">Saved audio choice</string>
+    <string name="track_reason_english">English fallback</string>
+    <string name="track_reason_default">Preferred file default</string>
+    <string name="track_reason_route">Matched speaker layout</string>
+    <string name="track_reason_sdh">Preferred captions</string>
+    <string name="track_reason_foreign">Audio language differs</string>
+    <string name="track_reason_same_audio">Audio matches · forced only</string>
+    <string name="track_reason_forced">Forced captions only</string>
+    <string name="track_reason_off">Off for preferred audio</string>
+    <string name="track_reason_unmatched">No matching subtitle</string>
+    <string name="track_reason_series">Saved for this series</string>
+    <string name="track_reason_external">Automatic language match</string>
+    <string name="track_reason_manual">Your selection</string>
+
     <!-- Session-only libmpv owned-label DSP. Shared phone/tablet/TV Audio Settings sheet. -->
     <string name="player_audio_preset_title">Audio preset · this player session</string>
+    <string name="player_save_sound_preset">Save %1$s as my preset</string>
+    <string name="player_saved_sound_detail">For this profile on this device. Choose the saved preset to use it again.</string>
+    <string name="player_no_saved_sound_preset">No saved preset</string>
+    <string name="player_use_saved_sound_preset">Use saved preset · %1$s</string>
+    <string name="player_clear_saved_sound_preset">Clear saved preset</string>
     <string name="player_audio_preset_normal">Normal</string>
     <string name="player_audio_preset_dialogue">Dialogue</string>
     <string name="player_audio_preset_night">Night</string>
@@ -255,6 +296,9 @@
 
     <!-- Installed add-on manifest health, shared by phone/tablet and Android TV. -->
     <string name="addons_title">Add-ons</string>
+    <string name="iptv_main_profile">Switch to Main to manage Live TV playlists.</string>
+    <string name="iptv_cleanup_unverified">An older playlist cleanup is on hold because its account could not be verified. No action has been taken.</string>
+    <string name="addon_shared_profile">This profile shares add-ons with Main. You can turn them on or off and change their order just for this profile. Switch to Main to install, configure or remove add-ons.</string>
     <string name="addon_health_not_checked">Not checked</string>
     <string name="addon_health_checking">Checking…</string>
     <string name="addon_health_online_ms">Online %1$d ms</string>

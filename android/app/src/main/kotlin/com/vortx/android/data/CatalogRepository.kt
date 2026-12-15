@@ -28,6 +28,22 @@ import kotlinx.coroutines.flow.flowOf
 
 enum class AddonAccountReadiness { Checking, Ready, SetupRequired }
 
+/** A viewer-bound add-on editor. Retaining the screen never transfers its writes to another viewer. */
+internal class AddonViewer(
+    val canEdit: Boolean,
+    val repo: CatalogRepository,
+    val token: Any?,
+    val mainOwnerDigest: String? = null,
+    val isCurrent: () -> Boolean,
+)
+
+internal fun CatalogRepository.addonViewers(): Flow<AddonViewer?> =
+    when {
+        this is com.vortx.android.engine.NativeCatalogRepository -> addonViewers()
+        offlineAddonPreview -> flowOf(AddonViewer(true, this, null) { true })
+        else -> flowOf(null)
+    }
+
 internal class AddonAccountSetupRequiredException : IllegalStateException()
 
 /**
@@ -68,6 +84,7 @@ data class ContinueWatchingSnapshot(
 class AddonManagementSnapshot internal constructor(
     val addons: List<InstalledAddon>,
     internal val visibilityOwner: Any? = null,
+    internal val viewerToken: Any? = null,
     private val publication: (() -> Unit) -> Boolean = { action -> action(); true },
 ) {
     fun publishIfCurrent(action: () -> Unit): Boolean {
@@ -300,8 +317,15 @@ interface CatalogRepository {
     /// `ctx.profile.addons`.
     suspend fun installedAddons(): Result<List<InstalledAddon>>
 
+    /**
+     * The add-ons whose catalogs Home lists, in the order Home lists them: this profile's own add-on ranking
+     * when it has one, else the account order. Customize Home lists and groups catalogs by this order.
+     */
+    suspend fun homeCatalogAddons(): Result<List<InstalledAddon>> = installedAddons()
+
     /** Authenticated native storage must be open before account add-ons can be managed. */
     fun addonAccountReadiness(): Flow<AddonAccountReadiness> = flowOf(AddonAccountReadiness.Ready)
+    val offlineAddonPreview: Boolean get() = false
 
     /** A management screen must retain the authority that produced its rows, before any tap is queued. */
     suspend fun addonManagementSnapshot(): Result<AddonManagementSnapshot> =
@@ -443,6 +467,10 @@ interface CatalogRepository {
         episode: Episode? = null,
     ): Result<Playable>
 
+    /** Resolve a chosen download without granting Play authority or replacing a pending Play. */
+    suspend fun resolveForDownload(source: StreamSource, episode: Episode? = null): Result<Playable> =
+        resolve(source, episode)
+
     /// [resolve] for a source the viewer tapped in the source list. Only this entry may let a usenet play
     /// start the one cloud download its account gets per NZB after the viewer's own providers failed.
     /// Automatic picks, next-episode preparation, downloads and in-player switches use [resolve].
@@ -583,6 +611,7 @@ typealias StremioRepository = CatalogRepository
 class PreviewCatalogRepository(
     private val latencyMs: Long = 300L,
 ) : CatalogRepository {
+    override val offlineAddonPreview: Boolean get() = true
 
     private fun sample(prefix: String, type: MediaType, count: Int): List<MetaItem> =
         (1..count).map { i ->

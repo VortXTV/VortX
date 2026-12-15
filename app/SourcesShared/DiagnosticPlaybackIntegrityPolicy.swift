@@ -591,6 +591,27 @@ struct MPVSeekSettlementPolicy<Owner: Equatable> {
     }
 }
 
+/// The next-episode prefetch keeps the playing file open at its end (keep-open=always), so mpv sends no END_FILE
+/// for it. When no frame is left on screen there (a skip landed past what a truncated source can still serve),
+/// mpv seeks to the end by itself and time-pos reads the duration, though playback never got there. Without
+/// keep-open the same end is END_FILE and that seek never happens. While the file is kept open, a sample of a seek
+/// the app did not issue is therefore not delivered while it is unsettled, nor when it reads the end of the file:
+/// mpv can resume from its cache in the same instant, so that seek may already look settled when its sample is
+/// read. Neither progress nor the premature-end guard (`PlaybackCompletionEvidence`, issue 223) may read it. The
+/// app's own seek targets and every other sample are delivered as before.
+enum MPVKeptOpenPositionPolicy {
+    /// Well inside the premature-end guard's smallest tail tolerance (2 s), so a natural end still completes.
+    static let endWindowSeconds = 0.5
+
+    static func delivers(keptOpen: Bool, evidence: MPVSeekSettlementEvidence, lastCommandGeneration: UInt64?,
+                         position: Double, duration: Double?) -> Bool {
+        guard keptOpen, evidence.generation != lastCommandGeneration else { return true }
+        guard evidence.settled else { return false }
+        guard let duration, duration.isFinite, duration > 0, position.isFinite else { return true }
+        return position < duration - endWindowSeconds
+    }
+}
+
 /// A deferred resume seek is optimistic until a settled engine sample proves it landed. When its bounded watchdog gives
 /// up, presentation must return to the proven engine position, but persistence retains the requested floor:
 /// one source's failed seek must not erase an otherwise valid Continue Watching position.
@@ -797,6 +818,18 @@ enum RetryResumeTargetPolicy {
         return requestedResumeSeconds
     }
 
+    /// The requested start of the episode the player owns, for a retry or surface with no owned request. A
+    /// loading advance owns its own start, a committed advance keeps its start, and only the episode the viewer
+    /// opened uses the launch resume (2026-12-13: E16 opened at 865 s, and an ownership gap on E17 would have
+    /// resumed E17 at 865 s).
+    static func episodeOrigin(
+        pendingAdvanceResume: Double?,
+        committedAdvanceResume: Double?,
+        launchResume: Double
+    ) -> Double {
+        pendingAdvanceResume ?? committedAdvanceResume ?? launchResume
+    }
+
     /// A pre-first-frame retry belongs to the active load's requested origin, not necessarily the immutable
     /// launch resume. Source hops and pending episode loads can each carry a different requested origin.
     static func target(
@@ -947,6 +980,63 @@ enum EpisodicAssetSanityPolicy {
         return .reject
     }
 
+    /// The decoded quality floor guards the binge only: an automatic pick for an episode the player itself
+    /// advanced to (a prepared next episode, the end-of-episode advance, Next or the episode list in the
+    /// player). A viewer's own source pick, a Continue Watching resume and a fresh start from outside the
+    /// player (Watch Now, Random Episode, Up Next on Home) are exempt.
+    static func gatesDecodedQuality(explicitPick: Bool, resume: Bool, inPlayerAdvance: Bool) -> Bool {
+        !explicitPick && !resume && inPlayerAdvance
+    }
+
+    /// Use the actual decoded picture. Normalize the marketing 4K rank and allow
+    /// a small crop while rejecting even a one-tier drop on an automatic pick.
+    static func qualityVerdict(evidence: Evidence, floor: Int?, automatic: Bool, minimumHeight: Int? = nil) -> Verdict {
+        guard automatic, !evidence.isLive, !evidence.isTrailer else { return .accept }
+        if let minimumHeight, minimumHeight > 0,
+           evidence.actualWidth <= 0 || evidence.actualHeight < minimumHeight { return .reject }
+        guard let floor, floor > 0, evidence.actualWidth > 0, evidence.actualHeight > 0 else { return .accept }
+        let lines = decodedResolutionClass(width: evidence.actualWidth, height: evidence.actualHeight)
+        return lines + lines / 20 < (floor == 4000 ? 2160 : floor) ? .reject : .accept
+    }
+
+    /// The outgoing decoded frame sets the next episode's floor, even when the
+    /// add-on omitted a label. Do not store partial or unknown video dimensions.
+    static func decodedFloor(width: Int, height: Int) -> Int? {
+        guard width > 0, height > 0 else { return nil }
+        let lines = decodedResolutionClass(width: width, height: height)
+        let adjusted = lines + lines / 20
+        return [2160, 1440, 1080, 720, 576, 540, 480, 360, 240].first { adjusted >= $0 }
+    }
+
+    /// The decoded picture's line class: the larger of its class by width and its height, so a 1920x800 scope
+    /// file and a 1440x1080 4:3 file both count as 1080. Width buckets: 3200 and wider is 2160, 1800 and wider
+    /// is 1080, 1200 and wider is 720. There is no 1440 width bucket: a 2560x1080 ultrawide release is 1080,
+    /// and only a real 1440-line picture reaches 1440. Narrower frames are classed by height alone.
+    static func decodedResolutionClass(width: Int, height: Int) -> Int {
+        max(widthClass(width), height)
+    }
+
+    private static func widthClass(_ width: Int) -> Int {
+        switch width {
+        case 3200...: return 2160
+        case 1800...: return 1080
+        case 1200...: return 720
+        default: return 0
+        }
+    }
+
+    /// The resolution rungs, in lockstep with `StreamRanking.resolutionTierStep` (kept here so this policy
+    /// compiles alone): 4K and 2160 are 4, 1440 and 1080 are 3, 720 is 2, 480 to 719 is 1, below is 0.
+    static func qualityStep(_ lines: Int) -> Int {
+        switch lines {
+        case 2160...: return 4
+        case 1080...: return 3
+        case 720...: return 2
+        case 480...: return 1
+        default: return 0
+        }
+    }
+
     static func recovery(
         explicitPick: Bool,
         continueWatching: Bool,
@@ -1008,7 +1098,8 @@ struct EpisodicAssetSanityAttempt<Token: Equatable> {
 
     mutating func evaluate(
         owner callbackOwner: Token,
-        evidence: EpisodicAssetSanityPolicy.Evidence
+        evidence: EpisodicAssetSanityPolicy.Evidence,
+        awaitingPicture: Bool = false
     ) -> Evaluation {
         guard callbackOwner == owner else { return .stale }
         if let verdict { return .settled(verdict) }
@@ -1016,6 +1107,10 @@ struct EpisodicAssetSanityAttempt<Token: Equatable> {
         case .wait:
             return .waiting
         case .accept:
+            // The first time-position callback can precede the decoder dimensions, particularly
+            // on AVPlayer. Keep the exact load pending until telemetry or the existing grace timer.
+            if awaitingPicture && !evidence.isTrailer && !evidence.isLive &&
+                (evidence.actualWidth <= 0 || evidence.actualHeight <= 0) { return .waiting }
             verdict = .accept
             return .accepted
         case .reject:

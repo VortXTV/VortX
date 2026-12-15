@@ -15,6 +15,8 @@ enum SeriesSourceStickyIsolationFailures {
         SeriesSourceSticky.recordAudio(seriesKey: "fixture", language: "eng")
         #elseif STICKY_FAIL_ADMISSION
         _ = SeriesSourceSticky.admits(nil)
+        #elseif STICKY_FAIL_WATCHED
+        _ = SeriesSourceSticky.recordWatchedClass(seriesKey: "fixture", watchedClass: .instant, explicit: false)
         #else
         #error("An expected-failure flag is required")
         #endif

@@ -1,10 +1,27 @@
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.Base64
 import java.util.Properties
+import java.util.UUID
 
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+}
+
+// Binary staging only. From android/, with explicit VORTX_ENGINE_CORE_DIR and a prepared toolchain:
+// ./gradlew --offline --no-configuration-cache :app:cargoNdkBuildVortxFfi -Pvortx.engine.recipe=1
+val contributorRecipe = when (project.findProperty("vortx.engine.recipe")) {
+    null, "0" -> false
+    "1" -> {
+        require(gradle.startParameter.projectProperties["vortx.engine.recipe"] == "1" &&
+            gradle.startParameter.taskNames == listOf(":app:cargoNdkBuildVortxFfi")) {
+            "Recipe 1 requires only :app:cargoNdkBuildVortxFfi and explicit -Pvortx.engine.recipe=1"
+        }
+        require(gradle.startParameter.isOffline) { "Recipe 1 requires --offline with prepared dependencies" }
+        true
+    }
+    else -> throw GradleException("vortx.engine.recipe must be 0 or 1")
 }
 
 val generatedChangelogAssets = layout.buildDirectory.dir("generated/changelogAssets")
@@ -25,10 +42,10 @@ val copyChangelogAsset = tasks.register<Copy>("copyChangelogAsset") {
 // call, exactly like the Apple side. local.properties precedes the env var so a dev override wins locally.
 val externalSyncProps = Properties().apply {
     val f = rootProject.file("local.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
+    if (!contributorRecipe && f.exists()) f.inputStream().use { load(it) }
 }
 fun externalSyncSecret(name: String): String =
-    (externalSyncProps.getProperty(name) ?: System.getenv(name) ?: "").trim()
+    if (contributorRecipe) "" else (externalSyncProps.getProperty(name) ?: System.getenv(name) ?: "").trim()
 
 // The VortX engine is the only engine. The two retired selection switches stay readable so an
 // explicit request for the removed legacy build fails instead of being silently ignored. Gradle
@@ -62,7 +79,7 @@ for ((propertyName, environmentName) in listOf(
 // existing local path or the base64 keystore value used by CI. Base64 input is decoded into an OS
 // temporary file and removed when the Gradle process exits.
 fun signingSecret(name: String): String? =
-    System.getenv(name)?.trim()?.takeIf { it.isNotEmpty() }
+    if (contributorRecipe) null else System.getenv(name)?.trim()?.takeIf { it.isNotEmpty() }
 
 val releaseSigningInputs = mapOf(
     "VORTX_KEYSTORE_PATH" to signingSecret("VORTX_KEYSTORE_PATH"),
@@ -89,6 +106,9 @@ if (releaseSigningRequested) {
     requireReleaseSigningInputs()
 }
 gradle.taskGraph.whenReady {
+    if (contributorRecipe && allTasks.map { it.path } != listOf(":app:cargoNdkBuildVortxFfi")) {
+        throw GradleException("Recipe 1 is restricted to standalone engine staging")
+    }
     if (allTasks.any { task -> task.name.contains("Release", ignoreCase = true) }) {
         requireReleaseSigningInputs()
     }
@@ -117,9 +137,11 @@ val releaseStoreFile: File? = if (releaseSigningReady) {
 android {
     namespace = "com.vortx.android"
     // Core 1.19.1 and Lifecycle 2.11 require API 37 / AGP >= 9.1 in AAR metadata.
-    // Compile against stable API 37.0 without opting into Android 17 target behavior.
+    // Compile against stable API 37.2 without opting into Android 17 target behaviour.
     // targetSdk remains 36 and minSdk remains 26 for phones and Android TV.
     compileSdk = 37
+    compileSdkMinor = 2
+    buildToolsVersion = "37.0.0"
     // Resolve the native toolchain before defaultConfig/flavor configuration. Keep the pin
     // synchronized with :mpv-seam and the explicit SDK installation in CI.
     ndkVersion = "30.0.16248370"
@@ -129,7 +151,7 @@ android {
         minSdk = 26          // Android 8.0; covers phones and Android TV (Fire TV / Google TV)
         targetSdk = 36
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 303
+        versionCode = 306
         versionName = "0.5.8"
 
         // External sync credentials -> BuildConfig (read by com.vortx.android.integrations.TraktAuth /
@@ -298,6 +320,7 @@ dependencies {
     //   - ui:             PlayerView (we drive it as a SurfaceView, never TextureView).
     //   - session:        MediaSession so background/notification/remote transport controls work.
     implementation(libs.media3.exoplayer)
+    implementation(libs.media3.exoplayer.dash)
     implementation(libs.media3.exoplayer.hls)
     implementation(libs.media3.ui)
     implementation(libs.media3.session)
@@ -406,7 +429,7 @@ val engineRequired: Boolean =
     System.getenv("VORTX_REQUIRE_ENGINE") == "1" ||
         (project.findProperty("vortx.requireEngine") as? String)?.toBoolean() == true
 
-// minSdk must match the android {} block above; passed to cargo-ndk as the platform level (-p 26).
+// minSdk must match the android {} block above; passed to cargo-ndk as the platform level (--platform 26).
 val nativeApiLevel = 26
 
 android {
@@ -457,33 +480,104 @@ android {
 // jni,server,resource-host` carries every JNI surface in the one .so: the VortxCore kernel bridge,
 // the VortxServer in-process streaming server (raw-torrent playback) and the add-on resource host.
 // It must never compile a server-only artifact.
-// CARGO_TARGET_DIR is pinned to a task-owned scratch dir (target-andx) inside the engine checkout
-// so this cross-build never dirties that checkout's own target/ build cache.
+// Regular app builds use target-andx in the engine checkout. Contributor builds keep the scratch
+// target and raw binaries in a fresh per-run directory outside both production inputs.
 // =====================================================================================================
 
-val vortxEngineCoreDir: File? = (
-    System.getenv("VORTX_ENGINE_CORE_DIR")
-        ?: (project.findProperty("vortx.engine.coreDir") as? String)
-    )?.let(::File) ?: run {
-        // The same canonical/private-workspace resolver as Apple, including registered app worktrees.
-        // Missing local sources retain the existing development warn-skip/release fail-closed policy.
-        val resolver = rootProject.file("../scripts/resolve-native-engine.sh")
-        val result = providers.exec {
-            commandLine("bash", resolver.absolutePath, rootProject.file("..").canonicalPath, "ffi")
-            isIgnoreExitValue = true
-        }
-        if (result.result.get().exitValue == 0) result.standardOutput.asText.get().trim().takeIf { it.isNotEmpty() }?.let(::File) else null
+val configuredEngineDir = System.getenv("VORTX_ENGINE_CORE_DIR")
+    ?: (project.findProperty("vortx.engine.coreDir") as? String)
+val vortxEngineCoreDir: File? = configuredEngineDir?.let(::File) ?: run {
+    if (contributorRecipe) throw GradleException("Recipe 1 requires an explicit engine directory")
+    // The same canonical/private-workspace resolver as Apple, including registered app worktrees.
+    // Missing local sources retain the existing development warn-skip/release fail-closed policy.
+    val resolver = rootProject.file("../scripts/resolve-native-engine.sh")
+    val result = providers.exec {
+        commandLine("bash", resolver.absolutePath, rootProject.file("..").canonicalPath, "ffi")
+        isIgnoreExitValue = true
     }
+    if (result.result.get().exitValue == 0) result.standardOutput.asText.get().trim().takeIf { it.isNotEmpty() }?.let(::File) else null
+}
 
-// Explicit integration build only. Release workflows keep their frozen private-core pins until the
-// parent updates pins, feature sets and required ABI symbols together after review.
-val vortxJniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
+// Keep target, raw cargo-ndk output and the selected JNI copies private until relinking and disclosure checks.
+val contributorBuild = if (contributorRecipe) {
+    layout.buildDirectory.dir("contributor-engine/recipe-1-${UUID.randomUUID()}").get()
+} else null
+val vortxJniLibsDir = contributorBuild?.dir("cargo-jni") ?: layout.projectDirectory.dir("src/main/jniLibs")
+
+// Keep the order and spelling identical to vortx_engine_rustflags in native-engine-recipe.sh.
+fun contributorCargoEnvironment(engine: File, target: File): Map<String, String> {
+    require(listOf("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER").none { System.getenv(it) != null }) {
+        "Recipe 1 requires unset Rust flags (RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS)"
+    }
+    fun toolHome(key: String, defaultDir: String): String =
+        System.getenv(key)?.takeIf { it.isNotEmpty() }
+            ?: System.getenv("HOME")?.takeIf { it.isNotEmpty() }?.let { "$it/$defaultDir" }
+            ?: throw GradleException("Recipe 1 requires $key or HOME")
+    val cargo = toolHome("CARGO_HOME", ".cargo")
+    val rustup = toolHome("RUSTUP_HOME", ".rustup")
+    val roots = listOf(engine.path, cargo, rustup)
+    require(configuredEngineDir == engine.path && roots.distinct().size == roots.size &&
+        target.absolutePath.none { it == '=' || it.isWhitespace() || it.isISOControl() } && roots.all { path ->
+        val dir = File(path)
+        dir.isAbsolute && dir.parent != null && dir.isDirectory && dir.canonicalPath == path &&
+            path.none { it == '=' || it.isWhitespace() || it.isISOControl() }
+    }) { "Recipe 1 requires distinct canonical directories without whitespace, control characters or '='" }
+    require(listOf("Cargo.toml", "Cargo.lock", "crates/ffi/Cargo.toml").all { File(engine, it).isFile }) {
+        "Recipe 1 requires the locked engine workspace and FFI manifest"
+    }
+    val keys = setOf("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "ANDROID_HOME",
+        "ANDROID_SDK_ROOT", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "JAVA_HOME")
+    return keys.mapNotNull { name -> System.getenv(name)?.let { name to it } }.toMap() + mapOf(
+        "CARGO_HOME" to cargo, "RUSTUP_HOME" to rustup, "CARGO_TARGET_DIR" to target.absolutePath,
+        "CARGO_NET_OFFLINE" to "true", "RUSTUP_AUTO_INSTALL" to "0", "CARGO_BUILD_JOBS" to "1",
+        "RUSTFLAGS" to "--remap-path-prefix=${engine.path}=/vortx-engine --remap-path-prefix=$cargo=/cargo " +
+            "--remap-path-prefix=$rustup=/rustup -Zlocation-detail=none --remap-path-prefix=${target.absolutePath}=/vortx-build",
+    )
+}
+
+// Recipe 1 builds two libraries. Only the FFI library may enter the relinker's single-file inventory.
+fun stageContributorJni(raw: File, destination: File, abis: List<String>) {
+    val libraries = setOf("libvortx_engine.so", "libvortx_ffi.so")
+    fun checkRaw() {
+        require(raw.canonicalFile == raw.absoluteFile && raw.list()?.toSet() == abis.toSet()) {
+            "Unexpected recipe 1 raw ABI set"
+        }
+        for (abi in abis) {
+            val dir = File(raw, abi)
+            require(dir.canonicalFile == dir.absoluteFile && dir.list()?.toSet() == libraries) {
+                "Unexpected recipe 1 raw library set for $abi"
+            }
+            for (name in libraries) {
+                val file = File(dir, name).toPath()
+                require(Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) > 0L) {
+                    "Invalid recipe 1 raw library for $abi"
+                }
+            }
+        }
+    }
+    checkRaw()
+    val output = destination.toPath()
+    require(Files.notExists(output, LinkOption.NOFOLLOW_LINKS)) { "Recipe 1 requires a fresh JNI directory" }
+    val selected = Files.createDirectory(output.resolveSibling(".cargo-jni"))
+    for (abi in abis) {
+        val source = File(raw, "$abi/libvortx_ffi.so").toPath()
+        val copy = Files.createDirectory(selected.resolve(abi)).resolve("libvortx_ffi.so")
+        Files.copy(source, copy, LinkOption.NOFOLLOW_LINKS)
+        require(Files.isRegularFile(copy, LinkOption.NOFOLLOW_LINKS) && Files.mismatch(source, copy) == -1L) {
+            "Recipe 1 JNI copy differs for $abi"
+        }
+    }
+    checkRaw()
+    Files.move(selected, output)
+}
 
 val cargoNdkBuildVortxFfi = tasks.register<Exec>("cargoNdkBuildVortxFfi") {
     group = "rust"
     description = "Cross-compile the engine branch's vortx-ffi (jni,server,resource-host) to libvortx_ffi.so via cargo-ndk."
     workingDir = vortxEngineCoreDir ?: projectDir // placeholder wd when unset; onlyIf gates the run
 
+    val cargoOutput = contributorBuild?.dir("cargo-raw") ?: vortxJniLibsDir
     val targetFlags = androidAbis.flatMap { listOf("-t", it) }
     // --locked: the engine workspace tracks Cargo.lock, so a drifted dependency resolution FAILS the
     // build instead of silently linking a different graph than the CI-proven runs.
@@ -492,21 +586,38 @@ val cargoNdkBuildVortxFfi = tasks.register<Exec>("cargoNdkBuildVortxFfi") {
             add("cargo")
             add("ndk")
             addAll(targetFlags)
-            add("-p"); add(nativeApiLevel.toString())
-            add("-o"); add(vortxJniLibsDir.asFile.absolutePath)
+            add("--platform"); add(nativeApiLevel.toString())
+            add("-o"); add(cargoOutput.asFile.absolutePath)
             add("build"); add("-p"); add("vortx-ffi")
-            add("--no-default-features"); add("--features"); add("jni,server,resource-host")
+            if (contributorRecipe) {
+                // Remove tracing callsite paths at compile time, before static linking.
+                add("-p"); add("vortx-streaming-server"); add("--lib")
+                add("--no-default-features"); add("--features")
+                add("vortx-ffi/jni,vortx-ffi/server,vortx-ffi/resource-host,tracing/release_max_level_off,vortx-streaming-server/contributor")
+            } else {
+                add("--no-default-features"); add("--features"); add("jni,server,resource-host")
+            }
             add("--release"); add("--locked")
         },
     )
-    vortxEngineCoreDir?.let { environment("CARGO_TARGET_DIR", File(it, "target-andx").absolutePath) }
+    val isolated = contributorBuild?.asFile
+    if (isolated == null) {
+        vortxEngineCoreDir?.let { environment("CARGO_TARGET_DIR", File(it, "target-andx").absolutePath) }
+    } else {
+        setEnvironment(contributorCargoEnvironment(requireNotNull(vortxEngineCoreDir), File(isolated, "target")))
+        doFirst {
+            require(isolated.canonicalFile == isolated.absoluteFile) { "Recipe 1 staging must not traverse symlinks" }
+            Files.createDirectories(isolated.parentFile.toPath())
+            Files.createDirectory(isolated.toPath())
+        }
+    }
 
     val cargoOnPath = System.getenv("PATH").orEmpty().split(File.pathSeparator).any { dir ->
         File(dir, "cargo").exists() || File(dir, "cargo.exe").exists()
     }
     onlyIf {
         val manifestOk = vortxEngineCoreDir?.let { File(it, "Cargo.toml").isFile } == true
-        if (engineRequired && !(cargoOnPath && manifestOk)) {
+        if ((engineRequired || contributorRecipe) && !(cargoOnPath && manifestOk)) {
             val why = if (!manifestOk) {
                 "no engine workspace manifest at ${vortxEngineCoreDir?.path ?: "<unset VORTX_ENGINE_CORE_DIR / vortx.engine.coreDir>"}/Cargo.toml"
             } else {
@@ -525,10 +636,11 @@ val cargoNdkBuildVortxFfi = tasks.register<Exec>("cargoNdkBuildVortxFfi") {
         manifestOk && cargoOnPath
     }
     isIgnoreExitValue = false
-    // Fail-closed output proof (release-intent only): cargo-ndk exiting 0 is not enough. Every shipped
+    // Fail-closed output proof for release and contributor staging. Every shipped
     // ABI must have a non-empty libvortx_ffi.so staged for the jniLibs merge, or the build fails.
     doLast {
-        if (engineRequired) {
+        if (engineRequired || contributorRecipe) {
+            if (isolated != null) stageContributorJni(cargoOutput.asFile, vortxJniLibsDir.asFile, androidAbis)
             androidAbis.forEach { abi ->
                 val so = vortxJniLibsDir.file("$abi/libvortx_ffi.so").asFile
                 if (!so.isFile || so.length() == 0L) {
@@ -536,6 +648,15 @@ val cargoNdkBuildVortxFfi = tasks.register<Exec>("cargoNdkBuildVortxFfi") {
                         "[vortx-ffi] engine build REQUIRED but no usable $abi/libvortx_ffi.so at ${so.path} (missing or 0 bytes).",
                     )
                 }
+                if (isolated != null) {
+                    require(so.canonicalFile == so.absoluteFile && so.parentFile.list()?.toList() == listOf(so.name)) {
+                        "Unexpected recipe 1 output for $abi"
+                    }
+                }
+            }
+            if (isolated != null) {
+                require(vortxJniLibsDir.asFile.list()?.toSet() == androidAbis.toSet()) { "Unexpected recipe 1 ABI set" }
+                logger.lifecycle("Private recipe 1 work directory awaiting stripping, ABI and disclosure checks: $isolated")
             }
         }
     }

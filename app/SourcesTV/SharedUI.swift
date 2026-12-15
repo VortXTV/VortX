@@ -198,14 +198,63 @@ extension CoreCWItem {
     }
 }
 
+/// A focus belongs to the viewer who selected it. Native navigation also tracks the account,
+/// profile and add-on registry generations, including a switch away and back to the same ID.
+@MainActor struct TVArtworkAccess {
+    let id = UUID()
+    private let profile: UserProfile
+    private let inheritedVisibility: Visibility?
+    private let target: CoreBridge.NativeAcceptedNavigationTarget
+
+    private struct Visibility: Equatable {
+        let id: UUID?
+        let disabled: [String]?
+        let override: [String]?
+
+        init(_ profile: UserProfile?) {
+            id = profile?.id
+            disabled = profile?.disabledAddons
+            override = profile?.addonPreferences?.disabledAddonURLsOverride
+        }
+    }
+
+    init?() {
+        let profiles = ProfileStore.shared
+        guard !profiles.needsPicker, let profile = profiles.active, profiles.activeID == profile.id,
+              let target = CoreBridge.shared.captureNativeAcceptedNavigationTarget() else { return nil }
+        self.profile = profile
+        inheritedVisibility = profiles.activeInheritsAddonVisibility
+            ? Visibility(profiles.profiles.first(where: \.isOwner)) : nil
+        self.target = target
+    }
+
+    func matches(_ roster: [UserProfile]) -> Bool {
+        guard let current = roster.first(where: { $0.id == profile.id }),
+              Visibility(current) == Visibility(profile) else { return false }
+        if let inheritedVisibility, inheritedVisibility != Visibility(roster.first(where: \.isOwner)) { return false }
+        return current.isKids == profile.isKids && current.pin == profile.pin
+            && current.isOwner == profile.isOwner && current.usesOwnAccount == profile.usesOwnAccount
+            && current.familyEdit == profile.familyEdit
+    }
+
+    var isCurrent: Bool {
+        let profiles = ProfileStore.shared
+        return !profiles.needsPicker && profiles.activeID == profile.id && matches(profiles.profiles)
+            && CoreBridge.shared.nativeAcceptedNavigationTargetIsCurrent(target)
+    }
+}
+
 /// Per-page model for the focused hero. Focus changes are debounced so flicking along a rail
 /// settles before the backdrop crossfades, and the rails themselves never rebuild (no `.id`),
 /// so tvOS focus is never dropped. Heroes without a synopsis (library entries) are enriched from
 /// Cinemeta in the background, once per title per session.
 @MainActor final class FocusedItemModel: ObservableObject {
     @Published private(set) var hero: FocusedHero? {
+        willSet { artworkID = UUID() }
         didSet { if oldValue?.id != hero?.id { onHeroIDChange?(hero) } }
     }
+    private(set) var artworkAccess: TVArtworkAccess?
+    private(set) var artworkID = UUID()
     /// Called when focus settles on a different title (or leaves the rails), for work that follows the
     /// hero without the page itself observing this model.
     var onHeroIDChange: ((FocusedHero?) -> Void)?
@@ -213,22 +262,56 @@ extension CoreCWItem {
     /// backdrop art, so the details can never collide with content that scrolled up.
     @Published private(set) var detailsVisible = true
     private var pending: Task<Void, Never>?
-    private static var enrichmentCache: [String: FocusedHero] = [:]   // session-wide, across pages
-    /// Recency order (least-recently-used first) for `enrichmentCache`, so the in-memory map and its on-disk
-    /// copy stay bounded instead of growing for every title ever focused.
+    private var pendingEnrichment: Task<Void, Never>?
+    // The previous disk format has no grant. Never adopt its artwork or text on a cold start.
+    private static var enrichmentAccess: TVArtworkAccess?
+    private static var enrichmentCache: [String: FocusedHero] = [:]
+    private static var metaProviders: [MetaProvider]?
+    /// Recency order (least-recently-used first) across pages for one admitted viewer.
     private static var enrichmentOrder: [String] = []
     private static let enrichmentCap = 400
 
+    func permitsArtwork(_ id: UUID) -> Bool {
+        hero != nil && id == artworkID && artworkAccess?.isCurrent == true
+    }
+
+    /// Keep the selected card for Back, but retire callbacks from the previous presentation.
+    func suspendArtwork() {
+        pending?.cancel()
+        pendingEnrichment?.cancel()
+        guard hero != nil else { return }
+        objectWillChange.send()
+        artworkID = UUID()
+    }
+
+    func resetFocus() {
+        pending?.cancel()
+        pending = nil
+        pendingEnrichment?.cancel()
+        pendingEnrichment = nil
+        artworkAccess = nil
+        if hero != nil { hero = nil }
+    }
+
+    private func accessForFocus() -> TVArtworkAccess? {
+        if let artworkAccess, artworkAccess.isCurrent { return artworkAccess }
+        resetFocus()
+        artworkAccess = TVArtworkAccess()
+        return artworkAccess
+    }
+
     func focus(_ hero: FocusedHero, showsDetails: Bool = true) {
-        if hero == self.hero {
+        // Cancel before the fast path: A -> B -> A must never allow the pending B to publish.
+        pending?.cancel()
+        guard let access = accessForFocus() else { return }
+        let resolved = Self.resolve(hero, access: access)
+        if resolved == self.hero {
             if detailsVisible != showsDetails { detailsVisible = showsDetails }
             return
         }
-        pending?.cancel()
-        let resolved = Self.resolve(hero)
         pending = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self?.artworkAccess?.id == access.id, access.isCurrent else { return }
             self?.hero = resolved
             self?.detailsVisible = showsDetails
             self?.enrichIfNeeded(resolved)
@@ -237,17 +320,16 @@ extension CoreCWItem {
 
     /// First render: show something immediately instead of an empty canvas.
     func seedIfEmpty(_ hero: FocusedHero?) {
-        guard self.hero == nil, let hero else { return }
-        self.hero = Self.resolve(hero)
+        guard let access = accessForFocus(), self.hero == nil, let hero else { return }
+        self.hero = Self.resolve(hero, access: access)
         detailsVisible = true
         enrichIfNeeded(self.hero ?? hero)
     }
 
     /// The cached (detail-page-grade) hero when we have one, keeping the live progress tail
     /// ("62% watched") from the incoming library hero.
-    private static func resolve(_ hero: FocusedHero) -> FocusedHero {
-        loadCacheIfNeeded()
-        guard let cached = enrichmentCache[hero.id], cached.type == hero.type else { return hero }
+    private static func resolve(_ hero: FocusedHero, access: TVArtworkAccess) -> FocusedHero {
+        guard prepareCache(access), let cached = enrichmentCache[hero.id], cached.type == hero.type else { return hero }
         touchEnrichment(hero.id)
         let watchedTail = hero.metaLine.components(separatedBy: "  ·  ").first { $0.hasSuffix("% watched") }
         let stable = cached.metaLine.components(separatedBy: "  ·  ").filter { !$0.hasSuffix("% watched") }
@@ -262,12 +344,11 @@ extension CoreCWItem {
                            allowsUltraHD: cached.allowsUltraHD ?? hero.allowsUltraHD)
     }
 
-    /// Capture what the detail page knows (the engine resolves EVERY id scheme, tmdb: included), so
-    /// any title you have opened shows its real backdrop, rating, and synopsis in the hero forever.
-    static func noteMeta(id: String, type: String, title: String, backdrop: String?, allowsUltraHD: Bool,
+    /// Share newly resolved details only for the grant that opened the page.
+    static func noteMeta(access: TVArtworkAccess, id: String, type: String, title: String, backdrop: String?, allowsUltraHD: Bool,
                          releaseInfo: String?, imdbRating: String?, runtime: String?,
                          overview: String?, genres: [String]?) {
-        loadCacheIfNeeded()
+        guard prepareCache(access) else { return }
         var parts: [String] = []
         if let releaseInfo, !releaseInfo.isEmpty { parts.append(releaseInfo) }
         if let imdbRating, RatingPresentationPolicy.imdb(imdbRating) != nil { parts.append("★ \(imdbRating)") }
@@ -281,37 +362,27 @@ extension CoreCWItem {
                                genreLine: genreLine, logo: metahubLogo(for: id), allowsUltraHD: allowsUltraHD)
         guard enrichmentCache[id] != hero else { return }
         storeEnrichment(id, hero)
-        saveCache()
     }
 
     /// The cached hero of `id`, from the cache this model already keeps, with no request and no change to its
     /// recency order. Nil for a title never focused or opened. The Top Shelf writer reads text and a backdrop here.
     static func cachedHero(for id: String) -> FocusedHero? {
-        loadCacheIfNeeded()
+        guard enrichmentAccess?.isCurrent == true else { return nil }
         return enrichmentCache[id]
     }
 
-    // MARK: persistence (survives relaunch, so heroes stay rich without re-opening titles)
-
-    private static var cacheLoaded = false
-    private static var cacheURL: URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("hero-cache.json")
-    }
-
-    private static func loadCacheIfNeeded() {
-        guard !cacheLoaded else { return }
-        cacheLoaded = true
-        if let data = try? Data(contentsOf: cacheURL),
-           let decoded = try? JSONDecoder().decode([String: FocusedHero].self, from: data) {
-            enrichmentCache = decoded
-            enrichmentOrder = Array(decoded.keys)
-            enforceEnrichmentCap()   // trim a pre-cap on-disk cache down to the bound on first load
+    private static func prepareCache(_ access: TVArtworkAccess) -> Bool {
+        guard access.isCurrent else { return false }
+        if enrichmentAccess?.isCurrent != true {
+            enrichmentAccess = access
+            enrichmentCache.removeAll()
+            enrichmentOrder.removeAll()
+            metaProviders = nil
         }
+        return true
     }
 
-    /// Insert or refresh a hero and mark it most-recently-used, evicting the least-recently-used entries once
-    /// the cap is exceeded so neither the in-memory map nor the persisted copy grows without bound.
+    /// Insert or refresh a hero and mark it most-recently-used.
     private static func storeEnrichment(_ id: String, _ hero: FocusedHero) {
         if let cached = enrichmentCache[id], cached.type == hero.type,
            RatingPresentationPolicy.imdbToken(in: hero.metaLine) == nil {
@@ -341,53 +412,33 @@ extension CoreCWItem {
         }
     }
 
-    private static func saveCache() {
-        // Snapshot on the caller (main) and encode + write on a background task so the per-open disk rewrite
-        // never blocks the main thread. The dictionary is a value type, so the snapshot is stable off-main.
-        let snapshot = enrichmentCache
-        let url = cacheURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: url, options: .atomic)
-            }
-        }
-    }
-
-    /// Base URLs of installed add-ons that serve metas. The enrichment walks these the way the
-    /// engine would, so every id scheme works (tt via Cinemeta, tmdb:/tvdb: via their add-ons).
-    private static var metaSourceBases: [String] = []
-
-    /// Call whenever the installed add-ons change. Accepts raw transport URLs (.../manifest.json).
-    static func configureMetaSources(transportUrls: [String]) {
-        metaSourceBases = transportUrls.map { url in
-            url.hasSuffix("manifest.json") ? String(url.dropLast("manifest.json".count)) : url
-        }
-    }
-
     /// Pre-fetch details for rail items (Continue Watching especially) so the hero is already rich
     /// the moment a card takes focus.
     func warm(_ heroes: [FocusedHero]) {
-        Self.loadCacheIfNeeded()
         for hero in heroes.prefix(15) { enrichIfNeeded(hero, apply: false) }
     }
 
     /// Fill in synopsis / rating / year / genres (and better art) for heroes that came from sparse
-    /// library data. Tries Cinemeta for IMDB ids, then every meta-serving add-on the user has
-    /// installed. Cached to disk; applied live only if the title is still focused.
+    /// library data. Only visible providers serving this title are eligible.
     private func enrichIfNeeded(_ hero: FocusedHero, apply: Bool = true) {
-        Self.loadCacheIfNeeded()
-        guard hero.overview == nil, Self.enrichmentCache[hero.id] == nil else { return }
-        let candidates = Self.metaURLs(for: hero)
+        if apply { pendingEnrichment?.cancel() }
+        guard hero.overview == nil, let access = artworkAccess, Self.prepareCache(access),
+              Self.enrichmentCache[hero.id]?.type != hero.type else { return }
+        let focus = artworkID
+        let candidates = Self.metaURLs(for: hero, access: access)
         guard !candidates.isEmpty else { return }
-        Task { [weak self] in
+        let task = Task { [weak self] in
             for url in candidates {
+                guard !Task.isCancelled, self?.artworkAccess?.id == access.id, access.isCurrent else { return }
                 var request = URLRequest(url: url)
                 request.timeoutInterval = 6
-                request.cachePolicy = .returnCacheDataElseLoad
+                request.cachePolicy = .reloadIgnoringLocalCacheData
                 guard let (data, response) = try? await URLSession.shared.data(for: request),
                       (response as? HTTPURLResponse)?.statusCode == 200,
                       let decoded = try? JSONDecoder().decode(AddonMetaResponse.self, from: data),
                       let meta = decoded.meta,
+                      meta.id == nil || meta.id == hero.id,
+                      meta.type == nil || meta.type == hero.type,
                       meta.description != nil || meta.background != nil else { continue }
                 var parts: [String] = []
                 if let year = meta.releaseInfo, !year.isEmpty { parts.append(year) }
@@ -408,20 +459,75 @@ extension CoreCWItem {
                                            logo: meta.logo ?? hero.logo,
                                            allowsUltraHD: meta.background != nil || hero.allowsUltraHD == true)
                 await MainActor.run {
+                    guard !Task.isCancelled, self?.artworkAccess?.id == access.id, Self.prepareCache(access),
+                          !apply || self?.permitsArtwork(focus) == true else { return }
                     Self.storeEnrichment(hero.id, enriched)
-                    Self.saveCache()
-                    guard apply, let self, self.hero?.id == hero.id else { return }
-                    self.hero = Self.resolve(hero)   // re-resolve so the live progress tail merges in
+                    guard apply, let self, self.permitsArtwork(focus) else { return }
+                    self.hero = Self.resolve(hero, access: access)   // re-resolve so the live progress tail merges in
                 }
                 return
             }
         }
+        if apply { pendingEnrichment = task }
     }
 
-    private static func metaURLs(for hero: FocusedHero) -> [URL] {
-        var bases = metaSourceBases
-        if hero.id.hasPrefix("tt") { bases.insert("https://v3-cinemeta.strem.io/", at: 0) }
-        return bases.compactMap { URL(string: "\($0)meta/\(hero.type)/\(hero.id).json") }
+    private struct MetaProvider: Decodable {
+        // A display manifest tolerates malformed restrictions. For a request, skip that provider
+        // instead of turning an unreadable restriction into permission to send any title.
+        struct Row: Decodable {
+            let provider: MetaProvider?
+            init(from decoder: Decoder) throws { provider = try? MetaProvider(from: decoder) }
+        }
+        struct Resource: Decodable {
+            let name: String
+            let types: [String]?
+            let idPrefixes: [String]?
+            enum CodingKeys: String, CodingKey { case name, types, idPrefixes }
+            init(from decoder: Decoder) throws {
+                if let short = try? decoder.singleValueContainer().decode(String.self) {
+                    name = short; types = nil; idPrefixes = nil; return
+                }
+                let fields = try decoder.container(keyedBy: CodingKeys.self)
+                name = try fields.decode(String.self, forKey: .name)
+                types = try fields.decodeIfPresent([String].self, forKey: .types)
+                idPrefixes = try fields.decodeIfPresent([String].self, forKey: .idPrefixes)
+            }
+        }
+        struct Manifest: Decodable {
+            let resources: [Resource]?
+            let types: [String]?
+            let idPrefixes: [String]?
+        }
+        let transportUrl: String
+        let manifest: Manifest
+
+        func supports(_ hero: FocusedHero) -> Bool {
+            manifest.resources?.contains { resource in
+                let types = resource.types?.isEmpty == false ? resource.types! : manifest.types ?? []
+                let prefixes = resource.idPrefixes ?? manifest.idPrefixes ?? []
+                return resource.name == "meta" && (types.isEmpty || types.contains(hero.type))
+                    && (prefixes.isEmpty || prefixes.contains(where: hero.id.hasPrefix))
+            } == true
+        }
+    }
+
+    private static func metaURLs(for hero: FocusedHero, access: TVArtworkAccess) -> [URL] {
+        guard prepareCache(access) else { return [] }
+        // The published UI array can lag a same-count replacement. Read the acknowledged
+        // inventory once per grant, including the registry generation checked by isCurrent.
+        if metaProviders == nil,
+           let snapshot = CoreBridge.shared.captureNativeEpisodeSourceRegistry(),
+           let rows = try? JSONDecoder().decode([MetaProvider.Row].self, from: snapshot.data),
+           snapshot.isCurrent(), access.isCurrent {
+            metaProviders = rows.compactMap(\.provider).filter { !ProfileStore.shared.isAddonDisabledForActive(base: $0.transportUrl) }
+        }
+        guard access.isCurrent else { return [] }
+        return (metaProviders ?? []).compactMap { provider in
+            guard provider.supports(hero) else { return nil }
+            let url = provider.transportUrl
+            let base = url.hasSuffix("manifest.json") ? String(url.dropLast("manifest.json".count)) : url
+            return URL(string: "\(base)meta/\(hero.type)/\(hero.id).json")
+        }
     }
 }
 
@@ -429,6 +535,8 @@ extension CoreCWItem {
 /// Cinemeta and every catalog add-on.
 private struct AddonMetaResponse: Decodable {
     struct Meta: Decodable {
+        let id: String?
+        let type: String?
         let description: String?
         let imdbRating: String?
         let releaseInfo: String?
@@ -436,6 +544,24 @@ private struct AddonMetaResponse: Decodable {
         let runtime: String?
         let genres: [String]?
         let logo: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id, type, description, imdbRating, releaseInfo, background, runtime, genres, logo
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            // Sparse providers can omit identity. An explicit null or malformed claim is invalid.
+            id = values.contains(.id) ? try values.decode(String.self, forKey: .id) : nil
+            type = values.contains(.type) ? try values.decode(String.self, forKey: .type) : nil
+            description = try values.decodeIfPresent(String.self, forKey: .description)
+            imdbRating = try values.decodeIfPresent(String.self, forKey: .imdbRating)
+            releaseInfo = try values.decodeIfPresent(String.self, forKey: .releaseInfo)
+            background = try values.decodeIfPresent(String.self, forKey: .background)
+            runtime = try values.decodeIfPresent(String.self, forKey: .runtime)
+            genres = try values.decodeIfPresent([String].self, forKey: .genres)
+            logo = try values.decodeIfPresent(String.self, forKey: .logo)
+        }
     }
     let meta: Meta?
 }
@@ -483,6 +609,11 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
     /// while the clip played.
     var trailer: () -> TrailerLayer
     @EnvironmentObject private var theme: ThemeManager
+    @EnvironmentObject private var profiles: ProfileStore
+    @Environment(\.engineObservationActive) private var routeVisible
+    @Environment(\.ambientShowing) private var ambientShowing
+    @Environment(\.scenePhase) private var scenePhase
+    @ReducedMotion private var reduceMotion
     /// Settings > Effects and performance: animated, still or no focus art.
     @AppStorage(VisualEffects.backdropKey) private var backdropChoice = VisualEffects.auto
     private var backdropMode: VisualEffects.Backdrop {
@@ -490,7 +621,7 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
     }
     /// The focused title's clean TMDB clearlogo (textless PNG), resolved by id like the landscape cards.
     /// nil until it resolves (or when TMDB has none / no key) - the title then falls back to styled text.
-    @State private var heroLogo: UIImage?
+    @State private var heroLogo: (id: UUID, image: UIImage)?
 
     init(
         model: FocusedItemModel,
@@ -505,13 +636,19 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
     }
 
     var body: some View {
+        let visible = routeVisible && !ambientShowing && scenePhase == .active
+        let focus = model.artworkID
+        let visibleID = visible && model.permitsArtwork(focus) ? focus : nil
+        let animated = backdropMode == .animated && !reduceMotion
         ZStack(alignment: .topLeading) {
             Theme.Palette.canvas.ignoresSafeArea()
-            if let hero = model.hero {
+            if let hero = model.hero, let access = model.artworkAccess, visibleID != nil {
                 if backdropMode != .off {
-                    FullBleedBackdrop(url: hero.backdrop, allowsUltraHD: hero.allowsUltraHD ?? false)
-                        .id(hero.id)
-                        .transition(.opacity)
+                    FullBleedBackdrop(url: hero.backdrop, allowsUltraHD: hero.allowsUltraHD ?? false,
+                                      focus: .init(grant: access.id, id: focus), animatesFocus: animated,
+                                      isCurrent: { model.permitsArtwork(focus) })
+                        .id(access.id)
+                        .transition(.identity)
                 }
                 // The muted trailer clip sits OVER the still backdrop but UNDER the details, so a
                 // resolved clip becomes the moving background while the logo / meta / synopsis stay on
@@ -526,13 +663,31 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
                 }
             }
         }
-        .animation(backdropMode == .animated ? .easeOut(duration: 0.35) : nil, value: model.hero?.id)
-        .animation(.easeOut(duration: 0.25), value: model.detailsVisible)
+        .animation(animated && visibleID != nil ? .easeOut(duration: 0.35) : nil, value: model.hero?.id)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: model.detailsVisible)
         // Resolve the focused title's clearlogo by id (TMDB, same source as the landscape cards) so the
         // hero shows the logo in place of the serif title text, matching the iOS/Mac hero. Re-runs per hero.
-        .task(id: model.hero?.id) { await loadHeroLogo() }
+        .task(id: visibleID) { await loadHeroLogo(visibleID) }
+        .onDisappear { model.suspendArtwork(); heroLogo = nil }
+        .onChange(of: visible) { if !visible { model.suspendArtwork(); heroLogo = nil } }
+        .onReceive(profiles.$activeID) { id in
+            if id != profiles.activeID { model.resetFocus() }
+        }
+        .onReceive(profiles.$profiles) { roster in
+            if let access = model.artworkAccess, !access.matches(roster) {
+                model.resetFocus()
+            }
+        }
+        .onChange(of: profiles.needsPicker) { if profiles.needsPicker { model.resetFocus() } }
+        .onReceive(CoreBridge.shared.$addons) { _ in retireInvalidFocus() }
+        .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
+            .receive(on: DispatchQueue.main)) { _ in retireInvalidFocus() }
         // No ignoresSafeArea here: the image layer handles its own full-bleed, and keeping this
         // container inside the safe area lets the tab bar reclaim focus when you press up at the top.
+    }
+
+    private func retireInvalidFocus() {
+        if let access = model.artworkAccess, !access.isCurrent { model.resetFocus() }
     }
 
     @ViewBuilder private func positioned<Content: View>(_ content: Content) -> some View {
@@ -549,9 +704,9 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
     /// reads as one composed unit instead of evenly stacked lines.
     private func detailsBlock(_ hero: FocusedHero) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let heroLogo {
+            if let heroLogo, heroLogo.id == model.artworkID {
                 // The clearlogo IS the title in image form; expose the name to VoiceOver, not the art.
-                Image(uiImage: heroLogo).resizable().aspectRatio(contentMode: .fit)
+                Image(uiImage: heroLogo.image).resizable().aspectRatio(contentMode: .fit)
                     .frame(maxWidth: 540, maxHeight: 180, alignment: .leading)
                     .shadow(color: .black.opacity(0.5), radius: 12, y: 4)
                     .accessibilityLabel(hero.title)
@@ -586,20 +741,17 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
 
     /// Resolve + load the focused hero's clearlogo. Resets immediately on every hero change so the title
     /// text shows at once, then swaps to the logo when it resolves (nil = TMDB has none / no key = text stays).
-    private func loadHeroLogo() async {
+    private func loadHeroLogo(_ focus: UUID?) async {
+        guard !Task.isCancelled else { return }
         heroLogo = nil
-        guard let hero = model.hero else { return }
+        guard let focus, model.permitsArtwork(focus), let hero = model.hero else { return }
         // fanart.tv clearlogo first (when enabled), else the ERDB-aware add-on/metahub logo. Both fail-soft.
         let resolved = await Fanart.logo(id: hero.id, type: hero.type)
             ?? PosterArtwork.logo(id: hero.id, fallback: hero.logo ?? metahubLogo(for: hero.id))
-        guard let lg = resolved, let img = await fetchHeroImage(lg) else { return }
-        heroLogo = img
-    }
-
-    private func fetchHeroImage(_ raw: String) async -> UIImage? {
-        // Shared loader: dedicated large URLCache, bounded concurrency, off-main ImageIO decode, retry. The
-        // living-hero backdrop is a wide 16:9 image, so allow a larger downsample ceiling to keep it crisp.
-        await PosterImageLoader.load(raw, maxPixel: 1280)
+        guard !Task.isCancelled, model.permitsArtwork(focus), let access = model.artworkAccess, let lg = resolved,
+              let img = await PosterImageLoader.load(lg, maxPixel: 1280, grant: access.id),
+              !Task.isCancelled, model.permitsArtwork(focus) else { return }
+        heroLogo = (focus, img)
     }
 }
 

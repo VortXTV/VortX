@@ -1,5 +1,31 @@
 // Inert native installation/profile environment for the mechanically extracted production owner check.
 import Foundation
+import os
+
+enum RemoteConfig {
+    #if VORTX_PROTECTED_CONTROL_TEST
+    static var protectedUsenetGate: UUID? {
+        MobileProbe.enabled.withLock { $0 } ? MobileProbe.gate.withLock { $0 } : nil
+    }
+    #endif
+    static let segment = OSAllocatedUnfairLock(initialState: false)
+    struct Snapshot {
+        func isFeatureOn(_ key: String, default fallback: Bool) -> Bool {
+            #if VORTX_PROTECTED_CONTROL_TEST
+            if key == "protectedUsenetControl" { return MobileProbe.enabled.withLock { $0 } }
+            #endif
+            precondition(key == "usenetSegmentHealth" && !fallback)
+            return RemoteConfig.segment.withLock { $0 }
+        }
+    }
+    static let snapshot = Snapshot()
+}
+enum DiagnosticsLog {
+    static let warnings = OSAllocatedUnfairLock(initialState: [String]())
+    static func log(_ category: String, _ message: String) {
+        warnings.withLock { $0.append(category + " " + message) }
+    }
+}
 
 final class CredentialScopeRegistry: @unchecked Sendable {
     struct Capture: Sendable, Equatable { let generation: UUID }
@@ -44,6 +70,13 @@ enum DebridPlaybackAvailability {
     static let shared = Availability()
 }
 enum UsenetProviderStore { static let isConfigured = false }
+/// Every update one wait published, in order.
+final class FixtureWaitUpdates: @unchecked Sendable {
+    private let lock = NSLock()
+    private var updates: [TorBoxUsenetWait.Update] = []
+    func append(_ update: TorBoxUsenetWait.Update) { lock.withLock { updates.append(update) } }
+    func snapshot() -> [TorBoxUsenetWait.Update] { lock.withLock { updates } }
+}
 actor FixtureCloudResolver {
     static let shared = FixtureCloudResolver()
     private(set) var calls = 0
@@ -59,25 +92,42 @@ actor FixtureCloudResolver {
     /// Whether the last cloud resolve was allowed to start a new provider download.
     var lastAllowCreate: Bool?
     /// The account's one fallback download per NZB. Shared like the real ledger, so a rebuilt coordinator
-    /// sees an earlier claim.
+    /// sees an earlier claim. Like the real ledger, only a create TorBox acknowledged spends a claim: here a
+    /// provider error stands for a failed or refused create, anything else for an acknowledged one.
     private var fallbackClaims: Set<String> = []
+    private var spentFallbackClaims: Set<String> = []
     func claimFallbackCreate(nzbURL: String, knownHash: String?) -> Bool {
         fallbackClaims.insert(knownHash ?? nzbURL).inserted
     }
+    func releaseFallbackCreate(nzbURL: String, knownHash: String?) {
+        let key = knownHash ?? nzbURL
+        if !spentFallbackClaims.contains(key) { fallbackClaims.remove(key) }
+    }
+    /// Whether the last cloud resolve carried a viewer's wait.
+    var lastHadWait: Bool?
     func gateOutput(_ gate: FixtureWarmGate?) { outputGate = gate }
     func resolve(nzbUrl: String, knownHash: String?, fileMustInclude: String?, fileIdx: Int?, episode: DebridEpisode?,
                  allowCreate: Bool = true,
-                 ownerIsCurrent: @escaping @Sendable () async -> Bool = { true }) async throws -> URL {
+                 ownerIsCurrent: @escaping @Sendable () async -> Bool = { true },
+                 wait: TorBoxUsenetWait? = nil) async throws -> URL {
         guard await ownerIsCurrent() else { throw CancellationError() }
         calls += 1
         lastAllowCreate = allowCreate
+        lastHadWait = wait != nil
+        // Back before the wait started: nothing is sent, as in the real resolver.
+        if wait?.token.isStopped == true { throw CancellationError() }
         // Mirrors the real resolver: with no job to reuse, a withheld create is "not cached".
         if !allowCreate, !existingJob { throw DebridError.notCached }
+        if allowCreate, !existingJob, (responseError == nil || responseError == .notReady) {
+            spentFallbackClaims.insert(knownHash ?? nzbUrl)
+        }
         if let delay { try await Task.sleep(for: delay) }
+        if responseError == .notReady { wait?.onUpdate(.stillPreparing(nil)) }
         if let responseError { throw responseError }
         let gate = outputGate; outputGate = nil
         await gate?.wait()
         guard await ownerIsCurrent() else { throw CancellationError() }
+        wait?.onUpdate(.ready)
         return URL(string: "https://fixture.invalid/cloud")!
     }
 }
@@ -93,9 +143,17 @@ actor ProviderCircuitBreaker {
     }
     func recordSuccess(provider: String, sourceID: String) {}
 }
-struct FixtureStream: Sendable {
+struct FixtureStream: Sendable, Equatable {
     let usenetURLs: [String]
-    let usenetServers: [String]
+    let servers: [String]?
+    var usenetServers: [String] { UsenetStreamValidation.nntpServers(servers) }
+
+    init(usenetURLs: [String], usenetServers: [String], fileIdx: Int?, fileMustInclude: String?) {
+        self.usenetURLs = usenetURLs
+        self.servers = usenetServers
+        self.fileIdx = fileIdx
+        self.fileMustInclude = fileMustInclude
+    }
     let fileIdx: Int?
     let fileMustInclude: String?
     var isUsenet: Bool { !usenetURLs.isEmpty }
@@ -115,9 +173,11 @@ enum DebridProbe {
     static func since(_ start: Date) -> Int { 0 }
     static func usenetFailure(_ error: Error) -> String { UsenetNodeClient.failureReason(error) }
 }
+#if !VORTX_PROTECTED_CONTROL_TEST
 enum StremioServer {
     nonisolated(unsafe) static var usenetEndpoint: UsenetNodeClient.Endpoint?
 }
+#endif
 extension DebridPlaybackRef {
     init(nativeUsenetLease: UsenetNodeClient.OperationLease?) {
         self.init(url: URL(string: "http://127.0.0.1:1/nzb/stream")!, service: .torBox, infoHash: "",

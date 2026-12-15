@@ -1,6 +1,7 @@
 package com.vortx.android.ui.tv
 
 import android.Manifest
+import kotlin.math.roundToInt
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -41,6 +42,12 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.runtime.rememberCoroutineScope
+import com.vortx.android.VortXApplication
+import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
@@ -55,6 +62,8 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.R
+import com.vortx.android.ambient.AmbientIdleController
+import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.BuildConfig
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -95,10 +104,19 @@ import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.model.VideoUpscaling
 import com.vortx.android.player.AudioOutputMode
 import com.vortx.android.player.AutoAddLibrarySetting
+import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.MatchFrameRateSetting
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlaybackBehaviorSettings
 import com.vortx.android.player.PerformanceMode
+import com.vortx.android.player.PlayerTimeChrome
+import com.vortx.android.player.PlayerTimeLabel
+import com.vortx.android.player.PlayerTimeLabelSettings
+import com.vortx.android.player.CaptionEditor
+import com.vortx.android.player.SubtitlePreview
+import com.vortx.android.player.captionGroups
+import com.vortx.android.player.rememberCaptionSettings
+import com.vortx.android.player.savedCaptionActions
 import com.vortx.android.player.SubtitleStyle
 import com.vortx.android.player.LoudnessNormalizationSetting
 import com.vortx.android.profile.ProfileStore
@@ -150,6 +168,7 @@ fun TvSettingsScreen(
     LaunchedEffect(appContext) { SkipConfig.init(appContext) }
     var skipProvider by remember { mutableStateOf(SkipConfig.provider) }
     var route by remember { mutableStateOf(TvSettingsRoute.ROOT) }
+    var pairingViewer by remember(repo) { mutableStateOf<Any?>(null) }
     val settingsListState = rememberLazyListState()
     val debridServicesFocus = remember { FocusRequester() }
     val addonsFocus = remember { FocusRequester() }
@@ -170,8 +189,14 @@ fun TvSettingsScreen(
     // UI and the engine in step, exactly as the phone Playback screen does.
     var audioMode by remember { mutableStateOf(AudioOutputMode.current(appContext)) }
     var performance by remember { mutableStateOf(PerformanceMode.currentOverride(appContext)) }
+    // All playback settings also edits this preference. Refresh the TV row on return.
+    var autoRetry by remember(appContext, route) {
+        mutableStateOf(BadSourceAutoRetrySetting.isEnabled(appContext))
+    }
     var autoAdd by remember { mutableStateOf(AutoAddLibrarySetting.isEnabled(appContext)) }
-    var subtitleStyle by remember { mutableStateOf(SubtitleStyle.current(appContext)) }
+    val captions = rememberCaptionSettings()
+    val subtitleStyle = captions.style
+    var editingCaptions by remember(captions.viewer) { mutableStateOf(false) }
     var subtitlesOnlyPreferred by remember { mutableStateOf(trackStore.subtitlesOnlyPreferred) }
     var preferAddonSubtitles by remember { mutableStateOf(trackStore.prefersAddonSubtitles) }
     var autoSubtitleTiming by remember { mutableStateOf(trackStore.autoSubtitleTiming) }
@@ -180,9 +205,16 @@ fun TvSettingsScreen(
     var directLinksOnly by remember {
         mutableStateOf(PlaybackBehaviorSettings.directLinksOnly(appContext))
     }
+    // Remember filters: shown here and in Source ranking, so it re-reads whenever the route changes.
+    val quickFilterMemory = remember { SourceQuickFilterMemory(appContext) }
+    var rememberFilters by remember(route) { mutableStateOf(quickFilterMemory.enabled) }
     // TV-2: the Play Next "Continue Watching" row Show/Hide toggle. Seeded from the same key the publisher
     // reads; turning it off clears the published rows immediately (an on flip republishes on the next CW tick).
     var showCwOnHome by remember { mutableStateOf(TopShelfSettings.showContinueWatching(appContext)) }
+    // Ambient screen (TvAmbientScreen.kt): off until the viewer turns it on; all three stay on this device.
+    var ambientEnabled by remember { mutableStateOf(TvAmbientSettings.enabled(appContext)) }
+    var ambientDelay by remember { mutableStateOf(TvAmbientSettings.delayMinutes(appContext)) }
+    var ambientGeneric by remember { mutableStateOf(TvAmbientSettings.genericArt(appContext)) }
     // New-episode alerts (F5), same key `stremiox.notifyNewEpisodes` as every other surface. Enabling arms
     // the library sweep and (API 33+) requests POST_NOTIFICATIONS in context.
     var notifyNewEpisodes by remember { mutableStateOf(NewEpisodeNotifications.isEnabled(appContext)) }
@@ -194,6 +226,7 @@ fun TvSettingsScreen(
     // could never be turned on. This is its first (and the natural 10-foot) writer: refresh-rate matching is a
     // TV-panel setting. Same key/default as Apple, so the account restores one value.
     var matchFrameRate by remember { mutableStateOf(MatchFrameRateSetting.isEnabled(appContext)) }
+    var showPlayerClock by remember { mutableStateOf(PlayerTimeLabelSettings.showClock(appContext)) }
     // The 10-foot settings search: filters which sections render. Blank shows everything.
     var settingsQuery by remember { mutableStateOf("") }
 
@@ -202,6 +235,8 @@ fun TvSettingsScreen(
         ?: remember { mutableStateOf(null) })
 
     if (route == TvSettingsRoute.PROFILES) {
+        // Never cover the profile list or its PIN steps with the ambient screen.
+        TvAmbientBlocker()
         TvProfilesScreen(onBack = { route = TvSettingsRoute.ROOT; restoreProfilesFocus = true }, onSelected = onProfileSelected, modifier = modifier)
         return
     }
@@ -237,6 +272,7 @@ fun TvSettingsScreen(
         )
         TvAddonPairingScreen(
             viewModel = pairingVm,
+            viewerToken = pairingViewer,
             onBack = { route = TvSettingsRoute.ADDONS },
             modifier = modifier,
         )
@@ -252,7 +288,7 @@ fun TvSettingsScreen(
             viewModel = addonsVm,
             onBack = ::returnFromAddons,
             onDiscover = { route = TvSettingsRoute.ADDON_STORE },
-            onInstallByQr = { route = TvSettingsRoute.ADDON_PAIRING },
+            onInstallByQr = { pairingViewer = it; route = TvSettingsRoute.ADDON_PAIRING },
             onOpenAccount = if (syncManager != null) ({ route = TvSettingsRoute.ADDON_ACCOUNT }) else null,
             modifier = modifier,
         )
@@ -335,6 +371,7 @@ fun TvSettingsScreen(
         BackHandler { route = TvSettingsRoute.ROOT }
         AppearanceScreen(
             prefs = remember(appContext) { AppearancePrefs(appContext) },
+            isTv = true,
             onCustomizeHome = { route = TvSettingsRoute.CUSTOMIZE_HOME },
             onBack = { route = TvSettingsRoute.ROOT },
             modifier = modifier,
@@ -389,7 +426,7 @@ fun TvSettingsScreen(
 
     if (route == TvSettingsRoute.PLAYBACK) {
         BackHandler { route = TvSettingsRoute.ROOT }
-        PlaybackSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier)
+        PlaybackSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier, showPlayerTime = false)
         return
     }
 
@@ -434,9 +471,66 @@ fun TvSettingsScreen(
         return
     }
 
+    if (editingCaptions && captions.available) {
+        fun update(next: SubtitleStyle) {
+            captions.apply(next) { SubtitleStyle.save(appContext, next) }
+        }
+        CaptionEditor(
+            onClose = { editingCaptions = false },
+            preview = {
+                SubtitlePreview(style = subtitleStyle)
+                Text(stringResource(R.string.caption_limits), style = VortXTheme.type.label)
+                Text(stringResource(R.string.caption_local), style = VortXTheme.type.label)
+            },
+            controls = {
+                @Composable fun options(title: String, values: List<Pair<String, String>>, selected: String, pick: (String) -> Unit) {
+                    TvSettingsSection(title) {
+                        values.forEach { (id, label) -> TvOptionRow(label, null, selected == id) { pick(id) } }
+                    }
+                }
+                options("Subtitle font", SubtitleStyle.fonts, subtitleStyle.fontId) { update(subtitleStyle.copy(fontId = it)) }
+                options("Subtitle size", SubtitleStyle.sizes, subtitleStyle.sizeId) { update(subtitleStyle.copy(sizeId = it)) }
+                TvSettingsSection(stringResource(R.string.caption_size)) {
+                    val percent = "${(subtitleStyle.sizeScale * 100).roundToInt()}%"
+                    if (subtitleStyle.sizeScale > SubtitleStyle.SIZE_SCALE_RANGE.start) {
+                        TvSettingsNavigationRow(stringResource(R.string.player_subtitle_smaller), percent, onClick = {
+                            update(subtitleStyle.copy(sizeScale = subtitleStyle.sizeScale - SubtitleStyle.SIZE_SCALE_STEP))
+                        })
+                    }
+                    if (subtitleStyle.sizeScale < SubtitleStyle.SIZE_SCALE_RANGE.endInclusive) {
+                        TvSettingsNavigationRow(stringResource(R.string.player_subtitle_larger), percent, onClick = {
+                            update(subtitleStyle.copy(sizeScale = subtitleStyle.sizeScale + SubtitleStyle.SIZE_SCALE_STEP))
+                        })
+                    }
+                }
+                options("Subtitle color", SubtitleStyle.colors, subtitleStyle.colorId) { update(subtitleStyle.copy(colorId = it)) }
+                options("Subtitle brightness", SubtitleStyle.brightnessLevels.map { it.id to it.label }, subtitleStyle.brightnessId) {
+                    update(subtitleStyle.copy(brightnessId = it))
+                }
+                options("Subtitle background", SubtitleStyle.backgrounds, subtitleStyle.backgroundId) {
+                    update(subtitleStyle.copy(backgroundId = it))
+                }
+                captionGroups(subtitleStyle).forEach { group ->
+                    TvSettingsSection(group.title) {
+                        group.choices.forEach { choice ->
+                            TvOptionRow(choice.title, null, choice.selected) { update(choice.next) }
+                        }
+                    }
+                }
+                TvSettingsSection(stringResource(R.string.caption_saved)) {
+                    savedCaptionActions(captions, ::update).forEach { action ->
+                        TvSettingsNavigationRow(action.title, "", onClick = action.run)
+                    }
+                    TvSettingsNavigationRow(stringResource(R.string.caption_done), "", onClick = { editingCaptions = false })
+                }
+            },
+        )
+    }
+
     // A section renders when the search field is blank, or when the query matches any of the section's terms
     // (its title plus the labels a viewer might type). Case-insensitive substring; trimmed. Keeps the couch
     // search dumb-simple and never hides a section the query names.
+    val autoRetryLabel = stringResource(R.string.player_auto_retry)
     val trimmedQuery = settingsQuery.trim()
     fun show(vararg terms: String): Boolean =
         trimmedQuery.isEmpty() || terms.any { it.contains(trimmedQuery, ignoreCase = true) }
@@ -454,12 +548,13 @@ fun TvSettingsScreen(
                 TvSettingsSearchField(query = settingsQuery, onQueryChange = { settingsQuery = it })
             }
 
-            if (show("who's watching", "profile", "switch profile", "kids", "add profile", "edit profile", "delete profile") ||
+            if (show("who's watching", "profile", "switch profile", "pin", "kids", "add profile", "edit profile", "delete profile") ||
                 (onOpenProfilePickerTools != null && show("profile picker tools", "backup restore", "verify"))) {
                 item {
                     TvSettingsSection("Who's watching") {
                         TvSettingsNavigationRow(label = "Profiles", detail = "Switch, add, edit or delete profiles. Locked profiles require their PIN.",
                             focusRequester = profilesFocus, onClick = { route = TvSettingsRoute.PROFILES })
+                        TvPinPromptSetting()
                         onOpenProfilePickerTools?.let {
                             TvSettingsNavigationRow(label = "Profile picker tools", detail = "Check a retained backup restore.",
                                 onClick = it)
@@ -509,17 +604,20 @@ fun TvSettingsScreen(
             }
 
             if (show(
-                    "appearance", "theme", "accent", "oled", "text size", "app language",
-                    "home", "discover", "collections", "spoiler", "poster", "continue watching",
+                    "appearance", "theme", "accent", "oled", "text size", "app language", "badge style", "badge colours",
+                    "home", "discover", "collections", "spoiler", "poster", "continue watching", "watch party",
                     "streaming", "services",
                 )
             ) item {
                 TvSettingsSection("Appearance") {
                     TvSettingsNavigationRow(
                         label = "Theme & text size",
-                        detail = "Accent color, OLED black, app language, and text size.",
+                        detail = stringResource(R.string.badge_appearance_detail),
                         onClick = { route = TvSettingsRoute.APPEARANCE },
                     )
+                    com.vortx.android.party.WatchPartySetting { label, detail, checked, change ->
+                        TvToggleRow(label, detail, checked) { change(!checked) }
+                    }
                     TvSettingsNavigationRow(
                         label = "Home & Discover",
                         detail = "Home rows, collections hub, and spoiler-safe mode.",
@@ -545,6 +643,49 @@ fun TvSettingsScreen(
                             TopShelfSettings.setShowContinueWatching(appContext, next)
                         },
                     )
+                }
+            }
+
+            if (show("ambient", "screen saver", "screensaver", "idle", "dim", "artwork", "appearance")) item {
+                TvSettingsSection(stringResource(R.string.ambient_setting_title)) {
+                    TvToggleRow(
+                        label = stringResource(R.string.ambient_setting_title),
+                        detail = stringResource(R.string.ambient_setting_detail),
+                        checked = ambientEnabled,
+                        onToggle = {
+                            val next = !ambientEnabled
+                            ambientEnabled = next
+                            TvAmbientSettings.setEnabled(appContext, next)
+                        },
+                    )
+                    if (ambientEnabled) {
+                        TvToggleRow(
+                            label = stringResource(R.string.ambient_generic_title),
+                            detail = stringResource(R.string.ambient_generic_detail),
+                            checked = ambientGeneric,
+                            onToggle = {
+                                val next = !ambientGeneric
+                                ambientGeneric = next
+                                TvAmbientSettings.setGenericArt(appContext, next)
+                            },
+                        )
+                    }
+                }
+            }
+
+            if (ambientEnabled && show("ambient", "screen saver", "screensaver", "idle", "dim", "artwork", "appearance", "delay", "minutes", "start")) item {
+                TvSettingsSection(stringResource(R.string.ambient_delay_title)) {
+                    AmbientIdleController.DELAY_CHOICES.forEach { minutes ->
+                        TvOptionRow(
+                            label = stringResource(R.string.ambient_delay_choice, minutes),
+                            detail = null,
+                            selected = minutes == ambientDelay,
+                            onClick = {
+                                ambientDelay = minutes
+                                TvAmbientSettings.setDelayMinutes(appContext, minutes)
+                            },
+                        )
+                    }
                 }
             }
 
@@ -619,8 +760,11 @@ fun TvSettingsScreen(
 
             if (show(
                     "playback", "player", "still watching", "seek", "volume", "default volume",
+                    autoRetryLabel, "auto retry", "auto-retry", "automatic retry", "failed stream",
+                    "gamepad", "game controller", "skip forward", "skip back", "chapter",
+                    "audio description", "hearing", "sdh", "forced", "track priorities", "subtitle language",
                     "match frame rate", "afr", "refresh rate", "24p", "community scrub previews",
-                    "trickplay", "scrub", "trailers",
+                    "trickplay", "scrub", "trailers", "time label", "time left", "ends at", "total time", "clock",
                 )
             ) item {
                 TvSettingsSection("Playback") {
@@ -628,6 +772,16 @@ fun TvSettingsScreen(
                         label = "All playback settings",
                         detail = "Still watching, seek step, default volume, subtitles, and more.",
                         onClick = { route = TvSettingsRoute.PLAYBACK },
+                    )
+                    TvToggleRow(
+                        label = autoRetryLabel,
+                        detail = stringResource(R.string.player_auto_retry_detail),
+                        checked = autoRetry,
+                        onToggle = {
+                            val next = !autoRetry
+                            BadSourceAutoRetrySetting.setEnabled(appContext, next)
+                            autoRetry = BadSourceAutoRetrySetting.isEnabled(appContext)
+                        },
                     )
                     // Match Frame Rate: the toggle that was missing. Its controller reads the same key per
                     // play; this is its first writer. A no-op on panels that expose no matching mode.
@@ -639,6 +793,19 @@ fun TvSettingsScreen(
                             val next = !matchFrameRate
                             matchFrameRate = next
                             MatchFrameRateSetting.setEnabled(appContext, next)
+                        },
+                    )
+                    // The time beside the progress bar and the clock in the player controls (device-local, the
+                    // same keys as the phone, Apple and the web). The TV player has no hold to speed up yet.
+                    TvPlayerTimeLabelChoice()
+                    TvToggleRow(
+                        label = stringResource(R.string.player_time_setting_clock),
+                        detail = stringResource(R.string.player_time_setting_clock_description),
+                        checked = showPlayerClock,
+                        onToggle = {
+                            val next = !showPlayerClock
+                            showPlayerClock = next
+                            PlayerTimeLabelSettings.setShowClock(appContext, next)
                         },
                     )
                 }
@@ -677,82 +844,15 @@ fun TvSettingsScreen(
                 }
             }
 
-            if (show("subtitle", "subtitles", "caption", "subtitle color")) item {
-                TvSettingsSection("Subtitle color") {
-                    SubtitleStyle.colors.forEach { (id, label) ->
-                        TvOptionRow(
-                            label = label,
-                            detail = null,
-                            selected = subtitleStyle.colorId == id,
-                            onClick = {
-                                subtitleStyle = subtitleStyle.copy(colorId = id)
-                                SubtitleStyle.save(appContext, subtitleStyle)
-                            },
-                        )
-                    }
-                }
-            }
-
-            if (show("subtitle", "subtitles", "caption", "subtitle brightness")) item {
-                TvSettingsSection("Subtitle brightness") {
-                    SubtitleStyle.brightnessLevels.forEach { level ->
-                        TvOptionRow(
-                            label = level.label,
-                            detail = null,
-                            selected = subtitleStyle.brightnessId == level.id,
-                            onClick = {
-                                subtitleStyle = subtitleStyle.copy(brightnessId = level.id)
-                                SubtitleStyle.save(appContext, subtitleStyle)
-                            },
-                        )
-                    }
-                }
-            }
-
-            if (show("subtitle", "subtitles", "caption", "subtitle font")) item {
-                TvSettingsSection("Subtitle font") {
-                    SubtitleStyle.fonts.forEach { (id, label) ->
-                        TvOptionRow(
-                            label = label,
-                            detail = null,
-                            selected = subtitleStyle.fontId == id,
-                            onClick = {
-                                subtitleStyle = subtitleStyle.copy(fontId = id)
-                                SubtitleStyle.save(appContext, subtitleStyle)
-                            },
-                        )
-                    }
-                }
-            }
-
-            if (show("subtitle", "subtitles", "caption", "subtitle size")) item {
-                TvSettingsSection("Subtitle size") {
-                    SubtitleStyle.sizes.forEach { (id, label) ->
-                        TvOptionRow(
-                            label = label,
-                            detail = null,
-                            selected = subtitleStyle.sizeId == id,
-                            onClick = {
-                                subtitleStyle = subtitleStyle.copy(sizeId = id)
-                                SubtitleStyle.save(appContext, subtitleStyle)
-                            },
-                        )
-                    }
-                }
-            }
-
-            if (show("subtitle", "subtitles", "caption", "subtitle background")) item {
-                TvSettingsSection("Subtitle background") {
-                    SubtitleStyle.backgrounds.forEach { (id, label) ->
-                        TvOptionRow(
-                            label = label,
-                            detail = null,
-                            selected = subtitleStyle.backgroundId == id,
-                            onClick = {
-                                subtitleStyle = subtitleStyle.copy(backgroundId = id)
-                                SubtitleStyle.save(appContext, subtitleStyle)
-                            },
-                        )
+            if (show("subtitle", "subtitles", "caption", "subtitle color", "subtitle brightness", "subtitle font",
+                    "subtitle size", "subtitle background", "position", "opacity", "bold", "outline", "saved styles")) item {
+                TvSettingsSection(stringResource(R.string.caption_preview)) {
+                    SubtitlePreview(style = subtitleStyle)
+                    if (captions.available) {
+                        TvSettingsNavigationRow(stringResource(R.string.caption_edit),
+                            stringResource(R.string.caption_limits), onClick = { editingCaptions = true })
+                    } else {
+                        Text(stringResource(R.string.caption_unavailable))
                     }
                 }
             }
@@ -810,6 +910,7 @@ fun TvSettingsScreen(
             if (show(
                     "source selection", "sources", "source ranking", "quality preset", "size cap",
                     "min quality", "max quality", "add-on order", "regex", "stated quality", "direct links",
+                    "remember filters", "filters",
                 )
             ) item {
                 TvSettingsSection("Sources") {
@@ -825,6 +926,16 @@ fun TvSettingsScreen(
                         onToggle = {
                             directLinksOnly = !directLinksOnly
                             PlaybackBehaviorSettings.setDirectLinksOnly(appContext, directLinksOnly)
+                        },
+                    )
+                    TvToggleRow(
+                        label = stringResource(R.string.source_remember_filters_title),
+                        detail = stringResource(R.string.source_remember_filters_detail),
+                        checked = rememberFilters,
+                        onToggle = {
+                            val next = !rememberFilters
+                            quickFilterMemory.setEnabled(next)
+                            rememberFilters = next
                         },
                     )
                 }
@@ -1094,6 +1205,33 @@ private fun TvEffectChoice(title: String, detail: String, key: String, options: 
     }
 }
 
+/// The player time label choice (Total, Time left, Ends at) as radio rows, like [TvEffectChoice]. The player
+/// switches it too: Select on the time in the controls.
+@Composable
+private fun TvPlayerTimeLabelChoice() {
+    val context = LocalContext.current.applicationContext
+    var mode by remember { mutableStateOf(PlayerTimeLabelSettings.mode(context)) }
+    Column(
+        modifier = Modifier.padding(start = VortXTheme.spacing.xs, top = VortXTheme.spacing.sm),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            stringResource(R.string.player_time_setting_label),
+            style = VortXTheme.type.cardTitle.copy(color = VortXTheme.colors.textPrimary),
+        )
+        Text(
+            stringResource(R.string.player_time_setting_label_description),
+            style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
+        )
+    }
+    PlayerTimeLabel.Mode.entries.forEach { option ->
+        TvOptionRow(label = stringResource(PlayerTimeChrome.modeNameRes(option)), detail = null, selected = option == mode) {
+            mode = option
+            PlayerTimeLabelSettings.setMode(context, option)
+        }
+    }
+}
+
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun TvOptionRow(label: String, detail: String?, selected: Boolean, onClick: () -> Unit) {
@@ -1150,6 +1288,36 @@ private fun TvOptionRow(label: String, detail: String?, selected: Boolean, onCli
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvPinPromptSetting() {
+    val app = LocalContext.current.applicationContext as? VortXApplication ?: return
+    val store = ProfileStore.sharedOrNull() ?: return
+    val roster = store.pickerRoster.collectAsStateWithLifecycle().value ?: return
+    val active = roster.profiles.singleOrNull { it.id == roster.activeID } ?: return
+    if (!active.hasPin || roster.needsSelection || store.needsPicker) return
+    val stored = androidx.compose.runtime.key(roster) { rememberTvPinPrompt(app, roster) } ?: return
+    val expected = TvPinPrompt.digest(roster.account.id, active.id)
+    var enabled by remember(roster) { mutableStateOf(stored == expected) }
+    var busy by remember(roster) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val manager = app.syncManager
+    fun current() = app.isPickerRosterCurrent(manager, roster) && !store.needsPicker &&
+        store.profiles === roster.profiles && store.active === active
+    TvToggleRow(label = stringResource(R.string.tv_pin_prompt_setting),
+        detail = stringResource(R.string.tv_pin_prompt_detail), checked = enabled) {
+        if (!busy && current()) {
+            val next = !enabled
+            busy = true
+            scope.launch {
+                try {
+                    val saved = withContext(Dispatchers.IO) { TvPinPrompt.set(app, roster, next, ::current) }
+                    if (saved && current()) enabled = next
+                } finally { busy = false }
             }
         }
     }

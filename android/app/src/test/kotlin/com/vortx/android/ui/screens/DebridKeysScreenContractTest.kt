@@ -2,8 +2,11 @@ package com.vortx.android.ui.screens
 
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.vortx.android.R
 import com.vortx.android.debrid.DebridKeyStatus
 import com.vortx.android.debrid.DebridService
+import com.vortx.android.usenet.UsenetAutomaticUse
+import com.vortx.android.usenet.UsenetProviderServer
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,6 +15,118 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DebridKeysScreenContractTest {
+    @Test
+    fun savedServerWarningTracksAllRestrictedRolesWithoutChangingTheirPriorityOrState() {
+        val primary = UsenetProviderServer("first", "News", "news.example", 563, "login", "hidden", 4, true)
+        assertEquals(null, savedServerRestrictionNote(emptyList(), false))
+        assertEquals(null, savedServerRestrictionNote(listOf(primary), false))
+        assertEquals(null, savedServerRestrictionNote(listOf(primary), true))
+        for (role in UsenetAutomaticUse.entries.filterNot { it == UsenetAutomaticUse.UNMETERED }) {
+            val second = primary.copy(id = "second", automaticUse = role)
+            val off = second.copy(enabled = false)
+            for (rows in listOf(listOf(second), listOf(primary, second), listOf(off, second, primary))) {
+                assertEquals(R.string.usenet_usage_restricted_active, savedServerRestrictionNote(rows, false))
+                assertEquals(R.string.usenet_usage_limits_check, savedServerRestrictionNote(rows, true))
+            }
+            assertEquals(R.string.usenet_usage_restricted_hint, savedServerRestrictionNote(listOf(primary, off), false))
+            assertEquals(R.string.usenet_usage_limits_check, savedServerRestrictionNote(listOf(off), true))
+        }
+    }
+
+    @Test
+    fun savedServerLimitsAreExplainedBeforeSavingAndAboveTheListOnPhoneAndTv() {
+        val source = readSource("UsenetServersSettingsScreen.kt")
+        val list = source.substringBefore("renderedServers.forEachIndexed")
+        val editor = source.substringAfter("UsenetAutomaticUse.entries.forEach").substringBefore("Button(onClick = ::saveEditor")
+        assertTrue("An enabled restriction must warn even when a primary is present",
+            list.contains("savedServerRestrictionNote(renderedServers, canRequestLimits)"))
+        assertTrue(list.contains("VortxServer.protectedTrial") && list.contains("VortxServer.protectedRuntime != null") &&
+            list.contains("RemoteConfig.isFeatureOn(\"protectedUsenetControl\", false)"))
+        assertTrue(editor.contains("automaticUse != UsenetAutomaticUse.UNMETERED") &&
+            editor.contains("R.string.usenet_usage_restricted_hint"))
+    }
+
+    @Test
+    fun onlyTheSourceMenuWithADocumentPickerEnablesTheSessionRepairSetting() {
+        val phone = readSource("../VortXApp.kt")
+        val tv = readSource("../tv/TvSettingsScreen.kt")
+        val adapter = readSource("ConfiguredUsenetSettings.kt")
+        assertTrue(phone.contains("ConfiguredUsenetServersSettingsScreen(onBack = { showUsenetServers = false }, showDownloadRepair = true)"))
+        assertFalse(tv.contains("showDownloadRepair = true"))
+        assertTrue(adapter.contains("showDownloadRepair: Boolean = false"))
+        assertTrue(adapter.contains("showDownloadRepair = showDownloadRepair"))
+        assertTrue(readSource("UsenetServersSettingsScreen.kt").contains("if (showDownloadRepair && renderedOwner != null"))
+        val detail = readSource("DetailScreen.kt")
+        assertTrue(detail.contains("onRecover = libraryModel::offerRecovery"))
+        assertTrue(detail.contains("viewModel.confirmRecovery(prompt, original, parity, digest)"))
+        val picker = readSource("RecoveryDialog.kt")
+        assertTrue(picker.contains("if (!busy && lifecycle.currentState == Lifecycle.State.RESUMED)"))
+        assertTrue(picker.contains("if (busy && (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP)) dismiss()"))
+        val offer = readSource("../viewmodel/DetailViewModel.kt")
+            .substringAfter("internal fun offerRecovery(").substringBefore("internal suspend fun confirmRecovery(")
+        assertTrue(offer.contains("captureNzbAuthority(app, debridKeys)"))
+        assertFalse(offer.contains(".saved()") || offer.contains(".ownerToken()") || offer.contains("runtime.await()"))
+        val authority = readSource("../../engine/VortxServer.kt").substringAfter("internal fun captureNzbAuthority(")
+            .substringBefore("private val worker")
+        assertTrue(authority.contains("keys.readDownloadOwner()"))
+        assertTrue(authority.contains("UsenetProviderStore.currentRevision(account)"))
+        assertFalse(authority.substringBefore("saved = {").contains("providers()"))
+        assertTrue(authority.substringAfter("saved = {").contains("providers().snapshot(account)"))
+    }
+
+    @Test
+    fun phoneAndTvShareTheOwnerBoundServerUsageEditor() {
+        val route = "ConfiguredUsenetServersSettingsScreen(onBack = "
+        assertTrue(readSource("../VortXApp.kt").contains(route))
+        assertTrue(readSource("../tv/TvSettingsScreen.kt").contains(route))
+        assertTrue(readSource("ConfiguredUsenetSettings.kt").contains("UsenetServersSettingsScreen(store = store"))
+        val source = readSource("UsenetServersSettingsScreen.kt")
+        assertTrue(source.contains("UsenetAutomaticUse.entries.forEach"))
+        assertTrue(source.contains("UsenetAutomaticUse.BACKUP -> R.string.usenet_usage_backup"))
+        assertTrue(source.contains("NativeNzbInputs.needsBackupPrimary(renderedServers)"))
+        assertTrue(source.contains("stringResource(R.string.usenet_usage_backup_primary)"))
+        assertTrue(source.contains("automaticUse = server.automaticUse"))
+        assertTrue(source.contains("if (isRenderedCurrent() && editingId == editing?.id) automaticUse = choice"))
+        assertTrue(source.contains("copy(automaticUse = automaticUse)"))
+        assertTrue(source.contains("automaticUse = UsenetAutomaticUse.UNMETERED"))
+        assertTrue(source.contains("store.saveServers(next, renderedRead.revision, owner)"))
+        val row = com.vortx.android.usenet.UsenetProviderServer("saved", "News", "news.example", 563, "login",
+            "hidden", 4, true, automaticUse = com.vortx.android.usenet.UsenetAutomaticUse.METERED)
+        val owner = com.vortx.android.debrid.DebridOwnerToken(com.vortx.android.debrid.DebridOwnerScope.SignedOutLocal, 4)
+        val status = com.vortx.android.usenet.UsenetProviderRead.Available(owner,
+            com.vortx.android.usenet.UsenetProviderServerList(servers = listOf(row)), 1).editorStatus()
+        assertTrue(status.startsWith("Configured") && status.contains("Usenet servers"))
+        assertFalse(status.contains(row.username) || status.contains(row.password))
+    }
+
+    @Test
+    fun blockedServerStatusExplainsRepairWithoutExposingLogins() {
+        val owner = com.vortx.android.debrid.DebridOwnerToken(com.vortx.android.debrid.DebridOwnerScope.SignedOutLocal, 3)
+        val row = com.vortx.android.usenet.UsenetProviderServer("legacy", "Old", "old.example", 119,
+            "private-login", "private-value", 4, false)
+        val data = com.vortx.android.usenet.UsenetProviderServerList(servers = listOf(row))
+        val available = com.vortx.android.usenet.UsenetProviderRead.Available(owner, data, 1)
+        val status = available.editorStatus()
+        assertTrue(status.startsWith("Configured"))
+        assertTrue(status.contains("TLS"))
+        assertFalse(status.contains(row.username) || status.contains(row.password))
+        assertEquals("Not configured", available.copy(servers = data.copy(servers = listOf(row.copy(enabled = false)))).editorStatus())
+        assertEquals("Configured (credentials redacted)", available.copy(servers = data.copy(servers = listOf(row.copy(useSSL = true)))).editorStatus())
+    }
+
+    @Test
+    fun repairRequiresAnExplicitTlsSaveAndDoesNotPreloadStoredSecrets() {
+        val source = readSource("UsenetServersSettingsScreen.kt")
+        val edit = source.substringAfter("fun edit(server: UsenetProviderServer)").substringBefore("fun saveEditor()")
+        assertTrue(edit.contains("port = server.port.toString()"))
+        assertFalse(edit.contains("server.password") || edit.contains("server.username"))
+        assertTrue(source.contains("R.string.usenet_tls_blocked"))
+        assertTrue(source.contains("R.string.usenet_tls_save"))
+        assertTrue(source.contains("enabled = server.useSSL || server.enabled"))
+        assertTrue(source.contains("existing.editedForTls("))
+        assertFalse(source.contains("password.ifBlank { existing?.password.orEmpty() }"))
+    }
+
 
     @Test
     fun `Usenet transient credentials and actions use the rendered owner`() {

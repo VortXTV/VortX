@@ -88,15 +88,26 @@ struct AddonDescriptor: Decodable { let transportUrl: String; let manifest: Addo
         torBox.begin(target); sourceIndex.begin(target)
     }
 }
+/// Captures the collector's diagnostics lines; the production log writes them to disk.
+final class DiagnosticsCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+    func append(_ line: String) { lock.lock(); stored.append(line); lock.unlock() }
+    func drain() -> [String] { lock.lock(); defer { stored.removeAll(); lock.unlock() }; return stored }
+}
+enum DiagnosticsLog {
+    static let capture = DiagnosticsCapture()
+    static func log(_ category: String, _ message: String) { capture.append("[\(category)] \(message)") }
+}
 actor FetchProbe {
     var active = 0, peak = 0
     var starts: [String] = []
-    func fetch(_ source: StreamSource, episode: String, timeout: TimeInterval) async -> CoreStreamSourceGroup? {
+    func fetch(_ source: StreamSource, episode: String, timeout: TimeInterval) async -> EpisodeSourceCollection.Reply {
         active += 1; peak = max(peak, active); starts.append(source.name)
         defer { active -= 1 }
-        do { try await Task.sleep(for: .milliseconds(source.name == "0" ? 70 : 5)) } catch { return nil }
-        guard source.name != "failure" else { return nil }
-        return .init(id: source.base, addon: source.name, streams: [.init(id: episode)])
+        do { try await Task.sleep(for: .milliseconds(source.name == "0" ? 70 : 5)) } catch { return .failed }
+        guard source.name != "failure" else { return .failed }
+        return .answered(statusCode: 200, group: .init(id: source.base, addon: source.name, streams: [.init(id: episode)]))
     }
 }
 
@@ -196,6 +207,7 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         let preload = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "7",
             deadline: ProcessInfo.processInfo.systemUptime + 1, fetch: fetch)
         check(Array(result.prefix(8)) == preload, "preload and fallback share exact ordered raw candidates")
+        await wantedAddonOutlivesBatch(check)
 
         FixtureAuxiliary.neverSettles = true
         let started = ProcessInfo.processInfo.systemUptime
@@ -256,6 +268,14 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(inventory.sources(for: "other").map(\.name) == ["all"], "explicit empty resource prefix overrides manifest constraint")
         check(inventory.providers(seriesID: "tt123", videoID: "tt123:1:8").map(\.source.name)
             == ["first", "override", "inherit", "meta", "all"], "metadata capability joins registry order without weakening stream-only eligibility")
+        let movie = inventory.providers(seriesID: nil, videoID: "tt123", mediaType: "movie")
+        check(movie.map(\.source.name) == ["movie"] && movie.first?.metadataID == nil,
+              "movie lookup honors resource overrides without borrowing series-only providers")
+        check(EpisodeSourceCollection.resourceURL(base: movie[0].source.base, resource: "stream", id: "tt123", mediaType: "movie")?.path == "/movies/stream/movie/tt123.json",
+              "the read-only movie lookup uses the installed movie endpoint")
+        check(inventory.providers(seriesID: nil, videoID: "tt123", mediaType: "../series").isEmpty &&
+              EpisodeSourceCollection.resourceURL(base: movie[0].source.base, resource: "stream", id: "tt123", mediaType: "../movie") == nil,
+              "a peer cannot choose a resource type or path")
         let url = EpisodeSourceCollection.resourceURL(base: inventory.sources(for: "tt123")[0].base, episodeID: "tt123:1:8/a?b")!
         check(url.query == "key=fixture" && url.absoluteString.contains("/config/stream/series/tt123:1:8%2Fa%3Fb.json?"), "configured query and path survive exact episode segment escaping")
         await metadataFixtures(check)
@@ -329,6 +349,102 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
             precondition(tail != text && tail.contains(end)); return tail.components(separatedBy: end).first!
         }
         let ios = source("app/SourcesiOS/iOSDetailView.swift"), tv = source("app/SourcesTV/TVPlayerView.swift")
+        typealias Panel = TVSourcePanelPolicy
+        check([0, 1, 4].allSatisfy { Panel.canOpen(playable: $0, hasOnlineTitle: true) }
+            && !Panel.canOpen(playable: 0, hasOnlineTitle: false)
+            && !Panel.canOpen(playable: 1, hasOnlineTitle: false),
+            "TV Sources stays reachable across zero, one and many results for an online title")
+        check(Panel.status(playable: 0, pending: true) == "Finding sources…"
+            && Panel.status(playable: 1, pending: true) == "Finding more sources…"
+            && Panel.status(playable: 0, pending: false) == "No playable sources found."
+            && Panel.status(playable: 1, pending: false) == "One playable source"
+            && Panel.status(playable: 2, pending: false) == nil,
+            "TV distinguishes searching, partial, settled empty, one and many")
+        let e7 = Panel.Target(titleID: seriesID, videoID: "E7", sourceGeneration: 1, episodeGeneration: 1)
+        let e8 = Panel.Target(titleID: seriesID, videoID: "E8", sourceGeneration: 1, episodeGeneration: 2)
+        let selectedStream = CoreStream(id: "same", requestHeaders: ["X-Test": "a"])
+        let selectedOrigin = SourceOrigin(id: sources[0].base, addon: sources[0].name)
+        let selectedGroup = CoreStreamSourceGroup(id: selectedOrigin.id, addon: selectedOrigin.addon, streams: [selectedStream])
+        let otherGroup = CoreStreamSourceGroup(id: sources[1].base, addon: selectedOrigin.addon, streams: [selectedStream])
+        let changedGroup = CoreStreamSourceGroup(id: selectedOrigin.id, addon: selectedOrigin.addon,
+            streams: [.init(id: "same", requestHeaders: ["X-Test": "b"])])
+        CoreBridge.shared.registryData = registry(sources)
+        func displayedRow() -> Panel.Row {
+            Panel.Row(target: e8, owner: EpisodeSourceOwner(account: account), revision: 3,
+                      origin: selectedOrigin, stream: selectedStream)
+        }
+        let picked = displayedRow()
+        let claimed = Panel.Target(titleID: seriesID, videoID: "E8", sourceGeneration: 2, episodeGeneration: 2)
+        let otherTitle = Panel.Target(titleID: "different", videoID: "E8", sourceGeneration: 2, episodeGeneration: 2)
+        check(picked.admits(current: e8, revision: 3, groups: [otherGroup, selectedGroup])
+            && !picked.admits(current: e7, revision: 3, groups: [selectedGroup])
+            && !picked.admits(current: claimed, revision: 3, groups: [selectedGroup])
+            && !picked.admits(current: e8, revision: 4, groups: [selectedGroup])
+            && !picked.admits(current: e8, revision: 3, groups: [otherGroup])
+            && !picked.admits(current: e8, revision: 3, groups: [changedGroup])
+            && !picked.admits(current: e8, revision: 3, groups: [selectedGroup, selectedGroup]),
+            "TV displayed picks reject replaced links, credentials, origin and duplicate groups before resolving")
+        check(picked.admits(current: claimed, revision: 3, claimedGeneration: 2, groups: [selectedGroup])
+            && !picked.admits(current: otherTitle, revision: 3, claimedGeneration: 2, groups: [selectedGroup])
+            && !picked.admits(current: claimed, revision: 3, claimedGeneration: 2, groups: [changedGroup]),
+            "TV manual resolution claims just its own source generation and keeps the original title and full row")
+        CredentialScopeRegistry.shared.advance()
+        check(!picked.admits(current: e8, revision: 3, groups: [selectedGroup])
+            && !picked.admits(current: claimed, revision: 3, claimedGeneration: 2, groups: [selectedGroup]),
+            "TV same-title credential rotation blocks both pending dispatch and a late mount")
+        let oldRegistry = displayedRow()
+        CoreBridge.shared.generation = UUID()
+        CoreBridge.shared.registryData = registry(Array(sources.dropFirst()))
+        check(!oldRegistry.admits(current: e8, revision: 3, groups: [selectedGroup])
+            && !oldRegistry.admits(current: claimed, revision: 3, claimedGeneration: 2, groups: [selectedGroup])
+            && !displayedRow().admits(current: e8, revision: 3, groups: [selectedGroup]),
+            "TV removed providers cannot reuse a cached row or revive it from an old detail response")
+        CoreBridge.shared.registryData = registry(sources)
+        CoreBridge.shared.generation = UUID()
+        func missing(_ previous: Panel.Target?, registered: Int = 0, groups: Bool = false, advancing: Bool = false) -> Bool {
+            Panel.needsLookup(target: e8, requested: previous, hasGroups: groups,
+                              registered: registered, ownedByAdvance: advancing)
+        }
+        check(missing(nil) && missing(e7) && !missing(e8) && !missing(nil, registered: 1)
+            && !missing(nil, groups: true) && !missing(nil, advancing: true),
+            "TV requests a missing episode once without racing registered, retained or advancing sources")
+        check(tv.contains("if canOpenSources { c.append(.sources) }")
+            && tv.contains("if canOpenSources { ctrlButton(.sources,")
+            && tv.contains("hasOtherSources: canOpenSources"),
+            "TV remote, gamepad and visible Sources use the same pending-capable gate")
+        let opening = region(tv, "private func openPanel(", "private func closePanel()")
+        let sourceRows = region(tv, "private func sourceRows()", "private func audioLanguageFilterRows()")
+        check(opening.contains("if kind == .sources { requestMissingEpisodeSources() }")
+            && !sourceRows.contains("requestMissingEpisodeSources()") && !sourceRows.contains("core.loadMeta(")
+            && sourceRows.contains("TVSourcePanelPolicy.status(") && sourceRows.contains("sources.close")
+            && sourceRows.contains("resolveAndSwitchStream(row)"),
+            "TV opens missing sources once outside row rendering, offers an exit and uses the guarded switch")
+        let panelGroups = region(tv, "private var sourcePanelGroups:", "private func playableURL(")
+        let availability = region(tv, "private func sourcePanelProgress(", "private func requestMissingEpisodeSources()")
+        let lookup = region(tv, "private func requestMissingEpisodeSources()", "private var hasQualityOptions:")
+        check(availability.contains("owned.titleID == target.titleID")
+            && availability.contains("isolatedEpisodeSourceOwner?.isCurrent == true")
+            && availability.contains("selectedMetaID == target.titleID")
+            && availability.contains("core.streamLoadProgress(forStreamId: target.videoID)")
+            && lookup.contains("sourcePanelProgress(for: target)") && sourceRows.contains("sourcePanelProgress(for: key)")
+            && !lookup.contains("core.streamLoadProgress(") && !sourceRows.contains("core.streamLoadProgress("),
+            "TV lookup and pending state ignore retained and resident progress for a covered title with the same video ID")
+        let qualityRows = region(tv, "case .quality:\n            // Best playable", "private func groupedTrackRows(")
+        let switching = region(tv, "private func resolveAndSwitchStream(", "private func resetRuntimeForIssuedSourceSwitch(")
+        let beforeClaim = switching.components(separatedBy: "sourceSwitchGeneration &+= 1").first!
+        let beforeDispatch = region(switching, "let resolutionTask = Task", "let ref = await resolvedEpisodeRef(")
+        let beforeMount = region(switching, "let ref = await resolvedEpisodeRef(", "if !switchStream(")
+        check(panelGroups.contains("selectedMetaID == target.titleID")
+            && panelGroups.contains("core.streamGroups(forStreamId: target.videoID)")
+            && !panelGroups.contains("core.streamGroups()") && panelGroups.contains("owned.titleID == target.titleID")
+            && qualityRows.contains("resolveAndSwitchStream(row)") && qualityRows.contains("sourcePanelGroups")
+            && sourceRows.contains("sourcePanelGroups")
+            && beforeClaim.contains("admitsSourcePanelRow(row)")
+            && beforeDispatch.contains("admitsSourcePanelRow(row, claimedGeneration: generation)")
+            && beforeMount.contains("admitsSourcePanelRow(row, claimedGeneration: generation)")
+            && beforeMount.contains("ref?.nativeUsenetLease?.close()")
+            && switching.contains("selectedBase: row.origin.id"),
+            "TV keeps source and quality scoped to one title, checks the displayed pick before paid dispatch and mount, and releases rejected leases")
         let routes = [region(ios, "func iOSResolveEpisodeStream(", "/// Resolve the frozen ordered list"),
             region(ios, "private func loadEpisodeStream(", "/// Builds a fresh fence"),
             region(tv, "private func play(episode", "/// FIRST-FRAME COMMIT"),
@@ -350,13 +466,148 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(tvResume.contains("EpisodeSourceCollection.collect(") && tvResume.contains("sourceTargetMeta?.videoId == current.videoId")
             && tvResume.contains("return\n        }\n        // Movie"), "TV current-series resume has its own exact-video source task and preserves movie route")
         let refind = region(tv, "private func refindSourcesAndRetry()", "/// Nudge subtitle sync")
+        let exhaustion = region(tv, "private var sourcesExhausted:", "private var refindingOverlay:")
+        check(exhaustion.contains("hasManualAlternative") && !exhaustion.contains("nextUntriedStream()"),
+              "TV remains able to pick a different source when automatic recovery has no authority")
+        check(refind.contains("if settled, hasManualAlternative") && refind.contains("openPanel(.sources)")
+              && !refind.contains("if settled, nextUntriedStream() != nil"),
+              "settled movie results reopen manual choice even with zero automatic candidates")
+        check(refind.contains("if hasManualAlternative(in: groups)") && refind.contains("re-find fresh episode sources"),
+              "episode refresh without the expired original row still offers deliberate choice")
         check(refind.contains("defer {") && refind.contains("EpisodeRefindCompletionPolicy.action") && refind.contains("episodeRefindAttempt == attempt"), "TV refind installs attempt-owned cleanup on every return")
+        for host in [player, tv] {
+            let reload = region(host, "private func retryLoad(resetAutoRetries: Bool = true)", "startLoadTimeout()")
+            check(reload.contains("!resetAutoRetries, decodedQualityGateApplies")
+                  && reload.contains("!WatchedRelease.admitsDirectURL(curURL ?? url)")
+                  && reload.contains("pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef"),
+                  "delayed automatic retry rechecks direct link expiry without borrowing a prior episode's provider")
+            let renewal = region(host, "if let freshRef = resolvedRef {", "startLoadTimeout()")
+            check(renewal.contains("guard let issuedToken = load") && renewal.contains("presentTerminalLoadFailure()"),
+                  "a refused fresh link terminates after invalidating the old player token")
+            check(host.contains("WatchedRelease.engineBase(") && host.contains("selectedInstallation: mountedInstallation")
+                  && host.contains("let selectedBase = WatchedRelease.engineBase("),
+                  "switches and renewals bind the chosen installation when peer rows compare equal")
+            check(host.contains("let nextHeaders = debridRef == nil ? stream.requestHeaders : nil"),
+                  "resolved provider links never inherit the original row's proxy headers")
+            let inventory = region(host, "private func admitIncomingEpisodeAudio(", "if decision == .accepted")
+            let recheck = region(host, "private func recheckParkedAssetAfterTelemetry(", "handleProperty(")
+            check(!inventory.contains("guard let pending = pendingAdvance, pending.loadToken == loadToken else { return true }")
+                  && inventory.contains("decodedQualityGateApplies") && inventory.contains("pendingAdvance == nil")
+                  && recheck.contains("pendingAdvance == nil") && recheck.contains("incomingAudioInventory.owner == loadToken"),
+                  "Home and recovery without a pending episode verify actual tracks and can re-enter a parked first frame")
+            check(host.contains("incomingEpisodeChoice = initialPreparedChoice")
+                  && host.contains("incomingEpisodeChoice = recoveryChoice"),
+                  "Up next and an admitted replacement carry watched audio to auto-selection")
+        }
+        check(tv.contains("let nextHeaders = selected.ref == nil ? s.requestHeaders : nil"),
+              "TV cold episode advance separates debrid and direct request headers")
+        let tvHome = source("app/SourcesTV/HomeView.swift"), iosHome = source("app/SourcesiOS/iOSRootView.swift")
+        let rootTV = source("app/SourcesTV/RootTabView.swift")
+        check(rootTV.contains("headers: req.debridRef == nil ? req.headers : nil")
+                && ios.components(separatedBy: "headers: launch.debridRef == nil ? launch.headers : nil").count == 3
+                && iosHome.contains("entry.debridService == nil && !refreshed ? entry.headers : nil")
+                && tvHome.contains("entry.debridService == nil ? entry.headers : nil"),
+              "launch and remembered links never forward add-on headers to a provider's replacement origin")
+        for home in [tvHome, iosHome] {
+            check(home.contains("proof.preparedRow(") && home.contains("sourceInstallation: preparedChoice?.installation")
+                  && home.contains("preparedChoice: preparedChoice"),
+                  "prepared launch cannot borrow an equal URL, change installations or lose watched tracks after a wait")
+        }
+        check(tvHome.contains("guard let fresh = preparedUpNextEntry") && tvHome.contains("fresh.choice == preparedChoice"),
+              "same-owner late invalidation sends TV to Details with no stale presentation")
         let preparer = source("app/SourcesiOS/iOSNextEpisodePreparer.swift")
         check((preparer.contains("sourceOwner.sources(for: video.id)") || preparer.contains("sourceOwner.providers(seriesID: context.seriesID, videoID: video.id)"))
             && tv.contains("sourceOwner.providers(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id)"), "both preload lanes use the same exact-video native inventory as fallback")
         let explicitLines = (player + tv + ios + source("app/SourcesTV/TVEpisodePanel.swift")).components(separatedBy: "\n")
             .filter { $0.contains("for: ") && $0.contains("videoId:") }
         check(explicitLines.count == 10 && explicitLines.allSatisfy { $0.contains("libraryId:") }, "every owned explicit episode binding carries its exact library identity")
+    }
+
+    /// The remembered add-on is often an aggregator that answers after the shared batch (16 to 36 s in the
+    /// S2E15 incident load). Scaled down: the batch is 0.3 s and the remembered add-on answers at 0.9 s.
+    @MainActor static func wantedAddonOutlivesBatch(_ check: (Bool, String) -> Void) async {
+        let sources = ["Wanted", "R1", "R2"].map { (name: String) -> StreamSource in
+            StreamSource(base: "https://late.invalid/\(name)", name: name)
+        }
+        let late = lateFetch(wanted: .milliseconds(900))
+        _ = DiagnosticsLog.capture.drain()
+        let started = ProcessInfo.processInfo.systemUptime
+        let groups = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "wanted",
+            deadline: started + 20, fetchBudget: 0.3, fetch: late)
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        let rows = groups.flatMap(\.streams).map(\.id)
+        check(rows.contains("rel-A"), "the wanted add-on answering after the batch budget still contributes")
+        check(rows.contains("R1-E8"), "a fast add-on inside the batch still contributes beside the wanted add-on")
+        check(!rows.contains("R2-E8"), "a non-wanted add-on answering after the batch budget is still dropped")
+        check(groups.map(\.addon) == ["Wanted", "R1"], "the wanted add-on's late rows keep account order")
+        check(elapsed < 3, "collection ends when the wanted add-on answers, not at the end of its window")
+        let answered = DiagnosticsLog.capture.drain()
+        check(answered.count == 1 && answered[0].contains("outcome=rows:1") && answered[0].contains("window=extended")
+              && answered[0].contains("addon=\(VXProbeRedaction.identityToken("wanted"))")
+              && answered[0].contains("target=\(VXProbeRedaction.identityToken("E8"))") && answered[0].contains("attempt=1"),
+              "one wanted add-on line per collection names its rows and extended window by token")
+        check(!answered.joined().lowercased().contains("=wanted") && !answered.joined().contains("late.invalid")
+              && !answered.joined().contains("E8"), "the wanted add-on line never carries the add-on name, address or episode")
+
+        // The window is bounded by the attempt deadline less the reserve: 1.2 s to the deadline less a 0.4 s
+        // reserve leaves 0.8 s, so an answer at 2 s is dropped there and logged as a timeout.
+        let boundedStart = ProcessInfo.processInfo.systemUptime
+        let bounded = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "Wanted",
+            deadline: boundedStart + 1.2, fetchBudget: 0.3, wantedAddonReserve: 0.4, fetch: lateFetch(wanted: .seconds(2)))
+        let boundedElapsed = ProcessInfo.processInfo.systemUptime - boundedStart
+        check(bounded.map(\.addon) == ["R1"] && boundedElapsed > 0.6 && boundedElapsed < 1.5,
+              "the wanted add-on waits past the batch but is dropped at the deadline less the resolution reserve")
+        check(DiagnosticsLog.capture.drain().first?.contains("outcome=timeout window=extended budgetMs=") == true,
+              "a wanted add-on cut by its own window logs a timeout")
+
+        // No reserve keeps the remembered add-on inside the batch (the cold path): it is cut with the batch.
+        let cold = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "Wanted",
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetchBudget: 0.3, wantedAddonReserve: nil, fetch: late)
+        check(cold.map(\.addon) == ["R1"], "without a reserve the wanted add-on stays inside the shared batch")
+        check(DiagnosticsLog.capture.drain().first?.contains("outcome=batchCut window=batch") == true,
+              "a wanted add-on cut by the shared batch says so")
+
+        // A window that does not outlast the batch leaves the batch unchanged.
+        let short = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "Wanted",
+            deadline: ProcessInfo.processInfo.systemUptime + 0.5, fetchBudget: 0.3, wantedAddonReserve: 0.4, fetch: late)
+        check(short.map(\.addon) == ["R1"] && DiagnosticsLog.capture.drain().first?.contains("window=batch") == true,
+              "a reserve that leaves less than the batch keeps the wanted add-on in the batch")
+
+        let refused: EpisodeSourceCollection.Fetch = { (source: StreamSource, episode: String, _: TimeInterval) async -> EpisodeSourceCollection.Reply in
+            source.name == "Wanted" ? .answered(statusCode: 503, group: nil)
+                : .answered(statusCode: 200, group: .init(id: source.base, addon: source.name, streams: [.init(id: "\(source.name)-\(episode)")]))
+        }
+        _ = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "Wanted",
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetch: refused)
+        check(DiagnosticsLog.capture.drain().first?.contains("outcome=http:503") == true, "a refusing wanted add-on logs its HTTP status")
+        _ = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "Missing",
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetch: refused)
+        check(DiagnosticsLog.capture.drain().first?.contains("outcome=notInstalled") == true,
+              "a remembered add-on missing from the account logs notInstalled")
+        _ = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: nil,
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetch: refused)
+        check(DiagnosticsLog.capture.drain().isEmpty, "no remembered add-on means no wanted add-on line")
+
+        check(NextEpisodePreparationBudget.attemptTimeout - NextEpisodePreparationBudget.wantedAddonResolutionReserve >= 40,
+              "a 36-second aggregator response fits before the playback-link reserve")
+        check(NextEpisodePreparationBudget.wantedAddonResolutionReserve > 0
+              && NextEpisodePreparationBudget.attemptTimeout - NextEpisodePreparationBudget.wantedAddonResolutionReserve
+                 > NextEpisodePreparationBudget.addonFetchBudget,
+              "a full attempt gives the remembered add-on longer than the shared batch")
+        check(NextEpisodePreparationBudget.wantedAddonWindow(batch: 14, untilDeadline: 34, reserve: 10) == 24
+              && NextEpisodePreparationBudget.wantedAddonWindow(batch: 14, untilDeadline: 20, reserve: 10) == nil
+              && NextEpisodePreparationBudget.wantedAddonWindow(batch: 14, untilDeadline: 34, reserve: nil) == nil,
+              "the remembered add-on window is the attempt deadline less the reserve, only when it outlasts the batch")
+    }
+
+    /// R1 answers at 10 ms; Wanted answers with its release `rel-A` and R2 with its own row after `wanted`.
+    static func lateFetch(wanted: Duration) -> EpisodeSourceCollection.Fetch {
+        { (source: StreamSource, episode: String, _: TimeInterval) async -> EpisodeSourceCollection.Reply in
+            let delay: Duration = source.name == "R1" ? .milliseconds(10) : wanted
+            do { try await Task.sleep(for: delay) } catch { return .failed }
+            let row = source.name == "Wanted" ? "rel-A" : "\(source.name)-\(episode)"
+            return .answered(statusCode: 200, group: CoreStreamSourceGroup(id: source.base, addon: source.name, streams: [.init(id: row)]))
+        }
     }
 
     @MainActor static func metadataFixtures(_ check: (Bool, String) -> Void) async {

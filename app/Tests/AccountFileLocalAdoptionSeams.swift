@@ -114,17 +114,15 @@ enum ApiKeySlots {
     static func fanart(_ scope: CredentialScope) -> String { "fanart" }
 }
 @MainActor enum Keychain {
+    nonisolated static let fallbackKeyPrefix = "kcfallback."
+    nonisolated static let invalidationKeyPrefix = "kcinvalidated."
     enum Read { case missing, value(String), unavailable }
     static func confirmedString(_ slot: String) -> Read {
         switch slot { case "tmdb": return .value(ApiKeys.shared.tmdb); case "mdblist": return .value(ApiKeys.shared.mdblist); default: return .value(ApiKeys.shared.fanart) }
     }
 }
 enum SettingsBackup {
-    static let schema = 1, formatTag = "vortx-backup"
-    // Declared pure fixture policy: all authored keys are syncable and already migrated. Actual
-    // serialization/applied-key methods are inserted unchanged. No UserDefaults is accessed.
-    static func isSyncable(_ key: String) -> Bool { true }
-    static func migratedKey(_ key: String) -> String { key }
+    // Real pure key policy, serialization and applied keys. Storage remains synthetic.
     // @@ACTUAL_SETTINGS_PURE@@
     @MainActor static func restore(from: Data, skipping: Set<String>, excluding: Set<String>) throws -> Int {
         let w = AdoptionWorld.current
@@ -270,17 +268,25 @@ enum SyncBackupUploadFailure { case upgradeRequired, other
         let plain = w.plaintext, revision = w.revision, observation = w.observation
         await w.visit("GET") // Deliberately noncooperative; the production receive must fence it.
         switch w.response {
-        case .document: return .doc(doc: (try? JSONSerialization.jsonObject(with: plain) as? [String: Any]) ?? [:], version: revision, plaintext: plain, observation: observation)
+        case .document:
+            guard let read = try? await VortxNativeOwnerHistoryIngress.shared.read(plain, decode: Self.decodeDecryptedSyncDocument),
+                  case .legacy(let document, let prepared) = read else { return .failed(retryable: false) }
+            return .doc(doc: document, version: revision, plaintext: plain, observation: observation, prepared: prepared)
         case .empty: return .empty
         case .unchanged: return .unchanged(version: revision)
         case .failed: return .failed(retryable: false)
-        case .ownerHistory: return .ownerHistory(plaintext: plain, version: revision, observation: observation ?? UUID())
+        case .ownerHistory:
+            // This seam controls the route. Retain the exact provider fields even for a synthetic typed read.
+            guard let raw = try? OwnerHistoryExactJSON.Object(plain) else { return .failed(retryable: false) }
+            let slices = VortxNativeOwnerHistoryIngress.Slices(apiKeys: raw["apiKeys"], settings: raw["settings"],
+                schema: nil, host: raw["nativeHostPreferences"])
+            return .ownerHistory(plaintext: plain, version: revision, observation: observation ?? UUID(), slices: slices)
         }
     }
     private func restoreOwnerHistoryPulledIfNeeded(_ received: VersionedPull, capture: CredentialScopeRegistry.Capture, selectedProfile: UUID?, generation: UInt64, cloudAuthority: ReceivedProviderCloudAuthority) async throws -> Bool { await AdoptionWorld.current.visit("cold.restore"); return false }
     private func mountOwnerHistoryPulled(plaintext: Data, version: Int, observation: UUID, capture: CredentialScopeRegistry.Capture, selectedProfile: UUID?, generation: UInt64, cloudAuthority: ReceivedProviderCloudAuthority) async throws { throw VortxNativeError.unavailable }
     private func commitOwnerHistoryPulled(plaintext: Data, version: Int, observation: UUID, capture: CredentialScopeRegistry.Capture, cloudAuthority: ReceivedProviderCloudAuthority) async throws -> (document: [String: Any], target: PlaybackMutationTarget, read: UUID) { throw VortxNativeError.unavailable }
-    private static func decodeDecryptedSyncDocument(_ data: Data) throws -> [String: Any] { try JSONSerialization.jsonObject(with: data) as! [String: Any] }
+    nonisolated private static func decodeDecryptedSyncDocument(_ data: Data) throws -> [String: Any] { try JSONSerialization.jsonObject(with: data) as! [String: Any] }
     private func settleNativeProviderJournal(capture: CredentialScopeRegistry.Capture) async -> Bool { await AdoptionWorld.current.visit("provider.journal"); return isCurrent(capture) && !AdoptionWorld.current.failJournal }
     private func nativeProviderState(capture: CredentialScopeRegistry.Capture) throws -> VortxNativeProviderCredentials { .init() }
     private func mergedNativeProviderState(_ doc: [String: Any], capture: CredentialScopeRegistry.Capture) throws -> VortxNativeProviderCredentials { .init() }
@@ -292,7 +298,7 @@ enum SyncBackupUploadFailure { case upgradeRequired, other
         }
         return mirrored
     }
-    private func commitNativePulledDocument(_ doc: [String: Any], originalPlaintext: Data, revision: Int?, capture: CredentialScopeRegistry.Capture,
+    private func commitNativePulledDocument(_ doc: [String: Any], originalPlaintext: Data, revision: Int?, read: VortxNativeOwnerHistoryIngress.Legacy?, capture: CredentialScopeRegistry.Capture,
         cloudAuthority: ReceivedProviderCloudAuthority) async throws -> PlaybackMutationTarget {
         try cloudAuthority.withActive {}
         let originalTarget = CoreBridge.shared.captureNativePlaybackTarget()
@@ -947,6 +953,22 @@ extension VortxAccountFileRestoreJournal {
             _ = await manager.syncDown(routineReceive: true)
             check(manager.fixtureHasPendingApply() && w.commits == 0 && w.mediaApplies == 0 && w.iptvApplies == 0,
                 "newer \(media ? "media" : "IPTV") row cannot discard uncovered independent removal history")
+        }
+
+        // A file may carry per-owner badges. Applying the same bytes as account
+        // settings must neither restore those maps nor stamp them as applied.
+        do {
+            let keys = ["vortx.streams.badgeStyle", "vortx.streams.badgeStyleChooserSeen", "vortx.streams.badgeTints"]
+            var values: [String: Any] = ["fixture.global": "keep", "stremiox.diskCacheBytes": 42]
+            for key in keys { values[key] = ["owner:p1": "mine", "other:p1": "theirs"] }
+            let data = try SettingsBackup.encode(domain: values, bundleID: "fixture", app: "fixture")
+            let account = try SettingsBackup.decodeDomain(from: data)
+            check(Set(account.keys) == ["fixture.global"] && SettingsBackup.appliedKeys(from: data) == ["fixture.global"],
+                  "account adoption excludes file-only badges and device-only settings from its baseline")
+            let file = try SettingsBackup.decodeDomain(from: data, badgeOwnerPrefix: "owner:")
+            check(Set(file.keys) == Set(keys + ["fixture.global"])
+                && keys.allSatisfy { file[$0] as? [String: String] == ["owner:p1": "mine"] },
+                  "the same file restores badge maps only for the specified owner")
         }
 
         // F3: actual SettingsBackup decoding + exclusion arguments preserve the cold store baseline.

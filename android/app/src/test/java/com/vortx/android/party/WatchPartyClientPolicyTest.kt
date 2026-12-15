@@ -18,6 +18,23 @@ class WatchPartyClientPolicyTest {
     private fun proof(sequence: Long = 0, remaining: Long = 30_000) = WatchPartyProof(nonce, room, 1, sequence, remaining)
     private fun anchored(): WatchPartyClientPolicy = policy().also { assertTrue(it.acceptProof(proof(), nonce, 1000, 1100, true)) }
 
+    @Test fun aPlayerReattachedAfterAnotherEpisodeNeedsAFreshPermitForTheSameStamp() {
+        val policy = anchored()
+        val play = WatchPartyWire.Control("play", owner.titleToken, 100)
+        val stale = checkNotNull(policy.permit(play, 1200))
+        policy.bindPlayer(null)
+        assertNull(policy.permit(play, 1200))
+        policy.bindPlayer(owner.copy(profileLifetime = Any()))
+        assertNull(policy.permit(play, 1200))
+        policy.bindPlayer(owner.copy(titleToken = "different"))
+        policy.bindPlayer(owner)
+        assertFalse(policy.consume(stale, owner, 1200))
+        assertNull(policy.permit(WatchPartyWire.browse, 1200))
+        assertNull(policy.permit(play.copy(action = "select"), 1200))
+        val fresh = checkNotNull(policy.permit(play, 1200))
+        assertTrue(policy.consume(fresh, owner, 1200))
+    }
+
     @Test fun actualConnectedFrameDoesNotGrantLeaseOrApplyAuthority() {
         // Exact initial backend shape; `connected` is a transport acknowledgement, not a lease.
         val json = org.json.JSONObject("""{"kind":"connected","role":"leader","roomGeneration":"${room}","leaderTerm":1,"serverSequence":0}""")
@@ -35,6 +52,26 @@ class WatchPartyClientPolicyTest {
         assertNull(p.permit(WatchPartyWire.Control("seek", owner.titleToken, 5000), 1060))
         assertFalse(p.acceptProof(proof(4), nonce, 1050, 1100, true))
         assertTrue(p.acceptProof(proof(5), nonce, 1050, 1100, true))
+    }
+    @Test fun bootstrapRequiresEveryEventAndProofAfterTheConnectedBaseline() {
+        val p = policy()
+        assertTrue(p.connectedBaseline(room, 1, 7, 1050))
+        assertFalse(p.bootstrapEvent(room, 1, 9, 1060))
+        assertFalse(p.acceptProof(proof(8), nonce, 1050, 1070, true))
+        assertTrue(p.bootstrapEvent(room, 1, 8, 1080))
+        assertTrue(p.acceptProof(proof(8), nonce, 1050, 1090, true))
+        assertFalse(p.acceptProof(proof(8), nonce, 1090, 1100, true))
+    }
+    @Test fun onlyALivePreviouslyAnchoredLeaseCanBeRenewed() {
+        assertFalse(policy().acceptProof(proof(), nonce, 1000, 1100, false))
+        val p = anchored()
+        val end = p.deadline
+        assertFalse(p.acceptProof(proof(), nonce, end - 250, end, false))
+        assertEquals(end, p.deadline)
+        assertFalse(p.live(end + 1))
+        val live = anchored()
+        assertTrue(live.acceptProof(proof(), nonce, end - 250, end - 1, false))
+        assertEquals(end - 250 + 30_000, live.deadline)
     }
     @Test fun deadlineAnchoredToRequestStartNotResponseArrival() {
         val p = policy()

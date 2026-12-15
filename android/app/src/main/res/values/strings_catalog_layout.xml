@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Customize Home, phone and TV: the add-on catalog list. Hiding and ordering here writes the profile's
+         synced Home layout, the same one Apple's catalog editor writes. -->
+    <string name="catalog_layout_section_title">Catalogs</string>
+    <string name="catalog_layout_section_body">Choose which add-on catalogs appear on Home and the order they show in. Your choices follow this profile to your other devices.</string>
+    <string name="catalog_layout_loading">Loading your catalogs</string>
+    <string name="catalog_layout_load_failed">Your catalogs could not be loaded right now.</string>
+    <string name="catalog_layout_retry">Try again</string>
+    <string name="catalog_layout_retry_description">Try loading your catalogs again</string>
+    <string name="catalog_layout_sign_in">Sign in to your VortX account to choose the catalogs on Home.</string>
+    <string name="catalog_layout_empty">No catalogs yet. Install an add-on that provides catalogs first.</string>
+    <string name="catalog_layout_hidden_label">Hidden</string>
+    <string name="catalog_layout_shown_label">Shown</string>
+    <string name="catalog_layout_hide_description">Hide %1$s from Home</string>
+    <string name="catalog_layout_show_description">Show %1$s on Home</string>
+    <string name="catalog_layout_row_description">%1$s from %2$s</string>
+    <string name="catalog_layout_row_hidden_description">%1$s from %2$s, hidden</string>
+    <string name="catalog_layout_move_up">Up</string>
+    <string name="catalog_layout_move_down">Down</string>
+    <string name="catalog_layout_move_up_description">Move %1$s up</string>
+    <string name="catalog_layout_move_down_description">Move %1$s down</string>
+    <string name="catalog_layout_group">Group by add-on order</string>
+    <string name="catalog_layout_reset">Reset to add-on order</string>
+    <string name="catalog_layout_hidden_message">%1$s is hidden from Home</string>
+    <string name="catalog_layout_reset_message">Home follows your add-on order again</string>
+    <string name="catalog_layout_grouped_message">Catalogs grouped by add-on</string>
+    <string name="catalog_layout_undo">Undo</string>
+    <string name="catalog_layout_undo_description">Undo: %1$s</string>
+
+    <!-- Catalog type labels added after a catalog's name, as Home titles rows ("Popular Movies"). -->
+    <string name="catalog_layout_type_movie">Movies</string>
+    <string name="catalog_layout_type_series">Shows</string>
+    <string name="catalog_layout_type_channel">Channels</string>
+    <string name="catalog_layout_type_tv">TV</string>
+
+    <!-- Home, phone and TV: shown once, the first time this profile's synced layout hides rows here. -->
+    <string name="catalog_layout_note_title">Your Home layout came with you</string>
+    <string name="catalog_layout_note_body">Some catalogs are hidden because this profile hid them on another device. You can show them again in Customize Home.</string>
+    <string name="catalog_layout_note_dismiss">Got it</string>
+</resources>

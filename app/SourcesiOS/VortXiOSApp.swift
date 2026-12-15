@@ -277,7 +277,7 @@ struct VortXiOSApp: App {
                 .environmentObject(VortXSyncManager.shared)
                 // Tint the whole scene so system chrome inside separately-presented sheets (SignIn /
                 // OpenLink) and the ProfileEditor cover renders the app accent, not system blue.
-                .tint(Theme.Palette.accent)
+                .modifier(LocalThemeHost())
         }
     }
 
@@ -285,10 +285,15 @@ struct VortXiOSApp: App {
         launchContent {
             WindowShell(launchReady: shellReady, scenePhase: scenePhase, account: Self.account)
         }
-        // Keep the URL receiver active while the shell is still unmounted.
+        // Keep the URL receiver active while the shell is still unmounted. Infuse's return comes first; a VortX
+        // link is parked for the shell, which opens its title page once the profile is settled.
         .onOpenURL { url in
-            _ = InfuseReturnCoordinator.handle(url, applyImmediately: shellReady)
+            if InfuseReturnCoordinator.handle(url, applyImmediately: shellReady) { return }
+            VortXLinkInbox.shared.receive(url)
         }
+        // The open window takes every link. Without this a Mac, or an iPad with several windows, opens a new window
+        // for each link that arrives, and each would show the same title page.
+        .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         .onValueChange(of: splashFinished) { _ in startShellIfReady(scenePhase) }
         .onValueChange(of: scenePhase) { phase in
             // Keep termination evidence current even while the splash is on screen.

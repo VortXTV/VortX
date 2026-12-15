@@ -51,7 +51,8 @@ class SubtitleOriginalRequestWiringTest {
             .substringBefore("private fun consumePendingResumeSeek()")
         assertTrue(load.contains("val original = subtitleSelections.beginSource(generation) ?: return"))
         assertTrue(load.contains("generation to original"))
-        assertTrue(load.contains("mpv.loadFileWithEntryID(playable.url)"))
+        assertTrue(load.contains("val target = prefetchTarget(playable)"))
+        assertTrue(load.contains("mpv.loadFileWithEntryID(target)"))
         assertTrue(load.contains("subtitleLoadScope.coroutineContext.cancelChildren()"))
         val release = mpv.substringAfter("override fun release() {").substringBefore("override fun")
         val boundary = release.indexOf("synchronized(subtitleGenerationGate)")
@@ -133,12 +134,19 @@ class SubtitleOriginalRequestWiringTest {
         assertFalse(screen.contains("SubtitleOffsetMemory.save("))
         // The community shift is held by the timing machine for the load; no retry key re-runs the lookup.
         val poolEffect = "LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, poolThin, needsAutomaticPool,\n" +
-            "        poolSignedIn, poolConsent, currentPoolEpoch, subtitleTimingUi.externalActive)"
+            "        poolSignedIn, poolConsent, currentPoolEpoch, subtitleTimingUi.communityExternalActive)"
         assertTrue(screen.contains(poolEffect))
         val community = screen.substringAfter(poolEffect)
             .substringBefore("fun selectPooledSubtitle(")
-        assertTrue(community.indexOf("engine.captureSubtitleSelection()") <
-            community.indexOf("SubtitlePoolClient.fetchPooled("))
+        val guard = community.indexOf("if (subtitleTimingUi.localDownload || subtitleTimingHost.ui.value.localDownload)")
+        val capture = community.indexOf("engine.captureSubtitleSelection()")
+        val fetch = community.indexOf("SubtitlePoolClient.fetchPooled(")
+        val late = community.indexOf("if (subtitleTimingHost.ui.value.localDownload || !engine.isSubtitleSelectionCurrent(selection))")
+        assertTrue(guard in 0 until capture && capture < fetch && fetch < late)
+        assertTrue(late < community.indexOf("pooledSubtitles ="))
+        assertTrue(late < community.indexOf("subtitleTimingHost.communityShift("))
+        assertTrue(screen.contains("localDownload = ownFile != null && !isTvPlayer && engine is ExoPlayerEngine"))
+        assertTrue(screen.contains("currentPlayable.downloadedPlaybackAdmission != null"))
         assertTrue(community.contains("subtitleTimingHost.communityShift(offset.toLong())"))
         assertFalse(community.contains("engine.setSubtitleDelay("))
     }

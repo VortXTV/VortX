@@ -10,13 +10,16 @@ import Foundation
     func isCurrent(_ value: Capture) -> Bool { generation == value.generation }
 }
 enum Conflict { case conflict, unreachable, noConflict }
+enum ManualPushOutcome { case completed, pending, failed }
 @MainActor final class TestSync {
     struct Account { let id: String }
     var account: Account? = Account(id: "synthetic-account-A")
     var isSignedIn = true
     var restored = true
     var conflict = Conflict.noConflict
-    var pushed = true
+    var outcome = ManualPushOutcome.completed
+    var manualPushes = 0
+    var automaticPushes = 0
     var backupUploadFailure: String?
     var synchronizationIsComplete = true
     var pauseAt: Int?
@@ -28,7 +31,9 @@ enum Conflict { case conflict, unreachable, noConflict }
     }
     func retryAccountRestore() async -> Bool { await pause(1); return restored }
     func rosterConflictWithAccount() async -> Conflict { await pause(2); return conflict }
-    func pushThisDevice() async -> Bool { await pause(3); return pushed }
+    func pushThisDeviceForSyncNow() async -> ManualPushOutcome { await pause(3); manualPushes += 1; return outcome }
+    /// The automatic Bool push: false for both a queued and a failed upload. Sync now must not use it.
+    func pushThisDevice() async -> Bool { await pause(3); automaticPushes += 1; return outcome == .completed }
 }
 @MainActor final class TestView {
     let sync = TestSync()
@@ -54,9 +59,23 @@ enum Conflict { case conflict, unreachable, noConflict }
     }
     @MainActor static func settle() async { for _ in 0..<100 { await Task.yield() } }
     @MainActor static func run() async {
+        let waiting = TestView(); waiting.syncNote = "earlier failure"; waiting.sync.outcome = .pending
+        waiting.begin(); await settle()
+        check(waiting.syncNote == "Your changes are still waiting to sync. Try again shortly.",
+              "a queued Sync now says it is still waiting, not that it failed")
+        check(!waiting.syncing && !waiting.authentication.blocksDismissal, "a queued Sync now finishes its manual lease")
         let successful = TestView(); successful.syncNote = "earlier failure"
         successful.begin(); await settle()
         check(successful.syncNote == nil && !successful.syncing, "successful manual receipt retires failure")
+        // The owner's case: Sync now waits behind a slow automatic upload, then completes.
+        let slow = TestView(); slow.sync.pauseAt = 3
+        slow.begin(); await settle()
+        check(slow.syncing && slow.syncNote == nil && slow.authentication.blocksDismissal,
+              "while Sync now waits it keeps Syncing, shows no note and holds the screen")
+        slow.sync.continuation?.resume(); slow.sync.continuation = nil
+        await settle()
+        check(slow.syncNote == nil && !slow.syncing && !slow.authentication.blocksDismissal,
+              "Sync now that completes after waiting shows no note")
         let restore = TestView(); restore.sync.restored = false
         restore.begin(); await settle()
         check(restore.syncNote?.contains("Couldn't load") == true, "restore failure survives historical success")
@@ -68,17 +87,18 @@ enum Conflict { case conflict, unreachable, noConflict }
         let conflict = TestView(); conflict.sync.conflict = .conflict
         conflict.begin(); await settle()
         check(conflict.showConflict && !conflict.syncing && conflict.sync.reached == 2, "conflict needs explicit resolution")
-        let transport = TestView(); transport.sync.pushed = false
+        let transport = TestView(); transport.sync.outcome = .failed
         transport.sync.backupUploadFailure = "live failure"
         transport.begin(); await settle()
         check(transport.syncNote == nil && transport.sync.backupUploadFailure != nil, "transport failure is not copied into a stale note")
-        let local = TestView(); local.sync.pushed = false
+        let local = TestView(); local.sync.outcome = .failed
         local.begin(); await settle()
-        check(local.syncNote?.contains("still saved") == true, "local unacknowledged failure remains visible")
+        check(local.syncNote == "Couldn't sync your latest changes. They are still saved on this device. Try again.",
+              "local unacknowledged failure remains visible")
         for stage in 1...3 {
             let replaced = TestView(); replaced.sync.pauseAt = stage
             replaced.sync.restored = true; replaced.sync.conflict = .noConflict
-            replaced.sync.pushed = false
+            replaced.sync.outcome = .failed
             replaced.begin(); await settle()
             check(replaced.sync.continuation != nil, "reached awaited stage")
             CredentialScopeRegistry.shared.generation += 1
@@ -104,6 +124,9 @@ enum Conflict { case conflict, unreachable, noConflict }
         stamp.sync.synchronizationIsComplete = true
         stamp.receivedNewStamp(Date())
         check(stamp.syncNote == nil, "new complete receipt can retire local failure")
+        for view in [waiting, successful, slow, transport, local] {
+            check(view.sync.automaticPushes == 0 && view.sync.manualPushes == 1, "Sync now uses the manual outcome push once")
+        }
         print("SyncSettingsOutcomeTests: \(count) checks passed; no authoritative writes")
     }
     static func main() async { await run() }

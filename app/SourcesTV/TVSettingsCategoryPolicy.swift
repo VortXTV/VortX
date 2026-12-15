@@ -118,13 +118,13 @@ enum SettingsSearchSection: CaseIterable, Hashable {
         case .notifications: return ["new episode alerts", "episode", "notification"]
         case .streams: return ["quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
-                               "compact source rows", "pinned sources", "resolution"]
+                               "compact source rows", "remember filters", "pinned sources", "resolution"]
         case .community: return ["contribute", "anonymized data", "singularity", "privacy"]
         case .server: return ["server", "configure server", "restart", "embedded", "node",
                               "external engine", "use a mac", "mac as engine", "engine host",
                               "seek anywhere", "pair a mac"]
         case .tabBar: return ["tab", "discover tab", "live tv tab", "library tab", "search tab"]
-        case .appearance: return ["accent", "background", "oled", "app language", "language",
+        case .appearance: return ["watch party", "party chat", "invitations", "accent", "background", "oled", "app language", "language",
                                   "cinematic catalog cards", "hide poster labels", "poster style",
                                   "collections on home", "collections on discover", "refresh collections",
                                   "streaming services", "discover & region", "budget & box office", "spoiler",

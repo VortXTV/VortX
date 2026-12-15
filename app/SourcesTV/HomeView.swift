@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// Native tvOS Home, driven by the **stremio-core** engine (via `CoreBridge`): a "Continue Watching"
@@ -120,14 +121,16 @@ struct HomeView: View {
             core: core, profiles: profiles, renderedHome: renderedContinueWatching
         )
         let renderedNextEpisodes = renderedContinueWatching.nextEpisodes.filter(TraktNextEpisodeHomeRow.permitsOpening)
+        // The focused Large poster and its caption need room to scale inside the rail mask.
+        let stripHeight: CGFloat = catalogPrefs.posterWidth == .large && !catalogPrefs.hidePosterLabels ? 520 : 470
         return NavigationStack {
             ZStack {
                 // The living backdrop: whichever poster is focused fills the screen with its
                 // artwork and details. Pure presentation, never focusable, so pressing up from
                 // the rails lands straight on the tab bar.
-                // detailsBottom = strip height (470) + a breathing gap, so the synopsis can never
+                // detailsBottom = strip height + a breathing gap, so the synopsis can never
                 // run into the rail header regardless of tab-bar safe-area shifts.
-                BrowseHeroBackdrop(model: focusModel, detailsBottom: 520) {
+                BrowseHeroBackdrop(model: focusModel, detailsBottom: stripHeight + 50) {
                     // #44: once focus SETTLES on a catalog item for ~3s, its muted FULL trailer fades in
                     // over the still backdrop but UNDER the logo / meta / synopsis (and under the rails), so
                     // the hero details stay visible OVER the clip exactly as they read over the still art.
@@ -158,11 +161,7 @@ struct HomeView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
                         Color.clear.frame(height: 0).scrollToTopAnchor()   // re-select Home tab -> scroll here
-                        HStack {
-                            HomeSurpriseButton(isActive: isActive, candidates: homeSurpriseCandidates) { homeSurpriseRoute = $0 }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, Theme.Space.screenEdge)
+                        TVHomeActions(isActive: isActive, candidates: homeSurpriseCandidates) { homeSurpriseRoute = $0 }
                         if !renderedContinueWatching.selection.items.isEmpty {
                             // The long-press menu is safe on every profile now: Details is pure
                             // navigation, and the dismiss routes into the overlay profile's own
@@ -220,7 +219,7 @@ struct HomeView: View {
                     .padding(.top, Theme.Space.sm)
                     .padding(.bottom, Theme.Space.xl)
                 }
-                .heroBottomStrip()
+                .heroBottomStrip(height: stripHeight)
                 // Re-selecting the active Home tab scrolls the rail strip back to the top.
                 .scrollToTopOnBump(TabScrollKeys.home)
                 .task(id: isActive && scenePhase == .active && continueWatchingSource == "trakt") {
@@ -296,6 +295,12 @@ struct HomeView: View {
         }
         .onChange(of: showCollectionsHub) { _, show in if show { collectionsHub.load() } }   // no clear() on toggle-off: render is gated on showCollectionsHub, and clear() blanked the shared hub for Discover too
         .onChange(of: core.boardRows.first?.id) { seed() }
+        // Built-in titles may arrive after an add-on has claimed the first
+        // row. Coalesce board work separately from hero selection.
+        .onReceive(core.$boardRows.dropFirst()) { _ in
+            guard isActive else { return }
+            TopShelfSnapshotWriter.publishAfterForYouSettles()
+        }
         .onChange(of: core.continueWatching.first?.id) { seed(); refreshTopPicks() }
         // The old `.onChange(of: core.revision)` hook observed every board/meta event. Observe the
         // durable history-receipt revision instead: Home first appearing after a board event reads the
@@ -341,16 +346,19 @@ struct HomeView: View {
     /// Second pass: the release-calendar / meta-source triggers and the focus-settled hero trailer.
     private var homeChangeHandlers: some View {
         homeSeedHandlers
-        // Rebuild "Upcoming Episodes" when the library changes (a new follow) or the meta add-ons hydrate,
-        // the same two inputs the model sweeps over. The bases come from `account.addons`, which loads
-        // async after sign-in, so key on its count too (matching the notification sweep's input set).
-        .onChange(of: core.library?.catalog.count ?? 0) { refreshReleaseCalendar() }
-        .onChange(of: account.addons.count) { refreshReleaseCalendar() }
+        // A profile change or a same-size replacement can invalidate the entire release schedule.
+        .onValueChange(of: ReleaseCalendarModel.scope(core, account, profiles)) { _ in refreshReleaseCalendar() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshReleaseCalendar() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refreshReleaseCalendar() }
         .onChange(of: account.isSignedIn) { refreshTopPicks() }
         .onChange(of: becauseYouWatchedOwnerKey) { refreshTopPicks() }
         // StremioAccount deliberately suppresses true -> true isSignedIn publication during a same-slot
         // replacement. Email is published by the successful sign-in path, so observe that event directly.
         .onReceive(account.$email) { _ in refreshTopPicks() }
+        .onReceive(MediaServerStore.shared.objectWillChange) { _ in
+            Task { @MainActor in mediaServerRails.refresh() }
+        }
+        .onValueChange(of: MediaServerOwner.current) { _ in mediaServerRails.refresh() }
         // A same-slot credential replacement can retain the same email and isSignedIn=true. The
         // non-secret account-boundary generation is published by StremioAccount and is the refresh edge
         // for that replacement; CoreBridge rotates its settled binding before a history receipt is accepted.
@@ -482,28 +490,13 @@ struct HomeView: View {
         }
     }
 
-    /// Recompute "Upcoming Episodes" from the series library + the installed meta add-on bases, derived
-    /// EXACTLY like the new-episode notification sweep (series-typed library ids + names, `providesMeta`
-    /// add-on base URLs). The model no-ops when the series set is unchanged, so this is cheap to re-call.
     private func refreshReleaseCalendar() {
-        let catalog = core.library?.catalog ?? []
-        let bases = account.addons.filter { $0.providesMeta }.map(\.baseUrl)
-        let series = catalog.filter { $0.type == "series" }
-        let seriesNames = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let movies = catalog.filter { $0.type == "movie" }
-        let movieNames = Dictionary(movies.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let moviePosters = Dictionary(movies.compactMap { m in m.poster.map { (m.id, $0) } }, uniquingKeysWith: { a, _ in a })
-        // Fold the local watchlist into both Upcoming rails (refreshUpcoming) so a bookmarked-but-not-in-library
-        // title still surfaces its next air / release date; library ids win on name / poster.
-        releaseCalendar.refreshUpcoming(librarySeriesIDs: series.map(\.id), librarySeriesNames: seriesNames,
-                                        libraryMovieIDs: movies.map(\.id), libraryMovieNames: movieNames,
-                                        libraryMoviePosters: moviePosters, metaBases: bases)
+        releaseCalendar.refreshUpcoming(core: core, account: account, profiles: profiles)
     }
 
     /// The hero enrichment asks the user's own meta add-ons, so every id scheme resolves.
     private func configureMetaSources() {
         let metaUrls = core.addons.filter(\.providesMeta).map(\.transportUrl)
-        FocusedItemModel.configureMetaSources(transportUrls: metaUrls)
         heroTrailer.configureMetaSources(transportUrls: metaUrls)
     }
 
@@ -627,6 +620,9 @@ struct HomeView: View {
             }
         case .mediaServers:
             // "Recently added on <server>": client-side rails from the user's own Plex/Jellyfin/Emby servers.
+            ForEach(mediaServerRails.notices) { notice in
+                Text("\(notice.name) · \(notice.state.message)").font(Theme.Typography.label)
+            }
             ForEach(mediaServerRails.rails) { rail in
                 StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel)
             }
@@ -639,12 +635,12 @@ struct HomeView: View {
             }
         case .upcomingEpisodes:
             // "Upcoming Episodes": next-airing episode of each library series within 45 days, soonest first.
-            if !releaseCalendar.upcoming.isEmpty {
-                UpcomingEpisodesRow(items: releaseCalendar.upcoming, focusModel: focusModel)
+            if releaseCalendar.isCurrent, !releaseCalendar.upcoming.isEmpty {
+                UpcomingEpisodesRow(items: releaseCalendar.upcoming, calendar: releaseCalendar, focusModel: focusModel)
             }
         case .upcomingMovies:
             // "Upcoming Movies": library movies with a future release date in the next 45 days.
-            if !releaseCalendar.upcomingMovies.isEmpty {
+            if releaseCalendar.isCurrent, !releaseCalendar.upcomingMovies.isEmpty {
                 upcomingMoviesSection
             }
         case .addonCatalogs:
@@ -662,14 +658,22 @@ struct HomeView: View {
     /// "Upcoming Movies" rail (extracted from the body so the section switch stays small).
     private var upcomingMoviesSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
-            RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Movies"))
+            HStack {
+                RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Movies"))
+                Spacer()
+                UpcomingCalendarLink(model: releaseCalendar).padding(.trailing, Theme.Space.screenEdge)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(releaseCalendar.upcomingMovies) { m in
-                        PosterCard(title: m.name, poster: m.poster, type: "movie", id: m.id, menu: .catalog,
-                                   onFocus: { focusModel.focus(FocusedHero(id: m.id, type: "movie", title: m.name,
-                                                                           backdrop: m.poster, metaLine: m.releaseDateLabel,
-                                                                           overview: nil, genreLine: nil)) })
+                        VStack(alignment: .leading, spacing: 6) {
+                            PosterCard(title: m.name, poster: m.poster, type: "movie", id: m.id, menu: .catalog,
+                                       onFocus: { focusModel.focus(FocusedHero(id: m.id, type: "movie", title: m.name,
+                                                                               backdrop: m.poster, metaLine: m.releaseDateLabel,
+                                                                               overview: nil, genreLine: nil)) })
+                            Text(m.releaseDateLabel).font(Theme.Typography.label)
+                                .foregroundStyle(Theme.Palette.textSecondary)
+                        }
                     }
                 }
                 .padding(.horizontal, Theme.Space.screenEdge).padding(.vertical, Theme.Space.lg)
@@ -708,6 +712,45 @@ struct HomeView: View {
     private var header: some View {
         VortXWordmark(fontSize: 42)
             .padding(.horizontal, Theme.Space.screenEdge)
+    }
+}
+
+private enum TVHomePartyActivationKey: EnvironmentKey {
+    static let defaultValue: Binding<UUID>? = nil
+}
+
+extension EnvironmentValues {
+    var tvHomePartyActivation: Binding<UUID>? {
+        get { self[TVHomePartyActivationKey.self] }
+        set { self[TVHomePartyActivationKey.self] = newValue }
+    }
+}
+
+/// Keep both actions together in the scrolling area. The shell owns the invite presentation.
+private struct TVHomeActions: View {
+    let isActive: Bool
+    let candidates: () -> HomeSurprisePool
+    let onOpen: (HomeSurpriseRoute) -> Void
+    @Environment(\.tvHomePartyActivation) private var activation
+    @ObservedObject private var lobby = WatchPartyLobby.shared
+
+    var body: some View {
+        HStack(spacing: Theme.Space.md) {
+            HomeSurpriseButton(isActive: isActive, candidates: candidates, onOpen: onOpen)
+            if isActive, lobby.eligible, let activation {
+                Button { activation.wrappedValue = UUID() } label: {
+                    Label("Watch Party", systemImage: "person.2.fill")
+                }
+                .buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true))
+                .fixedSize()
+                .accessibilityHint("Start or join a party, or return to your room")
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Space.screenEdge)
+        // The stack gap and the two insets clear the 50-point fade above the first row.
+        .padding(.top, Theme.Space.sm)
+        .focusSection()
     }
 }
 
@@ -770,12 +813,13 @@ private struct TopShelfHandoff: ViewModifier {
 /// The hero's ambient trailer, observing the trailer model itself so a resolved or cleared clip re-renders
 /// only this layer.
 private struct HomeHeroTrailerLayer: View {
+    @Environment(\.ambientShowing) private var ambientShowing
     @ObservedObject var model: HomeHeroTrailerModel
     @EnvironmentObject private var presenter: PlayerPresenter
     let enabled: Bool
 
     private var presentation: UUID? {
-        enabled && presenter.request == nil ? presenter.requestGeneration : nil
+        enabled && !ambientShowing && presenter.request == nil ? presenter.requestGeneration : nil
     }
 
     var body: some View {
@@ -1050,6 +1094,7 @@ struct CoreContinueWatchingRow: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(items) { item in
+                        let play = directResume(item)
                         VStack(alignment: .leading) {
                         PosterCard(title: item.name, poster: item.poster,
                                    type: item.type, id: item.id, progress: displayProgress[item.id] ?? item.progress,
@@ -1063,7 +1108,7 @@ struct CoreContinueWatchingRow: View {
                                                model.focus(item.focusedHero)
                                            }
                                        } : nil,
-                                   directPlay: directResume(item),
+                                   directPlay: play,
                                    onDetails: { openDetails(item) })
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(
@@ -1071,6 +1116,8 @@ struct CoreContinueWatchingRow: View {
                                     ? item.name
                                     : "\(item.name), From \(intent?.source.label ?? "Trakt")"
                             )
+                            // An Up next card with a prepared episode plays it rather than opening the title.
+                            .accessibilityHint(item.isUpNext && play != nil ? Text("Plays the next episode") : Text(verbatim: ""))
                         if let caption = captions[item.id] {
                             Text(caption).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         }
@@ -1187,9 +1234,11 @@ struct CoreContinueWatchingRow: View {
         // Resolve its captured target through Detail; never borrow this device's last stream.
         guard intent?.source != .simkl else { return nil }
         let pid = profiles.activeID
-        // Up next: the remembered link is the finished episode. Detail picks the next one.
+        // Up next: the remembered link is the finished episode. The next episode the player prepared starts
+        // directly while it still fits this profile and source choice; otherwise Detail picks the next one.
         if item.isUpNext {
-            LastStreamStore.logResume("upNext", libraryId: item.id, profileID: pid); return nil
+            guard let entry = preparedUpNextEntry(item, profileID: pid) else { return nil }
+            return { startPreparedUpNext(item, entry: entry, profileID: pid) }
         }
         guard let entry = LastStreamStore.entry(for: item.id, profileID: pid) else {
             LastStreamStore.logResume("noEntry", libraryId: item.id, profileID: pid); return nil
@@ -1207,149 +1256,250 @@ struct CoreContinueWatchingRow: View {
             type: entry.type, season: entry.season, episode: entry.episode,
             videoID: entry.videoId
         )
-        let usesSeriesLifecycle = EpisodePlaybackIdentity.usesSeriesLifecycle(type: entry.type)
         if hasEpisodicPhysicalIdentity, let cwVideo = item.state.videoId, cwVideo != entry.videoId {
             LastStreamStore.logResume("episodeMoved:\(cwVideo)|\(entry.videoId)", libraryId: item.id, profileID: pid); return nil
         }
         LastStreamStore.logResume("hit", libraryId: item.id, profileID: pid)
-        return {
-            guard isActive, detailTarget == nil, presenter.request == nil,
-                  intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-            let requestID = UUID()
-            let presentation = presenter.requestGeneration
-            continueWatchingRequestID = requestID
-            guard traktSessionID == nil
-                    || TraktAuth.storedSessionID == traktSessionID else { return }
-            let meta = PlaybackMeta(libraryId: item.id, videoId: entry.videoId, type: entry.type,
-                                    name: entry.name, poster: entry.poster,
-                                    season: entry.season, episode: entry.episode)
-            // Reresolve the EXACT stored source FIRST (same debrid file, fresh link), so the card tap resumes
-            // the source the user chose instead of replaying a stale, expired URL and dead-ending into the
-            // cross-source auto-pick ("Tried N sources / this source didn't load"). CWResume mints a fresh
-            // link for the SAME file when the entry carries debrid provenance; a non-debrid entry returns the
-            // stored url unchanged (refreshed == false), so those paths are byte-identical to before.
-            // Seed the community pool with the FULL assembled source groups this resume produces. A card resume
-            // never opens the detail view, so the detail-view hoard never runs for it; the resume kicks a
-            // background loadMeta (below, on every branch) that fills streamGroups, and this polls for that then
-            // fires the same full-group hoard the detail view uses. The older single-source hoard no-op'd for
-            // debrid/direct resumes (the common case), so those playbacks seeded nothing. Fire-and-forget,
-            // deduped per content, gated inside SourceIndexClient (consent + fleet flag). No-op when the library
-            // id is not a real imdb id or no groups assemble.
-            // IDENTITY FENCE (REQ-260721-38): the key is built from the library item id, but the groups
-            // below are polled by the STORED entry's videoId, and those are two independent ids. The old
-            // guard compared episode NUMBERS, which cannot catch a title mismatch: item tt1375666 with a
-            // stored video tt0903747:1:1 published the latter's groups under tt1375666:1:1. `resumeContentID`
-            // compares canonical TITLE HEADS and returns nil when they disagree, which SKIPS the pool
-            // contribution only. Playback below is untouched: a mismatch never blocks the user's own resume.
-            if traktSessionID == nil,
-               let cid = SourceIndexClient.resumeContentID(itemID: item.id, videoID: entry.videoId,
-                                                           season: entry.season, episode: entry.episode) {
-                let streamId = entry.videoId
-                resumeHoardTask?.cancel()
-                resumeHoardTask = Task(priority: .utility) {
-                    await SourceIndexClient.hoardResumedGroupsAfterPlayback(
-                        contentID: cid
-                    ) {
-                        CoreBridge.shared.streamGroups(forStreamId: streamId)
-                    }
+        return { startRemembered(item, entry: entry, profileID: pid, upNextLock: nil) }
+    }
+
+    /// The next episode a player prepared for this Up next card, in the remembered-link shape the direct start
+    /// plays. Nil (with one diagnostics line) keeps the detail-page path. The same decision as iPhone: the
+    /// finished episode, a live web link, the binge keep-source choice the pick was ranked under, torrents
+    /// allowed, thirty-minute freshness, plus the Kids setting the ranking ran under.
+    private func preparedUpNextEntry(_ item: CoreCWItem, profileID pid: UUID?) -> PreparedEpisodeLaunch? {
+        let pick = PreparedEpisodePickStore.pick(for: item.id, profileID: pid)
+        let sticky = SeriesSourceSticky.currentSnapshot(for: item.id)
+        let decision = PreparedEpisodePickPolicy.upNextDecision(
+            pick: pick, seriesID: item.id,
+            finishedVideoID: item.state.videoId ?? LastStreamStore.entry(for: item.id, profileID: pid)?.videoId,
+            choice: PreparedEpisodePickPolicy.KeepSourceChoice(
+                addon: sticky.addon, bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage,
+                resolution: sticky.resolution, watchedClass: sticky.watchedClass?.rawValue,
+                installation: sticky.installation, measuredResolution: sticky.measuredResolution,
+                displayedHeight: sticky.displayedHeight
+            ),
+            torrentsDisabled: PlaybackSettings.torrentsDisabled,
+            now: Date(),
+            activeIsKids: ProfileStore.activeIsKids()
+        )
+        guard decision == .startDirectly, let pick,
+              EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).admitsPick(pick, choice: sticky) else {
+            if case .fallback(let reason) = decision {
+                LastStreamStore.logResume("upNext:\(reason)", libraryId: item.id, profileID: pid)
+            }
+            return nil
+        }
+        LastStreamStore.logResume("upNextPrepared", libraryId: item.id, profileID: pid)
+        let entry = LastStreamStore.Entry(
+            videoId: pick.videoID, url: pick.url, title: pick.title,
+            season: pick.season, episode: pick.episode, name: pick.name,
+            poster: pick.poster, type: pick.type, qualityText: pick.qualityText,
+            bingeGroup: pick.bingeGroup, torrent: pick.torrent, savedAt: pick.preparedAt,
+            headers: pick.headers, debridService: pick.debridService, infoHash: pick.infoHash,
+            debridFileId: pick.debridFileId, debridTorrentId: pick.debridTorrentId,
+            fileIdx: pick.fileIdx, linkSavedAt: pick.debridService != nil ? pick.preparedAt : nil
+        )
+        return PreparedEpisodeLaunch(entry: entry, choice: sticky)
+    }
+
+    /// An Up next press. The card was decided when it rendered, so decide again now, then capture the profile,
+    /// PIN and Kids setting the press belongs to. A pick that no longer fits opens the detail page, the same
+    /// place an Up next card without a pick goes.
+    private func startPreparedUpNext(_ item: CoreCWItem, entry rendered: PreparedEpisodeLaunch, profileID pid: UUID?) {
+        guard isActive, detailTarget == nil, presenter.request == nil,
+              intent?.isCurrent(core: core, profiles: profiles) != false else { return }
+        guard let lock = currentProfileLock(), lock.profileID == pid, upNextStartIsCurrent(lock),
+              preparedUpNextEntry(item, profileID: pid) == rendered else {
+            openDetails(item)
+            return
+        }
+        startRemembered(item, entry: rendered.entry, profileID: pid, upNextLock: lock, preparedChoice: rendered.choice)
+    }
+
+    private func currentProfileLock() -> PreparedEpisodePickPolicy.ProfileLock? {
+        guard let profile = profiles.active, profiles.activeID == profile.id else { return nil }
+        return PreparedEpisodePickPolicy.ProfileLock(profileID: profile.id, pin: profile.pin, isKids: profile.isKids)
+    }
+
+    /// An ordinary resume carries no lock. An Up next start goes on only under the profile, PIN and Kids setting it
+    /// was pressed under, with no profile picker or PIN owed and no player already up (one start at a time keeps
+    /// Apple TV inside one player's memory budget).
+    private func upNextStartIsCurrent(_ lock: PreparedEpisodePickPolicy.ProfileLock?) -> Bool {
+        guard let lock else { return true }
+        return PreparedEpisodePickPolicy.admitsUpNextStart(
+            captured: lock, current: currentProfileLock(),
+            pickerOwed: profiles.needsPicker,
+            playerPresented: presenter.request != nil
+        )
+    }
+
+    /// Start a remembered link (or a prepared Up next episode, with `upNextLock`) straight into the player.
+    private func startRemembered(_ item: CoreCWItem, entry: LastStreamStore.Entry, profileID pid: UUID?,
+                                 upNextLock: PreparedEpisodePickPolicy.ProfileLock?,
+                                 preparedChoice: SeriesSourceSticky.Snapshot? = nil) {
+        let hasEpisodicPhysicalIdentity = EpisodePlaybackIdentity.isEpisodicContext(
+            type: entry.type, season: entry.season, episode: entry.episode,
+            videoID: entry.videoId
+        )
+        let usesSeriesLifecycle = EpisodePlaybackIdentity.usesSeriesLifecycle(type: entry.type)
+        let startsUpNext = upNextLock != nil
+        // The card's offset belongs to the finished episode; the next one starts at its own resume point.
+        let startAt: Double? = startsUpNext ? nil : item.resumeSeconds
+        guard isActive, detailTarget == nil, presenter.request == nil, upNextStartIsCurrent(upNextLock),
+              intent?.isCurrent(core: core, profiles: profiles) != false else { return }
+        let requestID = UUID()
+        let presentation = presenter.requestGeneration
+        continueWatchingRequestID = requestID
+        guard traktSessionID == nil
+                || TraktAuth.storedSessionID == traktSessionID else { return }
+        let meta = PlaybackMeta(libraryId: item.id, videoId: entry.videoId, type: entry.type,
+                                name: entry.name, poster: entry.poster,
+                                season: entry.season, episode: entry.episode)
+        // Reresolve the EXACT stored source FIRST (same debrid file, fresh link), so the card tap resumes
+        // the source the user chose instead of replaying a stale, expired URL and dead-ending into the
+        // cross-source auto-pick ("Tried N sources / this source didn't load"). CWResume mints a fresh
+        // link for the SAME file when the entry carries debrid provenance; a non-debrid entry returns the
+        // stored url unchanged (refreshed == false), so those paths are byte-identical to before.
+        // Seed the community pool with the FULL assembled source groups this resume produces. A card resume
+        // never opens the detail view, so the detail-view hoard never runs for it; the resume kicks a
+        // background loadMeta (below, on every branch) that fills streamGroups, and this polls for that then
+        // fires the same full-group hoard the detail view uses. The older single-source hoard no-op'd for
+        // debrid/direct resumes (the common case), so those playbacks seeded nothing. Fire-and-forget,
+        // deduped per content, gated inside SourceIndexClient (consent + fleet flag). No-op when the library
+        // id is not a real imdb id or no groups assemble.
+        // The key is built from the library item id, but the groups
+        // below are polled by the STORED entry's videoId, and those are two independent ids. The old
+        // guard compared episode NUMBERS, which cannot catch a title mismatch: item tt1375666 with a
+        // stored video tt0903747:1:1 published the latter's groups under tt1375666:1:1. `resumeContentID`
+        // compares canonical TITLE HEADS and returns nil when they disagree, which SKIPS the pool
+        // contribution only. Playback below is untouched: a mismatch never blocks the user's own resume.
+        if traktSessionID == nil,
+           let cid = SourceIndexClient.resumeContentID(itemID: item.id, videoID: entry.videoId,
+                                                       season: entry.season, episode: entry.episode) {
+            let streamId = entry.videoId
+            resumeHoardTask?.cancel()
+            resumeHoardTask = Task(priority: .utility) {
+                await SourceIndexClient.hoardResumedGroupsAfterPlayback(
+                    contentID: cid
+                ) {
+                    CoreBridge.shared.streamGroups(forStreamId: streamId)
                 }
             }
-            Task { @MainActor in
-                guard !Task.isCancelled, continueWatchingRequestID == requestID,
-                      presenter.requestGeneration == presentation, presenter.request == nil,
-                      intent?.isCurrent(core: core, profiles: profiles) != false,
-                      traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID else { return }
-                let hashShort = (entry.infoHash?.prefix(8)).map(String.init) ?? "-"
-                let (resolvedURL, refreshed) = await CWResume.resolvedURL(for: entry)
-                guard !Task.isCancelled, continueWatchingRequestID == requestID,
-                      presenter.requestGeneration == presentation, presenter.request == nil,
-                      !resolvedURL.isFileURL,
-                      intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-                guard traktSessionID == nil
-                        || TraktAuth.storedSessionID == traktSessionID else { return }
-                let bridge = CoreBridge.shared   // this row has no `core` env-object; use the shared engine bridge
-                if hasEpisodicPhysicalIdentity, entry.torrent == true,
-                   entry.fileIdx == nil, !refreshed {
-                    LastStreamStore.logResume(
-                        "episodeTorrentMissingFileIdx", libraryId: item.id, profileID: pid
-                    )
-                    return
-                }
-                if refreshed, let service = entry.debridService.flatMap(DebridService.init(rawValue:)),
-                   let hash = entry.infoHash, !hash.isEmpty {
-                    // Fresh link for the SAME source: play it as an EXPLICIT pick (no silent hop) so the resume
-                    // honors the user's chosen source, exactly as a manual source-row tap would. Carry the debrid
-                    // provenance so the play-record re-stores it and the NEXT resume can reresolve again.
-                    NSLog("[cw-probe] tv directResume: svc=%@ hash=%@ fileIdx=%@ reresolve=FRESH path=exact-source", service.rawValue, hashShort, entry.fileIdx.map(String.init) ?? "-")
-                    let requestType = usesSeriesLifecycle ? "series" : entry.type
-                    bridge.loadMeta(type: requestType, id: item.id,
-                                    streamType: requestType, streamId: entry.videoId)
-                    let eps = await prefetchEpisodes(bridge, itemID: item.id,
-                                                     usesSeriesLifecycle: usesSeriesLifecycle)
-                    guard !Task.isCancelled, continueWatchingRequestID == requestID,
-                          presenter.requestGeneration == presentation, presenter.request == nil,
-                          intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-                    guard traktSessionID == nil
-                            || TraktAuth.storedSessionID == traktSessionID else { return }
-                    let groups = bridge.streamGroups(forStreamId: entry.videoId)
-                    let source = resumeSource(entry: entry, url: resolvedURL, groups: groups,
-                                              forceDirect: true)
-                    let engineVideoID = source.flatMap {
-                        bindResumeEngine(bridge, source: $0, entry: entry, libraryID: item.id,
-                                         hasEpisodicPhysicalIdentity: hasEpisodicPhysicalIdentity,
-                                         groups: groups, resolvedURL: resolvedURL)
-                    }
-                    let ref = DebridPlaybackRef(url: resolvedURL, service: service, infoHash: hash,
-                                                torrentId: entry.debridTorrentId, fileId: entry.debridFileId,
-                                                fileIdx: entry.fileIdx)
-                    presenter.request = PlaybackRequest(
-                        url: resolvedURL, title: entry.title, meta: meta, episodes: eps,
-                        sourceHint: entry.qualityText, torrent: false,
-                        bingeGroup: entry.bingeGroup, headers: entry.headers,
-                        debridRef: ref, sourceStream: source,
-                        enginePlayerVideoId: engineVideoID,
-                        wasExplicitPick: true, wasResume: true,
-                        // Resume at the exact offset printed on this card. For Trakt-sourced cards this
-                        // deliberately overrides the unrelated local/account position for this one play.
-                        startAtSeconds: item.resumeSeconds)
-                    return
-                }
-                // No fresh link (non-debrid entry, or the source is genuinely gone): replay the stored url as
-                // before. Kick off a background load of the title's streams so a stale stored link auto-hops to a
-                // FRESH source instead of dead-ending; the stored link still plays immediately. This runs for
-                // BOTH movie and series so every resume branch assembles the title's stream groups, which also
-                // gives the resume-path community hoard (above) the groups it polls for (series was previously
-                // left unloaded here, so a series fallback resume seeded nothing).
-                NSLog("[cw-probe] tv directResume: svc=%@ hash=%@ fileIdx=%@ reresolve=NIL path=fallback-stored-url", entry.debridService ?? "-", hashShort, entry.fileIdx.map(String.init) ?? "-")
-                if bridge.metaDetails?.meta?.id != item.id
-                    || bridge.streamGroups(forStreamId: entry.videoId).isEmpty
-                    || (usesSeriesLifecycle && (bridge.metaDetails?.meta?.videos?.isEmpty ?? true)) {
-                    let requestType = usesSeriesLifecycle ? "series" : entry.type
-                    bridge.loadMeta(type: requestType, id: item.id,
-                                    streamType: requestType, streamId: entry.videoId)
-                }
+        }
+        Task { @MainActor in
+            guard !Task.isCancelled, continueWatchingRequestID == requestID,
+                  presenter.requestGeneration == presentation, presenter.request == nil,
+                  upNextStartIsCurrent(upNextLock),
+                  intent?.isCurrent(core: core, profiles: profiles) != false,
+                  traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID else { return }
+            let hashShort = (entry.infoHash?.prefix(8)).map(String.init) ?? "-"
+            let (resolvedURL, refreshed, verifiedTorrentId, verifiedFileId) = await CWResume.resolvedURL(for: entry)
+            guard !Task.isCancelled, continueWatchingRequestID == requestID,
+                  presenter.requestGeneration == presentation, presenter.request == nil,
+                  !resolvedURL.isFileURL, upNextStartIsCurrent(upNextLock),
+                  intent?.isCurrent(core: core, profiles: profiles) != false else { return }
+            guard traktSessionID == nil
+                    || TraktAuth.storedSessionID == traktSessionID else { return }
+            let bridge = CoreBridge.shared   // this row has no `core` env-object; use the shared engine bridge
+            if hasEpisodicPhysicalIdentity, entry.torrent == true,
+               entry.fileIdx == nil, !refreshed {
+                LastStreamStore.logResume(
+                    "episodeTorrentMissingFileIdx", libraryId: item.id, profileID: pid
+                )
+                return
+            }
+            if refreshed, let service = entry.debridService.flatMap(DebridService.init(rawValue:)),
+               let hash = entry.infoHash, !hash.isEmpty {
+                // Fresh link for the SAME source: play it as an EXPLICIT pick (no silent hop) so the resume
+                // honors the user's chosen source, exactly as a manual source-row tap would. Carry the debrid
+                // provenance so the play-record re-stores it and the NEXT resume can reresolve again.
+                NSLog("[cw-probe] tv directResume: svc=%@ hash=%@ fileIdx=%@ reresolve=FRESH path=exact-source", service.rawValue, hashShort, entry.fileIdx.map(String.init) ?? "-")
+                let requestType = usesSeriesLifecycle ? "series" : entry.type
+                bridge.loadMeta(type: requestType, id: item.id,
+                                streamType: requestType, streamId: entry.videoId)
                 let eps = await prefetchEpisodes(bridge, itemID: item.id,
                                                  usesSeriesLifecycle: usesSeriesLifecycle)
                 guard !Task.isCancelled, continueWatchingRequestID == requestID,
                       presenter.requestGeneration == presentation, presenter.request == nil,
+                      upNextStartIsCurrent(upNextLock),
                       intent?.isCurrent(core: core, profiles: profiles) != false else { return }
                 guard traktSessionID == nil
                         || TraktAuth.storedSessionID == traktSessionID else { return }
                 let groups = bridge.streamGroups(forStreamId: entry.videoId)
-                let source = resumeSource(entry: entry, url: resolvedURL, groups: groups)
+                let source = resumeSource(entry: entry, url: resolvedURL, groups: groups,
+                                          forceDirect: true)
                 let engineVideoID = source.flatMap {
                     bindResumeEngine(bridge, source: $0, entry: entry, libraryID: item.id,
                                      hasEpisodicPhysicalIdentity: hasEpisodicPhysicalIdentity,
-                                     groups: groups, resolvedURL: nil)
+                                     groups: groups, resolvedURL: resolvedURL)
                 }
-                if let source { tvPrimeTorrentStream(source) }
+                let ref = DebridPlaybackRef(url: resolvedURL, service: service, infoHash: hash,
+                                            torrentId: verifiedTorrentId, fileId: verifiedFileId,
+                                            fileIdx: entry.fileIdx)
                 presenter.request = PlaybackRequest(
-                    url: resolvedURL, title: entry.title, meta: meta,
-                    episodes: eps, sourceHint: entry.qualityText, torrent: entry.torrent ?? false,
-                    headers: entry.headers, sourceStream: source,
-                    enginePlayerVideoId: engineVideoID, wasResume: true,
-                    startAtSeconds: item.resumeSeconds)
+                    url: resolvedURL, title: entry.title, meta: meta, episodes: eps,
+                    sourceHint: entry.qualityText, torrent: false,
+                    bingeGroup: entry.bingeGroup, headers: entry.headers,
+                    debridRef: ref, sourceStream: source,
+                    enginePlayerVideoId: engineVideoID,
+                    // A prepared Up next episode continues the binge's own choice; it is not a manual pick.
+                    wasExplicitPick: !startsUpNext, wasResume: !startsUpNext, preparedUpNext: startsUpNext,
+                    // Resume at the exact offset printed on this card. For Trakt-sourced cards this
+                    // deliberately overrides the unrelated local/account position for this one play.
+                    startAtSeconds: startAt)
+                return
             }
+            // No fresh link (non-debrid entry, or the source is genuinely gone): replay the stored url as
+            // before. Kick off a background load of the title's streams so a stale stored link auto-hops to a
+            // FRESH source instead of dead-ending; the stored link still plays immediately. This runs for
+            // BOTH movie and series so every resume branch assembles the title's stream groups, which also
+            // gives the resume-path community hoard (above) the groups it polls for (series was previously
+            // left unloaded here, so a series fallback resume seeded nothing).
+            NSLog("[cw-probe] tv directResume: svc=%@ hash=%@ fileIdx=%@ reresolve=NIL path=fallback-stored-url", entry.debridService ?? "-", hashShort, entry.fileIdx.map(String.init) ?? "-")
+            if bridge.metaDetails?.meta?.id != item.id
+                || bridge.streamGroups(forStreamId: entry.videoId).isEmpty
+                || (usesSeriesLifecycle && (bridge.metaDetails?.meta?.videos?.isEmpty ?? true)) {
+                let requestType = usesSeriesLifecycle ? "series" : entry.type
+                bridge.loadMeta(type: requestType, id: item.id,
+                                streamType: requestType, streamId: entry.videoId)
+            }
+            let eps = await prefetchEpisodes(bridge, itemID: item.id,
+                                             usesSeriesLifecycle: usesSeriesLifecycle)
+            guard !Task.isCancelled, continueWatchingRequestID == requestID,
+                  presenter.requestGeneration == presentation, presenter.request == nil,
+                  upNextStartIsCurrent(upNextLock),
+                  intent?.isCurrent(core: core, profiles: profiles) != false else { return }
+            guard traktSessionID == nil
+                    || TraktAuth.storedSessionID == traktSessionID else { return }
+            var groups = bridge.streamGroups(forStreamId: entry.videoId)
+            if startsUpNext {
+                guard isActive, detailTarget == nil, upNextStartIsCurrent(upNextLock) else { return }
+                guard let fresh = preparedUpNextEntry(item, profileID: pid),
+                      fresh.entry == entry, fresh.choice == preparedChoice,
+                      let proof = EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).watchedRelease(preparedChoice),
+                      let exact = proof.preparedRow(in: groups, url: resolvedURL, season: entry.season, episode: entry.episode),
+                      (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:]) else {
+                    openDetails(item)
+                    return
+                }
+                groups = [exact]
+            }
+            let source = resumeSource(entry: entry, url: resolvedURL, groups: groups)
+            let engineVideoID = source.flatMap {
+                bindResumeEngine(bridge, source: $0, entry: entry, libraryID: item.id,
+                                 hasEpisodicPhysicalIdentity: hasEpisodicPhysicalIdentity,
+                                 groups: groups, resolvedURL: nil)
+            }
+            if let source { tvPrimeTorrentStream(source) }
+            presenter.request = PlaybackRequest(
+                url: resolvedURL, title: entry.title, meta: meta,
+                episodes: eps, sourceHint: entry.qualityText, torrent: entry.torrent ?? false,
+                headers: entry.debridService == nil ? entry.headers : nil,
+                sourceStream: source, sourceInstallation: preparedChoice?.installation,
+                enginePlayerVideoId: engineVideoID, wasResume: !startsUpNext, preparedUpNext: startsUpNext,
+                preparedChoice: preparedChoice,
+                startAtSeconds: startAt)
         }
     }
 
@@ -1660,6 +1810,7 @@ struct StreamingRow: View {
 /// poster through `PosterArtwork`), with a small "S2E5 · Jun 30" caption under it. Series-only.
 struct UpcomingEpisodesRow: View {
     let items: [ReleaseCalendarModel.UpcomingEpisode]
+    let calendar: ReleaseCalendarModel
     var focusModel: FocusedItemModel? = nil
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
@@ -1673,7 +1824,11 @@ struct UpcomingEpisodesRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
-            RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Episodes"))
+            HStack {
+                RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Episodes"))
+                Spacer()
+                UpcomingCalendarLink(model: calendar).padding(.trailing, Theme.Space.screenEdge)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(items) { item in

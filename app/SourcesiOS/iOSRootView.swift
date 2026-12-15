@@ -88,8 +88,14 @@ struct iOSRootView: View {
     }
 
     @State private var tab: Tab = .home
+    @AppStorage(ControllerActionTable.settingKey) private var controllerEnabled = ControllerActionTable.settingDefault
+    @Environment(\.scenePhase) private var controllerScenePhase
+    @State private var controllerMenuOpen = false
     @State private var homeBrowse = false
     @State private var homeHasDestination = false
+    #if os(iOS)
+    @State private var partyActivation = UUID()
+    #endif
     @StateObject private var quickViewPresenter = CinemaQuickViewPresenter()
     @StateObject private var profileAuthentication = AccountAuthenticationPresentation()
     /// Phase-0 seeding nag (com.vortx move): armed once per launch by MoveSeeding.armLaunchNag.
@@ -103,7 +109,6 @@ struct iOSRootView: View {
     @FocusState private var macSearchFocused: Bool
     #endif
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     // Reference state keeps high-frequency hero scroll progress scoped to the small artwork background
     // child; the root view itself does not subscribe to these per-scroll updates.
     @State private var navigationHeight: CGFloat = 80
@@ -203,19 +208,94 @@ struct iOSRootView: View {
 
     var body: some View {
         shellWithProfilePicker
+            .modifier(WatchPartyLifetime())
             .modifier(iOSPlaybackTitleQueueHost())
+            // A shared VortX link opens its title page once the picker and any PIN are done.
+            .modifier(iOSDeepLinkHost(pickerOwed: pickerOwed))
     }
 
-    /// Keeps the base presentation subtree in its own inferred type so the root's long-lived
-    /// observation and presentation modifiers do not all participate in one SwiftUI type-check.
-    private var shellPresentation: some View {
+    private var controllerMenuAllowed: Bool {
+        guard controllerEnabled, controllerScenePhase == .active, launchReady, shellVisible,
+              !playbackGate.playerActive, !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              quickViewPresenter.presentation == nil, updates.prompt == nil, !showSeedingNag else { return false }
+        #if os(macOS)
+        return !macSearchPresented && !macSearchFocused && updateCheckFeedback == nil
+        #else
+        return true
+        #endif
+    }
+
+    /// Discover remains reachable from Home when the two share a tab. A folded Search stays
+    /// inside Discover. Include overflow destinations without manufacturing a second route owner.
+    private var controllerTabs: [Tab] {
+        var items = visibleTabs
+        if mergeHomeDiscover, !hideDiscoverTab { items.insert(.discover, at: 1) }
+        return items
+    }
+
+    private var controllerCurrentTab: Tab {
+        if tab == .home, mergeHomeDiscover, homeBrowse, !hideDiscoverTab { return .discover }
+        return tab
+    }
+
+    private func openControllerMenu() {
+        guard !controllerMenuOpen, controllerMenuAllowed, ControllerActionTable.isEnabled() else { return }
+        controllerMenuOpen = true
+    }
+
+    private func chooseControllerTab(_ id: Int) {
+        guard controllerMenuOpen, controllerMenuAllowed, ControllerActionTable.isEnabled(),
+              let destination = Tab(rawValue: id), controllerTabs.contains(destination) else { return }
+        controllerMenuOpen = false
+        selectTab(destination)
+    }
+
+    /// Also reachable by touch or mouse from a tab that owns its own input, such as a search field.
+    private var controllerMenuButton: some View {
+        Button(action: openControllerMenu) {
+            Image(systemName: "gamecontroller")
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!controllerMenuAllowed)
+        .accessibilityLabel("Open controller navigation")
+    }
+
+    private var controllerNavigationShell: some View {
         VStack(spacing: 0) {
             #if os(macOS)
             macDesktopShell
             #else
             mobileCinematicShell
+                .environment(\.watchPartyActivation,
+                             launchReady && shellVisible && !playbackGate.playerActive ? $partyActivation : nil)
             #endif
         }
+        .backgroundPreferenceValue(ControllerMenuShortcutKey.self) { available in
+            if available && controllerMenuAllowed && !controllerMenuOpen {
+                ControllerMenuOpener(open: openControllerMenu)
+            }
+        }
+        .sheet(isPresented: $controllerMenuOpen) {
+            if controllerMenuAllowed && controllerMenuOpen {
+                ControllerDestinationMenu(
+                    items: controllerTabs.map { .init(id: $0.rawValue, title: $0.title, icon: $0.inactiveIcon) },
+                    current: controllerCurrentTab.rawValue, choose: chooseControllerTab,
+                    cancel: { controllerMenuOpen = false })
+            }
+        }
+        .onValueChange(of: controllerMenuAllowed) { if !$0 { controllerMenuOpen = false } }
+        .onValueChange(of: profiles.activeID) { _ in controllerMenuOpen = false }
+        .onValueChange(of: controllerCurrentTab) { _ in controllerMenuOpen = false }
+        .onValueChange(of: controllerTabs) { _ in controllerMenuOpen = false }
+    }
+
+    /// Keeps the base presentation subtree in its own inferred type so the root's long-lived
+    /// observation and presentation modifiers do not all participate in one SwiftUI type-check.
+    private var shellPresentation: some View {
+        controllerNavigationShell
         .environment(\.cinemaQuickViewPresenter, quickViewPresenter)
         .vortxNativeNavigationAppearance()
         .allowsHitTesting(quickViewPresenter.presentation == nil)
@@ -243,6 +323,10 @@ struct iOSRootView: View {
                 updateBanner
                 if launchReady, shellVisible, !playbackGate.playerActive {
                     NativeWatchedMigrationNotice()
+                    #if os(iOS)
+                    // Keep the invite sheet mounted across tab changes and iPad window resizing.
+                    WatchPartyEntry(activation: partyActivation)
+                    #endif
                 }
             }
         }
@@ -257,6 +341,17 @@ struct iOSRootView: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: updates.available?.build)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: dismissedUpdateVersion)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: connectivity.isOffline)
+        .modifier(BrowseAmbientHost(allowed: browseAmbientAllowed, homeSelected: tab == .home && !homeBrowse))
+    }
+
+    private var browseAmbientAllowed: Bool {
+        guard launchReady, shellVisible, !controllerMenuOpen, tab == .home, !homeBrowse, !homeHasDestination,
+              !playbackGate.playerActive, quickViewPresenter.presentation == nil,
+              !showSeedingNag, updates.prompt == nil else { return false }
+        #if os(macOS)
+        guard !macSearchPresented, !macSearchFocused, updateCheckFeedback == nil else { return false }
+        #endif
+        return true
     }
 
     private var shellWithConnectivityRouting: some View {
@@ -447,40 +542,77 @@ struct iOSRootView: View {
         }
     }
 
-    private var unifiedHomeContent: some View {
-        ZStack(alignment: .topLeading) {
-            if homeBrowse, !hideDiscoverTab {
-                iOSDiscoverView(isActive: true, onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
-            } else {
-                iOSHomeView(isActive: true, onBrowse: hideDiscoverTab ? nil : { homeBrowse = true },
-                            onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
-            }
-            if !compactPhoneHome, !hideDiscoverTab, !homeHasDestination {
-                HStack(spacing: Theme.Space.xs) {
-                    homeModeButton("Featured", discover: false)
-                    homeModeButton("Discover", discover: true)
+    @ViewBuilder private var unifiedHomeContent: some View {
+        if homeBrowse, !hideDiscoverTab {
+            iOSDiscoverView(isActive: true, onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
+        } else {
+            iOSHomeView(isActive: true, onBrowse: hideDiscoverTab ? nil : { homeBrowse = true },
+                        onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
+        }
+    }
+
+    private var usesPhoneToolbar: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        return false
+        #endif
+    }
+
+    private var showsHomeModes: Bool {
+        tab == .home && mergeHomeDiscover && !hideDiscoverTab && !homeHasDestination
+    }
+
+    @ViewBuilder private var browseActions: some View {
+        if !usesPhoneToolbar {
+            HStack(spacing: Theme.Space.xs) {
+                if showsHomeModes {
+                    HStack(spacing: Theme.Space.xs) {
+                        homeModeButton("Featured", discover: false)
+                        homeModeButton("Discover", discover: true)
+                    }
+                    .padding(6)
+                    #if os(macOS)
+                    .vortxGlass(in: Capsule(), tone: .scrim, role: .chrome)
+                    #else
+                    .vortxGlass(in: Capsule())
+                    #endif
+                    .padding(.vertical, Theme.Space.xs)
+                } else {
+                    Spacer(minLength: 0)
                 }
-                // Compact phones use a navigation-bar Discover action instead of an overlay.
-                .padding(6)
-                .vortxGlass(in: Capsule())
-                .padding(.horizontal, compactPhoneHome ? 16 : Theme.Space.md)
-                .padding(.vertical, compactPhoneHome ? 2 : Theme.Space.xs)
+                #if os(iOS)
+                watchPartyControl
+                #endif
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Theme.Space.md)
+            #if os(iOS)
+            if !usesPhoneToolbar, launchReady, shellVisible, !playbackGate.playerActive {
+                WatchPartyBrowseStatus()
+            }
+            #endif
         }
     }
 
     private func homeModeButton(_ title: LocalizedStringKey, discover: Bool) -> some View {
         let selected = homeBrowse == discover
         return Button { homeBrowse = discover } label: {
-            Text(title)
-                .font(.system(size: compactPhoneHome ? 13 : 14,
-                              weight: selected ? .semibold : .medium))
-                .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
-                .padding(.horizontal, compactPhoneHome ? 13 : Theme.Space.md)
-                .frame(minHeight: compactPhoneHome ? 36 : 44)
-                .background(selected ? Theme.Palette.accent : .clear, in: Capsule())
+            ViewThatFits(in: .horizontal) {
+                Text(title)
+                    .padding(.horizontal, Theme.Space.md)
+                    .fixedSize()
+                Image(systemName: discover ? "safari" : "house.fill")
+            }
+            .font(.system(size: 14, weight: selected ? .semibold : .medium))
+            .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(selected ? Theme.Palette.accent : .clear, in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(title))
+        .accessibilityHint(discover ? "Browse genres and catalogs" : "Show featured titles")
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
@@ -582,7 +714,9 @@ struct iOSRootView: View {
                     CinemaNavigationShell {
                         cinematicTopBar
                     } content: {
+                        // Keep the native bar below the floating tabs even when the actions row is empty.
                         measuredTabContent.environment(\.cinemaNavigationArtworkInset, navigationHeight)
+                            .padding(.top, Theme.Space.xs)
                     }
                 } else {
                     CinemaCompactNavigationShell {
@@ -599,36 +733,33 @@ struct iOSRootView: View {
 
     private var measuredTabContent: some View {
         GeometryReader { geometry in
+            #if os(macOS)
             selectedTabContent
                 .environment(\.cinemaCardViewportWidth, geometry.size.width)
+            #else
+            VStack(spacing: 0) {
+                browseActions
+                selectedTabContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .environment(\.cinemaCardViewportWidth, geometry.size.width)
+            }
+            #endif
+        }
+    }
+
+    @ViewBuilder private var watchPartyControl: some View {
+        if launchReady, shellVisible, !playbackGate.playerActive {
+            WatchPartyShellBar()
         }
     }
 
     private var cinematicTopBar: some View {
-        HStack(spacing: Theme.Space.sm) {
-            VortXWordmark(fontSize: 22).fixedSize()
-            horizontalTabBar
-            profileSwitchButton
+        VStack(spacing: 0) {
+            cinematicNavigationRow
             #if os(macOS)
-            Button { macSearchPresented = true } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 44, height: 44)
-                    .vortxGlassDisc()
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Search movies or series")
-            .help("Search (⌘F)")
-            .popover(isPresented: $macSearchPresented) {
-                macTopBar.padding(Theme.Space.md)
-                    .onAppear { macSearchFocused = true }
-            }
+            if showsHomeModes { browseActions }
             #endif
         }
-        .frame(maxWidth: 1_200)
-        .padding(.horizontal, Theme.Space.md)
-        .padding(.vertical, Theme.Space.sm)
-        .frame(maxWidth: .infinity)
         .background {
             GeometryReader { geometry in
                 Color.clear.preference(key: CinemaNavigationHeightKey.self, value: geometry.size.height)
@@ -639,13 +770,46 @@ struct iOSRootView: View {
         }
     }
 
+    private var cinematicNavigationRow: some View {
+        HStack(spacing: Theme.Space.sm) {
+            VortXWordmark(fontSize: 22).fixedSize()
+            horizontalTabBar
+            if controllerEnabled { controllerMenuButton }
+            profileSwitchButton
+            #if os(macOS)
+            Button { macSearchPresented = true } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(width: 44, height: 44)
+                    .vortxGlassControl(in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Search movies or series")
+            .help("Search (⌘F)")
+            .popover(isPresented: $macSearchPresented) {
+                macTopBar.padding(Theme.Space.md)
+                    .onAppear { macSearchFocused = true }
+            }
+            watchPartyControl
+            #endif
+        }
+        .frame(maxWidth: 1_200)
+        .padding(.horizontal, Theme.Space.md)
+        .padding(.vertical, Theme.Space.sm)
+        .frame(maxWidth: .infinity)
+    }
+
     private var horizontalTabBar: some View {
         ViewThatFits(in: .horizontal) {
             // A wide iPad/Mac capsule hugs its destinations instead of leaving an empty right tail.
             horizontalTabItems.fixedSize(horizontal: true, vertical: true)
             scrollingHorizontalTabBar
         }
+        #if os(macOS)
+        .vortxGlass(in: Capsule(), tone: .scrim, role: .chrome)
+        #else
         .vortxGlass(in: Capsule())
+        #endif
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Main navigation")
     }
@@ -736,7 +900,13 @@ struct iOSRootView: View {
         #if os(macOS)
         EmptyView()
         #else
-        customTabBar
+        VStack(spacing: 0) {
+            if usesPhoneToolbar, launchReady, shellVisible, !playbackGate.playerActive {
+                WatchPartyBrowseStatus()
+                    .background(Theme.Palette.canvas)
+            }
+            customTabBar
+        }
         #endif
     }
 
@@ -762,17 +932,6 @@ struct iOSRootView: View {
         return hidden
     }
 
-    /// The phone-only Home chrome is deliberately keyed to the device idiom as well as the compact
-    /// width class. An iPad in Split View can be compact, but it keeps the existing tablet hero/header
-    /// treatment; the compact card is an iPhone presentation detail only.
-    private var compactPhoneHome: Bool {
-        #if os(iOS)
-        return UIDevice.current.userInterfaceIdiom == .phone && horizontalSizeClass == .compact
-        #else
-        return false
-        #endif
-    }
-
     private var customTabBar: some View {
         CinemaTabBarChrome {
             HStack(spacing: 0) {
@@ -780,12 +939,14 @@ struct iOSRootView: View {
                     tabButton(item)
                 }
                 if !compactTabLayout.overflow.isEmpty { overflowTabMenu }
+                if controllerEnabled { controllerMenuButton }
             }
         }
     }
 
     private var compactTabLayout: (primary: [Tab], overflow: [Tab]) {
-        TabBarPrefs.compactLayout(visible: visibleTabs, preferred: [.home, .discover, .library, .search])
+        TabBarPrefs.compactLayout(visible: visibleTabs, preferred: [.home, .discover, .library, .search],
+                                  maximumItems: controllerEnabled ? 4 : 5)
     }
 
     private var overflowTabMenu: some View {
@@ -820,7 +981,11 @@ struct iOSRootView: View {
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(Theme.Palette.textPrimary)
                 .frame(width: 44, height: 44)
+                #if os(macOS)
+                .vortxGlassControl(in: Circle())
+                #else
                 .vortxGlassDisc()
+                #endif
         }
         .buttonStyle(.plain)
         .disabled(!profiles.canRequestPicker)
@@ -960,6 +1125,19 @@ struct iOSRootView: View {
     }
 }
 
+// NavigationStack can drop the tab bar's safe area in a pushed destination.
+// Measure the complete reservation, including an active party row and the home indicator.
+private enum CinemaCompactBottomInsetKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var cinemaCompactBottomInset: CGFloat {
+        get { self[CinemaCompactBottomInsetKey.self] }
+        set { self[CinemaCompactBottomInsetKey.self] = newValue }
+    }
+}
+
 /// Shipping and offline render fixtures share the same inset owner, so the floating pill reserves
 /// scroll clearance while the screen's safe-area background can continue behind and around it.
 struct CinemaCompactNavigationShell<Screen: View, Navigation: View>: View {
@@ -967,9 +1145,12 @@ struct CinemaCompactNavigationShell<Screen: View, Navigation: View>: View {
     @ViewBuilder let navigation: Navigation
 
     var body: some View {
-        screen
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .safeAreaInset(edge: .bottom, spacing: 0) { navigation }
+        GeometryReader { viewport in
+            screen
+                .environment(\.cinemaCompactBottomInset, viewport.safeAreaInsets.bottom)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { navigation }
     }
 }
 
@@ -1153,7 +1334,6 @@ struct iOSHomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showSignIn = false
     @State private var homeSurpriseRoute: HomeSurpriseRoute?
     @StateObject private var hero = FeaturedHeroModel()
@@ -1431,11 +1611,9 @@ struct iOSHomeView: View {
         return items
     }
 
-    /// The inset hero card is an iPhone-only Home presentation. iPad Split View can report a compact
-    /// width, but it keeps the existing full-width hero geometry and chrome.
     private var compactPhoneHome: Bool {
         #if os(iOS)
-        return UIDevice.current.userInterfaceIdiom == .phone && horizontalSizeClass == .compact
+        return UIDevice.current.userInterfaceIdiom == .phone
         #else
         return false
         #endif
@@ -1638,7 +1816,7 @@ struct iOSHomeView: View {
             .onValueChange(of: macRailSeedKey) { _ in seedMacFocusIfNeeded() }
             #endif
             .background(homeAmbientCanvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Home"), isActive: isActive)
+            .stremioWordmarkTitle(String(localized: "Home"), isActive: isActive, showsPhoneParty: false)
             // iOS-only: a runtime insert/remove of this trailing toolbar item when sign-in flips also
             // trips the shared-window NSToolbar on macOS (same crash class as the principal item). On
             // macOS sign-in lives in Settings -> Account ("VortX account & sync").
@@ -1648,15 +1826,11 @@ struct iOSHomeView: View {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button(action: onBrowse) {
                             Label("Discover", systemImage: "safari")
-                                .labelStyle(.titleAndIcon)
+                                .labelStyle(.iconOnly)
                                 .font(.body.weight(.semibold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                                .fixedSize(horizontal: false, vertical: true)
                                 .foregroundStyle(Theme.Palette.textPrimary)
-                                .padding(.horizontal, Theme.Space.sm)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .vortxGlassControl(in: Capsule(), shadow: .disc)
+                                .frame(width: 44, height: 44)
+                                .vortxGlassControl(in: Circle(), shadow: .disc)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Discover")
@@ -1666,7 +1840,10 @@ struct iOSHomeView: View {
                 // Always-present (never inserted/removed at runtime), so it never trips the NSToolbar churn
                 // the conditional Sign In item is guarded against below. iOS uses a UINavigationBar here, so
                 // it is safe regardless; the entry point on macOS is the inline button in the rail column.
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if UIDevice.current.userInterfaceIdiom == .phone, path.isEmpty {
+                        WatchPartyBrowseButton(iconOnly: true)
+                    }
                     Button { showCustomizeHome = true } label: { Image(systemName: "slider.horizontal.3") }
                         .accessibilityLabel(Text("Customize Home"))
                 }
@@ -1757,6 +1934,9 @@ struct iOSHomeView: View {
         // Re-tapping the active Home tab pops any pushed detail back to root (#22); the scroll-to-top
         // above then lands on the root anchor. Switching tabs never bumps, so pushes survive switches.
         .popToRootOnBump(TabScrollKeys.home, path: pathBinding)
+        .controllerMenuShortcut(when: isActive && path.isEmpty && homeSurpriseRoute == nil
+            && !showSignIn && !showCustomizeHome && interestsPresentation == nil
+            && player == nil && unavailableContinueWatching == nil && continueWatchingRequestID == nil)
         .onValueChange(of: path.count) { depth in
             onNavigationDepthChanged?(depth)
             // The Mac shell always passes isActive: true, so the isActive observer below never fires there.
@@ -1928,12 +2108,18 @@ struct iOSHomeView: View {
         }
         // The Upcoming Episodes bases come from `account.addons`, which loads async after sign-in; rebuild
         // once they arrive (same input set as the notification sweep).
-        .onValueChange(of: account.addons.count) { _ in refreshReleaseCalendar() }
+        .onValueChange(of: ReleaseCalendarModel.scope(core, account, profiles)) { _ in refreshReleaseCalendar() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshReleaseCalendar() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refreshReleaseCalendar() }
         .onValueChange(of: account.isSignedIn) { _ in refreshTopPicks() }
         .onValueChange(of: becauseYouWatchedOwnerKey) { _ in refreshTopPicks() }
         // StremioAccount deliberately suppresses true -> true isSignedIn publication during a same-slot
         // replacement. Email is published by the successful sign-in path, so observe that event directly.
         .onReceive(account.$email) { _ in refreshTopPicks() }
+        .onReceive(MediaServerStore.shared.objectWillChange) { _ in
+            Task { @MainActor in mediaServerRails.refresh() }
+        }
+        .onValueChange(of: MediaServerOwner.current) { _ in mediaServerRails.refresh() }
         // A same-slot credential replacement can retain the same email and isSignedIn=true. The
         // non-secret account-boundary generation is published by StremioAccount and is the refresh edge
         // for that replacement; CoreBridge rotates its settled binding before a history receipt is accepted.
@@ -1944,6 +2130,24 @@ struct iOSHomeView: View {
 
     var body: some View {
         homeForYouObservers
+            .preference(key: BrowseAmbientHomeKey.self, value: ambientViewer)
+    }
+
+    // Only the actual Home landing page can start the clock. Pushed pages, forms,
+    // pending Play requests and overlays do not inherit idle time from Home.
+    private var ambientViewer: BrowseAmbientViewer? {
+        guard BrowseAmbientSettings.supported, AmbientIdle.isEnabled(),
+              isActive, path.isEmpty, homeSurpriseRoute == nil, !showSignIn, !showCustomizeHome,
+              interestsPresentation == nil, unavailableContinueWatching == nil,
+              player == nil, continueWatchingRequestID == nil, !playbackGate.playerActive,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              let profile = profiles.active, profile.id == profiles.activeID,
+              !profile.isKids, account.isSignedIn || vortxSync.isSignedIn else { return nil }
+        if vortxSync.isSignedIn {
+            guard vortxSync.account != nil, vortxSync.accountRestoreState == .ready,
+                  !vortxSync.accountReconnectRequired else { return nil }
+        }
+        return BrowseAmbientViewer(profile: profile.id, credentials: account.credentialBoundaryGeneration)
     }
 
     /// For You and smart collections follow the profile's synced choices; the interests picker is
@@ -2195,6 +2399,9 @@ struct iOSHomeView: View {
     private var mediaServerHomeRails: some View {
         // "Recently added on <server>": client-side rails from the user's own Plex/Jellyfin/Emby
         // servers, imdb-keyed cards that open the normal detail page. Hidden with no server.
+        ForEach(mediaServerRails.notices) { notice in
+            Text("\(notice.name) · \(notice.state.message)").font(Theme.Typography.label)
+        }
         ForEach(mediaServerRails.rails) { rail in
             homeRail(PosterRail(title: rail.title,
                                 items: rail.items.map {
@@ -2209,7 +2416,7 @@ struct iOSHomeView: View {
     private var upcomingEpisodesHomeRail: some View {
         // "Upcoming Episodes": the next-airing episode of each series in the library within the next 45
         // days, soonest first. Each card is the SERIES with an "S2E5 · Jun 30" caption. Empty renders nothing.
-        if !releaseCalendar.upcoming.isEmpty {
+        if releaseCalendar.isCurrent, !releaseCalendar.upcoming.isEmpty {
             homeRail(PosterRail(title: String(localized: "Upcoming Episodes"),
                                 eyebrow: String(localized: "Coming soon"),
                                 items: releaseCalendar.upcoming.map {
@@ -2217,7 +2424,7 @@ struct iOSHomeView: View {
                                              poster: $0.video.thumbnail, progress: 0,
                                              caption: "\($0.episodeLabel) · \($0.airDateLabel)")
                                 },
-                                onTap: handleTap))
+                                onTap: handleTap, upcomingCalendar: releaseCalendar))
         }
     }
 
@@ -2225,14 +2432,14 @@ struct iOSHomeView: View {
     private var upcomingMoviesHomeRail: some View {
         // "Upcoming Movies": library movies with a future release date in the next 45 days, soonest first;
         // hidden when nothing is upcoming. Each card routes to the movie detail like any card.
-        if !releaseCalendar.upcomingMovies.isEmpty {
+        if releaseCalendar.isCurrent, !releaseCalendar.upcomingMovies.isEmpty {
             homeRail(PosterRail(title: String(localized: "Upcoming Movies"),
                                 eyebrow: String(localized: "Coming soon"),
                                 items: releaseCalendar.upcomingMovies.map {
                                     RailItem(id: $0.id, type: "movie", name: $0.name,
                                              poster: $0.poster, progress: 0, caption: $0.releaseDateLabel)
                                 },
-                                onTap: handleTap))
+                                onTap: handleTap, upcomingCalendar: releaseCalendar))
         }
     }
 
@@ -2305,7 +2512,7 @@ struct iOSHomeView: View {
     /// the `@ViewBuilder` parents see a plain View, not a `()` from a mutating statement.
     private func homeRail(_ rail: PosterRail) -> PosterRail {
         var configured = rail
-        configured.onWatch = watchFromQuickView
+        if rail.upcomingCalendar == nil { configured.onWatch = watchFromQuickView }
         #if os(macOS)
         configured.macFocus = $macFocus
         #endif
@@ -2440,22 +2647,8 @@ struct iOSHomeView: View {
         }
     }
 
-    /// Recompute "Upcoming Episodes" from the series library + the installed meta add-on bases, derived
-    /// EXACTLY like the new-episode notification sweep (series-typed library ids + names, `providesMeta`
-    /// add-on base URLs). The model no-ops when the series set is unchanged, so this is cheap to re-call.
     private func refreshReleaseCalendar() {
-        let catalog = core.library?.catalog ?? []
-        let bases = account.addons.filter { $0.providesMeta }.map(\.baseUrl)
-        let series = catalog.filter { $0.type == "series" }
-        let seriesNames = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let movies = catalog.filter { $0.type == "movie" }
-        let movieNames = Dictionary(movies.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let moviePosters = Dictionary(movies.compactMap { m in m.poster.map { (m.id, $0) } }, uniquingKeysWith: { a, _ in a })
-        // Fold the local watchlist into both Upcoming rails (refreshUpcoming) so a bookmarked-but-not-in-library
-        // title still surfaces its next air / release date; library ids win on name / poster.
-        releaseCalendar.refreshUpcoming(librarySeriesIDs: series.map(\.id), librarySeriesNames: seriesNames,
-                                        libraryMovieIDs: movies.map(\.id), libraryMovieNames: movieNames,
-                                        libraryMoviePosters: moviePosters, metaBases: bases)
+        releaseCalendar.refreshUpcoming(core: core, account: account, profiles: profiles)
     }
 
     /// Continue-Watching one-tap direct resume (#11): play the exact last-played stream straight away
@@ -2481,8 +2674,10 @@ struct iOSHomeView: View {
         // Task; fall back to opening detail when no remembered link fits.
         let requestID = UUID()
         continueWatchingRequestID = requestID
+        let start = iOSContinueWatchingStart(for: item, profiles: profiles)
         let stillCurrent: @MainActor () -> Bool = {
-            !Task.isCancelled && continueWatchingRequestID == requestID && player == nil
+            !Task.isCancelled && continueWatchingRequestID == requestID
+                && start.isCurrent(profiles: profiles, playerPresented: player != nil)
                 && provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID)
         }
         Task { @MainActor in
@@ -2761,6 +2956,7 @@ struct iOSLibraryView: View {
     /// Non-detail Library pushes (value-routed so they work alongside the typed detail destinations).
     enum LibraryRoute: Hashable {
         case downloads
+        case readyDownloads(ReadyDownloadsViewer)
         case queue        // the download-queue manager (reorder / pause / concurrency), pushed from Downloads
         case watchlist
         case smartCollections
@@ -2946,7 +3142,9 @@ struct iOSLibraryView: View {
                                 Text("Nothing matches these filters.").foregroundStyle(Theme.Palette.textSecondary)
                                     .padding(.horizontal, Theme.Space.md)
                             }
-                            PosterGrid(items: shown, onTap: handleTap, onWatch: watchFromQuickView, menu: .library)
+                            LibraryFranchiseGrid(items: shown, key: { ($0.id, $0.type) }) { titles in
+                                PosterGrid(items: titles, onTap: handleTap, onWatch: watchFromQuickView, menu: .library)
+                            }
                         }
                     }
                     .padding(.bottom, Theme.Space.md)
@@ -2986,7 +3184,7 @@ struct iOSLibraryView: View {
             // Re-tapping the active Library tab scrolls back to the top.
             .scrollToTopOnBump(TabScrollKeys.library)
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Library"), isActive: isActive)
+            .stremioWordmarkTitle(String(localized: "Library"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -3005,6 +3203,7 @@ struct iOSLibraryView: View {
                 switch route {
                 case .downloads: iOSDownloadsScreen()
                 case .queue: DownloadQueueView()
+                case .readyDownloads(let viewer): iOSDownloadsScreen(readyViewer: viewer)
                 case .watchlist: CinemaWatchlist(onOpen: handleTap, onWatch: watchFromQuickView)
                 case .smartCollections: iOSSmartCollectionsView(onOpen: handleTap)
                 case .networkShares: iOSNetworkSharesView(onPlay: { downloadPlayer = $0 })
@@ -3070,6 +3269,9 @@ struct iOSLibraryView: View {
         // END RANDOM PICK LIBRARY LIFECYCLE
         // Re-tapping the active Library tab pops any pushed detail/Downloads back to root (#22).
         .popToRootOnBump(TabScrollKeys.library, path: pathBinding)
+        .controllerMenuShortcut(when: isActive && path.isEmpty && !showAccountRecovery
+            && randomLibraryPreview == nil && randomLibraryRoute == nil
+            && downloadPlayer == nil && continueWatchingRequestID == nil)
         // Quiet the ambient hero while this tab is hidden (mounted but opacity 0, so onDisappear never
         // fires); re-arm on return. Reseeds below are gated the same way so re-emits can't re-arm it.
         .onValueChange(of: isActive) { active in
@@ -3241,8 +3443,10 @@ struct iOSLibraryView: View {
         let profileID = profiles.activeID
         let accountBoundary = account.credentialBoundaryGeneration
         continueWatchingRequestID = requestID
+        let start = iOSContinueWatchingStart(for: item, profiles: profiles)
         let stillCurrent: @MainActor () -> Bool = {
-            !Task.isCancelled && continueWatchingRequestID == requestID && downloadPlayer == nil
+            !Task.isCancelled && continueWatchingRequestID == requestID
+                && start.isCurrent(profiles: profiles, playerPresented: downloadPlayer != nil)
                 && owner.stillOwnsCurrentContext(core: core) && profiles.activeID == profileID
                 && account.credentialBoundaryGeneration == accountBoundary
         }
@@ -3509,9 +3713,11 @@ private struct iOSLibraryHubCardSurface: View {
 struct DownloadsView: View {
     /// The presenter owns resume lookup and account/profile fencing before opening the local file.
     let onPlay: (DownloadRecord) -> Void
+    var readyOnly = false
+    @State private var readyGroups: [DownloadGroup] = []
 
     @ObservedObject private var store = DownloadStore.shared
-    private let manager = DownloadManager.shared
+    @ObservedObject private var manager = DownloadManager.shared
     #if os(macOS)
     @State private var showsUnavailableExternalDownload = false
     @ObservedObject private var downloadLocations = MacDownloadLocations.shared
@@ -3520,28 +3726,43 @@ struct DownloadsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             HStack {
-                Text("Downloads")
+                Text(readyOnly ? "Ready to watch" : "Downloads")
                     .font(Theme.Typography.cardTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                 Spacer(minLength: 0)
                 #if os(macOS)
-                MacDownloadFolderButton()
-                    .buttonStyle(.bordered)
+                if !readyOnly {
+                    MacDownloadFolderButton()
+                        .buttonStyle(ChipButtonStyle(profileTinted: true))
+                }
                 #endif
-                Text(store.formattedTotalSize())
-                    .font(Theme.Typography.label)
-                    .foregroundStyle(Theme.Palette.textTertiary)
+                if !readyOnly {
+                    Text(store.formattedTotalSize())
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textTertiary)
+                }
             }
             // Grouped: each series is ONE folder holding its episodes sorted season-then-episode (regardless
             // of download order); a movie renders as a standalone row. The grouping is derived from the shared
             // store, so this iOS/Mac screen renders the SAME per-show folders as the Apple TV downloads screen.
-            ForEach(store.groupedDownloads()) { group in
+            if readyOnly && readyGroups.isEmpty {
+                Text("No downloads are ready to watch on this device.")
+                    .foregroundStyle(Theme.Palette.textSecondary)
+            }
+            ForEach(readyOnly ? readyGroups : store.groupedDownloads()) { group in
                 if group.isShow {
                     showFolder(group)
                 } else if let movie = group.records.first {
                     row(movie)
                 }
             }
+        }
+        // Check local files on entry and completed-list changes, never on each progress tick.
+        .task(id: readyOnly ? store.records.filter { $0.state == .completed } : []) {
+            guard readyOnly else { return }
+            let available = await store.readyDownloads()
+            guard !Task.isCancelled else { return }
+            readyGroups = available
         }
         #if os(macOS)
         .alert("Download unavailable", isPresented: $showsUnavailableExternalDownload) {
@@ -3620,6 +3841,9 @@ struct DownloadsView: View {
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(2)
                 subtitle(record)
+                if !readyOnly, record.state == .completed {
+                    DownloadSubtitleButton(record: record)
+                }
                 if record.state == .downloading || record.state == .paused {
                     ProgressView(value: record.fractionComplete)
                         .tint(Theme.Palette.accent)
@@ -3627,7 +3851,11 @@ struct DownloadsView: View {
                 }
             }
             Spacer(minLength: 0)
-            controls(record)
+            if readyOnly {
+                iconButton("play.fill", "Play") { onPlay(record) }
+            } else {
+                controls(record)
+            }
         }
         .padding(Theme.Space.sm)
         // glass-Browse: a bespoke card row, not routed through a shared row style, so it flips straight
@@ -3695,6 +3923,12 @@ struct DownloadsView: View {
                 .foregroundStyle(Theme.Palette.textTertiary)
                 .lineLimit(1)
         }
+        if let note = manager.retryAction(for: record)?.note {
+            Text(note)
+                .font(Theme.Typography.label)
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     @ViewBuilder private func controls(_ record: DownloadRecord) -> some View {
@@ -3703,7 +3937,11 @@ struct DownloadsView: View {
             case .downloading:
                 iconButton("pause.fill", "Pause") { manager.pause(id: record.id) }
             case .paused, .failed:
-                iconButton("arrow.clockwise", "Resume") { manager.resume(id: record.id) }
+                if let action = manager.retryAction(for: record) {
+                    iconButton("arrow.clockwise", action.rawValue) {
+                        manager.perform(action, for: record)
+                    }
+                }
             case .completed:
                 iconButton("play.fill", "Play") { play(record) }
             case .queued:
@@ -3797,6 +4035,15 @@ struct iOSLibraryDownloadsPill: View {
 /// pushed from the Library tab's Downloads pill. Pulls account/core from the environment to host the
 /// local-file player.
 struct iOSDownloadsScreen: View {
+    var readyViewer: ReadyDownloadsViewer?
+    @State private var readyRetired = false
+    @ObservedObject private var profiles = ProfileStore.shared
+
+    private var readyViewerIsCurrent: Bool {
+        guard let readyViewer else { return true } // existing manual Downloads route
+        return !readyRetired && ReadyDownloadsViewer.capture(profiles: profiles, core: core) == readyViewer
+    }
+
     @EnvironmentObject private var account: StremioAccount
     @VisibleCore private var core   // not observed while the player covers it (EngineObservation.swift)
     @State private var downloadPlayer: iOSPlayerLaunch?
@@ -3806,36 +4053,44 @@ struct iOSDownloadsScreen: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                // Header entry into the download-queue manager (reorder / pause / concurrency). VALUE-based
-                // link (#25): routes through iOSLibraryView's navigationDestination(for: LibraryRoute.self),
-                // never a view-destination NavigationLink (silently disabled under the explicit typed path).
-                NavigationLink(value: iOSLibraryView.LibraryRoute.queue) {
-                    HStack(spacing: Theme.Space.sm) {
-                        Image(systemName: "arrow.up.arrow.down.circle.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(Theme.Palette.accent)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Download Queue")
-                                .font(Theme.Typography.cardTitle)
-                                .foregroundStyle(Theme.Palette.textPrimary)
-                            Text("Reorder, pause, and set how many run at once")
-                                .font(.system(size: 12, weight: .medium))
+                if readyViewer != nil {
+                    if readyViewerIsCurrent {
+                        DownloadsView(onPlay: playDownload, readyOnly: true)
+                    } else {
+                        Text("Return to the queue to check downloads for this profile.")
+                    }
+                } else {
+                    // Header entry into the download-queue manager (reorder / pause / concurrency). VALUE-based
+                    // link (#25): routes through iOSLibraryView's navigationDestination(for: LibraryRoute.self),
+                    // never a view-destination NavigationLink (silently disabled under the explicit typed path).
+                    NavigationLink(value: iOSLibraryView.LibraryRoute.queue) {
+                        HStack(spacing: Theme.Space.sm) {
+                            Image(systemName: "arrow.up.arrow.down.circle.fill")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(Theme.Palette.accent)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Download Queue")
+                                    .font(Theme.Typography.cardTitle)
+                                    .foregroundStyle(Theme.Palette.textPrimary)
+                                Text("Reorder, pause, and set how many run at once")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Theme.Palette.textSecondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(Theme.Palette.textSecondary)
                         }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Theme.Palette.textSecondary)
+                        .padding(.horizontal, Theme.Space.md)
+                        .padding(.vertical, Theme.Space.sm)
+                        .frame(maxWidth: .infinity)
+                        .vortxSettingsCard()
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, Theme.Space.md)
-                    .padding(.vertical, Theme.Space.sm)
-                    .frame(maxWidth: .infinity)
-                    .vortxSettingsCard()
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
 
-                DownloadsView(onPlay: playDownload)
+                    DownloadsView(onPlay: playDownload)
+                }
             }
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.lg)
@@ -3847,6 +4102,17 @@ struct iOSDownloadsScreen: View {
         #endif
         .macBackAffordance()   // macOS in-content Back + Esc / Cmd-[ (no toolbar back exists)
         .iOSPlayerCover($downloadPlayer, account: account, core: core)
+        .onReceive(profiles.$activeID) { id in
+            checkReadyViewer(id, kids: profiles.active?.isKids, needsPicker: profiles.needsPicker)
+        }
+        .onReceive(profiles.$profiles) { incoming in
+            let viewer = incoming.first { $0.id == profiles.activeID }
+            checkReadyViewer(viewer?.id, kids: viewer?.isKids, needsPicker: profiles.needsPicker)
+        }
+        .onReceive(profiles.$pickedThisLaunch.dropFirst()) { picked in
+            // A manual picker also publishes false for a single-profile device.
+            checkReadyViewer(profiles.activeID, kids: profiles.active?.isKids, needsPicker: !picked)
+        }
         .onDisappear {
             downloadLaunchTask?.cancel()
             downloadLaunchTask = nil
@@ -3854,7 +4120,24 @@ struct iOSDownloadsScreen: View {
         }
     }
 
+    // Consume the published value, even when a rapid A → B → A switch coalesces into a single render.
+    @MainActor private func checkReadyViewer(_ id: UUID?, kids: Bool?, needsPicker: Bool) {
+        guard let readyViewer, !readyViewer.accepts(profileID: id, kids: kids, needsPicker: needsPicker) else { return }
+        readyRetired = true
+        downloadLaunchTask?.cancel()
+        downloadLaunchTask = nil
+        downloadLaunchRequest = nil
+    }
+
+    @MainActor private func readyFileIsCurrent(_ item: AppleDownloadedPlayback) async -> Bool {
+        guard readyViewer != nil else { return true }
+        guard await DownloadStore.shared.isAvailableInReady(item.record) else { return false }
+        return !Task.isCancelled && readyViewerIsCurrent && item.revalidated()?.url == item.url
+    }
+
     @MainActor private func playDownload(_ record: DownloadRecord) {
+        guard readyViewerIsCurrent,
+              readyViewer == nil || DownloadStore.shared.record(id: record.id) == record else { return }
         downloadLaunchTask?.cancel()
         let request = UUID()
         downloadLaunchRequest = request
@@ -3863,12 +4146,14 @@ struct iOSDownloadsScreen: View {
         let meta = record.playbackMeta
         downloadLaunchTask = Task { @MainActor in
             guard !Task.isCancelled, downloadLaunchRequest == request,
-                  ProfileStore.shared.activeID == activeProfileID,
+                  readyViewerIsCurrent, ProfileStore.shared.activeID == activeProfileID,
                   owner.stillOwnsCurrentContext(core: core) else { return }
             guard let candidate = DownloadStore.shared.playableDownload(id: record.id, expected: meta),
+                  await readyFileIsCurrent(candidate),
                   let prepared = await candidate.prepareForPlayback(core: core),
+                  await readyFileIsCurrent(prepared.copy),
                   !Task.isCancelled, downloadLaunchRequest == request,
-                  ProfileStore.shared.activeID == activeProfileID,
+                  readyViewerIsCurrent, ProfileStore.shared.activeID == activeProfileID,
                   owner.stillOwnsCurrentContext(core: core) else { return }
             downloadPlayer = iOSPlayerLaunch.downloaded(prepared.copy, resume: prepared.resume)
             downloadLaunchTask = nil
@@ -4012,7 +4297,7 @@ struct iOSSearchView: View {
             .safeAreaInset(edge: .top, spacing: 0) { macInlineSearchField }
             #endif
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Search"), isActive: isActive)
+            .stremioWordmarkTitle(String(localized: "Search"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -4373,6 +4658,7 @@ struct iOSDiscoverView: View {
     /// swaps the catalog browse for grouped search results. OFF = Discover is unchanged and Search is its own tab.
     @AppStorage("vortx.mergeDiscoverSearch") private var mergeDiscoverSearch = false
     @State private var searchQuery = ""
+    @FocusState private var controllerSearchFocused: Bool
     @State private var submittedSuggestion: String?
     @State private var searchTask: Task<Void, Never>?
     @State private var searchDebouncePending = false
@@ -4477,7 +4763,7 @@ struct iOSDiscoverView: View {
             .backToTopButton(key: TabScrollKeys.discover,
                              active: isActive && !(mergeDiscoverSearch && hasSearchQuery))
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Discover"), isActive: isActive)
+            .stremioWordmarkTitle(String(localized: "Discover"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -4514,6 +4800,8 @@ struct iOSDiscoverView: View {
         }
         // Re-tapping the active Discover tab pops a pushed detail/category browse back to root (#22).
         .popToRootOnBump(TabScrollKeys.discover, path: $path)
+        .controllerMenuShortcut(when: isActive && path.isEmpty
+            && !showFilters && !controllerSearchFocused && searchQuery.isEmpty)
         .onValueChange(of: path.count) { onNavigationDepthChanged?($0) }
         .onAppear { onNavigationDepthChanged?(path.count) }
         // Keep the filtered grid full: when a page settles or the filter set changes, pull the next page
@@ -4598,6 +4886,7 @@ struct iOSDiscoverView: View {
             TextField(text: $searchQuery) {
                 Text("Search movies or series").foregroundStyle(Theme.Palette.textTertiary)
             }
+            .focused($controllerSearchFocused)
             .textFieldStyle(.plain)
             .font(Theme.Typography.body)
             .foregroundStyle(Theme.Palette.textPrimary)
@@ -4836,7 +5125,7 @@ struct iOSDiscoverFilterPanel: View {
             .padding(.vertical, Theme.Space.lg)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
         #if os(iOS)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
@@ -5061,6 +5350,7 @@ struct iOSPlayerLaunch: Identifiable {
     let url: URL
     let title: String
     var headers: [String: String]? = nil
+    var shareCaptions: NetworkShareCaptions? = nil
     var resume: Double = 0
     /// nil for a paste-a-link play (no library item to record progress against).
     var meta: PlaybackMeta? = nil
@@ -5076,6 +5366,7 @@ struct iOSPlayerLaunch: Identifiable {
     /// to reresolve a fresh link on a later CW resume. Carried on a CW debrid-reresolve; nil for torrent/direct.
     var debridRef: DebridPlaybackRef? = nil
     var sourceStream: CoreStream? = nil
+    var sourceInstallation: String? = nil
     /// Exact series engine identity confirmed by the launch path. nil keeps engine writes closed.
     var enginePlayerVideoId: String? = nil
     /// True when this launch is the user's exact chosen source (a CW-card-tap that reresolved the SAME debrid
@@ -5085,6 +5376,8 @@ struct iOSPlayerLaunch: Identifiable {
     /// True when this launch is a Continue-Watching RESUME (directResume). Plays the exact stored source first
     /// but hops to a fresh source on a HARD load failure (a stale debrid link) instead of dead-ending.
     var wasResume: Bool = false
+    var preparedUpNext: Bool = false
+    var preparedChoice: SeriesSourceSticky.Snapshot? = nil
     /// Series only: all-series episodes ordered across every season + a resolver, so a Continue-Watching resume gets the
     /// same in-player Next / Prev / episode-list as the detail page. Empty/nil for movies + paste-a-link.
     var episodes: [PlayerEpisodeRef] = []
@@ -5095,6 +5388,8 @@ struct iOSPlayerLaunch: Identifiable {
     /// The same bounded E+1 preparation contract used by the detail player. nil remains correct for movies,
     /// downloads, and pasted links; a CW series launch supplies a per-launch owner below.
     var warmNextEpisode: ((NextEpisodePreparationRequest) async -> PlayerEpisodeStream?)? = nil
+    /// Same-source re-warm of the retained next-episode value, owned by the same per-launch preparer.
+    var rewarmNextEpisode: ((PlayerEpisodeStream, NextEpisodePreparationRequest) async -> PreparedEpisodeRewarm)? = nil
     /// Releases the per-launch preparation owner when this player is dismissed. Nil for non-series launches.
     var cancelNextEpisodePreparation: (() -> Void)? = nil
     /// A Continue-Watching launch carries the identity needed for one owned,
@@ -5123,7 +5418,7 @@ extension View {
                                      account: StremioAccount, core: CoreBridge) -> some View {
         platformFullScreenPlayerCover(item: launch) { item in
             PlayerScreen(
-                url: item.url, title: item.title, headers: item.headers, resumeSeconds: item.resume,
+                url: item.url, title: item.title, headers: item.headers, shareCaptions: item.shareCaptions, resumeSeconds: item.resume,
                 recordMeta: item.meta, recordQualityText: item.qualityText,
                 recordBingeGroup: item.bingeGroup, recordIsTorrent: item.isTorrent,
                 // Carry native-debrid provenance + the explicit-pick flag so a CW-card-tap that reresolved the
@@ -5132,13 +5427,16 @@ extension View {
                 // launch paths (paste-a-link, downloads) unchanged.
                 recordDebridRef: item.debridRef,
                 initialSourceStream: item.sourceStream,
+                initialSourceInstallation: item.sourceInstallation,
                 initialEnginePlayerVideoId: item.enginePlayerVideoId,
                 startedFromExplicitPick: item.wasExplicitPick,
-                startedFromResume: item.wasResume,
+                startedFromResume: item.wasResume, startedPreparedUpNext: item.preparedUpNext,
+                initialPreparedChoice: item.preparedChoice,
                 audioSidecarURL: item.audioSidecarURL,
                 episodes: item.episodes, loadEpisode: item.loadEpisode,
                 loadEpisodeWithMetadata: item.loadEpisodeWithMetadata,
                 warmNextEpisode: item.warmNextEpisode,
+                rewarmNextEpisode: item.rewarmNextEpisode,
                 // Feed the engine Player so Continue Watching updates live + watched time is tracked (the
                 // direct-resume / paste-a-link path was missing this, like the detail covers). It's keyed off
                 // the engine's loaded Player, so it runs regardless of `item.meta` and no-ops if none is loaded.
@@ -5175,30 +5473,61 @@ extension View {
     }
 }
 
+/// Home and Library recheck this press after each wait and before presenting either a player or detail.
+/// An ordinary resume keeps its existing player check. Up next also requires the original unlocked
+/// profile and the live keep-source choice, even when the profile ID has not changed.
+@MainActor private struct iOSContinueWatchingStart {
+    private let lock: PreparedEpisodePickPolicy.ProfileLock?
+    private let choice: SeriesSourceSticky.Snapshot?
+
+    init(for item: RailItem, profiles: ProfileStore) {
+        choice = item.cwUpNext ? SeriesSourceSticky.currentSnapshot(for: item.id) : nil
+        lock = item.cwUpNext && !profiles.needsPicker ? Self.currentLock(profiles) : nil
+    }
+
+    private static func currentLock(_ profiles: ProfileStore) -> PreparedEpisodePickPolicy.ProfileLock? {
+        guard let profile = profiles.active, profiles.activeID == profile.id,
+              profile.isKids == ProfileStore.activeIsKids() else { return nil }
+        return PreparedEpisodePickPolicy.ProfileLock(profileID: profile.id, pin: profile.pin, isKids: profile.isKids)
+    }
+
+    func isCurrent(profiles: ProfileStore, playerPresented: Bool) -> Bool {
+        guard let choice else { return !playerPresented }
+        return PreparedEpisodePickPolicy.admitsUpNextStart(
+            captured: lock, current: Self.currentLock(profiles),
+            pickerOwed: profiles.needsPicker, playerPresented: playerPresented
+        ) && SeriesSourceSticky.admits(choice)
+    }
+}
+
 /// The successor a player prepared before exiting, in the remembered-link shape the direct resume plays.
 /// Nil (with one diagnostics line) keeps the Up next detail-page path.
 @MainActor
-private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) -> LastStreamStore.Entry? {
+private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) -> PreparedEpisodeLaunch? {
     let pick = PreparedEpisodePickStore.pick(for: item.id, profileID: pid)
     let sticky = SeriesSourceSticky.currentSnapshot(for: item.id)
     let decision = PreparedEpisodePickPolicy.upNextDecision(
         pick: pick, seriesID: item.id,
         finishedVideoID: item.cwVideoId ?? LastStreamStore.entry(for: item.id, profileID: pid)?.videoId,
-        stickyMatches: pick.map {
-            $0.stickyAddon == sticky.addon && $0.stickyBingeGroup == sticky.bingeGroup
-                && $0.stickyAudioLanguage == sticky.audioLanguage && $0.stickyResolution == sticky.resolution
-        } ?? false,
+        choice: PreparedEpisodePickPolicy.KeepSourceChoice(
+            addon: sticky.addon, bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage,
+            resolution: sticky.resolution, watchedClass: sticky.watchedClass?.rawValue,
+            installation: sticky.installation, measuredResolution: sticky.measuredResolution,
+            displayedHeight: sticky.displayedHeight
+        ),
         torrentsDisabled: PlaybackSettings.torrentsDisabled,
-        now: Date()
+        now: Date(),
+        activeIsKids: ProfileStore.activeIsKids()
     )
-    guard decision == .startDirectly, let pick else {
+    guard decision == .startDirectly, let pick,
+              EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).admitsPick(pick, choice: sticky) else {
         if case .fallback(let reason) = decision {
             LastStreamStore.logResume("upNext:\(reason)", libraryId: item.id, profileID: pid)
         }
         return nil
     }
     LastStreamStore.logResume("upNextPrepared", libraryId: item.id, profileID: pid)
-    return LastStreamStore.Entry(
+    let entry = LastStreamStore.Entry(
         videoId: pick.videoID, url: pick.url, title: pick.title,
         season: pick.season, episode: pick.episode, name: pick.name,
         poster: pick.poster, type: pick.type, qualityText: pick.qualityText,
@@ -5207,6 +5536,7 @@ private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) ->
         debridFileId: pick.debridFileId, debridTorrentId: pick.debridTorrentId,
         fileIdx: pick.fileIdx, linkSavedAt: pick.debridService != nil ? pick.preparedAt : nil
     )
+    return PreparedEpisodeLaunch(entry: entry, choice: sticky)
 }
 
 /// Resume the EXACT link a Continue-Watching title last played, straight into the player, instead of
@@ -5227,10 +5557,12 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     // Up next: the remembered link is the finished episode. A pick the player prepared for its successor
     // starts directly; without a valid one, detail picks the next episode as before.
     var startsPreparedUpNext = false
+    var preparedChoice: SeriesSourceSticky.Snapshot?
     let remembered: LastStreamStore.Entry?
     if item.cwUpNext {
         guard let upNext = iOSPreparedUpNextEntry(for: item, profileID: pid) else { return nil }
-        remembered = upNext
+        remembered = upNext.entry
+        preparedChoice = upNext.choice
         startsPreparedUpNext = true
     } else {
         remembered = LastStreamStore.entry(for: item.id, profileID: pid)
@@ -5315,7 +5647,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     // ("Tried N sources / this source didn't load"). CWResume mints a fresh link for the SAME file when the
     // entry carries debrid provenance; a non-debrid entry returns the stored url unchanged (refreshed == false),
     // so torrent / plain-direct resumes are byte-identical to before.
-    let (resolvedURL, refreshed) = await CWResume.resolvedURL(for: entry)
+    let (resolvedURL, refreshed, verifiedTorrentId, verifiedFileId) = await CWResume.resolvedURL(for: entry)
     guard stillCurrent(), (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession),
           ProfileStore.shared.activeID == pid,
           account.credentialBoundaryGeneration == accountBoundary else { return nil }
@@ -5333,7 +5665,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         // Fresh link for the SAME source: resume it as an EXPLICIT pick (no silent hop), carrying the debrid
         // provenance so the play-record re-stores it and the NEXT resume can reresolve again.
         explicitDebridRef = DebridPlaybackRef(url: resolvedURL, service: service, infoHash: hash,
-                                              torrentId: entry.debridTorrentId, fileId: entry.debridFileId,
+                                              torrentId: verifiedTorrentId, fileId: verifiedFileId,
                                               fileIdx: entry.fileIdx)
         wasExplicitPick = true
         NSLog("[cw-probe] ios directResume: svc=%@ hash=%@ fileIdx=%@ reresolve=FRESH path=exact-source", service.rawValue, hashShort, entry.fileIdx.map(String.init) ?? "-")
@@ -5380,6 +5712,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     var loadEpisode: ((String) async -> PlayerEpisodeStream?)? = nil
     var loadEpisodeWithMetadata: ((CoreVideo) async -> PlayerEpisodeStream?)? = nil
     var warmNextEpisode: ((NextEpisodePreparationRequest) async -> PlayerEpisodeStream?)? = nil
+    var rewarmNextEpisode: ((PlayerEpisodeStream, NextEpisodePreparationRequest) async -> PreparedEpisodeRewarm)? = nil
     var cancelNextEpisodePreparation: (() -> Void)? = nil
     var enginePlayerVideoId: String? = nil
     var launchSource: CoreStream? = nil
@@ -5459,7 +5792,8 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         // credential fence rejects a replacement account or profile before and after every async stage.
         let preparer = iOSNextEpisodePreparer()
         cancelNextEpisodePreparation = { preparer.cancel() }
-        warmNextEpisode = { request in
+        // Built fresh for every request, so its fence captures the account and add-on inventory of that moment.
+        func preparationContext() -> iOSNextEpisodePreparationContext {
             let expectedSources = account.streamSources
             let expectedAddonCapabilities = EpisodeSourceInventory(legacyAddons: account.addons)
             let valid = {
@@ -5469,7 +5803,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                     && EpisodeSourceInventory(legacyAddons: account.addons) == expectedAddonCapabilities
                     && (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession)
             }
-            let context = iOSNextEpisodePreparationContext(
+            return iOSNextEpisodePreparationContext(
                 seriesID: item.id, seriesName: entry.name, defaultSeason: season,
                 defaultVideoID: nil, poster: entry.poster, sources: expectedSources,
                 legacyAddons: account.addons,
@@ -5493,12 +5827,32 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                 },
                 isCurrent: valid
             )
-            guard valid() else { return nil }
+        }
+        warmNextEpisode = { (request: NextEpisodePreparationRequest) async -> PlayerEpisodeStream? in
+            let context = preparationContext()
+            guard context.isCurrent() else { return nil }
             return await preparer.warm(request, context: context)
+        }
+        // A refresh re-warms the retained value's own source; it never re-runs fetch or ranking.
+        rewarmNextEpisode = { (retained: PlayerEpisodeStream, request: NextEpisodePreparationRequest) async
+            -> PreparedEpisodeRewarm in
+            let context = preparationContext()
+            guard context.isCurrent() else { return .unconfirmed(failureStatus: nil) }
+            return await preparer.rewarm(retained, request: request, context: context)
         }
     }
     if hasEpisodicPhysicalIdentity {
-        let groups = core.streamGroups(forStreamId: entry.videoId)
+        var groups = core.streamGroups(forStreamId: entry.videoId)
+        if startsPreparedUpNext {
+            guard stillCurrent(), ProfileStore.shared.activeID == pid,
+                  account.credentialBoundaryGeneration == accountBoundary,
+                  let fresh = iOSPreparedUpNextEntry(for: item, profileID: pid),
+                  fresh.entry == entry, fresh.choice == preparedChoice,
+                  let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(preparedChoice),
+                  let exact = proof.preparedRow(in: groups, url: playURL, season: entry.season, episode: entry.episode),
+                  (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:]) else { return nil }
+            groups = [exact]
+        }
         let flattened = groups.flatMap(\.streams)
         let source: CoreStream? = {
             if let hash = entry.infoHash {
@@ -5532,16 +5886,21 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     guard stillCurrent(), (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession),
           ProfileStore.shared.activeID == pid,
           account.credentialBoundaryGeneration == accountBoundary else { return nil }
-    return iOSPlayerLaunch(url: playURL, title: entry.title, headers: entry.headers,
+    return iOSPlayerLaunch(url: playURL, title: entry.title,
+                           headers: entry.debridService == nil && !refreshed ? entry.headers : nil,
                            resume: resume, meta: meta,
                            qualityText: entry.qualityText, bingeGroup: entry.bingeGroup,
                            isTorrent: refreshed ? false : (entry.torrent ?? false),
                            debridRef: explicitDebridRef, sourceStream: launchSource,
+                           sourceInstallation: preparedChoice?.installation,
                            enginePlayerVideoId: enginePlayerVideoId,
-                           wasExplicitPick: wasExplicitPick, wasResume: true,
+                           wasExplicitPick: !startsPreparedUpNext && wasExplicitPick,
+                           wasResume: !startsPreparedUpNext, preparedUpNext: startsPreparedUpNext,
+                           preparedChoice: preparedChoice,
                            episodes: episodes, loadEpisode: loadEpisode,
                            loadEpisodeWithMetadata: loadEpisodeWithMetadata,
                            warmNextEpisode: warmNextEpisode,
+                           rewarmNextEpisode: rewarmNextEpisode,
                            cancelNextEpisodePreparation: cancelNextEpisodePreparation,
                            resumeHoardContentID: resumeHoardContentID,
                            resumeHoardStreamID: resumeHoardContentID == nil ? nil : entry.videoId)
@@ -6137,6 +6496,7 @@ private struct PosterRailBody: View {
     /// A catalog shelf can expose the same live row as a full, paginated grid. Nil keeps personal and
     /// editorial rails compact (and avoids presenting an action that cannot represent their source).
     var onSeeAll: (() -> Void)? = nil
+    var upcomingCalendar: ReleaseCalendarModel? = nil
     /// Which long-press context menu each card shows on this surface (#14).
     var menu: iOSPosterMenu = .none
     /// Opens a card's detail page (used by the Continue Watching menu's Details item, since a CW tap resumes).
@@ -6189,7 +6549,9 @@ private struct PosterRailBody: View {
                     Text(title).sectionTitleStyle()
                 }
                 Spacer(minLength: Theme.Space.sm)
-                if let onSeeAll {
+                if let upcomingCalendar {
+                    UpcomingCalendarLink(model: upcomingCalendar)
+                } else if let onSeeAll {
                     Button(action: onSeeAll) {
                         Label("See all", systemImage: "chevron.right")
                             .font(Theme.Typography.label.weight(.semibold))
@@ -6242,7 +6604,8 @@ private struct PosterRailBody: View {
             // Continue Watching carries a concrete resumed source and must never be interposed by a
             // generic preview. Catalog and Library cards can use the quick view, which routes back to
             // this exact `onTap` closure for the existing detail path.
-            if shouldPresentQuickView(for: item) {
+            let isUpcoming = upcomingCalendar != nil
+            if !isUpcoming && shouldPresentQuickView(for: item) {
                 if let quickViewPresenter {
                     quickViewPresenter.present(item, onWatch: {
                         if let onWatch { onWatch(item) } else { onTap(item) }
@@ -6349,6 +6712,7 @@ struct PosterRail: View {
     let onTap: (RailItem) -> Void
     var onWatch: ((RailItem) -> Void)? = nil
     var onSeeAll: (() -> Void)? = nil
+    var upcomingCalendar: ReleaseCalendarModel? = nil
     var menu: iOSPosterMenu = .none
     var onDetails: ((RailItem) -> Void)? = nil
     var accessibilityProvenance: String? = nil
@@ -6362,14 +6726,14 @@ struct PosterRail: View {
     var body: some View {
         #if os(macOS)
         PosterRailBody(title: title, eyebrow: eyebrow, items: items, onTap: onTap, onWatch: onWatch,
-                       onSeeAll: onSeeAll, menu: menu, onDetails: onDetails,
+                       onSeeAll: onSeeAll, upcomingCalendar: upcomingCalendar, menu: menu, onDetails: onDetails,
                        accessibilityProvenance: accessibilityProvenance,
                        showWatchedBadges: showWatchedBadges, watchedIDs: watchedIndex.ids,
                        onReachEnd: onReachEnd, macFocus: macFocus
         )
         #else
         PosterRailBody(title: title, eyebrow: eyebrow, items: items, onTap: onTap, onWatch: onWatch,
-                       onSeeAll: onSeeAll, menu: menu, onDetails: onDetails,
+                       onSeeAll: onSeeAll, upcomingCalendar: upcomingCalendar, menu: menu, onDetails: onDetails,
                        accessibilityProvenance: accessibilityProvenance,
                        showWatchedBadges: showWatchedBadges, watchedIDs: watchedIndex.ids,
                        onReachEnd: onReachEnd)
@@ -7014,20 +7378,29 @@ private struct PosterContextMenu: ViewModifier {
 
 // MARK: - Browse-screen chrome helpers (#46 wordmark, #53 scroll quiets the ambient hero)
 
+#if os(iOS)
+private struct CompactBrowseWordmark: ViewModifier {
+    @Environment(\.cinemaNavigationArtworkInset) private var shellBarHeight
+
+    func body(content: Content) -> some View {
+        if shellBarHeight == 0 { content }
+    }
+}
+#endif
+
 extension View {
     /// The accent-tinted brand wordmark in the navigation bar's principal slot, warm-white "Stremio"
     /// with an ember "X", in the serif wordmark face, replacing the plain stock `.navigationTitle`
     /// that fell back to flat white in dark mode (#46). Mirrors the tvOS `HomeView.header` wordmark.
-    /// The `pageTitle` is kept only as the bar's inline accessibility identity (and back-button
-    /// context); the visible principal item is always the wordmark, applied across Home / Discover /
-    /// Library / Search so the brand reads consistently.
+    /// The wide iPad shell already shows the wordmark, so its native bar keeps the page name.
+    /// Compact layouts use the wordmark here and retain the page title for Back and accessibility.
     /// `isActive` is the macOS guard: a `.principal` item is hoisted into the shared window titlebar,
     /// and all seven tab screens stay mounted at once (opacity-switched to preserve state), so without
     /// this gate every browse screen stamps its own wordmark and they tile ("StremioX"×4). The
     /// conditional lives *inside* `@ToolbarContentBuilder`, branching the whole view instead would
     /// change the NavigationStack's structural identity and reset its scroll/path on every tab switch.
     @ViewBuilder
-    func stremioWordmarkTitle(_ pageTitle: String, isActive: Bool = true) -> some View {
+    func stremioWordmarkTitle(_ pageTitle: String, isActive: Bool = true, showsPhoneParty: Bool = true) -> some View {
         // navigationTitle itself bridges into the single shared window toolbar on macOS, and with all
         // seven tab screens mounted at once (opacity-switched to preserve state) every browse screen
         // stamps its own title, so NSToolbar crashes inserting duplicate items (EXC_BREAKPOINT in
@@ -7047,6 +7420,12 @@ extension View {
                         VortXWordmark(fontSize: 26)
                             .padding(.horizontal, Theme.Space.xs)
                             .accessibilityAddTraits(.isHeader)
+                            .modifier(CompactBrowseWordmark())
+                    }
+                }
+                if isActive, showsPhoneParty, UIDevice.current.userInterfaceIdiom == .phone {
+                    ToolbarItem(placement: .primaryAction) {
+                        WatchPartyBrowseButton(iconOnly: true)
                     }
                 }
             }
@@ -7061,6 +7440,17 @@ extension View {
         self
         #endif
     }
+
+    #if os(iOS)
+    @ViewBuilder
+    func phonePartyTitle(_ title: String) -> some View {
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            stremioWordmarkTitle(title)
+        } else {
+            self
+        }
+    }
+    #endif
 
     /// A scroll/drag on a browse screen quiets the ambient hero rotation; the model resumes it after a
     /// spell of inactivity (#53). Implemented as a non-blocking `simultaneousGesture` so it observes
@@ -7094,9 +7484,9 @@ extension View {
     /// dodge the Beta 7 crash), so a Mac user had no way to go back and the keyboard did nothing. This
     /// overlays an in-content Back affordance in the top-leading corner AND wires Escape + Cmd-[ to pop the
     /// NavigationStack. iOS keeps the system back button, so this is a no-op there.
-    @ViewBuilder func macBackAffordance() -> some View {
+    @ViewBuilder func macBackAffordance(reservingSpace: Bool = false) -> some View {
         #if os(macOS)
-        modifier(MacBackAffordance())
+        modifier(MacBackAffordance(reservingSpace: reservingSpace))
         #else
         self
         #endif
@@ -7130,26 +7520,22 @@ extension PushLink where Label == Text {
 /// view). The shortcut buttons are zero-size + hidden so they only register the key equivalents.
 private struct MacBackAffordance: ViewModifier {
     @Environment(\.dismiss) private var dismiss
-    func body(content: Content) -> some View {
-        content
-            .navigationBarBackButtonHidden(true)
-            .overlay(alignment: .topLeading) {
-                Button { dismiss() } label: {
-                    Label("Back", systemImage: "chevron.left")
-                        .labelStyle(.titleAndIcon)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Theme.Palette.textPrimary)
-                        .padding(.horizontal, Theme.Space.sm)
-                        .padding(.vertical, 6)
-                        // Floating Back chrome over the detail content on the shared glass primitive: warm
-                        // glass + top highlight, Liquid Glass on macOS 26, opaque warm fallback under Reduce
-                        // Transparency. Matches the nav / transport discs (CircleIconDisc).
-                        .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .disc)
-                }
-                .buttonStyle(.plain)
-                .padding(.leading, Theme.Space.md)
-                .padding(.top, Theme.Space.md)
+    let reservingSpace: Bool
+
+    @ViewBuilder private func withBackButton(_ content: Content) -> some View {
+        if reservingSpace {
+            VStack(alignment: .leading, spacing: 0) {
+                backButton
+                content
             }
+        } else {
+            content.overlay(alignment: .topLeading) { backButton }
+        }
+    }
+
+    func body(content: Content) -> some View {
+        withBackButton(content)
+            .navigationBarBackButtonHidden(true)
             .background(
                 // Hidden key-equivalent buttons: Escape and Cmd-[ both pop, matching macOS conventions.
                 Group {
@@ -7158,6 +7544,21 @@ private struct MacBackAffordance: ViewModifier {
                 }
                 .frame(width: 0, height: 0)
             )
+    }
+
+    private var backButton: some View {
+        Button { dismiss() } label: {
+            Label("Back", systemImage: "chevron.left")
+                .labelStyle(.titleAndIcon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .padding(.horizontal, Theme.Space.sm)
+                .padding(.vertical, 6)
+                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .disc)
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, Theme.Space.md)
+        .padding(.top, Theme.Space.md)
     }
 }
 #endif

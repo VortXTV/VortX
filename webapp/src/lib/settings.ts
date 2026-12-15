@@ -5,7 +5,19 @@
 // (the :root gold theme in app.css is just the default; every control reads var(--accent*) / var(--bg) /
 // surfaces, so writing overrides onto documentElement re-themes everything for free).
 
+import { BADGE_DEFAULTS, badgeSettings, type BadgeSettings } from "./sourceBadgeSettings";
 import { AUTO_TIMING_DEFAULT } from "./subtitleTimingContract";
+import { DEFAULT_AUTO_SKIP_DELAY_SECONDS, parseAutoSkipDelay } from "./autoSkip";
+import { DEFAULT_STILL_WATCHING_AFTER_EPISODES, parseStillWatchingEpisodes } from "./stillWatching";
+import {
+  DEFAULT_HOLD_SPEED,
+  DEFAULT_SHOW_CLOCK,
+  DEFAULT_TIME_LABEL_MODE,
+  parseHoldSpeed,
+  parseShowClock,
+  parseTimeLabelMode,
+  type TimeLabelMode,
+} from "./playerTimeLabel";
 
 // VOCABULARY (HARD): the six enums below are SYNCED values, not private web state. They are written into
 // doc.profileEdits...playback.{forced,safetyMode,subFont,subColor,subBackground,subSizeScale} and read back
@@ -25,9 +37,15 @@ export type Performance = "auto" | "full" | "reduced";
 export type SubtitleFont = "modern" | "classic";
 export type SubtitleColor = "white" | "yellow" | "soft" | "grey";
 export type SubtitleEdge = "outline" | "shaded" | "box";
+/** Subtitle brightness in percent (SubtitleStyle.brightnessLevels on Apple, SubtitleStyle on Android). */
+export type SubtitleBrightness = "100" | "80" | "60" | "40";
 export type SourceType = "debrid" | "usenet" | "torrent" | "direct";
+/** The order a title's source list starts in: the ranked order, largest file or most seeders first. */
+export type SourceSort = "best" | "size" | "seeders";
+/** The lowest quality a source may state (0 = off), the apps' Off / 720p / 1080p / 4K choices. */
+export type MinResolution = 0 | 720 | 1080 | 2160;
 
-export interface Settings {
+export interface Settings extends BadgeSettings {
   accentID: string;
   background: Background;
   textScale: number; // 0.80 - 1.40, matching ThemeManager.textScale
@@ -35,6 +53,9 @@ export interface Settings {
   subtitleLang: string; // ISO 639-1, "" = none
   subtitlesMode: SubtitlesMode;
   autoplayTrailers: boolean;
+  // The apps' Playback "Trailer language" row (stremiox.trailerLanguage). Empty follows the audio language, then
+  // the browser's language. Device-local: never in the account sync lists (the playback parser rejects it).
+  trailerLanguage: string;
   mdblistKey: string; // optional MDBList API key for IMDb/RT/TMDB ratings on the detail page
   subtitleScale: number; // 0.7 - 1.8, scales the player's subtitle text (video::cue)
   subtitleBackground: boolean; // legacy translucent-backing flag; superseded by subtitleEdge (kept for migration)
@@ -46,6 +67,13 @@ export interface Settings {
   // Playback
   directLinksOnly: boolean; // hide torrent/magnet sources; only direct + debrid links play
   skipStep: number; // player skip granularity in seconds (10 | 15 | 30)
+  // The apps' "Auto-skip intro, recap & credits" (stremiox.autoSkipDelaySeconds): seconds of real playback before a
+  // known segment is skipped, 0 = Off. Device-local: never in the account sync lists.
+  autoSkipDelaySeconds: number;
+  // The apps' "Still watching prompt" (vortx.stillWatchingPrompt) and "Ask after this many episodes"
+  // (vortx.stillWatchingAfterEpisodes). Device-local: never in the account sync lists.
+  stillWatchingPrompt: boolean;
+  stillWatchingAfterEpisodes: number;
   // Notifications
   episodeAlerts: boolean; // browser notification when a new episode of an opened series is about to air
   // Streams (filter + ranking, the web twin of iOSSettingsView's Streams group)
@@ -53,7 +81,7 @@ export interface Settings {
   sourceOrder: SourceType[]; // source-type priority, highest first
   safetyFilter: SafetyFilter; // hide CAM / fake-quality sources
   hideWords: string; // comma-separated words; a source whose label contains any is hidden
-  requireWords: string; // comma-separated words; a source must contain all to be shown
+  requireWords: string; // comma-separated words; a source that contains any one of them is kept
   instantOnly: boolean; // only cached / instantly-playable sources
   hideDeadTorrents: boolean; // hide torrent sources with no seeders (limited effect on web)
   hdrOnly: boolean; // only HDR / Dolby Vision sources
@@ -66,12 +94,39 @@ export interface Settings {
   subtitleFont: SubtitleFont;
   subtitleColor: SubtitleColor;
   subtitleEdge: SubtitleEdge; // outline / drop-shadow / box / none (the app's "Background" subtitle row)
+  // The apps' Subtitle Style "Brightness" row (stremiox.sub.brightness): dims the chosen colour, hue kept.
+  // Device-local: never in the account sync lists, because the account's playback parser rejects unknown keys.
+  subBrightness: SubtitleBrightness;
   // Audio & Subtitles. Device-local: never in the account sync lists (the native apps sync their own key).
   subtitleAutoTiming: boolean; // "Automatic subtitle timing"; the web player cannot check timing itself yet
+  // Backup languages and the subtitle list filter live on this device, outside account playback settings.
+  audioFallbackLang: string;
+  subtitleFallbackLang: string;
+  subOnlyPreferred: boolean;
+  // Player controls (playerTimeLabel.ts). Device-local: never in the account sync lists, because the account's
+  // playback parser rejects keys it does not know. The apps keep the same values under vortx.player.*.
+  timeLabelMode: TimeLabelMode; // the time beside the progress bar: total, time left or the time it ends
+  showClock: boolean; // the time of day in the player controls
+  verticalSwipes: boolean; // browser only, right-side touch volume
+  holdSpeed: number; // the speed a press and hold on the picture plays at (1.5 | 2 | 2.5 | 3)
+  // Source list (the Apple and Android key names). Device-local: never in the account sync lists, because the
+  // account's playback parser rejects keys it does not know. Every one starts off.
+  keywordsAreRegex: boolean; // read Hide words and Require words as one pattern each, not comma separated words
+  preferKeywords: string; // comma separated words that lift a source within its type; never hides one
+  minResolution: MinResolution; // hide a source that states a lower quality (0 = off); unstated quality is kept
+  hideUnknownResolution: boolean; // hide a source that states no quality at all
+  preferredAudioOnly: boolean; // hide a release that clearly has one audio language other than yours
+  defaultSourceSort: SourceSort; // the order a title's source list starts in
+  compactLabels: boolean; // source rows show their pills and facts line, not the full release name
+  // Game controller (controllerInput.ts). Device-local like the player controls above; the apps keep the same
+  // value under vortx.input.controllerEnabled. Off until the viewer turns it on.
+  controllerEnabled: boolean;
 }
 
 /** The accent palette, ported 1:1 from ThemeManager.accents (the app's source of truth). base/bright are
- *  the fill + hover/glow; onAccent is the ink drawn ON the fill (per ThemeManager.onAccent). */
+ *  the fill + hover/glow; onAccent is the ink drawn ON the fill (per ThemeManager.onAccent): VortX and Ember
+ *  keep their brand inks, every other accent takes #1a1a1c or #f7f7f5, whichever reads better by the WCAG
+ *  contrast ratio, dark on a tie, so the BEST, Instant and Pinned pills read at 4.5:1 or better. */
 export interface Accent {
   id: string;
   label: string;
@@ -86,7 +141,7 @@ export const ACCENTS: Accent[] = [
   { id: "ocean", label: "Ocean", base: "#4c90e2", bright: "#6fb0fb", onAccent: "#1a1a1c" },
   { id: "forest", label: "Forest", base: "#60b471", bright: "#7ad48d", onAccent: "#1a1a1c" },
   { id: "royal", label: "Royal", base: "#9473e6", bright: "#b18ffb", onAccent: "#1a1a1c" },
-  { id: "crimson", label: "Crimson", base: "#e24f5b", bright: "#fb6b76", onAccent: "#f7f7f5" },
+  { id: "crimson", label: "Crimson", base: "#e24f5b", bright: "#fb6b76", onAccent: "#1a1a1c" },
   { id: "gold", label: "Gold", base: "#e2b44a", bright: "#facd66", onAccent: "#1a1a1c" },
   { id: "rose", label: "Rose", base: "#ed739e", bright: "#ff8fb5", onAccent: "#1a1a1c" },
   { id: "mono", label: "Mono", base: "#d1ccc2", bright: "#ebe8e1", onAccent: "#1a1a1c" },
@@ -118,6 +173,7 @@ export const TEXT_STEP = 0.05;
 const KEY = "vortx.web.settings.v1";
 
 const DEFAULTS: Settings = {
+  ...BADGE_DEFAULTS,
   accentID: "vortx",
   background: "warm",
   textScale: 1,
@@ -125,6 +181,7 @@ const DEFAULTS: Settings = {
   subtitleLang: "",
   subtitlesMode: "always",
   autoplayTrailers: true,
+  trailerLanguage: "",
   mdblistKey: "",
   subtitleScale: 1,
   subtitleBackground: true,
@@ -132,6 +189,9 @@ const DEFAULTS: Settings = {
   tmdbKey: "",
   directLinksOnly: false,
   skipStep: 10,
+  autoSkipDelaySeconds: DEFAULT_AUTO_SKIP_DELAY_SECONDS,
+  stillWatchingPrompt: true,
+  stillWatchingAfterEpisodes: DEFAULT_STILL_WATCHING_AFTER_EPISODES,
   episodeAlerts: false,
   useAddonOrder: false,
   sourceOrder: ["debrid", "usenet", "torrent", "direct"],
@@ -148,7 +208,23 @@ const DEFAULTS: Settings = {
   subtitleFont: "modern",
   subtitleColor: "white",
   subtitleEdge: "outline",
+  subBrightness: "100",
   subtitleAutoTiming: AUTO_TIMING_DEFAULT,
+  audioFallbackLang: "",
+  subtitleFallbackLang: "",
+  subOnlyPreferred: false,
+  timeLabelMode: DEFAULT_TIME_LABEL_MODE,
+  showClock: DEFAULT_SHOW_CLOCK,
+  verticalSwipes: false,
+  holdSpeed: DEFAULT_HOLD_SPEED,
+  keywordsAreRegex: false,
+  preferKeywords: "",
+  minResolution: 0,
+  hideUnknownResolution: false,
+  preferredAudioOnly: false,
+  defaultSourceSort: "best",
+  compactLabels: false,
+  controllerEnabled: false,
 };
 
 // SubtitleStyle.sizeScaleRange (0.60...1.80). The webapp's floor used to be 0.7, so the web slider could
@@ -165,6 +241,24 @@ export const SAFETY_IDS: readonly SafetyFilter[] = ["off", "balanced", "strict"]
 export const SUB_FONT_IDS: readonly SubtitleFont[] = ["modern", "classic"];
 export const SUB_COLOR_IDS: readonly SubtitleColor[] = ["white", "yellow", "soft", "grey"];
 export const SUB_EDGE_IDS: readonly SubtitleEdge[] = ["outline", "shaded", "box"];
+export const SUB_BRIGHTNESS_IDS: readonly SubtitleBrightness[] = ["100", "80", "60", "40"];
+/** The trailer languages the web offers: the same languages as its Audio and Subtitle language rows. */
+export const TRAILER_LANGUAGE_IDS: readonly string[] = ["en", "es", "fr", "de", "it", "pt", "ru", "ja", "ko", "zh", "hi", "ar"];
+export const SOURCE_SORT_IDS: readonly SourceSort[] = ["best", "size", "seeders"];
+export const MIN_RESOLUTION_IDS: readonly MinResolution[] = [0, 720, 1080, 2160];
+
+/** A boolean setting as stored, or its default for anything that is not a real true or false. */
+const canonBool = (v: unknown, fallback: boolean): boolean => (typeof v === "boolean" ? v : fallback);
+export const canonSourceSort = (v: unknown): SourceSort =>
+  (SOURCE_SORT_IDS as readonly unknown[]).includes(v) ? (v as SourceSort) : DEFAULTS.defaultSourceSort;
+/** A stored brightness level, or full brightness for anything else, so a bad value never darkens subtitles. */
+export const canonSubBrightness = (v: unknown): SubtitleBrightness =>
+  (SUB_BRIGHTNESS_IDS as readonly unknown[]).includes(v) ? (v as SubtitleBrightness) : DEFAULTS.subBrightness;
+/** A trailer language the web offers, or empty (follow the audio language) for anything else. */
+export const canonTrailerLanguage = (v: unknown): string =>
+  typeof v === "string" && TRAILER_LANGUAGE_IDS.includes(v) ? v : DEFAULTS.trailerLanguage;
+export const canonMinResolution = (v: unknown): MinResolution =>
+  (MIN_RESOLUTION_IDS as readonly unknown[]).includes(v) ? (v as MinResolution) : DEFAULTS.minResolution;
 
 /** LEGACY SHIM: the webapp's old private spellings -> the app's vocabulary. Real accounts already hold these
  *  values (written by every shipped webapp build to date), in localStorage AND in the synced doc, so reading
@@ -201,6 +295,7 @@ export const canonSubScale = (n: number): number => Math.min(SUB_MAX, Math.max(S
 export function canonicalizeSettings(s: Settings): Settings {
   return {
     ...s,
+    ...badgeSettings(s),
     // Old local exports may contain an unreadable preference. Keep the rest available, and keep
     // unknown array slots because a newer build can understand them.
     sourceOrder: Array.isArray(s.sourceOrder) ? s.sourceOrder : [...DEFAULTS.sourceOrder],
@@ -209,8 +304,28 @@ export function canonicalizeSettings(s: Settings): Settings {
     subtitleFont: canonSubFont(s.subtitleFont) ?? DEFAULTS.subtitleFont,
     subtitleColor: canonSubColor(s.subtitleColor) ?? DEFAULTS.subtitleColor,
     subtitleEdge: canonSubEdge(s.subtitleEdge) ?? DEFAULTS.subtitleEdge,
+    subBrightness: canonSubBrightness(s.subBrightness),
+    trailerLanguage: canonTrailerLanguage(s.trailerLanguage),
+    autoSkipDelaySeconds: parseAutoSkipDelay(s.autoSkipDelaySeconds),
+    stillWatchingPrompt: canonBool(s.stillWatchingPrompt, DEFAULTS.stillWatchingPrompt),
+    stillWatchingAfterEpisodes: parseStillWatchingEpisodes(s.stillWatchingAfterEpisodes),
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
     subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
+    audioFallbackLang: typeof s.audioFallbackLang === "string" && /^[a-z]{2}$/.test(s.audioFallbackLang) ? s.audioFallbackLang : "",
+    subtitleFallbackLang: typeof s.subtitleFallbackLang === "string" && /^[a-z]{2}$/.test(s.subtitleFallbackLang) ? s.subtitleFallbackLang : "",
+    subOnlyPreferred: canonBool(s.subOnlyPreferred, DEFAULTS.subOnlyPreferred),
+    timeLabelMode: parseTimeLabelMode(s.timeLabelMode),
+    showClock: parseShowClock(s.showClock),
+    verticalSwipes: canonBool(s.verticalSwipes, DEFAULTS.verticalSwipes),
+    holdSpeed: parseHoldSpeed(s.holdSpeed),
+    keywordsAreRegex: canonBool(s.keywordsAreRegex, DEFAULTS.keywordsAreRegex),
+    preferKeywords: typeof s.preferKeywords === "string" ? s.preferKeywords : DEFAULTS.preferKeywords,
+    minResolution: canonMinResolution(s.minResolution),
+    hideUnknownResolution: canonBool(s.hideUnknownResolution, DEFAULTS.hideUnknownResolution),
+    preferredAudioOnly: canonBool(s.preferredAudioOnly, DEFAULTS.preferredAudioOnly),
+    defaultSourceSort: canonSourceSort(s.defaultSourceSort),
+    compactLabels: canonBool(s.compactLabels, DEFAULTS.compactLabels),
+    controllerEnabled: s.controllerEnabled === true,
   };
 }
 
@@ -234,6 +349,7 @@ export function getSettings(): Settings {
 /** Patch + persist + apply + notify. Returns the new settings. */
 export function updateSettings(patch: Partial<Settings>): Settings {
   const next = { ...getSettings(), ...patch };
+  Object.assign(next, badgeSettings(next));
   cache = next;
   try {
     localStorage.setItem(KEY, JSON.stringify(next));
@@ -254,11 +370,9 @@ export function accentById(id: string): Accent {
   return ACCENTS.find((a) => a.id === id) ?? ACCENTS[0];
 }
 
-/** Apply settings to the document by overriding the CSS variables app.css already cascades from. Called
- *  once on boot and on every change, so theme + text size take effect live with no reload. */
-export function applySettings(s: Settings = getSettings()): void {
+/** Both presets and the viewer's local palette use the same fixed colour tokens. */
+export function applyColours(accent: Pick<Accent, "base" | "bright" | "onAccent">, surfaces?: typeof OLED): void {
   const root = document.documentElement;
-  const accent = accentById(s.accentID);
   root.style.setProperty("--accent", accent.base);
   root.style.setProperty("--accent-bright", accent.bright);
   root.style.setProperty("--accent-soft", hexToRgba(accent.base, 0.18));
@@ -266,16 +380,23 @@ export function applySettings(s: Settings = getSettings()): void {
   root.style.setProperty("--on-accent", accent.onAccent);
   root.style.setProperty("--glow-accent", `0 0 18px ${hexToRgba(accent.base, 0.6)}`);
 
-  if (s.background === "oled") {
-    root.style.setProperty("--bg", OLED.bg);
-    root.style.setProperty("--surface", OLED.surface1);
-    root.style.setProperty("--surface-2", OLED.surface2);
-    root.style.setProperty("--surface-3", OLED.surface3);
-    root.style.setProperty("--hairline", OLED.hairline);
+  if (surfaces) {
+    root.style.setProperty("--bg", surfaces.bg);
+    root.style.setProperty("--surface", surfaces.surface1);
+    root.style.setProperty("--surface-2", surfaces.surface2);
+    root.style.setProperty("--surface-3", surfaces.surface3);
+    root.style.setProperty("--hairline", surfaces.hairline);
   } else {
     // Warm: revert to the :root defaults.
     for (const v of ["--bg", "--surface", "--surface-2", "--surface-3", "--hairline"]) root.style.removeProperty(v);
   }
+}
+
+/** Apply settings to the document by overriding the CSS variables app.css already cascades from. Called
+ *  once on boot and on every change, so theme + text size take effect live with no reload. */
+export function applySettings(s: Settings = getSettings()): void {
+  const root = document.documentElement;
+  applyColours(accentById(s.accentID), s.background === "oled" ? OLED : undefined);
 
   // App text size: a unitless multiplier on the responsive root font-size (app.css html calc), so rem/em
   // UI text follows both the viewport and the preference (ThemeManager.textScale twin).
@@ -292,34 +413,39 @@ export function applySettings(s: Settings = getSettings()): void {
   root.dataset.perf = reduceMotion ? "reduced" : "full";
 
   // Subtitle style: the player's native <track> cues read these via `video::cue` (see app.css).
-  root.style.setProperty("--sub-scale", String(s.subtitleScale));
-  root.style.setProperty("--sub-color", SUB_COLORS[s.subtitleColor] ?? SUB_COLORS.white);
-  root.style.setProperty("--sub-font", SUB_FONTS[s.subtitleFont] ?? SUB_FONTS.modern);
-  applySubtitleEdge(root, s.subtitleEdge);
+  for (const [key, value] of Object.entries(subtitlePaint(s))) root.style.setProperty(key, value);
 }
 
-/** Map the subtitle "Background" choice to the cue backing + text edge (`video::cue` reads both vars). The
- *  backing alphas mirror SubtitleStyle.mpvOptions' sub-back-color: shaded = #80000000 (~50% black), box =
- *  #FF000000 (opaque), outline = #00000000 (none, the outline carries the contrast). Keeping these in step
- *  with mpv is what makes the same id look the same on web and on device. */
-function applySubtitleEdge(root: HTMLElement, edge: SubtitleEdge): void {
-  const outline =
-    "-1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000, 0 0 4px rgba(0,0,0,0.9)";
-  switch (edge) {
-    case "box":
-      root.style.setProperty("--sub-bg", "rgba(0, 0, 0, 1)");
-      root.style.setProperty("--sub-shadow", "none");
-      break;
-    case "shaded":
-      root.style.setProperty("--sub-bg", "rgba(0, 0, 0, 0.5)");
-      root.style.setProperty("--sub-shadow", "none");
-      break;
-    case "outline":
-    default:
-      root.style.setProperty("--sub-bg", "transparent");
-      root.style.setProperty("--sub-shadow", outline);
-      break;
-  }
+export type SubtitleLook = Pick<Settings, "subtitleScale" | "subtitleColor" | "subBrightness" | "subtitleFont" | "subtitleEdge">;
+
+/** The inherited player defaults, the local style preview and the video all start with this palette. */
+export function subtitlePaint(s: SubtitleLook) {
+  const edge = s.subtitleEdge;
+  return {
+    "--sub-scale": String(s.subtitleScale),
+    "--sub-color": subtitleColorHex(s.subtitleColor, s.subBrightness),
+    "--sub-font": SUB_FONTS[s.subtitleFont] ?? SUB_FONTS.modern,
+    "--sub-bg": edge === "box" ? "rgba(0, 0, 0, 1)" : edge === "shaded" ? "rgba(0, 0, 0, 0.5)" : "transparent",
+    "--sub-shadow": edge === "outline" ?
+      "-1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000, 0 0 4px rgba(0,0,0,0.9)" : "none",
+  };
+}
+
+/** The preset colour at the chosen brightness: the exact colour the player draws (SubtitleStyle.colorHex twin). */
+export function subtitleColorHex(color: SubtitleColor, brightness: SubtitleBrightness): string {
+  const base = SUB_COLORS[color] ?? SUB_COLORS.white;
+  return dimmedHex(base, Number(canonSubBrightness(brightness)) / 100);
+}
+
+/** Multiply each channel of a "#rrggbb" colour by `factor` (clamped to 0...1), lowering brightness and keeping
+ *  the hue; at 1 the colour comes back unchanged. Anything that is not six hex digits is returned as given. */
+export function dimmedHex(hex: string, factor: number): string {
+  const digits = hex.startsWith("#") ? hex.slice(1) : hex;
+  if (!/^[0-9a-f]{6}$/i.test(digits)) return hex;
+  const f = Math.min(Math.max(Number.isFinite(factor) ? factor : 1, 0), 1);
+  const value = parseInt(digits, 16);
+  const channel = (shift: number) => Math.round(((value >> shift) & 0xff) * f).toString(16).padStart(2, "0");
+  return `#${channel(16)}${channel(8)}${channel(0)}`;
 }
 
 /** "#rrggbb" + alpha -> "rgba(r,g,b,a)" for the soft/glow tints. */

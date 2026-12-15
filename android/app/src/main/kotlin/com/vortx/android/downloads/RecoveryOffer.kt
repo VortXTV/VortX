@@ -1,0 +1,79 @@
+package com.vortx.android.downloads
+
+import android.content.Context
+import android.net.Uri
+import com.vortx.android.engine.NativeCatalogRepository
+import com.vortx.android.model.DownloadRecord
+import com.vortx.android.model.DownloadState
+import com.vortx.android.model.ServerOriginalReference
+import com.vortx.android.usenet.NativeNzbTransport
+import com.vortx.android.usenet.ProtectedNzbRuntime
+import com.vortx.android.usenet.RecoveryInput
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+
+/** One foreground selection. Only the catalogue identity and viewer-scoped, completed
+ * file survive. The two private document grants, operation, digest and NZB never do. */
+internal class RecoveryOffer(
+    val title: String,
+    private val contentId: String,
+    private val videoId: String,
+    private val viewer: String,
+    val url: String,
+    val file: NativeNzbTransport.Selection,
+    val authority: ProtectedNzbRuntime.Authority,
+    val selection: NativeCatalogRepository.RecoverySelection,
+    val current: () -> Boolean,
+) {
+    private val consumed = AtomicBoolean()
+
+    fun row(id: String, extension: String, length: Long, digest: String) = DownloadRecord(
+        id = id, contentId = contentId, videoId = videoId,
+        type = if (file.episode == null) "movie" else "series",
+        season = file.season, episode = file.episode, name = title, sourceName = "Recovered copy",
+        remoteURL = ServerDownloads.RECOVERED, localFilename = "$id.$extension",
+        serverOriginal = ServerOriginalReference(viewer,
+            ServerDownloads.digest("recovered-v1", viewer, contentId, videoId, digest)),
+        bytesDone = length, bytesTotal = length, state = DownloadState.COMPLETED,
+    )
+
+    /** Only after the separate download confirmation. No persisted Android document permissions. */
+    suspend fun confirm(context: Context, original: Uri, parity: Uri, digest: String): Boolean {
+        if (!consumed.compareAndSet(false, true) || original == parity || !RecoveryInput.validDigest(digest) ||
+            !current() || !selection.admit { true }) return false
+        val job = currentCoroutineContext()
+        fun read(uri: Uri): ByteArray {
+            require(uri.scheme == "content" && uri.authority in localProviders && job.isActive && current())
+            val fd = checkNotNull(context.contentResolver.openAssetFileDescriptor(uri, "r"))
+            return fd.use {
+                val length = it.length
+                it.createInputStream().use { stream -> RecoveryInput.read(stream, length) { job.isActive && current() } }
+            }
+        }
+        if (!confirming.compareAndSet(false, true)) return false
+        return try {
+            DownloadDiscovery.run("debrid", isCurrent = { job.isActive && current() }) {
+                DownloadManager.recoverCopy(this) {
+                    // Two bounded inputs, one returned buffer and room for the local index.
+                    val vm = Runtime.getRuntime()
+                    check(vm.maxMemory() - (vm.totalMemory() - vm.freeMemory()) >= 4L * RecoveryInput.LIMIT)
+                    val raw = read(original)
+                    try {
+                        RecoveryInput(raw, read(parity), digest)
+                    } catch (failure: Throwable) {
+                        raw.fill(0)
+                        throw failure
+                    }
+                }
+            } == true
+        } finally {
+            confirming.set(false)
+        }
+    }
+
+    companion object {
+        private val confirming = AtomicBoolean()
+        private val localProviders = setOf("com.android.externalstorage.documents", "com.android.providers.downloads.documents")
+    }
+}

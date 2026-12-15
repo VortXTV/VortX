@@ -7,6 +7,7 @@ import sys
 root = Path(__file__).resolve().parents[1]
 source = (root / "app/Sources/Player/MPVMetalViewController.swift").read_text()
 models = (root / "app/SourcesShared/CoreModels.swift").read_text()
+recovery = (root / "app/Sources/Player/CacheShedPolicy.swift").read_text()
 
 
 def declaration(text, marker):
@@ -19,12 +20,17 @@ def declaration(text, marker):
     return text[start:end]
 
 
-methods = ["private func acceptsCurrentSeekEvent(", "private func acceptsSettledPosition(", "private func emit("]
-if "private func acceptsCurrentPosition(" in source:
-    methods.append("private func acceptsCurrentPosition(")
+methods = [
+    "private nonisolated func acceptsCurrentSeekEvent(", "private nonisolated func acceptsSettledPosition(",
+    "private nonisolated func acceptsCurrentPosition(", "private nonisolated func previewSeekStormHasFailed(",
+    "private func deliversKeptOpenPosition(", "private nonisolated func emit(",
+]
 fixture = (root / "app/Tests/MPVPositionAuthorityControllerTests.swift").read_text()
 fixture = fixture.replace("// EXTRACTED_MODELS", "\n".join(declaration(models, marker) for marker in [
-    "struct PlayerLoadToken:", "struct PlayerTimePositionEvent:", "struct PlayerLoadProvenanceState {"
+    "struct PlayerLoadToken:", "struct PlayerTimePositionEvent:", "struct PlayerLoadProvenanceState:"
+]))
+fixture = fixture.replace("// EXTRACTED_RECOVERY", "\n".join(declaration(recovery, marker) for marker in [
+    "struct SeekEOFRecoveryExhaustion:", "struct SeekEOFRecoveryPolicy<"
 ]))
 fixture = fixture.replace("// EXTRACTED_CONTROLLER_METHODS", "\n".join(declaration(source, marker) for marker in methods))
 build = root / "app/build/mpv-position-authority"
@@ -32,6 +38,8 @@ build.mkdir(parents=True, exist_ok=True)
 (build / "ControllerTests.swift").write_text(fixture)
 subprocess.run([
     "swiftc", "-parse-as-library", "-warnings-as-errors",
+    str(root / "app/Sources/Player/MPVProperty.swift"),
+    str(root / "app/Sources/Player/MPVPreviewSeekStormPolicy.swift"),
     str(root / "app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift"),
     str(build / "ControllerTests.swift"), "-o", str(build / "controller-tests")
 ], check=True)

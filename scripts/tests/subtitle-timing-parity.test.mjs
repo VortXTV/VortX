@@ -149,8 +149,9 @@ const REQUIRED_COPY = {
   info: ['I_OWN_FILES_TV'],
   badge: ['B_FITS'],
   header: ['H_TIMING'],
-  tool: ['T_LINE_TITLE', 'T_LINE_PROMPT', 'T_LINE_PAUSE', 'T_EAR_HEAR', 'T_EAR_SEE', 'T_EAR_PROMPT_TOUCH',
-    'T_EAR_MARK', 'T_EAR_PROMPT_REMOTE', 'T_EAR_QUESTION', 'T_EAR_SOUND', 'T_EAR_SUBTITLE'],
+  tool: ['T_LINE_TITLE', 'T_LINE_PROMPT', 'T_LINE_PAUSE', 'T_LINE_SEARCH', 'T_LINE_SEARCH_CLEAR', 'T_LINE_NO_MATCH',
+    'T_EAR_HEAR', 'T_EAR_SEE', 'T_EAR_PROMPT_TOUCH', 'T_EAR_MARK', 'T_EAR_PROMPT_REMOTE', 'T_EAR_QUESTION',
+    'T_EAR_SOUND', 'T_EAR_SUBTITLE'],
   setting: ['S_NAME', 'S_DESCRIPTION', 'S_WEB_EXTRA'],
 };
 const CAP_BY_ROLE = {
@@ -391,6 +392,24 @@ function lineWindow(cues, aroundShownMs, handSeconds) {
   return { start, end, nearest };
 }
 
+// The line search oracle (conventions.lineSearchKey and conventions.lineSearch), written from the conventions
+// alone. Keys are compared by code unit, which for whole keys is the same as by code point.
+const SEARCH_APOSTROPHES = /['‘’ʼ`´＇]/gu;
+function lineSearchKey(text) {
+  return text.replace(SEARCH_APOSTROPHES, '').toLowerCase().normalize('NFKD').replace(/\p{M}+/gu, '')
+    .replace(/ς/gu, 'σ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function lineSearch(lines, query, selected) {
+  const wanted = lineSearchKey(query);
+  if (!wanted) return { matches: lines.map(line => line.index), focus: selected };
+  const matches = lines.filter(line => lineSearchKey(line.text).includes(wanted)).map(line => line.index);
+  if (selected === null) return { matches, focus: matches[0] ?? null };
+  let focus = null;
+  for (const index of matches) if (focus === null || Math.abs(index - selected) < Math.abs(focus - selected)) focus = index;
+  return { matches, focus };
+}
+
 test('delay formatting, tool and anchor math match the oracle', () => {
   assert.equal(vectors.schema, 'vortx.subtitle-timing.vectors');
   assert.equal(vectors.version, 1);
@@ -485,6 +504,21 @@ test('cue retiming, SRT output, observed correction and line window match the or
   }
   for (const vector of vectors.lineWindow) {
     assert.deepEqual(lineWindow(vector.cues, vector.aroundShownMs, vector.handSeconds), vector.expected, vector.id);
+  }
+});
+
+test('line search vectors: keys ignore case, accents, apostrophes and punctuation; the focus stays near the line', () => {
+  assert.ok(vectors.lineSearchKey.length >= 9 && vectors.lineSearch.length >= 12);
+  for (const vector of vectors.lineSearchKey) assert.equal(lineSearchKey(vector.text), vector.key, vector.id);
+  for (const vector of vectors.lineSearch) {
+    assert.deepEqual(lineSearch(vector.lines, vector.query, vector.selected), vector.expected, vector.id);
+    const listed = new Set(vector.lines.map(line => line.index));
+    assert.ok(vector.expected.matches.every(index => listed.has(index)), `${vector.id} lists only listed lines`);
+    assert.ok(vector.expected.focus === null || vector.expected.matches.includes(vector.expected.focus) ||
+      !lineSearchKey(vector.query), `${vector.id} focuses a listed match`);
+  }
+  for (const vector of vectors.lineSearch) {
+    for (const line of vector.lines) assert.ok(!LONG_DASHES.test(line.text), `${vector.id} line text has no long dash`);
   }
 });
 
@@ -608,7 +642,6 @@ function assertVocabulary(step, where) {
 }
 
 const equalState = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const indexOfEffect = (effects, name) => effects.findIndex(effect => effect.effect === name);
 
 test('transition vectors: status lines and notices are the contract copy', () => {
   for (const vector of vectors.transitions) {
@@ -747,6 +780,11 @@ const SOURCE_KINDS = ['apple', 'android', 'web'];
 const COPY_IDS = Object.keys(copy);
 const DETAIL_IDS = COPY_IDS.filter(id => copy[id].detail !== undefined);
 const TIMING_STRING = /<string name="subtitle_timing_([a-z0-9_]+)">([^]*?)<\/string>/gu;
+// Android keeps the timing copy in strings.xml, and the line search copy in a resource file of its own.
+const ANDROID_STRING_FILES = [PLATFORM.androidStrings, PLATFORM.androidStringsLineSearch];
+/** The subtitle timing string elements of every Android resource file that holds them, as one text. */
+const androidTimingStrings = () =>
+  ANDROID_STRING_FILES.map(path => [...readPlatform(path).matchAll(TIMING_STRING)].map(match => match[0]).join('\n')).join('\n');
 
 function readPlatform(path) {
   assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), `platform contract file missing: ${path}`);
@@ -875,7 +913,7 @@ test('every platform carries the viewer copy word for word, by id, and no copy o
   for (const id of COPY_IDS) assert.equal(android.get(id), copy[id].text, `android ${id}`);
   for (const id of DETAIL_IDS) assert.equal(android.get(`${id}_DETAIL`), copy[id].detail, `android ${id}_DETAIL`);
 
-  const resources = androidStrings(readPlatform(PLATFORM.androidStrings));
+  const resources = androidStrings(androidTimingStrings());
   const resourceNames = androidNames.map(name => name.toLowerCase());
   assert.deepEqual([...resources.keys()].sort(), resourceNames.sort(), 'strings.xml subtitle_timing_ names');
   for (const id of COPY_IDS) assert.equal(resources.get(id.toLowerCase()), copy[id].text, `strings.xml ${id}`);
@@ -949,9 +987,9 @@ const EARLIER_STEP_LINE = /R_STEP_EARLIER_(COARSE|FINE)|subtitle_timing_r_step_e
 
 test('no long dash in any platform contract file; the minus sign only on the earlier step labels', () => {
   for (const kind of [...SOURCE_KINDS, 'androidStrings']) {
-    let text = readPlatform(PLATFORM[kind]);
-    // strings.xml is shared with the rest of the Android app; the rule covers its subtitle timing strings.
-    if (kind === 'androidStrings') text = [...text.matchAll(TIMING_STRING)].map(match => match[0]).join('\n');
+    // strings.xml is shared with the rest of the Android app; the rule covers its subtitle timing strings,
+    // with those of the line search resource file.
+    const text = kind === 'androidStrings' ? androidTimingStrings() : readPlatform(PLATFORM[kind]);
     assert.ok(!LONG_DASHES.test(text), `${PLATFORM[kind]} contains a long dash`);
     assert.ok(!ESCAPED_LONG_DASH_FORMS.test(text), `${PLATFORM[kind]} contains an escaped long dash`);
     const minusLines = text.split('\n').filter(line => MINUS_SIGN_FORMS.test(line));

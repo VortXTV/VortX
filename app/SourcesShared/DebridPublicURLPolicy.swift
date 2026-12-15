@@ -150,13 +150,15 @@ final class DebridRedirectPolicyDelegate: NSObject, URLSessionTaskDelegate {
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(DebridPublicURLPolicy.permittedRedirectRequest(request))
+        // This session carries API credentials and mutations, including GET-based uploads.
+        // A redirect would dispatch outside the original owner's one-shot admission.
+        completionHandler(nil)
     }
 }
 
 enum DebridHTTPSession {
     static func make(timeout: TimeInterval = 20) -> URLSession {
-        let configuration = URLSessionConfiguration.default
+        let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout
         return URLSession(configuration: configuration, delegate: DebridRedirectPolicyDelegate(), delegateQueue: nil)
     }

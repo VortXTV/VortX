@@ -4,6 +4,7 @@ import com.vortx.android.data.ContinueWatchingOwner
 import java.security.MessageDigest
 
 /** The mounted checkpoint scope and selected profile are stable across process death. */
+@ConsistentCopyVisibility
 internal data class EpisodeNotificationOwner private constructor(val scopeDigest: String, val profileId: String) {
     private val eventPrefix: String get() = "vortx.newepisode.v2/$scopeDigest/$profileId/"
 

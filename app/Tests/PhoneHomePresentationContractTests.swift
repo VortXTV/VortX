@@ -20,7 +20,8 @@ let library = sourceText.components(separatedBy: "struct iOSLibraryView: View {"
 let libraryHero = library.components(separatedBy: "private var heroCandidates: [FeaturedHeroItem] {")[1]
     .components(separatedBy: "private var usesOverlayLibrary")[0]
 let discover = sourceText.components(separatedBy: "struct iOSDiscoverView: View {")[1]
-let compactDiscover = home.components(separatedBy: "if compactPhoneHome, let onBrowse, path.isEmpty {")[1]
+let compactDiscover = home.components(separatedBy: "if compactPhoneHome, let onBrowse, path.isEmpty {").last ?? ""
+let discoverToolbar = compactDiscover
     .components(separatedBy: "// Always-present")[0]
 
 func hasAccessibleCompactDiscover(_ block: String) -> Bool {
@@ -32,28 +33,56 @@ func hasAccessibleCompactDiscover(_ block: String) -> Bool {
         && block.contains(".accessibilityLabel(\"Discover\")")
         && block.contains(".accessibilityHint(\"Browse genres and catalogs\")")
 }
-expect(hasAccessibleCompactDiscover(compactDiscover),
+expect(hasAccessibleCompactDiscover(discoverToolbar),
        "compact Discover uses an accessible fixed-size icon instead of wrapping its name vertically")
 for removed in [".labelStyle(.iconOnly)", ".frame(width: 44, height: 44)",
                 ".accessibilityLabel(\"Discover\")", "Button(action: onBrowse)"] {
-    expect(!hasAccessibleCompactDiscover(compactDiscover.replacingOccurrences(of: removed, with: "")),
+    expect(!hasAccessibleCompactDiscover(discoverToolbar.replacingOccurrences(of: removed, with: "")),
            "compact Discover contract rejects removal of " + removed)
 }
+
+let lobby = try source("app/SourcesShared/WatchPartyLobby.swift")
+let primary = home.components(separatedBy: "ToolbarItemGroup(placement: .primaryAction) {").last?
+    .components(separatedBy: "if !(account.isSignedIn").first ?? ""
+func hasPartyBeforeCustomize(_ block: String) -> Bool {
+    guard let party = block.range(of: "WatchPartyBrowseButton(iconOnly: true)"),
+          let customize = block.range(of: "Button { showCustomizeHome = true }"),
+          block.contains("if UIDevice.current.userInterfaceIdiom == .phone, path.isEmpty"),
+          block.contains("slider.horizontal.3") else { return false }
+    return party.lowerBound < customize.lowerBound
+}
+expect(hasPartyBeforeCustomize(primary), "iPhone places Watch Party before the Customize sliders")
+for removed in ["WatchPartyBrowseButton(iconOnly: true)", "slider.horizontal.3", "path.isEmpty"] {
+    expect(!hasPartyBeforeCustomize(primary.replacingOccurrences(of: removed, with: "")),
+           "iPhone toolbar regression must detect removal of " + removed)
+}
+expect(sourceText.contains("if !usesPhoneToolbar {") && !sourceText.contains("if !usesPhoneToolbar ||")
+       && sourceText.contains("isActive, showsPhoneParty, UIDevice.current.userInterfaceIdiom == .phone"),
+       "all iPhone tabs use the toolbar instead of a separate action row")
+let action = lobby.components(separatedBy: "struct WatchPartyBrowseButton: View {").last?
+    .components(separatedBy: "struct WatchPartyBrowseStatus: View {").first ?? ""
+expect(action.contains("if lobby.eligible, let activation") && action.contains("person.2.fill")
+    && action.contains(".frame(width: 44, height: 44)") && action.contains(".accessibilityLabel(\"Watch Party\")"),
+    "the people icon has a 44 point target and spoken label")
+expect(sourceText.contains("WatchPartyEntry(activation: partyActivation)")
+    && !sourceText.components(separatedBy: "private var mobileCinematicShell: some View {").last!
+        .components(separatedBy: "private var measuredTabContent").first!.contains("WatchPartyEntry("),
+    "resizing the tab layout must not replace the pending invite presenter")
 
 expect(sourceText.contains("homeModeButton(\"Discover\", discover: true)"),
        "Home keeps the root Browse route while presenting its user-facing label as Discover")
 expect(sourceText.contains("private func homeModeButton(_ title: LocalizedStringKey, discover: Bool)"),
        "Home mode selection uses the Discover route flag")
 expect(sourceText.contains("UIDevice.current.userInterfaceIdiom == .phone")
-       && sourceText.contains("horizontalSizeClass == .compact"),
-       "compact Home presentation is limited to a compact iPhone width")
+       && sourceText.contains("UIDevice.current.userInterfaceIdiom == .pad && geometry.size.width >= 760"),
+       "phone actions stay in the toolbar across rotation and remain distinct from iPad navigation")
 
 expect(home.contains("private var homeAmbientCanvas: some View")
        && home.contains("HomeCinemaAtmosphere(tint: homeHeroTint?.value(for: homeHeroTintKey) ?? Theme.Palette.accent")
        && home.contains("reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased"),
        "Home reuses its current hero tint with a profile-accent and accessibility fallback")
 expect(home.contains("FeaturedHeroView(model: hero, onOpen: { path.append($0) }")
-       && home.contains("onTintChange: acceptHomeHeroTint)"),
+       && home.contains("onTintChange: acceptHomeHeroTint, extraHeight: Self.homeHeroExtension)"),
        "Home uses the shared hero's contained card geometry and owned tint callback")
 let sharedHero = home.components(separatedBy: "private var homeFeaturedHero: some View {")[1]
     .components(separatedBy: "private var homeNavigation: some View {")[0]
@@ -63,6 +92,15 @@ expect(home.contains("reduceMotion") && home.contains("onOpen: { path.append($0)
        "the local wrapper preserves hero rotation accessibility and navigation actions")
 expect(!home.contains("averageColor") && !home.contains("CGImage") && !home.contains("dominantColor"),
        "Home tint does not introduce repeated full-size artwork analysis")
+
+let hero = try source("app/SourcesiOS/FeaturedHeroView.swift")
+let details = hero.components(separatedBy: "private func actionRow(_ hero: FeaturedHeroItem)").last?
+    .components(separatedBy: "trailerButton(hero)").first ?? ""
+expect(details.contains("ViewThatFits(in: .horizontal)")
+       && details.contains("Label(\"View Details\", systemImage: \"info.circle.fill\").fixedSize()")
+       && details.contains("Text(\"Details\").fixedSize()")
+       && details.contains(".accessibilityLabel(\"View Details\")"),
+       "narrow cards shorten the detail action without splitting words or losing its spoken label")
 
 expect(library.contains("private var heroCandidateSignature: [String]")
        && library.contains(".onValueChange(of: heroCandidateSignature)"),

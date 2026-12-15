@@ -86,6 +86,12 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         let expires: TimeInterval
     }
 
+    /// Every ranking snapshot belongs to one provider and account generation.
+    /// Replacing this marker also retires weak readers already off the main thread.
+    fileprivate final class Lifetime: Sendable, Equatable {
+        static func == (lhs: Lifetime, rhs: Lifetime) -> Bool { lhs === rhs }
+    }
+
     /// The engine's answers, in memory only. Keyed by link digest, like the saved memory.
     fileprivate struct Engine: Equatable, Sendable {
         /// Every link the engine answered for; nil when it holds no verdict for it.
@@ -96,6 +102,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         var posts: [String: String] = [:]
         /// Advances when every answer is dropped (forget, a provider change), so lists ask again.
         var generation = 0
+        var lifetime = Lifetime()
         /// Whether the engine last asked marks releases missing on every provider (it advertises outcomes).
         var marksMissing = false
         /// The token of the account boundary whose forget no engine confirmed yet (saved too), nil when none is
@@ -109,13 +116,14 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         fileprivate let state: State
         fileprivate let engine: [String: EngineVerdict?]
         let revision: Int
+        fileprivate weak var lifetime: Lifetime?
 
-        var isEmpty: Bool { state.releases.isEmpty && !engine.values.contains { $0 != nil } }
+        var isEmpty: Bool { lifetime == nil || (state.releases.isEmpty && !engine.values.contains { $0 != nil }) }
 
-        func verdict(forNZBURLs urls: [String], now: Date = Date()) -> Verdict? {
+        func verdict(forNZBURLs urls: [String], now: Date = Date(), includesMissing: Bool = true) -> Verdict? {
             guard !isEmpty else { return nil }
             return UsenetReleaseMemory.verdict(in: state, engine: engine, keys: urls.map(UsenetReleaseMemory.linkKey),
-                                               now: now)
+                                               now: now, includesMissing: includesMissing)
         }
     }
 
@@ -125,6 +133,9 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     private var state: State
     /// Never saved, except the owed forget (`engineForgetOwedKey`). Guarded by `lock`.
     private var engine: Engine
+    /// Only the most recently admitted request for a link can publish its answer.
+    /// Entries live until the request finishes, the link is opened, or a reset.
+    private var pending: [String: UUID] = [:]
     private var changes = 0
     /// Saves run here, one at a time and in order, outside `lock`.
     private let saver = DispatchQueue(label: "vortx.usenetReleaseMemory.save", qos: .utility)
@@ -142,7 +153,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     var recordCount: Int { lock.withLock { state.releases.count + engine.answers.values.filter { $0 != nil }.count } }
 
     func snapshot() -> Snapshot {
-        lock.withLock { Snapshot(state: state, engine: engine.answers, revision: changes) }
+        lock.withLock { Snapshot(state: state, engine: engine.answers, revision: changes, lifetime: engine.lifetime) }
     }
 
     func verdict(forNZBURLs urls: [String], now: Date = Date()) -> Verdict? {
@@ -160,31 +171,33 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     }
 
     /// The release opened: tie its links to the post, and a dead verdict for it no longer holds.
-    func recordOpened(nzbURLs: [String], postHash: String?, now: Date = Date()) {
-        learnPost(nzbURLs: nzbURLs, postHash: postHash)
-        mutate { state in
+    func recordOpened(nzbURLs: [String], postHash: String?, now: Date = Date(), generation: Int? = nil) {
+        learnPost(nzbURLs: nzbURLs, postHash: postHash, generation: generation)
+        mutate(generation: generation) { state in
             let keys = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now)
             for key in keys where state.releases[key]?.verdict == .dead { state.releases[key] = nil }
         }
     }
 
     /// Tie the links to the post the engine read, without an outcome of their own.
-    func link(nzbURLs: [String], postHash: String, now: Date = Date()) {
-        learnPost(nzbURLs: nzbURLs, postHash: postHash)
-        mutate { state in _ = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now) }
+    func link(nzbURLs: [String], postHash: String, now: Date = Date(), generation: Int? = nil) {
+        learnPost(nzbURLs: nzbURLs, postHash: postHash, generation: generation)
+        mutate(generation: generation) { state in _ = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now) }
     }
 
     /// A usenet provider was added or changed: what was missing everywhere may be found now. The engine judges
     /// its own book against the new providers, so every list asks it again.
     func clearDead() {
-        dropEngineAnswers()
-        mutate { state in state.releases = state.releases.filter { $0.value.verdict != .dead } }
+        retireAnswers(keepingPlayed: true)
     }
 
     /// The viewer's "Forget remembered releases".
     func forgetAll() {
-        dropEngineAnswers()
-        mutate { state in state = State() }
+        retireAnswers(keepingPlayed: false)
+    }
+
+    func forgetAll(ifGeneration generation: Int) {
+        retireAnswers(keepingPlayed: false, generation: generation)
     }
 
     /// Asks the running local engine to forget its device-wide book; true when it did. Installed once at launch
@@ -228,7 +241,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     func forgetAtAccountBoundary() {
         let retirement = Self.operationRetirementHook.current
         retirement?.retire()
-        oweEngineForget()
+        forgetPendingDiskConfirmation()
         guard let forget = Self.engineForgetHook.current else { return }
         let settle: @Sendable () async -> Void = { await retirement?.settle() }
         Task.detached(priority: .utility) { [self] in await payEngineForget(forget, settle: settle) }
@@ -239,22 +252,15 @@ final class UsenetReleaseMemory: @unchecked Sendable {
                                  retire: @Sendable () -> Void = {},
                                  settle: @Sendable () async -> Void = {}) async {
         retire()
-        oweEngineForget()
+        forgetPendingDiskConfirmation()
         await payEngineForget(engineForget, settle: settle)
     }
 
-    /// Saves the debt first, outside `lock` (see `scheduleSave`), then holds it with every engine answer dropped,
-    /// then forgets this device's marks.
-    private func oweEngineForget() {
+    /// Save the debt outside `lock` (see `scheduleSave`) before dropping the device and engine marks together.
+    func forgetPendingDiskConfirmation() {
         let token = UUID().uuidString
         defaults.set(token, forKey: Self.engineForgetOwedKey)
-        changeEngine { engine in
-            engine.forgetOwed = token
-            engine.answers.removeAll()
-            engine.stale.removeAll()
-            engine.generation &+= 1
-        }
-        mutate { state in state = State() }
+        retireAnswers(keepingPlayed: false, owed: token)
     }
 
     /// Asks the engine to forget the book owed now, once it took the cancels of the operations that boundary
@@ -315,53 +321,77 @@ final class UsenetReleaseMemory: @unchecked Sendable {
 
     // MARK: Engine answers (in memory only)
 
-    /// Take the engine's answers for listed links. A link answered again replaces its earlier answer. Nothing is
-    /// taken while a forget is owed (the answers may come from the previous account's book). With `generation`,
-    /// the answers are taken only while no forget or provider change came after the lookup was asked
-    /// (`engineGeneration` when it was), so an answer about the previous account's book is dropped. A link the
-    /// engine names another post for than this device tied it to is no longer tied to that post.
-    func applyEngineAnswers(_ answers: [EngineAnswer], generation: Int? = nil) {
-        var current = true
-        changeEngine { engine in
-            let asked = generation ?? engine.generation
-            guard engine.forgetOwed == nil, asked == engine.generation else {
-                current = false
-                return
+    func beginLookup(keys: [String], generation: Int) -> UUID? {
+        lock.withLock {
+            guard engine.generation == generation else { return nil }
+            let id = UUID()
+            for key in keys { pending[key] = id }
+            return id
+        }
+    }
+
+    func isPending(key: String, id: UUID) -> Bool {
+        lock.withLock { pending[key] == id }
+    }
+
+    func finishLookup(keys: [String], id: UUID) {
+        lock.withLock {
+            for key in keys where pending[key] == id { pending[key] = nil }
+        }
+    }
+
+    /// Recheck each link under the same lock that publishes its answer and
+    /// drops any obsolete post association. Other links in the batch can still
+    /// be current after a newer play or a separate overlapping lookup.
+    func applyEngineAnswers(_ answers: [EngineAnswer], generation: Int? = nil, lookup: UUID? = nil) {
+        let keyed = answers.map { (Self.linkKey($0.nzbURL), $0) }
+        let (changed, save): (Bool, Bool) = lock.withLock {
+            guard engine.forgetOwed == nil, generation == nil || generation == engine.generation else {
+                return (false, false)
             }
-            if engine.answers.count + answers.count > Self.engineCapacity { engine.answers.removeAll() }
-            for answer in answers {
-                let key = Self.linkKey(answer.nzbURL)
+            let current = keyed.filter { lookup == nil || pending[$0.0] == lookup }
+            guard !current.isEmpty else { return (false, false) }
+            let before = engine.answers
+            var unlinked = false
+            if engine.answers.count + current.count > Self.engineCapacity { engine.answers.removeAll() }
+            for (key, answer) in current {
+                pending[key] = nil
                 engine.stale.remove(key)
                 if let hash = answer.postHash.flatMap(Self.fullPostHash) { engine.posts[key] = hash }
-                // Kept even without a verdict: the engine judged the link and holds nothing standing for it.
-                let verdict: EngineVerdict? = answer.verdict.map {
+                if let post = answer.postHash.flatMap(Self.postKey), let old = state.links[key], old.post != post {
+                    state.links[key] = nil
+                    unlinked = true
+                }
+                // Even nil is an answer: the engine holds no current verdict.
+                let verdict = answer.verdict.map {
                     EngineVerdict(verdict: $0, at: answer.at, expires: answer.expires)
                 }
                 engine.answers.updateValue(verdict, forKey: key)
             }
             if engine.posts.count > Self.engineCapacity { engine.posts.removeAll() }
+            guard unlinked || before != engine.answers else { return (false, false) }
+            changes &+= 1
+            return (true, unlinked)
         }
-        guard current else { return }
-        let named = answers.compactMap { answer in
-            answer.postHash.flatMap(Self.postKey).map { (link: Self.linkKey(answer.nzbURL), post: $0) }
-        }
-        guard !named.isEmpty else { return }
-        mutate { state in
-            for (link, post) in named where state.links[link].map({ $0.post != post }) == true {
-                state.links[link] = nil
-            }
-        }
+        if save { scheduleSave() }
+        if changed { NotificationCenter.default.post(name: Self.didChange, object: nil) }
     }
 
-    /// A play attempt may have changed what the engine remembers for these links: drop their answers and ask
-    /// again.
-    func engineAnswersStale(nzbURLs: [String]) {
-        changeEngine { engine in
-            for key in nzbURLs.map(Self.linkKey) {
+    /// Invalidate an earlier lookup before telling lists to ask about a new play.
+    func engineAnswersStale(nzbURLs: [String], generation: Int? = nil) {
+        let keys = nzbURLs.map(Self.linkKey)
+        let changed = lock.withLock {
+            if let generation, engine.generation != generation || engine.forgetOwed != nil { return false }
+            var notify = false
+            for key in keys {
+                if pending.removeValue(forKey: key) != nil { notify = true }
+                if engine.stale.insert(key).inserted { notify = true }
                 engine.answers[key] = nil
-                engine.stale.insert(key)
             }
+            if notify { changes &+= 1 }
+            return notify
         }
+        if changed { NotificationCenter.default.post(name: Self.didChange, object: nil) }
     }
 
     /// Links to ask the engine about again, by link digest.
@@ -376,37 +406,41 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         return lock.withLock { keys.map { engine.posts[$0] } }
     }
 
-    private func dropEngineAnswers() {
-        changeEngine { engine in
+    /// A synchronous observer must never see a new generation with old marks.
+    /// Retire both under one lock. Defaults and notification observers run outside it.
+    private func retireAnswers(keepingPlayed: Bool, owed: String? = nil, generation: Int? = nil) {
+        let needsSave: Bool? = lock.withLock {
+            if let generation, generation != engine.generation { return nil }
+            let previous = state
+            if keepingPlayed {
+                state.releases = state.releases.filter { $0.value.verdict != .dead }
+                state = Self.pruned(state, now: Date().timeIntervalSince1970)
+            } else {
+                state = State()
+                engine.posts.removeAll()
+            }
+            if let owed { engine.forgetOwed = owed }
+            pending.removeAll()
             engine.answers.removeAll()
             engine.stale.removeAll()
             engine.generation &+= 1
+            engine.lifetime = Lifetime()
+            changes &+= 1
+            return state != previous
         }
+        guard let needsSave else { return }
+        if needsSave { scheduleSave() }
+        NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 
-    private func learnPost(nzbURLs: [String], postHash: String?) {
+    private func learnPost(nzbURLs: [String], postHash: String?, generation: Int? = nil) {
         guard let hash = postHash.flatMap(Self.fullPostHash) else { return }
         let keys = nzbURLs.map(Self.linkKey)
         lock.withLock {
+            if let generation, engine.generation != generation || engine.forgetOwed != nil { return }
             if engine.posts.count + keys.count > Self.engineCapacity { engine.posts.removeAll() }
             for key in keys { engine.posts[key] = hash }
         }
-    }
-
-    /// Engine answers are never saved, so a change only advances the revision and tells the lists.
-    private func changeEngine(_ change: (inout Engine) -> Void) {
-        let changed: Bool = lock.withLock {
-            var next = engine
-            change(&next)
-            let visible = next.answers != engine.answers || next.generation != engine.generation
-                || !next.stale.isSubset(of: engine.stale)
-            engine = next
-            guard visible else { return false }
-            changes &+= 1
-            return true
-        }
-        guard changed else { return }
-        NotificationCenter.default.post(name: Self.didChange, object: nil)   // on this thread; see `didChange`
     }
 
     /// Returns once every change made before the call is saved. It suspends instead of blocking a thread, so it
@@ -507,7 +541,8 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// not judged yet, never asked or asked again, does not count): another mirror may still play. A played mark
     /// this device made after the engine's newest dead verdict wins over it (the release played through TorBox).
     /// Without an engine verdict, this device's own newest mark decides.
-    private static func verdict(in state: State, engine: [String: EngineVerdict?], keys: [String], now: Date) -> Verdict? {
+    private static func verdict(in state: State, engine: [String: EngineVerdict?], keys: [String], now: Date,
+                                includesMissing: Bool) -> Verdict? {
         let seconds = now.timeIntervalSince1970
         var answered = 0
         var dead = 0
@@ -524,6 +559,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
             }
         }
         let own = state.releases.isEmpty ? nil : newestRecord(in: state, keys: keys, now: now)
+        if !includesMissing { return own?.verdict == .played ? .played : nil }
         if answered > 0, dead == answered {
             if let own, own.verdict == .played, own.at > newestDead { return .played }
             return .dead
@@ -547,8 +583,9 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         return now - record.at < lifetime
     }
 
-    private func mutate(_ change: (inout State) -> Void) {
+    private func mutate(generation: Int? = nil, _ change: (inout State) -> Void) {
         let changed: Bool = lock.withLock {
+            if let generation, engine.generation != generation || engine.forgetOwed != nil { return false }
             var next = state
             change(&next)
             next = Self.pruned(next, now: Date().timeIntervalSince1970)

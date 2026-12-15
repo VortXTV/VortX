@@ -73,6 +73,12 @@ internal class LastStreamStore(
         linkSavedAtMs: Long?,
     ) {
         source ?: return
+        // A server lease is deliberately process-local. Continuing this title needs a fresh
+        // authorised lookup. Never let subsequent progress rewrite a prior source for this title.
+        if (source.isMediaServer || playable.playbackLease is com.vortx.android.mediaserver.MediaServerPlayback) {
+            if (load()?.mediaId == mediaId) prefs.edit().remove(key()).apply()
+            return
+        }
         write(
             Record(
                 mediaId = mediaId,

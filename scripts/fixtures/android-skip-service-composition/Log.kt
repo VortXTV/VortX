@@ -1,6 +1,10 @@
 package android.util
 
-/** Synthetic no-op collaborator; no Android logging runtime is included. */
+/** Capture only the synthetic messages from the service under test. */
 object Log {
-    @JvmStatic fun i(tag: String, message: String): Int = 0
+    val messages = mutableListOf<String>()
+    @JvmStatic fun i(tag: String, message: String): Int {
+        messages += message
+        return 0
+    }
 }

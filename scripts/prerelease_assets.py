@@ -1,0 +1,244 @@
+"""Create-only asset attachment for an already published, explicitly opted-in beta.
+
+The approval job downloads exactly this module at its trusted workflow revision
+and verifies its digest. Never import code from a build or extract a whole ZIP.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import zipfile
+
+REPO = "VortXTV/VortX"
+MARKER = "<!-- vortx-distribution: incremental-beta -->"
+WORKFLOWS = {"apple": ".github/workflows/release-tvos.yml", "android": ".github/workflows/android-release.yml"}
+MAX_ARCHIVE = 5 * 1024**3
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def positive(value):
+    require(type(value) is int and 0 < value < 2**63, "invalid numeric identity")
+    return value
+
+
+def version(tag):
+    match = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.([1-9][0-9]*)", tag)
+    require(match and tuple(map(int, match.groups())) > (0, 5, 8, 2), "expected a future strict beta tag")
+    return ".".join(match.groups()[:3])
+
+
+def packages(tag, lane):
+    """Map only the original package names to their public names. No raw build receipts."""
+    base = version(tag)
+    require(lane in WORKFLOWS, "unsupported release platform")
+    if lane == "apple":
+        names = ["VortX-iOS-ci.ipa", "VortX-tvOS-ci.ipa", "VortX-tvOS-lite-ci.ipa", "VortX-macOS-ci.dmg"]
+        return {name: name.replace("-ci.", f"-{tag}-ci.") for name in names}
+    return {f"VortX-{base}-{suffix}": f"VortX-{base}-{suffix}" for suffix in
+            ("full-mpv-universal.apk", "play-media3-universal.apk", "play-media3.aab")}
+
+
+def metadata(lane):
+    return f"SHA256SUMS-{lane}.txt", f"VortX-{lane}-CI.json"
+
+
+def release_build(row):
+    # This is the first build indicator the installed Apple update checker reads.
+    markers = [line for line in (row.get("body") or "").splitlines() if "vortx-build:" in line.lower()]
+    match = len(markers) == 1 and re.fullmatch(r"<!-- vortx-build: ([1-9][0-9]*) -->", markers[0])
+    require(match and int(match[1]) > 306, "missing, ambiguous or ineligible public build marker")
+    return match[1]
+
+
+def validate_release(row, rid, tag, source):
+    version(tag)
+    require(positive(row["id"]) == positive(rid) and row["tag_name"] == tag and
+            re.fullmatch("[0-9a-f]{40}", source) and row["target_commitish"] == source and
+            row.get("draft") is False and row.get("prerelease") is True and row.get("immutable") is False and
+            isinstance(row.get("published_at"), str) and row["published_at"],
+            "expected the exact mutable, published prerelease and source SHA")
+    release_build(row)
+    body = row.get("body") or ""
+    require(body.splitlines().count(MARKER) == 1 and body.lower().count("vortx-distribution:") == 1 and
+            not re.search(r"vortx-(?:channel|platforms|ci-provenance-sha256):", body, re.I),
+            "expected the unique incremental beta marker and no channel overrides")
+    allowed = {name for lane in WORKFLOWS for name in (*packages(tag, lane).values(), *metadata(lane))}
+    names = [item["name"] for item in row["assets"]]
+    require(len(names) == len(set(names)) and set(names) <= allowed and
+            all(item["state"] == "uploaded" for item in row["assets"]),
+            "unexpected, duplicate or unfinished asset on prerelease")
+
+
+def validate_run(run, plan):
+    repo, head = run["repository"], run["head_repository"]
+    require(repo["full_name"] == head["full_name"] == REPO and positive(repo["id"]) == positive(head["id"]) and
+            run["id"] == plan["run"] and run["run_attempt"] == plan["attempt"] and
+            run["workflow_id"] == plan["workflow_id"] and run["path"] == WORKFLOWS[plan["lane"]] and
+            run["head_branch"] == plan["tag"] and run["head_sha"] == plan["source"] and
+            run["display_title"] == f"VortX prerelease {plan['release_id']}" and
+            run["event"] == "workflow_dispatch" and run["status"] == "completed" and run["conclusion"] == "success",
+            "expected the same successful, opted-in hosted workflow dispatch and attempt")
+
+
+def validate_plan(plan):
+    require(set(plan) == {"tag", "source", "release_id", "lane", "build", "run", "attempt", "workflow_id",
+                          "artifact", "archive_sha256", "archive_size", "files"}, "unexpected approval plan")
+    for key in ("release_id", "run", "attempt", "artifact", "workflow_id", "archive_size"):
+        positive(plan[key])
+    require(re.fullmatch(r"[1-9][0-9]*", plan["build"]) and int(plan["build"]) > 306 and
+            re.fullmatch("[0-9a-f]{40}", plan["source"]) and re.fullmatch("[0-9a-f]{64}", plan["archive_sha256"]) and
+            plan["archive_size"] <= MAX_ARCHIVE, "unsupported build or invalid source/archive")
+    require(set(plan["files"]) == set(packages(plan["tag"], plan["lane"])), "wrong verified package roster")
+    for record in plan["files"].values():
+        require(set(record) == {"size", "sha256"} and positive(record["size"]) <= 2 * 1024**3 and
+                re.fullmatch("[0-9a-f]{64}", record["sha256"]), "invalid verified package digest/size")
+
+
+def api(path):
+    return json.loads(subprocess.check_output(["gh", "api", "--method", "GET", "--", f"repos/{REPO}/{path}"]))
+
+
+def release(rid, tag, source):
+    version(tag)
+    obj = api(f"git/ref/tags/{tag}")["object"]
+    for _ in range(3):
+        if obj["type"] != "tag":
+            break
+        require(re.fullmatch("[0-9a-f]{40}", obj["sha"]), "invalid tag object")
+        obj = api("git/tags/" + obj["sha"])["object"]
+    require(obj["type"] == "commit" and obj["sha"] == source, "release tag moved or does not match source")
+    row = api(f"releases/{positive(rid)}")
+    validate_release(row, rid, tag, source)
+    return row
+
+
+def current(plan):
+    validate_run(api(f"actions/runs/{plan['run']}"), plan)
+    row = release(plan["release_id"], plan["tag"], plan["source"])
+    require(release_build(row) == plan["build"], "published build marker differs from accepted packages")
+    return row
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        result = hashlib.sha256()
+        while chunk := stream.read(1024**2):
+            result.update(chunk)
+        return result.hexdigest()
+
+
+def extract(plan, directory):
+    archive = directory / "handoff.zip"
+    # curl never forwards the authorization header to the redirected storage host.
+    subprocess.run(["curl", "-q", "--silent", "--show-error", "--fail", "--location", "--proto", "=https",
+                    "--proto-redir", "=https", "--max-time", "600", "--max-filesize", str(plan["archive_size"]),
+                    "--header", "@-", "--output", str(archive),
+                    f"https://api.github.com/repos/{REPO}/actions/artifacts/{plan['artifact']}/zip"],
+                   input=("Authorization: Bearer " + os.environ["GH_TOKEN"] + "\n").encode(), check=True)
+    require(archive.stat().st_size == plan["archive_size"] and digest(archive) == plan["archive_sha256"],
+            "approved CI handoff ZIP changed")
+    with zipfile.ZipFile(archive) as zipped:
+        for name, proof in plan["files"].items():
+            entries = [row for row in zipped.infolist() if row.filename == name]
+            require(len(entries) == 1 and entries[0].file_size == proof["size"] and
+                    stat.S_IFMT(entries[0].external_attr >> 16) in (0, stat.S_IFREG), "unexpected archive member")
+            with zipped.open(entries[0]) as source, (directory / name).open("xb") as target:
+                shutil.copyfileobj(source, target)
+
+
+def upload(rid, file):
+    # Stream the file with a known length. Never follow redirects with the release credential.
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", file.name), "invalid asset name")
+    url = f"https://uploads.github.com/repos/{REPO}/releases/{positive(rid)}/assets?name={file.name}"
+    token = os.environ["GH_TOKEN"]
+    require(token and not re.search(r"\s", token), "invalid upload credential")
+    code = subprocess.check_output([
+        "curl", "-q", "--silent", "--show-error", "--proto", "=https", "--max-time", "600",
+        "--request", "POST", "--upload-file", str(file), "--header", "Content-Type: application/octet-stream",
+        "--header", "@-", "--output", os.devnull, "--write-out", "%{http_code}", "--", url,
+    ], input=f"Authorization: Bearer {token}\n".encode(), env={"PATH": os.environ["PATH"]})
+    # A duplicate is accepted only if the next inventory and public readback match our original bytes.
+    require(code in (b"201", b"422"), f"asset upload failed for {file.name}")
+
+
+def readback(tag, file):
+    version(tag)
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", file.name), "invalid asset name")
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{file.name}"
+    expected = positive(file.stat().st_size)
+    size, hashed = 0, hashlib.sha256()
+    command = ["curl", "-q", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "4",
+               "--proto", "=https", "--proto-redir", "=https", "--max-time", "600",
+               "--max-filesize", str(expected), "--", url]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, env={"PATH": os.environ["PATH"]}) as download:
+        while chunk := download.stdout.read(1024**2):
+            size += len(chunk)
+            require(size <= expected, "public asset exceeds approved size")
+            hashed.update(chunk)
+        require(download.wait() == 0, f"public read failed for {file.name}")
+    require(size == expected and hashed.hexdigest() == digest(file), f"public bytes differ for {file.name}")
+
+
+def attach(plan, directory):
+    validate_plan(plan)
+    tag, lane = plan["tag"], plan["lane"]
+    roster = packages(tag, lane)
+    checksums, proof = metadata(lane)
+    files = {}
+    for name, published in sorted(roster.items()):
+        local = directory / name
+        require(local.is_file() and not local.is_symlink() and
+                {"size": local.stat().st_size, "sha256": digest(local)} == plan["files"][name],
+                f"unverified package {name}")
+        files[published] = directory / published
+        if local != files[published] and not files[published].exists():
+            os.link(local, files[published])
+        require(local.samefile(files[published]), "unexpected public package path")
+    files[checksums] = directory / checksums
+    files[checksums].write_text("".join(f"{plan['files'][key]['sha256']}  {roster[key]}\n" for key in sorted(roster)))
+    files[proof] = directory / proof
+    files[proof].write_text(json.dumps(plan, sort_keys=True, indent=2) + "\n")
+    expected = {name: (file.stat().st_size, "sha256:" + digest(file)) for name, file in files.items()}
+
+    def inventory():
+        row = current(plan)
+        validate_release(row, plan["release_id"], tag, plan["source"])
+        found = {item["name"]: (item["size"], item.get("digest")) for item in row["assets"]}
+        for name in expected.keys() & found.keys():
+            require(found[name] == expected[name], f"conflicting asset {name}, refusing replacement")
+        return found
+
+    # Check the complete set before the first upload, then recheck identity before each create.
+    found = inventory()
+    for name, file in files.items():
+        if name not in found:
+            upload(plan["release_id"], file)
+            found = inventory()
+            require(name in found, f"missing upload {name}, retry this attachment workflow")
+    for file in files.values():
+        readback(tag, file)
+    require(expected.keys() <= inventory().keys(), "asset removed during public verification")
+    print(f"Verified {len(files)} public {lane} assets for {tag} from hosted run {plan['run']}.")
+
+
+if __name__ == "__main__":
+    plan = json.loads(os.environ["VERIFIED_PLAN"])
+    validate_plan(plan)
+    require(os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_EVENT_NAME"] == "workflow_run" and
+            os.environ["GITHUB_REF"] == "refs/heads/main", "release writer requires the default branch")
+    validate_run(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["workflow_run"], plan)
+    current(plan)
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as work:
+        extract(plan, Path(work))
+        attach(plan, Path(work))

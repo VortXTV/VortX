@@ -38,7 +38,12 @@ const observationSources = xperienceInputs.observationInputs(readFileSync(xperie
 writeFileSync(source, template.replace('    /* PRODUCTION_UPLOAD */', observation + '\n' + verdict + '\n' + manager.slice(start, end + 6)
   + '\n' + readVerdict + '\n' + manager.slice(readStart, readEnd + 6)
   + '\n' + extractMethod('    private func openSyncDocument(')
-  + '\n' + extractMethod('    private static func decodeDecryptedSyncDocument(')));
+  + '\n' + extractMethod(manager.includes('    nonisolated private static func decodeDecryptedSyncDocument(')
+    ? '    nonisolated private static func decodeDecryptedSyncDocument(' : '    private static func decodeDecryptedSyncDocument(')));
+const json = readFileSync('app/SourcesShared/VortxResourceBridge.swift', 'utf8').match(/^indirect enum VortxJSON: [\s\S]*?^}/m);
+assert(json);
+const valueSource = join(directory, 'VortxJSON.swift');
+writeFileSync(valueSource, 'import Foundation\n' + json[0]);
 for (const native of [true, false]) {
   const binary = join(directory, native ? 'native-checks' : 'lite-checks');
   execFileSync('/usr/bin/nice', ['-n', '15', 'xcrun', 'swiftc', '-j', '1', '-num-threads', '1', '-whole-module-optimization', '-parse-as-library', '-swift-version', '6', '-strict-concurrency=complete',
@@ -47,7 +52,7 @@ for (const native of [true, false]) {
     'app/SourcesShared/SyncBackupUploadFailure.swift', 'app/SourcesShared/SyncDocumentRevisionPolicy.swift',
     'app/SourcesShared/VortXSyncCrypto.swift', 'app/SourcesShared/VortxNativeOwnerHistoryIngress.swift',
     'app/SourcesShared/OwnerHistoryExactJSON.swift', 'app/SourcesShared/VortxProfileOverlayWitness.swift',
-    source, '-o', binary], {stdio: 'inherit'});
+    valueSource, source, '-o', binary], {stdio: 'inherit'});
   execFileSync(binary, [], {stdio: 'inherit'});
 }
 console.log(`Retained actual upload-method fixture: ${resolve(directory)}`);

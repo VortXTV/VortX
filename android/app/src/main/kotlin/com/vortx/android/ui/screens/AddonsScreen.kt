@@ -61,6 +61,8 @@ import com.vortx.android.data.AddonAccountReadiness
 import com.vortx.android.engine.AddonHealth
 import com.vortx.android.engine.AddonHealthStore
 import com.vortx.android.model.InstalledAddon
+import com.vortx.android.party.WatchPartyToolbarIcon
+import com.vortx.android.party.WatchPartyRoom
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EmptyState
@@ -86,12 +88,21 @@ fun AddonsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onDiscover: () -> Unit = {},
-    onInstallByQr: () -> Unit = {},
+    onInstallByQr: (Any) -> Unit = {},
     onOpenAccount: (() -> Unit)? = null,
+    watchPartyRoom: WatchPartyRoom? = null,
 ) {
-    val state by viewModel.state.collectAsStateWithLifecycle()
+    val observed by viewModel.state.collectAsStateWithLifecycle()
+    val viewer = viewModel.viewer.collectAsStateWithLifecycle().value
+    val management by viewModel.routeManagement.collectAsStateWithLifecycle()
     val accountReadiness by viewModel.accountReadiness.collectAsStateWithLifecycle()
     val canManageAddons = accountReadiness == AddonAccountReadiness.Ready
+    val current = viewModel.retains(viewer)
+    val canEdit = canManageAddons && viewer?.canEdit == true && current
+    val state = if (observed is UiState.Success) {
+        management?.takeIf { current && it.viewerToken === viewer?.token }?.let { UiState.Success(it.addons) }
+            ?: UiState.Loading
+    } else observed
     val urlInput by viewModel.urlInput.collectAsStateWithLifecycle()
     val installing by viewModel.installing.collectAsStateWithLifecycle()
     val installMessage by viewModel.installMessage.collectAsStateWithLifecycle()
@@ -108,11 +119,12 @@ fun AddonsScreen(
     }
 
     // Change-URL sheet state (Apple `EditAddonURLView`): the add-on being edited, or null when closed.
-    var changeUrlAddon by remember { mutableStateOf<InstalledAddon?>(null) }
-    if (canManageAddons) changeUrlAddon?.let { addon ->
+    var changeUrlAddon by remember(viewer) { mutableStateOf<InstalledAddon?>(null) }
+    if (canEdit) changeUrlAddon?.let { addon ->
         ChangeAddonUrlDialog(
             addon = addon,
             viewModel = viewModel,
+            viewer = viewer,
             onDismiss = { changeUrlAddon = null },
         )
     }
@@ -120,13 +132,13 @@ fun AddonsScreen(
     // Update-if-installed confirm (SRC-8, Apple `AddonsView` confirmationDialog): pasting a URL that is
     // already installed pops this instead of silently re-installing, so an accidental re-paste is a
     // deliberate refresh, and the success line reads "Updated." rather than "Installed.".
-    if (canManageAddons && pendingUpdate != null) {
+    if (canEdit && pendingUpdate != null) {
         AlertDialog(
             onDismissRequest = viewModel::cancelUpdate,
             title = { Text(stringResource(R.string.addon_update_confirm_title), style = VortXTheme.type.cardTitle) },
             text = { Text(stringResource(R.string.addon_update_confirm_message), style = VortXTheme.type.body) },
             confirmButton = {
-                TextButton(onClick = viewModel::confirmUpdate) {
+                TextButton(onClick = { viewModel.confirmUpdate(viewer) }) {
                     Text(stringResource(R.string.addon_update_confirm_button), color = colors.accent)
                 }
             },
@@ -141,7 +153,7 @@ fun AddonsScreen(
 
     // Reorder mode (the Android twin of Apple's separate `AddonReorderView` screen, kept in-place as
     // a mode toggle): the normal management list swaps for a drag list of the same add-ons.
-    var reorderMode by remember { mutableStateOf(false) }
+    var reorderMode by remember(viewer) { mutableStateOf(false) }
     val installed = (state as? UiState.Success)?.data.orEmpty()
     LaunchedEffect(canManageAddons) {
         if (!canManageAddons) {
@@ -153,13 +165,17 @@ fun AddonsScreen(
 
     Column(modifier = modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text(if (reorderMode) "Reorder Add-ons" else "Add-ons", style = VortXTheme.type.screenTitle) },
+            title = {
+                Text(if (reorderMode) "Reorder Add-ons" else "Add-ons", style = VortXTheme.type.screenTitle,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            },
             navigationIcon = {
                 IconButton(onClick = { if (reorderMode) reorderMode = false else onBack() }) {
                     Icon(VortXIcons.back, contentDescription = "Back")
                 }
             },
             actions = {
+                WatchPartyToolbarIcon(watchPartyRoom)
                 // Reorder needs at least two add-ons to mean anything (same practical gate as
                 // Apple's Reorder entry point). Each drop applies immediately, so "Done" just exits.
                 if (canManageAddons && installed.size > 1) {
@@ -169,10 +185,10 @@ fun AddonsScreen(
                 }
             },
         )
-        if (canManageAddons && reorderMode) {
+        if (canManageAddons && current && reorderMode) {
             AddonReorderList(
                 addons = installed,
-                onApply = viewModel::applyOrder,
+                onApply = { viewModel.applyOrder(it, viewer) },
                 modifier = Modifier.fillMaxSize(),
             )
             return@Column
@@ -203,7 +219,10 @@ fun AddonsScreen(
                 item { CommunityJsProviderCard() }
                 return@LazyColumn
             }
-            item {
+            if (current && !canEdit) item {
+                Text(stringResource(R.string.addon_shared_profile), style = VortXTheme.type.body)
+            }
+            if (canEdit) item {
                 Text(
                     text = "Add-ons provide catalogs and sources: direct HTTPS links play instantly, " +
                         "while a debrid add-on unlocks cached torrents through your own debrid account " +
@@ -211,7 +230,7 @@ fun AddonsScreen(
                     style = VortXTheme.type.body.copy(color = colors.textSecondary),
                 )
             }
-            item {
+            if (canEdit) item {
                 SurfaceCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.padding(VortXTheme.spacing.md),
@@ -220,7 +239,7 @@ fun AddonsScreen(
                         Text("Install an add-on", style = VortXTheme.type.cardTitle)
                         OutlinedTextField(
                             value = urlInput,
-                            onValueChange = viewModel::onUrlChange,
+                            onValueChange = { viewModel.onUrlChange(it, viewer) },
                             placeholder = { Text("https://…/manifest.json", style = VortXTheme.type.body) },
                             singleLine = true,
                             colors = OutlinedTextFieldDefaults.colors(
@@ -235,16 +254,17 @@ fun AddonsScreen(
                                 label = if (installing) "Installing…" else "Install",
                                 selected = true,
                                 enabled = !installing && urlInput.isNotBlank(),
-                                onClick = viewModel::install,
+                                onClick = { viewModel.install(viewer) },
                             )
                             // Install by QR: pair a phone once, then paste as many add-on URLs there as you
                             // like and install each here. Handy without a keyboard, offered on every platform
                             // (Apple `AddonsView` "Install by QR").
-                            Chip(
+                            val qrToken = viewer?.token
+                            if (qrToken != null) Chip(
                                 label = "Install by QR",
                                 selected = false,
                                 leadingIcon = VortXIcons.qrCode,
-                                onClick = onInstallByQr,
+                                onClick = { if (viewModel.retains(viewer)) onInstallByQr(qrToken) },
                             )
                         }
                         installMessage?.let { (message, failed) ->
@@ -292,20 +312,23 @@ fun AddonsScreen(
                 is UiState.Error -> item { ErrorState(s.message, onRetry = { viewModel.load() }) }
                 is UiState.Success -> {
                     if (s.data.isEmpty()) {
-                        item { EmptyState("No add-ons yet. Paste a manifest URL above to install one.") }
+                        item { EmptyState(if (canEdit) "No add-ons yet. Paste a manifest URL above to install one."
+                            else stringResource(R.string.addon_health_empty)) }
                     } else {
                         items(s.data, key = { it.transportUrl }) { addon ->
                             AddonRow(
                                 addon = addon,
                                 health = health[AddonHealthStore.normalizeUrl(addon.transportUrl)] ?: AddonHealth.Unknown,
-                                onToggle = { viewModel.toggleAddon(addon) },
-                                onRemove = { viewModel.remove(addon) },
-                                onConfigure = { addon.configureUrl?.let { openInBrowser(context, it) } },
-                                onChangeUrl = { changeUrlAddon = addon },
+                                canEdit = canEdit,
+                                onToggle = { viewModel.toggleAddon(addon, viewer) },
+                                onRemove = { viewModel.remove(addon, viewer) },
+                                onConfigure = { if (viewModel.retains(viewer)) addon.configureUrl?.let { openInBrowser(context, it) } },
+                                onChangeUrl = { if (viewModel.retains(viewer)) changeUrlAddon = addon },
                                 visibilityBusy = loadingManagement || changingVisibility != null,
                                 visibilityChanging = changingVisibility == addon.transportUrl,
                                 visibilityMessage = visibilityMessages[addon.transportUrl],
                             )
+                            if (canManageAddons) AddonUsenetRouteAction(viewModel, addon, tv = false)
                         }
                     }
                 }
@@ -319,6 +342,7 @@ fun AddonsScreen(
 private fun AddonRow(
     addon: InstalledAddon,
     health: AddonHealth,
+    canEdit: Boolean,
     onToggle: () -> Unit,
     onRemove: () -> Unit,
     onConfigure: () -> Unit,
@@ -379,7 +403,7 @@ private fun AddonRow(
             // Change-URL / eye / Remove trio is gated on !isProtected (protected defaults are not editable),
             // except that a protected add-on switched off elsewhere always keeps its eye to come back on.
             FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                if (addon.isConfigurable) {
+                if (canEdit && addon.isConfigurable) {
                     Chip(
                         label = "Configure",
                         selected = false,
@@ -387,7 +411,7 @@ private fun AddonRow(
                         onClick = onConfigure,
                     )
                 }
-                if (!addon.isProtected) {
+                if (canEdit && !addon.isProtected && !addon.isOfficial) {
                     Chip(
                         label = "Change URL",
                         selected = false,
@@ -407,7 +431,7 @@ private fun AddonRow(
                         )
                     }
                 }
-                if (!addon.isProtected) {
+                if (canEdit && !addon.isProtected) {
                     IconButton(onClick = onRemove) {
                         Icon(VortXIcons.delete, contentDescription = "Remove ${addon.name}", tint = colors.danger)
                     }
@@ -439,6 +463,7 @@ private fun openInBrowser(context: android.content.Context, url: String) {
 private fun ChangeAddonUrlDialog(
     addon: InstalledAddon,
     viewModel: AddonsViewModel,
+    viewer: com.vortx.android.data.AddonViewer?,
     onDismiss: () -> Unit,
 ) {
     val colors = VortXTheme.colors
@@ -487,7 +512,7 @@ private fun ChangeAddonUrlDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { viewModel.changeAddonUrl(addon, url) },
+                onClick = { viewModel.changeAddonUrl(addon, url, viewer) },
                 enabled = !changing && url.isNotBlank(),
             ) {
                 Text(if (changing) "Updating…" else if (url.trim() == addon.transportUrl) "Refresh manifest" else "Update URL", color = colors.accent)

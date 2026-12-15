@@ -132,7 +132,7 @@ enum Theme {
         // label 13, eyebrow 11). The live textScale still multiplies whichever base applies, so the
         // App Text Size setting scales everything exactly as before.
         private static func scaled(_ size: CGFloat) -> CGFloat {
-            (size * CGFloat(ThemeManager.shared.textScale)).rounded()
+            (size * CGFloat(ThemeManager.shared.effectiveTextScale)).rounded()
         }
         #if os(tvOS)
         static var hero: Font        { .system(size: scaled(64), weight: .heavy, design: .serif) }
@@ -231,13 +231,16 @@ private struct CardFocusContent: View {
 
 /// Primary action (play / resume): ember fill, brighten + scale on focus.
 struct PrimaryActionStyle: ButtonStyle {
+    var font: Font? = nil
+
     func makeBody(configuration: Configuration) -> some View {
-        PrimaryActionContent(configuration: configuration)
+        PrimaryActionContent(configuration: configuration, font: font)
     }
 }
 
 private struct PrimaryActionContent: View {
     let configuration: ButtonStyleConfiguration
+    let font: Font?
     @Environment(\.isFocused) private var focused
     @ReducedMotion private var reduceMotion
     @EnvironmentObject private var theme: ThemeManager   // observe so a theme change repaints this style
@@ -257,7 +260,7 @@ private struct PrimaryActionContent: View {
         let ownsShadow = VortXGlassGate.ownsShadow(
             VortXGlassGate.effective(device: deviceTier, role: .primaryAction, hugsTightly: false))
         let label = configuration.label
-            .font(Theme.Typography.label)
+            .font(font ?? Theme.Typography.label)
             .foregroundStyle(Theme.Palette.onAccent)
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.md)
@@ -604,7 +607,7 @@ struct GlassFocusOutline: View {
         let width: CGFloat = increaseContrast ? 3 : 2
         let reach = Self.gap + width
         RoundedRectangle(cornerRadius: cornerRadius + reach, style: .continuous)
-            .strokeBorder(Theme.Palette.accentBright, lineWidth: width)
+            .strokeBorder(ThemeManager.shared.focusRing, lineWidth: width)
             .padding(-reach)
             .allowsHitTesting(false)
             .accessibilityHidden(true)

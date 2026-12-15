@@ -95,3 +95,6 @@ swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/Tests/DownloadResumeLaunchContractTests.swift -o "$build_dir/download-resume-launch"
 "$build_dir/download-resume-launch"
 bash scripts/test-mpv-seek-settlement.sh
+# Links that open VortX: the Apple parser, the iPhone, iPad and Mac admission and the twins' source checks.
+bash scripts/test-vortx-link.sh
+python3 scripts/tests/test_vortx_link_twins.py

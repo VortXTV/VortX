@@ -12,9 +12,9 @@
 
 import Foundation
 
-private var failures = 0
+@MainActor private var failures = 0
 
-private func expect(_ condition: Bool, _ message: String) {
+@MainActor private func expect(_ condition: Bool, _ message: String) {
     if condition {
         print("PASS  \(message)")
     } else {

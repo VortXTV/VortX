@@ -118,8 +118,7 @@ internal object ProfileDiscoveryPreferencesStore {
 
     fun capture(prefs: SharedPreferences): ProfileDiscoveryPreferences = ProfileDiscoveryPreferences(
         hiddenCatalogs = prefs.getStringSet(HIDDEN_CATALOGS_KEY, emptySet()).orEmpty().sorted(),
-        catalogOrder = prefs.getString(CATALOG_ORDER_KEY, "")
-            .orEmpty().split(',').filter(String::isNotBlank),
+        catalogOrder = catalogOrder(prefs),
         hiddenHubCategories = prefs.getStringSet(DISCOVER_HIDDEN_CATEGORIES_KEY, emptySet()).orEmpty().sorted(),
         regionOverrideCaptured = true,
         regionOverride = regionOverride(prefs),
@@ -151,7 +150,7 @@ internal object ProfileDiscoveryPreferencesStore {
             if (pair.first != null) e.putString(key, pair.first) else if (resetUnset) e.putString(key, pair.second)
         }
         applyStringSet(e, HIDDEN_CATALOGS_KEY, snapshot?.hiddenCatalogs, resetUnset)
-        applyCsv(e, CATALOG_ORDER_KEY, snapshot?.catalogOrder, resetUnset)
+        applyCatalogOrder(e, snapshot?.catalogOrder, resetUnset)
         applyStringSet(e, DISCOVER_HIDDEN_CATEGORIES_KEY, snapshot?.hiddenHubCategories, resetUnset)
         applyNullableString(e, DISCOVER_REGION_PREFERENCE_KEY, snapshot?.regionOverrideCaptured == true || snapshot?.regionOverride != null, snapshot?.regionOverride, resetUnset) { it.uppercase(Locale.ROOT) }
         val filtersPresent = snapshot?.filtersCaptured == true || snapshot?.filtersData != null
@@ -173,8 +172,28 @@ internal object ProfileDiscoveryPreferencesStore {
         e.apply()
     }
 
+    /**
+     * The active viewer's saved catalog order. It is stored as a JSON array because a catalog key names
+     * the add-on's transport URL, and configured add-on URLs can hold commas. Earlier builds wrote a comma
+     * list, which is still read; it can only have held keys without commas.
+     */
+    fun catalogOrder(prefs: SharedPreferences): List<String> {
+        val raw = prefs.getString(CATALOG_ORDER_KEY, null)?.trim().orEmpty()
+        if (raw.isEmpty()) return emptyList()
+        if (raw.startsWith("[")) {
+            val array = runCatching { org.json.JSONArray(raw) }.getOrNull() ?: return emptyList()
+            return (0 until array.length()).mapNotNull { array.opt(it) as? String }.filter(String::isNotBlank)
+        }
+        return raw.split(',').filter(String::isNotBlank)
+    }
+
+    fun encodeCatalogOrder(keys: List<String>): String = org.json.JSONArray(keys).toString()
+
     private fun applyStringSet(e: SharedPreferences.Editor, key: String, value: List<String>?, reset: Boolean) {
         if (value != null) e.putStringSet(key, value.toSet()) else if (reset) e.remove(key)
+    }
+    private fun applyCatalogOrder(e: SharedPreferences.Editor, value: List<String>?, reset: Boolean) {
+        if (value != null) e.putString(CATALOG_ORDER_KEY, encodeCatalogOrder(value)) else if (reset) e.remove(CATALOG_ORDER_KEY)
     }
     private fun applyCsv(e: SharedPreferences.Editor, key: String, value: List<String>?, reset: Boolean) {
         if (value != null) e.putString(key, value.joinToString(",")) else if (reset) e.remove(key)

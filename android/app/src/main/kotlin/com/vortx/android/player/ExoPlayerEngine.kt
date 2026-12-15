@@ -35,6 +35,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import com.vortx.android.player.audio.AudioRoute
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -45,6 +47,10 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
+import com.vortx.android.player.warm.PreparedTransportFallback
+import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.mediaserver.MediaServerPlayback
+import com.vortx.android.mediaserver.serverAccessEnded
 import com.vortx.android.model.Playable
 import com.vortx.android.communityjs.CommunityJsMedia3DataSourceFactory
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
@@ -57,6 +63,7 @@ import com.vortx.android.player.subtitles.Media3ReferenceWait
 import com.vortx.android.player.subtitles.SubtitleCuePresentation
 import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleReferencePresentationCore
+import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import com.vortx.android.player.subtitles.SubtitleTimingState
 import com.vortx.android.player.subtitles.TimedCue
 import com.vortx.android.player.subtitles.SubtitleReferencePresentation
@@ -84,6 +91,21 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+// DefaultMediaSourceFactory discovers the DASH module on the classpath. Keep every ordinary
+// factory on its previous formats. Only the dedicated reference test can build a DASH source.
+@UnstableApi
+internal fun isOrdinaryDash(url: String): Boolean =
+    androidx.media3.common.util.Util.inferContentTypeForUriAndMimeType(Uri.parse(url), null) == C.CONTENT_TYPE_DASH
+
+/** Media3 has no unambiguous hearing-impaired audio flag. Enhanced dialogue is a different role. */
+internal fun media3TrackDisposition(type: Int, roles: Int, selection: Int) = TrackDisposition(
+    described = type == C.TRACK_TYPE_AUDIO && (roles and C.ROLE_FLAG_DESCRIBES_VIDEO) != 0,
+    sdh = type == C.TRACK_TYPE_TEXT && (roles and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND) != 0 &&
+        roles and (C.ROLE_FLAG_TRANSCRIBES_DIALOG or C.ROLE_FLAG_CAPTION) != 0,
+    commentary = (roles and C.ROLE_FLAG_COMMENTARY) != 0,
+    containerDefault = (selection and C.SELECTION_FLAG_DEFAULT) != 0,
+)
+
 /// The Media3/ExoPlayer [PlayerEngine]: the DV/Atmos-preferred engine AND the runtime fallback when
 /// libmpv is unavailable. This is the same ExoPlayer setup the original [PlayerScreen] carried (one
 /// [ExoPlayer] built with [DefaultRenderersFactory], rendered through a [PlayerView] as a SurfaceView),
@@ -98,10 +120,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
 
     private val appContext = context.applicationContext
 
-    // Built once, survives the engine's lifetime. DefaultRenderersFactory carries the built-in DV codec
-    // fallback; we keep it (and the default track selector + per-load MediaSource wiring) untouched. When
-    // the buffer-tuning flag is on we additionally hand ExoPlayer a RAM-sized LoadControl and a seeded
-    // bandwidth meter (see [buildPlayer]); when off, this is the original stock player.
+    // The optional limiter belongs to this engine and its original owner, never to the device volume.
+    @Volatile private var originalPlaybackOwner: PlaybackOwnerToken? = null
+    private val gain = PlaybackGain { originalPlaybackOwner?.isActive == true }
     private val player: ExoPlayer = buildPlayer(appContext)
 
     /**
@@ -110,10 +131,10 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
      *   - [VortxExoLoadControl]: a deeper, RAM-tier-sized buffer so a 4K VBR peak is not starved.
      *   - A [DefaultBandwidthMeter] seeded with a high initial estimate so the very first chunk of a fast
      *     stream is not throttled by a cold, pessimistic default estimate.
-     * With the flag off, neither is set and this is the stock player (the pre-tuning behavior).
+     * With the flag off, neither is set and the stock buffer policy applies.
      */
     private fun buildPlayer(context: Context): ExoPlayer {
-        val builder = ExoPlayer.Builder(context, DefaultRenderersFactory(context))
+        val builder = ExoPlayer.Builder(context, Media3PlaybackGain(context, gain))
         if (BufferTuningSetting.isEnabled(context)) {
             // Adaptive plan = merged RAM tier + viewer buffer intent + freshest link sweep. At the default
             // BALANCED intent with no sweep it reproduces the merged RAM-tier LoadControl exactly.
@@ -135,12 +156,17 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     private class PendingSidecar(val formatId: String, val original: PlayerSubtitleSelection)
     private var pendingSidecar: PendingSidecar? = null
     private var subtitleReleased = false
-    @Volatile private var originalPlaybackOwner: PlaybackOwnerToken? = null
 
     private var embeddedReference: Media3EmbeddedReferenceCapture? = null
-    private var embeddedReferenceLoad: Any? = null
+    @Volatile private var embeddedReferenceLoad: Any? = null
+    /// The binge final transport of the current load: the playable whose captured final URL Media3 opened, and
+    /// the one-shot reopen of its add-on link ([PreparedTransportFallback]).
+    private var transportOrigin: Playable? = null
+    private val transportFallback = PreparedTransportFallback<Any>()
     private val alignmentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var alignmentJob: Job? = null
+    private var serverWatch: Job? = null
+    private var serverInterrupted = false
     // The app-drawn overlay: add-on, community and own files, in every format the add-on parser reads. It is
     // drawn over the current load with no media item re-issued, with or without an embedded reference.
     private class OwnedSubtitle(
@@ -202,9 +228,13 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     }
     override val state: StateFlow<PlayerState> = _state.asStateFlow()
     override val audioOutputModeAvailable: Boolean = false
+    override fun volumeBoost(): PlaybackOverride? = gain.offer()
+    override fun toggleVolumeBoost(shown: PlaybackOverride): Boolean = gain.toggle(shown)
+    override fun invalidateVolumeBoost() = gain.invalidate()
 
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (serverInterrupted) return
             _state.value = _state.value.withPlaybackStatus(
                 buffering = playbackState == Player.STATE_BUFFERING,
                 ended = playbackState == Player.STATE_ENDED,
@@ -220,11 +250,24 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             // outgoing callback's selection flags after an inner callback selected the exact file.
             publish(tracks = player.currentTracks)
         }
-        override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) = publish()
+        override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+            placeCaptions()
+            publish()
+        }
 
         // Surface an unrecoverable decode/network error so the chrome can fall back to the ranked source
         // list instead of leaving a dead black frame (error-to-sources fallback).
         override fun onPlayerError(error: PlaybackException) {
+            // The prepared final URL did not open: reopen the add-on link once, before any error is shown, and
+            // only while nothing of this load has played.
+            val origin = transportOrigin
+            val failedLoad = embeddedReferenceLoad
+            if (origin != null && failedLoad != null && transportFallback.takeFallback(failedLoad,
+                    _state.value.startupEvidence != PlaybackStartupEvidence.AWAITING)) {
+                DiagnosticsLog.log("binge", "final transport open failed; reopening the add-on link")
+                load(origin.copy(transportUrl = null))
+                return
+            }
             retireOwnedSubtitle()
             embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null
             metadataInputs.fail()
@@ -282,6 +325,17 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             metadataInputs.disableVideo(exoMetadataEventContext(eventTime))
             publish()
         }
+        override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
+            if (!acceptsStartupEvent(eventTime)) return
+            metadataInputs.output(exoMetadataEventContext(eventTime), eventTime.realtimeMs,
+                AudioRoute.reportedMediaDevice(appContext)?.first, audioTrackConfig)
+        }
+        override fun onAudioTrackReleased(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
+            metadataInputs.clearOutput(exoMetadataEventContext(eventTime), audioTrackConfig)
+        }
+        override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
+            metadataInputs.clearOutput(exoMetadataEventContext(eventTime))
+        }
         override fun onAudioDisabled(eventTime: AnalyticsListener.EventTime, decoderCounters: DecoderCounters) {
             metadataInputs.observeCurrent(exoMetadataCurrentContext(eventTime))
             metadataInputs.disableAudio(exoMetadataEventContext(eventTime))
@@ -314,7 +368,10 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
-            if (player.isPlaying) publish()
+            // Profile access can expire without a catalogue change, even on a paused, buffered file.
+            val server = lastPlayable?.playbackLease as? MediaServerPlayback
+            if (server != null && !server.active()) interruptServerPlayback(server)
+            else if (player.isPlaying) publish()
             mainHandler.postDelayed(this, POSITION_POLL_MS)
         }
     }
@@ -333,12 +390,12 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         ended: Boolean = _state.value.hasEnded,
         tracks: Tracks? = null,
     ) {
-        if (metadataInputs.isReleased) return
+        if (metadataInputs.isReleased || serverInterrupted) return
         val current = _state.value
         val (audio, subs) = if (tracks != null) mapTracks(tracks) else current.audioTracks to current.subtitleTracks
         _state.value = current.copy(
             positionMs = player.currentPosition.coerceAtLeast(0L),
-            durationMs = player.duration.let { if (it == C.TIME_UNSET) 0L else it },
+            durationMs = current.observedDurationMs(player.duration),
             bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L),
             isPaused = !player.playWhenReady,
             isBuffering = buffering,
@@ -349,14 +406,177 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         )
     }
 
-    private fun activeMetadata(): PlaybackMetadata {
+    private data class ServerRead(val load: Any?, val tracks: Tracks, val overlay: Any?) {
+        override fun toString() = "ServerRead(<private>)"
+    }
+
+    /** A file URL alone cannot authorize a saved caption. Match the admitted load on the player looper. */
+    internal fun downloadLoad(playable: Playable): Any? {
+        val admission = playable.downloadedPlaybackAdmission ?: return null
+        if (subtitleReleased || !admission.ownerToken.isActive || admission.ownerToken !== originalPlaybackOwner ||
+            Looper.myLooper() !== player.applicationLooper || player.isPlayingAd ||
+            lastPlayable?.downloadedPlaybackAdmission !== admission || lastPlayable?.url != playable.url) return null
+        val item = player.currentMediaItem?.localConfiguration ?: return null
+        return embeddedReferenceLoad?.takeIf { it === item.tag && item.uri.toString() == playable.url }
+    }
+
+    internal fun retainsDownloadLoad(load: Any) = embeddedReferenceLoad === load
+
+    /** Capture on the player looper. Workers compare only the one-way load identity. */
+    internal fun captureServerLoad(lease: com.vortx.android.mediaserver.MediaServerPlayback): (() -> Boolean)? {
+        if (!holdsServerFile(lease)) return null
+        val load = embeddedReferenceLoad ?: return null
+        return { embeddedReferenceLoad === load }
+    }
+
+    /** A sidecar can remount the same reader or replace a same-language track without changing its title. */
+    internal fun serverReadKey(lease: com.vortx.android.mediaserver.MediaServerPlayback): Any? =
+        if (holdsServerFile(lease)) ServerRead(embeddedReferenceLoad, player.currentTracks, ownedSubtitle) else null
+
+    /** Match actual decoder inputs and selected groups. A native selector is never a server track ID. */
+    internal fun jellyfinTextEvidence(lease: MediaServerPlayback, state: PlayerState): JellyfinTextEvidence? {
+        val key = serverReadKey(lease) ?: return null
+        if (state.startupEvidence != PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME &&
+            state.startupEvidence != PlaybackStartupEvidence.SAME_MEDIA_REMOUNT) return null
+        val (video, audio) = activeInputFormats()
+        if (video == null || audio == null || state.metadata != activeMetadata() || !state.matchesDecodedAudio()) return null
+        val audioTrack = state.audioTracks.singleOrNull()?.takeIf { it.selected } ?: return null
+        if (matchingAudioTrackId(audio) != audioTrack.id) return null
+        fun handles(type: Int, input: Format): Boolean {
+            val group = player.currentTracks.groups.singleOrNull { it.type == type } ?: return false
+            if (group.length != 1 || !group.isTrackSelected(0) || group.getTrackSupport(0) != C.FORMAT_HANDLED) return false
+            val selected = group.getTrackFormat(0)
+            return input == selected || !input.id.isNullOrBlank() && input.id == selected.id &&
+                input.sampleMimeType == selected.sampleMimeType && input.width == selected.width &&
+                input.height == selected.height && input.channelCount == selected.channelCount
+        }
+        if (!handles(C.TRACK_TYPE_VIDEO, video) || !handles(C.TRACK_TYPE_AUDIO, audio)) return null
+        val videoCodec = when (video.sampleMimeType) {
+            "video/avc" -> "h264"
+            "video/hevc" -> "hevc"
+            "video/av01" -> "av1"
+            "video/x-vnd.on2.vp9" -> "vp9"
+            else -> return null
+        }
+        val audioCodec = when (audio.sampleMimeType) {
+            "audio/mp4a-latm" -> "aac"
+            "audio/ac3" -> "ac3"
+            "audio/eac3" -> "eac3"
+            "audio/opus" -> "opus"
+            "audio/flac" -> "flac"
+            "audio/mpeg" -> "mp3"
+            else -> return null
+        }
+        val output = com.vortx.android.mediaserver.JellyfinOutput(state.durationMs, videoCodec,
+            video.width, video.height, audioCodec, audio.channelCount)
+        return JellyfinTextEvidence(key, output, captureSubtitleSelection() ?: return null)
+            .takeIf { serverReadKey(lease) == key }
+    }
+
+    /** Media3 only. The active item must still be the exact reader installed for this load. */
+    private fun holdsServerFile(lease: com.vortx.android.mediaserver.MediaServerPlayback): Boolean {
+        if (subtitleReleased || originalPlaybackOwner?.isActive != true || metadataInputs.isReleased ||
+            Looper.myLooper() !== player.applicationLooper || player.isPlayingAd) return false
+        val item = player.currentMediaItem?.localConfiguration ?: return false
+        val loaded = lastPlayable ?: return false
+        return item.tag != null && item.tag === embeddedReferenceLoad && item.uri.toString() == lease.handle &&
+            serverMountMatches(lease, loaded.playbackLease, loaded.url)
+    }
+
+    /** Only the selected selectors of this load count, never the first stream of a particular language. */
+    internal fun serverFileInfo(
+        lease: com.vortx.android.mediaserver.MediaServerPlayback, state: PlayerState, output: SoundPanelFacts,
+        display: android.view.Display?,
+    ): List<Pair<String, String>> {
+        if (!holdsServerFile(lease)) return emptyList()
+        val load = embeddedReferenceLoad
+        val tracks = player.currentTracks
+        if (tracks.groups.size > 4096 || tracks.groups.any { it.length > 1000 }) return emptyList()
+        val (audio, text) = mapTracks(tracks)
+        if (audio != state.audioTracks || text != state.subtitleTracks || activeMetadata() != state.metadata) return emptyList()
+        val attached = normalizedExternalSubtitles(lastPlayable ?: return emptyList())
+        val decodedVideo = activeInputFormats().first
+        var video: ServerSupport? = null
+        var voice: ServerTrack? = null
+        var caption: ServerTrack? = null
+        tracks.groups.forEachIndexed { groupIndex, group ->
+            for (index in 0 until group.length) {
+                if (!group.isTrackSelected(index)) continue
+                val support = when (group.getTrackSupport(index)) {
+                    C.FORMAT_HANDLED -> ServerSupport.HANDLED
+                    C.FORMAT_EXCEEDS_CAPABILITIES -> ServerSupport.EXCEEDS
+                    C.FORMAT_UNSUPPORTED_DRM -> ServerSupport.PROTECTED
+                    C.FORMAT_UNSUPPORTED_TYPE, C.FORMAT_UNSUPPORTED_SUBTYPE -> ServerSupport.UNSUPPORTED
+                    else -> ServerSupport.UNKNOWN
+                }
+                val selector = encodeTrackId(groupIndex, index)
+                when (group.type) {
+                    C.TRACK_TYPE_VIDEO -> {
+                        val selected = group.getTrackFormat(index)
+                        val matches = decodedVideo == selected || decodedVideo != null &&
+                            !selected.id.isNullOrBlank() && selected.id == decodedVideo.id &&
+                            selected.sampleMimeType == decodedVideo.sampleMimeType && selected.width == decodedVideo.width &&
+                            selected.height == decodedVideo.height
+                        video = if (video != null || support == ServerSupport.HANDLED && !matches)
+                            ServerSupport.UNKNOWN else support
+                    }
+                    C.TRACK_TYPE_AUDIO -> {
+                        if (voice != null) return emptyList()
+                        voice = ServerTrack(selector, support)
+                    }
+                    C.TRACK_TYPE_TEXT -> {
+                        if (caption != null) return emptyList()
+                        val format = group.getTrackFormat(index)
+                        val sidecar = when {
+                            attached.isEmpty() -> false
+                            format.id == null -> null
+                            attached.count { sidecarIdentities.existingId(it.url) == format.id } == 1 -> true
+                            else -> null
+                        }
+                        caption = ServerTrack(selector, support, serverCaptionType(format.sampleMimeType), sidecar)
+                    }
+                }
+            }
+        }
+        val overlay = ownedSubtitle
+        if (overlay != null && !ownsSubtitle(overlay)) return emptyList()
+        val rows = serverPlaybackAssessment(state, ServerFormats(video ?: ServerSupport.UNKNOWN, voice, caption,
+            overlay != null), output, serverDisplaySupport(display, state.metadata.dynamicRange), lease.editionHandle != null)
+        return if (holdsServerFile(lease) && load === embeddedReferenceLoad && player.currentTracks == tracks &&
+            overlay === ownedSubtitle && (overlay == null || ownsSubtitle(overlay))) rows else emptyList()
+    }
+
+    private fun activeInputFormats(): Pair<Format?, Format?> {
+        if (metadataInputs.isReleased) return null to null
         val timeline = player.currentTimeline
         val periodIndex = player.currentPeriodIndex
-        if (player.isPlayingAd || periodIndex !in 0 until timeline.periodCount) return PlaybackMetadata()
+        if (player.isPlayingAd || periodIndex !in 0 until timeline.periodCount) return null to null
         val period = timeline.getPeriod(periodIndex, Timeline.Period(), true)
-        if (period.windowIndex !in 0 until timeline.windowCount) return PlaybackMetadata()
+        if (period.windowIndex !in 0 until timeline.windowCount) return null to null
         val tag = timeline.getWindow(period.windowIndex, Timeline.Window()).mediaItem.localConfiguration?.tag
-        val (video, audio) = metadataInputs.snapshot(tag, period.uid)
+        return metadataInputs.snapshot(tag, period.uid)
+    }
+
+    // Decoder input and track selection arrive independently. Match the decoder to one selected
+    // group entry, never by title, language or index alone. Duplicate identities are inconclusive.
+    private fun matchingAudioTrackId(input: Format): Int? {
+        var selector: Int? = null
+        player.currentTracks.groups.forEachIndexed { groupIndex, group ->
+            if (group.type != C.TRACK_TYPE_AUDIO) return@forEachIndexed
+            for (trackIndex in 0 until group.length) {
+                val candidate = group.getTrackFormat(trackIndex)
+                val sameId = !input.id.isNullOrBlank() && input.id == candidate.id &&
+                    input.sampleMimeType == candidate.sampleMimeType
+                if (!sameId && candidate != input) continue
+                if (selector != null || !group.isTrackSelected(trackIndex)) return null
+                selector = encodeTrackId(groupIndex, trackIndex)
+            }
+        }
+        return selector
+    }
+
+    private fun activeMetadata(): PlaybackMetadata {
+        val (video, audio) = activeInputFormats()
         val range = when {
             video?.sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_DOLBY_VISION ->
                 PlaybackDynamicRange.DOLBY_VISION
@@ -367,7 +587,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         }
         return PlaybackMetadata(video?.width ?: 0, video?.height ?: 0, range,
             audioSelected = audio != null, audioLanguage = audio?.language,
-            audioCodec = audio?.sampleMimeType, audioChannels = audio?.channelCount ?: 0)
+            audioTrackId = audio?.let(::matchingAudioTrackId),
+            audioCodec = audio?.sampleMimeType, audioChannels = audio?.channelCount ?: 0,
+            dolbyVision = video?.let { metadataInputs.dolbyVision(it, player.currentTracks) })
     }
 
     private fun acceptsStartupEvent(time: AnalyticsListener.EventTime): Boolean {
@@ -403,9 +625,11 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                     title = format.label ?: format.language ?: "Track ${audio.size + subs.size + 1}",
                     lang = format.language,
                     selected = group.isTrackSelected(trackIndex),
+                    fileAudio = group.type == C.TRACK_TYPE_AUDIO && group.getTrackSupport(trackIndex) == C.FORMAT_HANDLED,
                     // Carry the container's forced disposition so TrackSelector's forced-subtitle policy
                     // can key off the flag (not the title text), matching the mpv engine.
                     forced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0,
+                    disposition = media3TrackDisposition(group.type, format.roleFlags, format.selectionFlags),
                     // Audio channel count for the fidelity tie-break (0 for non-audio; NO_VALUE there).
                     channels = if (group.type == C.TRACK_TYPE_AUDIO && format.channelCount != Format.NO_VALUE) {
                         format.channelCount
@@ -430,11 +654,17 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             subtitleSelections.beginSource() == null) return
         pendingSidecar = null
         sidecarIdentities.reset()
-        load(playable, playWhenReady = true)
+        // PlaybackIntentController has already bound the foreground, focus and party intent.
+        // Keep it through prepare, including a follower waiting for the first host heartbeat.
+        load(playable, playWhenReady = player.playWhenReady)
     }
 
     private fun load(playable: Playable, playWhenReady: Boolean, remountPositionMs: Long? = null) {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true) return
+        serverWatch?.cancel()
+        serverWatch = null
+        serverInterrupted = false
+        gain.invalidate()
         val priorPresentation = _state.value.startupEvidence
         retireOwnedSubtitle()
         timingGate.reset()
@@ -442,6 +672,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         val metadataLoad = metadataInputs.begin()
         val reference = Media3EmbeddedReferenceCapture(metadataLoad, requireNotNull(originalPlaybackOwner).nativeLiveness)
         embeddedReferenceLoad = metadataLoad
+        transportOrigin = null
+        transportFallback.clear()
         embeddedReference = reference
         // A request scoped to a provider-selected byte range is not a complete reference resource.
         // Playback keeps the exact existing headers; only the optional timing witness is refused.
@@ -454,9 +686,21 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         // A fresh stream starts with no chapters; the ID3 frames for the new file repopulate the store.
         chapterStore.clear()
 
+        // A server handle is not a URL. Never give its reader or credentials to adaptive
+        // probing, manifests, sidecars, prepared redirects or another player.
+        val server = playable.playbackLease as? MediaServerPlayback
+        val transport = media3TransportTarget(playable, MpvEngineFactory.transportUserAgent)
+        if (server == null && (isOrdinaryDash(playable.url) || transport?.let(::isOrdinaryDash) == true)) {
+            player.stop()
+            player.clearMediaItems()
+            reference.retire()
+            metadataInputs.fail()
+            _state.value = _state.value.withPlaybackError().copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)
+            return
+        }
         // Record this stream so the adaptive tuner can (when opted in, on an unmetered link) measure its
         // host in the background for the NEXT play. Fail-soft and gated inside noteStream.
-        noteAdaptiveStreamIfTrusted(playable) { url, headers ->
+        if (server == null) noteAdaptiveStreamIfTrusted(playable) { url, headers ->
             AdaptiveTuning.noteStream(appContext, url, headers)
         }
 
@@ -479,6 +723,27 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                 .setLabel(subtitle.name)
                 .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                 .build() to requestHeaderPlan.subtitleHeaders(index)
+        }
+
+        if (server != null) {
+            if (!server.active()) return interruptServerPlayback(server)
+            // Dispatch onto the player looper, never run player teardown inside a repository writer.
+            serverWatch = alignmentScope.launch(Dispatchers.Main) {
+                server.awaitRetirement()
+                interruptServerPlayback(server)
+            }
+            val reader = Media3ReferenceDataSourceFactory(DataSource.Factory {
+                com.vortx.android.mediaserver.MediaServerDataSource(server)
+            }, reference)
+            val source = ProgressiveMediaSource.Factory(reader, Media3ReferenceExtractorsFactory(reference))
+                .setLoadErrorHandlingPolicy(com.vortx.android.mediaserver.ServerReadPolicy(server))
+                .createMediaSource(MediaItem.Builder().setUri(playable.url).setTag(metadataLoad).build())
+            player.setMediaSource(mergeMediaSources(source,
+                createExternalSubtitleSources(subtitleConfigs, playable.communityJsTransport)))
+            player.playWhenReady = playWhenReady
+            (remountPositionMs ?: admittedResumePosition(playable.startPositionMs))?.let(player::seekTo)
+            player.prepare()
+            return
         }
 
         // yt-direct ADAPTIVE trailer: the InnerTube answer is a video-only leg + a separate audio-only leg
@@ -519,12 +784,17 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         // DefaultHttpDataSource factory so both the manifest and media requests carry them. A muxed trailer /
         // worker-fallback trailer (single [url], [userAgent] possibly set) rides this path; fold its UA in.
         val trailerUa = playable.userAgent?.takeIf { it.isNotEmpty() }
-        val videoDataSource = media3DataSourceFactory(playable.url, requestHeaderPlan.videoHeaders(), trailerUa, playable.communityJsTransport)
+        // The binge final transport: a prepared next episode opens the final URL its probe captured, carrying
+        // exactly the agent that probe sent, and reopens the add-on link once if that URL fails before playing.
+        transportOrigin = playable.takeIf { transport != null }
+        if (transport != null) transportFallback.arm(metadataLoad) else transportFallback.clear()
+        val videoDataSource = media3DataSourceFactory(transport ?: playable.url, requestHeaderPlan.videoHeaders(),
+            if (transport != null) MpvEngineFactory.transportUserAgent else trailerUa, playable.communityJsTransport)
         val mediaSourceFactory = DefaultMediaSourceFactory(appContext, Media3ReferenceExtractorsFactory(reference))
             .setDataSourceFactory(Media3ReferenceDataSourceFactory(videoDataSource, reference))
 
         val item = MediaItem.Builder()
-            .setUri(playable.url)
+            .setUri(transport ?: playable.url)
             .setTag(metadataLoad)
             .build()
 
@@ -586,12 +856,36 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         )
     }
 
-    override fun play() { if (originalPlaybackOwner?.isActive == true) player.play() }
+    override fun opensFinalTransport(playable: Playable): Boolean =
+        media3TransportTarget(playable, MpvEngineFactory.transportUserAgent) != null
+
+    private fun interruptServerPlayback(server: MediaServerPlayback) {
+        if (subtitleReleased || serverInterrupted || lastPlayable?.playbackLease !== server) return
+        serverInterrupted = true
+        val interrupted = _state.value.withServerInterruption()
+        lastPlayable = null
+        pendingSidecar = null
+        subtitleSelections.beginSource()
+        player.pause()
+        player.stop()
+        player.clearMediaItems()
+        gain.invalidate()
+        retireOwnedSubtitle()
+        embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null
+        metadataInputs.fail()
+        _state.value = interrupted
+    }
+
+    private fun canControlPlayback() = originalPlaybackOwner?.isActive == true &&
+        !serverInterrupted && lastPlayable?.serverAccessEnded() != true
+
+    override fun play() { if (canControlPlayback()) player.play() }
     override fun pause() { if (originalPlaybackOwner?.isActive == true) player.pause() }
-    override fun togglePause() { if (originalPlaybackOwner?.isActive == true) { if (player.isPlaying) player.pause() else player.play() } }
-    override fun seekTo(positionMs: Long) { if (originalPlaybackOwner?.isActive == true) player.seekTo(positionMs.coerceAtLeast(0L)) }
+    override fun togglePause() { if (canControlPlayback()) { if (player.isPlaying) player.pause() else player.play() } }
+    override fun seekTo(positionMs: Long) { if (canControlPlayback()) player.seekTo(positionMs.coerceAtLeast(0L)) }
 
     override fun seekBy(deltaMs: Long) {
+        if (!canControlPlayback()) return
         // Native relative seek off the player's OWN currentPosition (the sampled state can lag a poll
         // tick), clamped to the known duration when there is one.
         val upper = player.duration.let { if (it == C.TIME_UNSET) Long.MAX_VALUE else it }
@@ -729,6 +1023,13 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         if (!isSubtitleSelectionCurrent(request)) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
         if (parsed == null) return PlayerExternalSubtitleSelectionResult.FAILED
         return mountOverlay(request, parsed.presentation, parsed.cues, parsed.alignmentSrtBytes(), language) { true }
+    }
+
+    /** No external track URL, alignment attempt or unguarded prepared variant for a saved local SRT. */
+    internal fun selectDownloadCaption(source: PlayerAddonSubtitleSource, request: PlayerSubtitleSelection):
+        PlayerExternalSubtitleSelectionResult {
+        val snapshot = source.snapshotIfCurrent() ?: return PlayerExternalSubtitleSelectionResult.SUPERSEDED
+        return mountOverlay(request, snapshot.presentation, snapshot.cues, null, "", attempt = false, permitsUse = snapshot::isCurrent)
     }
 
     override suspend fun selectAddonSubtitle(
@@ -986,6 +1287,25 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         return true
     }
 
+    /** Bind Cast consent to the selected Media3 format from this load, never a language or list index. */
+    override fun castSubtitleKey(trackId: Int): String? {
+        if (subtitleReleased || originalPlaybackOwner?.isActive != true || pendingSidecar != null ||
+            Looper.myLooper() !== player.applicationLooper) return null
+        val base = lastPlayable ?: return null
+        var formatId: String? = null
+        player.currentTracks.groups.forEachIndexed { groupIndex, group ->
+            if (group.type == C.TRACK_TYPE_TEXT) for (i in 0 until group.length) {
+                if (!group.isTrackSelected(i)) continue
+                if (formatId != null || encodeTrackId(groupIndex, i) != trackId) return null
+                formatId = group.getTrackFormat(i).id ?: return null
+            }
+        }
+        val selected = formatId ?: return null
+        val track = normalizedExternalSubtitles(base).singleOrNull { sidecarIdentities.existingId(it.url) == selected }
+            ?: return null
+        return if (track.headers.isEmpty()) SubtitleTimingMemory.addonSubtitleKey(track.url) else null
+    }
+
     private fun selectPendingSidecar() {
         if (subtitleReleased || Looper.myLooper() !== player.applicationLooper) return
         val pending = pendingSidecar ?: return
@@ -1049,6 +1369,17 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         redrawOwnedSubtitle()
     }
 
+    override suspend fun readAudioOutput(routeChangedAtMs: Long, mediaDeviceId: Int?): AudioOutputReading? {
+        if (subtitleReleased || originalPlaybackOwner?.isActive != true || Looper.myLooper() !== player.applicationLooper) return null
+        val timeline = player.currentTimeline
+        val index = player.currentPeriodIndex
+        if (player.isPlayingAd || index !in 0 until timeline.periodCount) return null
+        val period = timeline.getPeriod(index, Timeline.Period(), true)
+        if (period.windowIndex !in 0 until timeline.windowCount) return null
+        val tag = timeline.getWindow(period.windowIndex, Timeline.Window()).mediaItem.localConfiguration?.tag
+        return metadataInputs.audioOutput(tag, period.uid, routeChangedAtMs, mediaDeviceId)
+    }
+
     // Documented no-op: ExoPlayer exposes no live audio-delay (audio/video sync is the renderer's job),
     // so there is nothing to drive here. The mpv engine implements this via `audio-delay`.
     override fun setAudioDelay(seconds: Double) { /* not supported on ExoPlayer; mpv-only control */ }
@@ -1078,48 +1409,66 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         player.volume = transition.outputVolume
     }
 
-    // Apply the persisted subtitle appearance to the hosted SubtitleView. `setApplyEmbeddedStyles(false)`
-    // makes our style win over the file's own cue styling, matching mpv where VortX's sub-* options
-    // override. No-op until the surface exists (re-applied from the AndroidView factory on creation).
-    override fun applySubtitleStyle() {
-        val views = listOfNotNull(playerView?.subtitleView, ownedSubtitleView)
-        val style = SubtitleStyle.current(appContext)
-        val edgeType =
-            if (style.isModern) CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW else CaptionStyleCompat.EDGE_TYPE_OUTLINE
-        for (view in views) {
-        view.setApplyEmbeddedStyles(view === ownedSubtitleView)
-        view.setStyle(
-            CaptionStyleCompat(
-                style.foregroundColorArgb,
-                style.backgroundColorArgb,
-                AndroidColor.TRANSPARENT, // window (full-width) background stays clear; box is the text bg
-                edgeType,
-                AndroidColor.BLACK,
-                null,
-            ),
-        )
-        view.setFractionalTextSize(style.exoTextSizeFraction)
+    private var captionStyle = SubtitleStyle.defaults()
+
+    // Recompute only the geometry on rotation, letterboxing and zoom. The native view can already be
+    // sized to the picture. The external overlay fills the entire host, including any letterbox bars.
+    private fun placeCaptions() {
+        val native = playerView ?: return
+        val video = player.videoSize
+        val aspect = video.width * video.pixelWidthHeightRatio / video.height.coerceAtLeast(1)
+        for (view in listOfNotNull(native.subtitleView, ownedSubtitleView)) {
+            val placement = captionStyle.placement(view.width, view.height, native.height, aspect,
+                native.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT)
+            view.setFractionalTextSize(placement.textFraction)
+            view.setBottomPaddingFraction(placement.bottomPadding)
         }
     }
 
-    // Live playback stats from the current formats (ExoPlayer's equivalent of mpv's property reads): only
-    // the fields Media3 surfaces. Empty entries are dropped so the overlay shows just what is known.
+    private val captionLayout = View.OnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+        if (!subtitleReleased && (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)) placeCaptions()
+    }
+
+    override fun applySubtitleStyle() {
+        val views = listOfNotNull(playerView?.subtitleView, ownedSubtitleView)
+        val style = SubtitleStyle.current(appContext)
+        captionStyle = style
+        val edgeType = when (style.edge) {
+            CaptionEdge.OFF -> CaptionStyleCompat.EDGE_TYPE_NONE
+            CaptionEdge.STRONG -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+            CaptionEdge.DEFAULT -> if (style.isModern) CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW else CaptionStyleCompat.EDGE_TYPE_OUTLINE
+        }
+        val caption = CaptionStyleCompat(
+            style.foregroundColorArgb, style.backgroundColorArgb, AndroidColor.TRANSPARENT,
+            edgeType, AndroidColor.BLACK, if (style.adjustments.bold) android.graphics.Typeface.DEFAULT_BOLD else null,
+        )
+        for (view in views) {
+            view.setApplyEmbeddedStyles(view === ownedSubtitleView)
+            view.setStyle(caption)
+        }
+        placeCaptions()
+    }
+
+    // Ordinary format getters can still describe a previous load or a prebuffered successor.
+    // Use the same attributed playing period as the metadata feeding the Info sheet.
     override fun playbackStats(): List<Pair<String, String>> {
+        val (video, audio) = activeInputFormats()
+        if (video == null && audio == null) return emptyList()
         val stats = mutableListOf<Pair<String, String>>()
-        player.videoFormat?.let { v: Format ->
+        video?.let { v ->
             if (v.width > 0 && v.height > 0) stats += "Resolution" to "${v.width}x${v.height}"
             v.codecs?.let { stats += "Video codec" to it }
             if (v.frameRate > 0f) stats += "Frame rate" to String.format("%.3f fps", v.frameRate)
             if (v.bitrate != Format.NO_VALUE) stats += "Video bitrate" to "${v.bitrate / 1000} kbps"
         }
-        player.audioFormat?.let { a: Format ->
+        audio?.takeIf { matchingAudioTrackId(it) != null }?.let { a ->
             a.codecs?.let { stats += "Audio codec" to it }
             if (a.channelCount != Format.NO_VALUE) stats += "Channels" to a.channelCount.toString()
             if (a.sampleRate != Format.NO_VALUE) stats += "Sample rate" to "${a.sampleRate} Hz"
         }
         // Performance rows: dropped video frames (from Media3's decoder counters) and how many seconds of
         // buffer sit ahead of the playhead, the ExoPlayer analogue of the mpv frame-drop / cache readout.
-        player.videoDecoderCounters?.let { counters ->
+        if (video != null && video.width > 0 && video.height > 0) player.videoDecoderCounters?.let { counters ->
             counters.ensureUpdated()
             if (counters.droppedBufferCount >= 0) stats += "Dropped frames" to counters.droppedBufferCount.toString()
         }
@@ -1161,6 +1510,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     override suspend fun captureFrameJpeg(maxWidth: Int): ByteArray? = null
 
     override fun onEnterBackground() {
+        gain.invalidate()
         // Keep audio going when "keep playing in the background" is on (Apple's default); the detached
         // surface stops video output on its own, so nothing extra is needed for that. Off = pause as before.
         if (!KeepPlayingBackgroundSetting.isEnabled(appContext)) player.pause()
@@ -1168,6 +1518,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     override fun onEnterForeground() { /* resume is the chrome's choice; keep paused-on-return conservative */ }
 
     override fun release() {
+        gain.detach()
         retireOwnedSubtitle()
         embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null
         alignmentScope.cancel()
@@ -1213,6 +1564,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                 addView(nativeView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
                 val captions = SubtitleView(ctx).apply { visibility = View.GONE }
                 ownedSubtitleView = captions
+                nativeView.subtitleView?.addOnLayoutChangeListener(captionLayout)
+                captions.addOnLayoutChangeListener(captionLayout)
                 addView(captions, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
                 this@ExoPlayerEngine.applySubtitleStyle()
                 val owned = ownedSubtitle
@@ -1227,13 +1580,18 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             },
             update = { _ ->
                 playerView?.applyEmberScrubber(emberArgb)
-                playerView?.resizeMode = scaleMode.toResizeMode()
+                if (playerView?.resizeMode != scaleMode.toResizeMode()) {
+                    playerView?.resizeMode = scaleMode.toResizeMode()
+                    placeCaptions()
+                }
             },
             onRelease = { host ->
                 val native = (0 until host.childCount).map { host.getChildAt(it) }.filterIsInstance<PlayerView>().singleOrNull()
+                native?.subtitleView?.removeOnLayoutChangeListener(captionLayout)
                 native?.player = null
                 if (playerView === native) playerView = null
                 val captions = (0 until host.childCount).map { host.getChildAt(it) }.filterIsInstance<SubtitleView>().singleOrNull()
+                captions?.removeOnLayoutChangeListener(captionLayout)
                 if (ownedSubtitleView === captions) {
                     ownedSubtitleView = null
                     mainHandler.removeCallbacks(ownedSubtitleTicker)
@@ -1288,6 +1646,12 @@ internal fun PlayerState.withPlaybackError(): PlayerState = copy(
     metadata = PlaybackMetadata(),
 )
 
+internal fun PlayerState.withServerInterruption(): PlayerState = withPlaybackError().copy(
+    isPaused = true,
+    bufferedPositionMs = 0L,
+    startupEvidence = PlaybackStartupEvidence.UNAVAILABLE,
+)
+
 internal data class ExoMuteState(
     val muted: Boolean = false,
     val restoreVolume: Float = 1f,
@@ -1322,6 +1686,17 @@ internal fun ExoMuteState.withRequestedVolume(requestedVolume: Float): ExoMuteTr
 }
 
 /** Resume admission shared by every Exo media-source route. */
+/**
+ * The final media URL Media3 opens for [playable] (the binge final transport), or null to open the add-on link.
+ * Only a headerless link with no bound agent, no separate audio leg and no community transport adopts it, and only
+ * when the build has the identity the capturing probe sent ([identity]); the open then carries exactly that agent.
+ */
+internal fun media3TransportTarget(playable: Playable, identity: String?): String? =
+    playable.transportUrl?.takeIf {
+        it.isNotBlank() && !identity.isNullOrBlank() && playable.headers.isEmpty() && playable.userAgent == null &&
+            playable.audioUrl == null && !playable.communityJsTransport && !playable.isTrailer
+    }
+
 internal fun admittedResumePosition(startPositionMs: Long): Long? =
     startPositionMs.takeIf { it > EXO_RESUME_FLOOR_MS }
 

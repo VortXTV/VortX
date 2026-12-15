@@ -180,13 +180,13 @@ enum GlassTierTests {
     }
 
     /// r2 L6 and 2.4: VortX draws a shadow or glow of its own only on the tiers whose shadow layer is ours.
-    /// Frost and Tint use our tokens; on Liquid the system glass draws the only shadow (no double shadows);
+    /// Frost and Tint use our tokens; Liquid owns the shadow at the shared glass layer (no double shadows);
     /// Solid (Effects Off, Reduce Transparency, Increase Contrast) draws none.
     private static func ownedShadows() {
         check(!VortXGlassGate.ownsShadow(.solid), "Solid draws no shadow of ours")
         check(VortXGlassGate.ownsShadow(.tint), "Tint keeps our shadow tokens")
         check(VortXGlassGate.ownsShadow(.frost), "Frost keeps our shadow tokens")
-        check(!VortXGlassGate.ownsShadow(.liquid), "on Liquid the system glass draws the only shadow")
+        check(!VortXGlassGate.ownsShadow(.liquid), "Liquid owns the shadow at the shared glass layer")
     }
 
     // MARK: Contrast (WCAG, sRGB)
@@ -224,6 +224,7 @@ enum GlassTierTests {
 
     private static func sourceContracts(root: URL) {
         guard let glass = try? String(contentsOf: root.appendingPathComponent("app/SourcesShared/GlassStyle.swift"), encoding: .utf8),
+              let manager = try? String(contentsOf: root.appendingPathComponent("app/SourcesShared/ThemeManager.swift"), encoding: .utf8),
               let theme = try? String(contentsOf: root.appendingPathComponent("app/SourcesShared/Theme.swift"), encoding: .utf8) else {
             return check(false, "production glass sources are unreadable")
         }
@@ -266,6 +267,8 @@ enum GlassTierTests {
         let system = bodies(of: "static func liquidGlass<", in: glass)
         check(system.count == 1, "one shared system-glass helper")
         for body in system {
+            check(body.components(separatedBy: ".shadow(").count == 2 && body.contains("#if os(macOS)"),
+                  "Mac controls share a single surface shadow")
             check(body.contains(".environment(\\.colorScheme, .dark)"), "the system glass is always dark")
             check(body.contains("#available(iOS 26.0, tvOS 26.0, macOS 26.0, *)"), "the system glass is OS 26 only")
         }
@@ -277,12 +280,14 @@ enum GlassTierTests {
               "Effects Off removes the profile atmosphere")
         check(!glass.contains("liquidFillScale"), "no VortX fill is stacked over the system glass")
         unassignedGlassStopsAtFrost(root: root, glass: glass)
+        check(manager.contains("var focusRing: Color { imported?.focusRing ?? option.bright }"),
+              "the focus ring uses the imported colour or the built-in bright accent")
         buttonStyleShadows(theme: theme, glass: glass)
     }
 
     /// The shared button styles that wrap a glass preset add their own glow. They read the preset's tier and
     /// create a shadow only through `glassOwnedShadow` with `ownsShadow` of that tier, so Effects Off, Reduce
-    /// Transparency and Increase Contrast leave no shadow and Liquid keeps the system glass's shadow alone.
+    /// Transparency and Increase Contrast leave no shadow and Liquid keeps its shadow inside the shared glass helper.
     /// Where the primary action's focus glow is not drawn, its focus shows as the outline instead.
     private static func buttonStyleShadows(theme: String, glass: String) {
         let styles: [(name: String, marker: String, preset: String, tier: String)] = [
@@ -320,8 +325,10 @@ enum GlassTierTests {
         check(primary.contains("GlassFocusOutline(") && primary.contains("if !ownsShadow"),
               "the primary action shows its focus as the outline where its glow is not drawn")
         let outline = bodies(of: "struct GlassFocusOutline: View", in: theme).first ?? ""
-        check(outline.contains("accentBright") && outline.contains("increaseContrast ? 3 : 2") && outline.contains(".padding(-"),
-              "the focus outline is 2px accentBright outside the shape, 3px under Increase Contrast")
+        check(outline.contains(".strokeBorder(ThemeManager.shared.focusRing, lineWidth: width)")
+              && outline.contains("let width: CGFloat = increaseContrast ? 3 : 2")
+              && outline.contains("let reach = Self.gap + width") && outline.contains(".padding(-reach)"),
+              "the focus ring stays outside the shape at 2pt, or 3pt under Increase Contrast")
     }
 
     /// Only a surface that names a Liquid-capable role reaches the system glass. `vortxGlass` and the shared

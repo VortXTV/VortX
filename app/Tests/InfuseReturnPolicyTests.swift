@@ -44,6 +44,61 @@ enum InfuseReturnPolicyTests {
         check("nested URLs never split the outer query", items.count == 5 && !(link.query ?? "").contains("&b="))
         check("no start under a second", InfuseDeepLink.playURL(stream: stream, metadata: episode, startSeconds: 0.4)
               .flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }?.contains { $0.name == "position" } == false)
+        // The chosen subtitle rides Infuse's documented `sub` parameter, and only as a web address Infuse can fetch.
+        let subtitleURL = URL(string: "https://subs.example.org/captions/tt3581920/s01e02/en.vtt")!
+        let plain = Data("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello\n".utf8)
+        let publicHeaders = ["content-type": "text/vtt; charset=utf-8"]
+        func proof(_ url: URL? = nil, _ bytes: Data? = nil, status: Int = 200,
+                   headers: [String: String]? = nil, time: TimeInterval = 100) -> InfusePublicWebVTT? {
+            InfusePublicWebVTT(url: url ?? subtitleURL, status: status, headers: headers ?? publicHeaders,
+                               data: bytes ?? plain, received: time)
+        }
+        let selected = proof()!
+        let refreshed = proof(time: 102)!
+        let permitted = selected.release(verified: refreshed, consent: true, current: true, now: 103)
+        let withSubtitle = InfuseDeepLink.playURL(stream: stream, metadata: episode, startSeconds: 754.9,
+                                                  subtitle: permitted, success: success, failure: failure)!
+        let subtitleItems = URLComponents(url: withSubtitle, resolvingAgainstBaseURL: false)!.queryItems!
+        check("the chosen subtitle is passed as sub exactly once",
+              subtitleItems.filter { $0.name == "sub" }.map(\.value) == [subtitleURL.absoluteString])
+        check("the subtitle never splits the outer query and keeps the return and resume fields",
+              subtitleItems.filter { $0.name != "sub" } == items && subtitleItems.count == 6
+              && withSubtitle.absoluteString.contains("sub=https%3A%2F%2Fsubs.example.org%2Fcaptions%2F"))
+        check("no subtitle means no sub", !items.contains { $0.name == "sub" })
+        for invalid in ["file:///tmp/en.vtt", "data:text/vtt,WEBVTT", "http://subs.example.org/en.vtt",
+                        "https://127.0.0.1/en.vtt", "https://[::1]/en.vtt", "https://localhost/en.vtt",
+                        "https://192.168.1.5/en.vtt", "https://2130706433/en.vtt", "https://box.local/en.vtt",
+                        "https://guest:pass@subs.example.org/en.vtt", "https://subs.example.org:443/en.vtt",
+                        "https://subs.example.org/en.vtt?key=signed", "https://subs.example.org/en.vtt#private",
+                        "https://subs.example.org/%65n.vtt", "https://subs.example.org/../en.vtt",
+                        "https://subs.example.org/addon/session/en.vtt", "https://subs.example.org/abc123456789/en.vtt",
+                        "https://subs.example.org/en.vtt.m3u8", "https://subs.example.org/run.sh",
+                        "https://subs.example.org/en.srt", "https://subs.example.org\\admin/en.vtt"] {
+            check("reject private, ambiguous, signed and executable locators before retrieval",
+                  InfusePublicWebVTT.address(invalid) == nil)
+        }
+        check("refuse redirected, header-dependent or non-WebVTT replies",
+              proof(status: 302) == nil && proof(status: 206) == nil
+                && proof(headers: ["content-type": "text/html"]) == nil
+                && proof(headers: ["content-type": "text/vtt", "set-cookie": "session"]) == nil
+                && proof(headers: ["content-type": "text/vtt", "vary": "Authorization"]) == nil
+                && proof(subtitleURL, Data("#EXTM3U".utf8)) == nil
+                && proof(subtitleURL, plain + Data("<script>alert()</script>".utf8)) == nil
+                && proof(subtitleURL, plain + Data("https://private.example.org/file".utf8)) == nil
+                && proof(subtitleURL, plain + Data(repeating: 65, count: 1_048_576)) == nil)
+        let changed = proof(subtitleURL, plain + Data("Changed".utf8), time: 102)!
+        let other = proof(URL(string: "https://subs.example.org/fr.vtt")!, time: 102)!
+        check("no consent, stale selection, changed bytes, another URL or expired proofs release nothing",
+              selected.release(verified: refreshed, consent: false, current: true, now: 103) == nil
+                && selected.release(verified: refreshed, consent: true, current: false, now: 103) == nil
+                && selected.release(verified: other, consent: true, current: true, now: 103) == nil
+                && selected.release(verified: changed, consent: true, current: true, now: 103) == nil
+                && selected.release(verified: refreshed, consent: true, current: true, now: 120) == nil
+                && selected.release(verified: refreshed, consent: true, current: true, now: 101) == nil
+                && selected.release(verified: proof(time: 999)!, consent: true, current: true, now: 1000) == nil)
+        check("a selected local track gets an honest Infuse explanation without a URL",
+              InfuseDeepLink.captionNotice(selected: true)?.contains("Infuse") == true &&
+              InfuseDeepLink.captionNotice(selected: false) == nil)
         check("garbage starts are dropped", InfuseReturnPolicy.startPosition(.nan) == nil
               && InfuseReturnPolicy.startPosition(-5) == nil && InfuseReturnPolicy.startPosition(1e12) == nil)
         check("handoff keeps the profile in canonical case", handoff.profileID == "8e6a3c1d-0000-4000-8000-000000000001")
@@ -85,6 +140,20 @@ enum InfuseReturnPolicyTests {
               && InfuseReturnPolicy.parse(URL(string: "vortx://infuse-return/../../etc")!, scheme: "vortx") == nil
               && InfuseReturnPolicy.parse(URL(string: "vortx://infuse-return/\(token.uppercased())")!, scheme: "vortx") == nil)
         check("the scheme match ignores case", InfuseReturnPolicy.parse(returned("10"), scheme: "VortX") != nil)
+
+        // A delayed platform rejection can only retire the exact, still unanswered registration.
+        let sibling = InfuseReturnPolicy.makeHandoff(token: String(repeating: "e", count: 32), stream: stream,
+            meta: episode, profileID: handoff.profileID, durationSeconds: 3_000, now: now)
+        var answered = handoff
+        answered.returnedPositionSeconds = 42
+        check("same URL and profile with another callback survive a launch rejection",
+              InfuseReturnPolicy.removingFailed(handoff, from: [sibling, handoff]) == [sibling])
+        check("a stale rejection cannot erase progress or rewrite another pending queue",
+              InfuseReturnPolicy.removingFailed(handoff, from: [answered, sibling]) == nil &&
+              InfuseReturnPolicy.removingFailed(handoff, from: [sibling]) == nil &&
+              InfuseReturnPolicy.removingFailed(handoff, from: [handoff]) == [])
+        check("a failed launch without callback registration has no cleanup authority",
+              InfuseReturnPolicy.removingFailed(nil, from: [sibling]) == nil)
 
         // The pending list.
         func aged(_ seconds: TimeInterval) -> InfuseHandoff {

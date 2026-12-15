@@ -121,8 +121,21 @@ struct NativeDownloadOwner {
         return id.uuidString.lowercased()
     }
 
+    /// Old queued rows predate the native-only playback field. Match just the
+    /// linked-server routes, never a generic add-on with a signed query.
+    nonisolated static func isPersonalFile(_ raw: String) -> Bool {
+        guard let parts = URLComponents(string: raw) else { return false }
+        let path = parts.path.lowercased()
+        if parts.host == "127.0.0.1", path.hasPrefix("/jellyfin/") { return true }
+        let fields = parts.queryItems ?? []
+        if path.contains("/library/parts/"), fields.contains(where: { $0.name.lowercased() == "x-plex-token" }) { return true }
+        return path.range(of: #"/videos/[^/]+/stream$"#, options: .regularExpression) != nil &&
+            fields.contains { $0.name.lowercased() == "static" && $0.value?.lowercased() == "true" } &&
+            fields.contains { ["api_key", "apikey"].contains($0.name.lowercased()) }
+    }
+
     func allows(_ stream: CoreStream) -> Bool {
-        ownsDevice && (!stream.isUsenet || isCurrent)
+        ownsDevice && (!stream.isUsenet || isCurrent) && stream.mediaServerPlaybackURL == nil
     }
 }
 
@@ -232,7 +245,7 @@ final class DownloadManager: NSObject, ObservableObject {
         "\(session.configuration.identifier ?? "fg"):\(taskIdentifier)"
     }
     /// Resume data captured on pause / recoverable failure, so resume() can continue instead of restart.
-    private var resumeData: [UUID: Data] = [:]
+    @Published private var resumeData: [UUID: Data] = [:]
     private var pauseGenerations: [UUID: UUID] = [:]
 
     /// Admission remains closed while any selected background-session reconciliation callback is outstanding.
@@ -409,6 +422,20 @@ final class DownloadManager: NSObject, ObservableObject {
                 qualityText: qualityText, isTorrent: stream.isTorrent, headers: nil, remoteURL: "",
                 localFilename: "", state: .failed, errorText: Self.requestOwnerLeft)
         }
+        // A server playback ticket grants no offline rights. Reject a detached
+        // loopback URL too, before it could be written to the resume store.
+        guard stream.mediaServerPlaybackURL == nil,
+              !NativeDownloadOwner.isPersonalFile(resolvedURL.absoluteString) else {
+            if let nativeUsenetLease, !nativeSources.values.contains(where: { $0.lease === nativeUsenetLease }) {
+                nativeUsenetLease.close()
+            }
+            return DownloadRecord(
+                contentId: meta.libraryId, videoId: meta.videoId, type: meta.type, name: meta.name,
+                poster: meta.poster, season: meta.season, episode: meta.episode, sourceName: sourceName,
+                qualityText: qualityText, isTorrent: stream.isTorrent, headers: nil, remoteURL: "",
+                localFilename: "", state: .failed,
+                errorText: String(localized: "Server download permission could not be verified."))
+        }
         settleLaunchBoundary()
         if let existing = store.records.first(where: { $0.videoId == meta.videoId && $0.state != .failed }) {
             // A repeated tap resolves a fresh operation. Never close the already accepted operation if
@@ -498,6 +525,7 @@ final class DownloadManager: NSObject, ObservableObject {
         // A new owner may run what the last one could not: an account's transfer that waited because the
         // launch could not read the saved session. That alone asks for the free slots to be filled.
         let ownerChanged = boundaryOwner != owner
+        if ownerChanged { objectWillChange.send() }
         boundaryOwner = owner
         guard !plan.isEmpty else {
             if ownerChanged { admitAfterBoundary(leavesSystemTask: false, admissionAsked: true) }
@@ -645,6 +673,8 @@ final class DownloadManager: NSObject, ObservableObject {
     /// starts: what that boundary left held for the account, the retry after an unlock, and the queue. Before
     /// that, nothing changes.
     private func credentialOwnerDidChange() {
+        // A manually paused row can gain or lose its action without a persisted state change.
+        objectWillChange.send()
         guard DownloadAccountBoundary.isCredentialOwner(boundaryOwner, credentialAccountID: credentialOwnerAccountID) else { return }
         if let boundaryOwner {
             // Restarted like at the boundary: no slot is filled until the one admission below.
@@ -679,7 +709,7 @@ final class DownloadManager: NSObject, ObservableObject {
             store.update(id: id) {
                 $0.state = .paused
                 $0.bytesDone = 0
-                $0.errorText = String(localized: "Resume starts this download again.")
+                $0.errorText = String(localized: "Paused")
             }
             task.transfer.cancel()
             return
@@ -718,9 +748,47 @@ final class DownloadManager: NSObject, ObservableObject {
         clearTask(id: id)
     }
 
+    func retryAction(for record: DownloadRecord) -> DownloadRetryAction? {
+        guard record.state == .paused || record.state == .failed, mayTransfer(record),
+              !NativeDownloadOwner.isPersonalFile(record.remoteURL) else { return nil }
+        if record.remoteURL == Self.nativeSourceMarker,
+           nativeSources[record.id]?.lease.isClosed != false || nativeSources[record.id]?.owner.isCurrent != true {
+            return nil
+        }
+        let canResume: Bool
+        if transport(for: record) == .hls {
+            #if os(iOS)
+            if let task = assetTaskForRecord[record.id] {
+                // The scheduler can reuse only this handle until the old task retires.
+                guard record.state == .paused, task.state == .suspended else { return nil }
+                canResume = true
+            } else {
+                canResume = false
+            }
+            #else
+            return nil
+            #endif
+        } else {
+            canResume = resumeData[record.id]?.isEmpty == false
+        }
+        return DownloadRetryAction.forTransfer(
+            state: record.state, bytesDone: record.bytesDone, canResume: canResume,
+            external: record.macDownloadLocationID != nil, held: record.heldForOwner == true)
+    }
+
+    /// A stale button must not requeue a replacement or turn a displayed Resume into a known restart.
+    func perform(_ action: DownloadRetryAction, for record: DownloadRecord) {
+        guard store.record(id: record.id) == record, retryAction(for: record) == action else { return }
+        resume(id: record.id)
+    }
+
     func resume(id: UUID) {
         settleLaunchBoundary()
         guard let record = store.record(id: id), mayTransfer(record) else { return }
+        guard !NativeDownloadOwner.isPersonalFile(record.remoteURL) else {
+            store.update(id: id) { $0.state = .failed; $0.errorText = String(localized: "Server download permission could not be verified.") }
+            return
+        }
         #if os(macOS)
         guard macExternalTasks[id]?.removeWhenClosed != true else { return }
         #endif
@@ -736,7 +804,7 @@ final class DownloadManager: NSObject, ObservableObject {
         if var task = macExternalTasks[id] {
             task.removeWhenClosed = true
             macExternalTasks[id] = task
-            parkMacDownload(id, message: String(localized: "This download was interrupted. Resume starts it again."))
+            parkMacDownload(id, message: String(localized: "This download was interrupted."))
             task.transfer.cancel()
             return
         }
@@ -1114,6 +1182,10 @@ final class DownloadManager: NSObject, ObservableObject {
         guard record.state == .queued else { return .deferred }
         // Only the owner of the device may request a transfer's address.
         guard mayTransfer(record) else { return .deferred }
+        guard !NativeDownloadOwner.isPersonalFile(record.remoteURL) else {
+            store.update(id: record.id) { $0.state = .failed; $0.errorText = String(localized: "Server download permission could not be verified.") }
+            return .rejected
+        }
         if record.remoteURL == Self.nativeSourceMarker,
            nativeSources[record.id]?.lease.isClosed != false || nativeSources[record.id]?.owner.isCurrent != true {
             failNativeSource(id: record.id)
@@ -1308,6 +1380,7 @@ final class DownloadManager: NSObject, ObservableObject {
             taskIdentifier: record.taskIdentifier,
             isHLS: isHLS,
             isTorrent: record.isTorrent,
+            playbackOnly: NativeDownloadOwner.isPersonalFile(record.remoteURL),
             downloading: record.state == .downloading)
     }
 
@@ -1488,7 +1561,7 @@ final class DownloadManager: NSObject, ObservableObject {
             #if os(macOS)
             if record.macDownloadLocationID != nil {
                 if macExternalTasks[record.id] != nil { continue }
-                parkMacDownload(record.id, message: String(localized: "This download stopped when VortX closed. Resume starts it again."))
+                parkMacDownload(record.id, message: String(localized: "This download stopped when VortX closed."))
                 continue
             }
             #endif
@@ -1549,7 +1622,13 @@ final class DownloadManager: NSObject, ObservableObject {
         // native/torrent task and let its late callback corrupt a resumed task with the same record id.
         guard session.configuration.identifier == Self.backgroundSessionIdentifier else { return nil }
         guard let filename else { return nil }
-        return store.records.first { $0.macDownloadLocationID == nil && $0.localFilename == filename }?.id
+        // A pre-upgrade transfer may finish before reconciliation sees it.
+        return store.records.first {
+            $0.macDownloadLocationID == nil && $0.localFilename == filename && $0.state != .completed &&
+                ($0.taskIdentifier == nil || $0.taskIdentifier == task.taskIdentifier) &&
+                (taskForRecord[$0.id] == nil || taskForRecord[$0.id] === task) &&
+                !NativeDownloadOwner.isPersonalFile($0.remoteURL)
+        }?.id
     }
 
     // MARK: Foreground assertion (torrent mode only)
@@ -1756,14 +1835,18 @@ extension DownloadManager: URLSessionDownloadDelegate {
     /// the main actor (which `assumeIsolated` would crash on, since this runs off-main).
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                                 didFinishDownloadingTo location: URL) {
+        // A pre-upgrade playback URL never grants an offline copy. Leave
+        // the temporary file to URLSession and do not touch the destination.
+        if let original = downloadTask.originalRequest?.url,
+           NativeDownloadOwner.isPersonalFile(original.absoluteString) { return }
         let barrier = beginByteBackgroundEventWork(for: session)
-        // Prefer the in-memory map (same-process completion). After an app suspend/relaunch that map is
-        // EMPTY in the new process, so recover the destination from the filename we persisted on the task
-        // (`taskDescription`, which the background session serializes). This is the iOS "cannot create file"
-        // fix: a ~2 GB file guarantees a suspend mid-download, and the old code then had `dest == nil`.
-        let dest = destinations.url(for: Self.taskKey(session, downloadTask.taskIdentifier))
-            ?? (session.configuration.identifier == Self.backgroundSessionIdentifier
-                ? downloadTask.taskDescription.map { DownloadStore.fileURL(forFilename: $0) } : nil)
+        let mapped = destinations.url(for: Self.taskKey(session, downloadTask.taskIdentifier))
+        // After relaunch even the original request can be missing. A filename
+        // alone must not replace a completed file or a newer transfer. Keep
+        // the bytes separate until the main actor verifies the current row.
+        let recovering = mapped == nil && session.configuration.identifier == Self.backgroundSessionIdentifier
+            && downloadTask.taskDescription != nil
+        let dest = mapped ?? (recovering ? DownloadStore.fileURL(forFilename: ".recovered-\(UUID().uuidString).partial") : nil)
         // The source size BEFORE any move (the temp is gone after a successful move). 0 bytes here means the
         // SOURCE returned nothing - usually a torrent with no running server / no debrid, or a dead link - not
         // a save bug. Captured so a "cannot create file" is actually diagnosable.
@@ -1803,11 +1886,10 @@ extension DownloadManager: URLSessionDownloadDelegate {
         // (where `recordForTask` is empty), by matching it against the stored `localFilename`.
         let taskFilename = downloadTask.taskDescription
         Task { @MainActor [weak self] in
+            defer { Self.finishBackgroundEventWork(barrier) }
             let nativeStaging = dest?.lastPathComponent.hasPrefix(".native-") == true ? dest : nil
-            defer {
-                if let nativeStaging { try? FileManager.default.removeItem(at: nativeStaging) }
-                Self.finishBackgroundEventWork(barrier)
-            }
+            let staging = nativeStaging ?? (recovering ? dest : nil)
+            defer { if let staging { try? FileManager.default.removeItem(at: staging) } }
             guard let self else { return }
             guard let id = self.recoverRecordID(for: downloadTask, on: session, filename: taskFilename) else {
                 // The system finished a transfer whose record is gone: removed, or ended by an account
@@ -1850,11 +1932,11 @@ extension DownloadManager: URLSessionDownloadDelegate {
             }
             var finalFailed = failed
             var finalFailureText = failureText
-            if let nativeStaging, !finalFailed, let record = self.store.record(id: id) {
+            if let staging, !finalFailed, let record = self.store.record(id: id) {
                 let canonical = self.store.fileURL(for: record)
                 do {
                     try? FileManager.default.removeItem(at: canonical)
-                    try FileManager.default.moveItem(at: nativeStaging, to: canonical)
+                    try FileManager.default.moveItem(at: staging, to: canonical)
                 } catch {
                     finalFailed = true
                     finalFailureText = "\(String(localized: "Save failed:")) \(Self.nativeDownloadFailureDetail(error))"
@@ -2161,11 +2243,13 @@ enum HLSBackgroundRecoveryPolicy {
         let taskIdentifier: Int?
         let isHLS: Bool
         let isTorrent: Bool
+        var playbackOnly = false
         let downloading: Bool
     }
 
     static func accepts(_ candidate: Candidate, for session: SessionKind) -> Bool {
         guard candidate.downloading, !candidate.isTorrent else { return false }
+        guard !candidate.playbackOnly else { return false }
         switch session {
         case .byteBackground: return !candidate.isHLS
         case .hlsAsset: return candidate.isHLS

@@ -27,6 +27,16 @@ VortX on Apple TV includes the built-in streaming server and Top Shelf. VortX Li
 
 Re-signing can change access to Keychain/app-group data and extensions. Keep the same app variant and signing identity for updates where possible. No signing method guarantees that every credential or device-local setting will survive an identity change. Export a backup first if the current app can open, and do not uninstall simply to update.
 
+### Top Shelf on Apple TV
+
+Dynamic Top Shelf comes inside the **Full tvOS IPA**. There is no separate extension download.
+
+1. Install Full with a tvOS signer that keeps the embedded extension. Use the same signing identity when updating.
+2. Move VortX to the first row on the Apple TV Home Screen. Open an eligible profile with an unfinished title in Continue Watching.
+3. In Settings, open **Appearance & Navigation**, choose **Show** for **Continue Watching on the TV Home screen** and select **Refresh TV Home screen**. Return Home and highlight VortX.
+
+If you see only the logo, check the status beside the refresh control. The signer needs to sign both the app and its extension and give them access to the same App Group. A list of selected entitlements for the main app alone cannot confirm that. If you need help, share the tvOS version, app build and signing tool in [Discord](https://discord.gg/p4cyzFYfNm). Keep signing files, profiles, account details and raw logs private.
+
 ## Mac
 
 1. Open the official `.dmg` and drag **VortX** into **Applications**.

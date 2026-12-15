@@ -66,8 +66,8 @@ struct DiscoverView: View {
         .onChange(of: showCollectionsHub) { _, show in if show { collectionsHub.load() } }   // no clear() on toggle-off: render is gated on showCollectionsHub, and clear() blanked the shared hub for Home too
         // Keep the filtered grid full: when a page settles or the filter set changes, pull the next page
         // while too few cards match and more pages exist (loadDiscoverNextPage self-guards duplicate loads).
-        .onChange(of: core.discover?.items.count ?? 0) { autoFillFilteredGrid() }
-        .onChange(of: catalogPrefs.discoverFilters) { autoFillFilteredGrid() }
+        .onChange(of: core.discover?.items.count ?? 0) { seed(); autoFillFilteredGrid() }
+        .onChange(of: catalogPrefs.discoverFilters) { focusModel.resetFocus(); seed(); autoFillFilteredGrid() }
         .sheet(isPresented: $showFilters) {
             if let discover = core.discover {
                 DiscoverFilterPanel(prefs: catalogPrefs,
@@ -90,7 +90,9 @@ struct DiscoverView: View {
     private static let currentYear = Calendar.current.component(.year, from: Date())
 
     private func seed() {
-        focusModel.seedIfEmpty(core.discover?.items.first?.focusedHero)
+        let filters = catalogPrefs.discoverFilters
+        let first = core.discover?.items.first { !filters.isActive || filters.matches($0, currentYear: Self.currentYear) }
+        focusModel.seedIfEmpty(first?.focusedHero)
     }
 
     private func typeChips(_ types: [CoreSelectableType]) -> some View {
@@ -100,7 +102,10 @@ struct DiscoverView: View {
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
                 ForEach(shown) { type in
-                    Button { core.selectDiscover(type.request) } label: { Text(type.type.capitalized) }
+                    Button {
+                        if !type.selected { focusModel.resetFocus() }
+                        core.selectDiscover(type.request)
+                    } label: { Text(type.type.capitalized) }
                         .buttonStyle(ChipButtonStyle(selected: type.selected))
                 }
             }
@@ -112,7 +117,10 @@ struct DiscoverView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
                 ForEach(catalogs) { catalog in
-                    Button { core.selectDiscover(catalog.request) } label: { Text(catalog.catalog).lineLimit(1) }
+                    Button {
+                        if !catalog.selected { focusModel.resetFocus() }
+                        core.selectDiscover(catalog.request)
+                    } label: { Text(catalog.catalog).lineLimit(1) }
                         .buttonStyle(ChipButtonStyle(selected: catalog.selected))
                 }
             }
@@ -127,7 +135,10 @@ struct DiscoverView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(genre.options) { option in
-                        Button { core.selectDiscover(option.request) } label: { Text(AddonTerms.localize(option.label)).lineLimit(1) }
+                        Button {
+                            if !option.selected { focusModel.resetFocus() }
+                            core.selectDiscover(option.request)
+                        } label: { Text(AddonTerms.localize(option.label)).lineLimit(1) }
                             .buttonStyle(ChipButtonStyle(selected: option.selected))
                     }
                 }

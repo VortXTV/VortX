@@ -85,7 +85,7 @@ dependency_version() {
 }
 kotlin_version="$(catalog_version kotlin)"
 junit_version="$(catalog_version junit)"
-test "$kotlin_version" = 2.4.21
+test "$kotlin_version" = 2.5.0
 compiler="$(jar org.jetbrains.kotlin kotlin-compiler-embeddable "$kotlin_version")"
 compiler_pom="$(cached_file org.jetbrains.kotlin kotlin-compiler-embeddable "$kotlin_version" pom)"
 junit_pom="$(cached_file junit junit "$junit_version" pom)"
@@ -93,7 +93,6 @@ stdlib_pom="$(cached_file org.jetbrains.kotlin kotlin-stdlib "$kotlin_version" p
 stdlib="$(jar org.jetbrains.kotlin kotlin-stdlib "$kotlin_version")"
 test "$(dependency_version "$compiler_pom" kotlin-stdlib)" = "$kotlin_version"
 build_tools="$(jar org.jetbrains.kotlin kotlin-build-tools-api "$(dependency_version "$compiler_pom" kotlin-build-tools-api)")"
-script_runtime="$(jar org.jetbrains.kotlin kotlin-script-runtime "$(dependency_version "$compiler_pom" kotlin-script-runtime)")"
 reflect="$(jar org.jetbrains.kotlin kotlin-reflect "$(dependency_version "$compiler_pom" kotlin-reflect)")"
 daemon="$(jar org.jetbrains.kotlin kotlin-daemon-embeddable "$(dependency_version "$compiler_pom" kotlin-daemon-embeddable)")"
 compiler_coroutines="$(jar org.jetbrains.kotlinx kotlinx-coroutines-core-jvm "$(dependency_version "$compiler_pom" kotlinx-coroutines-core-jvm)")"
@@ -101,7 +100,7 @@ compiler_coroutines="$(jar org.jetbrains.kotlinx kotlinx-coroutines-core-jvm "$(
 annotations="$(jar org.jetbrains annotations "$(dependency_version "$stdlib_pom" annotations)")"
 junit="$(jar junit junit "$junit_version")"
 hamcrest="$(jar org.hamcrest hamcrest-core "$(dependency_version "$junit_pom" hamcrest-core)")"
-compiler_cp="$compiler:$build_tools:$stdlib:$script_runtime:$reflect:$daemon:$compiler_coroutines:$annotations"
+compiler_cp="$compiler:$build_tools:$stdlib:$reflect:$daemon:$compiler_coroutines:$annotations"
 runtime_cp="$stdlib:$annotations:$junit:$hamcrest"
 production_sources=("$player/PlaybackStartupPresentation.kt")
 test_sources=("$test_player/PlaybackStartupPresentationTest.kt")
@@ -119,7 +118,7 @@ origin_sources=(
     "$repo/android/app/src/main/res/values/strings.xml"
     "$catalog" "$repo/android/app/build.gradle.kts" "${BASH_SOURCE[0]}" "$helpers/source-contracts.mjs"
 )
-dependencies=("$compiler" "$build_tools" "$stdlib" "$script_runtime" "$reflect" "$daemon"
+dependencies=("$compiler" "$build_tools" "$stdlib" "$reflect" "$daemon"
     "$compiler_coroutines" "$annotations" "$junit" "$hamcrest" "$compiler_pom" "$junit_pom" "$stdlib_pom"
     "$java_bin" "$java_release")
 sdk_sources=()
@@ -152,19 +151,16 @@ if "$with_exo"; then
     runtime_cp="$runtime_cp:$guava:$annotation_jvm:$annotation_classes"
     sdk_root="${ANDROID_HOME:-${HOME}/Library/Android/sdk}"
     compile_sdk="$(sed -n 's/^    compileSdk = \([0-9][0-9]*\)$/\1/p' "$repo/android/app/build.gradle.kts")"
-    test -n "$compile_sdk"
+    compile_minor="$(sed -n 's/^    compileSdkMinor = \([0-9][0-9]*\)$/\1/p' "$repo/android/app/build.gradle.kts")"
+    test -n "$compile_sdk" && test -n "$compile_minor" || exit 1
+    compile_sdk="$compile_sdk.$compile_minor"
     if test -n "${VORTX_FIRST_FRAME_ANDROID_JAR:-}"; then
         android_jar="$VORTX_FIRST_FRAME_ANDROID_JAR"
     else
-        sdk_candidates=()
-        sdk_candidate_count=0
-        for candidate in "$sdk_root/platforms/android-$compile_sdk/android.jar" "$sdk_root/platforms/android-$compile_sdk.0/android.jar"; do
-            if test -f "$candidate"; then sdk_candidates+=("$candidate"); sdk_candidate_count=$((sdk_candidate_count + 1)); fi
-        done
-        test "$sdk_candidate_count" -eq 1 || {
+        android_jar="$sdk_root/platforms/android-$compile_sdk/android.jar"
+        test -f "$android_jar" || {
             printf 'Need one real cached compileSdk %s android.jar or explicit VORTX_FIRST_FRAME_ANDROID_JAR; SDK gate remains OPEN.\n' "$compile_sdk" >&2; exit 1;
         }
-        android_jar="${sdk_candidates[0]}"
     fi
     test -f "$android_jar"
     sdk_sources+=("$android_jar")

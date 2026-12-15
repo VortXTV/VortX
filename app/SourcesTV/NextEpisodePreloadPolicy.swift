@@ -77,13 +77,6 @@ struct NextEpisodePreloadPolicy: Equatable {
         NextEpisodePreparationBudget.requestTimeout(addon: addon, wantedAddon: wantedAddon)
     }
 
-    /// NZBs are resolved by NNTP/cloud, not by a torrent info-hash cache. The caller still owns the
-    /// absolute preparation deadline; admitting an NZB must not remove the uncached-torrent gate.
-    static func shouldResolveCandidate(hasDirectURL: Bool, isUsenet: Bool,
-                                       hasCachedEpisodeTorrent: Bool) -> Bool {
-        hasDirectURL || isUsenet || hasCachedEpisodeTorrent
-    }
-
     private(set) var target: Target?
     private(set) var activeAttempt: Attempt?
     private(set) var ready = false
@@ -147,7 +140,7 @@ struct NextEpisodePreloadPolicy: Equatable {
     mutating func complete(_ attempt: Attempt, success: Bool, now: TimeInterval) -> Completion {
         guard target == attempt.target, activeAttempt == attempt else { return .stale }
         activeAttempt = nil
-        if success {
+        if success, now < attempt.deadline {
             ready = true
             nextRetryAt = nil
             return .ready
@@ -175,6 +168,19 @@ struct NextEpisodePreloadPolicy: Equatable {
         }
         ready = false
         regularAttempts = Self.maxRegularAttempts
+        nextRetryAt = nil
+        return true
+    }
+
+    /// The ready value outlived the prepared-value limit (thirty minutes, `PreparedEpisodeAttemptPolicy`): the
+    /// viewer paused, or the box slept. It is never consumed. Exactly one replacement attempt is reopened, the
+    /// credits attempt, so a long pause re-prepares once, close to when the value is used, and never per tick.
+    @discardableResult
+    mutating func preparedValueExpired(for requestedTarget: Target) -> Bool {
+        guard target == requestedTarget, ready, activeAttempt == nil else { return false }
+        ready = false
+        regularAttempts = Self.maxRegularAttempts
+        nearCreditsAttempted = false
         nextRetryAt = nil
         return true
     }
@@ -319,5 +325,38 @@ final class NextEpisodeTorrentPreparationLease: @unchecked Sendable {
         lock.withLock {
             disposition == .active && createSucceeded
         }
+    }
+}
+
+/// An early Next refuses a raw-torrent preparation that has not warmed yet and resolves the episode cold. The cold
+/// pick is usually the same hash, and removing that engine only to create it again starts the swarm over with no
+/// peers. The refused engine is held until the cold pick is known, then kept only when the pick is that same raw
+/// torrent. The playing engine is never removed by preparation cleanup.
+enum RefusedTorrentRetention {
+    /// The held engine and the episode-switch generation of the advance that holds it.
+    struct Hold: Equatable {
+        let hash: String
+        let generation: Int
+    }
+
+    /// The hash to hold across the refusal: a raw-torrent preparation for this exact episode and continuity choice.
+    /// An instant-source binge never plays a raw torrent, so nothing is held for it.
+    static func retainedHash(preparedEpisodeID: String?, targetEpisodeID: String, sameChoice: Bool,
+                             isRawTorrent: Bool, keepsInstantSource: Bool, hash: String?) -> String? {
+        guard preparedEpisodeID == targetEpisodeID, sameChoice, isRawTorrent, !keepsInstantSource,
+              let hash = hash?.lowercased(), !hash.isEmpty else { return nil }
+        return hash
+    }
+
+    /// The preparation hashes cleanup may remove: never the playing engine and never the held one.
+    static func removableHashes(_ hashes: Set<String>, current: String?, held: String?) -> Set<String> {
+        hashes.filter { $0 != current?.lowercased() && $0 != held?.lowercased() }
+    }
+
+    /// Whether releasing the held hash removes its engine: only when the pick is not that same raw torrent and
+    /// the engine is not the one playing.
+    static func closesHeld(_ held: String, keeping pickedRawTorrentHash: String?, current: String?) -> Bool {
+        let held = held.lowercased()
+        return held != pickedRawTorrentHash?.lowercased() && held != current?.lowercased()
     }
 }

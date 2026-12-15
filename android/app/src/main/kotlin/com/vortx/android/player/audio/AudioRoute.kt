@@ -99,6 +99,21 @@ data class AudioRoute(
             return selectRoute(routed, connected)
         }
 
+        /** Android's media routing hint. Connected-device fallback and guessed channel counts stay out of the UI. */
+        internal fun reportedMediaDevice(context: Context): Pair<Int, AudioRouteKind>? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+            return runCatching {
+                val manager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    ?: return null
+                val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build()
+                val device = manager.getAudioDevicesForAttributes(attributes).singleOrNull() ?: return null
+                // Digital line out is grouped with HDMI for policy, but need not actually be HDMI.
+                if (!device.isSink || device.id <= 0 || device.type == AudioDeviceInfo.TYPE_LINE_DIGITAL) return null
+                device.id to (kindFor(device.type) ?: return null)
+            }.getOrNull()
+        }
+
         /** Pure route-selection seam for policy tests. [routed] is already ordered by Android preference. */
         internal fun selectRoute(
             routed: List<AudioRoute>,

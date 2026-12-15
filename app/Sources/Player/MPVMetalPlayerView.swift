@@ -27,6 +27,7 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
     private func makeController(_ context: Context) -> MPVMetalViewController {
         let mpv = MPVMetalViewController()
         mpv.playDelegate = coordinator
+        mpv.nativePlaybackLease = coordinator.nativePlaybackLease
         mpv.playUrl = coordinator.playUrl
         mpv.playHeaders = coordinator.playHeaders
         mpv.playUrlLive = coordinator.playLive
@@ -136,7 +137,17 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
         // controller or an AVFoundation engine; whichever is assigned here is what the chrome talks to.
         weak var player: (any PlayerEngine)?
 
-        var playUrl : URL?
+        weak var nativePlaybackLease: UsenetNodeClient.OperationLease?
+        private var requestedPlayURL: URL?
+        var playUrl : URL? {
+            get {
+                guard let requestedPlayURL,
+                      UsenetNodeClient.OperationLease.admitsMedia(requestedPlayURL, lease: nativePlaybackLease)
+                else { return nil }
+                return requestedPlayURL
+            }
+            set { requestedPlayURL = newValue }
+        }
         var playHeaders: [String: String]?
         var playLive = false
         /// yt-direct adaptive pair: external audio stream mounted with the (video-only) playUrl at load.
@@ -160,8 +171,21 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
         var onPropertyChange: ((any PlayerEngine, String, Any?, PlayerLoadToken) -> Void)?
         var onTap: (() -> Void)?
 
+        /// Transfer the exact proposed source to this load. A delayed engine open must
+        /// recheck the original lease, even if another source has since taken its place.
+        func prepareNativeLoad(_ url: URL, lease: UsenetNodeClient.OperationLease?, on player: any PlayerEngine) {
+            (player as? MPVMetalViewController)?.nativePlaybackLease = lease
+            let admission = UsenetNodeClient.OperationLease.nativeAdmission(for: url, lease: lease)
+            (player as? AVPlayerEngineController)?.nextNativeMediaAdmission = admission
+            #if VORTX_AETHER_ENGINE
+            (player as? AetherEngineController)?.nextNativeMediaAdmission = admission
+            #endif
+        }
+
         func play(_ url: URL) {
-            player?.loadFile(url, headers: playHeaders, live: playLive)
+            guard let player, UsenetNodeClient.OperationLease.admitsMedia(url, lease: nativePlaybackLease) else { return }
+            prepareNativeLoad(url, lease: nativePlaybackLease, on: player)
+            player.loadFile(url, headers: playHeaders, live: playLive)
         }
 
         func propertyChange(propertyName: String, data: Any?, loadToken: PlayerLoadToken) {
@@ -170,6 +194,10 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
                     callbackToken: loadToken, activeToken: player.activeLoadToken
                   ) else { return }
 
+            // Check the accepted load. The proposed replacement can already
+            // own the surface when an old progress or terminal event arrives.
+            guard (player as? MPVMetalViewController)?.nativeMediaAdmission?() != false,
+                  (player as? AVPlayerEngineController)?.nativeMediaAdmission?() != false else { return }
             self.onPropertyChange?(player, propertyName, data, loadToken)
         }
     }

@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -248,8 +249,20 @@ class RawTransportContract(unittest.TestCase):
 
 
 class CliCapabilityContract(unittest.TestCase):
-    old_help = b"USAGE\n  gh api <endpoint> [flags]\n\nFLAGS\n  -X, --method string   HTTP method\n\nLEARN MORE\n  https://cli.github.com/manual\n"
-    new_help = old_help.replace(b"FLAGS\n", b"FLAGS\n      --allow-escape-sequences   Allow printing terminal escape sequences\n", 1)
+    """The raw escape option comes from one functional probe, `gh api --allow-escape-sequences --help`.
+
+    A CLI that knows the flag prints the API help and exits 0. An older one refuses the flag itself and exits 1.
+    The help layout is never parsed, so a new layout (gh 2.106.1 broke the old parser) cannot change the answer.
+    """
+    flag = ("--allow-escape-sequences",)
+    accepted = (b"Makes an authenticated HTTP request to the GitHub API and prints the response.\n\n"
+                b"USAGE\n  gh api <endpoint> [flags]\n\nFLAGS\n"
+                b"      --allow-escape-sequences   Allow printing terminal escape sequences\n"
+                b"  -X, --method string            HTTP method\n\nLEARN MORE\n  https://cli.github.com/manual\n")
+    # The kind of layout the old help parser refused: the flag named again in another flag's description.
+    accepted_reworded = accepted.replace(b"HTTP method\n", b"HTTP method (raw output needs --allow-escape-sequences)\n", 1)
+    refused = (b"unknown flag: --allow-escape-sequences\n\nUsage:  gh api <endpoint> [flags]\n\n"
+               b"Flags:\n  -X, --method string   HTTP method\n\n")
     version = b"gh version 2.96.0 (fixture)\nhttps://github.com/cli/cli/releases/tag/v2.96.0\n"
 
     def setUp(self):
@@ -258,40 +271,68 @@ class CliCapabilityContract(unittest.TestCase):
     def tearDown(self):
         V.gh_raw_options.cache_clear()
 
-    def test_old_and_new_help_are_cached_once_with_version_and_help_hash_receipt(self):
-        for help_raw, expected in ((self.old_help, ()), (self.new_help, ("--allow-escape-sequences",)),
-                                   (self.new_help.replace(b"\n", b"\r\n"), ("--allow-escape-sequences",))):
-            with self.subTest(expected=expected):
-                V.gh_raw_options.cache_clear()
-                with mock.patch.object(V, "gh_metadata", side_effect=(help_raw, self.version)) as metadata, \
-                        mock.patch.object(V.sys, "stderr", io.StringIO()) as recorded:
-                    self.assertEqual(V.gh_raw_options(), expected)
-                    self.assertEqual(V.gh_raw_options(), expected)
-                self.assertEqual(metadata.call_args_list, [mock.call(("api", "--help")), mock.call(("--version",))])
-                lines = recorded.getvalue().splitlines()
-                self.assertEqual(len(lines), 1)
-                observed = json.loads(lines[0].removeprefix("GitHub raw transport capability: "))
-                self.assertEqual(observed, {"schemaVersion": 1, "version": "gh version 2.96.0 (fixture)",
-                                           "versionSha256": hashlib.sha256(self.version).hexdigest(),
-                                           "apiHelpSha256": hashlib.sha256(help_raw).hexdigest(),
-                                           "apiHelpBytes": len(help_raw), "rawOptions": list(expected)})
+    def capability(self, probe):
+        V.gh_raw_options.cache_clear()
+        with mock.patch.object(V, "gh_metadata", side_effect=(probe, (0, self.version))) as metadata, \
+                mock.patch.object(V.sys, "stderr", io.StringIO()) as recorded:
+            options = V.gh_raw_options()
+            self.assertEqual(V.gh_raw_options(), options)
+        # Probed once per run, in this order, and cached for every later raw read.
+        self.assertEqual(metadata.call_args_list,
+                         [mock.call(("api", "--allow-escape-sequences", "--help")), mock.call(("--version",))])
+        lines = recorded.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        receipt = json.loads(lines[0].removeprefix("GitHub raw transport capability: "))
+        status, raw = probe
+        self.assertEqual(receipt, {"schemaVersion": 2, "version": "gh version 2.96.0 (fixture)",
+                                   "versionSha256": hashlib.sha256(self.version).hexdigest(),
+                                   "probe": ["gh", "api", "--allow-escape-sequences", "--help"],
+                                   "probeExit": status, "probeSha256": hashlib.sha256(raw).hexdigest(),
+                                   "probeBytes": len(raw), "rawOptions": list(options)})
+        return options
 
-    def test_unrecognized_truncated_control_and_ambiguous_capability_help_reject(self):
-        malformed = (b"", b"not api help\n", self.old_help.replace(b"LEARN MORE", b"TRUNCATED"),
-                     self.old_help + b"\x1b[31m", self.old_help + b"--allow-escape-sequences\n",
-                     self.new_help.replace(b"FLAGS\n", b"FLAGS\n      --allow-escape-sequences   Duplicate\n", 1),
-                     self.new_help.replace(b"--allow-escape-sequences ", b"--allow-escape-sequences-other "))
-        for help_raw in malformed:
-            with self.subTest(help_raw=help_raw):
+    def test_a_cli_that_accepts_the_flag_gets_it(self):
+        for raw in (self.accepted, self.accepted.replace(b"\n", b"\r\n"), self.accepted_reworded):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.capability((0, raw)), self.flag)
+
+    def test_a_cli_that_refuses_the_flag_gets_no_option(self):
+        for raw in (self.refused, self.refused.replace(b"\n", b"\r\n"), b"unknown flag: --allow-escape-sequences"):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.capability((1, raw)), ())
+
+    def test_any_other_probe_answer_fails_closed_without_a_receipt(self):
+        unrecognized = (
+            (1, b"unknown flag: --allow-escape-sequences-v2\n"),
+            (1, b"unknown shorthand flag: 'a' in -allow-escape-sequences\n"),
+            (1, b"accepts at most 1 arg(s), received 2\n"),
+            (1, b"error: unknown flag: --allow-escape-sequences\n"),
+            (1, b"\nunknown flag: --allow-escape-sequences\n"),
+            (1, b"Usage:  gh api <endpoint> [flags]\nunknown flag: --allow-escape-sequences\n"),
+            (1, b""),
+            (1, self.refused + b"\x1b[31m"),
+            (0, self.accepted + b"\x1b[31m"),
+            (2, self.refused),
+            (4, self.accepted),
+            (-9, self.refused),
+        )
+        for probe in unrecognized:
+            with self.subTest(probe=probe):
                 V.gh_raw_options.cache_clear()
-                with mock.patch.object(V, "gh_metadata", side_effect=(help_raw, self.version)), \
-                        self.assertRaises(ValueError):
+                with mock.patch.object(V, "gh_metadata", side_effect=(probe, (0, self.version))), \
+                        mock.patch.object(V.sys, "stderr", io.StringIO()) as recorded, self.assertRaises(ValueError):
                     V.gh_raw_options()
+                self.assertEqual(recorded.getvalue(), "")
 
-    def test_unrecognized_version_rejects_before_raw_download(self):
-        with mock.patch.object(V, "gh_metadata", side_effect=(self.old_help, b"unknown version\n")), \
-                self.assertRaisesRegex(ValueError, "unrecognized CLI version metadata"):
-            V.gh_raw_options()
+    def test_unrecognized_or_failed_version_rejects_before_raw_download(self):
+        for version, message in (((0, b"unknown version\n"), "unrecognized CLI version metadata"),
+                                 ((1, self.version), "CLI metadata command failed")):
+            for probe in ((0, self.accepted), (1, self.refused)):
+                with self.subTest(version=version, probe=probe):
+                    V.gh_raw_options.cache_clear()
+                    with mock.patch.object(V, "gh_metadata", side_effect=(probe, version)), \
+                            self.assertRaisesRegex(ValueError, message):
+                        V.gh_raw_options()
 
     def test_failed_capability_does_not_spawn_or_retry_raw_download(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -303,9 +344,19 @@ class CliCapabilityContract(unittest.TestCase):
             raw.assert_not_called()
             self.assertFalse(destination.exists())
 
+    def test_the_installed_cli_answers_the_probe(self):
+        # The real CLI on this machine, local commands only: neither --help nor --version makes a request.
+        # A CLI release whose answer is neither outcome fails here, before any release check depends on it.
+        self.assertIsNotNone(shutil.which("gh"), "the hosted checker needs the GitHub CLI on PATH")
+        with mock.patch.object(V.sys, "stderr", io.StringIO()) as recorded:
+            options = V.gh_raw_options()
+        self.assertIn(options, ((), self.flag))
+        receipt = json.loads(recorded.getvalue().splitlines()[0].removeprefix("GitHub raw transport capability: "))
+        self.assertEqual(receipt["probeExit"], 0 if options else 1)
+
 
 class BoundedCliMetadataContract(unittest.TestCase):
-    def capture(self, chunks, status=0, ready=True):
+    def capture(self, chunks, status=0, ready=True, arguments=("api", "--allow-escape-sequences", "--help")):
         process = RawProcess(b"", status)
         process.stdout = mock.Mock()
         process.stdout.fileno.return_value = 42
@@ -317,34 +368,46 @@ class BoundedCliMetadataContract(unittest.TestCase):
                 mock.patch.object(V.selectors, "DefaultSelector", return_value=manager), \
                 mock.patch.object(V.os, "read", side_effect=chunks) as read:
             try:
-                result = V.gh_metadata(("api", "--help"))
+                result = V.gh_metadata(arguments)
             finally:
                 self.assertTrue(process.stdout.close.called)
-                self.assertEqual(popen.call_args.args[0], ["gh", "api", "--help"])
+                self.assertEqual(popen.call_args.args[0], ["gh", *arguments])
                 self.assertEqual(popen.call_args.kwargs, {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT})
                 for call in read.call_args_list:
                     self.assertEqual(call.args[0], 42)
                     self.assertLessEqual(call.args[1], 4096)
         return result, process
 
-    def test_bounded_help_capture_preserves_exact_bytes(self):
-        result, process = self.capture([b"help\r\n", b"more\n", b""])
-        self.assertEqual(result, b"help\r\nmore\n")
-        self.assertFalse(process.killed)
+    def test_bounded_capture_preserves_exact_bytes_and_the_exit_code(self):
+        for status in (0, 1):
+            with self.subTest(status=status):
+                result, process = self.capture([b"help\r\n", b"more\n", b""], status)
+                self.assertEqual(result, (status, b"help\r\nmore\n"))
+                self.assertFalse(process.killed)
+        result, _ = self.capture([b"gh version 2.96.0\n", b""], 0, arguments=("--version",))
+        self.assertEqual(result, (0, b"gh version 2.96.0\n"))
 
-    def test_metadata_nonzero_empty_overflow_and_timeout_fail_cleanly(self):
-        cases = (([b"help", b""], 1, True, "CLI metadata command failed"),
-                 ([b""], 0, True, "CLI metadata is empty"),
-                 ([b"x" * 4096] * 16 + [b"x"], 0, True, "CLI metadata exceeds bound"),
-                 ([], 0, False, "CLI metadata timed out"))
-        for chunks, status, ready, message in cases:
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                self.capture(chunks, status, ready)
+    def test_metadata_unexpected_exit_empty_overflow_and_timeout_fail_cleanly(self):
+        probe, version = ("api", "--allow-escape-sequences", "--help"), ("--version",)
+        cases = (([b"help", b""], 2, True, probe, "CLI metadata command failed"),
+                 ([b"help", b""], -9, True, probe, "CLI metadata command failed"),
+                 ([b"gh version 2.96.0\n", b""], 1, True, version, "CLI metadata command failed"),
+                 ([b""], 0, True, probe, "CLI metadata is empty"),
+                 ([b""], 1, True, probe, "CLI metadata is empty"),
+                 ([b"x" * 4096] * 16 + [b"x"], 0, True, probe, "CLI metadata exceeds bound"),
+                 ([], 0, False, probe, "CLI metadata timed out"))
+        for chunks, status, ready, arguments, message in cases:
+            with self.subTest(message=message, status=status, arguments=arguments), \
+                    self.assertRaisesRegex(ValueError, message):
+                self.capture(chunks, status, ready, arguments)
 
     def test_only_fixed_local_metadata_commands_are_admitted(self):
-        with mock.patch.object(V.subprocess, "Popen") as popen, self.assertRaises(ValueError):
-            V.gh_metadata(("api", "releases/456"))
-        popen.assert_not_called()
+        for arguments in (("api", "releases/456"), ("api", "--help"), ("api", "--allow-escape-sequences"),
+                          ("api", "--help", "--allow-escape-sequences"), ("version",)):
+            with self.subTest(arguments=arguments), mock.patch.object(V.subprocess, "Popen") as popen, \
+                    self.assertRaisesRegex(ValueError, "unsupported CLI metadata command"):
+                V.gh_metadata(arguments)
+            popen.assert_not_called()
 
 
 class DraftIdentityAndUrlContract(unittest.TestCase):

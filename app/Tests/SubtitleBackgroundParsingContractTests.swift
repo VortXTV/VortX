@@ -46,6 +46,11 @@ private final class FixtureItem: @unchecked Sendable {}
 }
 private struct FixtureSelectionIntent { mutating func selectExternalSubtitle() {} }
 @MainActor private final class FixtureEngine {
+    enum AlignmentCause { case successor }
+    var retiredAlignments = 0
+    func retireSubtitleAlignment(cause: AlignmentCause) { retiredAlignments += 1 }
+    var externalSubtitlePermit: (@Sendable () -> Bool)? = { false }
+    var externalLocalSubtitleID: URL? = URL(fileURLWithPath: "/fixture.srt")
     var externalSubtitleRequestRevision: UInt64 = 0
     var activeLoadToken: Int? = 1
     var item: FixtureItem? = FixtureItem()
@@ -104,6 +109,8 @@ private struct FixtureSelectionIntent { mutating func selectExternalSubtitle() {
         await awaitCondition("owned parser started") { ControlledSubtitleParser.control.starts == 2 }
         ControlledSubtitleParser.control.proceed()
         await awaitCondition("owned captions published") { engine.results.count == 3 }
+        check("remote selection supersedes local ownership", engine.retiredAlignments > 0
+              && engine.externalSubtitlePermit == nil && engine.externalLocalSubtitleID == nil)
         check("owned completion publishes exact production cues once", engine.results[2] && engine.subtitleRenderer.loads.count == 1
               && engine.subtitleRenderer.loads[0].first?.text == "Owned cue" && engine.nativeDeselections == 1)
 

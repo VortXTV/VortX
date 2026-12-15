@@ -55,7 +55,7 @@ extension StreamRanking {
     static func applyUserFilters(_ groups: [CoreStreamSourceGroup], debridCachedHashes: Set<String>) -> [CoreStreamSourceGroup] { groups }
     static func firstPinned(_ groups: [CoreStreamSourceGroup], pin: ResolvedPin?) -> CoreStream? { nil }
     static func score(_ stream: CoreStream, debridCachedHashes: Set<String>) -> Int { 0 }
-    static func pinBonus(_ stream: CoreStream, addon: String, pin: ResolvedPin?) -> Int { 0 }
+    static func pinBonus(_ stream: CoreStream, addon: String, groupID: String, pin: ResolvedPin?) -> Int { 0 }
 }
 
 @main @MainActor private enum AppleUsenetAdmissionTests {

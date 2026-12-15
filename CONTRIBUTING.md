@@ -7,7 +7,7 @@ guide covers the few things that keep that fast.
 
 ## Licensing and the CLA
 
-VortX source code is licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE)).
+The public app code is covered by the [license in LICENSE](LICENSE).
 The VortX name and logo are separate from the code licence and are covered by the
 brand-use policy in [TRADEMARK.md](TRADEMARK.md).
 
@@ -50,6 +50,12 @@ feat(tvos): add a resume button to the series hero
 fix(ios): stop the player straddling the previous title
 chore: bump the fetch script pins
 ```
+
+### Using the Contributor Engine
+
+[Request a kit in the access discussion](https://github.com/orgs/VortXTV/discussions/335) and read the [local build guide](docs/CONTRIBUTOR-ENGINE.md). You can contribute documentation and run many tests without a kit.
+
+Read the [engine binary licence](ENGINE-BINARY-LICENSE.md) before building. Keep the kit and any apps you build with it local. Share your app source changes and test results without attaching binaries, credentials or private logs.
 
 ### Engine source never reaches this repo
 

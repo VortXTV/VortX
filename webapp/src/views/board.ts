@@ -1,89 +1,84 @@
+import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
-import { catalogRefs, fetchCatalog, fetchTopPicks, type CatalogRef } from "../lib/addon";
+import { catalogRefs, detailMeta, fetchCatalog, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { icon } from "../lib/icons";
-import { continueWatching, hiddenRailCount, isRailHidden, libraryItems } from "../lib/store";
+import { continueWatching, hiddenRailCount, isRailHidden, libraryText, retirePosterSaves, savedPosterItems } from "../lib/store";
+import { catalogLayout } from "./catalogLayout";
+import { personaliseBoard } from "./homePersonalisation";
+import { canDisplaySavedPosters, onSessionAuthority, sessionOwner } from "../lib/vault";
 
 // The Home board: one poster rail per loadable catalog across the installed add-ons (the same shape as
 // desktop/src/main.ts renderBoard, but fetched directly from the add-on protocol instead of read from
 // the engine's `board` model). Rails stream in as their fetches resolve so the page fills progressively.
 // A route disposal or newer board load invalidates all callbacks owned by the previous surface.
 let boardGeneration = 0;
+let releaseBoard: (() => void) | undefined;
 
 /** Stable identity for a catalog rail (type:id:addon), used to remember which rails the user hid. */
 function railKey(ref: CatalogRef): string {
   return `${ref.def.type}:${ref.def.id}:${ref.addon.manifest.id ?? ""}`;
 }
 
+/** A missing route cannot identify a catalogue choice or form a usable request. */
+function homeCatalogs(addons: Addon[]): CatalogRef[] {
+  return catalogRefs(addons).filter(({ addon, def }) => libraryText(addon.transportUrl) &&
+    (addon.manifest.id == null || libraryText(addon.manifest.id)) && libraryText(def.type) && libraryText(def.id));
+}
+
 /** Render the static Home shell; rails are filled in by loadBoard as catalogs resolve. */
-export function renderBoardShell(host: HTMLElement, addons: Addon[]): void {
-  const refs = catalogRefs(addons);
+export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
+  const order = addonOrder(addons, "catalog", "home");
+  const refs = homeCatalogs(order.addons);
   if (!refs.length) {
     host.innerHTML = emptyBoard();
-    return;
+    return order;
   }
   // Skip hidden rails, but keep the ORIGINAL index so loadBoard's rail-body-${i} lookups stay aligned
   // (a hidden rail simply has no body element, so loadBoard skips it).
-  const rails = refs
-    .map((ref, i) => {
-      if (isRailHidden(railKey(ref))) return "";
-      const title = escapeHtml(railTitle(ref));
+  const layout = order.bound ? catalogLayout(refs) : undefined;
+  const rails = (layout?.indices ?? refs.map((_, i) => i))
+    .map(i => {
+      const ref = refs[i];
+      if (layout?.hidden.has(i) || isRailHidden(railKey(ref))) return "";
+      const title = escapeHtml(layout?.names[i] ?? railTitle(ref));
       return `
       <section class="rail-section" aria-labelledby="rail-${i}">
         <div class="rail-head">
           <h2 class="rail-title" id="rail-${i}">${title}</h2>
+          <button type="button" id="feature-${i}" data-feature class="board-unhide" hidden aria-label="Feature ${title} from ${escapeHtml(libraryText(ref.addon.manifest.name) ? ref.addon.manifest.name : "catalog")}">Feature</button>
           <button class="rail-hide" data-action="hide-rail" data-rail-key="${escapeHtml(railKey(ref))}" title="Hide this row" aria-label="Hide ${title}">×</button>
+        </div>
+        <div class="board-tools" data-catalog-controls hidden role="group" aria-labelledby="rail-${i}">
+          <button class="board-unhide" id="catalog-up-${i}" type="button">Move up</button>
+          <button class="board-unhide" id="catalog-down-${i}" type="button">Move down</button>
+          <input class="search-input" id="catalog-name-${i}" aria-label="Row name, leave blank to restore" maxlength="60" autocomplete="off" placeholder="${escapeHtml(railTitle(ref))}">
+          <button class="board-unhide" id="catalog-save-${i}" type="button">Save name</button>
         </div>
         <div class="rail" id="rail-body-${i}" role="list">${railSkeleton()}</div>
       </section>`;
     })
     .join("");
   const hidden = hiddenRailCount();
-  const tools = `<div class="board-tools"><button id="rail-unhide" class="board-unhide" data-action="show-hidden"${hidden ? "" : " hidden"}>Show ${hidden} hidden row${hidden === 1 ? "" : "s"}</button></div>`;
-  host.innerHTML = `<div class="board">${tools}<section class="featured" id="featured" aria-label="Featured" hidden></section>${continueWatchingRail()}${topPicksPlaceholder()}${rails}</div>`;
+  const tools = `<div class="board-tools">
+    <span id="home-status" role="status"></span>
+    <button class="board-unhide" id="edit-catalogs" type="button" aria-expanded="false" hidden>Edit rows</button>
+    <button class="board-unhide" id="catalog-reset" type="button" hidden>Reset order and names</button>
+    <span id="catalog-status" role="status"></span>
+    <button class="board-unhide" id="featured-auto" type="button" hidden>Automatic spotlight</button>
+    <button class="board-unhide" id="home-restore-picks" type="button" hidden>Restore dismissed picks</button>
+    <button id="rail-unhide" class="board-unhide" data-action="show-hidden"${hidden ? "" : " hidden"}>Show ${hidden} hidden row${hidden === 1 ? "" : "s"}</button></div>`;
+  host.innerHTML = `<div class="board">${tools}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? continueWatchingRail() : ""}${topPicksPlaceholder()}${rails}</div>`;
+  return { ...order, layout };
 }
 
-/** The seed titles for Top Picks: recent watch history then library, de-duped by id (recency-first). */
-function topPicksSeeds(): MetaItem[] {
-  const seen = new Set<string>();
-  const seeds: MetaItem[] = [];
-  for (const e of [...continueWatching(), ...libraryItems()]) {
-    if (seen.has(e.id)) continue;
-    seen.add(e.id);
-    seeds.push(e);
-  }
-  return seeds;
-}
-
-/** A hidden "Top Picks for You" placeholder, rendered only when the user has seeds (watch history /
- *  library). loadTopPicks fills + reveals it, or removes it if there are no recommendations. */
 function topPicksPlaceholder(): string {
-  if (!topPicksSeeds().length) return "";
   return `
     <section class="rail-section" id="top-picks" aria-labelledby="rail-top-picks" hidden>
       <h2 class="rail-title" id="rail-top-picks">Top Picks for You</h2>
       <div class="rail" id="top-picks-body" role="list">${railSkeleton()}</div>
     </section>`;
-}
-
-/** Fill the Top Picks rail from genre-similar recommendations off the user's seeds; removes the section
- *  on cold start / no results. Fail-soft, async (does not block the catalog rails). */
-async function loadTopPicks(addons: Addon[], generation: number): Promise<void> {
-  const section = document.getElementById("top-picks");
-  const body = document.getElementById("top-picks-body");
-  if (!section || !body) return;
-  const seeds = topPicksSeeds();
-  const exclude = new Set(seeds.map((s) => s.id));
-  const picks = await fetchTopPicks(addons, seeds, exclude);
-  if (generation !== boardGeneration || document.getElementById("top-picks") !== section
-    || document.getElementById("top-picks-body") !== body) return;
-  if (!picks.length) {
-    section.remove();
-    return;
-  }
-  body.innerHTML = picks.map((m) => posterCard(m)).join("");
-  section.hidden = false;
 }
 
 /** A "Continue Watching" rail of in-progress titles, shown at the top of Home. Empty when nothing is
@@ -108,18 +103,46 @@ function continueWatchingRail(): string {
 }
 
 /** Fetch each catalog and paint its rail; bad add-ons leave an empty rail rather than failing Home. */
-export async function loadBoard(addons: Addon[]): Promise<void> {
+export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonOrder> & {
+  layout?: ReturnType<typeof catalogLayout>;
+} = addonOrder(addons, "catalog", "home")): Promise<void> {
   const generation = ++boardGeneration;
-  void loadTopPicks(addons, generation); // personalized rail; fills/removes itself, never blocks the catalog rails
-  const refs = catalogRefs(addons);
-  let heroSeeded = false;
+  releaseBoard?.();
+  const refs = homeCatalogs(order.addons);
+  // Only the rails change order. Keep metadata fallbacks in enabled installation order.
+  const enabled = new Set(order.addons);
+  const metadata = order.bound ? addons.filter(addon => enabled.has(addon)) : [];
+  const current = () => generation === boardGeneration && order.current();
+  const retire = () => {
+    if (generation !== boardGeneration) return;
+    disposeFeatured();
+    for (const id of ["featured", "top-picks"]) {
+      const slot = document.getElementById(id);
+      if (slot) { slot.innerHTML = ""; slot.hidden = true; }
+    }
+    const tools = document.getElementById("home-status")?.closest(".board-tools");
+    tools?.closest(".board")?.querySelectorAll(".rail-section").forEach(row => row.remove());
+    if (tools) {
+      tools.innerHTML = `<span role="status">Home has changed.</span>
+        <button class="board-unhide" id="home-reload" type="button">Reload Home</button>`;
+      tools.querySelector("#home-reload")?.addEventListener("click", () => location.reload());
+    }
+  };
+  if (!current()) { retire(); return; }
+  order.layout?.bind(current, railTitle);
+  const board = personaliseBoard(metadata, refs, current, posterCard, mountFeatured, retire);
+  releaseBoard = board.dispose;
   await Promise.all(
     refs.map(async (ref, i) => {
       const body = document.getElementById(`rail-body-${i}`);
-      const metas = await fetchCatalog(ref);
-      if (generation !== boardGeneration || !body || document.getElementById(`rail-body-${i}`) !== body) return;
+      if (!body || !current()) return;
+      const rows = await fetchCatalog(ref);
+      if (!current() || document.getElementById(`rail-body-${i}`) !== body) return;
       const section = body.closest(".rail-section");
+      const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type))
+        .map(item => detailMeta(item, item.type, item.id)).filter(item => item !== null);
       if (!metas.length) {
+        board.omit(i);
         section?.classList.add("rail-empty");
         body.innerHTML = "";
         return;
@@ -127,15 +150,7 @@ export async function loadBoard(addons: Addon[]): Promise<void> {
       // Wrap posterCard so map's index isn't passed as the `progress` arg (which would draw a full
       // progress track under every poster but the first).
       body.innerHTML = metas.slice(0, 30).map((m) => posterCard(m)).join("");
-      // Seed the featured hero from the first catalog that returns art-bearing items (usually the first
-      // rail, Cinemeta's popular). Top items become the rotation pool, mirroring the Apple home hero.
-      if (!heroSeeded) {
-        const pool = metas.filter((m) => Boolean(httpUrl(m.background) || httpUrl(m.poster))).slice(0, 5);
-        if (pool.length) {
-          heroSeeded = true;
-          mountFeatured(pool);
-        }
-      }
+      board.offer(i, metas);
     }),
   );
 }
@@ -201,13 +216,16 @@ export function mountFeatured(pool: MetaItem[]): void {
   stopHeroTimer();
   heroGeneration++;
   const host = document.getElementById("featured");
-  if (!host || !pool.length) return;
+  if (!host) return;
   heroPool = pool;
+  if (!pool.length) { host.innerHTML = ""; host.hidden = true; return; }
   heroIndex = 0;
   host.hidden = false;
   host.innerHTML = featuredHero(pool[0]);
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (reduced || pool.length < 2) return;
+  host.addEventListener("focusin", stopHeroTimer);
+  host.addEventListener("focusout", startHeroTimer);
   host.addEventListener("mouseenter", stopHeroTimer);
   host.addEventListener("mouseleave", startHeroTimer);
   startHeroTimer();
@@ -215,11 +233,12 @@ export function mountFeatured(pool: MetaItem[]): void {
 
 function startHeroTimer(): void {
   stopHeroTimer();
+  if (heroPool.length < 2 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   const generation = heroGeneration;
   const host = document.getElementById("featured");
   heroTimer = window.setInterval(() => {
     if (generation !== heroGeneration) return;
-    if (document.hidden) return; // pause while the tab is backgrounded
+    if (document.hidden || host?.contains?.(document.activeElement)) return;
     if (!host || document.getElementById("featured") !== host || heroPool.length < 2) {
       disposeFeatured();
       return;
@@ -252,10 +271,45 @@ function stopHeroTimer(): void {
  *  never fires against a detached DOM. */
 export function disposeFeatured(): void {
   boardGeneration++;
+  releaseBoard?.();
+  releaseBoard = undefined;
   heroGeneration++;
   stopHeroTimer();
   heroPool = [];
   heroIndex = 0;
+}
+
+// A detail hash encodes type and id separately. Duplicate cards share a key, movie/series
+// collisions do not. Read the current library once per change, never once per poster.
+let savedHrefs = new Set<string>();
+
+export function initSavedPosters(): void {
+  let { revision } = sessionOwner();
+  function refresh(): void {
+    const owner = sessionOwner();
+    if (revision !== owner.revision) {
+      retirePosterSaves();
+      revision = owner.revision;
+    }
+    const items = canDisplaySavedPosters(revision) ? savedPosterItems(owner.session?.account.id) : [];
+    savedHrefs = new Set(items.map(({ type, id }) =>
+      hashFor({ name: "detail", type, id })));
+    for (const card of document.body.querySelectorAll(".poster")) {
+      const badge = card.querySelector(".poster-saved");
+      if (!badge) continue;
+      if (savedHrefs.has(card.getAttribute("href") ?? "")) badge.removeAttribute("hidden");
+      else badge.setAttribute("hidden", "");
+    }
+  }
+  onSessionAuthority(refresh);
+  for (const event of ["vortx:library-changed", "vortx:profile-changed", "vortx:addons-changed"]) {
+    window.addEventListener(event, refresh);
+  }
+  window.addEventListener("storage", ({ key }) => {
+    if (!key || key.startsWith("vortx.web.library.v1") || key.startsWith("vortx.web.activeProfile.v1") ||
+        key === "vortx.web.profiles.v1") refresh();
+  });
+  refresh();
 }
 
 /** A single poster card linking to the detail route (an anchor, so it is keyboard-focusable). When a
@@ -275,6 +329,7 @@ export function posterCard(item: MetaItem, progress?: number): string {
   return `
     <a class="poster" role="listitem" href="${escapeHtml(href)}" title="${name}">
       ${inner}${bar}
+      <span class="poster-saved" role="img" aria-label="Saved in Library"${savedHrefs.has(href) ? "" : " hidden"}>${icon("bookmarkFill")}</span>
       <span class="poster-name">${name}</span>
     </a>`;
 }

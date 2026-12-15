@@ -2,6 +2,7 @@
 
 ## Using VortX
 
+- [Build 306 and Watch Party](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.2) · [Join VortX on Discord](https://discord.gg/p4cyzFYfNm)
 - [Install and update](INSTALLING.md): device requirements, VortX and VortX Lite, signing and Mac setup.
 - [Help and diagnostics](SUPPORT.md): profiles that do not open, sync and playback problems, and sharing logs safely.
 - [Release artifacts](RELEASE-ARTIFACTS.md): package names, the two Android packages, checksums and provenance.
@@ -12,6 +13,7 @@
 
 ## Developing and contributing
 
+- [Contributor Engine](CONTRIBUTOR-ENGINE.md) covers access, compatibility and local builds.
 - [Contributing](../CONTRIBUTING.md): focused changes, testing, generated projects and licensing.
 - [Building and source boundaries](BUILDING.md): what a public clone can build and what needs the VortX engine.
 - [Native release packaging](native-release-packaging.md): pinned inputs and the checks every release package passes.

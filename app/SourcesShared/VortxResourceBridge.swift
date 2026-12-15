@@ -33,6 +33,15 @@ indirect enum VortxJSON: Codable, Equatable, Sendable {
         guard case .object(let v) = self else { return nil }; return v[key]
     }
     var array: [VortxJSON]? { guard case .array(let v) = self else { return nil }; return v }
+    // History and library projections read several counters per row under the
+    // facade lock. Keep the original Codable conversion for all non-integer cases.
+    var projectedUInt64: UInt64? {
+        switch self {
+        case .unsigned(let value): return value
+        case .integer(let value): return UInt64(exactly: value)
+        default: return try? decode(UInt64.self)
+        }
+    }
     func decode<T: Decodable>(_ type: T.Type) throws -> T { try JSONDecoder().decode(type, from: JSONEncoder().encode(self)) }
 }
 
@@ -154,6 +163,105 @@ struct VortxResourceSnapshot: Sendable {
     /// Original registry identity, retained in memory only. A later configuration may reuse an addon
     /// ID with a different transport; it must not relabel an earlier response as that new source.
     let sourceURLs: [String: String]
+    #if DEBUG
+    var streamRows: StreamRows?
+
+    struct RowTrial: Encodable, Sendable {
+        let version = 1
+        let nonce: String
+        init?(enabled: Bool, request: VortxResourceRequest, addons: [VortxResourceAddon]) {
+            guard enabled, request.resource == .stream, (1...32).contains(addons.count) else { return nil }
+            nonce = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        }
+    }
+
+    // Only aggregate diagnostics escape the worker. No row, nonce or registry identifier is retained.
+    struct StreamRows: Equatable, Sendable {
+        enum Status: String, Decodable, Sendable { case complete, partial, invalid, malformed, empty, unavailable }
+        private(set) var groups: [Status: Int] = [:]
+        private(set) var original = 0, reported = 0, addressable = 0, unjoined = 0
+        mutating func add(_ other: Self) {
+            for (status, count) in other.groups { groups[status, default: 0] += count }
+            original += other.original; reported += other.reported
+            addressable += other.addressable; unjoined += other.unjoined
+        }
+
+        private struct Reply: Decodable {
+            enum Key: String, CodingKey {
+                case streamRows, version, nonce, groups, slot, status, count, ordinals, unknown
+                init?(stringValue: String) { self = Key(rawValue: stringValue) ?? .unknown }
+                init?(intValue: Int) { return nil }
+                var stringValue: String { rawValue }
+                var intValue: Int? { nil }
+            }
+            struct Group { let slot: Int, status: Status, count: Int, valid: Int }
+            let nonce: String
+            var groups: [Group] = []
+            init(from decoder: Decoder) throws {
+                let root = try decoder.container(keyedBy: Key.self)
+                let report = try root.nestedContainer(keyedBy: Key.self, forKey: .streamRows)
+                guard report.allKeys.count == 3, try report.decode(Int.self, forKey: .version) == 1 else { throw VortxNativeError.invalidResponse }
+                nonce = try report.decode(String.self, forKey: .nonce)
+                var entries = try report.nestedUnkeyedContainer(forKey: .groups)
+                var total = 0
+                while !entries.isAtEnd {
+                    guard groups.count < 32 else { throw VortxNativeError.invalidResponse }
+                    let entry = try entries.nestedContainer(keyedBy: Key.self)
+                    let count = try entry.decode(Int.self, forKey: .count)
+                    guard entry.allKeys.count == 4, (0...256).contains(count), count <= 1024 - total else { throw VortxNativeError.invalidResponse }
+                    total += count
+                    var ordinals = try entry.nestedUnkeyedContainer(forKey: .ordinals)
+                    var previous = -1
+                    while !ordinals.isAtEnd {
+                        let ordinal = try ordinals.decode(Int.self)
+                        guard ordinal > previous, ordinal < count else { throw VortxNativeError.invalidResponse }
+                        previous = ordinal
+                    }
+                    groups.append(.init(slot: try entry.decode(Int.self, forKey: .slot),
+                        status: try entry.decode(Status.self, forKey: .status), count: count, valid: ordinals.currentIndex))
+                }
+            }
+        }
+
+        // Decode only after the regular envelope passed request, generation and source checks.
+        // The report cannot reject a legacy page or supply content for a malformed group.
+        static func read(_ data: Data, trial: RowTrial, addons: [VortxResourceAddon],
+                         legacy: [VortxResourceGroup]) -> Self? {
+            guard let reply = try? JSONDecoder().decode(Reply.self, from: data), reply.nonce == trial.nonce,
+                  reply.groups.count == legacy.count, !legacy.isEmpty else { return nil }
+            var counts = Self(), previous = -1
+            for (report, group) in zip(reply.groups, legacy) {
+                guard report.slot > previous, addons.indices.contains(report.slot),
+                      addons[report.slot].id == group.addonId else { return nil }
+                previous = report.slot
+                switch report.status {
+                case .complete: guard report.count > 0, report.valid == report.count else { return nil }
+                case .partial: guard report.valid > 0, report.valid < report.count else { return nil }
+                case .invalid: guard report.valid == 0, report.count > 0 else { return nil }
+                case .empty, .malformed, .unavailable: guard report.count == 0 else { return nil }
+                }
+                if group.status == .ready {
+                    guard report.status != .malformed, report.status != .unavailable, group.error == nil,
+                          group.content?["streams"]?.array?.count == report.count else { return nil }
+                    // A bounded ordinal can address the original row. This does not prove playability.
+                    counts.addressable += report.valid
+                } else {
+                    guard group.status == .error, let code = group.error?.code, group.content == nil else { return nil }
+                    if code == "malformed" {
+                        guard report.status != .unavailable, report.status != .empty else { return nil }
+                        counts.unjoined += 1
+                    } else {
+                        guard ["network", "http", "unavailable", "invalid_request", "invalid_source", "unsupported_resource"].contains(code),
+                              report.status == .unavailable else { return nil }
+                    }
+                }
+                counts.groups[report.status, default: 0] += 1
+                counts.original += report.count; counts.reported += report.valid
+            }
+            return counts
+        }
+    }
+    #endif
 }
 
 /// Bounds retained normalized result content across singleton calls. This intentionally does
@@ -184,6 +292,9 @@ final class VortxResourceBridge: @unchecked Sendable {
         let requestId: String; let generation: UInt64; let request: VortxResourceRequest
         let addons: [VortxResourceAddon]; let budgetMs: UInt64; let maxResponseBytes: UInt64
         let maxTotalResponseBytes: UInt64
+        #if DEBUG
+        var streamRows: VortxResourceSnapshot.RowTrial?
+        #endif
     }
     private struct WireResult: Decodable {
         let kind: String; let requestId: String; let generation: UInt64
@@ -196,7 +307,15 @@ final class VortxResourceBridge: @unchecked Sendable {
     private var current: Lease?
     private var cancellation: (any VortxResourceCancellation)?
 
+    #if DEBUG
+    private let observeStreamRows: @Sendable () -> Bool
+    init(transport: any VortxResourceTransport, observeStreamRows: @escaping @Sendable () -> Bool = { false }) {
+        self.transport = transport
+        self.observeStreamRows = observeStreamRows
+    }
+    #else
     init(transport: any VortxResourceTransport) { self.transport = transport }
+    #endif
     deinit { invalidate() }
 
     func invalidate() {
@@ -244,14 +363,27 @@ final class VortxResourceBridge: @unchecked Sendable {
         let wire = WireRequest(requestId: lease.id, generation: lease.generation, request: request,
                                addons: addons, budgetMs: budgetMs, maxResponseBytes: maxResponseBytes,
                                maxTotalResponseBytes: maxTotalResponseBytes)
+        #if DEBUG
+        var outgoing = wire
+        outgoing.streamRows = VortxResourceSnapshot.RowTrial(enabled: observeStreamRows(), request: request, addons: addons)
+        var bytes = try JSONEncoder().encode(outgoing)
+        if outgoing.streamRows != nil, bytes.count > 2 * 1024 * 1024 {
+            outgoing.streamRows = nil
+            bytes = try JSONEncoder().encode(wire)
+        }
+        let trial = outgoing.streamRows
+        let json = String(decoding: bytes, as: UTF8.self)
+        #else
         let json = String(decoding: try JSONEncoder().encode(wire), as: UTF8.self)
+        #endif
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 workers.async { [self] in
                     do {
                         let output = try transport.load(json, cancellation: token)
-                        let result = try JSONDecoder().decode(WireResult.self, from: Data(output.utf8))
+                        let data = Data(output.utf8)
+                        let result = try JSONDecoder().decode(WireResult.self, from: data)
                         guard result.kind == "resource_result", result.requestId == lease.id,
                               result.generation == lease.generation, result.request == request,
                               Set(result.groups.map(\.addonId)).count == result.groups.count,
@@ -267,9 +399,19 @@ final class VortxResourceBridge: @unchecked Sendable {
                                 return .init(addonId: group.addonId, status: .error, content: nil, error: .init(code: "invalid_response"))
                             }
                         }
-                        let snapshot = VortxResourceSnapshot(ownerID: ownerID, requestID: lease.id,
+                        let page = VortxResourceSnapshot(ownerID: ownerID, requestID: lease.id,
                             generation: lease.generation, request: request, groups: groups,
                             sourceURLs: Dictionary(uniqueKeysWithValues: addons.map { ($0.id, $0.transportUrl) }))
+                        #if DEBUG
+                        var snapshot = page
+                        if let trial, observeStreamRows() {
+                            let deadline = ProcessInfo.processInfo.systemUptime + 0.05
+                            let counts = VortxResourceSnapshot.StreamRows.read(data, trial: trial, addons: addons, legacy: groups)
+                            if ProcessInfo.processInfo.systemUptime < deadline { snapshot.streamRows = counts }
+                        }
+                        #else
+                        let snapshot = page
+                        #endif
                         guard accepts(snapshot) else { throw VortxNativeError.superseded }
                         continuation.resume(returning: snapshot)
                     } catch { continuation.resume(throwing: error) }

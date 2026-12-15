@@ -126,6 +126,11 @@ internal class SubtitleTimingStrings(resources: Resources) {
     val lineTitle: String = resources.getString(R.string.subtitle_timing_t_line_title)
     val linePrompt: String = resources.getString(R.string.subtitle_timing_t_line_prompt)
     val linePause: String = resources.getString(R.string.subtitle_timing_t_line_pause)
+
+    /** The line picker's search box, its clear control's spoken name, and what it says when nothing matches. */
+    val lineSearch: String = resources.getString(R.string.subtitle_timing_t_line_search)
+    val lineSearchClear: String = resources.getString(R.string.subtitle_timing_t_line_search_clear)
+    val lineNoMatch: String = resources.getString(R.string.subtitle_timing_t_line_no_match)
     val ratioOff: String = resources.getString(R.string.subtitle_timing_r_ratio_off)
 
     /** The own-file rows (design S6): the row that opens the picker, and a TV's information row when none can. */

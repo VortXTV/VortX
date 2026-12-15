@@ -239,6 +239,21 @@ private enum DeferredResumeSeekReconciliationPolicyTests {
         check(RetryResumeTargetPolicy.ownedRequestedResume(activeOwner: "C", attemptOwner: "A",
             terminalRetiredOwner: "A", requestedResumeSeconds: 20) == nil,
             "a newer active source always overrides stale terminal ownership")
+        // After an episode advance, a retry or source hop with no owned request falls back to the issued
+        // episode's own requested start, never the launch resume of the episode the viewer opened (2026-12-13:
+        // E16 opened at 865 s, so an ownership gap on E17 would have resumed E17 at 865 s).
+        check(RetryResumeTargetPolicy.episodeOrigin(pendingAdvanceResume: 0, committedAdvanceResume: 300,
+            launchResume: 865) == 0, "a loading advance falls back to its own requested start")
+        check(RetryResumeTargetPolicy.episodeOrigin(pendingAdvanceResume: nil, committedAdvanceResume: 12,
+            launchResume: 865) == 12, "a committed advance keeps its own requested start")
+        check(RetryResumeTargetPolicy.episodeOrigin(pendingAdvanceResume: nil, committedAdvanceResume: nil,
+            launchResume: 865) == 865, "the launch episode keeps the launch resume")
+        check(RetryResumeTargetPolicy.target(isLive: false, hasStartedPlaying: false, currentTimeSeconds: 0,
+            activeRequestedResumeSeconds: nil,
+            fallbackResumeSeconds: RetryResumeTargetPolicy.episodeOrigin(
+                pendingAdvanceResume: 0, committedAdvanceResume: nil, launchResume: 865),
+            persistenceFloorSeconds: nil) == 0,
+            "an unowned pre-frame retry of an advanced episode starts that episode at its own origin")
         print("DeferredResumeSeekReconciliationPolicyTests: \(17 + sequenceChecks)/\(17 + sequenceChecks) passed")
     }
 }

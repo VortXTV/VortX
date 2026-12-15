@@ -150,5 +150,44 @@ internal fun sourceQuickFilterPolicyCases(): Int {
         val unmarked = groups(source)
         check(markAccountConfirmedCache(unmarked, setOf("abcd"), -1L) === unmarked)
     }
+    case("search keeps exact rows, finds add-on names and keeps every group slot") {
+        val lantern = source("Movie 2160p DV HEVC", id = "same")
+        val harbor = source("Movie 1080p WEB", id = "same")
+        val input = listOf(StreamGroup("Lantern", listOf(lantern), "a"), StreamGroup("Harborline", listOf(harbor), "b"))
+        val found = SourceQuickFilterIndex(input).matchingGroups(SourceQuickFilters(search = SourceSearchQuery("harbor")))
+        check(found.size == 2 && found[0].streams.isEmpty() && found[1] === input[1])
+        check(found.map { it.addon to it.base } == input.map { it.addon to it.base })
+        val dv = SourceQuickFilterIndex(input).matchingGroups(SourceQuickFilters(search = SourceSearchQuery("Dolby Vision 4K")))
+        check(dv[0].streams.single() === lantern && dv[1].streams.isEmpty())
+    }
+    case("search intersects the chips and every term must match") {
+        val first = source("Movie 2160p HDR10 HEVC KESTREL")
+        val second = source("Movie 2160p SDR HEVC KESTREL")
+        val third = source("Movie 2160p HDR10 AV1 OSPREY")
+        val input = groups(first, second, third)
+        check(rows(input, SourceQuickFilters(range = SourceRangeFacet.HDR10, search = SourceSearchQuery("kes"))) == listOf(first))
+        check(rows(input, SourceQuickFilters(search = SourceSearchQuery("kestrel osprey"))).isEmpty())
+        check(rows(input, SourceQuickFilters(cache = SourceCacheFacet.UNKNOWN, search = SourceSearchQuery("x265 2160"))) == listOf(first, second))
+        check(input.single().streams == listOf(first, second, third))
+    }
+    case("blank or punctuation search is no search and the pills drop it") {
+        val input = groups(source("Movie 4K"))
+        val blank = SourceQuickFilters(search = SourceSearchQuery("  + - . "))
+        check(!blank.active && SourceQuickFilterIndex(input).matchingGroups(blank) === input)
+        val typed = SourceQuickFilters(SourceCacheFacet.CONFIRMED, SourceRangeFacet.SDR, null, SourceSearchQuery("4k"))
+        check(typed.active && typed.pills == SourceQuickFilters(SourceCacheFacet.CONFIRMED, SourceRangeFacet.SDR))
+        check(SourceQuickFilters(search = SourceSearchQuery("4k")).active && !SourceQuickFilters(search = SourceSearchQuery("4k")).pills.active)
+    }
+    case("search words are built once per snapshot and only once a search is typed") {
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val input = groups(source("Movie 2160p HDR10 HEVC"), source("Movie 1080p SDR AVC"))
+        val index = SourceQuickFilterIndex(input) { reads.incrementAndGet(); listOf("4K") }
+        index.matchingGroups(SourceQuickFilters(range = SourceRangeFacet.SDR))
+        index.matchingGroups(SourceQuickFilters(cache = SourceCacheFacet.UNKNOWN))
+        check(reads.get() == 0)
+        check(index.matchingGroups(SourceQuickFilters(search = SourceSearchQuery("4k"))).single().streams.size == 2)
+        check(index.matchingGroups(SourceQuickFilters(search = SourceSearchQuery("hevc"))).single().streams.size == 1)
+        check(reads.get() == 2)
+    }
     return count
 }

@@ -6,6 +6,7 @@ import com.vortx.android.player.subtitles.SubtitleEarTool
 import com.vortx.android.player.subtitles.SubtitleFrameRatio
 import com.vortx.android.player.subtitles.SubtitleKind
 import com.vortx.android.player.subtitles.SubtitleLineIndex
+import com.vortx.android.player.subtitles.SubtitleLineSearch
 import com.vortx.android.player.subtitles.SubtitleLineTool
 import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleTimingBaseKind
@@ -153,7 +154,34 @@ internal data class SubtitleLinePickerUi(
     val focusIndex: Int? = null,
 ) {
     data class Line(val index: Int, val shownStartMs: Long, val text: String)
+
+    /**
+     * The rows the sheet draws for [query]: the lines that hold its words (SubtitleLineSearch), and the one to mark
+     * and focus, [selected] (the viewer's own line) while it is listed, else the match nearest to it.
+     */
+    fun rows(query: String, selected: Int?): SubtitleLinePickerRows {
+        val listing = SubtitleLineSearch.filter(lines.map { SubtitleLineSearch.Line(it.index, it.text) }, query, selected)
+        val kept = listing.lines.toHashSet()
+        val shown = lines.filter { it.index in kept }
+        return SubtitleLinePickerRows(
+            shown = shown,
+            focus = listing.focus,
+            focusPosition = shown.indexOfFirst { it.index == listing.focus }.coerceAtLeast(0),
+            findsNothing = !waiting && SubtitleLineSearch.searches(query) && shown.isEmpty(),
+        )
+    }
 }
+
+/** What the line picker sheet draws: the listed rows, the line it marks, that row's place, and a no match line. */
+internal data class SubtitleLinePickerRows(
+    val shown: List<SubtitleLinePickerUi.Line>,
+    /** The marked line's index in the file, or null when nothing is listed. */
+    val focus: Int?,
+    /** The marked row's place in [shown]; the first row when no row holds it. */
+    val focusPosition: Int,
+    /** A search that lists nothing: the sheet says "No lines match your search". */
+    val findsNothing: Boolean,
+)
 
 /** The ear bar: its form, what is marked so far, and whether it asks which came first. */
 internal data class SubtitleEarBarUi(
@@ -173,6 +201,7 @@ internal data class SubtitleTimingUi(
     val handSeconds: Double = 0.0,
     val activeKey: String? = null,
     val externalActive: Boolean = false,
+    val localDownload: Boolean = false,
     /** Subtitles positively accepted in this load ("Fits this video"). */
     val fits: Set<String> = emptySet(),
     val notice: SubtitleTimingText? = null,
@@ -185,6 +214,8 @@ internal data class SubtitleTimingUi(
     /** The open ear bar, or null. */
     val ear: SubtitleEarBarUi? = null,
 ) {
+    // Off, a viewer file on a download and a reopened local copy share one pool-effect key.
+    val communityExternalActive: Boolean get() = externalActive && !localDownload
     fun isActive(key: String?): Boolean = key != null && key == activeKey
 
     /** The badge text for a list row, or empty: the only mark this wave shows (design S4). */
@@ -205,6 +236,12 @@ internal class PlayerSubtitleTimingHost(
 
     private var capabilities = SubtitleTimingCapabilities.UNKNOWN
     private var kind: SubtitleKind? = null
+    private var localDownload = false
+
+    // Even a shift held before this mount must not be applied to a downloaded caption.
+    private fun timingContext() = capabilities.contextFor(kind).let {
+        if (localDownload) it.copy(communityGate = false) else it
+    }
 
     /** The live attempt and the request whose verdict answers it. */
     private var attempt: Pair<Int, PlayerSubtitleSelection>? = null
@@ -242,7 +279,7 @@ internal class PlayerSubtitleTimingHost(
     /** What the player and the viewer allow now; takes effect from the next event. */
     fun updateCapabilities(next: SubtitleTimingCapabilities) {
         capabilities = next
-        session.updateTimingContext(next.contextFor(kind))
+        session.updateTimingContext(timingContext())
         publish()
     }
 
@@ -269,11 +306,13 @@ internal class PlayerSubtitleTimingHost(
         record: SubtitleTimingRecord?,
         request: PlayerSubtitleSelection?,
         admit: () -> Boolean = { true },
+        localDownload: Boolean = false,
         raw: suspend () -> Unit,
     ) {
         this.kind = kind
+        this.localDownload = localDownload || key == DOWNLOAD_CAPTION_KEY
         candidates.cancel()
-        session.updateTimingContext(capabilities.contextFor(kind))
+        session.updateTimingContext(timingContext())
         if (corrected?.first != key) corrected = null
         closeTools()
         if (keptLines?.first != key) keptLines = null
@@ -350,7 +389,9 @@ internal class PlayerSubtitleTimingHost(
     }
 
     /** The community shift for this load. The machine holds it until a state that allows it (rule 3). */
-    suspend fun communityShift(ms: Long) = event(SubtitleTimingEvent.CommunityShift(ms))
+    suspend fun communityShift(ms: Long) {
+        if (!localDownload) event(SubtitleTimingEvent.CommunityShift(ms))
+    }
 
     /** A notice the screen raises itself: the own-file notices of design S6 (added, unreadable, too big). */
     fun notify(notice: SubtitleTimingNotice) {
@@ -371,6 +412,7 @@ internal class PlayerSubtitleTimingHost(
     private fun forgetSubtitle() {
         candidates.cancel()
         kind = null
+        localDownload = false
         attempt = null
         mountToken = null
         corrected = null
@@ -740,6 +782,7 @@ internal class PlayerSubtitleTimingHost(
             handSeconds = (state as? SubtitleTimingState.Hand)?.handSeconds ?: 0.0,
             activeKey = session.timingSubtitleKey,
             externalActive = externalActive,
+            localDownload = localDownload,
             fits = fits.toSet(),
             notice = notice,
             noticeSerial = noticeSerial,

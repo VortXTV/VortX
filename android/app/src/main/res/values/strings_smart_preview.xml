@@ -1,0 +1,11 @@
+<resources>
+    <string name="smart_preview_pool">Rules search the TMDB catalogue, including titles outside your Library. Hide watched uses this profile’s playback history.</string>
+    <string name="smart_preview_action">Preview matching titles</string>
+    <string name="smart_preview_history">Watched status unavailable for this profile</string>
+    <string name="smart_preview_failed">Could not load catalogue titles</string>
+    <string name="smart_preview_empty">No catalogue matches to show</string>
+    <plurals name="smart_preview_count">
+        <item quantity="one">Showing %1$d matching title</item>
+        <item quantity="other">Showing %1$d matching titles</item>
+    </plurals>
+</resources>

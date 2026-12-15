@@ -20,17 +20,18 @@ import javax.net.ssl.SSLParameters
 /// article body terminated by a lone `.`. The body is decoded into a private segment file as it arrives;
 /// no full article body is represented in heap memory.
 ///
-/// Security: TLS via [SSLSocketFactory] when [useSSL]; the password is sent ONLY as the AUTHINFO PASS
+/// Security: TLS via [SSLSocketFactory]; the password is sent ONLY as the AUTHINFO PASS
 /// argument (never logged). Timeouts are enforced per-read so a stalled provider cannot hang resolve.
 internal class NntpClient(
     host: String,
     port: Int,
     private val username: String,
     private val password: String,
-    private val useSSL: Boolean,
+    useSSL: Boolean,
     private val timeoutMs: Int = 30_000,
 ) {
     private val address = host.trim().let {
+        require(useSSL) { "NNTP credentials require TLS" }
         require(it.isNotEmpty()) { "NNTP host cannot be empty" }
         InetSocketAddress(it, port.coerceIn(1, 65535))
     }
@@ -55,21 +56,12 @@ internal class NntpClient(
             throw error
         }
 
-        if (!useSSL) {
-            baseSocket.close()
-            throw IOException("NNTP credentials require TLS")
-        }
-        val chosen = if (useSSL) {
-            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-            val ssl = factory.createSocket(baseSocket, originalHost, address.port, true) as SSLSocket
-            replaceSocket(ssl)
-            ssl.soTimeout = timeoutMs
-            ssl.sslParameters = SSLParameters().also { it.endpointIdentificationAlgorithm = "HTTPS" }
-            ssl.startHandshake()
-            ssl
-        } else {
-            baseSocket
-        }
+        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val chosen = factory.createSocket(baseSocket, originalHost, address.port, true) as SSLSocket
+        replaceSocket(chosen)
+        chosen.soTimeout = timeoutMs
+        chosen.sslParameters = SSLParameters().also { it.endpointIdentificationAlgorithm = "HTTPS" }
+        chosen.startHandshake()
 
         val input = NntpLineReader(chosen.getInputStream())
         val output = BufferedWriter(OutputStreamWriter(chosen.getOutputStream(), Charsets.ISO_8859_1))

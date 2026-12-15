@@ -28,12 +28,14 @@ private final class OutcomeEngine: URLProtocol, @unchecked Sendable {
         var forgetStatus = 204
         /// Runs when a forget arrives, before the engine answers it.
         var whileForgetting: (@Sendable () -> Void)?
+        var beforeLookupReply: (@Sendable (Int) -> Void)?
         var bodies: [String: [Data]] = [:]
         var sawOrigin = false
     }
     private static let state = State()
     static func serve(capabilities: Data, lookupStatus: Int, lookupBody: Data, byLink: Bool = false,
-                      forgetStatus: Int = 204, whileForgetting: (@Sendable () -> Void)? = nil) {
+                      forgetStatus: Int = 204, whileForgetting: (@Sendable () -> Void)? = nil,
+                      beforeLookupReply: (@Sendable (Int) -> Void)? = nil) {
         state.lock.withLock {
             state.capabilities = capabilities
             state.lookupStatus = lookupStatus
@@ -41,6 +43,7 @@ private final class OutcomeEngine: URLProtocol, @unchecked Sendable {
             state.byLink = byLink
             state.forgetStatus = forgetStatus
             state.whileForgetting = whileForgetting
+            state.beforeLookupReply = beforeLookupReply
             state.bodies = [:]
             state.sawOrigin = false
         }
@@ -93,6 +96,9 @@ private final class OutcomeEngine: URLProtocol, @unchecked Sendable {
             case "/nzb/outcomes/forget": return (Self.state.forgetStatus, Data())
             default: return (404, Data())
             }
+        }
+        if path == "/nzb/outcomes", let beforeReply = Self.state.lock.withLock({ Self.state.beforeLookupReply }) {
+            beforeReply(Self.sent(path).count)
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
                                        headerFields: ["Content-Type": "application/json"])!
@@ -237,6 +243,13 @@ private enum UsenetOutcomeContractTests {
     }
 
     static func createAnswers(_ fixture: [String: Any]) {
+        for status in [200, 502] {
+            let ambiguous = UsenetNodeClient.releaseReport(statusCode: status, body: json([
+                "key": "test", "error": "missing_on_every_provider", "postHash": fixtureHash
+            ]))
+            check(ambiguous.postHash == nil && !ambiguous.opened && !ambiguous.missingOnEveryProvider,
+                  "contradictory key and error cannot prove a post outcome")
+        }
         for (index, sample) in (fixture["create"] as? [[String: Any]] ?? []).enumerated() {
             let status = sample["status"] as? Int ?? 0
             let expect = sample["expect"] as? [String: Any] ?? [:]
@@ -257,6 +270,17 @@ private enum UsenetOutcomeContractTests {
         let endpoints = request["servers"] as? [String] ?? []
         let saved = "nntps://viewer:PROVIDER-SECRET@News.Example:563/8"
         let built = UsenetNodeClient.outcomeLookup(nzbURLs: links, postHashes: posts, servers: [saved])
+        let oversized = "nntps://u:" + String(repeating: "x", count: 1025) + "@news.example:563/1"
+        for denied in [oversized, "not a provider", "nntps://127.0.0.1:563/1", "nntp://u:p@news.example:119/1",
+                       "nntps://user@news.example:563/1", "nntps://u:p@10.3.4.5:563/1"] {
+            let partial = UsenetNodeClient.outcomeLookup(nzbURLs: links, postHashes: posts, servers: [saved, denied])
+            check(partial.servers.isEmpty && UsenetNodeClient.outcomeLookupBody(partial) == nil,
+                  "one refused member vetoes the entire missing-post lookup")
+        }
+        let peers = UsenetNodeClient.outcomeLookup(nzbURLs: links, postHashes: posts, servers: [saved, saved])
+        check(peers.servers == endpoints, "known duplicates retain the verified endpoint")
+        let over = UsenetNodeClient.outcomeLookup(nzbURLs: links, postHashes: posts, servers: Array(repeating: saved, count: 17))
+        check(over.servers.isEmpty, "the original provider count is checked before deduplication")
         let body = UsenetNodeClient.outcomeLookupBody(built).flatMap {
             try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
         } ?? [:]
@@ -478,7 +502,11 @@ private enum UsenetOutcomeContractTests {
         final class Box: @unchecked Sendable { var base: String? }
         let engine = Box()
         let engineBase: @MainActor () -> String? = { engine.base }
-        let savedServers: @Sendable () -> [String] = { ["nntps://viewer:PROVIDER-SECRET@news.example:563/8"] }
+        let reads = Steps()
+        let savedServers: @Sendable () -> [String] = {
+            reads.add("read")
+            return ["nntps://viewer:PROVIDER-SECRET@news.example:563/8"]
+        }
         let lookups = UsenetReleaseLookups(memory: memory, endpoint: engineBase, servers: savedServers, session: session)
         let dead = "https://indexer.example/getnzb/dead.nzb?apikey=K"
         let fine = "https://indexer.example/getnzb/fine.nzb?apikey=K"
@@ -515,6 +543,64 @@ private enum UsenetOutcomeContractTests {
         await lookups.settled()
         check(OutcomeEngine.askedLinks().last == [dead, fine], "a new source list asks again")
 
+        let capabilities = json(fixture["capabilities"] ?? [:])
+        let replacement = String(repeating: "c", count: 64)
+        OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(), byLink: true,
+                            beforeLookupReply: { _ in
+            memory.engineAnswersStale(nzbURLs: [dead])
+            memory.recordOpened(nzbURLs: [dead], postHash: replacement)
+        })
+        lookups.ask(nzbURLs: [dead, later], list: "late answer")
+        await lookups.settled()
+        check(memory.verdict(forNZBURLs: [dead], now: now) == nil
+              && memory.knownPostHashes(forNZBURLs: [dead]) == [replacement]
+              && memory.staleEngineLinks().contains(UsenetReleaseMemory.linkKey(dead))
+              && memory.verdict(forNZBURLs: [later], now: now) == .dead,
+              "a pre-open reply cannot replace the current post identity or lose an unrelated answer")
+
+        for reset in [false, true] {
+            let started = Signal()
+            let respond = DispatchSemaphore(value: 0)
+            OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(), byLink: true,
+                                beforeLookupReply: { count in
+                if count == 1 {
+                    started.send()
+                    _ = respond.wait(timeout: .now() + 5)
+                }
+            })
+            let list = reset ? "provider edit" : "second open"
+            lookups.ask(nzbURLs: [dead], list: list)
+            await signal(started, "the first lookup is held")
+            let readsBefore = reads.all.count
+            if reset {
+                lookups.ask(nzbURLs: [fine], list: list)
+                memory.clearDead()
+            } else {
+                memory.engineAnswersStale(nzbURLs: [dead])
+                memory.recordOpened(nzbURLs: [dead], postHash: replacement)
+            }
+            lookups.ask(nzbURLs: [dead], list: list)
+            lookups.ask(nzbURLs: [dead], list: list)
+            respond.signal()
+            await lookups.settled()
+            check(OutcomeEngine.askedLinks() == [[dead], [dead]]
+                  && memory.verdict(forNZBURLs: [dead], now: now) == .dead,
+                  "exactly one fresh lookup for a held link after " + list)
+            check(reads.all.count == readsBefore + 1, "a retired queued lookup cannot read replacement settings: " + list)
+        }
+
+        let key = UsenetReleaseMemory.linkKey(dead)
+        let generation = memory.engineGeneration
+        let first = memory.beginLookup(keys: [key], generation: generation)!
+        let newer = memory.beginLookup(keys: [key], generation: generation)!
+        memory.finishLookup(keys: [key], id: first)
+        memory.applyEngineAnswers([.init(nzbURL: dead, postHash: replacement, verdict: .played,
+                                         at: 1_796_990_000, expires: 1_799_582_000)], generation: generation, lookup: newer)
+        memory.applyEngineAnswers([.init(nzbURL: dead, postHash: fixtureHash, verdict: .dead,
+                                         at: 1_796_990_000, expires: 1_799_582_000)], generation: generation, lookup: first)
+        check(memory.verdict(forNZBURLs: [dead], now: now) == .played &&
+              memory.knownPostHashes(forNZBURLs: [dead]) == [replacement],
+              "older overlapping lookup completion cannot retire or overwrite a newer answer")
         let addonRow = "https://addon.example/getnzb/own-servers.nzb?apikey=K"
         check(UsenetReleaseOutcomes.judgedLinks([(nzbURLs: [dead, fine], addonServers: []),
                                                  (nzbURLs: [addonRow], addonServers: ["nntps://u:p@addon.example:563/4"])])
@@ -783,10 +869,19 @@ private enum UsenetOutcomeContractTests {
 
         // A newer account boundary while the engine forgets owes a forget of its own.
         OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(),
-                            whileForgetting: { memory.forgetAtAccountBoundary() })
+                            whileForgetting: {
+            memory.forgetAtAccountBoundary()
+            memory.recordPlayed(nzbURLs: [link], postHash: nil)
+        })
         let raced = await UsenetReleaseOutcomes.forgetOnEngine(base: base, memory: memory, session: session)
         check(raced && memory.engineForgetOwed && UsenetReleaseMemory(defaults: defaults).engineForgetOwed,
               "a forget from settings asked before a newer account boundary never pays that boundary's debt")
+        check(memory.verdict(forNZBURLs: [link]) == .played,
+              "an older Settings reply cannot erase a new account's play")
+        let staleStart = await UsenetReleaseOutcomes.forgetOnEngine(base: base, memory: memory, generation: generation,
+                                                                    session: session)
+        check(!staleStart && OutcomeEngine.sent("/nzb/outcomes/forget").count == 1 && memory.engineForgetOwed,
+              "a queued Settings action cannot forget a new account's book")
         await memory.savesWritten()
     }
 

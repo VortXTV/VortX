@@ -108,6 +108,9 @@
     "T_LINE_TITLE": { "role": "tool", "text": "Which line did you just hear?", "when": "line tool title" },
     "T_LINE_PROMPT": { "role": "tool", "text": "Pause right as a line starts", "when": "line tool opened during playback" },
     "T_LINE_PAUSE": { "role": "tool", "text": "Pause", "when": "the one focused control of the line tool while it waits for a pause" },
+    "T_LINE_SEARCH": { "role": "tool", "text": "Search lines", "when": "line tool search box once the lines are listed, as its prompt and its spoken name; it filters the listed lines by their words, ignoring case, accents and punctuation" },
+    "T_LINE_SEARCH_CLEAR": { "role": "tool", "text": "Clear search", "when": "line tool control that empties the search box (its spoken name where it is an icon)" },
+    "T_LINE_NO_MATCH": { "role": "tool", "text": "No lines match your search", "when": "line tool, in place of the lines when a search matches none of them" },
     "T_EAR_HEAR": { "role": "tool", "text": "I hear it", "when": "ear tool, touch and pointer" },
     "T_EAR_SEE": { "role": "tool", "text": "I see it", "when": "ear tool, touch and pointer" },
     "T_EAR_PROMPT_TOUCH": { "role": "tool", "text": "Press each once on the same line", "when": "ear tool, touch and pointer" },
@@ -181,6 +184,7 @@
     "apple": "app/SourcesShared/SubtitleTimingContract.swift",
     "android": "android/app/src/main/kotlin/com/vortx/android/player/subtitles/SubtitleTimingContract.kt",
     "androidStrings": "android/app/src/main/res/values/strings.xml",
+    "androidStringsLineSearch": "android/app/src/main/res/values/strings_subtitle_line_search.xml",
     "web": "webapp/src/lib/subtitleTimingContract.ts"
   },
   "surfaceFiles": {

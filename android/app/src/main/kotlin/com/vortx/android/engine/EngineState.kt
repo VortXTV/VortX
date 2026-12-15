@@ -1134,7 +1134,7 @@ internal object EngineState {
                 null
             },
             requestHeaders = parseProxyRequestHeaders(behaviorHints),
-        )
+        ).withDeclaredIndex(if (obj.opt("infoHash") is String) obj.opt("fileIdx") else null)
     }
 
     /// Read the first authoritative NZB md5 marker from the stream's `sources` array. Torrent trackers

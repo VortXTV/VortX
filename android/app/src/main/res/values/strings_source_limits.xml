@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="source_limits_title">File and torrent limits</string>
+    <string name="source_limits_device">These limits apply to this profile on this device. Unknown values stay visible. Quick setup leaves these choices in place.</string>
+    <string name="source_limits_unavailable">Select a profile to edit these limits.</string>
+    <string name="source_limits_editor">Show limit controls</string>
+    <string name="source_limits_none">No limits set</string>
+    <plurals name="source_limits_active">
+        <item quantity="one">%1$d active limit</item>
+        <item quantity="other">%1$d active limits</item>
+    </plurals>
+    <string name="source_limits_failed">Could not save this change. Check the current profile and try again.</string>
+    <string name="source_limits_target">Edit limits for</string>
+    <string name="source_limits_movies">Movies</string>
+    <string name="source_limits_episodes">Episodes</string>
+    <string name="source_limits_waiting">Waiting torrents</string>
+    <string name="source_limits_active_marker">On</string>
+    <string name="source_limits_height">Exact video height</string>
+    <string name="source_limits_size_min">Smallest file</string>
+    <string name="source_limits_size_max">Largest file at this height</string>
+    <string name="source_limits_rate_min">Lowest average bitrate</string>
+    <string name="source_limits_rate_max">Highest average bitrate</string>
+    <string name="source_limits_seeds_min">Fewest reported seeders</string>
+    <string name="source_limits_seeds_max">Most reported seeders</string>
+    <string name="source_limits_age_min">Youngest torrent</string>
+    <string name="source_limits_age_max">Oldest torrent</string>
+    <string name="source_limits_any">No limit</string>
+    <plurals name="source_limits_days">
+        <item quantity="one">%1$d day</item>
+        <item quantity="other">%1$d days</item>
+    </plurals>
+    <string name="source_limits_file_note">Only single files from your media servers with a known size and exact video height are checked. Average bitrate also needs the file duration. Other sources stay visible unless another filter hides them.</string>
+    <string name="source_limits_swarm_note">Only recent search results that confirm a torrent is waiting are checked. Missing counts or exact ages are ignored. Ready links and local files are unaffected.</string>
+    <string name="source_limits_reset">Clear all file and torrent limits</string>
+    <string name="source_limits_reset_detail">Remove these settings for every resolution and waiting torrent in this profile. Other filters stay in place.</string>
+</resources>

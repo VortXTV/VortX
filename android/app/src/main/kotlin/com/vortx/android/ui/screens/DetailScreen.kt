@@ -1,5 +1,7 @@
 package com.vortx.android.ui.screens
 
+import com.vortx.android.ui.badges.SourceBadgeChooser
+import com.vortx.android.ui.badges.SourceBadgeList
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -55,6 +57,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
@@ -82,6 +85,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
 import com.vortx.android.ui.components.FallbackArtwork
 import com.vortx.android.ui.components.TraktManualCheckInAction
+import com.vortx.android.ui.components.TraktRatingAction
+import com.vortx.android.ui.components.rememberTorrentLabels
+import com.vortx.android.ui.components.rememberPlayedTracks
 import com.vortx.android.VortXApplication
 import com.vortx.android.catalog.AddonSimilarClient
 import com.vortx.android.catalog.CollectionClient
@@ -93,9 +99,24 @@ import com.vortx.android.catalog.WatchAvailability
 import com.vortx.android.catalog.WatchProvidersClient
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.SourceRowFacts
+import com.vortx.android.R
 import com.vortx.android.sources.SourceQuickFilterIndex
+import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.sources.SourceQuickFilters
+import com.vortx.android.sources.sortedSources
+import com.vortx.android.sources.AnimeReleaseAccess
+import com.vortx.android.sources.SourcePressKey
+import com.vortx.android.ui.components.rememberAnimeOrder
+import com.vortx.android.ui.components.rememberAnimeReleasePicker
+import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.rememberSourcePicker
+import com.vortx.android.ui.components.serverCopyGroups
+import com.vortx.android.ui.components.SourceMenuTarget
+import com.vortx.android.ui.components.rememberLibrarySourceFilter
+import com.vortx.android.ui.components.SourceSearchField
+import androidx.compose.ui.res.stringResource
 import com.vortx.android.library.WatchlistStore
 import com.vortx.android.model.Episode
 import com.vortx.android.model.DownloadRecord
@@ -130,6 +151,9 @@ import com.vortx.android.trailer.TrailerCoordinator
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
 import com.vortx.android.ui.components.Chip
+import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_PHONE_LIMIT
+import com.vortx.android.ui.components.TitleLanguageChipRow
+import com.vortx.android.ui.components.rememberTitleLanguageChips
 import com.vortx.android.ui.components.episodeRailTargetIndex
 import com.vortx.android.ui.components.episodeRailPageIndex
 import com.vortx.android.ui.components.cinemaCardFacts
@@ -140,6 +164,11 @@ import com.vortx.android.ui.components.PosterArt
 import com.vortx.android.ui.components.PosterCard
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SourceRow
+import com.vortx.android.ui.components.SourceTorBoxWait
+import com.vortx.android.ui.components.TorBoxWaitAnnouncer
+import com.vortx.android.ui.components.TorBoxWaitRows
+import com.vortx.android.ui.components.rememberTorBoxWaitRows
+import com.vortx.android.debrid.TorBoxWaitAction
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.components.shimmer
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
@@ -199,12 +228,15 @@ fun DetailScreen(
     autoWatch: Boolean = false,
     onAutoWatchConsumed: () -> Boolean = { true },
     autoWatchAdmission: () -> Boolean = { true },
+    autoWatchUserPlay: (() -> Boolean)? = null,
     onAutoWatchCancelled: () -> Boolean = { true },
     queueCount: Int = 0,
     queueAvailable: Boolean = false,
     onQueueAdd: (MetaDetail, Episode?, Boolean) -> Unit = { _, _, _ -> },
     onShowQueue: (() -> Unit)? = null,
     onQueueInteraction: () -> Boolean = onAutoWatchCancelled,
+    partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
+    onPartyTitle: ((MetaItem) -> Unit)? = null,
 ) {
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
@@ -215,15 +247,79 @@ fun DetailScreen(
     val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
     val mutationError by viewModel.mutationError.collectAsStateWithLifecycle()
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
+    com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
+    val serverDownload by viewModel.serverDownload.collectAsStateWithLifecycle()
+    val recovery by viewModel.recovery.collectAsStateWithLifecycle()
+    recovery?.let { prompt ->
+        key(prompt) {
+            RecoveryDialog(prompt, { if (viewModel.recovery.value === prompt) viewModel.dismissRecovery() }) { original, parity, digest ->
+                viewModel.confirmRecovery(prompt, original, parity, digest)
+            }
+        }
+    }
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.dismissServerDownload() }
+    }
+    serverDownload?.let { prompt ->
+        LaunchedEffect(prompt) {
+            while (prompt.current()) kotlinx.coroutines.delay(500)
+            if (viewModel.serverDownload.value === prompt) viewModel.dismissServerDownload()
+        }
+        if (prompt.current()) {
+            val row = prompt.offer.row
+            val partial = prompt.partial > 0
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = viewModel::dismissServerDownload,
+                title = { Text(if (partial) "Continue saving this original?" else "Save the original file?") },
+                text = {
+                    Text(buildString {
+                        append(row.displayTitle)
+                        append("\n${com.vortx.android.downloads.DownloadStore.formatBytes(row.bytesTotal)} · ")
+                        append(row.qualityText ?: prompt.offer.grant.file.container.uppercase())
+                        append("\nOnly embedded tracks are saved. The server checks download permission again.")
+                        if (partial) append("\nRestarting replaces this partial download from the beginning.")
+                    })
+                },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(
+                        onClick = { viewModel.confirmServerDownload(prompt, resume = prompt.canResume) },
+                    ) { Text(if (prompt.canResume) "Resume" else if (partial) "Restart" else "Save") }
+                },
+                dismissButton = {
+                    Row {
+                        if (prompt.canResume) androidx.compose.material3.TextButton(
+                            onClick = { viewModel.confirmServerDownload(prompt, resume = false) },
+                        ) { Text("Restart") }
+                        androidx.compose.material3.TextButton(onClick = viewModel::dismissServerDownload) { Text("Cancel") }
+                    }
+                },
+            )
+        }
+    }
     val pinUi by viewModel.pinUi.collectAsStateWithLifecycle()
     val sourceSort by viewModel.sourceSort.collectAsStateWithLifecycle()
     val sourceAudioLanguageHint by viewModel.sourceAudioLanguageHint.collectAsStateWithLifecycle()
     val cacheDisplayRevision by DebridKeys.credentialRevision.collectAsStateWithLifecycle()
+    val playedTracks = rememberPlayedTracks(viewModel, streamsState)
+    val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision, playedTracks)
     val watchlisted by viewModel.watchlisted.collectAsStateWithLifecycle()
     val randomEpisodePick by viewModel.randomEpisodePickState.collectAsStateWithLifecycle()
     // DET meta recovery: a non-`tt` catalog id nothing could resolve shows the terminal "Details
     // unavailable" page (with a working Try Again) instead of the old back-navigating error.
     val metaUnavailable by viewModel.metaUnavailable.collectAsStateWithLifecycle()
+    // TorBox usenet waits: each one shows on its source row while this page is on screen. Leaving the page (Back,
+    // the player, another title) stops waiting; TorBox keeps the job.
+    val torBoxStatuses by remember(viewModel) { viewModel.torBoxWaitStatuses() }
+        .collectAsStateWithLifecycle(emptyMap())
+    DisposableEffect(viewModel) {
+        viewModel.showTorBoxWaits()
+        onDispose { viewModel.leaveTorBoxWaits() }
+    }
+    val torBoxStarting by viewModel.torBoxWaitStarting.collectAsStateWithLifecycle()
+    TorBoxWaitAnnouncer(torBoxStatuses, torBoxStarting)
+    val torBoxWaits = rememberTorBoxWaitRows(torBoxStatuses) { key, action ->
+        if (action == TorBoxWaitAction.STOP_WAITING) viewModel.stopTorBoxWait(key) else viewModel.dismissTorBoxWait(key)
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val episodeFocusRequesters = remember { mutableStateMapOf<String, FocusRequester>() }
@@ -255,6 +351,11 @@ fun DetailScreen(
     // Both are plain overlay state on this screen, so no top-level route is added and neither wave collides.
     var personTarget by remember { mutableStateOf<PersonSeed?>(null) }
     var titleTarget by remember { mutableStateOf<MetaItem?>(null) }
+    fun openNested(item: MetaItem) {
+        // An active party needs the shell's exact title, metadata and accepted-source owner.
+        if (onPartyTitle != null && partyRoom?.session?.activeRoom() == true) onPartyTitle(item)
+        else titleTarget = item
+    }
 
     // Nested title detail (opened from a Person page's filmography grid): a full DetailScreen for the
     // tapped title, built off the Application's shared repository so it reuses the exact detail flow
@@ -304,7 +405,7 @@ fun DetailScreen(
             onOpenTitle = { item ->
                 if (onQueueInteraction()) {
                     viewModel.clearRandomEpisodePick()
-                    titleTarget = item
+                    openNested(item)
                 }
             },
             modifier = modifier,
@@ -357,6 +458,15 @@ fun DetailScreen(
     }
     val castImdbId = loadedMeta?.data?.id
     val castType = loadedMeta?.data?.type
+    // Title language chips ("Also available in"): the languages this title's sources, the files played on this
+    // device and the community say it comes in. Display only; Apple's iPhone row, placed after the credits.
+    val titleLanguageChips = rememberTitleLanguageChips(
+        playedTracks = playedTracks,
+        titleId = castImdbId,
+        isSeries = castType == MediaType.SERIES,
+        groups = (streamsState as? UiState.Success)?.data,
+        limit = TITLE_LANGUAGE_CHIPS_PHONE_LIMIT,
+    )
     val hasDescription = !loadedMeta?.data?.description.isNullOrBlank()
     LaunchedEffect(castImdbId, castType) {
         castMembers = emptyList()
@@ -472,7 +582,7 @@ fun DetailScreen(
             relatedLookupJob?.cancel()
             relatedLookupJob = scope.launch {
                 val resolved = resolveRelatedDetailTitle(item)
-                if (relatedLookupFence.accepts(generation)) titleTarget = resolved
+                if (relatedLookupFence.accepts(generation)) openNested(resolved)
             }
         }
     }
@@ -503,6 +613,7 @@ fun DetailScreen(
     val playDownloaded: (DownloadRecord) -> Unit = { record ->
         val onReady = onPlayDownloaded
         if (onReady != null && beginDetailInteraction()) {
+            partyRoom?.markManual(record.videoId)
             viewModel.abandonPlaybackRoute()
             val preference = launchEnginePreference
             val episodeTitle = downloadDetail?.videos?.firstOrNull {
@@ -520,7 +631,10 @@ fun DetailScreen(
         action()
     }
     val beginManualPlayback: (() -> Unit) -> Unit = { action ->
-        if (onAutoWatchCancelled()) beginPlayback(action)
+        if (onAutoWatchCancelled()) {
+            partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
+            beginPlayback(action)
+        }
     }
     val beginUnqueuedPlayback: (() -> Unit) -> Unit = { action ->
         // A preview or an explicitly different episode must not acknowledge the original queue target.
@@ -529,6 +643,7 @@ fun DetailScreen(
     val beginPlaybackWithEngine: (PlayerEngineRouter.Override, () -> Unit) -> Unit = { engine, action ->
         downloadLaunch?.cancel()
         if (onAutoWatchCancelled()) {
+            partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
             pendingLaunchEnginePreference = engine
             action()
         }
@@ -554,19 +669,38 @@ fun DetailScreen(
     val resolving = playback is Playback.Resolving
     var sourcesOpen by remember { mutableStateOf(false) }
     val detailListState = rememberLazyListState()
+    val scrolledSources by remember(detailListState) {
+        androidx.compose.runtime.derivedStateOf {
+            detailListState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "detail-source-controls" }
+                ?.takeIf { it.offset < -detailListState.layoutInfo.viewportSize.height / 3 }?.index
+        }
+    }
     val currentDetail = (metaState as? UiState.Success)?.data
-    val railItemIndex = 3 +
-        (if ((streamsState as? UiState.Success)?.let { viewModel.bestSource() }?.let(StreamRanking::pickReason) != null) 1 else 0) +
+    val pickerState = rememberSourcePicker(viewModel, currentDetail, selectedEpisodeId, streamsState)
+    val hasServerCopies = remember(pickerState) {
+        (pickerState as? UiState.Success)?.data?.any { group -> group.streams.any { it.isMediaServer } } == true
+    }
+    val detailFacts = (if ((streamsState as? UiState.Success)?.let { viewModel.bestSource() }?.let(StreamRanking::pickReason) != null) 1 else 0) +
         (if (ratings != null) 1 else 0) +
         (if (financials?.let(FinancialsClient::financialsText) != null) 1 else 0) +
-        (if (releaseDates?.let(ReleaseDatesClient::releaseDatesText) != null) 1 else 0) +
+        (if (releaseDates?.let(ReleaseDatesClient::releaseDatesText) != null) 1 else 0)
+    val railItemIndex = 3 + detailFacts +
         (if (sourcesOpen) 1 else 0) +
         (if (currentDetail?.description?.takeIf(String::isNotBlank) != null || fallbackOverview != null) 1 else 0) +
         (if (watchAvail != null && currentDetail != null && !isLiveType(currentDetail.type)) 1 else 0) +
-        (if (currentDetail != null && (currentDetail.cast.isNotEmpty() || castMembers.isNotEmpty() || currentDetail.directors.isNotEmpty() || currentDetail.writers.isNotEmpty())) 1 else 0)
+        (if (currentDetail != null && (currentDetail.cast.isNotEmpty() || castMembers.isNotEmpty() || currentDetail.directors.isNotEmpty() || currentDetail.writers.isNotEmpty())) 1 else 0) +
+        (if (titleLanguageChips.isNotEmpty()) 1 else 0)
     LaunchedEffect(episodeBrowseAnchor, currentDetail?.id, railItemIndex) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
         if (currentDetail?.videos?.any { it.id == anchor.videoId } != true) return@LaunchedEffect
+        if (anchor.showSources) {
+            if (selectedEpisodeId == anchor.videoId) {
+                sourcesOpen = true
+                detailListState.requestScrollToItem(2 + detailFacts)
+            }
+            viewModel.consumeEpisodeBrowseAnchor(anchor.revision)
+            return@LaunchedEffect
+        }
         restoreEpisodeFocusId = anchor.videoId
         detailListState.scrollToItem(railItemIndex)
         viewModel.consumeEpisodeBrowseAnchor(anchor.revision)
@@ -577,7 +711,7 @@ fun DetailScreen(
     LaunchedEffect(autoWatch, metaState, streamsState, resolving) {
         if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
         if (!onAutoWatchConsumed()) return@LaunchedEffect
-        beginPlayback { viewModel.playBestWhen(autoWatchAdmission) }
+        beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
     }
 
     // Tablet (and any wide window): season posters and a grid of episode cards, the approved detail design.
@@ -635,6 +769,7 @@ fun DetailScreen(
                         watchEnabled = viewModel.bestSource() != null && !resolving,
                         resolving = resolving,
                         sourcesOpen = sourcesOpen,
+                        hasServerCopies = hasServerCopies,
                         launchPlayerChoices = launchPlayerChoices,
                         launchEnginePreference = launchEnginePreference,
                         onSelectLaunchEngine = { launchEnginePreference = it },
@@ -644,7 +779,7 @@ fun DetailScreen(
                             if (selectedEpisodeId == null) viewModel.primaryEpisode()?.first
                             else m.data.videos.firstOrNull { it.id == selectedEpisodeId },
                         )?.takeIf { onPlayDownloaded != null }?.let { record -> { playDownloaded(record) } },
-                        playFromStartEnabled = viewModel.resumeAvailable() && !resolving,
+                        playFromStartEnabled = !m.data.hasEpisodeChoices && viewModel.resumeAvailable() && !resolving,
                         onPlayFromStart = { beginManualPlayback { viewModel.playBest(fromStart = true) } },
                         onToggleSources = { if (onAutoWatchCancelled()) sourcesOpen = !sourcesOpen },
                         onToggleLibrary = viewModel::toggleLibrary,
@@ -659,6 +794,14 @@ fun DetailScreen(
                             TrailerCoordinator.forceNextAudioLanguage(m.data.trailerYouTubeId.orEmpty(), language)
                             beginUnqueuedPlayback { viewModel.playTrailer() }
                         },
+                    )
+                    viewModel.bestSource()?.let(torrentLabel)?.let { route ->
+                        Text(route, style = VortXTheme.type.label, modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
+                    }
+                    com.vortx.android.party.WatchPartyDetailActions(
+                        partyRoom, viewModel, m.data, selectedEpisodeId, beginUnqueuedPlayback,
+                        choose = { if (onQueueInteraction()) sourcesOpen = true },
+                        modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
                     )
                     if (m.data.type == MediaType.SERIES) {
                         RandomEpisodePickControls(
@@ -682,7 +825,7 @@ fun DetailScreen(
                     if (m.data.type == MediaType.MOVIE || m.data.type == MediaType.SERIES) {
                         onShowQueue?.let { show ->
                             com.vortx.android.ui.components.PlaybackQueueActions(
-                                count = queueCount, enabled = queueAvailable && !resolving,
+                                count = queueCount, enabled = queueAvailable && !m.data.hasEpisodeChoices && !resolving,
                                 onAdd = { if (onQueueInteraction()) onQueueAdd(m.data,
                                     m.data.videos.firstOrNull { it.id == selectedEpisodeId }
                                         ?: viewModel.primaryEpisode()?.first, false) },
@@ -730,32 +873,60 @@ fun DetailScreen(
                 releaseDates?.let { ReleaseDatesClient.releaseDatesText(it) }?.let { text ->
                     item { DetailFactLine(text) }
                 }
+                val supplemental = m.data.supplementalEpisodes
+                if (supplemental.isNotEmpty()) {
+                    item(key = "episode-choices") {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
+                            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                        ) {
+                            items(supplemental, key = { it.id }) { episode ->
+                                Chip(
+                                    label = "S${episode.season} · E${episode.episode} · Find sources",
+                                    selected = selectedEpisodeId == episode.id,
+                                    onClick = {
+                                        if (beginDetailInteraction() && viewModel.selectSupplementalEpisode(m.data, episode))
+                                            sourcesOpen = true
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
                 if (sourcesOpen) {
-                    item {
+                    item(key = "detail-source-controls") {
                         SurfaceCard(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
-                            SourcesSection(
-                                state = streamsState,
-                                releases = releaseMemory,
-                                quickFilterScope = viewModel to selectedEpisodeId,
-                                currentCacheRevision = maxOf(cacheDisplayRevision, DebridKeys.credentialRevision.value),
-                                resolving = resolving,
-                                failure = (playback as? Playback.Failed)?.message,
-                                downloadNotice = downloadNotice,
-                                sort = sourceSort,
-                                onSortChange = viewModel::setSourceSort,
-                                audioLanguageHint = sourceAudioLanguageHint,
-                                onAudioLanguageHintChange = { language -> if (onAutoWatchCancelled()) viewModel.setSourceAudioLanguageHint(language) },
-                                onRefresh = { if (onAutoWatchCancelled()) viewModel.refreshSources() },
-                                pin = pinUi,
-                                entryNoun = viewModel.pinEntryNoun,
-                                onPin = viewModel::pinSource,
-                                onUnpin = viewModel::unpinSource,
-                                onPlay = { source -> beginManualPlayback { viewModel.play(source) } },
-                                onPlayWithEngine = { source, engine ->
-                                    beginPlaybackWithEngine(engine) { viewModel.play(source) }
-                                },
-                                onDownload = viewModel::download,
-                            )
+                            SourceBadgeList(tv = false, playbackPending = autoWatch || playback is Playback.Ready) {
+                                SourcesSection(
+                                    state = pickerState,
+                                    onFilterServerCopies = onAutoWatchCancelled,
+                                    torrentLabel = torrentLabel,
+                                    libraryModel = viewModel,
+                                    onLibraryCheck = onAutoWatchCancelled,
+                                    releases = releaseMemory,
+                                    quickFilterScope = viewModel to selectedEpisodeId,
+                                    animeAccess = viewModel.animeReleaseAccess(streamsState, selectedEpisodeId),
+                                    currentCacheRevision = maxOf(cacheDisplayRevision, DebridKeys.credentialRevision.value),
+                                    resolving = resolving,
+                                    failure = (playback as? Playback.Failed)?.message,
+                                    downloadNotice = downloadNotice,
+                                    sort = sourceSort,
+                                    onSortChange = viewModel::setSourceSort,
+                                    audioLanguageHint = sourceAudioLanguageHint,
+                                    onAudioLanguageHintChange = { language -> if (onAutoWatchCancelled()) viewModel.setSourceAudioLanguageHint(language) },
+                                    onRefresh = { if (onAutoWatchCancelled()) viewModel.refreshSources() },
+                                    pin = pinUi,
+                                    entryNoun = viewModel.pinEntryNoun,
+                                    onPin = viewModel::pinSource,
+                                    onUnpin = viewModel::unpinSource,
+                                    onPlay = { source -> beginManualPlayback { viewModel.play(source) } },
+                                    onPlayWithEngine = { source, engine ->
+                                        beginPlaybackWithEngine(engine) { viewModel.play(source) }
+                                    },
+                                    onDownload = viewModel::download,
+                                    torBoxWaits = torBoxWaits,
+                                )
+                            }
                         }
                     }
                 }
@@ -794,6 +965,15 @@ fun DetailScreen(
                                     personTarget = person
                                 }
                             },
+                        )
+                    }
+                }
+                if (titleLanguageChips.isNotEmpty()) {
+                    item(key = "title-languages") {
+                        TitleLanguageChipRow(
+                            chips = titleLanguageChips,
+                            tv = false,
+                            horizontalPadding = VortXTheme.spacing.edge,
                         )
                     }
                 }
@@ -977,6 +1157,16 @@ fun DetailScreen(
                 }
                 item { Spacer(Modifier.height(VortXTheme.spacing.xl)) }
             }
+        }
+        if (sourcesOpen) scrolledSources?.let { index ->
+            Chip("Back to top", selected = false, onClick = {
+                scope.launch {
+                    val controls = detailListState.layoutInfo.visibleItemsInfo.firstOrNull {
+                        it.index == index && it.key == "detail-source-controls"
+                    } ?: return@launch
+                    detailListState.scrollToItem(controls.index, -detailListState.layoutInfo.viewportSize.height / 8)
+                }
+            }, modifier = Modifier.align(Alignment.BottomEnd).padding(VortXTheme.spacing.edge))
         }
         BackChip(onBack = onBack, modifier = Modifier.align(Alignment.TopStart))
         // DET share overflow: a top-right glass overflow disc (matching the Back chip glass) hosting Share,
@@ -1318,6 +1508,7 @@ private fun ActionsCluster(
     watchEnabled: Boolean,
     resolving: Boolean,
     sourcesOpen: Boolean,
+    hasServerCopies: Boolean,
     launchPlayerChoices: List<PlayerLaunchChoice>,
     launchEnginePreference: PlayerEngineRouter.Override,
     onSelectLaunchEngine: (PlayerEngineRouter.Override) -> Unit,
@@ -1396,7 +1587,7 @@ private fun ActionsCluster(
                 )
             }
             Chip(
-                label = "Sources",
+                label = if (!sourcesOpen && hasServerCopies) "Sources · Server copies" else "Sources",
                 selected = sourcesOpen,
                 leadingIcon = VortXIcons.listBullet,
                 onClick = onToggleSources,
@@ -1429,9 +1620,10 @@ private fun ActionsCluster(
                 resolving = resolving,
                 tv = false,
             )
+            TraktRatingAction(detail = m, resolving = resolving, tv = false)
             // Movie-level watched toggle (a series marks watched per-episode/season via the
             // SeasonSelector's chips instead, since there's no single "the" episode here).
-            if (m.videos.isEmpty()) {
+            if (m.videos.isEmpty() && !m.hasEpisodeChoices) {
                 Chip(
                     label = if (isWatched) "Watched" else "Mark Watched",
                     selected = isWatched,
@@ -1444,7 +1636,7 @@ private fun ActionsCluster(
             // WHY audit 04.2: unlike Apple's display-only availability pills, these trailer dub chips replay
             // the same YouTube id immediately with the tapped language forced through TrailerCoordinator.
             Text(
-                text = "Also available in",
+                text = stringResource(R.string.trailer_languages_heading),
                 style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.textTertiary),
             )
             LazyRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
@@ -2212,8 +2404,13 @@ private val sourceSortOptions: List<Pair<String, String>> = listOf(
 @Composable
 private fun SourcesSection(
     state: UiState<List<StreamGroup>>,
+    onFilterServerCopies: () -> Boolean,
+    torrentLabel: (StreamSource) -> String?,
+    libraryModel: DetailViewModel,
+    onLibraryCheck: () -> Boolean,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
+    animeAccess: AnimeReleaseAccess?,
     currentCacheRevision: Long,
     resolving: Boolean,
     failure: String?,
@@ -2230,24 +2427,30 @@ private fun SourcesSection(
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
     onDownload: (StreamSource) -> Unit,
+    torBoxWaits: TorBoxWaitRows = TorBoxWaitRows.NONE,
 ) {
-    // The menu belongs to one configured instance and row, even when providers return equal stream IDs.
-    var pinMenuFor by remember { mutableStateOf<Pair<String, String>?>(null) }
     // DET-2 grouped/collapsible source list state: the per-add-on filter ("All" = null), the remembered
     // collapsed add-on set, the render window (grown by "Show more"), and the two-level Quality menu.
     var sourceFilter by remember { mutableStateOf<String?>(null) }
     var sourceJumpRevision by remember { mutableStateOf(0) }
-    var collapsed by remember { mutableStateOf(emptySet<String>()) }
-    var renderLimit by remember { mutableStateOf(SOURCE_WINDOW_INITIAL) }
+    var serverOnly by remember(quickFilterScope) { mutableStateOf(false) }
+    val allCollapsed = remember { mutableStateOf(emptySet<String>()) }
+    val serverCollapsed = remember(quickFilterScope) { mutableStateOf(emptySet<String>()) }
+    var collapsed by if (serverOnly) serverCollapsed else allCollapsed
     var qualityOpen by remember { mutableStateOf(false) }
     var qualityTier by remember { mutableStateOf<String?>(null) }
     var audioOpen by remember { mutableStateOf(false) }
-    var quickFilters by remember(quickFilterScope) { mutableStateOf(SourceQuickFilters()) }
+    // Remember filters (Sources settings, Display): a new title or episode opens with this profile's last chips
+    // when the setting is on. The search always starts empty and is never kept.
+    val appContext = LocalContext.current.applicationContext
+    val quickFilterMemory = remember(appContext) { SourceQuickFilterMemory(appContext) }
+    var quickFilters by remember(quickFilterScope) { mutableStateOf(quickFilterMemory.restored()) }
     val clipboard = LocalClipboardManager.current
     // Compact source rows (SET-10, Apple `vortx.streams.compactLabels`). Read live off SharedPreferences so
     // returning from the Sources settings screen recomposes this and reflects the new density immediately;
     // NOT remembered, deliberately, exactly like the Settings summary rows do (OtherScreens.kt).
-    val compactRows = SourcePreferencesStore(LocalContext.current.applicationContext).compactStreamLabels
+    val displayPrefs = SourcePreferencesStore(LocalContext.current.applicationContext)
+    val compactRows = displayPrefs.compactStreamLabels
     Column(
         modifier = Modifier.padding(VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -2257,12 +2460,23 @@ private fun SourcesSection(
             is UiState.Error -> Text(state.message, style = VortXTheme.type.body)
             is UiState.Success -> {
                 val groups = state.data
+                val anime = if (serverOnly) null else rememberAnimeReleasePicker(animeAccess, groups)
                 val total = groups.sumOf { it.streams.size }
                 val effectiveSourceFilter = sourceFilter?.takeIf { id -> groups.any { it.sourceInstanceId == id } }
                 val filteredGroups = sourceGroupsMatchingInstance(groups, effectiveSourceFilter)
-                val facetIndex = remember(filteredGroups) { SourceQuickFilterIndex(filteredGroups) }
-                val facetGroups = remember(facetIndex, quickFilters, currentCacheRevision) {
+                val facetIndex = remember(filteredGroups) { SourceQuickFilterIndex(filteredGroups, ::sourceSearchFacts) }
+                val matches = remember(facetIndex, quickFilters, currentCacheRevision) {
                     facetIndex.matchingGroups(quickFilters, currentCacheRevision)
+                }
+                val copies = remember(matches) { serverCopyGroups(matches).filter { it.streams.isNotEmpty() } }
+                val serverCount = copies.sumOf { it.streams.size }
+                val listed = if (serverOnly) copies else matches
+                val library = if (serverOnly) null else rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
+                val facetGroups = library?.filter?.displayed(listed) ?: listed
+                var renderLimit by remember(quickFilterScope, effectiveSourceFilter, quickFilters, serverOnly,
+                    library?.filter?.isFiltering) { mutableStateOf(SOURCE_WINDOW_INITIAL) }
+                var pinMenuFor by remember(quickFilterScope, listed, library, library?.filter?.isFiltering) {
+                    mutableStateOf<SourceMenuTarget<Pair<String, String>>?>(null)
                 }
                 val facetCount = facetGroups.sumOf { it.streams.size }
                 val sourceAnchors = remember(groups.map { it.sourceInstanceId }) {
@@ -2291,6 +2505,20 @@ private fun SourcesSection(
                         onClick = onRefresh,
                     )
                 }
+                if (serverOnly || serverCount > 0) {
+                    Chip(
+                        label = if (serverOnly) "Show all matches" else "Server copies · $serverCount",
+                        selected = serverOnly,
+                        onClick = {
+                            if (onFilterServerCopies()) {
+                                serverOnly = !serverOnly
+                                serverCollapsed.value = emptySet()
+                                pinMenuFor = null
+                                renderLimit = SOURCE_WINDOW_INITIAL
+                            }
+                        },
+                    )
+                }
                 if (total > 0) {
                     // The add-on strip ("All" + one per group), only when there is more than one add-on to
                     // filter between (Apple's `sourceAddonTabs`, shown for groups.count > 1).
@@ -2307,6 +2535,17 @@ private fun SourcesSection(
                             },
                         )
                     }
+                    // Search: every typed word must match the add-on, the release text or its parsed facts. It is a
+                    // list filter like the chips below, so Reset list filters clears it too.
+                    SourceSearchField(
+                        query = quickFilters.search,
+                        onChange = {
+                            quickFilters = quickFilters.copy(search = it)
+                            pinMenuFor = null
+                            renderLimit = SOURCE_WINDOW_INITIAL
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     // Sort (Best/Size/Seeders) + the two-level Quality menu + Copy all links, on one scrolling row.
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -2320,6 +2559,9 @@ private fun SourcesSection(
                                 onClick = { onSortChange(key) },
                             )
                         }
+                        if (anime != null) Chip(
+                            label = "Anime list", selected = anime.matches != null, enabled = !resolving, onClick = anime.open,
+                        )
                         // DET-2 two-level Quality menu: resolution tier (4K / 1080p / 720p / Others) then the
                         // flavour variants inside it (Dolby Vision · Remux, HDR · Atmos, …). A second nested
                         // DropdownMenu is the Compose idiom for the tvOS two-step quality dialog. Plays the
@@ -2416,6 +2658,7 @@ private fun SourcesSection(
                             filters = quickFilters,
                             onChange = {
                                 quickFilters = it
+                                quickFilterMemory.remember(it)
                                 pinMenuFor = null
                                 renderLimit = SOURCE_WINDOW_INITIAL
                             },
@@ -2423,12 +2666,14 @@ private fun SourcesSection(
                         )
                     }
                     Text(
-                        "List filters · $facetCount of ${filteredGroups.sumOf { it.streams.size }} sources. " +
+                        (if (serverOnly) "Server copies" else "List filters") +
+                            " · $facetCount of ${filteredGroups.sumOf { it.streams.size }} sources. " +
                             "Range/codec are provider-reported; cache Unknown means not confirmed. " +
                             "Quality, Audio and Watch Now stay unchanged.",
                         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                     )
                 }
+                library?.let { it.filter.Control(it.check, tv = false, onManual = onLibraryCheck) }
                 failure?.let {
                     Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.danger))
                 }
@@ -2437,10 +2682,16 @@ private fun SourcesSection(
                 downloadNotice?.let {
                     Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.accent))
                 }
-                if (total == 0) {
+                if (serverOnly && facetCount == 0) {
+                    Text("No matching server copies. Choose Show all matches to return.", style = VortXTheme.type.body)
+                } else if (total == 0) {
                     Text("No sources yet -- your add-ons may still be answering.", style = VortXTheme.type.body)
                 } else if (facetCount == 0) {
-                    Text("No sources match these list filters. Choose All or Reset list filters.", style = VortXTheme.type.body)
+                    Text(
+                        if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
+                        else "No sources match these list filters. Choose All or Reset list filters.",
+                        style = VortXTheme.type.body,
+                    )
                 }
                 // DET-2 grouped, collapsible, windowed list. One tappable header per add-on (name + count +
                 // chevron, remembered collapsed set) with its rows beneath, filtered by the active chip. The
@@ -2448,10 +2699,14 @@ private fun SourcesSection(
                 // grows it. Collapsed groups emit a header only and spend no budget (Apple's `windowedPlan`).
                 // Groups + streams are already ranked best-first by the assembly; sort reorders WITHIN a group.
                 val filtered = facetGroups
-                var budget = renderLimit
+                val pages = renderLimit.cursor()
                 var shownRows = 0
+                val reading = StreamRanking.reading()
+                val useAddonOrder = displayPrefs.useAddonOrder || reading.useAddonOrder
+                val animeOrder = rememberAnimeOrder(anime, pinMenuFor != null)
+                var previewFacts: SourceRowFacts? = null
                 val anchoredAddons = HashSet<String>()
-                filtered.forEach { group ->
+                for (group in filtered) {
                     val instanceId = group.sourceInstanceId
                     val isCollapsed = instanceId in collapsed
                     // One exact configuration can contribute both embedded and resource groups. Anchor
@@ -2466,45 +2721,47 @@ private fun SourcesSection(
                         },
                         modifier = sourceAnchor?.let { Modifier.bringIntoViewRequester(it) } ?: Modifier,
                     )
-                    if (!isCollapsed && budget > 0) {
+                    val page = pages.page(group, isCollapsed)
+                    if (!isCollapsed && page.shown > 0) {
                         val sorted = sortedStreamsInGroup(group.streams, sort)
-                        val take = minOf(sorted.size, budget)
-                        budget -= take
+                            .let { animeOrder?.order(it, sort, pin.resolved != null, useAddonOrder) ?: it }
+                        val take = page.shown
                         shownRows += take
                         sorted.take(take).forEach { source ->
+                            val facts = remember(source, reading) { StreamRanking.badgeFacts(source, reading) }
+                            if (previewFacts == null) previewFacts = facts
                             val pinned = pin.resolved?.let { SourcePinStore.matches(source, group.addon, it) } == true
                             val rowMenuIdentity = sourceRowMenuIdentity(group, source)
                             StreamRowWithPinMenu(
                                 source = source,
-                                release = StreamRanking.releaseLabel(source, releases),
+                                route = torrentLabel(source),
+                                facts = facts,
+                                release = StreamRanking.releaseLabel(source, releases) ?: anime?.matches?.label(source),
                                 pinned = pinned,
                                 resolving = resolving,
                                 pin = pin,
                                 entryNoun = entryNoun,
-                                menuOpen = pinMenuFor == rowMenuIdentity,
-                                onOpenMenu = { pinMenuFor = rowMenuIdentity },
+                                menuOpen = pinMenuFor?.matches(rowMenuIdentity, source) == true,
+                                onOpenMenu = { pinMenuFor = SourceMenuTarget(rowMenuIdentity, source) },
                                 onDismissMenu = { pinMenuFor = null },
                                 onPlay = onPlay,
                                 onPlayWithEngine = onPlayWithEngine,
                                 onDownload = onDownload,
+                                onRecover = libraryModel::offerRecovery,
                                 onPin = onPin,
                                 onUnpin = onUnpin,
                                 // SET-10: thread the live compact-rows setting through the DET-2 grouped layout.
                                 compact = compactRows,
                             )
+                            SourceTorBoxWait(source, torBoxWaits) { onPlay(source) }
                         }
                     }
+                    if (!isCollapsed && page.remaining > 0) {
+                        Chip(label = page.label, selected = false, leadingIcon = VortXIcons.chevronDown,
+                            onClick = { renderLimit = renderLimit.expand(page) })
+                    }
                 }
-                // "Show more · N more" when the window hides rows in the currently-expanded, filtered groups.
-                val expandableTotal = filtered.filter { it.sourceInstanceId !in collapsed }.sumOf { it.streams.size }
-                if (shownRows < expandableTotal) {
-                    Chip(
-                        label = "Show more · ${expandableTotal - shownRows} more",
-                        selected = false,
-                        leadingIcon = VortXIcons.chevronDown,
-                        onClick = { renderLimit += SOURCE_WINDOW_STEP },
-                    )
-                }
+                SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving, previewFacts = previewFacts)
             }
         }
     }
@@ -2513,18 +2770,13 @@ private fun SourcesSection(
 /// The render window for the DET-2 grouped source list: how many rows are built up front, and the step
 /// "Show more" grows it by. Bounded so a title returning thousands of sources never instantiates them all
 /// at once (the Compose analogue of the tvOS OOM guard behind Apple's LazyVStack window).
-private const val SOURCE_WINDOW_INITIAL = 60
-private const val SOURCE_WINDOW_STEP = 60
+private val SOURCE_WINDOW_INITIAL = com.vortx.android.sources.SourcePages(initial = 60, step = 60)
 
 /// Streams inside one add-on group, ordered by the chosen sort: Best leaves the engine ranking intact;
 /// Size and Seeders sort descending WITHIN the group (unknown values sink, sizeForSort 0 / seedersForSort
 /// -1), so the grouping survives. Mirrors Apple `sortedStreams`.
 private fun sortedStreamsInGroup(streams: List<StreamSource>, sort: String): List<StreamSource> =
-    when (sort) {
-        "size" -> streams.sortedByDescending { StreamRanking.sizeForSort(it) }
-        "seeders" -> streams.sortedByDescending { StreamRanking.seedersForSort(it) }
-        else -> streams
-    }
+    sortedSources(streams, sort)
 
 /// Every playable direct / debrid / HLS link across the groups, de-duplicated, for "Copy all links".
 /// Torrents with no pre-resolved URL are skipped (they resolve through the debrid path at play time and
@@ -2572,6 +2824,8 @@ private fun SourceGroupHeader(addon: String, count: Int, collapsed: Boolean, onT
 @Composable
 private fun StreamRowWithPinMenu(
     source: StreamSource,
+    route: String?,
+    facts: SourceRowFacts,
     // What this device remembers about the usenet release, read by the caller from the list state it renders.
     release: String?,
     pinned: Boolean,
@@ -2584,19 +2838,17 @@ private fun StreamRowWithPinMenu(
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
     onDownload: (StreamSource) -> Unit,
+    onRecover: (StreamSource) -> Unit,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
     // SET-10: compact source rows (Apple `vortx.streams.compactLabels`). Additive default keeps callers unchanged.
     compact: Boolean = false,
-) {
-    // One reading per row (pills, facts line, spoken facts); recomputed only when the source or the
-    // installed preference reading changes, so scrolling never re-parses release names.
-    val reading = StreamRanking.reading()
-    val facts = remember(source, reading) { StreamRanking.rowFacts(source, reading) }
+) = key(SourcePressKey(source)) {
     val spokenFacts = remember(facts) { StreamRanking.spokenRowFacts(facts) }
     Box {
         SourceRow(
             addon = source.addon,
+            route = if (source.hasServerDecoders) stringResource(R.string.jf_decoder_hint) else route,
             title = source.title,
             description = source.description,
             quality = facts.quality,
@@ -2622,9 +2874,23 @@ private fun StreamRowWithPinMenu(
             // The download create-path entry point (DownloadManager.CREATE_PATH_WIRED): save this source
             // for offline viewing. First item because it is the reason the menu most often gets opened now.
             DropdownMenuItem(
-                text = { Text("Download for offline") },
+                text = {
+                    Text(if (source.isMediaServer) "Check offline availability"
+                        else "Download for offline · " + StreamRanking.downloadSizeHint(source))
+                },
                 onClick = { onDismissMenu(); onDownload(source) },
             )
+            val repair = com.vortx.android.usenet.RepairOptIn.local.state.collectAsStateWithLifecycle().value
+            if (com.vortx.android.usenet.RepairOptIn.local.current(repair) &&
+                source.isUsenet && !source.isTorrent && !source.communityJsTransport &&
+                source.sourceInstallation?.usenetRouteSlot != null && source.usenetServers.isEmpty() &&
+                source.usenetUrls.singleOrNull()?.startsWith("https://") == true &&
+                !com.vortx.android.downloads.ServerDownloads.requiresConsent(source)) {
+                DropdownMenuItem(
+                    text = { Text("Repair a local download…") },
+                    onClick = { onDismissMenu(); onRecover(source) },
+                )
+            }
             DropdownMenuItem(
                 text = { Text("Pin for this $entryNoun") },
                 onClick = { onDismissMenu(); onPin(source, SourcePinScope.ENTRY) },

@@ -36,6 +36,17 @@ class LastStreamStoreAccountOwnerTest {
     @Before fun launch() = LastStreamStore.resetOwnerForTest()
     @After fun quit() = LastStreamStore.resetOwnerForTest()
 
+    @Test fun opaqueServerPlaybackDoesNotExposeAnUnresumableLastStream() {
+        LastStreamStore.activateAccount("account-a")
+        val source = StreamSource("server-private", "Server", "Private", isMediaServer = true)
+        store().saveReady("item", MediaType.MOVIE, Playable("https://example.invalid/item", "old"),
+            source.copy(isMediaServer = false), null, null)
+        assertEquals("item", store().load()?.mediaId)
+        store().saveReady("item", MediaType.MOVIE, Playable("vortx-server://media/opaque", "Private"), source, null, null)
+        assertNull(store().load())
+        assertNull(prefs.getString(ownerKey, null))
+    }
+
     /** A source as the build before the update saved it: no owner. */
     private fun saveWithoutOwner(mediaId: String, profileKey: String = ownerKey) {
         val legacy = JSONObject()

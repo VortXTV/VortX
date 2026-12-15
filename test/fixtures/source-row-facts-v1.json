@@ -24,13 +24,14 @@
       "facts": "facts line pieces: source class, codec, Direct, size, seeders (torrents only), language codes",
       "displaySeeders": "display-only seeder reading (seederCount first, then seeds N or seeders N before peers or leech)",
       "rankingSeeders": "seederCount, unchanged; ranking, Sort by Seeders, the hide-dead filter and the upload use it",
-      "languageCodes": "advertised audio language codes, viewer's language first, then sorted",
+      "languageCodes": "advertised audio language codes: the viewer's own audio languages first, in the viewer's order, then the rest sorted",
       "flavorTags": "StreamRanking.flavorTags after the parser fixes",
       "sourceDetail": "StreamRanking.sourceDetail: tags joined with the separator, and the size",
       "watchLabel": "StreamRanking.watchLabel after the display Dolby Vision test",
       "cacheReason": "the cache part of pickReason, null when the source is not instant",
       "filters": "quick filter facets: apple from flavorTags (SourceQuickFilterPolicy Range and Codec raw values), android from SourceQuickFilters.kt facet names with HDR10P read as HDR10+"
-    }
+    },
+    "caseViewerAudioLanguages": "a case's own viewerAudioLanguages, when given, replaces viewerAudioLanguages for that case"
   },
   "cases": [
     {
@@ -3445,6 +3446,130 @@
       }
     },
     {
+      "id": "lang-add-on-quality-line-title-word",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "an add-on name carrying only the quality ahead of the release name: the title words between the two are not an audio claim",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a6",
+        "name": "Lantern\n1080p",
+        "description": "The.French.Harbor.2026.1080p.WEB-DL.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · WEB · H.264"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lang-add-on-quality-line-tags-count",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "with the add-on quality line, a tag in the name after its quality and a tag in the release after its year both count",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a7",
+        "name": "Lantern\n1080p German",
+        "description": "The.Harbor.2026.1080p.WEB-DL.x264.FRENCH"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "DE FR"
+        ],
+        "factsLine": "WEB · H.264 · DE FR",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [
+          "de",
+          "fr"
+        ],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · WEB · H.264"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
       "id": "media-server-junk-word",
       "addon": "Home server",
       "platforms": [
@@ -3503,6 +3628,731 @@
             ],
             "codecs": [
               "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-isaac-is-not-aac",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a name such as Isaac is not the AAC audio format",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000b0",
+        "name": "Isaac.Harbour.2026.1080p.WEB-DL.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-he-aac-is-aac",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "AAC joined to another word by a hyphen still reads AAC",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000b1",
+        "name": "Saltwater.Meridian.2026.720p.WEB-DL.HE-AAC.x264"
+      },
+      "expect": {
+        "qualityLabel": "720p",
+        "qualityPill": "720p",
+        "rangePills": [],
+        "audioPill": "AAC",
+        "junkWord": null,
+        "trailingPills": [
+          "AAC"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "AAC",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "720p · WEB · AAC · H.264",
+          "size": null
+        },
+        "watchLabel": "720p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-webster-is-not-web",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a name such as Webster is not the WEB source class",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000b2",
+        "name": "Webster.Harbour.2026.1080p.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "H.264"
+        ],
+        "factsLine": "H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-webhd-is-web",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "WEBHD is the WEB source class on the row and in the Watch text",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000b3",
+        "name": "Saltwater.Meridian.2026.1080p.AMZN.WEBHD.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-dav1d-is-not-av1",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "dav1d names a decoder, not the AV1 codec; the H.264 tag stands",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000b4",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264-DAV1D"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-svt-av1-is-av1",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "AV1 joined to its encoder name by a hyphen still reads AV1",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000b5",
+        "name": "Saltwater.Meridian.2026.2160p.WEB-DL.SVT-AV1 8.1 GB"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "AV1",
+          "8.1 GB"
+        ],
+        "factsLine": "WEB · AV1 · 8.1 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "AV1"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · AV1",
+          "size": "8.1 GB"
+        },
+        "watchLabel": "4K · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "AV1"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AV1"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-languages-in-viewer-order",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "with several viewer languages, the ones the release names come first in the viewer's own order, then the rest sorted",
+      "viewerAudioLanguages": [
+        "it",
+        "fr",
+        "en"
+      ],
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000b6",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.German.English.Italian.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "IT EN DE"
+        ],
+        "factsLine": "WEB · H.264 · IT EN DE",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [
+          "it",
+          "en",
+          "de"
+        ],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-576p",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "576p reads 576p",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000b7",
+        "name": "Saltwater.Meridian.2026.576p.WEB-DL.x264 1.2 GB"
+      },
+      "expect": {
+        "qualityLabel": "576p",
+        "qualityPill": "576p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "1.2 GB"
+        ],
+        "factsLine": "WEB · H.264 · 1.2 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "576p · WEB · H.264",
+          "size": "1.2 GB"
+        },
+        "watchLabel": "576p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-540p",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "540p reads 540p",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000b8",
+        "name": "Saltwater.Meridian.2026.540p.WEB-DL.x264 700 MB"
+      },
+      "expect": {
+        "qualityLabel": "540p",
+        "qualityPill": "540p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "700 MB"
+        ],
+        "factsLine": "WEB · H.264 · 700 MB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "540p · WEB · H.264",
+          "size": "700 MB"
+        },
+        "watchLabel": "540p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-4k-tag-tiny-file",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a 4K tag on a file far too small for 4K draws no quality pill",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000b9",
+        "name": "Saltwater.Meridian.2026.4K.WEB-DL.x264 350 MB"
+      },
+      "expect": {
+        "qualityLabel": "Other",
+        "qualityPill": null,
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "350 MB"
+        ],
+        "factsLine": "WEB · H.264 · 350 MB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "Other · WEB · H.264",
+          "size": "350 MB"
+        },
+        "watchLabel": "Other · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-2160p-tag-tiny-file",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a 2160p tag on a film far too small for 4K draws no quality pill",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000ba",
+        "name": "Saltwater.Meridian.2026.2160p.WEB-DL.x265 200 MB"
+      },
+      "expect": {
+        "qualityLabel": "Other",
+        "qualityPill": null,
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "HEVC",
+          "200 MB"
+        ],
+        "factsLine": "WEB · HEVC · 200 MB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "HEVC"
+        ],
+        "sourceDetail": {
+          "tags": "Other · WEB · HEVC",
+          "size": "200 MB"
+        },
+        "watchLabel": "Other · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "drift-2160p-episode-keeps-4k",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "an episode gets a lower floor than a film, so 900 MB of 2160p stays 4K",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000bb",
+        "name": "Saltwater.Meridian.S01E02.2160p.WEB-DL.x265 900 MB"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "HEVC",
+          "900 MB"
+        ],
+        "factsLine": "WEB · HEVC · 900 MB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "HEVC"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · HEVC",
+          "size": "900 MB"
+        },
+        "watchLabel": "4K · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "HEVC"
             ]
           }
         }

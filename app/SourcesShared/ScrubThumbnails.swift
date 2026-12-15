@@ -39,6 +39,7 @@ enum TrickplayFrameByteFloor {
 // isolation. This mirrors CommunityTrickplay.swift's TRICKPLAY_E2E_POLICY_TESTING seam; production never sets it.
 #if !TRICKPLAY_BYTEFLOOR_TESTING
 import CryptoKit
+import Combine
 
 enum PreviewState: Equatable { case hidden, loading, ready, unavailable }
 
@@ -56,6 +57,33 @@ struct TrickplayCaptureSource: Equatable, Sendable {
     }
 }
 
+/// A self-hosted preview is authorised for one accepted viewer, title and physical load.
+struct HostedScrubClaim: Equatable, Sendable {
+    let grantID: UUID
+    let preview: HostedScrubPreview
+    let localKey: String
+    let source: TrickplayCaptureSource
+    let playbackSessionID: String
+    let sourceGeneration: Int
+    let episodeGeneration: Int
+
+    @MainActor init?(target: PlaybackMutationTarget, metadata: PlaybackMeta, source: TrickplayCaptureSource,
+                     duration: Double, playbackSessionID: String, sourceGeneration: Int, episodeGeneration: Int) {
+        guard let grant = HostedPreviewConsent.shared.grant, grant.viewer.target == target,
+              grant.viewer == HostedPreviewConsent.Viewer.current(),
+              let preview = HostedScrubPreview(origin: grant.origin, type: metadata.type, id: metadata.libraryId,
+                                               video: metadata.videoId, season: metadata.season,
+                                               episode: metadata.episode, duration: duration) else { return nil }
+        grantID = grant.id
+        self.preview = preview
+        localKey = "v:\(metadata.libraryId):\(metadata.videoId)"
+        self.source = source
+        self.playbackSessionID = playbackSessionID
+        self.sourceGeneration = sourceGeneration
+        self.episodeGeneration = episodeGeneration
+    }
+}
+
 /// Provides scrub-preview thumbnails from locally captured frames.
 /// When no server storyboard is available the player captures a frame every ~10 s of playback
 /// and stores it via `recordCapturedFrameData`. During scrubbing `show(time:)` serves the
@@ -66,6 +94,11 @@ final class ScrubThumbnailsStore: ObservableObject {
     @Published private(set) var previewState: PreviewState = .hidden
 
     private var localCacheKey: String?
+    private var hostedClaim: HostedScrubClaim?
+    private var hostedTask: Task<Void, Never>?
+    private var hostedSheet: HostedScrubPreview.Sheet?
+    private var hostedObserver: AnyCancellable?
+    private var hostedFrameToken: Int?
     private static let localFrameCache = LocalTrickplayFrameCache()
 
     private var captureDurations = TrickplayCaptureDurationEvidence<TrickplayCaptureSource>()
@@ -171,6 +204,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     deinit {
         pendingLocalReadLease?.cancel()
         communityFetchTask?.cancel()
+        hostedTask?.cancel()
         durableCaptureSet?.lease.cancel()
         durableSelectionLease?.cancel()
         durableSelectionTask?.cancel()
@@ -191,6 +225,7 @@ final class ScrubThumbnailsStore: ObservableObject {
             from: self.localCacheKey,
             to: localCacheKey
         ) == .reset else { return }
+        retireHostedPreview()
         cancelPendingLocalRead()
         retireCommunityUploadIfNeeded()
         cancelDurableCaptureSet()
@@ -280,7 +315,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         }
         uploadPolicy.reset(for: key)
         startCommunityFetchIfNeeded(key: key)
-        if rekeying, let activeTime = activeScrubTime { show(time: activeTime) }
+        if rekeying, hostedFrameToken != showToken, let activeTime = activeScrubTime { show(time: activeTime) }
         // A bucket-changing real-duration re-key preserves session frames. They
         // are now attributable to this exact bucket and may be admitted once.
         if hasRealDuration { maybeUploadProgressively() }
@@ -340,9 +375,12 @@ final class ScrubThumbnailsStore: ObservableObject {
         }
         VXProbe.log("tp", "community-fetch outcome=\(receipt) detail=\(diagnosticDetail)")
         if case .cancelled = result {
-            communityRemotePhase = .idle; previewState = .hidden; return
+            communityRemotePhase = .idle
+            if hostedFrameToken != showToken { previewState = .hidden }
+            return
         }
         communityRemotePhase = .settled
+        guard hostedFrameToken != showToken else { return }
         if let activeTime = activeScrubTime { if pendingLocalReadToken == nil || hit { show(time: activeTime) } } else { previewState = .hidden }
     }
 
@@ -380,6 +418,67 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// community-sheet / in-memory hit already set a newer frame) is discarded instead of clobbering the
     /// current preview with a stale one.
     private var showToken = 0
+
+    func retireHostedPreview() {
+        hostedTask?.cancel()
+        hostedTask = nil
+        hostedObserver = nil
+        hostedClaim = nil
+        hostedSheet = nil
+        if hostedFrameToken == showToken { clear() }
+        hostedFrameToken = nil
+    }
+
+    /// Only an actual scrub can start a request. Keep a settled miss for this load so seeking never
+    /// becomes a retry loop. Remote pixels stay in this store and never enter capture or upload.
+    func showPreview(time: Double, current: @escaping @MainActor @Sendable () -> HostedScrubClaim?) {
+        guard time.isFinite, time >= 0 else { clear(); return }
+        guard let claim = current(), claim.localKey == localCacheKey,
+              captureDurations.duration(for: claim.source) == claim.preview.duration else {
+            retireHostedPreview()
+            show(time: time)
+            return
+        }
+        guard time < claim.preview.duration else { show(time: time); return }
+        if hostedClaim != claim {
+            retireHostedPreview()
+            hostedClaim = claim
+            hostedObserver = HostedPreviewConsent.shared.$grant.dropFirst().sink { [weak self] _ in
+                self?.retireHostedPreview()
+            }
+            hostedTask = Task { @MainActor [weak self] in
+                let admitted: @MainActor @Sendable () -> Bool = { [weak self] in
+                    guard let self else { return false }
+                    return self.hostedClaim == claim && self.localCacheKey == claim.localKey
+                        && self.captureDurations.duration(for: claim.source) == claim.preview.duration
+                        && current() == claim
+                }
+                guard let sheet = await claim.preview.fetch(current: admitted), admitted(),
+                      !Task.isCancelled, let self else { return }
+                self.hostedSheet = sheet
+                if let time = self.activeScrubTime, time < claim.preview.duration {
+                    _ = self.showHostedCrop(at: time)
+                }
+            }
+        }
+        if !showHostedCrop(at: time) { show(time: time) }
+    }
+
+    private func showHostedCrop(at time: Double) -> Bool {
+        guard let crop = hostedSheet?.crop(at: time) else { return false }
+        cancelPendingLocalRead()
+        pendingLocalReadToken = nil
+        showToken &+= 1
+        hostedFrameToken = showToken
+        activeScrubTime = time
+        #if canImport(AppKit)
+        image = NSImage(cgImage: crop, size: NSSize(width: crop.width, height: crop.height))
+        #else
+        image = UIImage(cgImage: crop)
+        #endif
+        previewState = .ready
+        return true
+    }
 
     /// Shows the stored frame nearest to `time`. Call while the user is scrubbing. Community sheet first
     /// (shared), then the per-device local cache.
@@ -553,6 +652,9 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// Keep this raw source observation over a media-key commit: a parked incoming episode can report
     /// duration before its first-frame commit. Content association is created only by its accepted capture.
     func observeNativeCaptureDuration(_ seconds: Double, source: TrickplayCaptureSource) {
+        if let claim = hostedClaim, claim.source != source || claim.preview.duration != seconds {
+            retireHostedPreview()
+        }
         let previous = captureDurations.duration(for: source)
         captureDurations.observe(seconds, source: source)
         if durableCaptureSet?.source != source || previous != captureDurations.duration(for: source) {

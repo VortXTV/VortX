@@ -80,6 +80,10 @@ enum TopShelfSnapshotWriter {
     /// The parts of the last publication that had titles, so a wide commit or a return to the foreground can
     /// write them again with the wide files on disk now, without selecting anything.
     @MainActor private static var lastComposition: ShelfParts?
+    @MainActor private static var selectedIntent: HomeContinueWatchingSelection.Intent?
+    @MainActor private static var verifiedLocalSettings: ShelfSettings?
+    @MainActor private static var syncRefresh: UUID?
+    @MainActor private static var lastAttemptResult: TopShelfSnapshot.WriteResult?
 
     /// The For You titles Home last offered, and the profile it offered them for.
     @MainActor private static var forYouOffer: TopShelfPlan.Freshness = .pending
@@ -390,6 +394,40 @@ enum TopShelfSnapshotWriter {
         }
     }
 
+    /// A user-requested refresh can wake the extension again even if the titles
+    /// are unchanged. Normal Home updates still suppress duplicate notifications.
+    @MainActor
+    static func refreshFromSettings() -> String {
+        contentNotification = TopShelfSnapshot.ContentNotification()
+        lastAttemptResult = nil
+        publishCurrent()
+        if let result = lastAttemptResult, result != .written && result != .unchanged && result != .noContainer {
+            return "The Home screen update failed. Try again before returning to the Home screen."
+        }
+        if syncRefresh != nil { return "Waiting for the profile to finish syncing." }
+        guard lastAttemptResult != nil else { return "The Home screen update is still pending. Try again shortly." }
+        let last = TopShelfSnapshot.lastProviderOutput()
+        let status = TopShelfSnapshot.readResult().status
+        DiagnosticsLog.log("topshelf", "manual refresh snapshot=\(status.rawValue) lastProvider=\(last?.rawValue ?? "unknown")")
+        switch status {
+        case .noContainer:
+            return "Shared storage is unavailable. Sign the app and its Top Shelf extension with the same App Group."
+        case .empty:
+            return "There are no visible titles for this profile. Check the Home screen and PIN options above."
+        case .ready:
+            switch last {
+            case .rows, .spotlight:
+                return "Titles are ready. The extension last prepared titles in the past day. Return to the Home screen and focus VortX in the top row."
+            case .empty, .unavailable:
+                return "Titles are ready. The extension last found no usable titles. Return to the Home screen and focus VortX again."
+            case nil:
+                return "Titles are ready. No recent extension response here. Keep VortX in the top row and focus it on the Home screen."
+            }
+        default:
+            return "The Home screen titles couldn’t be read. Check that the app and extension share storage."
+        }
+    }
+
     /// Rebuild and publish the shelf from the CURRENT engine + profile state.
     ///
     /// Main-actor because it reads `@Published` state off `CoreBridge` / `ProfileStore`. Cheap and
@@ -423,6 +461,10 @@ enum TopShelfSnapshotWriter {
             publishEmpty(.staleIntent)
             return
         }
+        guard !CoreBridge.shared.hasUnappliedTopShelfProfile else { publishEmpty(.staleIntent); return }
+        syncRefresh = nil
+        selectedIntent = snapshot.intent
+        verifiedLocalSettings = nil
         // Continue Watching hidden: no rows and no poster pass. Recommended titles follow their own gate.
         guard gate.continueWatching else {
             cancelWarm(clearArtwork: true)
@@ -797,7 +839,17 @@ enum TopShelfSnapshotWriter {
                                             requested: requested, remoteSpotlightOn: remoteOn,
                                             continueWatchingIsLocal: parts.continueWatchingIsLocal,
                                             anySlotUndecided: anySlotUndecided)
+        guard !CoreBridge.shared.hasUnappliedTopShelfProfile else {
+            queueFreshPublication()
+            return
+        }
         let written = publish(composed.content, reason: composed.reason.rawValue)
+        if let written, !written.items.isEmpty || !written.recommended.isEmpty,
+           selectedIntent?.source == .local, parts.continueWatchingIsLocal {
+            verifiedLocalSettings = lastSettings
+        } else {
+            verifiedLocalSettings = nil
+        }
 
         // The wide-art pass, never for a service source, the rows the viewer chose, the remote switch off or a
         // closed gate. A pass for slots that are no longer wanted is stopped; the files it stored stay, except on a
@@ -827,6 +879,7 @@ enum TopShelfSnapshotWriter {
     @MainActor
     private static func ownsComposition(_ parts: ShelfParts) -> Bool {
         ProfileStore.shared.activeID == parts.profileID && currentGate() == parts.gate && !parts.gate.isClosed
+            && selectedIntent?.isCurrent() == true && !CoreBridge.shared.hasUnappliedTopShelfProfile
     }
 
     /// The recommended titles of one publication, exactly as `TopShelfPlan.select` returned them. This is the
@@ -1654,8 +1707,72 @@ enum TopShelfSnapshotWriter {
     /// The one empty publication. Every reason clears the private poster folder and stops both passes. The wide
     /// folder is removed or kept as `TopShelfPlan.wipesWideFolder` says, so on a group other apps can read no
     /// file that names a title outlives the titles it was stored for.
+    /// Sync revokes reads until the acknowledged state settles. Retain only
+    /// the exact local composition this process just wrote for the same owner.
+    /// No new history, art or provider data is read during the barrier.
+    @MainActor
+    private static func previousLocalTarget() -> PlaybackMutationTarget? {
+        let profiles = ProfileStore.shared
+        guard let profile = profiles.active, profile.id == profiles.activeID,
+              let intent = selectedIntent, intent.source == .local,
+              let target = intent.context.nativeTarget,
+              intent.context.preferences.source == .local,
+              intent.context.preferences == ContinueWatchingPreferences.value(
+                source: profile.discovery?.continueWatchingSource,
+                window: profile.discovery?.continueWatchingWindow),
+              HomeContinueWatchingSelection.awaitsRecapture(intent),
+              let settings = verifiedLocalSettings, settings == currentSettings(),
+              let parts = lastComposition, parts.profileID == profile.id, parts.continueWatchingIsLocal,
+              !parts.gate.isClosed, parts.gate == currentGate() else { return nil }
+        return target
+    }
+
+    // A merge can commit while composing or settle just before a waiter
+    // registers. Re-enter the full gate on the next turn, never replay old
+    // parts. A newer publication or sign-out invalidates this request.
+    @MainActor
+    private static func queueFreshPublication() {
+        let token = UUID()
+        syncRefresh = token
+        DispatchQueue.main.async {
+            guard syncRefresh == token else { return }
+            syncRefresh = nil
+            publishCurrent()
+        }
+    }
+
+    @MainActor
+    private static func retainDuringLocalSync() -> Bool {
+        guard let profile = ProfileStore.shared.active else { return false }
+        // At cold start we may have no in-process receipt. Clear immediately
+        // then request a fresh publication on settlement, even on merge error.
+        let core = CoreBridge.shared
+        let target = core.hasUnappliedTopShelfProfile ? nil : previousLocalTarget()
+        let token = UUID()
+        guard CoreBridge.shared.deferTopShelfRefresh(profileID: profile.id, matching: target, refresh: {
+            guard syncRefresh == token else { return }
+            syncRefresh = nil
+            publishCurrent()
+        }) else {
+            // A merge may finish between the initial capture and registration.
+            // Only queue if a fresh capture already passes. Never retain on this path.
+            guard !core.hasUnappliedTopShelfProfile,
+                  publicationSnapshot(core: core, profiles: .shared).intent.isCurrent() else { return false }
+            queueFreshPublication()
+            return false
+        }
+        let retain = target != nil && !core.hasUnappliedTopShelfProfile
+        DiagnosticsLog.log("topshelf", retain ? "local snapshot retained pending sync" : "pending sync refresh")
+        syncRefresh = token
+        return retain
+    }
+
     @MainActor
     private static func publishEmpty(_ reason: TopShelfPlan.EmptyReason) {
+        syncRefresh = nil
+        if reason == .staleIntent && retainDuringLocalSync() { return }
+        selectedIntent = nil
+        verifiedLocalSettings = nil
         cancelWarm(clearArtwork: true)
         cancelWide(clear: TopShelfPlan.wipesWideFolder(onEmpty: reason, group: TopShelfSnapshot.appGroupSource))
         lastComposition = nil
@@ -1692,12 +1809,15 @@ enum TopShelfSnapshotWriter {
         let outcome = TopShelfSnapshot.writeOutcome(content)
         let result = outcome.result
         recordTrailerLedger(outcome.content?.recommended ?? content.recommended, after: result)
+        lastAttemptResult = result
         if result != .written, reportedWriteResults.insert(result).inserted {
             // Fixed first-seen status, not an error string or a claim about the signer.
             DiagnosticsLog.log("topshelf", "write=\(result.rawValue) group=\(TopShelfSnapshot.appGroupSource.rawValue)")
         }
         if !reportedGroupSource {
             reportedGroupSource = true
+            let previous = TopShelfSnapshot.lastProviderOutput()?.rawValue ?? "unknown"
+            DiagnosticsLog.log("topshelf", "lastProvider=\(previous) window=24h")
             DiagnosticsLog.log("topshelf", "group=\(TopShelfSnapshot.appGroupSource.rawValue) source=\(TopShelfSnapshot.appGroupResolutionSource) decision=\(TopShelfSnapshot.appGroupResolutionDecision) candidates=\(TopShelfSnapshot.appGroupCandidateCount)")
         }
         guard contentNotification.shouldNotify(after: result) else { return outcome.content }

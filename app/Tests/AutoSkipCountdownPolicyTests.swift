@@ -26,6 +26,7 @@ private func intro(start: Double = 5, end: Double = 42) -> SkipSegment {
 @MainActor
 enum AutoSkipCountdownPolicyTests {
     static func main() {
+        skipCaptionsUseWholeFallbackPhrases()
         countdownUsesFiveActivePlaybackSeconds()
         pauseAndBufferingDoNotSpendTime()
         cancellationIsPerSegmentAndPermanentForTheMedia()
@@ -41,6 +42,23 @@ enum AutoSkipCountdownPolicyTests {
         } else {
             print("\(failures) FAILED")
             Foundation.exit(1)
+        }
+    }
+
+    // The standalone executable has no app bundle. Its fallback must remain a usable phrase.
+    private static func skipCaptionsUseWholeFallbackPhrases() {
+        for (kind, name) in [(SkipSegment.Kind.intro, "Intro"), (.recap, "Recap"),
+                             (.credits, "Credits"), (.preview, "Preview")] {
+            let segment = SkipSegment(kind: kind, start: 1, end: 22)
+            check(segment.label == "Skip \(name)" &&
+                  segment.skipNowLabel == "Skip \(name.lowercased()) now" &&
+                  segment.cancelLabel == "Cancel automatic skip for \(name.lowercased())",
+                  "\(name) has a visible label and two distinct spoken actions")
+            check(segment.countdownLabel(remaining: 0) == "Skip \(name) in 1s" &&
+                  segment.countdownLabel(remaining: 1) == "Skip \(name) in 1s" &&
+                  segment.countdownLabel(remaining: 2.1) == "Skip \(name) in 3s" &&
+                  segment.countdownLabel(remaining: 120) == "Skip \(name) in 120s",
+                  "\(name) countdown rounds up and never displays a zero-second prompt")
         }
     }
 

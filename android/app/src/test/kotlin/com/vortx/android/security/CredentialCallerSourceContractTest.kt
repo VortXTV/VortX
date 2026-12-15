@@ -44,6 +44,24 @@ class CredentialCallerSourceContractTest {
                 ),
             ),
             source.copy(
+                application = source.application.replace(
+                    "iptvCleanupActions(viewer)",
+                    "iptvCleanupActions(repo)",
+                ),
+            ),
+            source.copy(
+                application = source.application.replace(
+                    "viewer?.mainOwnerDigest == null || !viewer.canEdit || !viewer.isCurrent()",
+                    "viewer == null",
+                ),
+            ),
+            source.copy(
+                iptvCoordinator = source.iptvCoordinator.replace(
+                    "cleanup.ownerDigest == actions.ownerDigest",
+                    "true",
+                ),
+            ),
+            source.copy(
                 iptvStore = source.iptvStore.replace(
                     "private val lock = Any()",
                     "private val unlocked = Any()",
@@ -146,9 +164,14 @@ class CredentialCallerSourceContractTest {
                 "CoroutineScope(SupervisorJob() + Dispatchers.IO)",
             ) ||
             !source.application.contains("launchIPTVStartupCleanup(") ||
-            !source.application.contains("iptvCleanupActions(repo)")
+            !source.application.contains("val viewer = catalogRepository.addonViewers().first()") ||
+            !source.application.contains(
+                "if (viewer?.mainOwnerDigest == null || !viewer.canEdit || !viewer.isCurrent()) return@replay false",
+            ) ||
+            !source.application.contains("actions = iptvCleanupActions(viewer)") ||
+            !source.iptvCoordinator.contains("actions.isCurrent() && cleanup.ownerDigest == actions.ownerDigest")
         ) {
-            add("Application start must replay IPTV cleanup in its supervised IO scope using existing actions")
+            add("Supervised IO startup must bind IPTV cleanup to the current Main viewer and journal owner")
         }
         if (!source.iptvCoordinator.contains("internal fun launchIPTVStartupCleanup(")) {
             add("IPTV application-start replay must remain testable through its startup seam")

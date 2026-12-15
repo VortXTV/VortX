@@ -288,9 +288,10 @@ enum Keychain {
     func rememberNativeBackup(capture: CredentialScopeRegistry.Capture) -> Bool { isCurrent(capture) }
     func acknowledgeNativeProviders(_ doc: [String: Any], capture: CredentialScopeRegistry.Capture) throws {}
     func persistLastSyncedVersion() {}
+    static func sawDocV2(_ account: String) -> Bool { false }
     static func markSawDocV2(_ account: String) {}
     func stampSyncSuccess() { stamped += 1 }
-    static func decodeDecryptedSyncDocument(_ data: Data) throws -> [String: Any] {
+    nonisolated static func decodeDecryptedSyncDocument(_ data: Data) throws -> [String: Any] {
         guard let doc = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw VortxNativeError.invalidSnapshot }
         return doc
     }
@@ -982,7 +983,7 @@ enum Keychain {
             result["accepted"] = .bool(stamped > 0)
         case "pull":
             let capture = credentialAuthority.capture()
-            if case .doc(let doc, let version, _, _) = await pullDocVersionedResult(credentialCapture: capture) {
+            if case .doc(let doc, let version, _, _, _) = await pullDocVersionedResult(credentialCapture: capture) {
                 let remote = try doc["nativeSync"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
                 let host = try doc["nativeHostPreferences"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
                 _ = try await CoreBridge.shared.mergeNativeAccountDocument(remote, hostRemote: host, capture: capture,

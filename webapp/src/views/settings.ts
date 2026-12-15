@@ -1,6 +1,12 @@
 import { actionOf, escapeHtml } from "../lib/dom";
+import { TINTS, chooseBadgeStyle, readTints } from "../lib/sourceBadgeSettings";
+import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
+import { badgeStyleControls, badgeColours, markControls, wireMarkControls } from "./sourceBadgeControls";
+import { themeControls, wireThemeControls } from "./themeControls";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
+import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
+import { sourcePreferenceEditor } from "../lib/sourcePreferences";
 import { exportBackup, importBackup } from "../lib/store";
 import { webReleaseMemory } from "../lib/usenetReleaseMemory";
 import {
@@ -31,15 +37,38 @@ import {
   canonSubFont,
   canonSubColor,
   canonSubEdge,
+  canonSubBrightness,
+  canonTrailerLanguage,
+  SUB_BRIGHTNESS_IDS,
+  canonMinResolution,
+  canonSourceSort,
   type Settings,
+  type SubtitleLook,
   type SubtitlesMode,
   type Performance,
   type SubtitleFont,
   type SubtitleColor,
   type SubtitleEdge,
+  type SubtitleBrightness,
   type SourceType,
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
+import { AUTO_SKIP_CHOICES, parseAutoSkipDelay } from "../lib/autoSkip";
+import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../lib/stillWatching";
+import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
+import { connectedControllerFamily } from "../lib/controllerInput";
+import { markFocus, restoreFocus } from "../lib/focusKeep";
+import { wireSettingsSearch } from "./settingsSearch";
+import { playbackSample } from "../lib/playbackSample";
+import { captionEditor, captionRows, sample } from "../lib/captionStyle";
+import {
+  HOLD_SPEED_CHOICES,
+  TIME_LABEL_COPY,
+  holdPill,
+  parseHoldSpeed,
+  parseTimeLabelMode,
+  type TimeLabelMode,
+} from "../lib/playerTimeLabel";
 
 // The Settings screen: the web twin of the Apple Settings Form, built section-for-section to match the
 // app (Account, Metadata, Playback, Notifications, Streams, Usenet, Appearance, Audio & Subtitles, Subtitle
@@ -71,6 +100,18 @@ const MAX_QUALITY_OPTS: { v: number; l: string }[] = [
   { v: 1080, l: "1080p" },
   { v: 720, l: "720p" },
 ];
+// The apps' Minimum quality choices; a source that states no quality is always kept by this floor.
+const MIN_QUALITY_OPTS: { v: number; l: string }[] = [
+  { v: 0, l: "Off" },
+  { v: 720, l: "720p" },
+  { v: 1080, l: "1080p" },
+  { v: 2160, l: "4K" },
+];
+const SOURCE_SORT_OPTS: { v: string; l: string }[] = [
+  { v: "best", l: "Best" },
+  { v: "size", l: "Size" },
+  { v: "seeders", l: "Seeders" },
+];
 const MAX_SIZE_OPTS: { v: number; l: string }[] = [
   { v: 0, l: "Unlimited" },
   { v: 5, l: "5 GB" },
@@ -97,28 +138,87 @@ function isKnownSourceType(value: unknown): value is SourceType {
 let host: HTMLElement | null = null;
 let logoutNotice = "";
 let releasesNotice = "";
+let captions: ReturnType<typeof captionEditor>;
+let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
+let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
+let markEditor: ReturnType<typeof sourceMarks> = null;
+let checkTheme: ReturnType<typeof wireThemeControls>;
+let diagnostic: ReturnType<typeof playbackSample>;
+
+if (typeof window !== "undefined") {
+  window.addEventListener("vortx:theme-refreshed", () => checkTheme?.());
+  window.addEventListener("storage", event => {
+    if (event.key?.startsWith("vortx.web.theme-colours.")) checkTheme?.(event.key);
+  });
+}
+
+onMarkChange(() => {
+  const panel = host?.querySelector<HTMLElement>("[data-mark-editor]");
+  if (panel && !markEditor?.choices()) panel.textContent = "Reopen Settings to see your badges.";
+});
 
 export function renderSettings(target: HTMLElement): void {
+  diagnostic?.dispose();
   host = target;
+  const expanded = target.querySelector<HTMLDetailsElement>(".sb-options")?.open;
+  const previous = target.querySelector<HTMLInputElement>("#settings-search");
+  const active = activeProfile();
+  sourceEditor = sourcePreferenceEditor();
+  if (sourceEditor?.id !== active.id) sourceEditor = null;
+  const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
+  retryEditor = unavailable || active.kids ? null : badSourceAutoRetrySetting(active.id, active.nativeBinding);
+  markEditor = unavailable || active.kids ? null : sourceMarks(active);
   const s = getSettings();
+  if (!previous || !captions?.current()) captions = captionEditor();
+  else captions.refresh();
+  const style = captions.look();
   target.innerHTML = `
     <div class="settings-page">
       <h1 class="t-screen settings-title">Settings</h1>
+      <div class="settings-search" role="search" aria-label="Settings">
+        <p class="settings-identity">${unavailable ? "Profile unavailable" : `Active profile · <strong>${escapeHtml(active.name)}</strong>`}</p>
+        <div class="settings-search-tools">
+          <input class="field" type="search" id="settings-search" placeholder="Search settings" aria-label="Search settings"
+            autocomplete="off" spellcheck="false" enterkeyhint="go" maxlength="120" />
+          <button type="button" class="chip" data-settings-go disabled>Go to first</button>
+          <button type="button" class="chip" data-settings-clear hidden>Clear</button>
+        </div>
+        <span class="settings-footer" role="status" data-settings-status></span>
+        <button type="button" class="chip" data-settings-return hidden>Back to search</button>
+      </div>
       ${profilesSection()}
       ${accountSection()}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
-      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers)}
+      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled)}
       ${notificationsSection(s.episodeAlerts)}
       ${streamsSection(s)}
       ${usenetReleasesSection()}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance)}
-      ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming)}
-      ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge)}
+      ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming, s.subOnlyPreferred, s.audioFallbackLang, s.subtitleFallbackLang)}
+      ${subtitleStyleSection(style.subtitleScale, style.subtitleFont, style.subtitleColor, style.subtitleEdge, style.subBrightness,
+        sample(style), captionRows(captions, row))}
+      ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${backupSection()}
       ${aboutSection()}
     </div>`;
+  if (expanded) target.querySelector(".sb-options")?.setAttribute("open", "");
+  if (!captions.current()) {
+    target.querySelector(".caption-sample")?.closest(".settings-card")?.querySelectorAll("button")
+      .forEach(button => { button.disabled = true; });
+  }
   wireSettings(target);
+  wireMarkControls(target, markEditor, s);
+  checkTheme = wireThemeControls(target, active);
+  const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
+  wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
+  diagnostic = playbackSample(target, active);
 }
+
+// Playback can keep the page mounted after a rejected account update. Retire those controls
+// immediately without repainting live edits when just the installed list changed.
+if (typeof window !== "undefined") window.addEventListener("vortx:addons-changed", () => {
+  if (host?.querySelector(".caption-sample") && !captions.current()) renderSettings(host);
+});
 
 function group(eyebrow: string, body: string, footer?: string): string {
   return `
@@ -130,10 +230,10 @@ function group(eyebrow: string, body: string, footer?: string): string {
 }
 
 /** A labelled settings row. `sub` is the description under the label; `note` is one more line below it. */
-function row(label: string, control: string, sub?: string, note?: string): string {
+function row(label: string, control: string, sub?: string, note?: string, publicLabel = label): string {
   return `
     <div class="settings-row">
-      <div class="settings-row-label">
+      <div class="settings-row-label" data-setting-label="${escapeHtml(publicLabel)}">
         <span>${escapeHtml(label)}</span>
         ${sub ? `<span class="settings-row-sub">${escapeHtml(sub)}</span>` : ""}${note ? `<span class="settings-row-sub">${escapeHtml(note)}</span>` : ""}
       </div>
@@ -164,17 +264,17 @@ function profilesSection(): string {
     <div class="profile-editor">
       ${row("Name", `<input class="field" id="profile-name" data-text-input="profile-name" value="${escapeHtml(active.name)}" maxlength="24" autocomplete="off" aria-label="Profile name" />`)}
       <div class="settings-row avatar-row">
-        <div class="settings-row-label"><span>Avatar</span></div>
+        <div class="settings-row-label" data-setting-label="Avatar"><span>Avatar</span></div>
         <div class="avatar-swatches">${avatars}</div>
       </div>
-      ${isOwnerProfile(active.id) ? "" : row("", `<button class="chip chip-danger" data-action="delete-profile" data-id="${escapeHtml(active.id)}">Delete this profile</button>`)}
+      ${isOwnerProfile(active.id) ? "" : row("", `<button class="chip chip-danger" data-action="delete-profile" data-id="${escapeHtml(active.id)}">Delete this profile</button>`, undefined, undefined, "Delete this profile")}
     </div>`;
 
   return group(
     "Profiles",
     `<div class="profile-row">${chips}${add}</div>${hasNativeProfiles() ? "" : editor}`,
-    hasNativeProfiles() ? "Account profiles update automatically from VortX. Manage their names, avatars and membership in VortX. PIN, kids and pending-account profiles cannot be opened here."
-      : "Each profile keeps its own look, languages, library, and Continue Watching; switching applies them instantly. A PIN lock is coming next.",
+    hasNativeProfiles() ? "Account profiles are managed in the VortX app. Open Profiles there to add, rename or remove a profile. PIN-protected, Kids and pending profiles cannot be opened here."
+      : "Profiles you add here stay on this browser. Each has its own look, languages, Library and Continue Watching. To manage account profiles, open Profiles in the VortX app.",
   );
 }
 
@@ -186,7 +286,7 @@ function accountSection(): string {
     const body = row(who, `<div class="settings-actions">
       <button class="chip" data-action="account-sync">Sync now</button>
       <button class="chip" data-action="account-signout">Sign out</button>
-    </div>`, sub) +
+    </div>`, sub, undefined, "Sync now and sign out") +
       `<p class="settings-footer" data-account-sync-status aria-live="polite">${accountSyncMessage()}</p>`;
     return group("Account", body, "Your account data is end to end encrypted.");
   }
@@ -225,11 +325,17 @@ function metadataSection(mdblistKey: string, tmdbKey: string): string {
   );
 }
 
+/** The Playback fields the screen shows beyond the first four arguments. */
+type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "verticalSwipes" | "trailerLanguage" | "autoSkipDelaySeconds"
+  | "stillWatchingPrompt" | "stillWatchingAfterEpisodes">;
+
 function playbackSection(
   directLinksOnly: boolean,
   skipStep: number,
   preferredQuality: number,
   autoplay: boolean,
+  player: PlaybackRowFields,
+  badSourceAutoRetry?: boolean,
 ): string {
   const quality = segmented(
     [
@@ -250,9 +356,89 @@ function playbackSection(
   const body =
     row("Direct links only", toggle("toggle-direct", directLinksOnly), "Hide torrent and magnet sources; only direct and debrid links play") +
     row("Preferred quality", quality, "Auto-play the best source at or under this resolution") +
+    row("Automatically retry failed sources", toggle("toggle-bad-source-auto-retry", badSourceAutoRetry === true,
+      badSourceAutoRetry === undefined, "Automatically retry failed sources"),
+      badSourceAutoRetry === undefined ? "Unavailable for this profile or browser." :
+        "If playback fails or stalls, retry or switch to a matching source. You can always choose a source yourself.") +
     row("Skip step", skip, "How far the player skip controls jump") +
-    row("Autoplay trailers", toggle("toggle-autoplay", autoplay), "Play a muted preview on the featured hero");
+    autoSkipRow(player.autoSkipDelaySeconds) +
+    stillWatchingRows(player.stillWatchingPrompt, player.stillWatchingAfterEpisodes) +
+    row("Autoplay trailers", toggle("toggle-autoplay", autoplay), "Play a muted preview on the featured hero") +
+    trailerLanguageRow(player.trailerLanguage) +
+    playerTimeRows(player) +
+    row("Video playback test",
+      '<button type="button" class="chip" data-action="playback-sample" aria-describedby="playback-sample-status">Test video</button>' +
+      '<button type="button" class="chip" data-action="restart-sample" hidden>Restart</button>',
+      "Play a silent four-second H.264 clip on this device. Nothing goes into watch history.") +
+    '<div id="playback-sample-screen"></div><p class="settings-footer" id="playback-sample-status" role="status"></p>';
   return group("Playback", body);
+}
+
+/** The player controls rows: the time label beside the progress bar, the clock and the hold speed. These stay on
+ *  this device (the apps keep the same values under vortx.player.*). */
+function playerTimeRows(player: Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "verticalSwipes">): string {
+  const modes: { value: TimeLabelMode; label: string }[] = [
+    { value: "total", label: TIME_LABEL_COPY.MODE_TOTAL },
+    { value: "remaining", label: TIME_LABEL_COPY.MODE_REMAINING },
+    { value: "endsAt", label: TIME_LABEL_COPY.MODE_ENDS_AT },
+  ];
+  const mode = segmented(
+    modes.map((m) => ({ value: m.value, label: m.label, on: player.timeLabelMode === m.value })),
+    "set-time-label",
+    "mode",
+  );
+  const speed = segmented(
+    HOLD_SPEED_CHOICES.map((choice) => ({ value: String(choice), label: holdPill(choice).text, on: player.holdSpeed === choice })),
+    "set-hold-speed",
+    "speed",
+  );
+  return (
+    row(TIME_LABEL_COPY.SETTING_TIME_LABEL, mode, TIME_LABEL_COPY.SETTING_TIME_LABEL_DESCRIPTION) +
+    row(TIME_LABEL_COPY.SETTING_CLOCK, toggle("toggle-player-clock", player.showClock), TIME_LABEL_COPY.SETTING_CLOCK_DESCRIPTION) +
+    row(TIME_LABEL_COPY.SETTING_HOLD_SPEED, speed, TIME_LABEL_COPY.SETTING_HOLD_SPEED_DESCRIPTION + " Hold H on a keyboard for the same effect.") +
+    row("Swipe to change volume", toggle("toggle-vertical-swipes", player.verticalSwipes),
+      "Swipe up or down on the right half of the picture. Some browsers require the device volume buttons.")
+  );
+}
+
+/** The apps' automatic skip row: Off, or the seconds of real playback before a known intro, recap, preview or
+ *  credits segment is skipped. */
+function autoSkipRow(delay: number | undefined): string {
+  const name = "Auto-skip intro, recap & credits";
+  const choices = segmented(
+    AUTO_SKIP_CHOICES.map((n) => ({ value: String(n), label: n === 0 ? "Off" : `${n}s`, on: delay === n })),
+    "set-auto-skip",
+    "delay",
+    name,
+  );
+  return row(name, choices,
+    "Waits for this much playback in a known segment, then skips it. Pausing and buffering do not count down. Off keeps the Skip button.");
+}
+
+/** The apps' "Still watching prompt" switch, and while it is on, how many episodes in a row before it asks. */
+function stillWatchingRows(on: boolean, afterEpisodes: number): string {
+  const prompt = row("Still watching prompt", toggle("toggle-still-watching", on, false, "Still watching prompt"),
+    "Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.");
+  if (!on) return prompt;
+  const countName = "Ask after this many episodes";
+  const counts = segmented(
+    STILL_WATCHING_EPISODE_CHOICES.map((n) => ({ value: String(n), label: String(n), on: afterEpisodes === n })),
+    "set-still-watching-after",
+    "episodes",
+    countName,
+  );
+  return prompt + row(countName, counts,
+    "Counts episodes that started by themselves, one after another. Any press, click or key starts the count again.");
+}
+
+/** The apps' Trailer language row. Automatic (empty) follows the audio language, then the browser's language. */
+function trailerLanguageRow(code: string | undefined): string {
+  const options = LANGS.map((l) => {
+    const label = l.code === "" ? "Automatic" : l.name;
+    return `<option value="${escapeHtml(l.code)}"${l.code === (code ?? "") ? " selected" : ""}>${escapeHtml(label)}</option>`;
+  }).join("");
+  const select = `<select class="settings-select" id="trailer-lang" data-select="trailer-lang" aria-label="Trailer language">${options}</select>`;
+  return row("Trailer language", select, "Automatic follows your audio language, then your browser's language.");
 }
 
 function notificationsSection(episodeAlerts: boolean): string {
@@ -308,23 +494,60 @@ function streamsSection(s: Settings): string {
     "set-maxsize",
     "ms",
   );
+  const minQ = segmented(
+    MIN_QUALITY_OPTS.map((o) => ({ value: String(o.v), label: o.l, on: s.minResolution === o.v })),
+    "set-minq",
+    "minq",
+  );
+  const sort = segmented(
+    SOURCE_SORT_OPTS.map((o) => ({ value: o.v, label: o.l, on: s.defaultSourceSort === o.v })),
+    "set-source-sort",
+    "sort",
+  );
+  // In pattern mode the examples show a pattern, so the field says how it will be read.
+  const patterns = s.keywordsAreRegex;
+  // While signed in the account decides how the synced words read, so the switch shows its choice and is locked.
+  const patternsFollowAccount = currentSession() !== null;
   const body =
     row("Quality preset", presetSeg, preset === null ? "Custom" : undefined) +
     row("Use add-on ranking order", toggle("toggle-addon-order", s.useAddonOrder)) +
     reorderList(s.sourceOrder) +
     row("Safety filter", safety) +
-    row("Hide words", textField("hide-words", "hide", s.hideWords, "cam, ts, hdcam")) +
-    row("Require words", textField("require-words", "require", s.requireWords, "remux, 2160p")) +
-    row("Instant sources only", toggle("toggle-instant", s.instantOnly)) +
+    row("Hide words", textField("hide-words", "hide", s.hideWords, patterns ? "cam|telesync" : "cam, ts, hdcam", "Hide words"),
+      (patterns ? "Use one pattern per field. " : "Separate terms with commas. ") +
+      "Any Hide match removes a source, even if it matches Require.") +
+    row("Require words", textField("require-words", "require", s.requireWords, patterns ? "2160p|4k" : "remux, 2160p", "Require words"),
+      (patterns ? "An invalid pattern is ignored. " : "Any one required term is enough. ") +
+      "Both fields check the source name, title, description and filename.") +
+    row("Match words as patterns", toggle("toggle-keyword-patterns", s.keywordsAreRegex, patternsFollowAccount),
+      "Read Hide words and Require words as one pattern each, not a comma list. A pattern that does not work hides nothing.",
+      patternsFollowAccount ? "Follows your VortX account, so your words mean the same on every device. Change it in the VortX app." : undefined) +
+    row("Prefer words", textField("prefer-words", "prefer", s.preferKeywords, "remux, imax", "Prefer words"),
+      "Sources with any of these words move up within their type. They are never hidden.") +
+    row("Instant sources only", toggle("toggle-instant", s.instantOnly),
+      "Includes web links and links an add-on marks as instant. A link alone cannot confirm what is cached in your account.") +
     row("Hide dead torrents", toggle("toggle-dead", s.hideDeadTorrents)) +
     row("HDR sources only", toggle("toggle-hdr", s.hdrOnly)) +
     row("Hide AV1 sources", toggle("toggle-av1", s.hideAV1)) +
     row("Max quality", maxQ) +
-    row("Max file size", maxS);
+    row("Minimum quality", minQ, "Hides sources that say they are below this. Sources that do not say are kept.") +
+    row("Hide sources without a stated quality", toggle("toggle-unknown-quality", s.hideUnknownResolution)) +
+    row("Hide sources without a stated file size", toggle("toggle-unknown-size", !!sourceEditor?.values.hideUnknownSize, !sourceEditor),
+      "Keep only sources with a readable size in MB or GB, including MiB and GiB.") +
+    row("Hide sources without a stated audio language", toggle("toggle-unknown-audio", !!sourceEditor?.values.hideUnknownAudio, !sourceEditor),
+      "Keep recognized audio language labels. A subtitle or a multi-language label alone does not count.") +
+    row("Automatic quality check", toggle("toggle-auto-quality", !!sourceEditor?.values.guardAutoQuality, !sourceEditor),
+      "Skip recognized SD and cinema copies on Watch, Resume, Next and automatic retries. You can still pick them in Sources or Quality.") +
+    row("Only my audio language", toggle("toggle-my-audio", s.preferredAudioOnly),
+      "Hides a release that clearly has one other audio language. Several languages or none stated pass this check.") +
+    row("Max file size", maxS) +
+    row("Sort sources by", sort, "How a title's source list starts. You can change it on the title too.") +
+    row("Compact source rows", toggle("toggle-compact-rows", s.compactLabels),
+      "Show each source's quality pills and size without the full release name.");
   return group(
     "Streams",
     body,
-    "When add-on ranking order is off, VortX ranks sources by quality. Filters apply to every source list. Source priority and torrent / Usenet filters carry over to your other VortX devices; torrents are shown here but cannot play in the browser.",
+    "When add-on ranking order is off, VortX ranks sources by quality. Filters apply to every source list. When signed in, source priority and torrent / Usenet filters are shared across profiles. Torrents are shown here but cannot play in the browser. Prefer words, minimum and stated quality, audio language, sort and compact rows stay on this browser. Match words as patterns follows your account while you are signed in.",
   );
 }
 
@@ -363,14 +586,27 @@ function appearanceSection(accentID: string, background: string, textScale: numb
     "perf",
   );
   const body =
+    row("Import theme", themeControls, "Choose a VortX theme file up to 64 KB. This browser uses only the accent and background colours. Custom styles and layout are ignored.") +
     row("Accent", `<div class="swatches">${swatches}</div>`) +
+    row("Badge style", badgeStyleControls(getSettings()), "How the details on each source look. Classic is today's look.") +
+    badgeColours(getSettings()) +
+    row("Personal source badges", markControls(markEditor, getSettings()),
+      "Choose a detail for each symbol. Badges only label matching sources and leave playback and list order unchanged.") +
     row("Background", bg) +
     row("App text size", stepper("text-size", Math.round(textScale * 100), textScale <= TEXT_MIN + 0.001, textScale >= TEXT_MAX - 0.001, "text")) +
     row("Performance", perf, "Reduced trims animations for low-power devices");
   return group("Appearance", body, "Accent, background, text size, and performance apply across the whole app instantly.");
 }
 
-function audioSubtitlesSection(audioLang: string, subtitleLang: string, mode: SubtitlesMode, autoTiming: boolean): string {
+function audioSubtitlesSection(
+  audioLang: string,
+  subtitleLang: string,
+  mode: SubtitlesMode,
+  autoTiming: boolean,
+  onlyPreferred: boolean,
+  audioFallback = "",
+  subtitleFallback = "",
+): string {
   // Order and ids follow TrackPreferences.ForcedPolicy (off / forced / always). "Always" is what the webapp
   // used to call "on".
   const subMode = segmented([
@@ -379,16 +615,28 @@ function audioSubtitlesSection(audioLang: string, subtitleLang: string, mode: Su
     { value: "always", label: "Always", on: mode === "always" },
   ], "subtitles-mode", "mode");
   const body =
-    row("Audio language", langSelect("audio-lang", audioLang, "Original")) +
-    row("Subtitle language", langSelect("subtitle-lang", subtitleLang, "None")) +
+    row("Audio language", langSelect("audio-lang", audioLang, "Original", "Audio language")) +
+    row("Backup audio language", langSelect("audio-fallback", audioFallback, "None", "Backup audio language")) +
+    row("Subtitle language", langSelect("subtitle-lang", subtitleLang, "None", "Subtitle language")) +
+    row("Backup subtitle language", langSelect("subtitle-fallback", subtitleFallback, "None", "Backup subtitle language")) +
     row("Subtitles", subMode) +
+    row("Only show subtitles in my languages",
+      toggle("toggle-sub-only-preferred", onlyPreferred, false, "Only show subtitles in my languages"),
+      "Keeps both languages, the selected track, forced captions, unlabelled tracks and your files.") +
     // Stored on this device only. The web player cannot check timing itself yet, so the extra line says
     // where the hand timing is instead (design S1 and S5).
     row(TIMING_COPY.S_NAME, toggle("toggle-sub-timing", autoTiming), TIMING_COPY.S_DESCRIPTION, TIMING_COPY.S_WEB_EXTRA);
-  return group("Audio & Subtitles", body, "Preferred languages are requested when a source offers multiple tracks.");
+  return group("Audio & Subtitles", body, "Choose a first language to use its backup on this device. Original keeps the source’s audio choice.");
 }
 
-function subtitleStyleSection(scale: number, font: SubtitleFont, color: SubtitleColor, edge: SubtitleEdge): string {
+function subtitleStyleSection(
+  scale: number,
+  font: SubtitleFont,
+  color: SubtitleColor,
+  edge: SubtitleEdge,
+  brightness: SubtitleBrightness,
+  preview = "", controls = "",
+): string {
   const fontSeg = segmented(
     [
       { value: "modern", label: "Modern", on: font === "modern" },
@@ -419,13 +667,28 @@ function subtitleStyleSection(scale: number, font: SubtitleFont, color: Subtitle
     "set-sub-size",
     "size",
   );
-  const body =
+  // The apps' brightness levels. It dims whichever colour is chosen, so the hue stays the same.
+  const brightnessSeg = segmented(
+    SUB_BRIGHTNESS_IDS.map((id) => ({ value: id, label: `${id}%`, on: brightness === id })),
+    "set-sub-brightness",
+    "brightness",
+    "Brightness",
+  );
+  const body = preview +
     row("Font", fontSeg) +
     row("Size", sizeSeg) +
     row("Fine size", stepper("sub-size", Math.round(scale * 100), scale <= SUB_MIN + 0.001, scale >= SUB_MAX - 0.001, "subtitle")) +
     row("Color", `<div class="swatches">${colorSwatches}</div>`) +
-    row("Background", edgeSeg);
-  return group("Subtitle Style", body, "Styles the player's subtitle track.");
+    row("Brightness", brightnessSeg, "Dims the subtitle colour, which is easier on the eyes over a bright HDR picture.") +
+    row("Background", edgeSeg, "Choosing a preset resets outline and background opacity to Auto.") + controls;
+  return group("Subtitle Style", body, "Saved styles and extra controls apply to this profile on this device. Reset restores your usual settings and keeps both saved styles. Position works with horizontal web text tracks. Native players, casting and embedded images may look different.");
+}
+
+/** Game controller: one device-local switch, off until turned on. The description names the buttons printed on
+ *  the pad used last (the generic A and B before any pad has been used). */
+function controllerSection(on: boolean, family: GlyphFamily | null): string {
+  const label = "Use a game controller";
+  return group("Game controller", row(label, toggle("toggle-controller", on, false, label), controllerSettingDescription(family)));
 }
 
 function backupSection(): string {
@@ -454,18 +717,25 @@ function aboutSection(): string {
 
 // ---- Controls -----------------------------------------------------------------------------------
 
-function segmented(opts: { value: string; label: string; on: boolean }[], action: string, dataKey: string): string {
+/** A row of choices with one on. Each button tells a screen reader whether it is the one that is on, and `label`
+ *  (the row's own name) names the group, so a choice is heard as "5s, Auto-skip intro, recap & credits". */
+function segmented(opts: { value: string; label: string; on: boolean }[], action: string, dataKey: string, label?: string): string {
   const items = opts
     .map(
       (o) =>
-        `<button class="seg${o.on ? " selected" : ""}" data-action="${escapeHtml(action)}" data-${dataKey}="${escapeHtml(o.value)}">${escapeHtml(o.label)}</button>`,
+        `<button class="seg${o.on ? " selected" : ""}" aria-pressed="${o.on ? "true" : "false"}" data-action="${escapeHtml(action)}" data-${dataKey}="${escapeHtml(o.value)}">${escapeHtml(o.label)}</button>`,
     )
     .join("");
-  return `<div class="segmented" role="group">${items}</div>`;
+  const name = label ? ` aria-label="${escapeHtml(label)}"` : "";
+  return `<div class="segmented" role="group"${name}>${items}</div>`;
 }
 
-function toggle(action: string, on: boolean): string {
-  return `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-action="${action}"><span class="switch-knob"></span></button>`;
+/** A switch. A locked one (`locked`) shows its state but cannot be pressed; its row says why. `label` gives it its
+ *  own spoken name when the row's text alone is not enough for a screen reader. */
+function toggle(action: string, on: boolean, locked = false, label?: string): string {
+  const name = label ? ` aria-label="${escapeHtml(label)}"` : "";
+  return `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}"${name} data-action="${action}"${
+    locked ? " disabled" : ""}><span class="switch-knob"></span></button>`;
 }
 
 /** A -/+ stepper showing a percentage. `dir` is carried on data-dir; `kind` distinguishes which value. */
@@ -478,9 +748,10 @@ function stepper(action: string, pct: number, atMin: boolean, atMax: boolean, ki
     </div>`;
 }
 
-function textField(id: string, key: string, value: string, placeholder: string): string {
+/** A text field. `label` names it for screen readers; it falls back to the placeholder for older rows. */
+function textField(id: string, key: string, value: string, placeholder: string, label = placeholder): string {
   return `<input class="field settings-key" type="text" id="${id}" data-text-input="${key}"
-    placeholder="${escapeHtml(placeholder)}" value="${escapeHtml(value)}" autocomplete="off" spellcheck="false" aria-label="${escapeHtml(placeholder)}" />`;
+    placeholder="${escapeHtml(placeholder)}" value="${escapeHtml(value)}" autocomplete="off" spellcheck="false" aria-label="${escapeHtml(label)}" />`;
 }
 
 /** A masked (password-dots) field for secrets like API keys, with a Show/Hide reveal toggle. */
@@ -493,12 +764,12 @@ function secretField(id: string, key: string, value: string, placeholder: string
   </span>`;
 }
 
-function langSelect(id: string, value: string, defaultLabel: string): string {
+function langSelect(id: string, value: string, defaultLabel: string, name: string): string {
   const opts = LANGS.map((l) => {
     const label = l.code === "" ? defaultLabel : l.name;
     return `<option value="${l.code}"${l.code === value ? " selected" : ""}>${label}</option>`;
   }).join("");
-  return `<select class="settings-select" id="${id}" data-select="${id}">${opts}</select>`;
+  return `<select class="settings-select" id="${id}" aria-label="${name}" data-select="${id}">${opts}</select>`;
 }
 
 /** The source-type priority list (highest first), each row with up/down controls. */
@@ -524,9 +795,21 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
   if (!hit) return false;
   const d = hit.node.dataset;
   switch (hit.action) {
+    case "playback-sample":
+    case "restart-sample":
+      diagnostic?.click(hit.node);
+      return true;
+    case "badge-style":
+      return commit(chooseBadgeStyle(d.style ?? ""));
+    case "badge-tint":
+      return changeTint(d.category, d.tint);
+    case "badge-reset":
+      return commit({ [TINTS]: "{}" });
     case "set-accent":
+      if (hit.node.hasAttribute("disabled") || checkTheme?.() === false) return true;
       return commit({ accentID: d.accent ?? "vortx" });
     case "set-bg":
+      if (hit.node.hasAttribute("disabled") || checkTheme?.() === false) return true;
       return commit({ background: d.bg === "oled" ? "oled" : "warm" });
     case "set-perf":
       return commit({ performance: (d.perf as Performance) ?? "auto" });
@@ -538,6 +821,26 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ preferredQuality: Number(d.q) || 0 });
     case "set-skip":
       return commit({ skipStep: Number(d.skip) || 10 });
+    case "toggle-bad-source-auto-retry":
+      if (retryEditor && host?.contains(hit.node)) {
+        const saved = retryEditor.toggle();
+        rerender();
+        if (!saved) {
+          const hint = host.querySelector('[data-action="toggle-bad-source-auto-retry"]')
+            ?.closest(".settings-row")?.querySelector(".settings-row-sub");
+          if (hint) {
+            hint.setAttribute("role", "status");
+            hint.textContent = "Could not save this choice. Check your profile and browser storage.";
+          }
+        }
+      }
+      return true;
+    case "toggle-still-watching":
+      return commit({ stillWatchingPrompt: !getSettings().stillWatchingPrompt });
+    case "set-still-watching-after":
+      return commit({ stillWatchingAfterEpisodes: parseStillWatchingEpisodes(Number(d.episodes)) });
+    case "set-auto-skip":
+      return commit({ autoSkipDelaySeconds: parseAutoSkipDelay(Number(d.delay)) });
     case "set-preset": {
       const preset = QUALITY_PRESETS[d.preset as keyof typeof QUALITY_PRESETS];
       return preset ? commit(preset) : false;
@@ -548,6 +851,29 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ maxQuality: Number(d.mq) || 0 });
     case "set-maxsize":
       return commit({ maxFileSizeGB: Number(d.ms) || 0 });
+    case "set-minq":
+      return commit({ minResolution: canonMinResolution(Number(d.minq)) });
+    case "set-source-sort":
+      return commit({ defaultSourceSort: canonSourceSort(d.sort) });
+    case "toggle-keyword-patterns":
+      // Signed in, the account decides it (see streamsSection): a press that reaches here changes nothing.
+      if (currentSession() !== null) return true;
+      return commit({ keywordsAreRegex: !getSettings().keywordsAreRegex });
+    case "toggle-unknown-quality":
+      return commit({ hideUnknownResolution: !getSettings().hideUnknownResolution });
+    case "toggle-unknown-size":
+    case "toggle-unknown-audio":
+    case "toggle-auto-quality":
+      if (sourceEditor && host?.contains(hit.node)) {
+        sourceEditor.toggle(hit.action === "toggle-unknown-size" ? "hideUnknownSize" :
+          hit.action === "toggle-unknown-audio" ? "hideUnknownAudio" : "guardAutoQuality");
+        rerender();
+      }
+      return true;
+    case "toggle-my-audio":
+      return commit({ preferredAudioOnly: !getSettings().preferredAudioOnly });
+    case "toggle-compact-rows":
+      return commit({ compactLabels: !getSettings().compactLabels });
     case "toggle-addon-order":
       return commit({ useAddonOrder: !getSettings().useAddonOrder });
     case "toggle-instant":
@@ -562,22 +888,41 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ directLinksOnly: !getSettings().directLinksOnly });
     case "toggle-autoplay":
       return commit({ autoplayTrailers: !getSettings().autoplayTrailers });
+    case "set-time-label":
+      return commit({ timeLabelMode: parseTimeLabelMode(d.mode) });
+    case "toggle-player-clock":
+      return commit({ showClock: !getSettings().showClock });
+    case "toggle-vertical-swipes":
+      return commit({ verticalSwipes: !getSettings().verticalSwipes });
+    case "set-hold-speed":
+      return commit({ holdSpeed: parseHoldSpeed(Number(d.speed)) });
+    case "toggle-sub-only-preferred":
+      return commit({ subOnlyPreferred: !getSettings().subOnlyPreferred });
     case "toggle-sub-timing":
       return commit({ subtitleAutoTiming: !getSettings().subtitleAutoTiming });
+    case "toggle-controller":
+      return commit({ controllerEnabled: !getSettings().controllerEnabled });
     case "toggle-alerts":
       return toggleAlerts();
     case "source-move":
       return moveSource(d.type as SourceType, Number(d.dir) || 0);
+    case "caption-style":
+      if (!host?.contains(hit.node)) return true;
+      captions.edit(d.value ?? "");
+      rerender();
+      return true;
     case "set-sub-font":
-      return commit({ subtitleFont: canonSubFont(d.font) ?? "modern" });
+      return captionSetting(hit.node, { subtitleFont: canonSubFont(d.font) ?? "modern" });
     case "set-sub-color":
-      return commit({ subtitleColor: canonSubColor(d.color) ?? "white" });
+      return captionSetting(hit.node, { subtitleColor: canonSubColor(d.color) ?? "white" });
+    case "set-sub-brightness":
+      return captionSetting(hit.node, { subBrightness: canonSubBrightness(d.brightness) });
     case "set-sub-edge":
-      return commit({ subtitleEdge: canonSubEdge(d.edge) ?? "outline" });
+      return captionSetting(hit.node, { subtitleEdge: canonSubEdge(d.edge) ?? "outline" });
     case "set-sub-size":
-      return commit({ subtitleScale: clampSub(Number(d.size) || 1) });
+      return captionSetting(hit.node, { subtitleScale: clampSub(Number(d.size) || 1) });
     case "sub-size":
-      return commit({ subtitleScale: clampSub(getSettings().subtitleScale + (Number(d.dir) || 0) * SUB_STEP) });
+      return captionSetting(hit.node, { subtitleScale: clampSub(captions.look().subtitleScale + (Number(d.dir) || 0) * SUB_STEP) });
     case "account-sync": {
       const button = hit.node as HTMLButtonElement;
       const revision = sessionOwner().revision;
@@ -645,6 +990,21 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
   }
 }
 
+function captionSetting(node: HTMLElement, patch: Partial<SubtitleLook>): boolean {
+  if (!host?.contains(node)) return true;
+  captions.individual(patch);
+  rerender();
+  return true;
+}
+
+function changeTint(category?: string, colour?: string): boolean {
+  if (!category) return false;
+  const tints = readTints(getSettings()[TINTS]);
+  if (colour) tints[category] = colour;
+  else delete tints[category];
+  return commit({ [TINTS]: JSON.stringify(tints) });
+}
+
 /** Persist a settings patch, re-render the screen, and report the click as consumed. */
 function commit(patch: Partial<Settings>): boolean {
   updateSettings(patch);
@@ -694,10 +1054,16 @@ function downloadBackup(): void {
 
 /** Attach change listeners for the native <select> controls (languages) + the text inputs (keys/filters). */
 function wireSettings(target: HTMLElement): void {
+  target.querySelectorAll<HTMLInputElement>("input[data-colour]").forEach(input =>
+    input.addEventListener("change", () => changeTint(input.dataset.colour, input.value)));
   target.querySelectorAll<HTMLSelectElement>("select[data-select]").forEach((sel) => {
     sel.addEventListener("change", () => {
-      if (sel.dataset.select === "audio-lang") updateSettings({ audioLang: sel.value });
+      if (!sel.isConnected) return;
+      if (sel.dataset.select === "audio-fallback") updateSettings({ audioFallbackLang: sel.value });
+      else if (sel.dataset.select === "subtitle-fallback") updateSettings({ subtitleFallbackLang: sel.value });
+      else if (sel.dataset.select === "audio-lang") updateSettings({ audioLang: sel.value });
       else if (sel.dataset.select === "subtitle-lang") updateSettings({ subtitleLang: sel.value });
+      else if (sel.dataset.select === "trailer-lang") updateSettings({ trailerLanguage: canonTrailerLanguage(sel.value) });
     });
   });
 
@@ -716,6 +1082,9 @@ function wireSettings(target: HTMLElement): void {
           break;
         case "require":
           updateSettings({ requireWords: val });
+          break;
+        case "prefer":
+          updateSettings({ preferKeywords: val });
           break;
         case "profile-name":
           updateProfileMeta(activeProfileId(), { name: val });
@@ -753,8 +1122,17 @@ function setBackupStatus(message: string): void {
   if (status) status.textContent = message;
 }
 
+/** Repaint the page and put focus back on the control the viewer was on, so a change made with a controller,
+ *  remote or keyboard does not send the next press back to the tab bar. */
 function rerender(): void {
-  if (host) renderSettings(host);
+  if (!host) return;
+  const mark = markFocus(host);
+  renderSettings(host);
+  restoreFocus(host, mark);
+  const search = host.querySelector<HTMLInputElement>("#settings-search");
+  if (mark && search?.value && (!host.contains(document.activeElement) || document.activeElement?.closest("[hidden]"))) {
+    search.focus();
+  }
 }
 
 function clampScale(v: number): number {

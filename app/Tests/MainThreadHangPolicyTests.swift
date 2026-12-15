@@ -13,7 +13,23 @@ struct MainThreadHangPolicyTests {
         thresholdIsInclusiveAt100ms()
         logsAreRateLimitedWithASummary()
         nonMonotonicStampsAreIgnored()
+        remotePressAttribution()
         print("PASS main-thread stalls: sleep excluded, phase attributed, 100 ms threshold, rate-limited summary")
+    }
+
+    static func remotePressAttribution() {
+        var input = Policy.RemoteInput()
+        precondition(input.observe(pressed: 0, received: 1, finished: 1.2) == nil)
+        precondition(input.observe(pressed: 1, received: 0.8, finished: 1.2) == nil)
+        precondition(input.observe(pressed: 1, received: 1.3, finished: 1.2) == nil)
+        precondition(input.observe(pressed: 1, received: 1.2, finished: .infinity) == nil)
+        precondition(input.observe(pressed: .nan, received: 1.2, finished: 1.3) == nil)
+        precondition(input.observe(pressed: 1, received: 1.04, finished: 1.099) == nil)
+        precondition(input.observe(pressed: 1, received: 1.125, finished: 1.129)
+                     == "remote input deliveryMs=125 handlerMs=4")
+        precondition(input.observe(pressed: 2, received: 2.4, finished: 2.5) == nil)
+        precondition(input.observe(pressed: 12, received: 12.003, finished: 12.15)
+                     == "remote input deliveryMs=3 handlerMs=147")
     }
 
     static func sleepIsNeverAStall() {

@@ -44,7 +44,9 @@ final class ProfilePickerToolsRouteAdmission {
     private var foreground: Bool
     private var retired = false
     init(isForeground: Bool) { foreground = isForeground }
-    var permits: Bool { foreground && !retired }
+    // An active share sheet can temporarily take foreground away from the picker.
+    var isPresented: Bool { !retired }
+    var permits: Bool { foreground && isPresented }
     func setForeground(_ value: Bool) { foreground = value }
     func retire() { retired = true; foreground = false }
 }

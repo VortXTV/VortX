@@ -2,6 +2,8 @@
 """Verify protected arm64 Aether linkage and bind the Mac kit across final signing."""
 import argparse
 import hashlib
+import importlib.abc
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -56,7 +58,7 @@ AETHER_7_82 = {
 # with no version and commit (absent only) or with its exact pin (absent or exactly that pin); the receipt
 # records which case was seen. Either way inspect_link_map and inspect_app reject any link of the decoder.
 TRAIT_GATED = {"libtruehd": "TrueHDObjectAudio"}
-# The pins app/project.yml builds today. No release ref maps to it until the owner names the next candidate.
+# The pins app/project.yml builds for Beta 2 candidate.2 and its spare.
 CURRENT_PACKAGES = AETHER_7_82
 PACKAGES_BY_REF = {
     "refs/tags/v0.5.6-beta.12-candidate.3": AETHER_7_53,
@@ -68,6 +70,13 @@ PACKAGES_BY_REF = {
     "refs/tags/v0.5.8-beta.1-candidate.1": AETHER_7_53_GRAPH,
     "refs/tags/v0.5.8-beta.1-candidate.2": AETHER_7_53_GRAPH,
     "refs/tags/v0.5.8-beta.1-candidate.3": AETHER_7_53_GRAPH,
+    # Beta 2 candidate.1 was cut from the code before the binge fixes; it keeps the map it was cut with.
+    "refs/tags/v0.5.8-beta.2-candidate.1": AETHER_7_53_GRAPH,
+    "refs/tags/v0.5.8-beta.2-candidate.2": AETHER_7_82,
+    "refs/tags/v0.5.8-beta.2-candidate.3": AETHER_7_82,
+    "refs/tags/v0.5.8-beta.2-candidate.4": AETHER_7_82,
+    "refs/tags/v0.5.8-beta.2-candidate.5": AETHER_7_82,
+    "refs/tags/v0.5.8-beta.2-candidate.6": AETHER_7_82,
 }
 # A release, beta or candidate tag. Operational tags (v0.5.7-ops-*, v0.5.5-publication.1) do not match.
 RELEASE_REF = re.compile(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?(?:-candidate\.[0-9]+)?")
@@ -119,9 +128,20 @@ def native_normalizer():
     actual_blob = subprocess.check_output(["git", "hash-object", "--stdin"], input=source, timeout=60).decode().strip()
     require(actual_blob == run("git", "rev-parse", "HEAD:scripts/verify-native-apple-package.py"),
             "staged native package verifier differs from the candidate source")
-    scope = {"__name__": "vortx_native_package_verifier", "__file__": str(path)}
-    exec(compile(source, str(path), "exec", dont_inherit=True), scope)
-    return scope["unsigned_hash"]
+
+    # Load only the authenticated buffer. A second open could import a swapped file or stale bytecode.
+    class VerifiedSource(importlib.abc.SourceLoader):
+        def get_filename(self, fullname):
+            return str(path)
+
+        def get_data(self, filename):
+            require(filename == str(path), "unexpected native verifier input")
+            return source
+
+    spec = importlib.util.spec_from_loader("vortx_native_package_verifier", VerifiedSource())
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    return verifier.unsigned_hash
 
 
 def identity():

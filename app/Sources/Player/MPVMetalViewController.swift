@@ -588,10 +588,33 @@ private struct MPVCacheReanchorEventWitness: Equatable, Sendable {
 /// transaction retains the existing command/dequeue admission boundary while individual
 /// accesses use a checked lock. Recursion is solely for accessors inside that transaction;
 /// the unfair storage lock is never held across native calls or arbitrary callbacks.
+/// When one accepted `loadfile` was issued, so START_FILE and FILE_LOADED can say how long the open took.
+private struct MPVLoadfileIssue: Sendable {
+    let token: PlayerLoadToken
+    let entryID: Int64
+    let uptimeNs: UInt64
+}
+
+/// What the latest accepted replace did to an armed or started prefetch, for the handoff line.
+private struct MPVPrefetchVerdict: Sendable {
+    let token: PlayerLoadToken
+    let outcome: MPVPrefetchReplaceOutcome
+}
+
+private struct MPVDownloadSubtitle: Sendable {
+    let load: PlayerLoadToken
+    let file: URL
+    let track: Int
+    let permits: @Sendable () -> Bool
+}
+
 private final class MPVNativeState: Sendable {
     struct State: Sendable {
         var context: MPVNativeHandle?
         var loadProvenance = PlayerLoadProvenanceState()
+        var loadfileIssue: MPVLoadfileIssue?
+        /// The prefetch outcome of the latest replace, labelled once its open completes.
+        var prefetchVerdict: MPVPrefetchVerdict?
         var contributionLoad: SubtitlePoolClient.ContributionLoad?
         var initializationFailure = MPVInitializationFailureState<PlayerLoadToken>()
         var requestedFreshOrigin: Double?
@@ -616,6 +639,7 @@ private final class MPVNativeState: Sendable {
         var cacheReadaheadRampLastFrameDrop = 0
         var cacheReadaheadRampStartSecs = 0
         var externalSubtitleRequestGeneration: UInt64 = 0
+        var downloadSubtitle: MPVDownloadSubtitle?
         var subtitleAlignmentGeneration: UInt64 = 0
         var subtitleAlignmentCancellation: SubtitleEmbeddedExtractor.TimingWindowCancellation?
         var subtitleRemoteCancellation: MPVRemoteReferenceCancellation?
@@ -765,6 +789,17 @@ private final class TVOSMemorySampleThrottle: @unchecked Sendable {
         guard now - lastSample >= interval else { return false }
         lastSample = now
         return true
+    }
+}
+#endif
+
+#if os(macOS)
+private enum MacVolumeHeadroom {
+    static func levels(maximum: Double, format: String?, spdif: String?, volume: Double, audible: Bool) -> [Int] {
+        guard audible, maximum.isFinite, spdif == "", let format,
+              ["s16", "s16p", "s32", "s32p", "float", "floatp", "double", "doublep"].contains(format),
+              [100.0, 110, 120].contains(volume) else { return [] }
+        return [110, 120].filter { Double($0) <= maximum }
     }
 }
 #endif
@@ -966,6 +1001,14 @@ final class MPVMetalViewController: PlatformViewController {
     // Tracks the Metal device for which the capture queue/scaler were built. Drawable size and format
     // are handled lazily inside MetalLayer because the bounded target follows each capture request.
     private var capturePipelineDevice: ObjectIdentifier?
+    weak var nativePlaybackLease: UsenetNodeClient.OperationLease?
+    private weak var acceptedPlaybackLease: UsenetNodeClient.OperationLease?
+    private(set) var nativeMediaAdmission: (@Sendable () -> Bool)?
+
+    private func admitsNativeLoad(_ url: URL, preserving: Bool) -> Bool {
+        UsenetNodeClient.OperationLease.admitsMedia(url, lease: preserving ? acceptedPlaybackLease : nativePlaybackLease)
+    }
+
     var playUrl: URL? {
         didSet {
             let host = playUrl?.host
@@ -1013,6 +1056,9 @@ final class MPVMetalViewController: PlatformViewController {
     /// not. Compared through `description` because `StaticString` is not `Equatable`; every call site below is
     /// an event (load, pause, buffering, duration) or already coalesced to a few Hz, so the cost is noise.
     private nonisolated var ownsSharedProbeState: Bool { probeChannel.description == "player" }
+    /// Load timing goes to the always-on log for the real playback surface only. A trailer or a muted hero
+    /// preview reloads often and would crowd out the lines that explain a slow episode open.
+    private nonisolated var narratesLoadDiagnostics: Bool { ownsSharedProbeState && !startMuted }
     private nonisolated let mpvLog = Logger(subsystem: "com.stremiox.app", category: "mpv")
     /// What the app/user asked mpv to use. This intentionally differs from `hwdec-current`, which is the
     /// negotiated truth and can silently become `no` when VideoToolbox cannot decode the stream.
@@ -1025,7 +1071,8 @@ final class MPVMetalViewController: PlatformViewController {
         get { native.read { $0.decoderFailureReceipts } }
         set { native.update { $0.decoderFailureReceipts = newValue } }
     }
-    /// Event-queue owned, bounded for the controller lifetime: distinct audio-output error receipts.
+    /// Event-queue owned: distinct audio-output error receipts, bounded per load. Every accepted load clears
+    /// it, because a binge reopens the audio output per episode and a repeated CoreAudio failure must show again.
     private nonisolated var audioOutputReceipts: Set<String> {
         get { native.read { $0.audioOutputReceipts } }
         set { native.update { $0.audioOutputReceipts = newValue } }
@@ -1039,6 +1086,19 @@ final class MPVMetalViewController: PlatformViewController {
     /// output list. The fallback receipt needs it to tell a deliberate choice from a CoreAudio failure.
     private var appliedCustomAudioOutput: String?
     private var configuredLiveMode = false
+    /// The libmpv prefetch handoff of the next episode (BingePrefetchHandoff.swift). Main actor only.
+    private var bingePrefetch = MPVPrefetchHandoff<PlayerLoadToken>(capBytes: BingePrefetchConfig.capBytes(for: .current))
+    /// One end of file per load: the kept-open end synthesized from eof-reached and mpv's own END_FILE eof.
+    private var bingeEOFDedupe = MPVEOFDedupe<PlayerLoadToken>()
+    /// The request identity the last load wrote into mpv's options; a prefetch opens with it.
+    private var appliedRequestIdentity: PlayerMediaRequestIdentity.Identity?
+    /// The last `demuxer-max-bytes` any path asked for, before the prefetch clamp.
+    private var requestedDemuxerMaxBytes: String?
+    private var bingePrefetchCacheSampledAt: TimeInterval = 0
+    /// The load whose refused arm was already logged: a header refusal does not spend the arm, so the tick asks
+    /// again, and one line per load is enough.
+    private var bingePrefetchRefusalLogged: PlayerLoadToken?
+    private static let demuxerMaxBytesOption = "demuxer-max-bytes"
     /// The forward-cache cap (`demuxer-max-bytes`, option-string form) loadFile applied for the CURRENT
     /// file, so the paused-cache clamp can restore it on resume. nil until the first load.
     private var activeReadAheadCap: String?
@@ -1258,7 +1318,7 @@ final class MPVMetalViewController: PlatformViewController {
                                                object: nil)
         #endif
 
-        if let url = playUrl {
+        if let url = playUrl, UsenetNodeClient.OperationLease.admitsMedia(url, lease: nativePlaybackLease) {
             if let playStartOrigin { configureLoadStartOrigin(seconds: playStartOrigin) }
             loadFile(url, headers: playHeaders, live: playUrlLive, audioSidecar: playAudioSidecarURL)
         }
@@ -1647,7 +1707,7 @@ final class MPVMetalViewController: PlatformViewController {
         checkError(mpv_set_option_string(mpv, "embeddedfonts", "yes"))
         // User-configured subtitle appearance (font / size / colour / background), see SubtitleStyle.
         // sub-font is part of mpvOptions; the bundled Noto fonts above stay the non-Latin fallback.
-        for (name, value) in SubtitleStyle.mpvOptions {
+        for (name, value) in SubtitleStyle.mpvOptions(for: SubtitleStyle.activeLook) {
             checkError(mpv_set_option_string(mpv, name, value))
         }
         checkError(mpv_set_option_string(mpv, "vo", "gpu-next"))
@@ -1982,6 +2042,8 @@ final class MPVMetalViewController: PlatformViewController {
         mpv_observe_property(mpv, 0, MPVProperty.seekable, MPV_FORMAT_FLAG)
         mpv_observe_property(mpv, 0, MPVProperty.demuxerCacheTime, MPV_FORMAT_DOUBLE)
         mpv_observe_property(mpv, 0, MPVProperty.pause, MPV_FORMAT_FLAG)
+        // keep-open holds an armed file at its end without END_FILE; eof-reached is then its end of file.
+        mpv_observe_property(mpv, 0, "eof-reached", MPV_FORMAT_FLAG)
         mpv_observe_property(mpv, 0, MPVProperty.trackList, MPV_FORMAT_NONE)
         mpv_observe_property(mpv, 0, "vortx-owned-subtitle-state", MPV_FORMAT_NONE)
         // mpv gets a retained relay holding a WEAK controller reference, never the controller
@@ -2155,6 +2217,9 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func invalidateLoadToken() {
+        #if os(macOS)
+        resetMacVolumeBoost()
+        #endif
         native.retireContributionLoad()
         retireSubtitleAlignment()
         resetSubtitleTimingSeam()
@@ -2189,6 +2254,45 @@ final class MPVMetalViewController: PlatformViewController {
         loadProvenance.markFileLoaded()
     }
 
+    /// `[player] start-file`: mpv began opening the entry, and how long after its loadfile.
+    private nonisolated func narrateStartFile(entryID: Int64) {
+        guard narratesLoadDiagnostics else { return }
+        let token = loadToken(forEntryID: entryID)
+        let issue = native.read { $0.loadfileIssue }
+        let since = issue.flatMap { issue in
+            issue.entryID == entryID
+                ? PlayerLoadDiagnostics.elapsedMs(fromNs: issue.uptimeNs, toNs: DispatchTime.now().uptimeNanoseconds)
+                : nil
+        }
+        if let token { BingeHandoff.recorder.mark(.startFile, owner: token) }
+        DiagnosticsLog.log("player", PlayerLoadDiagnostics.startFileLine(
+            token: token?.diagnosticLabel, entryID: entryID, sinceLoadfileMs: since))
+    }
+
+    /// `[player] open stats` at FILE_LOADED: the demuxer mpv chose, the time from loadfile, and how many
+    /// byte-level seeks the open needed (each one is a new HTTP range request on a remote file).
+    private nonisolated func narrateOpenStats(loadToken: PlayerLoadToken, handle: OpaquePointer) {
+        guard narratesLoadDiagnostics else { return }
+        let issue = native.read { $0.loadfileIssue }
+        let openMs = issue.flatMap { issue in
+            issue.token == loadToken
+                ? PlayerLoadDiagnostics.elapsedMs(fromNs: issue.uptimeNs, toNs: DispatchTime.now().uptimeNanoseconds)
+                : nil
+        }
+        if let verdict = native.read({ $0.prefetchVerdict }), verdict.token == loadToken {
+            native.update { $0.prefetchVerdict = nil }
+            let label = BingePrefetchLabel.label(verdict.outcome, openMs: openMs)
+            BingeHandoff.recorder.notePrefetch(label, owner: loadToken)
+            DiagnosticsLog.log("binge", "prefetch verdict token=\(loadToken.diagnosticLabel) prefetch=\(label.rawValue) "
+                + "open=\(openMs.map(String.init) ?? "-")ms")
+        }
+        BingeHandoff.recorder.mark(.loaded, owner: loadToken)
+        let byteSeeks = MPVDemuxerCacheSnapshot.read(from: handle).integer("debug-byte-level-seeks")
+        DiagnosticsLog.log("player", PlayerLoadDiagnostics.openStatsLine(
+            token: loadToken.diagnosticLabel, fileFormat: self.getString("file-format", handle: handle),
+            openMs: openMs, byteSeeks: byteSeeks))
+    }
+
     private nonisolated func loadToken(forEntryID entryID: Int64) -> PlayerLoadToken? {
         loadTokenLock.lock(); defer { loadTokenLock.unlock() }
         return loadProvenance.token(forEntryID: entryID)
@@ -2217,6 +2321,7 @@ final class MPVMetalViewController: PlatformViewController {
         restoreFramePresentationCscale()
         #endif
         invalidateLoadToken()
+        resetBingePrefetch()
         NotificationCenter.default.removeObserver(self)
         pausedCacheClampWork?.cancel(); pausedCacheClampWork = nil
         cacheReadaheadRampGeneration &+= 1
@@ -2315,6 +2420,163 @@ final class MPVMetalViewController: PlatformViewController {
         requestedLoadStartOrigin = seconds.isFinite && seconds > 0 ? seconds : nil
     }
 
+    /// One-shot request for the next load: the URL it opens is a prepared final media URL resolved from this
+    /// add-on link (`PreparedTransportPolicy`). Its issued line then says kind=final, and its seek-EOF reopen
+    /// opens the add-on link, which mints a fresh final URL if the prepared one has expired by then.
+    private var requestedFinalTransportOrigin: URL?
+
+    func configureFinalTransport(addonURL: URL) {
+        requestedFinalTransportOrigin = addonURL
+    }
+
+    // MARK: - Binge prefetch handoff (BingePrefetchHandoff.swift)
+
+    private var bingePrefetchCommands: MPVPrefetchCommandSink? {
+        mpv.map { MPVPrefetchCommands(handle: $0) }
+    }
+
+    /// The playing load could arm now (nothing armed, its one arm not spent). A cheap check for every tick.
+    var bingePrefetchCanArm: Bool {
+        guard mpv != nil, !startMuted, let owner = activeLoadToken else { return false }
+        return bingePrefetch.canArm(owner: owner)
+    }
+
+    /// The URL a same-URL replace would still adopt: the armed one, or one whose prefetch a disarm orphaned.
+    var bingePrefetchReusableURL: URL? {
+        (bingePrefetch.armed?.url ?? bingePrefetch.prefetchedURL).flatMap(URL.init(string:))
+    }
+
+    /// Appends the next episode's `url` for mpv to prefetch while the playing file ends, and keeps that file
+    /// open at its end so the app's own replace, not mpv, starts the next episode. Once per load; the caller
+    /// has already applied the arm gate. Refused when `headers` would send another request identity than the
+    /// one the prefetch opens with.
+    @discardableResult
+    func armBingePrefetch(url: URL, headers: [String: String]?) -> Bool {
+        guard mpv != nil, !startMuted, narratesLoadDiagnostics, let applied = appliedRequestIdentity,
+              let owner = callbackLoadToken(requiresLoadedFile: true), owner == activeLoadToken else { return false }
+        let matches = PlayerMediaRequestIdentity.identity(for: headers) == applied
+        guard let sink = bingePrefetchCommands else { return false }
+        let outcome = bingePrefetch.arm(owner: owner, url: url.absoluteString, requestIdentityMatches: matches,
+                                        diskCacheArmed: diskCacheOnDiskArmed, sink: sink)
+        let target = "host=\(url.host?.lowercased() ?? "-") url=\(VXProbeRedaction.token("url", url.absoluteString))"
+        switch outcome {
+        case .armed(let entryID):
+            bingePrefetchCacheSampledAt = 0
+            DiagnosticsLog.log("binge", "prefetch armed token=\(owner.diagnosticLabel) entry=\(entryID) \(target)")
+            return true
+        case .refused(let reason):
+            if reason != "armed" && reason != "once" && bingePrefetchRefusalLogged != owner {
+                bingePrefetchRefusalLogged = owner
+                DiagnosticsLog.log("binge", "prefetch refused token=\(owner.diagnosticLabel) reason=\(reason) \(target)")
+            }
+            return false
+        }
+    }
+
+    /// A non-advance end of the arm (still watching, credits, sleep, exit, error). `owner` nil disarms any load.
+    func disarmBingePrefetch(owner: PlayerLoadToken?, reason: String) {
+        guard let sink = bingePrefetchCommands, bingePrefetch.disarm(owner: owner, sink: sink) else { return }
+        DiagnosticsLog.log("binge", "prefetch disarmed reason=\(reason) bounded=\(bingePrefetch.prefetchedURL != nil ? "Y" : "N")")
+    }
+
+    /// Called after every accepted replace, right after the loadfile command.
+    private func completeBingePrefetchReplace(url: String, owner: PlayerLoadToken) {
+        guard let sink = bingePrefetchCommands else { return }
+        let outcome = bingePrefetch.completeReplace(url: url, sink: sink)
+        bingePrefetchCacheSampledAt = 0
+        native.update { $0.prefetchVerdict = outcome == .notArmed ? nil : MPVPrefetchVerdict(token: owner, outcome: outcome) }
+        guard outcome != .notArmed else { return }
+        DiagnosticsLog.log("binge", "prefetch replace token=\(owner.diagnosticLabel) outcome=\(outcome)")
+    }
+
+    /// The core is gone, and every started prefetch with it.
+    private func resetBingePrefetch() {
+        bingePrefetch.reset()
+        requestedDemuxerMaxBytes = nil
+        native.update { $0.prefetchVerdict = nil }
+    }
+
+    /// An eof-reached change (`flag` is mpv's raw value). For the kept-open armed load this is its only end:
+    /// mpv sends no END_FILE for it. If the end cannot be accepted here, the arm is dropped so mpv's own
+    /// END_FILE takes over instead of the file staying parked at its end.
+    private func synthesizeKeptOpenEOF(owner: PlayerLoadToken, flag: Int32?, seekEvidence: MPVSeekSettlementEvidence?) {
+        let end = bingeEOFDedupe.keptOpenEnd(flag: flag, keptOpenOwner: bingePrefetch.armed?.owner, owner: owner,
+                                             activeOwner: mpv == nil ? nil : activeLoadToken) {
+            acceptsCurrentTerminalSeekEvent(seekEvidence, owner: owner)
+        }
+        switch end {
+        case .ignore:
+            return
+        case .disarm:
+            disarmBingePrefetch(owner: owner, reason: "eof-unaccepted")
+        case .end:
+            DiagnosticsLog.log("binge", "prefetch kept-open end token=\(owner.diagnosticLabel)")
+            handleEndFileEOF(loadToken: owner, seekEvidence: seekEvidence)
+        }
+    }
+
+    private func claimEndOfFile(_ owner: PlayerLoadToken) -> Bool {
+        bingeEOFDedupe.claim(owner)
+    }
+
+    /// MPVKeptOpenPositionPolicy: while the arm keeps this file open, mpv's own seek to its end is no position.
+    private func deliversKeptOpenPosition(_ seconds: Double, evidence: MPVSeekSettlementEvidence,
+                                          owner: PlayerLoadToken) -> Bool {
+        guard bingePrefetch.keepsOpen(owner: owner) else { return true }
+        loadTokenLock.lock()
+        let command = seekSettlement.lastAcceptedCommandGeneration
+        loadTokenLock.unlock()
+        return MPVKeptOpenPositionPolicy.delivers(keptOpen: true, evidence: evidence, lastCommandGeneration: command,
+                                                  position: seconds, duration: getDouble(MPVProperty.duration))
+    }
+
+    /// mpv started the appended entry itself (an error end, which keep-open does not hold). It is removed so
+    /// nothing plays that the app did not load; the app's own error handling continues for the old load.
+    private func removeUnexpectedPrefetchAdvance(entryID: Int64) {
+        guard let sink = bingePrefetchCommands,
+              let removed = bingePrefetch.unexpectedAdvance(startedEntryID: entryID) else { return }
+        _ = sink.removePrefetchEntry(id: removed)
+        _ = sink.setPrefetchOption("keep-open", "no")
+        _ = sink.setPrefetchOption("prefetch-playlist", "no")
+        DiagnosticsLog.log("binge", "prefetch entry started by mpv; removed entry=\(removed)")
+    }
+
+    /// At most once a second while armed: once the demuxer has read the playing file to its end, mpv starts the
+    /// prefetch, and the global cap drops to the prefetch cap so the two demuxers stay bounded.
+    private func observeBingePrefetchCache(owner: PlayerLoadToken) {
+        guard bingePrefetch.keepsOpen(owner: owner), !bingePrefetch.capLowered, let mpv else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - bingePrefetchCacheSampledAt >= 1 else { return }
+        bingePrefetchCacheSampledAt = now
+        guard bingePrefetch.observeCache(owner: owner, demuxerEOF: MPVDemuxerCacheSnapshot.read(from: mpv).flag("eof")) == .lower
+        else { return }
+        reapplyDemuxerMaxBytes()
+        DiagnosticsLog.log("binge", "prefetch started token=\(owner.diagnosticLabel) cap=\(bingePrefetch.capBytes)")
+    }
+
+    /// A seek while the cap is held: the handoff decides whether it left the cached range. If it did, the
+    /// playing demuxer reads again while the started prefetch keeps reading, so the two share the cap (half
+    /// each, never under the prefetch cap). The next cache sample at its end lowers it again while armed.
+    private func seekLeavesPrefetchCache(target: Double) {
+        guard bingePrefetch.capLowered, let mpv else { return }
+        guard bingePrefetch.observeSeek(target: target, cachedStart: MPVDemuxerCacheSnapshot.read(from: mpv).double("seekable-start")) != nil
+        else { return }
+        reapplyDemuxerMaxBytes()
+        DiagnosticsLog.log("binge", "prefetch cap shared for a seek out of cache")
+    }
+
+    /// Every runtime `demuxer-max-bytes` write. While a started prefetch can be reading, the value never exceeds
+    /// its bound (memory shed, pause clamp and their restores included).
+    private func writeDemuxerMaxBytes(_ requested: String) {
+        requestedDemuxerMaxBytes = requested
+        setString(Self.demuxerMaxBytesOption, bingePrefetch.demuxerMaxBytesValue(requested: requested))
+    }
+
+    private func reapplyDemuxerMaxBytes() {
+        guard let requestedDemuxerMaxBytes else { return }
+        writeDemuxerMaxBytes(requestedDemuxerMaxBytes)
+    }
+
     func ownsLoadResumeOrigin(seconds: Double) -> Bool {
         guard let loadStartOrigin, seconds.isFinite,
               loadStartOrigin.owner == activeLoadToken else { return false }
@@ -2338,6 +2600,7 @@ final class MPVMetalViewController: PlatformViewController {
             (isGoogleVideo(url) && !YouTubeDirectResolver.isManifestURL(url)) ||
             isGoogleVideo(audioSidecar)
         if needsTrailerProxy {
+            requestedFinalTransportOrigin = nil
             retirePendingTrailerPreparation()
             let issuedToken = PlayerLoadToken()
             let generation = trailerPreparationGeneration
@@ -2375,6 +2638,11 @@ final class MPVMetalViewController: PlatformViewController {
         preparedTrailer: VXTrailerPreparedURLs? = nil,
         preissuedToken: PlayerLoadToken? = nil
     ) -> PlayerLoadToken {
+        // A rejected replacement cannot lend its authority to the old seek-recovery source.
+        guard admitsNativeLoad(url, preserving: preservingSeekEOFRecovery) else { return PlayerLoadToken() }
+        #if os(macOS)
+        guard resetMacVolumeBoost() else { return PlayerLoadToken() }
+        #endif
         // Covers internal reloads and the asynchronous trailer continuation as well as UI loads.
         native.retireContributionLoad()
         // Even a retry/rejected replacement retires work prepared before this new load intent.
@@ -2394,6 +2662,10 @@ final class MPVMetalViewController: PlatformViewController {
         // unrelated load. Recovery reloads and trailers never open at a start origin.
         let loadStart = live || preservingSeekEOFRecovery || preparedTrailer != nil ? nil : requestedLoadStartOrigin
         requestedLoadStartOrigin = nil
+        // The same one-shot rule for a final transport hint: only the next ordinary load can carry it.
+        let finalTransportOrigin = live || preservingSeekEOFRecovery || preparedTrailer != nil
+            ? nil : requestedFinalTransportOrigin
+        requestedFinalTransportOrigin = nil
         // Keep the prior request's provenance until `loadfile replace` succeeds. The synchronous command can
         // reject before changing mpv's playlist; eagerly invalidating here would erase the still-playing
         // request and make a caller-restored pending episode impossible to commit. START_FILE is blocked by
@@ -2461,8 +2733,11 @@ final class MPVMetalViewController: PlatformViewController {
         }
         setString("user-agent", userAgent.isEmpty ? defaultUserAgent : userAgent)
         setString("referrer", referrer)
+        // The same split as above (pinned by PlayerMediaRequestIdentity's contract test); trailers never arm.
+        appliedRequestIdentity = usesGoogleVideo ? nil : PlayerMediaRequestIdentity.identity(for: headers)
         finishCacheFlushFlight(cacheFlushFlight.reset())
         loggedHardwareDecoderNegotiation = false
+        audioOutputReceipts = []
         // Re-arm HDR detection for THIS file. appliedDynamicRange otherwise persists from the previous
         // file, so an in-place episode / source switch left it stale and the guard SKIPPED re-applying the
         // colorspace; the new (HDR) episode then kept rendering in the previous SDR output (dull) until a
@@ -2692,6 +2967,7 @@ final class MPVMetalViewController: PlatformViewController {
         // a racing event can bind. Reading playlist/0 afterward is racy because redirects and START_FILE may
         // mutate index zero as soon as the mpv core releases its own lock.
         loadTokenLock.lock()
+        let loadfileIssuedNs = DispatchTime.now().uptimeNanoseconds
         var commandNode = mpv_node()
         let commandResult = commandReturningNode("loadfile", args: args, result: &commandNode)
         let entryID: Int64
@@ -2711,6 +2987,12 @@ final class MPVMetalViewController: PlatformViewController {
         )
         if loadProvenance.activeToken == issuedToken {
             native.publishContributionLoad(for: issuedToken)
+        }
+        let narratesLoad = commandResult >= 0 && narratesLoadDiagnostics
+        if narratesLoad {
+            // Stamped under the lock START_FILE takes, so its narration always sees this load's issue time.
+            native.update { $0.loadfileIssue = MPVLoadfileIssue(token: issuedToken, entryID: entryID, uptimeNs: loadfileIssuedNs) }
+            BingeHandoff.recorder.mark(.loadfile, owner: issuedToken)
         }
         if commandResult >= 0 {
             loadStartOrigin = loadStart.map { (owner: issuedToken, seconds: $0) }
@@ -2733,6 +3015,12 @@ final class MPVMetalViewController: PlatformViewController {
         }
         #endif
         loadTokenLock.unlock()
+        if narratesLoad {
+            DiagnosticsLog.log("player", PlayerLoadDiagnostics.issuedLine(
+                token: issuedToken.diagnosticLabel, entryID: entryID,
+                kind: PlayerLoadTransportKind.classify(playURL, resolvedFinal: finalTransportOrigin != nil),
+                url: playURL, start: loadStart))
+        }
         if commandResult >= 0 {
             if !preservingSeekEOFRecovery {
                 seekEOFRecoveryTimeout?.cancel(); seekEOFRecoveryTimeout = nil
@@ -2742,10 +3030,17 @@ final class MPVMetalViewController: PlatformViewController {
                 if let paused = seekEOFTerminalPark.acceptedFreshLoad() { _ = setFlag(MPVProperty.pause, paused) }
             }
             seekEOFReloadSource = SeekEOFReloadSource(
-                url: url, headers: headers, live: live, audioSidecar: audioSidecar
+                url: finalTransportOrigin ?? url, headers: headers, live: live, audioSidecar: audioSidecar
             )
+            if !preservingSeekEOFRecovery {
+                acceptedPlaybackLease = nativePlaybackLease
+                nativeMediaAdmission = UsenetNodeClient.OperationLease.nativeAdmission(for: url, lease: acceptedPlaybackLease)
+            }
             finishCacheFlushFlight(cacheFlushFlight.reset(), sampleLiveState: false)
-            mpv_set_property_string(mpv, "demuxer-max-bytes", appliedCap)
+            // The replace above already cleared mpv's playlist and adopted or abandoned any prefetch; only now do
+            // keep-open and the playlist prefetch go off, and the new file's cap follows unclamped.
+            completeBingePrefetchReplace(url: args[0], owner: issuedToken)
+            writeDemuxerMaxBytes(appliedCap)
             activeReadAheadCap = appliedCap
             baselineReadAheadCap = appliedCap
             // Pace the forward-cache fill for an offload-armed remote VOD: start cache-secs small and ramp to the
@@ -2798,7 +3093,7 @@ final class MPVMetalViewController: PlatformViewController {
     /// Decode only the command result map promised by mpv for `loadfile`. The pure field selector lives in
     /// `PlayerLoadProvenanceState` so malformed and duplicate result cases are covered by the standalone
     /// callback-provenance contract without mirroring libmpv's threading behavior.
-    private static func returnedPlaylistEntryID(from result: mpv_node) -> Int64? {
+    fileprivate nonisolated static func returnedPlaylistEntryID(from result: mpv_node) -> Int64? {
         guard result.format == MPV_FORMAT_NODE_MAP,
               let list = result.u.list,
               list.pointee.num > 0,
@@ -3004,7 +3299,7 @@ final class MPVMetalViewController: PlatformViewController {
             if pausedCacheClamped {
                 pausedCacheClamped = false
                 if mpv != nil, let cap = activeReadAheadCap {
-                    setString("demuxer-max-bytes", cap)
+                    writeDemuxerMaxBytes(cap)
                     mpvLog.log("resumed: paused cache clamp released, demuxer-max-bytes back to \(cap, privacy: .public)")
                 }
             }
@@ -3076,7 +3371,7 @@ final class MPVMetalViewController: PlatformViewController {
             return
         }
         pausedCacheClamped = true
-        setString("demuxer-max-bytes", Self.clampedCacheCap)
+        writeDemuxerMaxBytes(Self.clampedCacheCap)
         let flushDisposition = flushDemuxerCachePreservingPosition(reason: .pausedCacheClamp)
         mpvLog.log("\(reason, privacy: .public): demuxer cache clamped to \(Self.clampedCacheCap, privacy: .public) until resume (\(self.cacheFlushDispositionReceipt(flushDisposition), privacy: .public))")
         DiagnosticsLog.log("player", "\(reason): mpv read-ahead clamped to \(Self.clampedCacheCap) until resume (\(cacheFlushDispositionReceipt(flushDisposition)))")
@@ -3342,7 +3637,7 @@ final class MPVMetalViewController: PlatformViewController {
             memoryCacheClamped = true
             activeReadAheadCap = String(newCapBytes)
             if !pausedCacheClamped {
-                setString("demuxer-max-bytes", String(newCapBytes))
+                writeDemuxerMaxBytes(String(newCapBytes))
             }
         }
         let flushDisposition: CacheFlushDisposition
@@ -3445,7 +3740,7 @@ final class MPVMetalViewController: PlatformViewController {
             // property (re-inflating a parked player's read-ahead is the jetsam case the paused clamp
             // exists to prevent); pausedStateChanged picks the raised budget up on resume.
             if !pausedCacheClamped {
-                setString("demuxer-max-bytes", restoredString)
+                writeDemuxerMaxBytes(restoredString)
             }
             // Re-arm the one-shot proactive clamp on EVERY rung, including partial ones: a raise that left
             // the shrink control disabled would be a control that cannot answer the pressure the raise
@@ -3477,7 +3772,7 @@ final class MPVMetalViewController: PlatformViewController {
         let targetString = String(target)
         activeReadAheadCap = targetString
         if !pausedCacheClamped {
-            setString("demuxer-max-bytes", targetString)
+            writeDemuxerMaxBytes(targetString)
         }
         let flushDisposition = flushDemuxerCachePreservingPosition(reason: .proactiveMemoryPressure)
         let targetMiB = target >> 20
@@ -4110,6 +4405,7 @@ final class MPVMetalViewController: PlatformViewController {
         retirePendingTrailerPreparation()
         cancelCacheReanchorForExplicitSeek()
         supersedeSeekEOFRecoveryForExplicitSeek()
+        seekLeavesPrefetchCache(target: seconds)
         // Mark this as a USER seek so the disk-cache read-ahead ramp does not misread the keyframe re-decode drop
         // burst as fill starvation (#202). Marshalled on `queue` to serialize with the ramp step's read/clear.
         queue.async { [weak self] in self?.userSeekedSinceRampSample = true }
@@ -4240,6 +4536,7 @@ final class MPVMetalViewController: PlatformViewController {
         retirePendingTrailerPreparation()
         cancelCacheReanchorForExplicitSeek()
         supersedeSeekEOFRecoveryForExplicitSeek()
+        seekLeavesPrefetchCache(target: getDouble(MPVProperty.timePos) + seconds)
         // Mark this as a USER seek (the tvOS remote's directional hop routes here via hiddenSeek) so the disk-cache
         // read-ahead ramp does not misread the keyframe re-decode drop burst as fill starvation (#202). Marshalled
         // on `queue` to serialize with the ramp step's read/clear.
@@ -4754,6 +5051,9 @@ final class MPVMetalViewController: PlatformViewController {
     func setAudioTrack(_ id: Int) {
         guard !startMuted else { return }
         guard TrackSelector.shouldApplyAudioSelection(id, to: tracks(ofType: "audio")) else { return }
+        #if os(macOS)
+        guard resetMacVolumeBoost() else { return }
+        #endif
         #if os(tvOS)
         armSeekCacheHold()   // an aid change triggers a demuxer refresh-seek that discards + re-reads the forward cache
         #endif
@@ -4789,8 +5089,8 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     /// The current SECONDARY subtitle id (mpv `secondary-sid`), -1 = none. libmpv can render two subtitle
-    /// tracks at once for language study: the primary at its normal bottom position and this one pinned to
-    /// the top. Tracked here (not read back from the property each time) because the chrome's picker needs a
+    /// tracks at once for language study, with the second opposite the primary text position.
+    /// Tracked here (not read back from the property each time) because the chrome's picker needs a
     /// stable selected-id and the track-list `selected` flag is true for BOTH the primary and secondary
     /// tracks once dual subtitles are on, so it can't tell them apart.
     private(set) var secondarySubtitleID: Int = -1
@@ -4813,11 +5113,7 @@ final class MPVMetalViewController: PlatformViewController {
         return v > 0 ? v : -1
     }
 
-    /// Select (or clear, with a negative id) the SECONDARY subtitle track. mpv shows it alongside the primary
-    /// `sid` for dual-language study. The secondary line is pinned to the TOP (`secondary-sub-pos` = 0) so it
-    /// never collides with the primary line at the bottom; recent mpv already defaults the secondary to the
-    /// top, and setting an unknown property is a harmless no-op, so this is safe across engine versions. The
-    /// user's subtitle style (font, size, colour) applies to both tracks automatically.
+    /// Keep secondary text opposite the primary placement selected at setup or during playback.
     func setSecondarySubtitleTrack(_ id: Int) {
         retireSubtitleAlignment()
         secondarySubtitleID = id
@@ -4833,7 +5129,6 @@ final class MPVMetalViewController: PlatformViewController {
             enqueueManualSubtitleProperty(MPVProperty.sid, "no")
         }
         enqueueManualSubtitleProperty(MPVProperty.secondarySid, String(id))
-        enqueueManualSubtitleProperty(MPVProperty.secondarySubPos, "0")   // top of frame, clear of the primary line at the bottom
     }
 
     /// Session-lived map of add-on subtitle URL -> already-downloaded LOCAL file. Once a subtitle has been
@@ -5362,6 +5657,112 @@ final class MPVMetalViewController: PlatformViewController {
         return match
     }
 
+    /// A queued primary, secondary or timing reselect must not bring back an
+    /// expired companion, including an Off that left its sid held but hidden.
+    private nonisolated func permitsSubtitleTrack(_ id: Int, load: PlayerLoadToken?, handle: OpaquePointer) -> Bool {
+        guard id >= 0, let record = native.read({ $0.downloadSubtitle }), record.load == load else { return true }
+        if record.track >= 0 { return record.track != id || record.permits() }
+
+        // MPV may publish a pickable id before the private file's path. A missing
+        // path is not evidence of a different track. Require one positively
+        // identified embedded row or a different local external file at dispatch.
+        let count = getInt("track-list/count", handle: handle)
+        guard id > 0, (1...4096).contains(count) else { return false }
+        var matched = false
+        for row in 0..<count {
+            let prefix = "track-list/\(row)/"
+            guard getString(prefix + "type", handle: handle) == "sub",
+                  getInt(prefix + "id", handle: handle) == id else { continue }
+            guard !matched, let external = diagnosticFlag(prefix + "external", handle: handle) else { return false }
+            let filename = getString(prefix + "external-filename", handle: handle)
+            if external {
+                guard let filename, filename.hasPrefix("/"),
+                      URL(fileURLWithPath: filename).standardizedFileURL.path != record.file.standardizedFileURL.path
+                else { return false }
+            } else if let filename, !filename.isEmpty { return false }
+            matched = true
+        }
+        return matched
+    }
+
+    /// Identify the exact added local file even if the user selected another
+    /// track before retirement. Never infer ownership from the selected ID.
+    private nonisolated func downloadTrack(_ file: URL, handle: OpaquePointer) -> Int? {
+        let count = getInt("track-list/count", handle: handle)
+        guard (1...4096).contains(count) else { return nil }
+        for row in 0..<count {
+            let prefix = "track-list/\(row)/"
+            guard getString(prefix + "type", handle: handle) == "sub",
+                  getFlag(prefix + "external", handle: handle),
+                  getString(prefix + "external-filename", handle: handle) == file.path else { continue }
+            let id = getInt(prefix + "id", handle: handle)
+            return id > 0 ? id : nil
+        }
+        return nil
+    }
+
+    /// Private files are added without selecting them. Require the track for this
+    /// exact file and a live grant before either selecting it or turning visibility on.
+    private nonisolated func selectDownloadTrack(_ file: URL, load: PlayerLoadToken, handle: OpaquePointer,
+                                                 permits: @escaping @Sendable () -> Bool) -> Int? {
+        guard let id = downloadTrack(file, handle: handle) else {
+            // Remember the unselected path even if mpv publishes its id late.
+            native.update { $0.downloadSubtitle = MPVDownloadSubtitle(load: load, file: file,
+                                                                        track: -1, permits: { false }) }
+            return nil
+        }
+        let record = MPVDownloadSubtitle(load: load, file: file, track: id, permits: permits)
+        native.update { $0.downloadSubtitle = record }
+        guard permits() else { removeDownloadTrack(record, handle: handle); return nil }
+        setString(MPVProperty.sid, String(id), handle: handle)
+        guard permits(), getInt(MPVProperty.sid, handle: handle) == id else {
+            removeDownloadTrack(record, handle: handle)
+            return nil
+        }
+        setString(MPVProperty.subVisibility, "yes", handle: handle)
+        return id
+    }
+
+    // Called under the native load transaction, on the same queue as sub-add.
+    private nonisolated func removeDownloadTrack(_ record: MPVDownloadSubtitle, handle: OpaquePointer) {
+        guard let track = downloadTrack(record.file, handle: handle),
+              record.track < 0 || record.track == track else { return }
+        if getInt(MPVProperty.sid, handle: handle) == track {
+            setString(MPVProperty.subVisibility, "no", handle: handle)
+        }
+        if getInt(MPVProperty.secondarySid, handle: handle) == track {
+            setString(MPVProperty.secondarySid, "no", handle: handle)
+        }
+        let arguments = ["sub-remove", String(track)]
+        var pointers: [UnsafePointer<CChar>?] = arguments.map { UnsafePointer(strdup($0)) } + [nil]
+        defer { for case let p? in pointers { free(UnsafeMutablePointer(mutating: p)) } }
+        _ = mpv_command(handle, &pointers)
+    }
+
+    func isDownloadSubtitle(track: Int, load: PlayerLoadToken) -> Bool {
+        guard let record = native.read({ $0.downloadSubtitle }) else { return false }
+        return record.load == load && record.track == track && record.permits()
+    }
+
+    func withdrawExpiredDownloadSubtitle(load: PlayerLoadToken) {
+        guard activeLoadToken == load, let context = nativeContext else { return }
+        if let record = native.read({ $0.downloadSubtitle }), record.load == load, !record.permits() {
+            if secondarySubtitleID == record.track { secondarySubtitleID = -1 }
+            mountedSubtitleTracks = mountedSubtitleTracks.filter { $0.value != record.track }
+        }
+        queue.async { [weak self, context] in
+            guard let self else { return }
+            context.withBorrow { handle in
+                self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
+                guard self.nativeContext === context, !context.isRetired,
+                      self.callbackLoadToken(requiresLoadedFile: true) == load,
+                      let record = self.native.read({ $0.downloadSubtitle }),
+                      record.load == load, !record.permits() else { return }
+                self.removeDownloadTrack(record, handle: handle)
+            }
+        }
+    }
+
     /// Manual property writes share the same native queue as final local fallback admission.
     /// A manual action retires the scalar choice immediately, and its queued write follows any
     /// already-admitted predecessor mount. The existing accepted-load lock fences same-context
@@ -5375,6 +5776,8 @@ final class MPVMetalViewController: PlatformViewController {
                 self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
                 guard self.nativeContext === context,
                       self.callbackLoadToken(requiresLoadedFile: false) == load else { return }
+                if name == MPVProperty.secondarySid, let id = Int(value),
+                   !self.permitsSubtitleTrack(id, load: load, handle: handle) { return }
                 self.setString(name, value, handle: handle)
             }
         }
@@ -5391,6 +5794,7 @@ final class MPVMetalViewController: PlatformViewController {
                 self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
                 guard self.nativeContext === context,
                       self.callbackLoadToken(requiresLoadedFile: false) == load else { return }
+                guard self.permitsSubtitleTrack(id, load: load, handle: handle) else { return }
                 if id >= 0, self.getInt(MPVProperty.sid, handle: handle) != id {
                     self.setString(MPVProperty.sid, String(id), handle: handle)
                 }
@@ -5851,8 +6255,8 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     private nonisolated func mountLocalExternalSubtitle(_ localFile: URL, title: String, lang: String,
-        handle: OpaquePointer) -> Bool {
-        var arguments = makeCArgs("sub-add", [localFile.path, "select", title, lang])
+        handle: OpaquePointer, select: Bool = true) -> Bool {
+        var arguments = makeCArgs("sub-add", [localFile.path, select ? "select" : "auto", title, lang])
             .map { $0.flatMap { UnsafePointer<CChar>(strdup($0)) } }
         defer {
             for case let pointer? in arguments { free(UnsafeMutablePointer(mutating: pointer)) }
@@ -5860,7 +6264,7 @@ final class MPVMetalViewController: PlatformViewController {
         let status = mpv_command(handle, &arguments)
         checkError(status)
         // `select` makes the added file the primary; draw it even if subtitles were hidden by an earlier Off.
-        if status >= 0 { setString(MPVProperty.subVisibility, "yes", handle: handle) }
+        if status >= 0, select { setString(MPVProperty.subVisibility, "yes", handle: handle) }
         return status >= 0
     }
 
@@ -5964,7 +6368,6 @@ final class MPVMetalViewController: PlatformViewController {
     private var automaticSubtitleTracks: [String: Int] = [:]
     /// Their mount receipts: a later attempt on the same bytes selects the track again instead of adding it.
     private var originalSubtitleMounts = SubtitleOriginalMounts<PlayerLoadToken, AutomaticSubtitleMountReceipt>()
-    private var preparedSubtitleMountRequest: UInt64 = 0
 
     var retainedSubtitleReference: PlayerSubtitleReferenceSnapshot? {
         subtitleReferenceRetention.snapshot(for: activeLoadToken)
@@ -5975,6 +6378,7 @@ final class MPVMetalViewController: PlatformViewController {
         subtitleTimingGate.reset()
         subtitleReferenceRetention.load(nil)
         mountedSubtitleTracks = [:]
+        native.update { $0.downloadSubtitle = nil }
         preparedSubtitleTrackIDs = []
         automaticSubtitleTracks = [:]
         originalSubtitleMounts.reset()
@@ -6035,8 +6439,9 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func mountPreparedLocalSubtitle(_ file: URL, mount: SubtitleMountID, title: String, lang: String,
+        sourcePermit: (@Sendable () -> Bool)?,
         completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64? {
-        guard file.isFileURL,
+        guard file.isFileURL, mount.base != .original || sourcePermit != nil, sourcePermit?() != false,
               let bytes = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, bytes > 0,
               let context = nativeContext, let load = activeLoadToken else { completion(nil); return nil }
         // A prepared file is a new subtitle choice: it supersedes an older external request now, exactly as a
@@ -6045,8 +6450,6 @@ final class MPVMetalViewController: PlatformViewController {
             state.externalSubtitleRequestGeneration &+= 1
             return state.externalSubtitleRequestGeneration
         }
-        preparedSubtitleMountRequest &+= 1
-        let request = preparedSubtitleMountRequest
         queue.async { [weak self, context] in
             guard let self else { Task { @MainActor in completion(nil) }; return }
             let result: (added: Bool, track: Int?) = context.withBorrow { handle -> (added: Bool, track: Int?) in
@@ -6055,9 +6458,22 @@ final class MPVMetalViewController: PlatformViewController {
                       self.externalSubtitleRequestGeneration == mountGeneration,
                       self.callbackLoadToken(requiresLoadedFile: true) == load,
                       context.reserveAutomaticSubtitleFile(bytes: bytes) else { return (false, nil) }
-                guard self.mountLocalExternalSubtitle(file, title: title, lang: lang, handle: handle) else {
+                let offline = mount.subtitleKey.hasPrefix("file:download:")
+                if offline {
+                    guard sourcePermit != nil, let count = self.diagnosticInt("track-list/count", handle: handle),
+                          (0..<4096).contains(count) else {
+                        context.releaseUninstalledAutomaticSubtitleFile(bytes: bytes)
+                        return (false, nil)
+                    }
+                }
+                guard sourcePermit?() != false, self.mountLocalExternalSubtitle(file, title: title, lang: lang,
+                                                                                 handle: handle, select: !offline) else {
                     context.releaseUninstalledAutomaticSubtitleFile(bytes: bytes)
                     return (false, nil)
+                }
+                if offline, let sourcePermit {
+                    let track = self.selectDownloadTrack(file, load: load, handle: handle, permits: sourcePermit)
+                    return (track != nil, track)
                 }
                 return (true, Self.selectedExternalSubtitle(handle, localFile: file).flatMap { Int(exactly: $0) })
             } ?? (false, nil)
@@ -6068,14 +6484,22 @@ final class MPVMetalViewController: PlatformViewController {
             if added { self.retireSubtitleAlignment() }
             let mounted = result.track
             Task { @MainActor [weak self] in
-                guard let self, let mounted, self.activeLoadToken == load else { completion(nil); return }
+                if mount.subtitleKey.hasPrefix("file:download:"), sourcePermit?() == false {
+                    self?.withdrawExpiredDownloadSubtitle(load: load)
+                }
+                guard let self, let mounted, self.activeLoadToken == load,
+                      self.externalSubtitleRequestGeneration == mountGeneration, sourcePermit?() != false else {
+                    completion(nil)
+                    return
+                }
                 self.mountedSubtitleTracks[mount] = mounted
                 // The original file is the subtitle's own row; only prepared corrections stay out of the list.
                 if mount.base != .original { self.preparedSubtitleTrackIDs.insert(mounted) }
                 completion(mounted)
             }
         }
-        return request
+        // Cancellation must target this queued operation, not an unrelated prepared-file counter.
+        return mountGeneration
     }
 
     func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool {
@@ -6173,15 +6597,81 @@ final class MPVMetalViewController: PlatformViewController {
     /// first frame or when nothing is open.
     var playbackPositionSeconds: Double { getDouble("time-pos") }
 
+    #if os(macOS)
+    // Explicitly chosen for the current load only. Never raise volume-max or
+    // restore a boost from preferences, a previous load or an output change.
+    private(set) var macVolumeBoost: Int?
+
+    var macVolumeLevels: [Int] {
+        guard !startMuted, let owner = activeLoadToken, callbackLoadToken(requiresLoadedFile: true) == owner,
+              getDouble("volume") == Double(macVolumeBoost ?? 100) else { return [] }
+        return MacVolumeHeadroom.levels(maximum: getDouble("options/volume-max"),
+            format: getString("audio-out-params/format"), spdif: getString("audio-spdif"),
+            volume: Double(macVolumeBoost ?? 100), audible: getString("mute") == "no" &&
+                getInt("audio-out-params/channel-count") > 0 && getInt("audio-out-params/samplerate") > 0)
+    }
+
+    func macVolumeChoices(playerVolume: Double, muted: Bool) -> [Int] {
+        let levels = playerVolume == 100 && !muted ? macVolumeLevels : []
+        guard !levels.isEmpty || macVolumeBoost != nil else { return [] }
+        return [100] + levels
+    }
+
+    @discardableResult
+    func setMacVolumeLevel(_ level: Int, owner: PlayerLoadToken) -> Bool {
+        guard let handle = mpv, activeLoadToken == owner, callbackLoadToken(requiresLoadedFile: true) == owner
+        else { return false }
+        if level == 100 { return resetMacVolumeBoost() }
+        guard macVolumeLevels.contains(level),
+              mpv_set_property_string(handle, "volume", String(level)) >= 0 else { return false }
+        macVolumeBoost = level
+        guard getDouble("volume") == Double(level), activeLoadToken == owner else {
+            resetMacVolumeBoost()
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    private func resetMacVolumeBoost() -> Bool {
+        guard macVolumeBoost != nil else { return true }
+        guard let handle = mpv else { macVolumeBoost = nil; return true }
+        guard let raw = getString("volume"), let current = Double(raw), current.isFinite, current >= 0 else {
+            // Keep revocation pending. An unreadable level may already be quieter.
+            setFlag("mute", true)
+            return false
+        }
+        if current <= 100 {
+            macVolumeBoost = nil
+            return true
+        }
+        guard mpv_set_property_string(handle, "volume", "100") >= 0,
+              getDouble("volume") == 100 else {
+            setFlag("mute", true)
+            return false
+        }
+        macVolumeBoost = nil
+        return true
+    }
+    #endif
+
     /// Live audio volume on mpv's 0...100 scale (`volume` property; 100 = source level). Clamped 0...100.
     /// Independent of `mute`, so the chrome can restore the level after an unmute.
     func setVolume(_ volume0to100: Double) {
+        #if os(macOS)
+        guard resetMacVolumeBoost() else { return }
+        #endif
         let v = max(0, min(100, volume0to100))
         setString("volume", String(format: "%.0f", v))
     }
 
     /// Mute / unmute the live audio output (mpv `mute`) without disturbing the `volume` level.
-    func setMuted(_ muted: Bool) { setFlag("mute", muted) }
+    func setMuted(_ muted: Bool) {
+        #if os(macOS)
+        guard resetMacVolumeBoost() else { return }
+        #endif
+        setFlag("mute", muted)
+    }
 
     /// Whether VideoToolbox hardware decoding is currently requested (the player's Decoder option).
     private(set) var hardwareDecoding = true
@@ -6287,6 +6777,9 @@ final class MPVMetalViewController: PlatformViewController {
     /// `channelPolicy` reads `AudioOutputMode.current`, so persisting first makes it reflect `mode`.
     /// Setting `audio-spdif` to "" (when leaving Passthrough) tells mpv to decode to PCM again.
     func setAudioOutputMode(_ mode: AudioOutputMode) {
+        #if os(macOS)
+        guard resetMacVolumeBoost() else { return }
+        #endif
         // Determine effective bitstream intent first, preserving tvOS's decoded-PCM safety fallback.
         #if os(tvOS)
         let spdif: String? = nil
@@ -6434,7 +6927,7 @@ final class MPVMetalViewController: PlatformViewController {
 
     /// Re-apply the current subtitle appearance to a running player (used after a settings change).
     func applySubtitleStyle() {
-        for (name, value) in SubtitleStyle.mpvOptions { setString(name, value) }
+        for (name, value) in SubtitleStyle.mpvOptions(for: SubtitleStyle.activeLook) { setString(name, value) }
     }
 
     func command(
@@ -6619,6 +7112,8 @@ final class MPVMetalViewController: PlatformViewController {
                 || !self.previewSeekStormHasFailed(owner: capturedToken) else { return }
             if let exhaustion = data as? SeekEOFRecoveryExhaustion,
                !self.seekEOFRecovery.acceptsExhaustion(exhaustion, owner: capturedToken) { return }
+            if let position = data as? PlayerTimePositionEvent, let evidence = position.mpvSeekSettlement,
+               !self.deliversKeptOpenPosition(position.seconds, evidence: evidence, owner: capturedToken) { return }
             var deliveredData: Any? = data
             if let position = data as? PlayerTimePositionEvent,
                let evidence = position.mpvSeekSettlement {
@@ -7202,6 +7697,7 @@ final class MPVMetalViewController: PlatformViewController {
                                                     callbackToken: loadToken,
                                                     activeToken: self.activeLoadToken
                                                   ) else { return }
+                                            self.observeBingePrefetchCache(owner: loadToken)
                                             #if canImport(UIKit)
                                             self.completeCacheFlushFlightRecovery(
                                                 owner: loadToken,
@@ -7256,6 +7752,16 @@ final class MPVMetalViewController: PlatformViewController {
                                 self.pausedStateChanged(paused)
                             }
                             #endif
+                        case "eof-reached":
+                            // Only an armed (kept-open) file turns this into its end of file; every other file
+                            // still ends through END_FILE. The pure dedupe reads the raw flag.
+                            guard property.format == MPV_FORMAT_FLAG,
+                                  let owner = self.callbackLoadToken(requiresLoadedFile: true) else { break }
+                            let flag = UnsafePointer<Int32>(OpaquePointer(property.data))?.pointee
+                            let evidence = self.seekSettlement.evidence(owner: owner, seeking: nil, eofReached: nil)
+                            DispatchQueue.main.async { [weak self] in
+                                self?.synthesizeKeptOpenEOF(owner: owner, flag: flag, seekEvidence: evidence)
+                            }
                         case MPVProperty.trackList, "vortx-owned-subtitle-state":
                             self.emit(propertyName, nil)
                         default: break
@@ -7330,6 +7836,11 @@ final class MPVMetalViewController: PlatformViewController {
                     if let data = event!.pointee.data {
                         let start = UnsafePointer<mpv_event_start_file>(OpaquePointer(data)).pointee
                         self.bindStartFile(entryID: start.playlist_entry_id)
+                        self.narrateStartFile(entryID: start.playlist_entry_id)
+                        let startedEntryID = start.playlist_entry_id
+                        DispatchQueue.main.async { [weak self] in
+                            self?.removeUnexpectedPrefetchAdvance(entryID: startedEntryID)
+                        }
                     }
                 case MPV_EVENT_FILE_LOADED:
                     self.markActiveFileLoaded()
@@ -7343,6 +7854,7 @@ final class MPVMetalViewController: PlatformViewController {
                         VXProbeState.shared.setPlayer(state: "playing", source: loadedHost, engine: "mpv")
                     }
                     VXProbe.event(self.probeChannel, "loaded \(loadedHost)")
+                    self.narrateOpenStats(loadToken: loadedToken, handle: handle)
                     self.probeEnhancementLayer(handle: handle)
                     #if os(tvOS)
                     DispatchQueue.main.async { [weak self] in
@@ -7378,6 +7890,14 @@ final class MPVMetalViewController: PlatformViewController {
                     if !self.startMuted, self.probeChannel.description != "trailer" {
                         self.pollNegotiatedAudio(loadToken: loadedToken, attemptsRemaining: 10)
                     }
+                #if os(macOS)
+                case MPV_EVENT_AUDIO_RECONFIG:
+                    guard let owner = self.callbackLoadToken(requiresLoadedFile: true) else { break }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.activeLoadToken == owner else { return }
+                        self.resetMacVolumeBoost()
+                    }
+                #endif
                 case MPV_EVENT_VIDEO_RECONFIG:
                     // The video output was (re)configured for the now-current file/params. This EVENT is
                     // not value-coalesced like the sig-peak property observer, so it fires reliably on
@@ -7446,7 +7966,8 @@ final class MPVMetalViewController: PlatformViewController {
                             }
                         } else if ef.reason == MPV_END_FILE_REASON_EOF {
                             DispatchQueue.main.async { [weak self] in
-                                guard let self, rawTerminalOwner == loadToken else { return }
+                                guard let self, rawTerminalOwner == loadToken,
+                                      self.claimEndOfFile(loadToken) else { return }
                                 self.handleEndFileEOF(loadToken: loadToken, seekEvidence: rawTerminalSeekEvidence)
                             }
                         }
@@ -7518,6 +8039,8 @@ final class MPVMetalViewController: PlatformViewController {
                 self.pollNegotiatedAudio(loadToken: loadToken, attemptsRemaining: attemptsRemaining - 1)
                 return
             }
+            // The handoff's audio point: the first poll that finds an open output (0.5 s granularity).
+            if ao != nil { BingeHandoff.recorder.mark(.audio, owner: loadToken) }
             let dec = "\(self.getString("audio-params/hr-channels") ?? self.getString("audio-params/channel-count") ?? "?")@\(self.getString("audio-params/samplerate") ?? "?")"
             let out = "\(self.getString("audio-out-params/hr-channels") ?? self.getString("audio-out-params/channel-count") ?? "?")@\(self.getString("audio-out-params/samplerate") ?? "?")"
             let aoName = ao ?? "?"
@@ -7538,4 +8061,52 @@ final class MPVMetalViewController: PlatformViewController {
         }
     }
 
+}
+
+// MARK: - The libmpv commands of the binge prefetch handoff
+
+/// The handoff's libmpv commands on one core handle. libmpv's client API is thread-safe; the handoff state that
+/// decides them stays on the controller's main actor.
+private final class MPVPrefetchCommands: MPVPrefetchCommandSink {
+    private let handle: OpaquePointer
+
+    init(handle: OpaquePointer) {
+        self.handle = handle
+    }
+
+    func setPrefetchOption(_ name: String, _ value: String) -> Bool {
+        mpv_set_property_string(handle, name, value) >= 0
+    }
+
+    /// `loadfile <url> append`. The entry only gives mpv something to prefetch; the app never plays it.
+    func appendPrefetchEntry(_ url: String) -> Int64? {
+        var node = mpv_node()
+        let status = Self.withCArgs(["loadfile", url, "append"]) { mpv_command_ret(handle, &$0, &node) }
+        guard status >= 0 else { return nil }
+        defer { mpv_free_node_contents(&node) }
+        return MPVMetalViewController.returnedPlaylistEntryID(from: node)
+    }
+
+    /// `playlist-remove` takes an index, so the entry is found by its id; an entry already gone is not an error.
+    func removePrefetchEntry(id: Int64) -> Bool {
+        var count = Int64()
+        guard mpv_get_property(handle, "playlist-count", MPV_FORMAT_INT64, &count) >= 0,
+              count > 0, count <= 1_024 else { return false }
+        for index in 0..<count {
+            var entryID = Int64()
+            guard mpv_get_property(handle, "playlist/\(index)/id", MPV_FORMAT_INT64, &entryID) >= 0,
+                  entryID == id else { continue }
+            return Self.withCArgs(["playlist-remove", String(index)]) { mpv_command(handle, &$0) } >= 0
+        }
+        return false
+    }
+
+    private static func withCArgs(_ words: [String], _ body: (inout [UnsafePointer<CChar>?]) -> Int32) -> Int32 {
+        var cargs: [UnsafePointer<CChar>?] = words.map { UnsafePointer(strdup($0)) }
+        cargs.append(nil)
+        defer {
+            for pointer in cargs { if let pointer { free(UnsafeMutablePointer(mutating: pointer)) } }
+        }
+        return body(&cargs)
+    }
 }

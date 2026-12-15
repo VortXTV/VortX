@@ -1,8 +1,8 @@
 import Foundation
 
-private var failures = 0
+@MainActor private var failures = 0
 
-private func check(_ name: String, _ condition: @autoclosure () -> Bool) {
+@MainActor private func check(_ name: String, _ condition: @autoclosure () -> Bool) {
     if condition() { print("PASS  \(name)") }
     else { failures += 1; print("FAIL  \(name)") }
 }
@@ -29,8 +29,34 @@ private func intent(_ direction: AppleManualEpisodeNavigationIntent.Direction = 
 }
 
 @main
-private enum ManualEpisodeNavigationPolicyTests {
+@MainActor private enum ManualEpisodeNavigationPolicyTests {
+    private static func verifyPlayerOrder() {
+        let order = AppleEpisodeNavigationOrder<AppleManualEpisodeNavigationCandidate>()
+        var sorts = 0, projections = 0
+        func snapshot(_ rows: [AppleManualEpisodeNavigationCandidate]) -> AppleEpisodeNavigationOrder<AppleManualEpisodeNavigationCandidate>.Snapshot {
+            order.snapshot(rows, sorted: { values in
+                sorts += 1
+                return values.sorted { ($0.episode ?? 0) < ($1.episode ?? 0) }
+            }, candidate: { projections += 1; return $0 })
+        }
+        let series = (1...5_000).reversed().map { (index: Int) in AppleManualEpisodeNavigationCandidate(id: "id-\(index)", season: 1, episode: index) }
+        for _ in 0..<120 {
+            let view = snapshot(series)
+            precondition(view.ids.first == "id-1" && view.navigation.last?.episode == 5_000)
+        }
+        check("120 repeated control reads perform one 5000-row sort and projection", sorts == 1 && projections == 5_000)
+        var changed = series
+        changed[0] = .init(id: "id-5000", season: 0, episode: 0)
+        check("same count and IDs with updated metadata invalidate the order", snapshot(changed).ordered.first?.season == 0)
+        check("changing owners back cannot return newer metadata", snapshot(series).ordered.first?.season == 1)
+        check("empty inventory drops previous content", snapshot([]).ids.isEmpty)
+        check("an identical series in a new player has no shared state", sorts == 4 &&
+              AppleEpisodeNavigationOrder<AppleManualEpisodeNavigationCandidate>()
+                  .snapshot([], sorted: { $0 }, candidate: { $0 }).ordered.isEmpty)
+    }
+
     static func main() {
+        verifyPlayerOrder()
         check("pending inventory queues an early next request",
               AppleManualEpisodeNavigationPolicy.decision(
                 intent: intent(), sessionID: "session", episodeGeneration: 4, sourceGeneration: 9,
@@ -130,8 +156,16 @@ private enum ManualEpisodeNavigationPolicyTests {
                 && player.contains("directResumeInventoryRefreshPending = false")
                 && player.contains("private func cancelDirectResumeInventoryRefresh()")
                 && player.contains("clearPendingManualEpisodeNavigation(reason: \"inventory refresh cancelled\")"))
-            check("\(name) controls depend on refresh state, not provisional inventory authority", player.contains("directResumeInventoryRefreshPending ||"))
         }
+        check("iOS enables both directions during an episode inventory refresh",
+              iOSPlayer.contains("isEpisodePlaybackContext && (directResumeInventoryRefreshPending || canPrevEpisode)") &&
+              iOSPlayer.contains("isEpisodePlaybackContext && (directResumeInventoryRefreshPending || canNextEpisode)"))
+        let availability = tvPlayer.components(separatedBy: "private var episodeControlAvailability:").dropFirst().first ?? ""
+        let tvBeforeInventory = availability.components(separatedBy: "let inventory = manualEpisodeNavigationInventory")
+        check("tvOS enables both directions before consulting the provisional inventory",
+              tvBeforeInventory.count > 1 &&
+              tvBeforeInventory[0].contains("guard isEpisodePlaybackContext else { return (false, false) }") &&
+              tvBeforeInventory[0].contains("if directResumeInventoryRefreshPending { return (true, true) }"))
 
         if failures > 0 { exit(1) }
         print("ALL PASS")

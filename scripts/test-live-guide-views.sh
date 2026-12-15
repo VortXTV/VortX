@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Type checks the real TV guide model, grid and screens per platform SDK (tvOS 18, iOS 16, macOS 14) against
-# signature stubs. No app build, device or network.
+# Type checks the real TV guide model, grid, Live TV memory and controls, and screens per platform SDK (tvOS 18,
+# iOS 16, macOS 14) against signature stubs. No app build, device or network.
 cd "$(dirname "$0")/.."
 mkdir -p app/build
 dir=$(mktemp -d app/build/live-guide-views.XXXXXX)
@@ -13,18 +13,132 @@ trap 'rm -rf "$dir"' EXIT
   printf '%s\n' 'enum VortxNativeHostPreferences {'
   sed -n '/^    static let forYouPrefix = /,/^    }$/p' app/SourcesShared/VortxNativeHostPreferences.swift
   printf '%s\n' '}'
+  # ForYouViewStubs.swift names these For You and curation types; the guide never uses them, so empty
+  # shapes are enough here (scripts/test-for-you-views.sh compiles the real ones).
+  printf '%s\n' 'struct ForYouInterests {}' 'struct SmartCollection {}' 'struct CurationNativeEdit {}' 'struct VortxNativeHostFieldEdit {}'
+  # NetworkShareViewStubs shares the player launch type. The guide has no share store.
+  printf '%s\n' 'struct NetworkShareCaptions {}'
 } > "$dir/support.swift"
 shared=(
   "$dir/support.swift" app/Tests/ForYouViewStubs.swift app/Tests/NetworkShareViewStubs.swift app/Tests/LiveGuideViewStubs.swift
+  app/Tests/LiveViewStubs.swift app/SourcesShared/ValueChangeObservation.swift
   app/SourcesShared/LiveGuide.swift app/SourcesShared/LiveGuideGrid.swift
+  app/SourcesShared/LiveTVPreferences.swift app/SourcesShared/LiveTVControls.swift
 )
 check() {
   local sdk=$1 target=$2
   shift 2
   xcrun --sdk "$sdk" swiftc -typecheck -swift-version 5 -target "$target" "$@"
-  printf 'type-checked: %s\n' "$target"
+  local lite=""
+  [[ " $* " == *" VORTX_NO_EMBEDDED_SERVER "* ]] && lite=" (Lite, VORTX_NO_EMBEDDED_SERVER)"
+  printf 'type-checked: %s%s\n' "$target" "$lite"
 }
-check appletvsimulator arm64-apple-tvos18.0-simulator "${shared[@]}" app/SourcesTV/TVLiveGuideView.swift
-check iphonesimulator arm64-apple-ios16.0-simulator "${shared[@]}" app/SourcesiOS/iOSLiveGuideView.swift
-check macosx arm64-apple-macos14.0 "${shared[@]}" app/SourcesiOS/iOSLiveGuideView.swift
-echo "TV guide views: type-checked on tvOS, iOS and macOS"
+check appletvsimulator arm64-apple-tvos18.0-simulator "${shared[@]}" app/SourcesTV/TVLiveGuideView.swift app/SourcesTV/LiveView.swift
+# VortXTVLite compiles the same screens without the embedded server.
+check appletvsimulator arm64-apple-tvos18.0-simulator -D VORTX_NO_EMBEDDED_SERVER "${shared[@]}" \
+  app/SourcesTV/TVLiveGuideView.swift app/SourcesTV/LiveView.swift
+check iphonesimulator arm64-apple-ios16.0-simulator "${shared[@]}" app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift
+check macosx arm64-apple-macos14.0 "${shared[@]}" app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift
+echo "TV guide and Live TV views: type-checked on tvOS (and Lite), iOS and macOS"
+# The screens' wiring the type check cannot see.
+node - <<'NODE'
+const fs = require('node:fs');
+const read = (file) => fs.readFileSync(file, 'utf8');
+const failures = [];
+const check = (condition, message) => { if (!condition) failures.push(message); };
+function slice(text, start, end) {
+  const a = text.indexOf(start);
+  const b = a < 0 ? -1 : text.indexOf(end, a + start.length);
+  if (a < 0 || b < 0) { failures.push(`missing marker: ${start.trim()}`); return ''; }
+  return text.slice(a, b);
+}
+
+// A reminder's Watch finds the channel first: a channel that is not listed right now gets no Watch, and the
+// reminder is used up only once its channel opens.
+const banner = slice(read('app/SourcesShared/LiveTVControls.swift'), 'struct LiveReminderBanner: View {', '\n}\n');
+check(banner.includes('let canWatch: (String) -> Bool'), 'the banner is told which channels can open');
+check(banner.includes('if canWatch(reminder.channelKey) {'), 'Watch shows only for a channel that is listed right now');
+check(!/dismissReminder\(reminder\)\s*onWatch\(reminder\)/.test(banner), 'Watch never forgets the reminder before its channel opens');
+for (const file of ['app/SourcesTV/LiveView.swift', 'app/SourcesTV/TVLiveGuideView.swift',
+                    'app/SourcesiOS/iOSLiveView.swift', 'app/SourcesiOS/iOSLiveGuideView.swift']) {
+  const text = read(file);
+  check(text.includes('LiveReminderBanner(canWatch:'), `${file} tells the banner which channels can open`);
+  const watch = slice(text, 'private func watch(_ reminder: LiveReminder) {', '\n    }\n');
+  check(watch.includes('.watchReminder(reminder'), `${file} opens the channel before the reminder is used up`);
+}
+
+// The Previous chip on Apple TV pushes a value that stays put. Opening the previous channel files it in the
+// recents, which makes the other channel the previous one; a link whose page is built from the previous channel
+// would then swap the page it pushed for the channel the viewer just left.
+const tv = read('app/SourcesTV/LiveView.swift');
+const previous = slice(slice(tv, '    private var chips: some View {', '\n    }\n'), 'if let key = live.previousKey', '.accessibilityLabel(');
+check(!previous.includes('NavigationLink'), 'the Previous chip is not a link built from the previous channel');
+check(previous.includes('Button { open(previous) }'), 'the Previous chip opens its channel through the one value route');
+check(tv.includes('.navigationDestination(item: $opened)'), 'the value route pushes the channel it was given');
+
+// These checks bind the tested guide rules to real player actions, without launching a stream.
+const phonePlayer = read('app/Sources/PlayerScreen.swift');
+const tvPlayer = read('app/SourcesTV/TVPlayerView.swift');
+check(phonePlayer.indexOf('private func liveChannelButton(') < phonePlayer.indexOf('private var touchHeader: PlayerTouchHeader'),
+      'the shared live channel button must be declared outside the touch-only header');
+for (const [name, player] of [['Apple TV', tvPlayer], ['iPhone, iPad and Mac', phonePlayer]]) {
+  const step = slice(player, 'private func openLiveChannel(', '\n    }');
+  check(step.includes('stillOwnsCurrentContext(core: core)') && step.includes('!ProfileStore.shared.needsPicker'),
+        name + ' rechecks playback ownership and profile access');
+  check(step.includes('leavePlayback()') && step.includes('navigation.open('),
+        name + ' uses real player teardown and the existing channel page');
+}
+check(phonePlayer.includes('previous: isLive ? liveChannelButton(') &&
+      phonePlayer.includes('next: isLive ? liveChannelButton(') &&
+      phonePlayer.includes('if isLive { liveChannelButton('), 'both touch and Mac transports expose channel controls');
+check(tvPlayer.includes('navigation.steps.previous') && tvPlayer.includes('navigation.steps.next') &&
+      read('app/SourcesTV/RootTabView.swift').includes('liveNavigation: req.liveNavigation'),
+      'TV settings expose the neighbours of the launched channel only');
+for (const file of ['app/SourcesiOS/iOSDetailView.swift', 'app/SourcesTV/DetailView.swift']) {
+  check(read(file).includes('liveChannelPage?.navigation('), file + ' passes the Live page route on explicit playback');
+}
+for (const file of ['app/SourcesiOS/iOSLiveView.swift', 'app/SourcesTV/LiveView.swift', 'app/SourcesTV/TVLiveGuideView.swift']) {
+  check(read(file).includes('LiveChannelPage('), file + ' keeps the selected station on its own navigation stack');
+}
+
+const grid = read('app/SourcesShared/LiveGuideGrid.swift');
+const controls = read('app/SourcesShared/LiveTVControls.swift');
+const navigation = slice(grid, 'struct LiveChannelNavigation {', '\n}\n');
+check(grid.includes('let registry = core.nativeRegistryBinding') && grid.includes('let owner = PlaybackMutationTarget.capture(core: core)') &&
+      navigation.includes('core.nativeRegistryBinding == registry') && navigation.includes('owner.stillOwnsCurrentContext(core: core)'),
+      'the native lineup, account and selected viewer must match the launch');
+check(/steps\.permits\([\s\S]*?isCurrent else \{ return false \}\s+leave\(\)\s+guard isCurrent else \{ return false \}\s+live\.recordOpened/.test(navigation),
+      'station selection checks the same live authority before and after player teardown');
+check(grid.includes('ForEach(shown, id: \\.key)') && grid.includes('.id(channel)') && grid.includes('model.schedules[channel]') &&
+      read('app/SourcesShared/LiveGuide.swift').includes('schedules: [LiveGuideChannel: Schedule]'),
+      'channels sharing an id have distinct rows and provider schedules');
+const preview = slice(grid, 'private func programmeDetails(', '\n    }');
+check(preview.includes('LiveGuidePolicy.nowAndNext') && !preview.includes('onOpen(') && !preview.includes('.request('),
+      'the preview uses the loaded station schedule without opening the stream');
+check(controls.includes('Button(action: onPreview)') && controls.includes('Text("Programme details")'),
+      'programme details are reachable by menu and accessibility action');
+
+const catalogue = JSON.parse(read('app/Resources/Localizable.xcstrings')).strings;
+function localised(source, label) {
+  const values = Array.from(source.matchAll(/String\(localized: "([^"\n]+)"\)/g),
+    match => match[1].replace(/\\\([^)]*\)/g, '%@'));
+  check(values.includes(label), 'translate the full label for ' + label);
+  check(catalogue[label]?.localizations?.en?.stringUnit?.value === label, 'English source for ' + label);
+}
+for (const direction of ['Previous', 'Next']) {
+  localised(phonePlayer, direction + ' channel, %@, choose source');
+  localised(tvPlayer, direction + ' channel');
+}
+localised(tvPlayer, 'Live TV · Choose source');
+for (const source of [phonePlayer, tvPlayer]) {
+  localised(source, 'The channel list has changed. Open Live TV to choose a channel.');
+}
+localised(preview, 'Now %@');
+localised(preview, 'Next at %@  %@');
+
+if (failures.length) {
+  for (const failure of failures) console.error('FAIL ' + failure);
+  process.exit(1);
+}
+console.log('Live TV screen wiring: checked');
+NODE

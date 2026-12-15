@@ -56,7 +56,7 @@ class ForYouRowsModelTest {
 
         val firstScifi = rows.interest[0].items[0].id
         val firstDrama = rows.collections[0].items[0].id
-        model.refresh("A", interests, listOf(pinned, libraryOnly), setOf(firstScifi), setOf(firstDrama), true)
+        model.refresh("A", interests, listOf(pinned, libraryOnly), setOf(firstScifi), setOf(MediaType.MOVIE to firstDrama), true)
         advanceUntilIdle()
         assertEquals(fetched, calls.size)
         assertFalse(rows.interest[0].items.any { it.id == firstScifi })
@@ -80,6 +80,58 @@ class ForYouRowsModelTest {
         advanceUntilIdle()
         assertEquals(afterEmpty + 2, calls.size)
         assertEquals(2, rows.interest.size)
+    }
+
+    @Test fun `changing only the local watched rule reuses raw titles but changing the viewer retires them`() = runTest {
+        val model = model(this)
+        val pinned = SmartCollection.make("Pinned", SmartCollectionRules(), home = true)
+        val hidden = pinned.copy(rules = pinned.rules.copy(hideWatched = true))
+        model.refresh("A", null, listOf(pinned), emptySet(), emptySet(), true)
+        advanceUntilIdle()
+        val first = rows.collections.single().items
+        model.refresh("A", null, listOf(hidden), emptySet(), emptySet(), true)
+        advanceUntilIdle()
+        assertEquals(1, calls.size)
+        assertEquals(first, rows.collections.single().items)
+        model.refresh("B", null, listOf(hidden), emptySet(), emptySet(), true)
+        assertTrue(rows.collections.isEmpty())
+        advanceUntilIdle()
+        assertEquals(2, calls.size)
+        assertFalse(rows.collections.single().items == first)
+    }
+
+    @Test fun `owner handoff retires cached rows without republishing the retiring Home board`() = runTest {
+        val model = model(this)
+        val pinned = SmartCollection.make("Pinned", SmartCollectionRules(), true)
+        model.refresh("A", null, listOf(pinned), emptySet(), emptySet(), true)
+        advanceUntilIdle()
+        val prior = rows
+        model.clear(notify = false)
+        assertEquals(prior, rows)
+        model.refresh("A", null, listOf(pinned), emptySet(), emptySet(), true)
+        advanceUntilIdle()
+        assertEquals(2, calls.size)
+        assertFalse(rows == prior)
+    }
+
+    @Test fun `hidden pins wait for type-specific history while visible pins stay available`() = runTest {
+        val movie = MetaItem("shared", MediaType.MOVIE, "Film")
+        val series = MetaItem("shared", MediaType.SERIES, "Show")
+        var requests = 0
+        val model = ForYouRowsModel(this, ruleTitles = { _, _ -> requests++; listOf(movie, series) }, onRows = { rows = it })
+        val hidden = SmartCollection.make("Hide watched", SmartCollectionRules(hideWatched = true), true)
+        val visible = SmartCollection.make("All", SmartCollectionRules(), true)
+        model.refresh("A", null, listOf(hidden, visible), emptySet(), null, true)
+        advanceUntilIdle()
+        assertEquals(listOf(visible), rows.collections.map { it.collection })
+        model.updateWatched(setOf(MediaType.MOVIE to movie.id))
+        assertEquals(listOf(series), rows.collections.first().items)
+        assertEquals(listOf(movie, series), rows.collections.last().items)
+        model.updateWatched(null)
+        assertEquals(listOf(visible), rows.collections.map { it.collection })
+        model.updateWatched(emptySet())
+        assertEquals(listOf(movie, series), rows.collections.first().items)
+        assertEquals(2, requests)
     }
 
     @Test fun `collections retry only empty or failed raw rows and retain successful rows`() = runTest(StandardTestDispatcher()) {
@@ -112,7 +164,7 @@ class ForYouRowsModelTest {
             assertEquals("No automatic retry, even when the row is empty", 3, fetched)
             assertEquals(listOf(first.id, last.id), published.collections.map { it.collection.id })
 
-            model.refresh("A", null, collections, emptySet(), setOf(firstTitle.id), true)
+            model.refresh("A", null, collections, emptySet(), setOf(firstTitle.type to firstTitle.id), true)
             advanceUntilIdle()
             assertEquals("Only the missing raw row retries", 4, fetched)
             assertEquals(listOf(retry.id, last.id), published.collections.map { it.collection.id })

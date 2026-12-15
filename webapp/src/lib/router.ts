@@ -2,12 +2,29 @@
 // "URL as state" guidance: filters/search/active title all live in the hash, so a refresh or a shared
 // link restores the same view. Hash routing keeps Cloudflare Pages config trivial (no SPA rewrite
 // needed for navigation, only the index fallback for deep links - see public/_redirects).
+//
+// A VortX link's web form, https://vortx.tv/watch/<type>/<id>?s=&e=&t=&play=1, opens the same title page: the
+// path is moved into the hash on start (adoptWatchPath) and read by the shared link parser (vortxLink.ts). It
+// opens the page with its episode and time, and never starts playback by itself.
+
+import { parseWatchPath, watchPathFor } from "./vortxLink";
 
 export type Route =
   | { name: "home" }
   | { name: "discover"; type: string }
   | { name: "search"; query: string }
-  | { name: "detail"; type: string; id: string }
+  | {
+      name: "detail";
+      type: string;
+      id: string;
+      /** From a VortX link only; present together, on a series. */
+      season?: number;
+      episode?: number;
+      /** From a VortX link only: seconds into the title or the episode. */
+      startSeconds?: number;
+      /** From a VortX link only: the page opens with Play ready; playback still waits for a press. */
+      play?: boolean;
+    }
   | { name: "addons" }
   | { name: "library" }
   | { name: "live" }
@@ -42,6 +59,8 @@ function parseHash(rawHash: string): Route {
       if (type && id) return { name: "detail", type, id };
       return { name: "home" };
     }
+    case "watch":
+      return watchRoute(`/${hash}`);
     case "addons":
       return { name: "addons" };
     case "library":
@@ -59,6 +78,51 @@ function parseHash(rawHash: string): Route {
   }
 }
 
+/** The title page a VortX watch link names, with only the fields the link carries, or Home when it is refused. */
+function watchRoute(pathAndQuery: string): Route {
+  const link = parseWatchPath(pathAndQuery);
+  if (!link) return { name: "home" };
+  const route: Route = { name: "detail", type: link.type, id: link.id };
+  if (link.season !== null && link.episode !== null) {
+    route.season = link.season;
+    route.episode = link.episode;
+  }
+  if (link.startSeconds !== null) route.startSeconds = link.startSeconds;
+  if (link.play) route.play = true;
+  return route;
+}
+
+/** The watch path for a title route that carries a link's episode, time or play request; null for a plain title. */
+function watchHash(route: Extract<Route, { name: "detail" }>): string | null {
+  if (route.season === undefined && route.episode === undefined && route.startSeconds === undefined && !route.play) {
+    return null;
+  }
+  if (route.type !== "movie" && route.type !== "series") return null;
+  const path = watchPathFor({
+    type: route.type,
+    id: route.id,
+    season: route.season ?? null,
+    episode: route.episode ?? null,
+    startSeconds: route.startSeconds ?? null,
+    play: route.play === true,
+  });
+  return path === null ? null : `#${path}`;
+}
+
+/**
+ * Move a vortx.tv watch path (served by the Pages fallback) into the hash route before the first render, so a
+ * shared web link opens the title page. A hash route already given wins. Returns whether the address changed.
+ */
+export function adoptWatchPath(
+  where: Pick<Location, "pathname" | "search" | "hash">,
+  history: Pick<History, "replaceState">,
+): boolean {
+  if (!where.pathname.startsWith("/watch/")) return false;
+  if (where.hash && where.hash !== "#" && where.hash !== "#/") return false;
+  history.replaceState(null, "", `/#${where.pathname}${where.search}`);
+  return true;
+}
+
 /** Build a hash for a route (used by anchors + programmatic navigation). */
 export function hashFor(route: Route): string {
   switch (route.name) {
@@ -69,7 +133,7 @@ export function hashFor(route: Route): string {
     case "search":
       return `#/search/${encodeURIComponent(route.query)}`;
     case "detail":
-      return `#/detail/${encodeURIComponent(route.type)}/${encodeURIComponent(route.id)}`;
+      return watchHash(route) ?? `#/detail/${encodeURIComponent(route.type)}/${encodeURIComponent(route.id)}`;
     case "addons":
       return "#/addons";
     case "library":
@@ -82,6 +146,19 @@ export function hashFor(route: Route): string {
       return "#/login";
     case "approve":
       return "#/approve";
+  }
+}
+
+/**
+ * Put `route` in the address in place of the current one: no new history entry and no route change, so the page
+ * keeps what it shows while a refresh or a later redraw reads the new address. The title page uses it to drop a
+ * link's time once Play has used it. A browser that refuses the change leaves the address as it was.
+ */
+export function replaceRoute(route: Route): void {
+  try {
+    history.replaceState(null, "", hashFor(route));
+  } catch {
+    // The page works the same; only a refresh would offer the link's time again.
   }
 }
 

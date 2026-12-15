@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_ass_override">Use my style for ASS/SSA subtitles</string>
+    <string name="player_ass_restore">Restore authored ASS/SSA styling</string>
+    <string name="player_ass_detail">This video only. Applies your caption style to styled dialogue and signs. Some effects and positions may change.</string>
+    <string name="player_gain_boost">Boost quiet audio</string>
+    <string name="player_gain_restore">Turn off audio boost</string>
+    <string name="player_gain_detail">Up to 3 dB on quiet sounds with peak limiting. Resets when the video or output changes. Device volume stays the same.</string>
+</resources>

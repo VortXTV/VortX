@@ -20,6 +20,7 @@ import sys
 d = sys.argv[1]
 open(d + "/Test Movie (2024).mkv", "wb").write(bytes(((i * 31 + 7) ^ (i >> 8)) & 255 for i in range(5_000_000)))
 open(d + "/Season 1/S01E01.mp4", "wb").write(bytes((i * 13) & 255 for i in range(100_000)))
+open(d + "/Test Movie (2024).en.srt", "wb").write(b"1\n00:00:01,000 --> 00:00:02,000\nHi\n")
 open(d + "/notes.txt", "w").write("not a video")
 open(d + "/.hidden.mkv", "wb").write(b"x" * 10)
 PY

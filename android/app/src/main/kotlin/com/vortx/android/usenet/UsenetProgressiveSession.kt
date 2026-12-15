@@ -52,7 +52,7 @@ internal class UsenetProgressiveSession(
         }
 
     /** Must happen before the first committed byte, before a URL can be registered or served. */
-    fun admitTotal(authoritativeBytes: Long) = synchronized(monitor) {
+    fun admitTotal(authoritativeBytes: Long): Boolean = synchronized(monitor) {
         if (authoritativeBytes <= 0) return false
         val existing = totalBytes
         if (existing != null) return existing == authoritativeBytes
@@ -119,13 +119,13 @@ internal class UsenetProgressiveSession(
                 var remaining = readable
                 while (remaining > 0) {
                     val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                    if (count < 0) throw IOException("Usenet cache truncated")
+                    if (count <= 0) throw IOException("Usenet cache truncated")
                     output.write(buffer, 0, count)
                     remaining -= count
-                    position += count
                 }
                 output.flush()
             }
+            position += readable
         }
     }
 

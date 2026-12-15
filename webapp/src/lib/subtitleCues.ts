@@ -180,7 +180,7 @@ const ENTITY_TEXT: Readonly<Record<string, string>> = {
 /** SRT and WebVTT cue text as plain text: tags (<i>, <font>, <v Bob>, <c.x>, timestamps) and ASS-style
  *  override blocks ({\an8}) removed, then the common entities decoded in one pass, so "&lt;b&gt;" stays
  *  the literal text "<b>". Blank lines are dropped. */
-function plainCueText(lines: string[]): string {
+export function plainCueText(lines: string[]): string {
   return lines
     .map((line) => withoutMarkupTags(line).replace(OVERRIDE_BLOCK, "").replace(ENTITY, (_, name: string) => ENTITY_TEXT[name]).trim())
     .filter((line) => line.length > 0)

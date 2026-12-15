@@ -70,9 +70,14 @@ const deferred = () => {
   const promise = new Promise((done) => { resolve = done; });
   return { promise, resolve };
 };
-const waitFor = async (ready, what) => {
-  for (let turn = 0; turn < 500 && !ready(); turn++) await new Promise((done) => setImmediate(done));
-  assert.ok(ready(), what);
+// Track keys use asynchronous Web Crypto. Wait for the pipeline's first menu refresh while the
+// slower request stays gated, and capture exactly which track was attached at that refresh.
+const waitForReadyTrack = async (video, refreshed, label) => {
+  const timeout = setTimeout(() => refreshed.resolve(null), 5_000);
+  const labels = await refreshed.promise;
+  clearTimeout(timeout);
+  assert.deepEqual(labels, [label], "the first subtitle menu refresh contains only the ready file");
+  assert.ok(video.children.length === 1, "the ready file attaches while the slow one is still loading");
 };
 const vttOf = (element) => resolveObjectURL(element.src).text();
 
@@ -88,18 +93,21 @@ test("each add-on file attaches as soon as it is ready, in list order, so a slow
   routes.set("https://subs.test/fast-fr.srt", ok(srt("Bonjour")));
   const video = new FakeVideo();
   let changes = 0;
+  const refreshed = deferred();
   const done = addSubtitleTracks(video, [
     { id: "en", lang: "en", url: "https://subs.test/slow-en.srt" },
     { id: "fr", lang: "fr", url: "https://subs.test/fast-fr.srt" },
-  ], () => true, () => true, () => { changes += 1; });
+  ], () => true, () => true, () => { changes += 1; refreshed.resolve(video.labels); });
 
-  await waitFor(() => video.children.length === 1, "the ready file attaches while the slow one is still loading");
-  assert.deepEqual(video.labels, ["FR"]);
-  assert.deepEqual(video.modes, ["showing"], "the preferred language shows without waiting for the slow file");
-  assert.equal(changes, 1, "the subtitle menu refreshes for the track that attached");
-
-  gate.resolve();
-  await done;
+  try {
+    await waitForReadyTrack(video, refreshed, "FR");
+    assert.deepEqual(video.labels, ["FR"]);
+    assert.deepEqual(video.modes, ["showing"], "the preferred language shows without waiting for the slow file");
+    assert.equal(changes, 1, "the subtitle menu refreshes for the track that attached");
+  } finally {
+    gate.resolve();
+    await done;
+  }
   assert.deepEqual(video.labels, ["EN", "FR"], "list order is kept whatever order the files arrive in");
   assert.deepEqual(video.modes, ["disabled", "showing"]);
   assert.equal(changes, 2);
@@ -110,16 +118,19 @@ test("without a preferred-language file the first listed file shows only once ev
   routes.set("https://subs.test/slow-de.srt", async () => { await gate.promise; return new Response(srt("Hallo")); });
   routes.set("https://subs.test/fast-es.srt", ok(srt("Hola")));
   const video = new FakeVideo();
+  const refreshed = deferred();
   const done = addSubtitleTracks(video, [
     { id: "de", lang: "de", url: "https://subs.test/slow-de.srt" },
     { id: "es", lang: "es", url: "https://subs.test/fast-es.srt" },
-  ]);
+  ], undefined, undefined, () => refreshed.resolve(video.labels));
 
-  await waitFor(() => video.children.length === 1, "the ready file attaches while the slow one is still loading");
-  assert.deepEqual(video.modes, ["disabled"], "no fallback is chosen while an earlier listed file may still arrive");
-
-  gate.resolve();
-  await done;
+  try {
+    await waitForReadyTrack(video, refreshed, "ES");
+    assert.deepEqual(video.modes, ["disabled"], "no fallback is chosen while an earlier listed file may still arrive");
+  } finally {
+    gate.resolve();
+    await done;
+  }
   assert.deepEqual(video.labels, ["DE", "ES"]);
   assert.deepEqual(video.modes, ["showing", "disabled"], "the first listed file is the fallback, as before");
 });
@@ -211,6 +222,20 @@ test("a fetched file over 8 MiB is refused before it is read in full or parsed",
   assert.equal(declared.counter.pulls, 0, "a declared size over the bound is refused without reading the body");
   assert.ok(streamed.counter.pulls <= 10, `reading stops at the bound (read ${streamed.counter.pulls} chunks)`);
   assert.equal(streamed.counter.cancelled, true, "the rest of an oversized body is cancelled");
+});
+
+test("a failed listing leaves the other provider's matches with a trusted origin number", async () => {
+  const sources = ["missing", "available"].map(id => ({ transportUrl: "https://" + id + ".test/manifest.json",
+    manifest: { id, name: "Do not display", version: "1", resources: ["subtitles"], types: ["movie"] } }));
+  const start = fetched.length;
+  routes.set("https://missing.test/subtitles/movie/tt2.json", () => new Response("", { status: 503 }));
+  routes.set("https://available.test/subtitles/movie/tt2.json", () => Response.json({ subtitles: [
+    { id: "good", lang: "fr", url: "https://subs.test/good.srt", sourceNumber: 1, label: "spoofed" },
+  ] }));
+  assert.deepEqual(await addon.fetchSubtitles(sources, "movie", "tt2"), [
+    { id: "good", lang: "fr", url: "https://subs.test/good.srt", label: "FR", sourceNumber: 2 },
+  ]);
+  assert.equal(fetched.length - start, 2, "only the two existing listing requests");
 });
 
 test("the add-on listing keeps three files per language and twelve in total, labelled by language and number", async () => {

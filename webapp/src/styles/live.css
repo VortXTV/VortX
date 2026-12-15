@@ -1,0 +1,318 @@
+/* Live TV: channel tiles with a favourite star, the TV guide grid, the typed channel number and the reminder
+   banner. Tokens only (app.css :root), motion on transform / opacity / shadow only. */
+
+.live-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.live-bar,
+.live-guide-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+/* Channel tiles: square art fitted on a surface, as on Apple TV, so logos with odd shapes read cleanly. */
+.live-card {
+  position: relative;
+}
+.live-art {
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+  padding: 14%;
+  background: var(--surface);
+}
+.live-fav,
+.live-fav-mini,
+.live-remind {
+  display: inline-grid;
+  place-items: center;
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+  color: var(--muted);
+  transition: transform var(--dur-state) var(--ease-spring), opacity var(--dur-state) var(--ease);
+}
+.live-fav {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 32px;
+  height: 32px;
+  background: rgba(0, 0, 0, 0.6);
+  opacity: 0;
+}
+.live-card:hover .live-fav,
+.live-fav:focus-visible,
+.live-fav.on {
+  opacity: 1;
+}
+@media (hover: none) {
+  .live-fav { opacity: 1; }
+}
+.live-fav.on,
+.live-fav-mini.on,
+.live-remind.on {
+  color: var(--accent-bright);
+}
+.live-fav:active,
+.live-fav-mini:active,
+.live-remind:active {
+  transform: scale(0.92);
+}
+.live-fav:focus-visible,
+.live-fav-mini:focus-visible,
+.live-remind:focus-visible,
+.live-cell a:focus-visible {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: 2px;
+}
+
+/* ---- The guide ---- */
+
+.live-guide {
+  --live-chan-width: clamp(150px, 22vw, 240px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+.live-hint {
+  margin-left: auto;
+}
+.live-grid {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+.live-ruler {
+  display: flex;
+  font-size: 0.8rem;
+  color: var(--muted-2);
+}
+.live-ruler-pad {
+  flex: 0 0 var(--live-chan-width);
+}
+.live-ruler-track {
+  position: relative;
+  flex: 1;
+  height: 1.2rem;
+}
+.live-ruler-track span {
+  position: absolute;
+  top: 0;
+  white-space: nowrap;
+}
+.live-rows {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+.live-row {
+  display: flex;
+  min-height: 64px;
+}
+.live-chan {
+  flex: 0 0 var(--live-chan-width);
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  padding-right: var(--space-xs);
+  min-width: 0;
+}
+.live-num {
+  min-width: 2.2em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-2);
+  font-size: 0.85rem;
+}
+.live-logo {
+  width: 36px;
+  height: 36px;
+  object-fit: contain;
+  border-radius: 8px;
+  background: var(--surface);
+  flex: 0 0 auto;
+}
+.live-chan-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.9rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.live-fav-mini {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  background: transparent;
+}
+.live-track {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+.live-cell {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  display: flex;
+  align-items: stretch;
+  padding: 0 2px;
+}
+.live-cell a,
+.live-cell-wide {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  text-decoration: none;
+  transition: background var(--dur-state) var(--ease);
+}
+.live-cell-wide {
+  position: absolute;
+  inset: 0 2px;
+}
+.live-cell a:hover,
+.live-cell-wide:hover {
+  background: var(--surface-2);
+}
+.live-cell.on-air a {
+  background: var(--surface-2);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.live-cell-title,
+.live-cell-time {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.live-cell-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+.live-cell-title .ico {
+  color: var(--accent-bright);
+  flex: 0 0 auto;
+}
+.live-cell-time {
+  font-size: 0.78rem;
+  color: var(--muted-2);
+}
+.live-remind {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  width: 26px;
+  height: 26px;
+  background: var(--surface-3);
+  opacity: 0;
+}
+.live-cell:hover .live-remind,
+.live-cell:focus-within .live-remind,
+.live-remind.on {
+  opacity: 1;
+}
+@media (hover: none) {
+  .live-remind { opacity: 1; }
+}
+.live-now-wrap {
+  position: absolute;
+  inset: 0 0 0 var(--live-chan-width);
+  pointer-events: none;
+}
+.live-now {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--accent);
+  box-shadow: var(--glow-accent);
+}
+
+/* ---- Typed channel number ---- */
+
+.live-number {
+  position: fixed;
+  top: calc(var(--space-lg) + 48px);
+  right: var(--space-page);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--elev-focus);
+  pointer-events: none;
+}
+.live-number[hidden] {
+  display: none;
+}
+.live-number-digits {
+  font-size: 2.4rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.live-number-caption {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+/* ---- Reminder banner ---- */
+
+.live-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--elev-rest), inset 3px 0 0 var(--accent);
+}
+.live-banner-icon {
+  color: var(--accent-bright);
+  font-size: 1.3rem;
+}
+.live-banner-text {
+  flex: 1;
+  min-width: 12rem;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.live-banner-text strong {
+  color: var(--accent-bright);
+  font-size: 0.85rem;
+}
+.live-banner-title {
+  font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .live-guide { --live-chan-width: 120px; }
+  .live-logo { display: none; }
+  .live-hint { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-fav, .live-fav-mini, .live-remind, .live-cell a { transition: none; }
+}

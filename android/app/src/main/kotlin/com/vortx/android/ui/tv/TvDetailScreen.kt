@@ -35,6 +35,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -70,7 +73,18 @@ import com.vortx.android.ui.randompick.RandomEpisodePickControls
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.launchDetailShare
 import com.vortx.android.ui.screens.resolvedDetailPlayback
+import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_TV_LIMIT
+import com.vortx.android.ui.components.TitleLanguageChipRow
 import com.vortx.android.ui.components.TraktManualCheckInAction
+import com.vortx.android.ui.components.TraktRatingAction
+import com.vortx.android.ui.components.rememberTorrentLabels
+import com.vortx.android.ui.components.rememberPlayedTracks
+import com.vortx.android.ui.components.rememberSourcePicker
+import com.vortx.android.ui.components.rememberTitleLanguageChips
+import com.vortx.android.ui.components.TorBoxWaitAnnouncer
+import com.vortx.android.ui.components.rememberTorBoxWaitRows
+import com.vortx.android.debrid.TorBoxUsenetWaitBoard
+import com.vortx.android.debrid.TorBoxWaitAction
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.DetailViewModel
@@ -89,11 +103,18 @@ internal enum class TvDetailFocusTarget {
     SECONDARY_ACTION,
 }
 
-/** One initial request, plus one Watch retry if the loading-state request could not land. */
-internal class TvDetailInitialFocus {
+/**
+ * One initial request, plus one Watch retry if the loading-state request could not land. A page a VortX link opened
+ * ([preferWatch]) wants Watch: the loading-state request only stands in until Watch is ready, and Watch then takes
+ * focus unless the viewer has pressed a key in the meantime, so focus never moves away from where they put it.
+ */
+internal class TvDetailInitialFocus(private val preferWatch: Boolean = false) {
     private var settled = false
     private var secondaryAttempted = false
     private var watchAttempted = false
+    private var lastTarget: TvDetailFocusTarget? = null
+    private var standingIn = false
+    private var viewerActed = false
 
     fun next(watchEnabled: Boolean): TvDetailFocusTarget? = when {
         settled -> null
@@ -106,10 +127,21 @@ internal class TvDetailInitialFocus {
             TvDetailFocusTarget.SECONDARY_ACTION
         }
         else -> null
-    }
+    }.also { lastTarget = it ?: lastTarget }
 
     fun record(requestSucceeded: Boolean) {
-        if (requestSucceeded) settled = true
+        if (!requestSucceeded) return
+        if (preferWatch && lastTarget == TvDetailFocusTarget.SECONDARY_ACTION && !viewerActed) {
+            standingIn = true
+            return
+        }
+        settled = true
+    }
+
+    /** The viewer pressed a key on this page: whatever holds focus now is theirs. */
+    fun viewerActed() {
+        viewerActed = true
+        if (standingIn) settled = true
     }
 }
 
@@ -139,12 +171,16 @@ fun TvDetailScreen(
     autoWatch: Boolean = false,
     onAutoWatchConsumed: () -> Boolean = { true },
     autoWatchAdmission: () -> Boolean = { true },
+    autoWatchUserPlay: (() -> Boolean)? = null,
     onAutoWatchCancelled: () -> Boolean = { true },
     onQueueInteraction: () -> Boolean = onAutoWatchCancelled,
     queueCount: Int = 0,
     queueAvailable: Boolean = false,
     onQueueAdd: (MetaDetail, Episode?, Boolean) -> Unit = { _, _, _ -> },
     onShowQueue: (() -> Unit)? = null,
+    /** A VortX link opened this page: Watch takes focus once it is ready, unless the viewer has moved. */
+    focusWatchWhenReady: Boolean = false,
+    partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
 ) {
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
@@ -175,6 +211,7 @@ fun TvDetailScreen(
     val playDownloaded: (DownloadRecord) -> Unit = { record ->
         val onReady = onPlayDownloaded
         if (onReady != null && beginDetailInteraction()) {
+            partyRoom?.markManual(record.videoId)
             viewModel.abandonPlaybackRoute()
             val preference = launchEnginePreference
             val episodeTitle = downloadDetail?.videos?.firstOrNull {
@@ -192,7 +229,10 @@ fun TvDetailScreen(
         action()
     }
     val beginManualPlayback: (() -> Unit) -> Unit = { action ->
-        if (onAutoWatchCancelled()) beginPlayback(action)
+        if (onAutoWatchCancelled()) {
+            partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
+            beginPlayback(action)
+        }
     }
     val beginUnqueuedPlayback: (() -> Unit) -> Unit = { action ->
         if (onQueueInteraction()) beginPlayback(action)
@@ -200,12 +240,24 @@ fun TvDetailScreen(
     val beginPlaybackWithEngine: (PlayerEngineRouter.Override, () -> Unit) -> Unit = { engine, action ->
         downloadLaunch?.cancel()
         if (onAutoWatchCancelled()) {
+            partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
             pendingLaunchEnginePreference = engine
             action()
         }
     }
 
     BackHandler { onBack() }
+
+    // TorBox usenet waits: each one shows under its source row while this page is on screen. Leaving the page
+    // (Back, the player, another title) stops waiting; TorBox keeps the job.
+    val torBoxStatuses by remember(viewModel) { viewModel.torBoxWaitStatuses() }
+        .collectAsStateWithLifecycle(emptyMap())
+    DisposableEffect(viewModel) {
+        viewModel.showTorBoxWaits()
+        onDispose { viewModel.leaveTorBoxWaits() }
+    }
+    val torBoxStarting by viewModel.torBoxWaitStarting.collectAsStateWithLifecycle()
+    TorBoxWaitAnnouncer(torBoxStatuses, torBoxStarting)
 
     // A resolved source -> hand the Playable to the shell (which shows the player) and reset the ViewModel's
     // playback latch, mirroring the phone DetailScreen exactly.
@@ -229,7 +281,7 @@ fun TvDetailScreen(
     LaunchedEffect(autoWatch, metaState, streamsState, resolving) {
         if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
         if (!onAutoWatchConsumed()) return@LaunchedEffect
-        beginPlayback { viewModel.playBestWhen(autoWatchAdmission) }
+        beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
     }
 
     val colors = VortXTheme.colors
@@ -257,10 +309,13 @@ fun TvDetailScreen(
             // instead of retrying its failed metadata request.
             is UiState.Error -> TvError(meta.message, onRetry = viewModel::retryMeta)
             is UiState.Success -> TvDetailContent(
+                partyRoom = partyRoom,
                 viewModel = viewModel,
                 detail = meta.data,
+                torBoxStatuses = torBoxStatuses,
                 streamsState = streamsState,
                 playback = playback,
+                playbackPending = autoWatch || playback is Playback.Ready,
                 watchlisted = watchlisted,
                 launchPlayerChoices = launchPlayerChoices,
                 launchEnginePreference = launchEnginePreference,
@@ -278,6 +333,7 @@ fun TvDetailScreen(
                 queueAvailable = queueAvailable,
                 onQueueAdd = onQueueAdd,
                 onShowQueue = onShowQueue,
+                focusWatchWhenReady = focusWatchWhenReady,
             )
         }
     }
@@ -285,10 +341,13 @@ fun TvDetailScreen(
 
 @Composable
 private fun TvDetailContent(
+    partyRoom: com.vortx.android.party.WatchPartyRoom?,
     viewModel: DetailViewModel,
     detail: MetaDetail,
+    torBoxStatuses: Map<String, TorBoxUsenetWaitBoard.Status>,
     streamsState: UiState<List<com.vortx.android.model.StreamGroup>>,
     playback: Playback,
+    playbackPending: Boolean,
     watchlisted: Boolean,
     launchPlayerChoices: List<PlayerLaunchChoice>,
     launchEnginePreference: PlayerEngineRouter.Override,
@@ -306,16 +365,24 @@ private fun TvDetailContent(
     queueAvailable: Boolean,
     onQueueAdd: (MetaDetail, Episode?, Boolean) -> Unit,
     onShowQueue: (() -> Unit)?,
+    focusWatchWhenReady: Boolean,
 ) {
     val context = LocalContext.current
     val colors = VortXTheme.colors
     // The release memory the source list was ranked with; the source rows read their release label from it.
     val releaseMemory by viewModel.releaseMemory.collectAsStateWithLifecycle()
+    // Each TorBox wait shows under its source row (the page above shows, stops and announces them).
+    val torBoxWaits = rememberTorBoxWaitRows(torBoxStatuses) { key, action ->
+        if (action == TorBoxWaitAction.STOP_WAITING) viewModel.stopTorBoxWait(key) else viewModel.dismissTorBoxWait(key)
+    }
     val playFocus = remember { FocusRequester() }
     val secondaryFocus = remember { FocusRequester() }
     val sourcesFocus = remember { FocusRequester() }
-    val initialFocus = remember(detail.id) { TvDetailInitialFocus() }
-    val hasSources = (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
+    val seriesAction = if (detail.type == MediaType.SERIES && !detail.hasEpisodeChoices && detail.videos.isNotEmpty()) {
+        TvSeriesWatchAction(viewModel, detail, onManualAction)
+    } else null
+    val initialFocus = remember(detail.id) { TvDetailInitialFocus(preferWatch = focusWatchWhenReady) }
+    val hasSources = !detail.hasEpisodeChoices && (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
     val watchEnabled = hasSources && playback !is Playback.Resolving
     val hasTrailer = detail.trailerYouTubeId != null
     val trailerModifier = if (hasTrailer) Modifier.focusRequester(secondaryFocus) else Modifier
@@ -326,12 +393,21 @@ private fun TvDetailContent(
     // episode below retargets the hero Watch/Resume + the source list, exactly as the phone screen does.
     val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
     val selectedEpisodeId by viewModel.selectedEpisodeId.collectAsStateWithLifecycle()
+    val pickerState = rememberSourcePicker(viewModel, detail, selectedEpisodeId, streamsState)
     val randomEpisodePick by viewModel.randomEpisodePickState.collectAsStateWithLifecycle()
     val episodeBrowseAnchor by viewModel.episodeBrowseAnchor.collectAsStateWithLifecycle()
     var focusRestoreEpisodeId by remember(detail.id) { mutableStateOf<String?>(null) }
     var focusRestoreRevision by remember(detail.id) { mutableStateOf(0) }
     LaunchedEffect(episodeBrowseAnchor) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
+        if (anchor.showSources) {
+            if (selectedEpisodeId == anchor.videoId) {
+                initialFocus.viewerActed()
+                initialFocus.record(runCatching { sourcesFocus.requestFocus() }.getOrDefault(false))
+            }
+            viewModel.consumeEpisodeBrowseAnchor(anchor.revision)
+            return@LaunchedEffect
+        }
         focusRestoreEpisodeId = anchor.videoId
         focusRestoreRevision++
         viewModel.consumeEpisodeBrowseAnchor(anchor.revision)
@@ -369,7 +445,10 @@ private fun TvDetailContent(
     val sourceSort by viewModel.sourceSort.collectAsStateWithLifecycle()
     val sourceAudioLanguageHint by viewModel.sourceAudioLanguageHint.collectAsStateWithLifecycle()
     val cacheDisplayRevision by com.vortx.android.debrid.DebridKeys.credentialRevision.collectAsStateWithLifecycle()
+    val playedTracks = rememberPlayedTracks(viewModel, streamsState)
+    val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision, playedTracks)
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
+    com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
 
     // View-local Person overlay + TMDB cast enrichment, mirroring the phone [DetailScreen] (held in the view,
     // not the shared ViewModel -- the credits fetch is view-local on iOS/tvOS too). Credits come from VortX's
@@ -421,6 +500,15 @@ private fun TvDetailContent(
             movieCollection = CollectionClient.collection(detail.id, isSeries = false)
         }
     }
+    // Title language chips ("Also available in"), Apple TV's row: worked out before the person overlay can take
+    // the page so opening a cast member does not throw the row away.
+    val titleLanguageChips = rememberTitleLanguageChips(
+        playedTracks = playedTracks,
+        titleId = detail.id,
+        isSeries = detail.type == MediaType.SERIES,
+        groups = (streamsState as? UiState.Success)?.data,
+        limit = TITLE_LANGUAGE_CHIPS_TV_LIMIT,
+    )
 
     val scrollState = rememberScrollState()
 
@@ -439,7 +527,7 @@ private fun TvDetailContent(
         onDispose { viewModel.clearRandomEpisodePick() }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().onPreviewKeyEvent { if (it.type == KeyEventType.KeyDown) initialFocus.viewerActed(); false }) {
         val bandHeight = maxHeight
         Column(modifier = Modifier.fillMaxSize().verticalScroll(scrollState)) {
             // The cinematic hero band fills the first screen; episodes + cast scroll up from beneath it.
@@ -550,6 +638,14 @@ private fun TvDetailContent(
                     }
                 }
 
+                com.vortx.android.party.WatchPartyDetailActions(
+                    partyRoom, viewModel, detail, selectedEpisodeId, beginUnqueuedPlayback,
+                    choose = { if (onManualAction()) runCatching { sourcesFocus.requestFocus() } },
+                    showEntry = false,
+                )
+                viewModel.bestSource()?.let(torrentLabel)?.let { route ->
+                    Text(route, style = VortXTheme.type.label)
+                }
                 // Keep the primary Watch CTA in its own fixed row. Secondary actions can outgrow the
                 // standard 52% TV pane, so they live in a focus-aware LazyRow that D-pad scrolls instead
                 // of clipping the trailing Save/Watchlist actions off-screen.
@@ -559,6 +655,7 @@ private fun TvDetailContent(
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                 ) {
+                    if (partyRoom != null) item(key = "watch-party") { TvWatchPartyAction(partyRoom) }
                     item {
                         TraktManualCheckInAction(
                             detail = detail,
@@ -568,12 +665,19 @@ private fun TvDetailContent(
                         )
                     }
                     item {
+                        TraktRatingAction(detail = detail, resolving = playback is Playback.Resolving, tv = true)
+                    }
+                    item {
                         TvFilterChip(
                             label = if (detail.libraryItem?.savedToLibrary == true) "Saved" else "Save",
                             selected = detail.libraryItem?.savedToLibrary == true,
                             onClick = viewModel::toggleLibrary,
                             modifier = saveModifier,
                         )
+                    }
+                    if (seriesAction != null) item {
+                        TvFilterChip(label = androidx.compose.ui.res.stringResource(com.vortx.android.R.string.tv_series_watch),
+                            selected = false, onClick = seriesAction)
                     }
                     item {
                         TvDetailPlayerChoiceChip(
@@ -583,7 +687,7 @@ private fun TvDetailContent(
                         )
                     }
                     if (onShowQueue != null) {
-                        if (detail.type == MediaType.MOVIE || detail.type == MediaType.SERIES) {
+                        if (!detail.hasEpisodeChoices && (detail.type == MediaType.MOVIE || detail.type == MediaType.SERIES)) {
                             item {
                                 TvFilterChip(
                                     label = "Add to queue",
@@ -671,12 +775,18 @@ private fun TvDetailContent(
                     )
                 }
                 TvSourceList(
-                    streamsState = streamsState,
+                    streamsState = pickerState,
+                    onFilterServerCopies = onManualAction,
+                    torrentLabel = torrentLabel,
+                    libraryModel = viewModel,
+                    onLibraryCheck = onManualAction,
                     releases = releaseMemory,
                     quickFilterScope = viewModel to selectedEpisodeId,
+                    animeAccess = viewModel.animeReleaseAccess(streamsState, selectedEpisodeId),
                     currentCacheRevision = maxOf(cacheDisplayRevision, com.vortx.android.debrid.DebridKeys.credentialRevision.value),
                     best = viewModel.bestSource(),
                     resolving = playback is Playback.Resolving,
+                    playbackPending = playbackPending,
                     failure = (playback as? Playback.Failed)?.message,
                     downloadNotice = downloadNotice,
                     sort = sourceSort,
@@ -692,6 +802,7 @@ private fun TvDetailContent(
                     onDownload = viewModel::download,
                     onPin = viewModel::pinSource,
                     onUnpin = viewModel::unpinSource,
+                    torBoxWaits = torBoxWaits,
                 )
             }
         }
@@ -716,6 +827,14 @@ private fun TvDetailContent(
                     modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.xs),
                 )
             }
+
+            // Title language chips ("Also available in"), with the other title facts beneath the hero band. Display
+            // only: the row adds no D-pad stop, and TalkBack reads it as one line.
+            TitleLanguageChipRow(
+                chips = titleLanguageChips,
+                tv = true,
+                modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),
+            )
 
             // A series gains a focusable season picker + episode rail beneath the hero. Choosing an episode
             // selects it (loading its sources up top) and scrolls back to the hero where Watch/Resume now
@@ -750,6 +869,24 @@ private fun TvDetailContent(
                             label = "Play Downloaded · ${record.displayTitle}",
                             enabled = true,
                             onClick = { playDownloaded(record) },
+                        )
+                    }
+                }
+            }
+            val supplemental = detail.supplementalEpisodes
+            if (supplemental.isNotEmpty()) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = TvDimens.edge),
+                    horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                ) {
+                    items(supplemental, key = { it.id }) { episode ->
+                        TvFilterChip(
+                            label = "S${episode.season} · E${episode.episode} · Find sources",
+                            selected = selectedEpisodeId == episode.id,
+                            onClick = {
+                                if (onQueueInteraction() && viewModel.selectSupplementalEpisode(detail, episode))
+                                    runCatching { sourcesFocus.requestFocus() }
+                            },
                         )
                     }
                 }

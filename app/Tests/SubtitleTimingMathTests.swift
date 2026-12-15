@@ -147,7 +147,7 @@ private func nearly(_ actual: Double?, _ expected: Double) -> Bool {
 private let handledGroups: Set<String> = [
     "formatDelay", "lineAnchorHand", "earHand", "ratio", "retime", "srt", "observedCorrection",
     "mountLedger", "timingPage", "transitions", // replayed by SubtitleTimingStateTests (A2)
-    "lineTool", "earTool", "lineWindow", // replayed by SubtitleTimingToolsTests (A7)
+    "lineTool", "earTool", "lineWindow", "lineSearchKey", "lineSearch", // replayed by SubtitleTimingToolsTests (A7)
 ]
 private let laterGroups: Set<String> = []
 

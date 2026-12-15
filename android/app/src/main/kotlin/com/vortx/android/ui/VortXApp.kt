@@ -1,5 +1,7 @@
 package com.vortx.android.ui
 
+import com.vortx.android.iptv.LiveChannelVisit
+import com.vortx.android.ui.components.playerChannelSteps
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,6 +14,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,7 +41,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -45,6 +49,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,7 +67,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -75,6 +83,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.vortx.android.config.RemoteConfig
 import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.DurableWatchReclaimCoordinator
@@ -83,9 +92,13 @@ import com.vortx.android.data.PlaybackSessionLifecycle
 import com.vortx.android.data.PreviewAuthRepository
 import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.deeplink.VortXDeepLink
 import com.vortx.android.deeplink.VortXDeepLinkEvent
+import com.vortx.android.deeplink.admit
 import com.vortx.android.downloads.DownloadManager
+import com.vortx.android.downloads.DownloadedPolicyWitness
+import com.vortx.android.downloads.readyDownloadsAccess
 import com.vortx.android.downloads.WatchedDownloadReclaimRequest
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.library.LibraryAutoAdd
@@ -104,8 +117,10 @@ import com.vortx.android.downloads.DownloadedContinueWatchingResult
 import com.vortx.android.downloads.refreshDownloadedPlaybackAdmission
 import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.model.StreamSource
+import com.vortx.android.player.atSourceSwitchPosition
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
+import com.vortx.android.player.BingePrefetchConfig
 import com.vortx.android.player.NextEpisodePreloadPolicy
 import com.vortx.android.player.NextEpisodePreloadTaskOwner
 import com.vortx.android.player.MpvEngineFactory
@@ -125,11 +140,16 @@ import com.vortx.android.player.advancePlayerEpisodeHistory
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.BuildConfig
 import com.vortx.android.VortXApplication
+import com.vortx.android.party.WatchPartyRoom
+import com.vortx.android.party.WatchPartyToolbarIcon
+import com.vortx.android.party.rememberWatchPartyRoom
 import com.vortx.android.profile.ProfileSelectionHandoff
 import com.vortx.android.profile.ProfilePickerEntry
 import com.vortx.android.profile.profilePickerEntry
 import com.vortx.android.ui.profilepicker.PickerProfilesUnavailable
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
+import com.vortx.android.ui.components.LocalSavedPosters
+import com.vortx.android.ui.components.rememberSavedPosters
 import com.vortx.android.ui.profilepicker.rememberAdmittedPickerRoster
 import com.vortx.android.ui.profilepicker.ProfileSelectionSurface
 import com.vortx.android.ui.profilepicker.PickerFileRecoveryLanding
@@ -144,9 +164,11 @@ import com.vortx.android.ui.profilepicker.ProfilePickerToolsHost
 import com.vortx.android.ui.viewmodel.rememberPickerToolsModel
 import com.vortx.android.ui.profilepicker.ProfileSelectionOrigin
 import com.vortx.android.ui.profilepicker.ProfileSelectionPresentation
+import com.vortx.android.ui.randompick.QuickWatchRequest
 import com.vortx.android.ui.randompick.RandomTitlePlayRequest
 import com.vortx.android.sources.SourceSettingsRevision
 import com.vortx.android.update.UpdatePromptHost
+import com.vortx.android.ui.components.VortXMark
 import com.vortx.android.ui.components.Wordmark
 import com.vortx.android.ui.gallery.GalleryScreen
 import com.vortx.android.ui.prefs.AppearancePrefs
@@ -205,6 +227,7 @@ import com.vortx.android.sync.VortXSyncManager
 import com.vortx.android.sync.presentationKey
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.network.HomeWithPinnedFolders
 import com.vortx.android.ui.theme.vortxGlassPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
 import com.vortx.android.ui.theme.vortxGlassStrip
@@ -244,6 +267,8 @@ private data class DirectResumeTarget(
     val generation: Long,
     val local: DownloadedContinueWatchingRequest?,
     val localChecked: Boolean = false,
+    /** An Up next card's next episode, prepared on this device: Detail starts this exact source. */
+    val upNext: com.vortx.android.ui.viewmodel.PreparedEpisodePick? = null,
 )
 
 internal fun detailViewModelKey(
@@ -298,6 +323,13 @@ fun VortXApp(
         syncManager?.sessionUiState?.collectAsStateWithLifecycle()
             ?: remember { mutableStateOf<VortXSyncManager.SessionUiState?>(null) }
     )
+    // The next episodes this device prepared for Up next go when the account signs out.
+    val preparedPickPurge = remember(appContext) {
+        com.vortx.android.ui.viewmodel.PreparedEpisodePickSignOutPurge {
+            com.vortx.android.ui.viewmodel.PreparedEpisodePickStore(appContext).forgetAll()
+        }
+    }
+    LaunchedEffect(vortxSessionUi) { preparedPickPurge.observe(vortxSessionUi) }
     val profileStore = ProfileStore.sharedOrNull()
     val app = appContext as? VortXApplication
     val nativePickerHost = app != null && repo !is PreviewCatalogRepository
@@ -329,6 +361,7 @@ fun VortXApp(
     val deviceDensity = LocalDensity.current
 
     CompositionLocalProvider(
+        LocalSavedPosters provides rememberSavedPosters(repo, pickerRoster),
         LocalDensity provides Density(
             density = deviceDensity.density,
             fontScale = deviceDensity.fontScale * textScale.toFloat(),
@@ -390,6 +423,8 @@ fun VortXApp(
             }
         }
         var pendingDirectResumeTarget by remember { mutableStateOf<DirectResumeTarget?>(null) }
+        // The title page visit a VortX link opened, so that page takes the link's time. Any other route forgets it.
+        var linkRoute by remember { mutableStateOf<com.vortx.android.deeplink.VortXLinkRoute?>(null) }
         // A picker Play is not a Continue Watching resume. Its complete, session-only witness remains
         // live after consumption so the resolver's immutable admission callback can still reject it.
         var pendingRandomTitlePlayRequest by remember { mutableStateOf<RandomTitlePlayRequest?>(null) }
@@ -409,6 +444,7 @@ fun VortXApp(
             // Every ordinary Detail route revokes any previous one-shot direct-resume request. Direct
             // Continue Watching callers install their exact target immediately after opening it.
             pendingDirectResumeTarget = null
+            linkRoute = null
             pendingRandomTitlePlayRequest = null
             pendingQueueToken = null
             pendingQueueAccepted = false
@@ -428,14 +464,19 @@ fun VortXApp(
             true
         }
         var detailGeneration by remember { mutableStateOf(0L) }
+        var liveVisit by remember(activeProfile) { mutableStateOf<LiveChannelVisit?>(null) }
         var playing by remember { mutableStateOf<Playable?>(null) }
         val openDirectResume: (MetaItem) -> Unit = resume@{ item ->
             if (!openDetail(item)) return@resume
             detailGeneration += 1
             val local = DownloadedContinueWatchingRequest.capture(item, detailGeneration)
-            // Up Next and sparse episode cards stay in Detail; their prior source is not a resume target.
-            if (local == null && item.continueWatchingAdmission?.downloadedResumeOwner != null) return@resume
-            pendingDirectResumeTarget = DirectResumeTarget(item.type, item.id, detailGeneration, local)
+            // An Up next card starts the next episode only when this device prepared its source (as on iPhone).
+            val upNext = if (local == null) {
+                com.vortx.android.ui.viewmodel.PreparedUpNextStart.pickFor(appContext, item)
+            } else null
+            // Other Up Next and sparse episode cards stay in Detail; their prior source is not a resume target.
+            if (local == null && upNext == null && item.continueWatchingAdmission?.downloadedResumeOwner != null) return@resume
+            pendingDirectResumeTarget = DirectResumeTarget(item.type, item.id, detailGeneration, local, upNext = upNext)
         }
         // Session-only route chosen on Detail. It rides source retries and episode advances inside the same
         // player, but every non-detail launch below explicitly resets it to Automatic. No preference store is
@@ -475,7 +516,7 @@ fun VortXApp(
         // Nested under Add-ons: the community store browser and the Install-by-QR pairing sheet. Checked
         // BEFORE the showAddons overlay so they render on top, and cleared on Back to reveal Add-ons.
         var showAddonStore by rememberSaveable { mutableStateOf(false) }
-        var showAddonPairing by rememberSaveable { mutableStateOf(false) }
+        var addonPairingViewer by remember(repo) { mutableStateOf<Any?>(null) }
         var showIntegrations by remember { mutableStateOf(false) }
         var showMediaServers by remember { mutableStateOf(false) }
         var showDownloads by remember { mutableStateOf(false) }
@@ -486,10 +527,11 @@ fun VortXApp(
         var catalogBrowseTarget by remember { mutableStateOf<HomeCatalogTarget?>(null) }
         var catalogBrowseIsClientRail by remember { mutableStateOf(false) }
         var quickViewItem by remember { mutableStateOf<MetaItem?>(null) }
-        var quickWatchIdentity by remember { mutableStateOf<String?>(null) }
+        var quickWatchIdentity by remember { mutableStateOf<QuickWatchRequest?>(null) }
         // Nested under Downloads: the queue manager (reorder / concurrency / storage). Checked BEFORE the
         // showDownloads overlay so it renders on top, and cleared on Back to reveal Downloads underneath.
         var showDownloadQueue by remember { mutableStateOf(false) }
+        var readyDownloadsViewer by remember { mutableStateOf<DownloadedPolicyWitness?>(null) }
         var showPlayback by remember { mutableStateOf(false) }
         var showSources by remember { mutableStateOf(false) }
         var showUsenetServers by remember { mutableStateOf(false) }
@@ -531,11 +573,18 @@ fun VortXApp(
         var discoverReselect by remember { mutableStateOf(0) }
         var handledDeepLinkSequence by remember { mutableStateOf(Long.MIN_VALUE) }
         val latestDeepLinkEvent by rememberUpdatedState(deepLinkEvent)
+        // A link waits here for a Kids profile's own Continue Watching; the wait outlives the effect restarting.
+        val linkGate = remember { com.vortx.android.deeplink.VortXLinkGate() }
         val onItem: (MetaItem) -> Unit = {
             detailGeneration += 1
             openDetail(it)
         }
-        val onRandomLibraryPlay: (MetaItem) -> Unit = randomPlay@{ item ->
+        fun openLiveItem(vm: LiveViewModel, item: MetaItem) {
+            if (fileRecoveryPausedNow()) return
+            onItem(item)
+            liveVisit = vm.channelVisit(item, detailGeneration)
+        }
+        val onRandomLibraryPlay: (MetaItem, () -> Boolean) -> Unit = randomPlay@{ item, gesture ->
             if (fileRecoveryPausedNow()) return@randomPlay
             val store = profileStore ?: return@randomPlay
             val profile = store.active ?: return@randomPlay
@@ -548,7 +597,8 @@ fun VortXApp(
             quickWatchIdentity = null
             detailGeneration += 1
             openDetail(item)
-            val request = RandomTitlePlayRequest(item.type, item.id, owner, profile, detailGeneration)
+            val request = RandomTitlePlayRequest(item.type, item.id, owner, profile, detailGeneration,
+                randomPlay = true, providerGesture = gesture)
             pendingRandomTitlePlayRequest = request.takeIf {
                 it.isCurrent(
                     currentOwner = repo.continueWatchingOwner(),
@@ -662,11 +712,27 @@ fun VortXApp(
             return@VortXTheme
         }
 
+        val partyRoom = rememberWatchPartyRoom(syncManager, repo, television = false, detail, playing != null,
+            playingMeta, detailSourceEpoch) { item ->
+            if (openDetail(item)) detailGeneration++
+        }
+
         LaunchedEffect(deepLinkEvent, pickerRoster, fileRecoveryPausedNow) {
             val event = deepLinkEvent ?: return@LaunchedEffect
-            if (event.sequence <= handledDeepLinkSequence || latestDeepLinkEvent != event || fileRecoveryPausedNow()) return@LaunchedEffect
-            if (nativePickerHost && (pickerRoster == null || app?.isPickerRosterCurrent(syncManager, pickerRoster) != true ||
-                    pickerRoster.needsSelection)) return@LaunchedEffect
+            // The picker and any PIN come first, under the account roster that is current now.
+            fun linkMustWait() = event.sequence <= handledDeepLinkSequence || latestDeepLinkEvent != event || fileRecoveryPausedNow() ||
+                (nativePickerHost && (pickerRoster == null || app?.isPickerRosterCurrent(syncManager, pickerRoster) != true ||
+                    pickerRoster.needsSelection))
+            if (linkMustWait()) return@LaunchedEffect
+            // Then the Kids rule: a Kids profile opens only titles in its own Continue Watching.
+            val admission = linkGate.admit(event, profileStore, repo)
+            if (linkMustWait()) return@LaunchedEffect
+            if (admission == com.vortx.android.deeplink.VortXDeepLinks.Admission.DROP) {
+                handledDeepLinkSequence = event.sequence
+                onDeepLinkHandled(event)
+                return@LaunchedEffect
+            }
+            // The page opens on the link's episode with Play ready; nothing starts until the viewer presses Play.
             if (!openDetail(event.target.toMetaItem())) return@LaunchedEffect
             handledDeepLinkSequence = event.sequence
             playing = null
@@ -676,7 +742,7 @@ fun VortXApp(
             showVortxAccount = false
             showAddons = false
             showAddonStore = false
-            showAddonPairing = false
+            addonPairingViewer = null
             showIntegrations = false
             showMediaServers = false
             showDownloads = false
@@ -686,6 +752,7 @@ fun VortXApp(
             quickViewItem = null
             quickWatchIdentity = null
             showDownloadQueue = false
+            readyDownloadsViewer = null
             showPlayback = false
             showSources = false
             showUsenetServers = false
@@ -709,6 +776,7 @@ fun VortXApp(
             showTabBar = false
             showPlayLink = false
             detailGeneration += 1
+            linkRoute = com.vortx.android.deeplink.VortXLinkRoute(event.target, detailGeneration)
             onDeepLinkHandled(event)
         }
         LaunchedEffect(activeProfile, fileRecoveryPausedNow) {
@@ -813,16 +881,18 @@ fun VortXApp(
             if (store.needsPicker || profile.id != token.owner.profileId ||
                 !queueOwnerIsSelected(token.owner) || !queue.accepts(token) ||
                 visibleQueueState?.let { it.ready && it.owner == token.owner && it.revision == token.revision &&
-                    it.entries.any { entry -> entry == token.entry } } != true || repo.continueWatchingOwner() != token.owner
+                    it.order.epoch == token.orderEpoch && it.entries.any { entry -> entry == token.entry } } != true ||
+                repo.continueWatchingOwner() != token.owner
             ) return@queuePlay false
             if (fileRecoveryPausedNow()) return@queuePlay false
+            val gesture = if (automatic) null else captureProviderGesture()
             queueDeparture.retire()
             playing = null
             playingMeta = null
             detailGeneration += 1
             openDetail(token.entry.item)
             val request = RandomTitlePlayRequest(token.entry.item.type, token.entry.item.id,
-                token.owner, profile, detailGeneration)
+                token.owner, profile, detailGeneration, providerGesture = gesture)
             val admitted = request.isCurrent(repo.continueWatchingOwner(), store.active,
                 store.needsPicker, MediaType.entries.firstOrNull { it.id == savedDetailType },
                 savedDetailId, detailGeneration) && queue.accepts(token)
@@ -853,7 +923,12 @@ fun VortXApp(
                     }
                 },
                 onPlay = { entry -> queueOwner?.let { owner ->
-                    if (queueOwnerIsSelected(owner)) playbackQueue?.capture(owner, entry.id)?.let { openQueuePlay(it, false) }
+                    if (showPlaybackQueue && queueOwnerIsSelected(owner)) {
+                        playbackQueue?.captureVisible(visibleQueue, entry)?.let { openQueuePlay(it, false) }
+                    }
+                } },
+                onOrder = { action -> queueOwner?.let { owner ->
+                    if (showPlaybackQueue && queueOwnerIsSelected(owner)) playbackQueue?.toggleOrder(visibleQueue, action)
                 } },
                 onMove = { id, delta -> queueOwner?.let { if (queueOwnerIsSelected(it)) playbackQueue?.move(it, id, delta) } },
                 onRemove = { id -> queueOwner?.let { if (queueOwnerIsSelected(it)) playbackQueue?.remove(it, id) } },
@@ -976,6 +1051,12 @@ fun VortXApp(
                         queue = requireNotNull(playbackQueue),
                         owner = playlistOwner,
                         ownerIsCurrent = queueOwner == playlistOwner,
+                        onOpenQueue = {
+                            if (savedPlaylistOwner == playlistOwner && queueOwnerIsSelected(playlistOwner)) {
+                                savedPlaylistOwner = null
+                                showPlaybackQueue = true
+                            }
+                        },
                         onBack = { savedPlaylistOwner = null },
                     )
                 }
@@ -1146,6 +1227,9 @@ fun VortXApp(
             var retryingSource by remember(playable) { mutableStateOf(false) }
             var manualSourcePick by remember(playable) { mutableStateOf(false) }
             var retryResumePositionMs by remember(playable) { mutableStateOf(playable.startPositionMs) }
+            val mountedVm = remember(playable) { advanceVm }
+            fun ownsReplacement(): Boolean = playing === playable && mountedVm === advanceVm &&
+                repo.continueWatchingOwner() == historyOwnerToken && advanceVm?.isRouteAdmissionCurrent() == true
             // Engine playback session: load the Player so progress attributes to the right library item,
             // then end it (final tick + unload + watched-near-end) when the player closes. A TRAILER is not
             // the feature (it must not write a resume position, mark watched, or attribute progress to any
@@ -1173,8 +1257,12 @@ fun VortXApp(
                 }
             }
             Box {
+                val queueMount = remember(playable) { pendingQueueToken?.takeIf { pendingQueueAccepted && it.ownsMount(playable) } }
+                DisposableEffect(queueMount) { onDispose { queueMount?.retireMount() } }
                 PlayerScreen(
                     playable = playable,
+                    watchPartyRoom = partyRoom,
+                    partySource = { advanceVm?.partyAcceptedSource(it) },
                     onDownloadedNaturalEnd = downloadedEnd@{ ended, admission ->
                         fun isCurrent() = admission.isCurrent() && downloadHandoffCurrent()
                         if (ended !== playable || !isCurrent()) return@downloadedEnd false
@@ -1205,13 +1293,19 @@ fun VortXApp(
                     engineOverride = playingEngineOverride,
                     onResourcesReleased = onWatchedDownloadResourcesReleased,
                     queueCount = visibleQueueState?.entries?.size ?: 0,
+                    liveChannels = playerChannelSteps(
+                        liveVisit, detail, playable, historyOwnerToken, profileStore,
+                        onRoute = { detailGeneration == it && tab == Tab.LIVE && !hiddenTabs.hideLive && !fileRecoveryPausedNow() },
+                        ownsMount = { ownsReplacement() && !retryingSource && !manualSourcePick && upNext == null &&
+                            episodeHandoffRequest == null && !showPlaybackQueue },
+                        open = ::openLiveItem,
+                    ),
                     onShowQueue = queueOwner?.let { owner -> { if (queueOwnerIsSelected(owner)) showPlaybackQueue = true } },
                     onQueueNaturalEnd = {
                         val next = historyOwnerToken?.let { owner ->
-                            visibleQueueState?.takeIf { it.owner == owner && it.ready }?.entries?.firstOrNull()
-                                ?.let { playbackQueue?.capture(owner, it.id) }
+                            playbackQueue?.captureNext(visibleQueueState, owner, queueMount, historyIdentity.playable)
                         }
-                        if (playing !== playable || next == null || advanceVm == null || showForNext == null ||
+                        if (!ownsReplacement() || manualSourcePick || next == null || advanceVm == null || showForNext == null ||
                             playingMeta?.id != showForNext.id || playingMeta?.type != showForNext.type ||
                             retryingSource || episodeHandoffRequest != null ||
                             repo.continueWatchingOwner() != historyOwnerToken) {
@@ -1229,26 +1323,46 @@ fun VortXApp(
                     qualityOptions = playerQualityOptions,
                     episodeOptions = playerEpisodeOptions,
                     currentSource = advanceVm?.currentPlayerSource(),
-                    onSwitchSource = advanceVm?.let { vm ->
-                        { source ->
+                    automaticSwitches = { _ ->
+                        if (ownsReplacement() && !retryingSource && !manualSourcePick) {
+                            advanceVm?.admittedAutomaticSwitches().orEmpty()
+                        } else emptyList()
+                    },
+                    onEpisodeSources = { episodeId ->
+                        if (ownsReplacement() && !retryingSource && !manualSourcePick) {
+                            preloadTaskOwner.cancel()
+                            preloadPolicy.invalidate()
+                            pendingDirectResumeTarget = null
+                            pendingRandomTitlePlayRequest = null
+                            pendingQueueToken = null
+                            pendingQueueAccepted = false
+                            pendingQueueAutomatic = false
+                            quickWatchIdentity = null
+                            autoAdvanceStreak[0] = 0
+                            advanceVm?.showEpisodeSources(episodeId)
+                            playing = null
+                        }
+                    },
+                    onSwitchSource = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
+                        { source, playAdmission, automatic ->
                             // A new explicit source can teach a different release family. Retire warm
                             // scheduling before AND after resolution; the accepted VM commit also
                             // invalidates its published cache, while a failed pick leaves choice intact.
                             preloadTaskOwner.cancel()
                             preloadPolicy.invalidate()
-                            try { vm.resolveSourceSwitch(source) } finally {
+                            try { vm.resolveSourceSwitch(source, playAdmission, automatic) } finally {
                                 preloadTaskOwner.cancel()
                                 preloadPolicy.invalidate()
                             }
                         }
                     },
-                    onSwitchEpisode = advanceVm?.let { vm ->
-                        { episodeId ->
+                    onSwitchEpisode = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
+                        { episodeId, playAdmission, automatic ->
                             // A manual episode target makes the current warm irrelevant immediately.
                             // The accepted transition re-keys the owner; a failed resolver may later
                             // re-admit a fresh warm through the policy instead of keeping hidden I/O alive.
                             preloadTaskOwner.cancel()
-                            vm.resolveEpisodeSwitch(episodeId)
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic)
                         }
                     },
                     episodeHandoffRequest = episodeHandoffRequest,
@@ -1258,7 +1372,7 @@ fun VortXApp(
                     onAudioIntentChanged = { intent ->
                         preloadTaskOwner.cancel()
                         preloadPolicy.invalidate()
-                        advanceVm?.notePlaybackAudioIntent(intent.language)
+                        if (ownsReplacement()) advanceVm?.notePlaybackAudioIntent(intent)
                     },
                     onEpisodeSwitched = { replacement, acceptedRevision, automatic ->
                         autoAdvanceStreak[0] = if (automatic) autoAdvanceStreak[0] + 1 else 0
@@ -1272,24 +1386,49 @@ fun VortXApp(
                     // the next episode's source off the fence and report the outcome back to the policy. All
                     // policy access stays on this composition dispatcher (the tick and the launch both run on
                     // it), so the plain state machine is never touched concurrently.
+                    onBingeDimensions = { video, width, height ->
+                        if (ownsReplacement()) {
+                            advanceVm?.recordBingeDimensions(video, width, height)
+                        }
+                    },
                     onWarmNext = onWarmNext@{ pos, dur ->
-                        val vm = advanceVm ?: return@onWarmNext
-                        val next = vm.nextEpisode() ?: return@onWarmNext
+                        if (!ownsReplacement() || retryingSource || manualSourcePick) return@onWarmNext null
+                        val vm = advanceVm ?: return@onWarmNext null
+                        val next = vm.nextEpisode() ?: return@onWarmNext null
                         val target = NextEpisodePreloadPolicy.Target(
                             episodeId = next.id,
                             generation = historyIdentity.acceptedRevision,
                         )
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
-                        val attempt = preloadPolicy.evaluate(target, pos, dur, now) ?: return@onWarmNext
+                        // The warm the ready value got when it became ready: the only one it may get again.
+                        val retained = vm.preparedNextRetained(next.id)
+                        // The next episode's prefetch arm: the prepared value, read without claiming it, once it
+                        // stays settled for the rest of this file. A queue that would take this end never arms.
+                        val prefetch = BingePrefetchConfig.holdMs(pos, dur, RemoteConfig::isFeatureOn)
+                            ?.takeIf { visibleQueueState?.entries.isNullOrEmpty() &&
+                                preloadPolicy.isTransportSettled(target, retained) }
+                            ?.let { vm.preparedNextForPrefetch(next.id, it) }
+                        val attempt = preloadPolicy.evaluate(target, pos, dur, now,
+                            attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs(),
+                            retained = retained,
+                        ) ?: return@onWarmNext prefetch
                         preloadTaskOwner.launch(
                             target = target,
-                            prepare = { vm.warmNextEpisode(next.id) },
+                            prepare = {
+                                if (attempt.kind == NextEpisodePreloadPolicy.AttemptKind.REWARM) {
+                                    vm.rewarmPreparedNextEpisode(next.id)
+                                } else {
+                                    vm.warmNextEpisode(next.id)
+                                }
+                            },
                             onComplete = { ok ->
                                 preloadPolicy.complete(attempt, ok, android.os.SystemClock.elapsedRealtime())
                             },
                             timeoutMs = (attempt.deadlineMs - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L),
                         )
+                        // A warm attempt launched on this tick may still change the value: arm on a later tick.
+                        null
                     },
                     onBack = {
                         advanceVm?.abandonPlaybackRoute()
@@ -1302,9 +1441,9 @@ fun VortXApp(
                     // Natural end of the stream: offer the next episode when the open series has one,
                     // otherwise keep the old exit back to the detail page.
                     onEnded = {
-                        val next = advanceVm?.nextEpisode()
-                        if (next != null) upNext = next else {
-                            advanceVm?.abandonPlaybackRoute()
+                        val next = if (ownsReplacement() && !retryingSource && !manualSourcePick) mountedVm?.nextEpisode() else null
+                        if (next != null) upNext = next else if (playing === playable) {
+                            mountedVm?.abandonPlaybackRoute()
                             playing = null
                         }
                     },
@@ -1317,7 +1456,8 @@ fun VortXApp(
                     // detail ViewModel exists (a local download / ad-hoc play) or the kill switch
                     // [BadSourceAutoRetrySetting] is off.
                     onSourceFailed = if (advanceVm != null && BadSourceAutoRetrySetting.isEnabled(appContext)) {
-                        { positionMs ->
+                        failed@{ positionMs ->
+                            if (!ownsReplacement() || retryingSource || manualSourcePick) return@failed
                             retryResumePositionMs = positionMs
                             // SAME-SOURCE TIER FIRST (audit 05.1): a fresh mount of the same source heals
                             // link-shaped failures without a quality/continuity downgrade; hop only after.
@@ -1402,8 +1542,9 @@ fun VortXApp(
                     )
                 }
                 val nextEp = upNext
-                if (nextEp != null && advanceVm != null) {
+                if (nextEp != null && advanceVm != null && ownsReplacement() && !retryingSource && !manualSourcePick) {
                     fun requestNext(automatic: Boolean) {
+                        if (!ownsReplacement() || retryingSource || manualSourcePick || upNext !== nextEp) return
                         upNext = null
                         episodeHandoffRequest = PlayerEpisodeHandoffRequest(++episodeHandoffSequence, nextEp, automatic)
                     }
@@ -1421,6 +1562,14 @@ fun VortXApp(
                             playing = null
                         },
                     )
+                } else if (nextEp != null) {
+                    LaunchedEffect(nextEp, advanceVm) {
+                        if (playing === playable && upNext === nextEp && !ownsReplacement()) {
+                            upNext = null
+                            mountedVm?.abandonPlaybackRoute()
+                            playing = null
+                        }
+                    }
                 }
                 // The bad-source ladder's surfaces + their resolution collector. This is the only
                 // [Playback] observer while its overlay is up (the
@@ -1431,33 +1580,46 @@ fun VortXApp(
                 // the ladder (the failed pick was recorded by retryNextSource's ledger via
                 // lastPlayedSource), falling through to manual pick when the ladder is done; a
                 // failure of the viewer's own manual pick stays on the picker for another choice.
-                if ((retryingSource || manualSourcePick) && advanceVm != null) {
+                if ((retryingSource || manualSourcePick) && advanceVm != null && advanceVm === mountedVm) {
                     val retryPlayback by advanceVm.playback.collectAsStateWithLifecycle()
                     LaunchedEffect(retryPlayback) {
                         when (val pb = retryPlayback) {
                             is Playback.Ready -> {
                                 // An outgoing retry may already have sampled Ready when a queue action
                                 // retires the route; it still cannot remount over the newly chosen title.
-                                if (playing !== playable || !advanceVm.isRouteAdmissionCurrent()) {
+                                if (advanceVm.playback.value !== pb) return@LaunchedEffect
+                                if (!ownsReplacement() || !pb.isAdmitted()) {
+                                    advanceVm.clearPlayback()
+                                    retryingSource = false
+                                    manualSourcePick = false
                                     pb.playable.playbackLease?.close()
                                     return@LaunchedEffect
                                 }
+                                advanceVm.acceptPlayerMount(pb.playable)
                                 advanceVm.clearPlayback()
                                 // A pick made on the MANUAL fallback is the viewer's own, warned
                                 // choice: mark it userForcedSource so the player lets it play
                                 // instead of condemning it again (the never-poison gates stay on).
                                 playing = if (manualSourcePick) {
-                                    pb.playable.copy(userForcedSource = true)
+                                    pb.playable.atSourceSwitchPosition(retryResumePositionMs, playable).copy(userForcedSource = true)
                                 } else {
                                     pb.playable
                                 }
                             }
                             is Playback.Failed -> {
                                 advanceVm.clearPlayback()
-                                if (!manualSourcePick && !advanceVm.retryNextSource(retryResumePositionMs)) {
+                                if (!ownsReplacement()) {
+                                    retryingSource = false
+                                    manualSourcePick = false
+                                } else if (!manualSourcePick && !advanceVm.retryNextSource(retryResumePositionMs)) {
                                     retryingSource = false
                                     manualSourcePick = true
                                 }
+                            }
+                            Playback.Idle -> if (retryingSource && advanceVm.playback.value === Playback.Idle) {
+                                // The VM withdrew an automatic resolution before publishing Ready.
+                                retryingSource = false
+                                manualSourcePick = ownsReplacement()
                             }
                             else -> Unit
                         }
@@ -1466,10 +1628,17 @@ fun VortXApp(
                         ManualSourcePickOverlay(
                             sources = advanceVm.manualSourceOptions(),
                             resolving = retryPlayback is Playback.Resolving,
-                            onPick = { advanceVm.play(it) },
+                            onPick = {
+                                if (ownsReplacement()) {
+                                    partyRoom?.markManual(advanceVm.selectedEpisodeId.value ?: advanceVm.routeId)
+                                    advanceVm.play(it)
+                                }
+                            },
                             onRefind = {
-                                advanceVm.refreshSources()
-                                playing = null
+                                if (ownsReplacement()) {
+                                    advanceVm.refreshSources()
+                                    playing = null
+                                }
                             },
                             onClose = {
                                 advanceVm.abandonPlaybackRoute()
@@ -1516,12 +1685,13 @@ fun VortXApp(
             return@VortXTheme
         }
 
-        if (showAddonPairing) {
+        val pairingViewer = addonPairingViewer
+        if (pairingViewer != null) {
             // Nested under Add-ons > Install by QR: the keyboardless pairing sheet (show a QR, a phone
             // pastes manifest URLs, this device installs each).
-            BackHandler { showAddonPairing = false }
+            BackHandler { addonPairingViewer = null }
             val pairingVm: AddonPairingViewModel = viewModel(factory = StremioXViewModelFactory(repo = repo))
-            AddonPairingScreen(viewModel = pairingVm, onBack = { showAddonPairing = false })
+            AddonPairingScreen(viewModel = pairingVm, viewerToken = pairingViewer, onBack = { addonPairingViewer = null })
             return@VortXTheme
         }
 
@@ -1531,8 +1701,9 @@ fun VortXApp(
             AddonsScreen(
                 viewModel = addonsVm,
                 onBack = { showAddons = false },
+                watchPartyRoom = partyRoom,
                 onDiscover = { showAddonStore = true },
-                onInstallByQr = { showAddonPairing = true },
+                onInstallByQr = { addonPairingViewer = it },
                 onOpenAccount = if (syncManager != null) ({ showVortxAccount = true }) else null,
             )
             return@VortXTheme
@@ -1562,7 +1733,20 @@ fun VortXApp(
             // showDownloads overlay so it renders on top; Back clears it and reveals Downloads underneath.
             // Self-contained like Downloads (drives the DownloadManager / DownloadStore singletons directly).
             BackHandler { showDownloadQueue = false }
-            DownloadQueueScreen(onBack = { showDownloadQueue = false })
+            val access by produceState<DownloadedPolicyWitness?>(null, activeProfile, vortxSessionUi) {
+                value = null
+                value = readyDownloadsAccess(appContext)
+            }
+            val viewer = access?.takeIf { it.isCurrent() }
+            DownloadQueueScreen(
+                onBack = { showDownloadQueue = false },
+                onShowReady = if (viewer == null) null else ({
+                    if (showDownloads && showDownloadQueue && viewer.isCurrent()) {
+                        showDownloadQueue = false
+                        readyDownloadsViewer = viewer
+                    }
+                }),
+            )
             return@VortXTheme
         }
 
@@ -1571,21 +1755,41 @@ fun VortXApp(
             // servers (it drives the DownloadManager / DownloadStore singletons directly), so it needs no
             // repository or ViewModel. Play-from-local hands a Playable up to the same `playing` slot a streamed
             // source uses, so a downloaded title opens the ordinary player rather than a parallel one.
-            BackHandler { showDownloads = false }
+            val readyViewer = readyDownloadsViewer
+            val closeDownloads: () -> Unit = {
+                if (readyViewer != null) {
+                    readyDownloadsViewer = null
+                    showDownloadQueue = true
+                } else {
+                    showDownloads = false
+                }
+            }
+            BackHandler(onBack = closeDownloads)
+            if (readyViewer?.isCurrent() == false) {
+                LaunchedEffect(readyViewer) { closeDownloads() }
+                return@VortXTheme
+            }
             DownloadsScreen(
-                onBack = { showDownloads = false },
+                readyOnly = readyViewer != null,
+                readyViewerIsCurrent = { readyDownloadsViewer === readyViewer && readyViewer?.isCurrent() == true },
+                onBack = closeDownloads,
                 // A local download carries no catalog meta here, so the played title has no library
                 // identity: clear the binding rather than let the previous play's meta ride along. Auto-add
                 // then skips this play (Apple's `let m = curMeta` skip).
                 onPlay = {
-                    if (showDownloads && !showDownloadQueue && playing == null && isDownloadedPlaybackAdmissionCurrent(it)) {
+                    if (showDownloads && !showDownloadQueue && playing == null && isDownloadedPlaybackAdmissionCurrent(it)
+                        && readyDownloadsViewer === readyViewer && readyViewer?.isCurrent() != false
+                    ) {
                         playingEngineOverride = automaticEngineFor(it)
                         playingMeta = null
                         autoAdvanceStreak[0] = 0
                         playing = it
                     }
                 },
-                onManageQueue = { showDownloadQueue = true },
+                onManageQueue = {
+                    readyDownloadsViewer = null
+                    showDownloadQueue = true
+                },
             )
             return@VortXTheme
         }
@@ -1603,17 +1807,20 @@ fun VortXApp(
             return@VortXTheme
         }
 
+        fun playShareFile(file: Playable) {
+            if (playing != null || !file.providerIsCurrent() || fileRecoveryPausedNow()) return
+            playingEngineOverride = automaticEngineFor(file)
+            playing = file
+            playingMeta = null
+            autoAdvanceStreak[0] = 0
+        }
+
         if (showNetworkShares) {
             // The screen's own BackHandler walks up folders first and calls onBack at the share list.
             com.vortx.android.ui.screens.NetworkSharesScreen(
                 onBack = { showNetworkShares = false },
                 // A share file carries no catalog meta, so it plays like a local download: no library identity.
-                onPlay = {
-                    playingEngineOverride = automaticEngineFor(it)
-                    playing = it
-                    playingMeta = null
-                    autoAdvanceStreak[0] = 0
-                },
+                onPlay = ::playShareFile,
             )
             return@VortXTheme
         }
@@ -1658,7 +1865,7 @@ fun VortXApp(
 
         if (showUsenetServers) {
             BackHandler { showUsenetServers = false }
-            ConfiguredUsenetServersSettingsScreen(onBack = { showUsenetServers = false })
+            ConfiguredUsenetServersSettingsScreen(onBack = { showUsenetServers = false }, showDownloadRepair = true)
             return@VortXTheme
         }
 
@@ -1814,7 +2021,7 @@ fun VortXApp(
                 watchlistStore = com.vortx.android.library.WatchlistStore.shared(appContext),
                 onClose = { quickViewItem = null },
                 onWatch = {
-                    quickWatchIdentity = "${item.type.id}:${item.id}"
+                    quickWatchIdentity = QuickWatchRequest(item.type, item.id, detailGeneration + 1, captureProviderGesture())
                     quickViewItem = null
                     catalogBrowseTarget = null
                     onItem(item)
@@ -1929,6 +2136,12 @@ fun VortXApp(
                         appContext = appContext,
                     ),
                 )
+                // The page a VortX link opened takes the link's time, once. Play stays the viewer's tap.
+                val pageLink = linkRoute?.takeIf { it.isFor(current.type, current.id, detailGeneration) }
+                LaunchedEffect(detailVm, pageLink) {
+                    val link = pageLink ?: return@LaunchedEffect
+                    detailVm.offerLinkStart(link.link)
+                }
                 LaunchedEffect(detailVm, pendingDirectResumeTarget) {
                     val target = pendingDirectResumeTarget
                     if (target?.type == current.type && target.id == current.id &&
@@ -1937,7 +2150,9 @@ fun VortXApp(
                         if (localStillCurrent && !fileRecoveryPausedNow() && profileStore?.needsPicker == false &&
                             current.continueWatchingAdmission?.isCurrent() != false) {
                             // One attempt only. Cross-device history can lack a remembered source.
-                            detailVm.playLastStream(current.preferredEpisode.takeIf { target.local != null })
+                            val upNext = target.upNext
+                            if (upNext != null) detailVm.playPreparedUpNext(upNext)
+                            else detailVm.playLastStream(current.preferredEpisode.takeIf { target.local != null })
                         }
                         pendingDirectResumeTarget = null
                     }
@@ -1948,6 +2163,7 @@ fun VortXApp(
                 val queueTokenForDetail = pendingQueueToken?.takeIf {
                     it.entry.item.type == current.type && it.entry.item.id == current.id && randomRequestForDetail != null
                 }
+                val quickWatchForDetail = quickWatchIdentity?.takeIf { it.matches(current.type, current.id, detailGeneration) }
                 val randomDetailGeneration = detailGeneration
                 val randomDetailRouteIsCurrent: () -> Boolean = {
                     savedDetailType == current.type.id && savedDetailId == current.id &&
@@ -1984,6 +2200,13 @@ fun VortXApp(
                 }
                 DetailScreen(
                     viewModel = detailVm,
+                    partyRoom = partyRoom,
+                    onPartyTitle = { target ->
+                        if (detailVm.isRouteAdmissionCurrent() && openDetail(target)) {
+                            detailVm.abandonPlaybackRoute()
+                            detailGeneration++
+                        }
+                    },
                     title = current.name,
                     onBack = {
                         detailVm.abandonPlaybackRoute()
@@ -1999,10 +2222,11 @@ fun VortXApp(
                             return@DetailScreen
                         }
                         if (detailVm.isRouteAdmissionCurrent() && (queued == null || randomTitlePlayIsCurrent())) {
-                            val firstQueueAcceptance = queued != null && !pendingQueueAccepted
-                            if (firstQueueAcceptance) {
+                            val firstQueueMount = queued?.takeUnless { pendingQueueAccepted }
+                            val firstQueueAcceptance = firstQueueMount != null
+                            if (firstQueueMount != null) {
                                 pendingQueueAccepted = true
-                                if (playbackQueue?.consumeAfterAccepted(requireNotNull(queued)) != true) {
+                                if (playbackQueue?.consumeAfterAccepted(firstQueueMount) != true) {
                                     pendingQueueAccepted = false
                                     playable.playbackLease?.close()
                                     return@DetailScreen
@@ -2014,6 +2238,8 @@ fun VortXApp(
                                 mpvAvailable = MpvEngineFactory.isBundled,
                             )
                             playingMeta = loadedMeta
+                            detailVm.acceptPlayerMount(playable)
+                            firstQueueMount?.bindMount(playable)
                             playing = playable
                             autoAdvanceStreak[0] = if (firstQueueAcceptance && pendingQueueAutomatic) autoAdvanceStreak[0] + 1 else 0
                         } else playable.playbackLease?.close()
@@ -2071,7 +2297,7 @@ fun VortXApp(
                         }
                     },
                     autoWatch = randomRequestForDetail?.consumed == false ||
-                        quickWatchIdentity == "${current.type.id}:${current.id}",
+                        quickWatchForDetail != null,
                     onAutoWatchConsumed = {
                         if (!randomDetailRouteIsCurrent()) {
                             false
@@ -2081,10 +2307,16 @@ fun VortXApp(
                                 pendingRandomTitlePlayRequest = if (admitted) randomRequestForDetail.copy(consumed = true) else null
                             }
                             admitted
-                        } else {
+                        } else if (quickWatchForDetail != null && quickWatchIdentity === quickWatchForDetail) {
                             quickWatchIdentity = null
                             true
-                        }
+                        } else false
+                    },
+                    autoWatchUserPlay = when {
+                        queueTokenForDetail != null && !pendingQueueAutomatic -> randomRequestForDetail?.providerGesture
+                        randomRequestForDetail?.randomPlay == true && !randomRequestForDetail.consumed -> randomRequestForDetail.providerGesture
+                        randomRequestForDetail == null -> quickWatchForDetail?.providerGesture
+                        else -> null
                     },
                     autoWatchAdmission = randomTitlePlayIsCurrent,
                     onAutoWatchCancelled = {
@@ -2145,6 +2377,7 @@ fun VortXApp(
         // preserving screen state, ViewModel keys and effect subscriptions in either window layout.
         BoxWithConstraints(Modifier.fillMaxSize()) {
         val navigation = cinemaWindowNavigation(maxWidth.value, visibleSlots)
+        val modesOnHome = mergeHomeDiscover && !hiddenTabs.hideDiscover
         Scaffold(
             topBar = {
                 if (navigation.topNavigation) {
@@ -2153,24 +2386,10 @@ fun VortXApp(
                         selected = tab,
                         onSelect = selectTab,
                         onSwitchProfile = switchProfile,
+                        partyRoom = partyRoom,
                     )
                 } else if (navigation.usesCompactTitleBar(tab.slot)) {
-                    TopAppBar(
-                        title = {
-                            if (tab == Tab.HOME) Wordmark()
-                            else Text(tab.label, style = VortXTheme.type.screenTitle)
-                        },
-                        actions = {
-                            IconButton(onClick = switchProfile, modifier = Modifier.size(48.dp)) {
-                                Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
-                            }
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = Color.Transparent,
-                            scrolledContainerColor = Color.Transparent,
-                        ),
-                        modifier = Modifier.vortxGlassStrip(),
-                    )
+                    CinemaCompactTopBar(tab.label, partyRoom, switchProfile)
                 }
             },
             bottomBar = {
@@ -2215,7 +2434,7 @@ fun VortXApp(
             }
             when (tab) {
                 Tab.HOME -> Column(content.fillMaxSize()) {
-                    if (mergeHomeDiscover && !hiddenTabs.hideDiscover) {
+                    if (modesOnHome) {
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
                                 .padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
@@ -2229,7 +2448,7 @@ fun VortXApp(
                     }
                     if (mergeHomeDiscover && homeMode == CinemaHomeMode.BROWSE) {
                         browseContent(Modifier.weight(1f))
-                    } else {
+                    } else HomeWithPinnedFolders(tv = false, onPlay = ::playShareFile) {
                         HomeScreen(
                             viewModel = viewModel<HomeViewModel>(factory = factory),
                             onItem = onItem,
@@ -2252,7 +2471,10 @@ fun VortXApp(
                     }
                 }
                 Tab.DISCOVER -> browseContent(content)
-                Tab.LIVE -> LiveScreen(viewModel<LiveViewModel>(factory = factory), onItem, content)
+                Tab.LIVE -> {
+                    val vm = viewModel<LiveViewModel>(factory = factory)
+                    LiveScreen(vm, { openLiveItem(vm, it) }, content)
+                }
                 Tab.LIBRARY -> LibraryScreen(
                     viewModel = viewModel<LibraryViewModel>(factory = factory),
                     landingViewModel = viewModel<LibraryLandingViewModel>(key = "library-history", factory = factory),
@@ -2288,8 +2510,9 @@ fun VortXApp(
                     // This screen owns its compact toolbar. Consume shell padding so that toolbar
                     // never reapplies the status inset, including under persistent wide navigation.
                     modifier = content.consumeWindowInsets(padding),
+                    watchPartyRoom = partyRoom.takeUnless { navigation.topNavigation },
                     onDiscover = { showAddonStore = true },
-                    onInstallByQr = { showAddonPairing = true },
+                    onInstallByQr = { addonPairingViewer = it },
                     onOpenAccount = if (syncManager != null) ({ showVortxAccount = true }) else null,
                 )
                 Tab.SETTINGS -> SettingsScreen(
@@ -2355,12 +2578,45 @@ fun VortXApp(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun CinemaCompactTopBar(title: String, partyRoom: WatchPartyRoom?, onSwitchProfile: () -> Unit) {
+    CenterAlignedTopAppBar(
+        // Reserve the same width on both sides so the logo stays centred on small screens.
+        navigationIcon = { Spacer(Modifier.width(if (partyRoom == null) 48.dp else 96.dp)) },
+        title = {
+            BoxWithConstraints {
+                val logo = Modifier.clearAndSetSemantics {
+                    contentDescription = "VortX"
+                    paneTitle = title
+                    heading()
+                }
+                val scale = LocalDensity.current.fontScale
+                if (maxWidth >= 22.dp + 80.dp * scale && scale <= 1.65f) Wordmark(logo)
+                else VortXMark(logo, fixedBrand = false)
+            }
+        },
+        actions = {
+            WatchPartyToolbarIcon(partyRoom)
+            IconButton(onClick = onSwitchProfile, modifier = Modifier.size(48.dp)) {
+                Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
+            }
+        },
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = Color.Transparent,
+            scrolledContainerColor = Color.Transparent,
+        ),
+        modifier = Modifier.vortxGlassStrip(),
+    )
+}
+
 @Composable
 private fun CinemaWideNavigation(
     tabs: List<Tab>,
     selected: Tab,
     onSelect: (Tab) -> Unit,
     onSwitchProfile: () -> Unit,
+    partyRoom: WatchPartyRoom?,
 ) {
     val tabsState = rememberLazyListState()
     LaunchedEffect(selected, tabs) {
@@ -2394,6 +2650,7 @@ private fun CinemaWideNavigation(
                     )
                 }
             }
+            WatchPartyToolbarIcon(partyRoom)
             IconButton(onClick = onSwitchProfile, modifier = Modifier.size(48.dp)) {
                 Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
             }
@@ -2605,7 +2862,7 @@ private fun RetryingSourceOverlay() {
 /// gives up; the only exits are a pick (which plays) or Back (to the detail page's full list). Rows are
 /// disabled while a pick is resolving so a double-tap cannot race two resolves.
 @Composable
-private fun ManualSourcePickOverlay(
+internal fun ManualSourcePickOverlay(
     sources: List<StreamSource>,
     resolving: Boolean,
     onPick: (StreamSource) -> Unit,

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="community_scrub_preview_sharing">Share and reuse preview thumbnails from videos you watch.</string>
+    <string name="community_sharing_settings">These controls work independently. Turn both off to stop sharing metadata and preview thumbnails.</string>
+</resources>

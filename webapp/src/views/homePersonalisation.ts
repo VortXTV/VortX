@@ -1,0 +1,191 @@
+import type { Addon, MetaItem } from "../lib/types";
+import { fetchTopPicks, type CatalogRef, type TopPick } from "../lib/addon";
+import { captureMetadataScope } from "../lib/addonOrder";
+import { escapeHtml, httpUrl } from "../lib/dom";
+import { catalogKey, featuredPool, openHomeChoices, pickKey, type HomeChoices } from "../lib/homeChoices";
+import { libraryText } from "../lib/store";
+import { onSessionAuthority } from "../lib/vault";
+
+type Viewer = NonNullable<ReturnType<typeof openHomeChoices>>;
+type Profile = NonNullable<ReturnType<Viewer["current"]>>;
+
+function sources(profile: Profile): Map<string, { item: MetaItem; origin: string }> {
+  const result = new Map<string, { item: MetaItem; origin: string }>();
+  for (const [origin, rows] of [["Continue Watching", profile.history()], ["Library", profile.saves()]] as const) {
+    for (const item of rows) {
+      if ((item.type === "movie" || item.type === "series") && libraryText(item.id) && libraryText(item.name)
+          && !result.has(item.id)) result.set(item.id, { item, origin });
+    }
+  }
+  return result;
+}
+
+/** All handlers and pending responses belong to this board and its original viewer. */
+export function personaliseBoard(
+  addons: Addon[], refs: CatalogRef[], currentBoard: () => boolean,
+  poster: (item: MetaItem) => string, feature: (pool: MetaItem[]) => void, retire: () => void,
+) {
+  const viewer = openHomeChoices();
+  const metadata = new AbortController();
+  const current = () => currentBoard() && viewer?.current();
+  const section = document.getElementById("top-picks");
+  const picks = document.getElementById("top-picks-body");
+  const restore = document.getElementById("home-restore-picks");
+  const auto = document.getElementById("featured-auto");
+  const status = document.getElementById("home-status");
+  const catalogs = refs.map(catalogKey);
+  const pins = refs.map((_, i) => document.getElementById(`feature-${i}`) as HTMLButtonElement | null);
+  const listed = new Set(catalogs.filter((_, i) => pins[i]));
+  const selection = () => viewer?.choices.featured.filter(key => listed.has(key)) ?? [];
+  const available = new Map<string, MetaItem[]>();
+  const hero = document.getElementById("featured");
+  let shown: MetaItem[] = [];
+  let results: TopPick[] = [];
+
+  function paintFeatured(): void {
+    if (!currentBoard() || hero?.contains?.(document.activeElement)) return;
+    const selected = selection();
+    const ordered = selected.flatMap(key => available.has(key) ? [available.get(key)!] : []);
+    const pool = ordered.length ? featuredPool(ordered) : available.values().next().value ?? [];
+    if (pool.length === shown.length && pool.every((item, i) => item === shown[i])) return;
+    shown = pool;
+    feature(pool);
+  }
+
+  function controls(): void {
+    if (!viewer || !auto || !restore || !status) return;
+    const featured = selection();
+    const { dismissed } = viewer.choices;
+    status.textContent = featured.length ? `${featured.length} of 3 selected` : "Choose up to 3 rows for this profile on this device";
+    auto.hidden = false;
+    auto.setAttribute("aria-pressed", String(!featured.length));
+    restore.hidden = !dismissed.length;
+    pins.forEach((pin, i) => {
+      if (!pin) return;
+      const index = featured.indexOf(catalogs[i]);
+      pin.hidden = false;
+      pin.disabled = index < 0 && featured.length >= 3;
+      pin.setAttribute("aria-pressed", String(index >= 0));
+      pin.textContent = index < 0 ? "Feature" : `Featured ${index + 1}`;
+    });
+  }
+
+  function save(next: HomeChoices): boolean {
+    if (!current()) return false;
+    if (!viewer?.save(next)) {
+      if (status) status.textContent = "Could not save these choices. Reload Home to try again.";
+      return false;
+    }
+    controls();
+    return true;
+  }
+
+  function paintPicks(clicked?: HTMLButtonElement): void {
+    const profile = current();
+    if (!profile || !section || !picks || !viewer) return;
+    const live = sources(profile);
+    const focused = clicked ?? document.activeElement;
+    const links = Array.from(picks.querySelectorAll<HTMLElement>("a, button"));
+    const index = focused ? links.findIndex(link => link === focused) : -1;
+    const same = index >= 0 && !clicked ? focused?.getAttribute("href") ?? focused?.getAttribute("data-dismiss-pick") : null;
+    const cards: string[] = [];
+    for (const { item, seed } of results) {
+      const source = live.get(seed.id);
+      if (!source || source.item.type !== seed.type || !libraryText(item.id) || live.has(item.id)) continue;
+      const key = pickKey(item);
+      if (viewer.choices.dismissed.includes(key)) continue;
+      cards.push(`<div class="card-wrap home-pick">${poster(item)}
+        <span class="pick-reason">Similar to ${escapeHtml(source.item.name)} in ${source.origin}</span>
+        <button type="button" class="board-unhide" data-dismiss-pick="${key}" aria-label="Dismiss ${escapeHtml(item.name)} from Top Picks">Dismiss</button></div>`);
+      if (cards.length === 18) break;
+    }
+    picks.innerHTML = cards.join("");
+    section.hidden = !cards.length;
+    if (index >= 0) {
+      const next = Array.from(picks.querySelectorAll<HTMLElement>("a, button"));
+      const exact = same && next.find(link => (link.getAttribute("href") ?? link.getAttribute("data-dismiss-pick")) === same);
+      (exact || next[Math.min(index, next.length - 1)] || restore)?.focus();
+    }
+  }
+
+  if (viewer) {
+    auto?.addEventListener("click", () => {
+      if (save({ ...viewer.choices, featured: [] })) paintFeatured();
+    });
+    restore?.addEventListener("click", () => {
+      if (save({ ...viewer.choices, dismissed: [] })) { paintPicks(); auto?.focus(); }
+    });
+    picks?.addEventListener("click", event => {
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-dismiss-pick]");
+      const key = button?.dataset.dismissPick;
+      if (!button || !key || !results.some(({ item }) => libraryText(item.id) && pickKey(item) === key)) return;
+      const dismissed = [key, ...viewer.choices.dismissed.filter(k => k !== key)].slice(0, 100);
+      if (save({ ...viewer.choices, dismissed })) paintPicks(button);
+    });
+    pins.forEach((pin, i) => pin?.addEventListener("click", () => {
+      const key = catalogs[i];
+      const selected = selection();
+      const featured = selected.includes(key) ? selected.filter(k => k !== key) : [...selected, key];
+      if (featured.length <= 3 && save({ ...viewer.choices, featured })) paintFeatured();
+    }));
+    controls();
+    const profile = current();
+    if (profile && picks) {
+      const seeds = sources(profile);
+      void fetchTopPicks(addons, [...seeds.values()].map(row => row.item), new Set(seeds.keys()),
+        seed => {
+          const active = current();
+          return !!active && sources(active).get(seed.id)?.item.type === seed.type;
+        }, batch => { results = batch; paintPicks(); }, { owner: captureMetadataScope(), signal: metadata.signal });
+    }
+  }
+
+  function omit(i: number): void {
+    if (!currentBoard()) return;
+    listed.delete(catalogs[i]);
+    available.delete(catalogs[i]);
+    controls();
+    paintFeatured();
+  }
+  pins.forEach((pin, i) => pin?.closest(".rail-section")?.querySelector(".rail-hide")?.addEventListener("click", () => omit(i)));
+  const resume = () => queueMicrotask(paintFeatured);
+  hero?.addEventListener("focusout", resume);
+  const check = () => { if (!currentBoard() || (viewer && !viewer.current())) retire(); else if (results.length) paintPicks(); };
+  const storage = ({ key }: StorageEvent) => {
+    if (!key || (!viewer && (key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1"))) {
+      retire();
+    } else if (viewer && key === viewer.key) {
+      if (!current() || !viewer.reload()) { retire(); return; }
+      controls();
+      paintFeatured();
+      paintPicks();
+    } else if (key.startsWith("vortx.web.")) check();
+  };
+  const off = onSessionAuthority(retire);
+  window.addEventListener("storage", storage);
+  window.addEventListener("vortx:profile-changed", retire);
+  window.addEventListener("vortx:addons-changed", retire);
+  window.addEventListener("vortx:library-changed", check);
+  window.addEventListener("vortx:progress-removed", check);
+  return {
+    omit,
+    offer(i: number, rows: MetaItem[]) {
+      if (viewer && !current()) return;
+      const art = rows.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5);
+      if (!art.length) return;
+      available.set(catalogs[i], art);
+      paintFeatured();
+    },
+    dispose() {
+      // The router opens Detail in this same turn. Let it subscribe before detaching Home.
+      queueMicrotask(() => metadata.abort());
+      off();
+      window.removeEventListener("storage", storage);
+      window.removeEventListener("vortx:profile-changed", retire);
+      window.removeEventListener("vortx:addons-changed", retire);
+      window.removeEventListener("vortx:library-changed", check);
+      window.removeEventListener("vortx:progress-removed", check);
+      hero?.removeEventListener?.("focusout", resume);
+    },
+  };
+}

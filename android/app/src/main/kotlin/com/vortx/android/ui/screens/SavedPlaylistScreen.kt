@@ -68,12 +68,16 @@ internal fun SavedPlaylistScreen(
     queue: PlaybackQueueStore,
     owner: ContinueWatchingOwner,
     ownerIsCurrent: Boolean,
+    onOpenQueue: () -> Unit,
     onBack: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val ownerCurrentState by rememberUpdatedState(ownerIsCurrent)
     val changes by store.changes.collectAsStateWithLifecycle()
     val queueState by queue.state.collectAsStateWithLifecycle()
+    val queueReady = queueState.ready && queueState.owner == owner
+    val localOrder = queueReady && queueState.order.active
+    var adding by remember(owner, store) { mutableStateOf(false) }
     var catalog by remember(owner, store) { mutableStateOf<SavedPlaylistCatalog?>(null) }
     var drafts by remember(owner, store) { mutableStateOf<SavedPlaylistDraftCatalog?>(null) }
     var loadError by remember(owner, store) { mutableStateOf<String?>(null) }
@@ -137,17 +141,23 @@ internal fun SavedPlaylistScreen(
     }
 
     fun importToQueue(handle: SavedPlaylistHandle) {
-        if (!ownerCurrentState) return
+        if (!ownerCurrentState || adding) return
         val intent = store.captureImport(owner, handle)
         if (intent == null) {
             statusMessage = "This playlist cannot be added to the current queue. Nothing changed."
             return
         }
+        adding = true
         scope.launch {
-            statusMessage = when (store.importIntoQueue(intent)) {
-                SavedPlaylistImportResult.LOCAL_QUEUE_WRITE_ADMITTED -> "Added to your playback queue. Playback did not start."
-                SavedPlaylistImportResult.REJECTED -> "The queue could not accept every title. Nothing was added."
-                SavedPlaylistImportResult.SUPERSEDED -> "The profile or queue changed. Nothing was added."
+            try {
+                val result = store.importIntoQueue(intent)
+                if (ownerCurrentState) statusMessage = when (result) {
+                    SavedPlaylistImportResult.LOCAL_QUEUE_WRITE_ADMITTED -> "Added to your playback queue. Playback did not start."
+                    SavedPlaylistImportResult.REJECTED -> "The queue could not accept every title. Nothing was added."
+                    SavedPlaylistImportResult.SUPERSEDED -> "The profile or queue changed. Nothing was added."
+                }
+            } finally {
+                adding = false
             }
         }
     }
@@ -227,7 +237,9 @@ internal fun SavedPlaylistScreen(
                 onReplace = { replaceConfirmationTarget = detail },
                 onDelete = { deleteConfirmationTarget = detail },
                 onImport = { importToQueue(detail.handle) },
-                queueReady = queueState.ready && queueState.owner == owner,
+                onOpenQueue = onOpenQueue,
+                localOrder = localOrder,
+                queueReady = queueReady && !adding,
             )
             detail is SavedPlaylistDetail.ReadOnlyFuture -> Column(
                 Modifier.fillMaxSize().padding(padding).padding(VortXTheme.spacing.edge),
@@ -284,8 +296,10 @@ internal fun SavedPlaylistScreen(
                 scaffoldPadding = padding,
                 newName = newName,
                 onNameChange = { newName = it },
-                queueReady = queueState.ready && queueState.owner == owner,
-                queueCount = queueState.entries.size.takeIf { queueState.owner == owner },
+                queueReady = queueReady && !adding && !localOrder,
+                localOrder = localOrder,
+                onOpenQueue = onOpenQueue,
+                queueCount = queueState.savedEntries.size.takeIf { queueState.owner == owner },
                 loadError = loadError,
                 statusText = ::statusText,
                 onRefresh = { store.requestReload() },
@@ -342,13 +356,20 @@ internal fun SavedPlaylistScreen(
         )
     }
     replaceConfirmationTarget?.let { target ->
+        val renderedQueue = queueState
+        val count = renderedQueue.savedEntries.size
         AlertDialog(
             onDismissRequest = { replaceConfirmationTarget = null },
             title = { Text("Replace playlist from queue?") },
-            text = { Text("The current queue will replace this playlist’s titles after the change is accepted. Playback will not start.") },
+            text = { Text(when {
+                !queueReady || localOrder -> "The queue has changed. Review it before replacing this playlist."
+                count == 0 -> "The queue is empty. Replacing will clear every title from this playlist."
+                else -> "This will replace the playlist with $count upcoming titles in queue order."
+            }) },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(enabled = queueReady && !localOrder && !adding, onClick = {
                     replaceConfirmationTarget = null
+                    if (!ownerCurrentState || queue.state.value !== renderedQueue) return@TextButton
                     commitCaptured(store.captureReplaceFromQueue(owner, target.handle), "The queue could not replace this playlist. Nothing changed.")
                 }) { Text("Replace") }
             },
@@ -365,6 +386,8 @@ private fun PlaylistLibrary(
     newName: String,
     onNameChange: (String) -> Unit,
     queueReady: Boolean,
+    localOrder: Boolean,
+    onOpenQueue: () -> Unit,
     queueCount: Int?,
     loadError: String?,
     statusText: (SavedPlaylistStatus) -> String,
@@ -385,6 +408,10 @@ private fun PlaylistLibrary(
                     label = { Text("Playlist name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Button(onClick = onSaveQueue, enabled = queueReady && !newName.isBlank()) {
                     Text(if (queueCount == null) "Save current queue" else "Save current queue ($queueCount titles)")
+                }
+                if (localOrder) {
+                    Text("Turn off shuffle and repeat to save the remaining queue in its original order.")
+                    TextButton(onClick = onOpenQueue) { Text("Open queue") }
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                     TextButton(onClick = onRefresh) { Text("Refresh") }
@@ -431,6 +458,8 @@ private fun SupportedPlaylistDetail(
     onReplace: () -> Unit,
     onDelete: () -> Unit,
     onImport: () -> Unit,
+    onOpenQueue: () -> Unit,
+    localOrder: Boolean,
     queueReady: Boolean,
 ) {
     LazyColumn(
@@ -449,11 +478,16 @@ private fun SupportedPlaylistDetail(
                     verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                 ) {
                     Button(onClick = onRename, enabled = editedName.isNotBlank() && editedName != detail.name) { Text("Save name") }
-                    TextButton(onClick = onReplace) { Text("Replace from queue") }
+                    TextButton(onClick = onReplace, enabled = queueReady && !localOrder) { Text("Replace from queue") }
                     TextButton(onClick = onDelete) { Text("Delete") }
                 }
-                Button(onClick = onImport, enabled = queueReady) { Text("Add all to queue") }
-                Text("Adding titles changes the queue only. It does not start playback.", color = VortXTheme.colors.textSecondary)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                    Button(onClick = onImport, enabled = queueReady) { Text("Add all to queue") }
+                    TextButton(onClick = onOpenQueue, enabled = queueReady) { Text("Open queue") }
+                }
+                Text("Open the queue to shuffle, repeat or choose Play. Adding titles does not start playback.",
+                    color = VortXTheme.colors.textSecondary)
+                if (localOrder) Text("Turn off shuffle and repeat to replace this playlist with the remaining queue.")
             }
         }
         items(detail.entries, key = { it.entryID }) { entry ->

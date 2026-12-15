@@ -1,0 +1,559 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
+
+// Exercise the real settings and detail views. The player and add-on boundary stay offline.
+const mocks = {
+  "../lib/addon": 'export const fetchMeta=async()=>globalThis.seriesFixture??{type:"movie",id:"fixture",name:"Film"}, fetchStreams=async()=>globalThis.groups, fetchSubtitles=async()=>[], fetchSimilar=async()=>[];',
+  "../lib/player": 'export const play=async(url,title,options)=>{globalThis.plays++;globalThis.lastPlay={url,options}}, close=()=>{globalThis.playing=false},isPlayerOpen=()=>globalThis.playing,currentPlayToken=()=>0,setSkipSegments=()=>{};',
+  "../lib/nativePlayer": 'export const playNative=async()=>{},releaseNative=()=>{};',
+  "../lib/trailer": 'export const resolveBackendTrailer=async()=>null,userTrailerLang=()=>"en";',
+  "../lib/skip": 'export const fetchSkipSegments=async()=>[];',
+  "../lib/account": 'export const currentSession=()=>null,signOut=()=>{},accountSyncStatus=()=>({}),retryAccountSync=()=>{};',
+  "../lib/vault": 'export const sessionOwner=()=>({});',
+  "../lib/controllerInput": 'export const connectedControllerFamily=()=>null;',
+  "./board": 'export const posterCard=()=>"";',
+};
+registerHooks({ resolve(specifier, context, next) {
+  if (context.parentURL?.endsWith("/tvnav.ts") && ["./player","./playerControls"].includes(specifier)) {
+    const stub = "export const isPlayerOpen=()=>false,dismissPlayerSurface=()=>false,close=()=>{},hidePlayerControls=()=>false;";
+    return {url:"data:text/javascript," + encodeURIComponent(stub), shortCircuit:true};
+  }
+  if (context.parentURL?.includes("/views/") && mocks[specifier]) {
+    return {url:"data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit:true};
+  }
+  if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL) {
+    const url = new URL(specifier + ".ts", context.parentURL);
+    if (existsSync(url)) return {url:url.href, shortCircuit:true};
+  }
+  return next(specifier, context);
+} });
+globalThis.HTMLElement = class {};
+const dom = createFakeDom({Base:HTMLElement});
+globalThis.document = dom.document;
+document.querySelector = selector => document.body.querySelector(selector);
+document.documentElement.style = { setProperty() {}, removeProperty() {} };
+globalThis.HTMLDialogElement = dom.FakeElement;
+dom.FakeElement.prototype.showModal = function () { this.setAttribute("open",""); };
+dom.FakeElement.prototype.close = function () { this.removeAttribute("open"); };
+globalThis.window = new EventTarget();
+globalThis.location = {href:"https://web.invalid/#/detail"};
+globalThis.history = {
+  state:null,
+  pushState(v) { this.state = v; },
+  back() { this.state = null; window.dispatchEvent(new Event("popstate")); },
+};
+const store = new Map();
+globalThis.sessionStorage = {getItem:()=>null};
+globalThis.localStorage = {getItem:k=>store.get(k) ?? null, setItem:(k,v)=>store.set(k,String(v)), removeItem:k=>store.delete(k)};
+globalThis.plays = 0;
+globalThis.groups = [{transportUrl:"synthetic",addonName:"Lamp",streams:[
+  {url:"https://media.invalid/a",name:"Episode 4K DV HEVC",description:"WEB-DL 18.4 GB"},
+  {url:"https://media.invalid/b",name:"Episode 1080p CAM"},
+]}];
+const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+const { renderSettings, handleSettingsClick } = await import("../views/settings.ts");
+const { getSettings, updateSettings } = await import("./settings.ts");
+const { STYLE, SEEN, TINTS, BADGE_DEFAULTS } = await import("./sourceBadgeSettings.ts");
+const { activeProfile, addProfile, deleteProfile } = await import("./profiles.ts");
+const host = document.createElement("div");
+document.body.appendChild(host);
+const toggle = () => handleDetailClick(host.querySelector('[data-action="toggle-sources"]'));
+const chooser = () => document.getElementById("source-badge-chooser");
+const sourceIds = () => host.querySelectorAll(".stream").map(node => [node.dataset.base,node.dataset.index]);
+const open = async () => { await openDetail(host, [], "movie", "fixture"); await new Promise(resolve => setImmediate(resolve)); };
+
+test("choosing Tinted on real rows preserves order and identity and never plays or shows twice", async () => {
+  await open();
+  assert.equal(chooser(),null);
+  await toggle();
+  const before = sourceIds();
+  assert.equal(before.length,2);
+  assert.equal(host.querySelector(".source-badge"),null);
+  assert.ok(chooser());
+  chooser().querySelector('[data-choice="tinted"]').click();
+  assert.equal(getSettings()[STYLE],"tinted");
+  assert.equal(getSettings()[SEEN],true);
+  assert.deepEqual(sourceIds(),before);
+  assert.ok(host.querySelector('[data-badge="quality.4k"]'));
+  assert.ok(host.querySelector('[data-badge="warning.cam"]'));
+  assert.match(host.querySelector(".stream").getAttribute("aria-label"), /4K Ultra HD.*Dolby Vision/);
+  await toggle(); await toggle();
+  assert.equal(chooser(),null);
+  assert.equal(plays,0);
+  closeDetail();
+});
+
+test("the chooser defers for Kids, playback and other overlays, then Escape keeps Classic on this profile", async () => {
+  const profile = addProfile("Friend","A");
+  activeProfile().kids = true;
+  await open(); await toggle();
+  assert.equal(chooser(),null);
+  activeProfile().kids = false;
+  await toggle();
+  assert.equal(host.querySelector(".stream-panel"), null, "the previous Kids list is retired");
+  assert.equal(chooser(),null);
+  document.pictureInPictureElement = {};
+  await open(); await toggle();
+  await toggle(); await toggle();
+  assert.equal(chooser(),null);
+  document.pictureInPictureElement = null;
+  globalThis.playing = true;
+  await toggle(); await toggle();
+  assert.equal(chooser(),null);
+  globalThis.playing = false;
+  for (const layer of ["pin-prompt","profile-picker"]) {
+    const overlay = document.createElement("div");
+    overlay.className = layer;
+    document.body.appendChild(overlay);
+    await toggle(); await toggle();
+    assert.equal(chooser(),null);
+    overlay.remove();
+  }
+  assert.equal(getSettings()[SEEN],false);
+  await toggle(); await toggle();
+  assert.ok(chooser());
+  document.activeElement.dispatchEvent(keydown("Escape"));
+  assert.equal(getSettings()[STYLE],"classic");
+  assert.equal(getSettings()[SEEN],true);
+  closeDetail();
+  deleteProfile(profile.id);
+});
+
+test("a held episode keeps focus on its sources and saves the first badge offer for a deliberate list opening", async () => {
+  const previous = groups;
+  globalThis.seriesFixture = { id:"tt7", type:"series", name:"Harbour", videos:[1,2].map(episode =>
+    ({ id:`tt7:1:${episode}`, season:1, episode, title:`Episode ${episode}` })) };
+  document.documentElement.classList.add("tv");
+  updateSettings(BADGE_DEFAULTS);
+  try {
+    await openDetail(host, [], "series", "tt7");
+    await handleDetailClick(host.querySelector('[data-action="open-episode"]'));
+    await handleDetailClick(host.querySelector('[data-action="play-best"]'));
+    const { url, options } = lastPlay;
+    options.onSourceOutcome(url, { kind:"played", width:3840, height:2160 });
+    globalThis.playing = true;
+    globalThis.groups = [{ ...previous[0], streams:[{url:"https://media.invalid/next",name:"Episode 720p"}] }];
+    options.onNextEpisode();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(host.innerHTML,/did not start on its own/);
+    const focused = document.activeElement.dataset;
+    assert.equal(focused.action ?? focused.choice,"play-stream","the first source keeps TV focus");
+    assert.equal(document.activeElement.dispatchEvent(keydown("Enter", { repeat: true })), false);
+    assert.equal(chooser(),null);
+    assert.equal(getSettings()[SEEN],false);
+
+    await handleDetailClick(document.activeElement);
+    assert.equal(lastPlay.url,"https://media.invalid/next");
+    assert.equal(options.sourcePresentation(url),null,"the previous episode cannot populate the new menu");
+    assert.equal(lastPlay.options.sourcePresentation(lastPlay.url)?.quality,"720p");
+    assert.ok(!chooser(),"choosing a source must go straight to playback");
+    assert.equal(getSettings()[SEEN],false);
+    await toggle(); await toggle();
+    assert.equal(document.activeElement.dataset.choice,"plain");
+    document.activeElement.dispatchEvent(keydown("Escape"));
+    assert.equal(getSettings()[SEEN],true);
+    assert.equal(document.activeElement.dataset.action,"toggle-sources");
+  } finally {
+    closeDetail();
+    document.documentElement.classList.remove("tv");
+    globalThis.groups = previous;
+    globalThis.playing = false;
+    delete globalThis.seriesFixture;
+    delete globalThis.lastPlay;
+  }
+});
+
+test("settings repaint preserves the style choice, row previews and per-category overrides", () => {
+  updateSettings(BADGE_DEFAULTS);
+  renderSettings(host);
+  const press = selector => assert.ok(handleSettingsClick(host.querySelector(selector)),selector);
+  assert.equal(host.querySelector(".sb-options"),null);
+  press('[data-style="tinted"]');
+  assert.equal(getSettings()[SEEN],true);
+  assert.equal(host.querySelectorAll("input[data-colour]").length,9);
+  const swatch = host.querySelector('[data-category="audio"][data-tint]');
+  swatch.focus();
+  handleSettingsClick(swatch);
+  assert.equal(JSON.parse(getSettings()[TINTS]).audio,swatch.dataset.tint);
+  assert.deepEqual(document.activeElement.dataset,swatch.dataset);
+  const picker = host.querySelector('[data-colour="codec"]');
+  picker.value = "#cc3355";
+  picker.dispatchEvent(new FakeEvent("change"));
+  assert.equal(JSON.parse(getSettings()[TINTS]).codec,"#CC3355");
+  press('[data-category="audio"]:not([data-tint])');
+  assert.equal(getSettings()[TINTS],'{"codec":"#CC3355"}');
+  press('[data-action="badge-reset"]');
+  assert.equal(getSettings()[TINTS],"{}");
+  press('[data-style="plain"]');
+  assert.equal(host.querySelector(".sb-options"),null);
+});
+
+async function useRemote() {
+  const {initTvPlatform} = await import("./tvnav.ts");
+  window.webOS = {};
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  host.id = "detail-host";
+  host.classList.add("active");
+  initTvPlatform();
+}
+
+for (const tv of [false, true]) {
+  test("a held " + (tv ? "remote OK" : "desktop Enter") + " stops after a source page or focus change", async () => {
+    if (tv) await useRemote();
+    const previous = groups, settings = getSettings(), started = plays;
+    const streams = Array.from({ length: 201 }, (_, i) => ({
+      url: "https://media.invalid/" + i + ".mp4", name: "[RD+] 1080p",
+      // The second expansion lands inside a closed alternatives group.
+      ...(i === 79 || i === 80 ? { infoHash: "1".repeat(40), fileIdx: 0 } : {}),
+    }));
+    globalThis.groups = [{ ...previous[0], streams }];
+    updateSettings({ [SEEN]: true, useAddonOrder: true });
+    const clicked = [];
+    const select = event => { clicked.push(event.target.dataset.action); void handleDetailClick(event.target); };
+    host.addEventListener("click", select);
+    const enter = repeat => {
+      const target = document.activeElement;
+      // The browser activates an uncancelled Enter. TV navigation clicks during document capture.
+      if (target.dispatchEvent(keydown("Enter", { repeat })) && !tv) target.click();
+    };
+    const release = () => document.activeElement.dispatchEvent(new FakeEvent("keyup", { key: "Enter", bubbles: true }));
+    const repeat = () => {
+      const target = document.activeElement, count = clicked.length;
+      enter(true);
+      assert.equal(clicked.length, count, "repeat cannot press " + target.dataset.action);
+      assert.equal(document.activeElement, target);
+    };
+    const hold = action => {
+      host.querySelector('[data-action="' + action + '"]').focus();
+      enter(false);
+      assert.equal(clicked.at(-1), action);
+      repeat();
+      release();
+    };
+    try {
+      await open(); await toggle();
+      const field = host.querySelector(".source-query");
+      field.value = "1080p";
+      field.dispatchEvent(new FakeEvent("input"));
+      hold("source-more");
+      assert.equal(document.activeElement.dataset.index, "40");
+      hold("source-more");
+      assert.equal(document.activeElement.dataset.action, "source-alternatives");
+      assert.equal(document.activeElement.getAttribute("aria-expanded"), "false");
+      hold("source-alternatives");
+      assert.equal(document.activeElement.getAttribute("aria-expanded"), "true");
+      hold("source-more");
+      hold("source-more");
+      for (const action of ["source-more", "source-earlier", "source-fewer", "source-page", "source-top"]) {
+        host.querySelector('[data-action="' + action + '"]:not([disabled])').focus();
+        repeat();
+      }
+      hold("source-earlier");
+      assert.equal(document.activeElement.dataset.index, "40");
+      hold("source-top");
+      assert.equal(document.activeElement.dataset.action, "source-sort");
+      assert.equal(sourceIds().length, 160);
+      hold("source-fewer");
+      assert.equal(document.activeElement.dataset.index, "39");
+      assert.equal(plays, started);
+      enter(false);
+      release();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(plays, started + 1);
+      assert.equal(lastPlay.url, streams[39].url);
+    } finally {
+      host.removeEventListener("click", select);
+      closeDetail();
+      globalThis.groups = previous;
+      updateSettings({ [SEEN]: settings[SEEN], useAddonOrder: settings.useAddonOrder });
+    }
+  });
+}
+
+test("a held remote OK cannot choose Plain or play a source on the next key repeat", async () => {
+  await useRemote();
+  updateSettings(BADGE_DEFAULTS);
+  await open();
+  let playClicks = 0;
+  host.addEventListener("click", event => {
+    if (event.target.dataset.action === "play-stream") playClicks++;
+    else void handleDetailClick(event.target);
+  });
+  host.querySelector('[data-action="toggle-sources"]').focus();
+  const enter = repeat => document.activeElement.dispatchEvent(keydown("Enter",{repeat}));
+  enter(false);
+  assert.equal(document.activeElement.dataset.choice,"plain");
+  enter(true);
+  assert.ok(chooser(),"opening Sources must not select the first choice on repeat");
+  enter(false);
+  assert.equal(chooser(),null);
+  assert.equal(getSettings()[STYLE],"plain");
+  enter(true);
+  assert.equal(playClicks,0,"repeating the chooser press cannot also play");
+  const row = host.querySelector(".stream");
+  assert.ok(row,"the list stays open");
+  row.focus();
+  enter(false);
+  assert.equal(playClicks,1,"a fresh, deliberate press still selects a source");
+  closeDetail();
+
+  const previous = globalThis.groups;
+  try {
+    globalThis.groups = [{ ...previous[0], streams: Array.from({ length: 6 }, (_, i) => ({
+      url: "https://media.invalid/" + i, name: i === 5 ? "Uncached 720p" : "1080p",
+    })) }];
+    await open();
+    await toggle();
+    for (const action of ["source-separate", "source-limit"]) {
+      host.querySelector('[data-action="' + action + '"]').focus();
+      enter(false);
+      enter(true);
+      assert.equal(document.activeElement.dataset.action, action);
+      assert.equal(document.activeElement.getAttribute("aria-pressed"), "true");
+    }
+    assert.equal(sourceIds().length, 4);
+    enter(false);
+    assert.equal(sourceIds().length, 6);
+  } finally {
+    closeDetail();
+    globalThis.groups = previous;
+  }
+
+  updateSettings({...BADGE_DEFAULTS, hideWords:"episode"});
+  try {
+    await open();
+    assert.equal(host.querySelector('[data-action="toggle-sources"]'),null);
+    host.querySelector('[data-action="show-filtered"]').focus();
+    enter(false);
+    assert.equal(document.activeElement.dataset.choice,"plain");
+    enter(false);
+    assert.equal(chooser(),null);
+    assert.equal(document.activeElement.dataset.action,"show-filtered","return to the filtered list control");
+    assert.ok(host.contains(document.activeElement));
+    enter(true);
+    assert.equal(sourceIds().length,2,"repeating the choice must not hide the revealed rows");
+    enter(false);
+    assert.equal(sourceIds().length,0,"a fresh press still hides the filtered rows");
+    assert.equal(playClicks,1);
+  } finally {
+    closeDetail();
+    updateSettings({hideWords:""});
+  }
+});
+
+test("the chooser uses this page's safe facts and a labelled partial example, never provider text", async () => {
+  const prior = groups;
+  const stream = { url:"https://private.invalid/token", name:"SECRET_NAME 720p HDR", description:"SECRET_DESC AV1" };
+  globalThis.groups = [{transportUrl:"synthetic",addonName:"SECRET_ADDON",streams:[stream]}];
+  updateSettings(BADGE_DEFAULTS);
+  try {
+    await open(); await toggle();
+    const samples = chooser().querySelectorAll(".sb-sample");
+    assert.equal(samples.length,4);
+    for (const i of [0,2]) {
+      assert.ok(samples[i].querySelector('[data-badge="quality.720p"]'));
+      assert.ok(samples[i].querySelector('[data-badge="codec.av1"]'));
+      assert.match(samples[i].textContent,/source list/i);
+      assert.match(samples[i+1].textContent,/example.*unknown/i);
+      assert.equal(samples[i+1].querySelectorAll(".source-badge").length,1);
+    }
+    assert.doesNotMatch(chooser().innerHTML,/SECRET|private\.invalid|cached\.cached|audio\.atmos/);
+  } finally { closeDetail(); globalThis.groups = prior; }
+});
+
+test("playback gets the chosen row once, rejects unadmitted URLs and retires it with the selection", async () => {
+  const prior = groups;
+  const stream = { url:"https://private.invalid/a", name:"SECRET_NAME 720p HDR AV1" };
+  globalThis.groups = [{transportUrl:"synthetic",addonName:"SECRET_ADDON",streams:[stream]}];
+  updateSettings({[SEEN]:true});
+  try {
+    await open(); await toggle();
+    const clicks = plays;
+    const pending = handleDetailClick(host.querySelector(".stream"));
+    assert.equal(plays,clicks+1,"no wait before play");
+    await pending;
+    const read = lastPlay.options.sourcePresentation;
+    assert.equal(typeof read,"function");
+    assert.equal(read("https://private.invalid/no"),null);
+    // Once the row has been drawn, reading the sheet must never look at provider text again.
+    Object.defineProperty(stream,"name",{get(){ throw new Error("parsed twice"); }});
+    const facts = read(stream.url);
+    assert.equal(facts.quality,"720p");
+    assert.deepEqual(facts.facts,["AV1"]);
+    assert.equal(facts.showsCached,false);
+    assert.doesNotMatch(JSON.stringify(facts),/SECRET|private\.invalid/);
+    assert.equal(read(stream.url),facts);
+    activeProfile().kids = true;
+    assert.equal(read(stream.url),null);
+    activeProfile().kids = false;
+    const profile = addProfile("Other","B");
+    try { assert.equal(read(stream.url),null); } finally { deleteProfile(profile.id); }
+    closeDetail();
+    assert.equal(read(stream.url),null);
+  } finally { activeProfile().kids = false; closeDetail(); globalThis.groups = prior; }
+});
+
+for (const event of ["vortx:profile-changed","vortx:addons-changed"]) {
+  test(`an open source chooser and the selected source retire immediately on ${event}`, async () => {
+    const key = "vortx.web.addons.v1", previous = store.get(key);
+    const addon = {transportUrl:"https://private.invalid/manifest.json"};
+    const grant = granted => {
+      if (event === "vortx:addons-changed") store.set(key,JSON.stringify(granted ? [addon.transportUrl] : []));
+      else activeProfile().kids = !granted;
+      window.dispatchEvent(new Event(event));
+    };
+    const show = async () => {
+      await openDetail(host,[addon],"movie","fixture");
+      await new Promise(resolve => setImmediate(resolve));
+      await toggle();
+    };
+    store.set(key,JSON.stringify([addon.transportUrl]));
+    try {
+      updateSettings(BADGE_DEFAULTS);
+      await show();
+      grant(true);
+      assert.ok(chooser(),"a sync with the same viewer and installation does not cancel a choice");
+      grant(false);
+      assert.ok(!chooser(),"the modal must disappear before another click");
+      assert.equal(getSettings()[SEEN],false);
+      grant(true);
+      assert.ok(!chooser());
+      updateSettings({[SEEN]:true});
+      await show();
+      await handleDetailClick(host.querySelector(".stream"));
+      const { url, options } = lastPlay;
+      assert.ok(options.sourcePresentation(url));
+      grant(false); grant(true);
+      assert.equal(options.sourcePresentation(url),null,"a revoked source cannot regain its previous viewer");
+    } finally {
+      closeDetail();
+      activeProfile().kids = false;
+      if (previous === undefined) store.delete(key); else store.set(key,previous);
+    }
+  });
+}
+
+const markField = index => host.querySelector(`select[data-mark="${index}"]`);
+function chooseMark(field, value) {
+  field.value = value;
+  field.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+}
+
+test("personal source badges preview real facts without changing order, warning labels or what plays", async () => {
+  const previous = groups;
+  globalThis.groups = [{ transportUrl:"synthetic", addonName:"Lamp", streams:[
+    { url:"https://media.invalid/a", name:"Film 4K DV HEVC", description:"WEB-DL 18.4 GB" },
+    { url:"https://media.invalid/b", name:"Film 1080p CAM" },
+  ] }];
+  try {
+    updateSettings({ ...BADGE_DEFAULTS, [SEEN]:true });
+    await open(); await toggle();
+    const before = sourceIds(), count = plays;
+    assert.equal(before.length,2);
+    assert.equal(host.querySelector("[data-personal-mark]"), null);
+    closeDetail();
+    renderSettings(host);
+    const star = markField(0);
+    assert.ok(star);
+    assert.equal(host.querySelectorAll("select[data-mark]").length,3);
+    assert.match(star.getAttribute("aria-label"), /star/i);
+    assert.doesNotMatch(star.textContent,/verified|protected|cache|instant|playable|service|direct|CAM/i);
+    const shared = JSON.stringify(getSettings());
+    star.focus();
+    chooseMark(star,"4K");
+    assert.equal(document.activeElement,star);
+    const preview = host.querySelector("[data-mark-preview]");
+    assert.match(preview.textContent,/4K.*My star/);
+    chooseMark(markField(1),"1080p");
+    assert.match(preview.textContent,/1080p.*My heart/);
+    chooseMark(markField(2),"HEVC");
+    assert.match(preview.textContent,/HEVC.*My diamond/);
+    assert.equal(JSON.stringify(getSettings()),shared);
+    assert.doesNotMatch((await import("./store.ts")).exportBackup(),/source-marks|My star|HEVC/);
+    for (const style of ["classic","plain","tinted"]) {
+      updateSettings({ [STYLE]:style, compactLabels:style === "plain" });
+      await open(); await toggle();
+      assert.deepEqual(sourceIds(),before);
+      const [a,b] = host.querySelectorAll(".stream");
+      assert.match(a.textContent,/My star.*My diamond/);
+      assert.doesNotMatch(a.textContent,/My heart/);
+      assert.match(b.textContent,/My heart/);
+      assert.match(b.getAttribute("aria-label"),/cam/i);
+      assert.match(document.getElementById(a.getAttribute("aria-describedby")).textContent,/My star.*My diamond/);
+      if (style !== "classic") assert.ok(b.querySelector('[data-badge="warning.cam"]'));
+      assert.equal(plays,count);
+      if (style === "tinted") {
+        await handleDetailClick(b);
+        assert.equal(lastPlay.url,"https://media.invalid/b");
+        assert.doesNotMatch(JSON.stringify(lastPlay.options.sourcePresentation(lastPlay.url)),/My heart|source-marks/);
+      }
+      closeDetail();
+    }
+    renderSettings(host);
+    for (let i = 0; i < 3; i++) chooseMark(markField(i),"off");
+    assert.equal([...store.keys()].some(key => key.startsWith("vortx.web.source-marks.")),false);
+    assert.equal(host.querySelector("[data-personal-mark]"),null);
+  } finally { globalThis.groups = previous; closeDetail(); updateSettings({ compactLabels:false }); }
+});
+
+test("a mounted preview, stale select and rendered personal descriptions retire on viewer changes", async () => {
+  const key = "vortx.web.activeProfile.v1", owner = activeProfile().id;
+  const swap = id => {
+    store.set(key,id);
+    window.dispatchEvent(Object.assign(new Event("storage"),{key}));
+  };
+  renderSettings(host);
+  const old = markField(0);
+  assert.ok(old);
+  chooseMark(old,"4K");
+  const record = [...store.keys()].find(key => key.startsWith("vortx.web.source-marks."));
+  const saved = store.get(record);
+  swap("removed");
+  assert.equal(host.querySelector("[data-personal-mark]"),null);
+  swap(owner);
+  chooseMark(old,"720p");
+  assert.equal(store.get(record),saved);
+  try {
+    await open(); await toggle();
+    const row = host.querySelector(".stream");
+    assert.ok(row.querySelector("[data-personal-mark]"));
+    swap("removed");
+    assert.equal(host.querySelector("[data-personal-mark]"),null);
+    assert.equal(row.getAttribute("aria-describedby"),null);
+    swap(owner);
+    assert.equal(host.querySelector("[data-personal-mark]"),null);
+  } finally { closeDetail(); store.delete(record); swap(owner); }
+});
+
+test("a storage switch during Settings cannot place another viewer's badges under the previous name", async () => {
+  const { setActiveProfile } = await import("./profiles.ts");
+  const original = activeProfile().id, get = localStorage.getItem;
+  const other = addProfile("Second","B");
+  try {
+    renderSettings(host);
+    chooseMark(markField(0),"4K");
+    setActiveProfile(original);
+    let switched = false;
+    localStorage.getItem = key => {
+      if (!switched && key.startsWith("vortx.source-checks.")) {
+        switched = true;
+        store.set("vortx.web.activeProfile.v1", other.id);
+      }
+      return get(key);
+    };
+    renderSettings(host);
+    assert.ok(switched);
+    assert.doesNotMatch(host.querySelector(".settings-identity").textContent,/Second/);
+    assert.equal(host.querySelector("[data-personal-mark]")?.textContent ?? "","");
+    assert.ok(!markField(0));
+  } finally {
+    localStorage.getItem = get;
+    setActiveProfile(original);
+    deleteProfile(other.id);
+    for (const key of store.keys()) if (key.startsWith("vortx.web.source-marks.")) store.delete(key);
+  }
+});

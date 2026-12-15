@@ -38,8 +38,8 @@ function deferred(value = undefined) {
   gates.push(gate);
   return gate;
 }
-function request(stream = { infoHash: HASH }) {
-  const pending = desktop.playTorrent(stream);
+function request(stream = { infoHash: HASH }, context = { id: "tt5", type: "movie" }) {
+  const pending = desktop.playTorrent(stream, 0, context);
   requests.push(pending);
   void pending.catch(() => undefined);
   return pending;
@@ -66,9 +66,13 @@ function closePlayer() {
     releaseNative,
     el: () => null,
     teardownMedia: () => undefined,
+    endSessionMemory: () => undefined,
     document: { fullscreenElement: null },
     PLAYER_HOST_ID: "player",
+    playerLauncher: null,
+    manualAudio: null,
     playToken: 0,
+    sourceGen: 0,
     sessionFallbacks: [],
     sessionIndex: 0,
     sessionOptions: {},
@@ -76,19 +80,32 @@ function closePlayer() {
   close();
 }
 function httpSourcePlayer(played) {
+  let linkPosition = 37;
   return productionFunction("../views/detail.ts", "async function playStream(", "/** The episode that follows", {
     state: null,
-    isDesktop: () => false,
-    nativePlaybackOwned: desktop.nativePlaybackOwned,
-    nativePlaybackActive: desktop.nativePlaybackActive,
+    detailActionToken: 0,
+    captureProgressAdmission: () => () => true,
+    activeProfile: () => ({ id: "fixture" }),
+    sourceAnchor: () => null,
+    admittedGroups: () => [],
+    desktop,
+    torrentMovie: productionFunction("../views/detail.ts", "function torrentMovie(", "// Cache only within this Detail", {}, "torrentMovie"),
+    isTorrent: productionFunction("./streamRanking.ts", "export function isTorrent(", "/** A playable stream:", {}, "isTorrent"),
+    sourcePreferences: () => ({ hideUnknownSize: false, hideUnknownAudio: false, guardAutoQuality: false }),
     releaseNative,
     rankedFiltered: () => [],
+    continuityGroups: () => [],
     releases: () => undefined,
     rememberSourceOutcome: () => undefined,
     playbackFallbacks: () => [],
     getSettings: () => ({ sourceOrder: ["debrid", "usenet", "torrent", "direct"] }),
     play: (...args) => { played.push(args); return Promise.resolve(); },
     currentPlayToken: () => 0,
+    useLinkOffer: () => {
+      const position = linkPosition;
+      linkPosition = undefined;
+      return position;
+    },
   }, "playStream");
 }
 
@@ -108,6 +125,37 @@ after(() => {
   if (previousTauri === undefined) delete globalThis.__TAURI__;
   else globalThis.__TAURI__ = previousTauri;
   globalThis.fetch = previousFetch;
+});
+
+test("a rejected file cannot revoke a pending start or stop a running native session", async () => {
+  const creating = deferred({ ok: true });
+  prepare = () => creating.promise;
+  const pending = request();
+  await waitFor(() => creates.length === 1);
+  const rejected = request({ infoHash: HASH }, { id: "tt5", type: "series" });
+  creating.resolve();
+  assert.equal(await pending, true);
+  assert.equal(await rejected, false);
+  assert.equal(desktop.nativePlaybackActive(), true);
+  const before = calls.slice();
+  for (const stream of [{ infoHash: HASH, fileIdx: "0" }, { infoHash: [], fileIdx: 0 }, { infoHash: HASH, fileIdx: null }]) {
+    assert.equal(await request(stream), false);
+    assert.equal(desktop.nativePlaybackActive(), true);
+  }
+  assert.deepEqual(calls, before);
+  assert.equal(creates.length, 1);
+});
+
+test("queued playback uses the exact hash, index and trackers admitted before the first await", async () => {
+  const stream = { infoHash: HASH, fileIdx: 0, sources: ["tracker:https://first.invalid/announce"] };
+  const pending = request(stream);
+  stream.infoHash = "b".repeat(40);
+  stream.fileIdx = 17;
+  stream.sources[0] = "tracker:https://second.invalid/announce";
+  assert.equal(await pending, true);
+  assert.equal(calls.find(([command]) => command === "mpv_play")[1].url, `http://127.0.0.1:54321/${HASH}/0`);
+  assert.equal(creates[0][0], `http://127.0.0.1:54321/${HASH}/create`);
+  assert.equal(JSON.parse(creates[0][1].body).peerSearch.sources[0], "tracker:https://first.invalid/announce");
 });
 
 test("closing the actual player revokes deferred native preparation before mpv starts", async () => {
@@ -134,8 +182,16 @@ test("an actual HTTP source switch revokes native preparation without awaiting t
   const native = request();
   await waitFor(() => creates.length === 1);
   const played = [];
-  const switching = httpSourcePlayer(played)({ url: "https://media.invalid/new.mp4" });
+  const switchSource = httpSourcePlayer(played);
+  assert.equal(desktop.isDesktop(), true);
+  await switchSource({ infoHash: HASH, fileIdx: "0" });
+  assert.equal(desktop.nativePlaybackOwned(), true, "an invalid file cannot revoke the pending owner");
+  assert.equal(played.length, 0);
+  assert.equal(creates.length, 1);
+  const switching = switchSource({ url: "https://media.invalid/new.mp4" });
   assert.equal(played.length, 1, "in-page play stays in the synchronous user-activation path");
+  assert.equal(played[0][0], "https://media.invalid/new.mp4");
+  assert.equal(played[0][2].startSeconds, 37, "the rejected file did not consume the link time");
   assert.equal(desktop.nativePlaybackOwned(), false);
   assert.equal(desktop.nativePlaybackActive(), false);
   creating.resolve();

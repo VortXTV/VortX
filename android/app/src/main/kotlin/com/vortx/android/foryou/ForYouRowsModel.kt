@@ -1,5 +1,8 @@
 package com.vortx.android.foryou
 
+import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.data.ContinueWatchingSnapshot
+import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -8,6 +11,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.ZoneOffset
+
+internal typealias SmartWatched = Set<Pair<MediaType, String>>
+
+/** Saved membership is not viewing history. Unknown history must not reveal a filtered row. */
+internal fun smartWatched(expected: ContinueWatchingOwner, snapshot: ContinueWatchingSnapshot?): SmartWatched? =
+    snapshot?.takeIf { it.owner == expected }?.items?.filter { it.watched }?.mapTo(hashSetOf()) { it.type to it.id }
+
+internal fun SmartCollectionRules.visibleTitles(raw: List<MetaItem>, watched: SmartWatched?): List<MetaItem>? =
+    if (!hideWatched) raw else watched?.let { seen -> raw.filterNot { it.type to it.id in seen } }
 
 /** One fetched For You row: an interest row (with its plan) or a smart collection pinned to Home. */
 data class ForYouInterestRow(val plan: ForYouRowPlan, val items: List<MetaItem>)
@@ -37,13 +49,14 @@ internal class ForYouRowsModel(
     private var collectionJob: Job? = null
     private var collectionRequest: Any? = null
     private var owned: Set<String> = emptySet()
-    private var watched: Set<String> = emptySet()
+    private var watched: SmartWatched? = null
+    private var collectionScope: Pair<String, LocalDate>? = null
     private var pinned: List<SmartCollection> = emptyList()
     private var published = ForYouRows()
 
     /** [enabled] is false for a kids profile or before the profile's saved choices are known: clear. */
     fun refresh(profileId: String?, interests: ForYouInterests?, collections: List<SmartCollection>,
-                owned: Set<String>, watched: Set<String>, enabled: Boolean) {
+                owned: Set<String>, watched: SmartWatched?, enabled: Boolean) {
         this.owned = owned
         this.watched = watched
         if (!enabled || profileId == null) { clear(); return }
@@ -53,13 +66,21 @@ internal class ForYouRowsModel(
         publish()
     }
 
-    fun clear() {
+    /** A local history result only re-filters the active rows. It cannot start another lookup. */
+    fun updateWatched(watched: SmartWatched?) {
+        this.watched = watched
+        publish()
+    }
+
+    fun clear(notify: Boolean = true) {
+        watched = null
+        collectionScope = null
         collectionRequest = null
         interestJob?.cancel(); collectionJob?.cancel()
         interestJob = null; collectionJob = null
         interestKey = null; collectionKey = null
         interestRaw = emptyList(); collectionRaw.clear(); pinned = emptyList()
-        publish()
+        if (notify) publish() else published = ForYouRows()
     }
 
     private fun refreshInterests(profileId: String, interests: ForYouInterests?, day: LocalDate) {
@@ -86,8 +107,12 @@ internal class ForYouRowsModel(
     }
 
     private fun refreshCollections(profileId: String, collections: List<SmartCollection>, day: LocalDate) {
+        if (collectionScope != (profileId to day)) {
+            collectionScope = profileId to day
+            collectionRaw.clear()
+        }
         pinned = collections
-        val key = "$profileId|$day|" + collections.joinToString(",") { "${it.id}=${it.rules}" }
+        val key = "$profileId|$day|" + collections.joinToString(",", transform = ::rawKey)
         if (key == collectionKey) return
         collectionRequest = null
         collectionJob?.cancel()
@@ -127,7 +152,7 @@ internal class ForYouRowsModel(
             },
             collections = pinned.mapNotNull { collection ->
                 val raw = collectionRaw[rawKey(collection)] ?: return@mapNotNull null
-                val items = if (collection.rules.hideWatched) raw.filterNot { it.id in watched } else raw
+                val items = collection.rules.visibleTitles(raw, watched) ?: return@mapNotNull null
                 items.takeIf { it.isNotEmpty() }?.let { ForYouCollectionRow(collection, it) }
             },
         )
@@ -135,8 +160,8 @@ internal class ForYouRowsModel(
     }
 
     companion object {
-        /** Raw results depend only on the rules, so renaming or pinning a collection reuses them. */
-        fun rawKey(collection: SmartCollection) = "${collection.id}|${collection.rules}"
+        /** Hide watched is a local filter, never an additional Discover query. */
+        fun rawKey(collection: SmartCollection) = "${collection.id}|${collection.rules.copy(hideWatched = false)}"
 
         /** Titles for one collection's rules (also the builder's live preview). */
         suspend fun titles(rules: SmartCollectionRules,

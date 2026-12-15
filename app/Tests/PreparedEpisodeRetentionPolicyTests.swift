@@ -794,6 +794,746 @@ struct PreparedEpisodeRetentionPolicyTests {
                 && expired.evaluate(targetEpisodeID: "show:1:2", position: 660, duration: 1_200, now: 160) != nil,
             "an expired ready value changes the policy and launches its refresh"
         )
+
+        // A refresh never replaces the retained source with a different one (2026-12-12 incident: the 75 %
+        // re-warm swapped a ready debrid HTTP value for a raw P2P torrent that decoded 640x480).
+        let incidentHash = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+        let retainedDebridHTTP = PreparedSourceIdentity(
+            sourceURL: "https://addon.debrid.example/resolve/s2e16.mkv", infoHash: nil, fileIdx: nil,
+            playbackURL: "https://addon.debrid.example/resolve/s2e16.mkv"
+        )
+        let refreshedRawTorrent = PreparedSourceIdentity(
+            sourceURL: nil, infoHash: incidentHash, fileIdx: 3,
+            playbackURL: "http://127.0.0.1:11470/\(incidentHash.lowercased())/3"
+        )
+        let refreshedRawTorrentLowercased = PreparedSourceIdentity(
+            sourceURL: nil, infoHash: incidentHash.lowercased(), fileIdx: 3,
+            playbackURL: "http://127.0.0.1:11470/\(incidentHash.lowercased())/3"
+        )
+        expect(
+            !PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedDebridHTTP, refreshed: refreshedRawTorrent
+            ),
+            "a refresh never replaces a debrid HTTP value with a raw P2P torrent"
+        )
+        expect(
+            PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: refreshedRawTorrent, refreshed: refreshedRawTorrentLowercased
+            ),
+            "the same raw torrent re-created by a refresh is the same source (hash compared case-insensitively)"
+        )
+        expect(
+            !PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: refreshedRawTorrent,
+                refreshed: PreparedSourceIdentity(
+                    sourceURL: nil, infoHash: incidentHash, fileIdx: 4,
+                    playbackURL: "http://127.0.0.1:11470/\(incidentHash.lowercased())/4"
+                )
+            ),
+            "another file of the same season pack is a different source"
+        )
+        let retainedDebridRef = PreparedSourceIdentity(
+            sourceURL: nil, infoHash: incidentHash, fileIdx: 3,
+            debridService: "realDebrid", debridInfoHash: incidentHash, debridFileIdx: 3, debridFileId: 7,
+            playbackURL: "https://download.debrid.example/minted-a/s2e16.mkv"
+        )
+        let refreshedDebridRef = PreparedSourceIdentity(
+            sourceURL: nil, infoHash: incidentHash.lowercased(), fileIdx: 3,
+            debridService: "realDebrid", debridInfoHash: incidentHash.lowercased(), debridFileIdx: 3,
+            debridFileId: 7,
+            playbackURL: "https://download.debrid.example/minted-b/s2e16.mkv"
+        )
+        expect(
+            PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedDebridRef, refreshed: refreshedDebridRef
+            ),
+            "the same debrid ref with a newly minted link is the same source"
+        )
+        expect(
+            !PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedDebridRef, refreshed: refreshedRawTorrent
+            ),
+            "a debrid-resolved torrent never yields to the same hash streamed raw over P2P"
+        )
+        expect(
+            !PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedDebridHTTP,
+                refreshed: PreparedSourceIdentity(
+                    sourceURL: "https://other.example/stream/s2e16.mkv", infoHash: nil, fileIdx: nil,
+                    playbackURL: "https://other.example/stream/s2e16.mkv"
+                )
+            ),
+            "two different HTTP links are different sources"
+        )
+        let retainedUsenet = PreparedSourceIdentity(
+            sourceURL: "https://indexer.example/nzb/abc.nzb", infoHash: nil, fileIdx: nil,
+            debridService: "torBox", debridInfoHash: "", debridFileIdx: nil, debridFileId: nil,
+            playbackURL: "http://127.0.0.1:11471/usenet/first"
+        )
+        expect(
+            PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedUsenet,
+                refreshed: PreparedSourceIdentity(
+                    sourceURL: "https://indexer.example/nzb/abc.nzb", infoHash: nil, fileIdx: nil,
+                    debridService: "torBox", debridInfoHash: "", debridFileIdx: nil, debridFileId: nil,
+                    playbackURL: "http://127.0.0.1:11471/usenet/second"
+                )
+            ),
+            "the same NZB re-resolved to a new local stream is the same source"
+        )
+        expect(
+            !PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedUsenet,
+                refreshed: PreparedSourceIdentity(
+                    sourceURL: "https://indexer.example/nzb/other.nzb", infoHash: nil, fileIdx: nil,
+                    debridService: "torBox", debridInfoHash: "", debridFileIdx: nil, debridFileId: nil,
+                    playbackURL: "http://127.0.0.1:11471/usenet/second"
+                )
+            ),
+            "a different NZB is a different source even through the same service"
+        )
+
+        // The 75 percent rewarm keeps the 40 percent value when the refresh returns another source. Replay of
+        // the incident clock: duration 1398.037 s, uptime 3209 at the gate, ready at 3230, refresh at 4144
+        // (value 914 s old), refresh completion at 4177. The forty percent gate is 559.215 s, so the tick that
+        // launched attempt 1 (heartbeat-truncated as 558/1398) sat just past it.
+        var incident = PreparedEpisodeAttemptPolicy()
+        let incidentDuration = 1_398.037
+        let incidentFirst = incident.evaluate(
+            targetEpisodeID: "show:2:16", position: 559.3, duration: incidentDuration, now: 3_209
+        )
+        expect(
+            incidentFirst?.sequence == 1 && incidentFirst?.refreshesReadyValue == false,
+            "the incident's forty percent tick launches attempt 1"
+        )
+        expect(
+            incidentFirst.map { incident.complete($0, succeeded: true, now: 3_230) } == .ready,
+            "attempt 1 (the debrid HTTP pick) becomes the ready value"
+        )
+        let incidentRefresh = incident.evaluate(
+            targetEpisodeID: "show:2:16", position: 1_048.6, duration: incidentDuration, now: 4_144
+        )
+        expect(
+            incidentRefresh?.sequence == 2 && incidentRefresh?.refreshesReadyValue == true,
+            "the 75 percent window refreshes the 914 s old value"
+        )
+        expect(
+            incidentRefresh.map {
+                incident.complete(
+                    $0,
+                    succeeded: PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                        retained: retainedDebridHTTP, refreshed: refreshedRawTorrentLowercased
+                    ),
+                    now: 4_177
+                )
+            } == .keptPrevious,
+            "a refresh that comes back with the raw torrent keeps the debrid value"
+        )
+        expect(
+            incident.ready && incident.readyAt == 3_230,
+            "the forty percent value stays ready with its original readiness time"
+        )
+        expect(
+            incident.evaluate(
+                targetEpisodeID: "show:2:16", position: 1_300, duration: incidentDuration, now: 4_300
+            ) == nil,
+            "nothing else re-resolves the value before the advance"
+        )
+
+        // A same-source rewarm drops the value only for a status that proves the link is gone: 404 or 410, or
+        // a 403 that a second probe answers with 403 again. 408, 425, 429 and every 5xx say the server is busy
+        // or failing, not that the link died (2026-12-13: one 429 or 503 on the 75 percent rewarm dropped the
+        // prepared episode and the advance resolved cold). A timeout proves nothing and keeps the value.
+        expect(
+            [404, 410].allSatisfy { PreparedEpisodeRewarmPolicy.verdict(statusCode: $0) == .dead },
+            "404 and 410 prove the retained link dead"
+        )
+        expect(
+            PreparedEpisodeRewarmPolicy.verdict(statusCode: 403) == .deadIfConfirmed,
+            "a 403 is dead only when a second probe confirms it"
+        )
+        expect(
+            [408, 425, 429, 500, 502, 503, 504, 599].allSatisfy {
+                PreparedEpisodeRewarmPolicy.verdict(statusCode: $0) == .transient
+            },
+            "408, 425, 429 and every 5xx are transient"
+        )
+        expect(
+            [nil, 200, 206, 302, 400, 401, 451].allSatisfy { (status: Int?) -> Bool in
+                PreparedEpisodeRewarmPolicy.verdict(statusCode: status) == .inconclusive
+            },
+            "a timeout, a server that ignored Range or any other status proves nothing"
+        )
+
+        func readyForRewarm() -> (PreparedEpisodeAttemptPolicy, PreparedEpisodeAttemptPolicy.Attempt?) {
+            var policy = PreparedEpisodeAttemptPolicy()
+            let first = policy.evaluate(targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0)
+            _ = first.map { policy.complete($0, succeeded: true, now: 10) }
+            let rewarm = policy.evaluate(targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 500)
+            return (policy, rewarm)
+        }
+
+        // A transient status keeps the value and schedules exactly one retry after the backoff.
+        let busyStart = readyForRewarm()
+        var busy = busyStart.0
+        let busyRewarm = busyStart.1
+        expect(
+            busyRewarm.map { busy.complete($0, succeeded: false, now: 510) } == .keptPrevious,
+            "a rewarm that answered 503 completes as kept previous"
+        )
+        let busyRefusal = busyRewarm.map { busy.rewarmRefused($0, statusCode: 503, now: 510) }
+        expect(
+            busyRefusal == .retryScheduled(at: 510 + PreparedEpisodeAttemptPolicy.rewarmRetryDelay)
+                && busy.ready && busy.readyAt == 10,
+            "a transient status keeps the ready value and schedules one retry with backoff"
+        )
+        expect(
+            busy.evaluate(targetEpisodeID: "show:1:2", position: 770, duration: 1_000, now: 520) == nil,
+            "the retry waits out its backoff"
+        )
+        do {
+            let delay = PreparedEpisodeRewarmPolicy.RetryBudget.delay
+            var budget = PreparedEpisodeRewarmPolicy.RetryBudget()
+            expect(
+                budget.refused(statusCode: 503, confirmingForbidden: false, now: 100) == .retryScheduled(at: 100 + delay)
+                    && budget.takeDueRetry(now: 100 + delay - 0.001) == nil,
+                "a scheduled retry is not due a moment before its backoff ends"
+            )
+            expect(
+                budget.takeDueRetry(now: 100 + delay) == false && budget.takeDueRetry(now: 100 + delay + 1) == nil,
+                "it is due exactly when the backoff ends, and is taken once"
+            )
+        }
+        let busyRetry = busy.evaluate(
+            targetEpisodeID: "show:1:2", position: 790, duration: 1_000,
+            now: 510 + PreparedEpisodeAttemptPolicy.rewarmRetryDelay
+        )
+        expect(
+            busyRetry?.refreshesReadyValue == true && busyRetry?.confirmsForbidden == false,
+            "after the backoff the value is re-warmed once more, same source"
+        )
+        _ = busyRetry.map { busy.complete($0, succeeded: false, now: 600) }
+        expect(
+            busyRetry.map { busy.rewarmRefused($0, statusCode: 429, now: 600) } == .kept && busy.ready,
+            "a second transient status keeps the value without another retry"
+        )
+        expect(
+            busy.evaluate(targetEpisodeID: "show:1:2", position: 900, duration: 1_000, now: 700) == nil
+                && busy.evaluate(targetEpisodeID: "show:1:2", position: 990, duration: 1_000, now: 900) == nil,
+            "the transient retry is spent once per target"
+        )
+
+        // A retry that succeeds renews the value.
+        var recovered = readyForRewarm()
+        _ = recovered.1.map { recovered.0.complete($0, succeeded: false, now: 510) }
+        _ = recovered.1.map { recovered.0.rewarmRefused($0, statusCode: 502, now: 510) }
+        let recoveredRetry = recovered.0.evaluate(
+            targetEpisodeID: "show:1:2", position: 790, duration: 1_000, now: 540
+        )
+        expect(
+            recoveredRetry.map { recovered.0.complete($0, succeeded: true, now: 545) } == .ready
+                && recovered.0.readyAt == 545,
+            "a retry that warms renews the value"
+        )
+
+        // 404 and 410 drop the value at once.
+        var gone = readyForRewarm()
+        _ = gone.1.map { gone.0.complete($0, succeeded: false, now: 510) }
+        expect(
+            gone.1.map { gone.0.rewarmRefused($0, statusCode: 410, now: 510) } == .deadLink,
+            "a 410 proves the link dead with no retry"
+        )
+
+        // A 403 is probed a second time; only a second 403 drops the value.
+        var forbidden = readyForRewarm()
+        _ = forbidden.1.map { forbidden.0.complete($0, succeeded: false, now: 510) }
+        expect(
+            forbidden.1.map { forbidden.0.rewarmRefused($0, statusCode: 403, now: 510) }
+                == .retryScheduled(at: 510 + PreparedEpisodeAttemptPolicy.rewarmRetryDelay)
+                && forbidden.0.ready,
+            "a first 403 keeps the value and schedules a confirming probe"
+        )
+        let confirming = forbidden.0.evaluate(
+            targetEpisodeID: "show:1:2", position: 790, duration: 1_000,
+            now: 510 + PreparedEpisodeAttemptPolicy.rewarmRetryDelay
+        )
+        expect(confirming?.confirmsForbidden == true, "the second probe is marked as the 403 confirmation")
+        _ = confirming.map { forbidden.0.complete($0, succeeded: false, now: 540) }
+        expect(
+            confirming.map { forbidden.0.rewarmRefused($0, statusCode: 403, now: 540) } == .deadLink,
+            "a second 403 confirms the dead link"
+        )
+        var forbiddenThenBusy = readyForRewarm()
+        _ = forbiddenThenBusy.1.map { forbiddenThenBusy.0.complete($0, succeeded: false, now: 510) }
+        _ = forbiddenThenBusy.1.map { forbiddenThenBusy.0.rewarmRefused($0, statusCode: 403, now: 510) }
+        let unconfirmed = forbiddenThenBusy.0.evaluate(
+            targetEpisodeID: "show:1:2", position: 790, duration: 1_000, now: 540
+        )
+        _ = unconfirmed.map { forbiddenThenBusy.0.complete($0, succeeded: false, now: 545) }
+        expect(
+            unconfirmed.map { forbiddenThenBusy.0.rewarmRefused($0, statusCode: 503, now: 545) } == .kept
+                && forbiddenThenBusy.0.ready,
+            "a 403 the second probe does not repeat keeps the value"
+        )
+
+        // Any other status, or none at all, keeps the value with no retry.
+        var unknown = readyForRewarm()
+        _ = unknown.1.map { unknown.0.complete($0, succeeded: false, now: 510) }
+        expect(
+            unknown.1.map { unknown.0.rewarmRefused($0, statusCode: 401, now: 510) } == .kept
+                && unknown.0.evaluate(targetEpisodeID: "show:1:2", position: 900, duration: 1_000, now: 900) == nil,
+            "an inconclusive status keeps the value and schedules nothing"
+        )
+        var nextTarget = busy
+        expect(
+            nextTarget.evaluate(targetEpisodeID: "show:1:3", position: 400, duration: 1_000, now: 1_000)?
+                .sequence == 1,
+            "a new target starts with its own transient retry"
+        )
+
+        var deadLink = PreparedEpisodeAttemptPolicy()
+        let deadFirst = deadLink.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0
+        )
+        _ = deadFirst.map { deadLink.complete($0, succeeded: true, now: 10) }
+        let deadRefresh = deadLink.evaluate(
+            targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 500
+        )
+        expect(
+            deadRefresh.map { deadLink.complete($0, succeeded: false, now: 510) } == .keptPrevious,
+            "the failed rewarm completes as kept previous"
+        )
+        deadLink.retainedValueDied()
+        expect(!deadLink.ready && deadLink.readyAt == nil, "a dead retained link is dropped")
+        expect(
+            deadLink.evaluate(targetEpisodeID: "show:1:2", position: 800, duration: 1_000, now: 600) == nil
+                && deadLink.evaluate(
+                    targetEpisodeID: "show:1:2", position: 950, duration: 1_000, now: 900
+                ) == nil,
+            "after a dead link no new preparation runs for that target, near credits included"
+        )
+        expect(
+            deadLink.evaluate(targetEpisodeID: "show:1:3", position: 400, duration: 1_000, now: 1_000)?
+                .sequence == 1,
+            "the following episode prepares normally"
+        )
+
+        // A slow raw torrent warm is not retained (2026-12-12: the prepared torrent's 8 MiB head took 14.3 s,
+        // about 0.56 MiB/s, and the advance then sat 24.6 s in open). HTTP values are never gated.
+        let warmHead = 8 * 1_024 * 1_024
+        expect(
+            PreparedTorrentAdmissionPolicy.warmHeadBytes == warmHead
+                && PreparedTorrentAdmissionPolicy.warmHeadMaxSeconds == 6,
+            "a prepared raw torrent must deliver its 8 MiB head within 6 s"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: 14.3),
+            "the incident's 14.3 s raw torrent head warm is refused"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: 3),
+            "a raw torrent whose 8 MiB head arrives in 3 s is kept"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: false, bytes: warmHead, elapsed: 20),
+            "an HTTP value is not gated by its warm time"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: 4 * 1_024 * 1_024, elapsed: 2),
+            "a raw torrent head that came back short is refused however fast it was"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: 6)
+                && !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: 6.01),
+            "the gate refuses only a head that took longer than 6 s"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: 0, elapsed: 0)
+                && !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: .nan)
+                && !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: -1),
+            "a raw torrent with no warm, or with an unmeasurable one, is refused"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: false, bytes: 0, elapsed: .infinity),
+            "an HTTP value that skipped or failed its warm is still not gated"
+        )
+        let tvHead = 32 * 1_024 * 1_024
+        expect(
+            PreparedTorrentAdmissionPolicy.admitsWarm(
+                rawTorrent: true, bytes: tvHead, elapsed: 20, requestedBytes: tvHead
+            )
+                && !PreparedTorrentAdmissionPolicy.admitsWarm(
+                    rawTorrent: true, bytes: tvHead, elapsed: 57, requestedBytes: tvHead
+                ),
+            "the tvOS 32 MiB head is held to the same rate (24 s), so 0.56 MiB/s is refused there too"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.admitsWarm(
+                rawTorrent: true, bytes: warmHead, elapsed: 1, requestedBytes: tvHead
+            ),
+            "a tvOS head that came back short of its 32 MiB is refused"
+        )
+
+        /// Completes `attempt` when the policy launched one; nil when it launched nothing.
+        func completeIfLaunched(
+            _ policy: inout PreparedEpisodeAttemptPolicy,
+            _ attempt: PreparedEpisodeAttemptPolicy.Attempt?,
+            succeeded: Bool,
+            now: TimeInterval
+        ) -> PreparedEpisodeAttemptPolicy.Completion? {
+            guard let attempt else { return nil }
+            return policy.complete(attempt, succeeded: succeeded, now: now)
+        }
+
+        // A retained raw torrent is re-warmed once inside the near credits window. Its engine keeps no demand
+        // once a warm read ends, so its peers idle until the advance opens it; one same-source re-warm in the
+        // last 100 s reads the head again plus a bounded tail.
+        var keepWarm = PreparedEpisodeAttemptPolicy()
+        let keepWarmFirst = keepWarm.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedIsRawTorrent: true
+        )
+        expect(
+            completeIfLaunched(&keepWarm, keepWarmFirst, succeeded: true, now: 10) == .ready,
+            "the raw torrent becomes the ready value"
+        )
+        let keepWarmTransport = keepWarm.evaluate(
+            targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 750, retainedIsRawTorrent: true
+        )
+        expect(
+            keepWarmTransport?.refreshesReadyValue == true && keepWarmTransport?.nearCredits == false,
+            "the 75 percent window re-warms the 740 s old raw torrent as before"
+        )
+        expect(
+            completeIfLaunched(&keepWarm, keepWarmTransport, succeeded: true, now: 760) == .ready,
+            "the 75 percent re-warm renews the value"
+        )
+        expect(
+            keepWarm.evaluate(
+                targetEpisodeID: "show:1:2", position: 899, duration: 1_000, now: 899, retainedIsRawTorrent: true
+            ) == nil,
+            "after the 75 percent window settles nothing runs before the last 100 s"
+        )
+        let keepWarmCredits = keepWarm.evaluate(
+            targetEpisodeID: "show:1:2", position: 900, duration: 1_000, now: 900, retainedIsRawTorrent: true
+        )
+        expect(
+            keepWarmCredits?.refreshesReadyValue == true && keepWarmCredits?.nearCredits == true
+                && keepWarmCredits?.sequence == 3,
+            "inside the last 100 s the retained raw torrent is re-warmed in place once"
+        )
+        expect(
+            keepWarmCredits?.preparationRequest(protectedTorrentHash: nil).nearCredits == true,
+            "the keep warm request tells the preparer to read the tail as well as the head"
+        )
+        expect(
+            completeIfLaunched(&keepWarm, keepWarmCredits, succeeded: true, now: 906) == .ready
+                && keepWarm.readyAt == 906,
+            "a completed keep warm renews the retained value"
+        )
+        expect(
+            keepWarm.evaluate(
+                targetEpisodeID: "show:1:2", position: 910, duration: 1_000, now: 910, retainedIsRawTorrent: true
+            ) == nil
+                && keepWarm.evaluate(
+                    targetEpisodeID: "show:1:2", position: 990, duration: 1_000, now: 990, retainedIsRawTorrent: true
+                ) == nil,
+            "then nil on every later tick: exactly one keep warm per target"
+        )
+
+        var keepWarmMissed = PreparedEpisodeAttemptPolicy()
+        let missedFirst = keepWarmMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmMissed, missedFirst, succeeded: true, now: 10)
+        let missedTransport = keepWarmMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 750, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmMissed, missedTransport, succeeded: true, now: 760)
+        let missedCredits = keepWarmMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 905, duration: 1_000, now: 905, retainedIsRawTorrent: true
+        )
+        expect(
+            completeIfLaunched(&keepWarmMissed, missedCredits, succeeded: false, now: 915) == .keptPrevious
+                && keepWarmMissed.ready && keepWarmMissed.readyAt == 760,
+            "a keep warm that proves nothing keeps the retained value as it was"
+        )
+        expect(
+            keepWarmMissed.evaluate(
+                targetEpisodeID: "show:1:2", position: 950, duration: 1_000, now: 950, retainedIsRawTorrent: true
+            ) == nil,
+            "a failed keep warm is not retried"
+        )
+
+        var keepWarmHTTP = PreparedEpisodeAttemptPolicy()
+        let httpFirst = keepWarmHTTP.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0
+        )
+        _ = completeIfLaunched(&keepWarmHTTP, httpFirst, succeeded: true, now: 10)
+        let httpTransport = keepWarmHTTP.evaluate(
+            targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 750
+        )
+        _ = completeIfLaunched(&keepWarmHTTP, httpTransport, succeeded: true, now: 760)
+        expect(
+            keepWarmHTTP.evaluate(
+                targetEpisodeID: "show:1:2", position: 900, duration: 1_000, now: 900, retainedIsRawTorrent: false
+            ) == nil
+                && keepWarmHTTP.evaluate(
+                    targetEpisodeID: "show:1:2", position: 990, duration: 1_000, now: 990, retainedIsRawTorrent: false
+                ) == nil,
+            "a retained HTTP value gets no near credits keep warm"
+        )
+
+        // A retained HTTP link whose final URL the advance may hand to the player gets one small refresh inside
+        // the last 150 s, so that URL is minutes old at the advance, not most of an episode old.
+        expect(PreparedEpisodeAttemptPolicy.transportRefreshRemainingSeconds == 150,
+               "the near credits transport refresh window is the last 150 s")
+        expect(PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: 850, duration: 1_000)
+                   && !PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: 849, duration: 1_000)
+                   && !PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: .nan, duration: 1_000)
+                   && PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: 300, duration: 0)
+                   && !PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: 299, duration: 0),
+               "the window opens 150 s before the end, or at the five minute gate without a duration")
+        var refreshHTTP = PreparedEpisodeAttemptPolicy()
+        let refreshFirst = refreshHTTP.evaluate(
+            targetEpisodeID: "show:1:2", position: 1_600, duration: 3_000, now: 0, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshHTTP, refreshFirst, succeeded: true, now: 10)
+        let refreshTransport = refreshHTTP.evaluate(
+            targetEpisodeID: "show:1:2", position: 2_260, duration: 3_000, now: 2_250, retainedRefreshesTransport: true
+        )
+        expect(
+            refreshTransport?.refreshesReadyValue == true && refreshTransport?.nearCredits == false,
+            "the 75 percent re-warm of an HTTP link runs as before"
+        )
+        _ = completeIfLaunched(&refreshHTTP, refreshTransport, succeeded: true, now: 2_260)
+        expect(
+            !refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:2", retainedRefreshesTransport: true)
+                && refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:2", retainedRefreshesTransport: false),
+            "a link still owed its near-credits refresh is not settled; a link never refreshed settles after its rewarm"
+        )
+        expect(
+            refreshHTTP.evaluate(
+                targetEpisodeID: "show:1:2", position: 2_849, duration: 3_000, now: 2_849, retainedRefreshesTransport: true
+            ) == nil,
+            "nothing more runs before the last 150 s"
+        )
+        let refreshCredits = refreshHTTP.evaluate(
+            targetEpisodeID: "show:1:2", position: 2_850, duration: 3_000, now: 2_850, retainedRefreshesTransport: true
+        )
+        expect(
+            refreshCredits?.refreshesReadyValue == true && refreshCredits?.nearCredits == true
+                && refreshCredits?.sequence == 3,
+            "inside the last 150 s the retained link is refreshed in place once, as a small near credits read"
+        )
+        expect(
+            !refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:2", retainedRefreshesTransport: true),
+            "a refresh in flight is not settled, so the prefetch handoff never freezes the URL it replaces"
+        )
+        expect(
+            completeIfLaunched(&refreshHTTP, refreshCredits, succeeded: true, now: 2_852) == .ready
+                && refreshHTTP.readyAt == 2_852,
+            "a completed refresh renews the retained value"
+        )
+        expect(
+            refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:2", retainedRefreshesTransport: true)
+                && !refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:3", retainedRefreshesTransport: true),
+            "after the refresh the URL is final for its own target only"
+        )
+        expect(
+            refreshHTTP.evaluate(
+                targetEpisodeID: "show:1:2", position: 2_900, duration: 3_000, now: 2_900, retainedRefreshesTransport: true
+            ) == nil
+                && refreshHTTP.evaluate(
+                    targetEpisodeID: "show:1:2", position: 2_990, duration: 3_000, now: 2_990,
+                    retainedRefreshesTransport: true
+                ) == nil,
+            "then nil on every later tick: exactly one refresh per target"
+        )
+
+        var refreshMissed = PreparedEpisodeAttemptPolicy()
+        let refreshMissedFirst = refreshMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 1_600, duration: 3_000, now: 0, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshMissed, refreshMissedFirst, succeeded: true, now: 10)
+        let refreshMissedTransport = refreshMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 2_260, duration: 3_000, now: 2_250, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshMissed, refreshMissedTransport, succeeded: true, now: 2_260)
+        let refreshMissedCredits = refreshMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 2_860, duration: 3_000, now: 2_860, retainedRefreshesTransport: true
+        )
+        expect(
+            completeIfLaunched(&refreshMissed, refreshMissedCredits, succeeded: false, now: 2_870) == .keptPrevious
+                && refreshMissed.ready && refreshMissed.readyAt == 2_260
+                && refreshMissed.evaluate(
+                    targetEpisodeID: "show:1:2", position: 2_900, duration: 3_000, now: 2_900,
+                    retainedRefreshesTransport: true
+                ) == nil,
+            "a refresh that proves nothing keeps the retained value and is not retried"
+        )
+
+        var refreshSeek = PreparedEpisodeAttemptPolicy()
+        let refreshSeekFirst = refreshSeek.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshSeek, refreshSeekFirst, succeeded: true, now: 10)
+        let refreshSeekCredits = refreshSeek.evaluate(
+            targetEpisodeID: "show:1:2", position: 950, duration: 1_000, now: 600, retainedRefreshesTransport: true
+        )
+        expect(
+            refreshSeekCredits?.refreshesReadyValue == true && refreshSeekCredits?.nearCredits == true,
+            "a viewer who seeks straight into the credits gets one re-warm that is also the refresh"
+        )
+        _ = completeIfLaunched(&refreshSeek, refreshSeekCredits, succeeded: true, now: 605)
+        expect(
+            refreshSeek.evaluate(
+                targetEpisodeID: "show:1:2", position: 960, duration: 1_000, now: 610, retainedRefreshesTransport: true
+            ) == nil,
+            "no second refresh follows it"
+        )
+
+        var refreshFresh = PreparedEpisodeAttemptPolicy()
+        let refreshFreshFirst = refreshFresh.evaluate(
+            targetEpisodeID: "show:1:2", position: 860, duration: 1_000, now: 0, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshFresh, refreshFreshFirst, succeeded: true, now: 20)
+        expect(
+            refreshFresh.evaluate(
+                targetEpisodeID: "show:1:2", position: 870, duration: 1_000, now: 30, retainedRefreshesTransport: true
+            ) == nil
+                && refreshFresh.evaluate(
+                    targetEpisodeID: "show:1:2", position: 990, duration: 1_000, now: 150,
+                    retainedRefreshesTransport: true
+                ) == nil,
+            "a link resolved moments before the window is already fresh and is not resolved again"
+        )
+
+        var refreshDead = PreparedEpisodeAttemptPolicy()
+        let refreshDeadFirst = refreshDead.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshDead, refreshDeadFirst, succeeded: true, now: 10)
+        refreshDead.retainedValueDied()
+        expect(
+            refreshDead.evaluate(
+                targetEpisodeID: "show:1:2", position: 900, duration: 1_000, now: 900, retainedRefreshesTransport: true
+            ) == nil,
+            "a dead retained link gets no refresh"
+        )
+
+        var keepWarmSeek = PreparedEpisodeAttemptPolicy()
+        let seekFirst = keepWarmSeek.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmSeek, seekFirst, succeeded: true, now: 10)
+        let seekCredits = keepWarmSeek.evaluate(
+            targetEpisodeID: "show:1:2", position: 950, duration: 1_000, now: 600, retainedIsRawTorrent: true
+        )
+        expect(
+            seekCredits?.refreshesReadyValue == true && seekCredits?.nearCredits == true,
+            "a viewer who seeks straight into the credits gets one re-warm that also keeps the torrent warm"
+        )
+        _ = completeIfLaunched(&keepWarmSeek, seekCredits, succeeded: true, now: 605)
+        expect(
+            keepWarmSeek.evaluate(
+                targetEpisodeID: "show:1:2", position: 960, duration: 1_000, now: 610, retainedIsRawTorrent: true
+            ) == nil,
+            "that one re-warm is the keep warm: no second re-warm follows"
+        )
+
+        var keepWarmLate = PreparedEpisodeAttemptPolicy()
+        let keepWarmLateFirst = keepWarmLate.evaluate(
+            targetEpisodeID: "show:1:2", position: 920, duration: 1_000, now: 0, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmLate, keepWarmLateFirst, succeeded: true, now: 20)
+        expect(
+            keepWarmLate.evaluate(
+                targetEpisodeID: "show:1:2", position: 940, duration: 1_000, now: 20, retainedIsRawTorrent: true
+            ) == nil,
+            "a raw torrent that became ready seconds ago is not re-warmed by the transport window"
+        )
+        let lateKeepWarm = keepWarmLate.evaluate(
+            targetEpisodeID: "show:1:2", position: 941, duration: 1_000, now: 21, retainedIsRawTorrent: true
+        )
+        expect(
+            lateKeepWarm?.refreshesReadyValue == true && lateKeepWarm?.nearCredits == true,
+            "it still gets its one keep warm, which adds the tail read its preparation did not do"
+        )
+        var keepWarmDead = PreparedEpisodeAttemptPolicy()
+        let deadTorrentFirst = keepWarmDead.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmDead, deadTorrentFirst, succeeded: true, now: 10)
+        let deadTorrentTransport = keepWarmDead.evaluate(
+            targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 750, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmDead, deadTorrentTransport, succeeded: false, now: 760)
+        keepWarmDead.retainedValueDied()
+        expect(
+            keepWarmDead.evaluate(
+                targetEpisodeID: "show:1:2", position: 960, duration: 1_000, now: 950, retainedIsRawTorrent: true
+            ) == nil,
+            "a dead retained link gets no keep warm"
+        )
+
+        // The keep warm reads a bounded tail after the head, so end-of-file container reads are on disk too.
+        let fileLength = 734_003_200
+        let keepWarmTail = 4 * 1_024 * 1_024
+        expect(PreparedTorrentAdmissionPolicy.keepWarmTailBytes == keepWarmTail, "the keep warm tail is 4 MiB")
+        expect(
+            PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: fileLength, headBytes: warmHead)
+                == (fileLength - keepWarmTail)...(fileLength - 1),
+            "the tail range is the last 4 MiB of the file"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: 10 * 1_024 * 1_024, headBytes: warmHead)
+                == warmHead...(10 * 1_024 * 1_024 - 1),
+            "the tail never re-reads bytes the head already covered"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: warmHead, headBytes: warmHead) == nil
+                && PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: nil, headBytes: warmHead) == nil
+                && PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: fileLength, headBytes: -1) == nil,
+            "no tail read when the head covered the file or the size is unknown"
+        )
+
+        // tvOS keeps its prepared raw torrent warm under the same window, once per prepared value.
+        expect(
+            PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                warmedRawTorrent: true, alreadyKeptWarm: false, position: 900, duration: 1_000
+            ),
+            "a warmed raw torrent is kept warm inside the last 100 s"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                warmedRawTorrent: true, alreadyKeptWarm: false, position: 899, duration: 1_000
+            )
+                && !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                    warmedRawTorrent: true, alreadyKeptWarm: true, position: 950, duration: 1_000
+                )
+                && !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                    warmedRawTorrent: false, alreadyKeptWarm: false, position: 950, duration: 1_000
+                ),
+            "not before the window, not twice, and never for a value that is not a warmed raw torrent"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                warmedRawTorrent: true, alreadyKeptWarm: false, position: 300, duration: 0
+            )
+                && !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                    warmedRawTorrent: true, alreadyKeptWarm: false, position: 299, duration: 0
+                ),
+            "a durationless stream uses the five minute credits gate"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                warmedRawTorrent: true, alreadyKeptWarm: false, position: .nan, duration: 1_000
+            )
+                && !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                    warmedRawTorrent: true, alreadyKeptWarm: false, position: 950, duration: .infinity
+                ),
+            "an unusable clock never starts a keep warm"
+        )
         print("ALL PASS (\(passed) checks)")
     }
 }

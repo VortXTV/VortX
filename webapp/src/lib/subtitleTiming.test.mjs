@@ -143,6 +143,15 @@ test("line window vectors: shown starts within the window, nearest to the pause 
   }
 });
 
+test("line search vectors: case, accents, apostrophes and punctuation are ignored; the focus stays near the line", () => {
+  assert.ok(vectors.lineSearchKey.length >= 9 && vectors.lineSearch.length >= 12);
+  for (const vector of vectors.lineSearchKey) assert.equal(timing.lineSearchKey(vector.text), vector.key, vector.id);
+  for (const vector of vectors.lineSearch) {
+    const found = timing.lineSearch(deepFrozen(vector.lines), vector.query, vector.selected);
+    assert.deepEqual({ matches: found.lines, focus: found.focus }, vector.expected, vector.id);
+  }
+});
+
 // ---- Timing page ----------------------------------------------------------------------------------------
 
 test("timing page vectors: status rows then rows, in order", () => {

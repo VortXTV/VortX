@@ -56,6 +56,8 @@ internal object PlayerLaunchPolicy {
     fun sourceChoices(source: StreamSource, mpvAvailable: Boolean): List<PlayerLaunchChoice> =
         choices(mpvAvailable).filter { choice ->
             choice.preference != PlayerEngineRouter.Override.AUTO &&
+                !(source.isMediaServer &&
+                    choice.preference == PlayerEngineRouter.Override.MPV) &&
                 !(mpvAvailable && source.isTorrent && choice.preference == PlayerEngineRouter.Override.EXOPLAYER)
         }
 
@@ -73,7 +75,7 @@ internal object PlayerLaunchPolicy {
         playable: Playable,
         mpvAvailable: Boolean,
     ): PlayerEngineRouter.Override = when {
-        !mpvAvailable -> PlayerEngineRouter.Override.EXOPLAYER
+        !mpvAvailable || playable.playbackLease is com.vortx.android.mediaserver.MediaServerPlayback -> PlayerEngineRouter.Override.EXOPLAYER
         requested == PlayerEngineRouter.Override.EXOPLAYER && playable.isTorrent ->
             PlayerEngineRouter.Override.MPV
         else -> requested

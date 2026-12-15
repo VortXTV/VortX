@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreImage   // CIQRCodeGenerator for the Apple TV "Configure" QR
+import CryptoKit
 
 /// Reachability of one installed add-on, from a lightweight manifest probe.
 enum AddonHealth: Equatable {
@@ -139,6 +140,65 @@ private struct AddonPanelScrollContainer<Content: View>: View {
     }
 }
 
+/// A menu belongs to the exact installed list and viewer that presented it. Keep disabled
+/// installations in the order. Never turn a change of viewer or a remote reorder into an edit.
+@MainActor private struct AddonCardOrder {
+    struct Row: Identifiable {
+        struct ID: Hashable {
+            let digest: SHA256.Digest
+            let occurrence: Int
+        }
+        let id: ID
+        let index: Int
+        let addon: CoreDescriptor
+    }
+
+    let rows: [Row]
+    let canMove: Bool
+    private let profileID: UUID?
+    private let sharesMain: Bool
+    private let registryGeneration: UUID?
+    private let revision: Int
+    private let viewer: CoreBridge.NativeNavigationTarget?
+    private let target: PlaybackMutationTarget
+
+    init(core: CoreBridge, profiles: ProfileStore, revision: Int) {
+        self.revision = revision
+        profileID = profiles.activeID
+        sharesMain = profiles.activeSharesMainAddons
+        viewer = core.captureNativeNavigationTarget()
+        target = core.captureNativePlaybackTarget()
+        registryGeneration = profiles.active.flatMap { core.nativeAddonOrderGeneration(for: $0) }
+        let ordered = VortXSyncManager.orderedByApplied(core.addonsForManagement, url: { $0.transportUrl })
+        var seen: [SHA256.Digest: Int] = [:]
+        rows = ordered.enumerated().map { index, addon in
+            let digest = SHA256.hash(data: Data(addon.transportUrl.utf8))
+            let occurrence = seen[digest, default: 0]
+            seen[digest] = occurrence + 1
+            return Row(id: .init(digest: digest, occurrence: occurrence), index: index, addon: addon)
+        }
+        // The existing order schema cannot distinguish two identical installation keys.
+        canMove = ordered.count > 1 && viewer != nil && registryGeneration != nil && core.nativePlaybackTargetIsCurrent(target)
+            && !profiles.needsPicker && profiles.active?.isKids == false
+            && ProfileAddonPreferencesPolicy.unique(ordered.map(\.transportUrl)).count == ordered.count
+    }
+
+    func move(at index: Int, by delta: Int, core: CoreBridge, profiles: ProfileStore,
+              revision: Int, signedIn: Bool) {
+        guard signedIn, canMove, rows.indices.contains(index), delta == -1 || delta == 1,
+              self.revision == revision, let profileID, profiles.activeID == profileID,
+              profiles.activeSharesMainAddons == sharesMain, !profiles.needsPicker, profiles.active?.isKids == false,
+              let viewer, core.nativeNavigationTargetIsCurrent(viewer), core.nativePlaybackTargetIsCurrent(target)
+        else { return }
+        let urls = rows.map(\.addon.transportUrl)
+        let live = VortXSyncManager.orderedByApplied(core.addonsForManagement, url: { $0.transportUrl })
+        guard live.map(\.transportUrl) == urls, let registryGeneration, let profile = profiles.active,
+              core.nativeAddonOrderGeneration(for: profile) == registryGeneration,
+              let moved = AddonReorderMove.move(urls, key: urls[index], by: delta) else { return }
+        profiles.setAddonOrder(moved.order, for: profileID, expectedGeneration: registryGeneration)
+    }
+}
+
 /// Add-ons installed on your account, read live from the engine. Install one by its manifest URL,
 /// or remove a non-default add-on here. Changes sync to your account and to the official apps when mirroring
 /// is enabled; a Change URL is an atomic engine replacement that retains its priority slot.
@@ -154,6 +214,7 @@ struct AddonsView: View {
     @ObservedObject private var health = AddonHealthStore.shared
     @State private var newAddonURL = ""
     @State private var installing = false
+    @State private var showSignIn = false
     @State private var installMessage: String?
     @State private var installFailed = false
     @State private var addonSheet: AddonSheet?   // the per-add-on Configure / Change-URL sheet
@@ -195,6 +256,10 @@ struct AddonsView: View {
                     Text("Add-ons").screenTitleStyle()
                     if !(account.isSignedIn || vortxSync.isSignedIn) {
                         hint("Sign in to manage your add-ons. They sync across your devices and the official apps.")
+                        Button { showSignIn = true } label: {
+                            Label("Sign In", systemImage: "person.crop.circle")
+                        }
+                        .buttonStyle(PrimaryActionStyle())
                     } else {
                         if profiles.activeSharesMainAddons {
                             ProfileAddonInheritanceControls()
@@ -282,8 +347,9 @@ struct AddonsView: View {
                                 Spacer()
                                 #endif
                             }
-                            ForEach(Array(VortXSyncManager.orderedByApplied(core.addonsForManagement, url: { $0.transportUrl }).enumerated()), id: \.element.id) { index, addon in
-                                addonRow(addon, position: index + 1)
+                            let cards = AddonCardOrder(core: core, profiles: profiles, revision: orderObserver.revision)
+                            ForEach(cards.rows) { row in
+                                addonRow(row, cards: cards)
                             }
                         }
                     }
@@ -292,6 +358,9 @@ struct AddonsView: View {
                 .padding(.vertical, usesCompactAddonLayout ? Theme.Space.md : Theme.Space.xl)
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
+            #if os(iOS)
+            .phonePartyTitle(String(localized: "Add-ons"))
+            #endif
             .task(id: core.addonsForManagement.count) { health.probe(core.addonsForManagement.map(\.transportUrl)) }
             .onValueChange(of: profiles.activeID) { _ in
                 addonSheet = nil
@@ -308,6 +377,11 @@ struct AddonsView: View {
                 }
             }
             .sheet(isPresented: $showPairing) { AddonPairingView() }
+            #if os(tvOS)
+            .fullScreenCover(isPresented: $showSignIn) { LoginView(account: account) }
+            #else
+            .sheet(isPresented: $showSignIn) { iOSSignInView() }
+            #endif
             .confirmationDialog("Add-on already installed", isPresented: $showUpdateConfirm, titleVisibility: .visible) {
                 Button("Update") { runInstall(replacingExisting: true) }
                     .disabled(installing)
@@ -467,7 +541,24 @@ struct AddonsView: View {
         }
     }
 
-    private func addonRow(_ addon: CoreDescriptor, position: Int? = nil) -> some View {
+    @ViewBuilder private func moveActions(_ cards: AddonCardOrder, index: Int) -> some View {
+        if cards.canMove {
+            if AddonReorderMove.upEnabled(index: index, count: cards.rows.count) {
+                Button { moveCard(cards, index: index, by: -1) } label: { Label("Move Up", systemImage: "arrow.up") }
+            }
+            if AddonReorderMove.downEnabled(index: index, count: cards.rows.count) {
+                Button { moveCard(cards, index: index, by: 1) } label: { Label("Move Down", systemImage: "arrow.down") }
+            }
+        }
+    }
+
+    private func moveCard(_ cards: AddonCardOrder, index: Int, by delta: Int) {
+        cards.move(at: index, by: delta, core: core, profiles: profiles, revision: orderObserver.revision,
+                   signedIn: account.isSignedIn || vortxSync.isSignedIn)
+    }
+
+    private func addonRow(_ row: AddonCardOrder.Row, cards: AddonCardOrder) -> some View {
+        let addon = row.addon
         let isOff = profiles.isAddonDisabledForActive(base: addon.transportUrl)
         // Layout regression fix: previously icon + text + up-to-4 action chips all shared ONE HStack, so on a
         // narrow phone the fixed-width chips squeezed the text column toward zero width, forcing the name /
@@ -476,19 +567,18 @@ struct AddonsView: View {
         return VStack(alignment: .leading, spacing: Theme.Space.sm) {
             HStack(alignment: .top, spacing: usesCompactAddonLayout ? Theme.Space.sm : Theme.Space.md) {
                 #if !os(tvOS)
-                if let position {
-                    Text("\(position)")
-                        .font(Theme.Typography.eyebrow)
-                        .foregroundStyle(Theme.Palette.textTertiary)
-                        .frame(width: usesCompactAddonLayout ? 20 : 28, alignment: .leading)
-                        .accessibilityLabel("Add-on position \(position)")
-                }
+                Text("\(row.index + 1)")
+                    .font(Theme.Typography.eyebrow)
+                    .foregroundStyle(Theme.Palette.textTertiary)
+                    .frame(width: usesCompactAddonLayout ? 20 : 28, alignment: .leading)
+                    .accessibilityLabel("Add-on position \(row.index + 1)")
                 #endif
                 addonIcon(addon, isOff: isOff)
                 VStack(alignment: .leading, spacing: usesCompactAddonLayout ? 3 : Theme.Space.xs) {
                     Text(addon.manifest.name).font(Theme.Typography.cardTitle)
                         .foregroundStyle(isOff ? Theme.Palette.textTertiary : Theme.Palette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)   // wrap by word, never by glyph
+                        .accessibilityActions { moveActions(cards, index: row.index) }
                     Text(isOff ? "Off for this profile" : addon.capabilities)
                         .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -502,7 +592,7 @@ struct AddonsView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)   // the text column owns the row width
             }
-            addonActions(addon, isOff: isOff)
+            addonActions(row, cards: cards, isOff: isOff)
             if let message = visibilityMessages[addon.transportUrl] {
                 Text(message).font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.danger)
@@ -512,6 +602,9 @@ struct AddonsView: View {
         .padding(usesCompactAddonLayout ? Theme.Space.sm : Theme.Space.md)
         .frame(maxWidth: .infinity, alignment: .leading)
         .addonSurface(wide: usesWideAddonLayout)
+        #if !os(tvOS)
+        .contextMenu { moveActions(cards, index: row.index) }
+        #endif
     }
 
     /// The add-on's action chips, in their own row beneath the info so they never steal width from the name /
@@ -520,13 +613,22 @@ struct AddonsView: View {
     /// add-on page is cut off from the side" - the clipped chip was the one you most need). So on iOS / Mac
     /// they now WRAP (FlowLayout): a narrow phone drops Remove to a second line instead of hiding it, while
     /// iPad / Mac keep them on one line. tvOS is wide and focus-driven, so it keeps the scroll row unchanged.
-    @ViewBuilder private func addonActions(_ addon: CoreDescriptor, isOff: Bool) -> some View {
+    @ViewBuilder private func addonActions(_ row: AddonCardOrder.Row, cards: AddonCardOrder, isOff: Bool) -> some View {
         #if os(tvOS)
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: Theme.Space.sm) { addonActionChips(addon, isOff: isOff) }
+            HStack(spacing: Theme.Space.sm) {
+                addonActionChips(row.addon, isOff: isOff)
+                if cards.canMove {
+                    Menu { moveActions(cards, index: row.index) } label: {
+                        Label("Move", systemImage: "arrow.up.arrow.down")
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: false))
+                    .accessibilityLabel("Move \(row.addon.manifest.name), position \(row.index + 1)")
+                }
+            }
         }
         #else
-        FlowLayout(spacing: Theme.Space.sm) { addonActionChips(addon, isOff: isOff) }
+        FlowLayout(spacing: Theme.Space.sm) { addonActionChips(row.addon, isOff: isOff) }
         #endif
     }
 
@@ -873,17 +975,21 @@ private struct ConfigureAddonView: View {
                 #endif
             }
             Button("Done") { dismiss() }
-                .buttonStyle(.bordered)
+                .buttonStyle(ChipButtonStyle(profileTinted: true))
                 .tint(Theme.Palette.textPrimary)
                 .foregroundStyle(Theme.Palette.textPrimary)
         }
         .padding(Theme.Space.xl)
         #if os(macOS)
         .frame(width: 460)
-        .background(Theme.Palette.canvas)
+        .vortxDialogSurface()
         #else
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(iOS)
+        .vortxDialogSurface()
+        #else
         .background(Theme.Palette.canvas.ignoresSafeArea())
+        #endif
         #endif
     }
 
@@ -949,7 +1055,7 @@ private struct EditAddonURLView: View {
             }
             HStack(spacing: Theme.Space.md) {
                 Button("Cancel") { dismiss() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ChipButtonStyle(profileTinted: true))
                     .tint(Theme.Palette.textPrimary)
                     .foregroundStyle(Theme.Palette.textPrimary)
                 Button(working ? "Updating…" : (url.trimmingCharacters(in: .whitespacesAndNewlines) == addon.transportUrl ? "Refresh manifest" : "Update URL")) { update() }
@@ -960,10 +1066,14 @@ private struct EditAddonURLView: View {
         .padding(Theme.Space.xl)
         #if os(macOS)
         .frame(width: 520)
-        .background(Theme.Palette.canvas)
+        .vortxDialogSurface()
         #else
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(iOS)
+        .vortxDialogSurface()
+        #else
         .background(Theme.Palette.canvas.ignoresSafeArea())
+        #endif
         #endif
     }
 

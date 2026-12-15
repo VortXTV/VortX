@@ -10,6 +10,18 @@ import java.util.Date
 class RosterClockRegressionTest {
 
     @Test
+    fun playbackFileLimitRoundTripDoesNotAdvanceTheRoster() {
+        val stored = 1.1f
+        assertTrue(sameStoredFileLimit(1.1, stored.toDouble()))
+        assertFalse(sameStoredFileLimit(1.1, Math.nextUp(stored).toDouble()))
+        assertTrue(sameStoredFileLimit(null, null))
+        assertFalse(sameStoredFileLimit(null, 0.0))
+        assertFalse(sameStoredFileLimit(0.0, null))
+        assertTrue(sameStoredFileLimit(-0.0, 0.0))
+        assertFalse(sameStoredFileLimit(Double.NaN, Double.NaN))
+    }
+
+    @Test
     fun newerFractionWithinTheSameSecondWinsAndBecomesTheWatermark() {
         val fold = rosterClockDecision(localModified = 10.125, incomingModified = 10.875)
 
@@ -111,22 +123,23 @@ class RosterClockRegressionTest {
         assertEquals(50.875, transition.effectiveModified, 0.0)
 
         var replaced = false
-        var adopted: Double? = null
+        val adopted = mutableListOf<Double>()
         var pushCount = 0
         applyRosterPullMergeTransition(
             transition = transition,
             replaceProfiles = { replaced = true },
-            adoptWatermark = { adopted = it },
+            adoptWatermark = { adopted += it },
             schedulePush = { pushCount += 1 },
         )
         assertFalse(replaced)
-        assertEquals(50.875, requireNotNull(adopted), 0.0)
+        val watermark = adopted.single()
+        assertEquals(50.875, watermark, 0.0)
         assertEquals(0, pushCount)
 
         val republished = SettingsBackup.settingsBlobFor(
             pulledBlob = null,
             roster = transition.profiles,
-            rosterModifiedSeconds = requireNotNull(adopted),
+            rosterModifiedSeconds = watermark,
             bundleId = "com.vortx.android",
             now = Date(0L),
         )

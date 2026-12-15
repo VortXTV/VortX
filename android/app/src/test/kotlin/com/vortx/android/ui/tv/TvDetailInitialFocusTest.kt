@@ -43,6 +43,71 @@ class TvDetailInitialFocusTest {
         assertFalse(focusWiringIsConnected(disconnected))
     }
 
+    @Test
+    fun `a page a link opened moves to Watch once it is ready while the loading stand-in still holds focus`() {
+        val focus = TvDetailInitialFocus(preferWatch = true)
+
+        assertEquals(TvDetailFocusTarget.SECONDARY_ACTION, focus.next(watchEnabled = false))
+        focus.record(requestSucceeded = true)
+        assertNull(focus.next(watchEnabled = false))
+
+        assertEquals(TvDetailFocusTarget.WATCH, focus.next(watchEnabled = true))
+        focus.record(requestSucceeded = true)
+        assertNull(focus.next(watchEnabled = true))
+    }
+
+    @Test
+    fun `a page a link opened never takes focus back once the viewer has pressed a key`() {
+        val focus = TvDetailInitialFocus(preferWatch = true)
+
+        assertEquals(TvDetailFocusTarget.SECONDARY_ACTION, focus.next(watchEnabled = false))
+        focus.record(requestSucceeded = true)
+        focus.viewerActed()
+
+        assertNull(focus.next(watchEnabled = true))
+    }
+
+    @Test
+    fun `a key pressed before the stand-in lands also keeps focus where the viewer put it`() {
+        val focus = TvDetailInitialFocus(preferWatch = true)
+
+        assertEquals(TvDetailFocusTarget.SECONDARY_ACTION, focus.next(watchEnabled = false))
+        focus.viewerActed()
+        focus.record(requestSucceeded = true)
+
+        assertNull(focus.next(watchEnabled = true))
+    }
+
+    @Test
+    fun `a page a link opened with Watch already ready focuses Watch first`() {
+        val focus = TvDetailInitialFocus(preferWatch = true)
+
+        assertEquals(TvDetailFocusTarget.WATCH, focus.next(watchEnabled = true))
+        focus.record(requestSucceeded = true)
+        assertNull(focus.next(watchEnabled = true))
+    }
+
+    @Test
+    fun `key presses on an ordinary page change nothing`() {
+        val focus = TvDetailInitialFocus()
+
+        assertEquals(TvDetailFocusTarget.SECONDARY_ACTION, focus.next(watchEnabled = false))
+        focus.record(requestSucceeded = true)
+        focus.viewerActed()
+        assertNull(focus.next(watchEnabled = true))
+    }
+
+    @Test
+    fun `Compose wiring tells the focus policy about a link and about the viewer's keys`() {
+        val source = readSource()
+
+        assertTrue(source.contains("focusWatchWhenReady: Boolean = false,"))
+        assertTrue(source.contains("focusWatchWhenReady = focusWatchWhenReady,"))
+        assertTrue(source.contains("val initialFocus = remember(detail.id) { TvDetailInitialFocus(preferWatch = focusWatchWhenReady) }"))
+        assertTrue("only a key press counts, never a stray release",
+            source.contains(".onPreviewKeyEvent { if (it.type == KeyEventType.KeyDown) initialFocus.viewerActed(); false }"))
+    }
+
     private fun focusWiringIsConnected(source: String): Boolean =
         source.contains("val trailerModifier = if (hasTrailer) Modifier.focusRequester(secondaryFocus) else Modifier") &&
             source.contains("val saveModifier = if (hasTrailer) Modifier else Modifier.focusRequester(secondaryFocus)") &&

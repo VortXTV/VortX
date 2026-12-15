@@ -45,6 +45,13 @@ private enum UsenetNodeRoutingContractTests {
         check("Node TLS scheme and credential delimiters are canonicalized without changing credentials",
               UsenetStreamValidation.nntpServers(["NNTPS://u:p%3Aa%40b@NEWS.example:563/4"])
                 == ["nntps://u:p%3Aa%40b@news.example:563/4"])
+        check("plain logins cannot displace a secure provider",
+              UsenetStreamValidation.nntpServers(["nntp://u:p@news.example:119/4", "NnTp://u:p@news.example:563/4",
+                                                   "nntps://u:p@second.example:119/4"])
+                == ["nntps://u:p@second.example:119/4"])
+        check("a refused login remains visible to cloud admission after URL filtering",
+              UsenetStreamValidation.hasPlainLogin(["  NnTp://user:pw@old.example:119/2"])
+              && !UsenetStreamValidation.hasPlainLogin(servers))
         check("unsupported Node IPv6 host does not reach the parser",
               UsenetStreamValidation.nntpServers(["nntps://u:p@[::1]:563/4"]).isEmpty)
         check("production validation preserves plural-only identity", UsenetStreamValidation.nzbURLs(singular: nil, plural: ["https://only.example/a.nzb"]) == ["https://only.example/a.nzb"])
@@ -64,9 +71,19 @@ private enum UsenetNodeRoutingContractTests {
               && server.contains("return NodeServer.nativeBaseURL")
               && server.contains("return VortxNativeServer.publishedBaseURL")
               && !server.contains("NodeServer.discoveredPort") && !server.contains("nativeTransportSelected"))
+        check("protected mode excludes all legacy NZB endpoints and refuses a new cloud claim",
+              server.contains("if VortxNativeServer.protectedSession != nil { return nil }")
+              && resolver.contains("session.binding(for: admission)")
+              && resolver.contains("attempt.route == .addonNNTP")
+              && coordinator.contains("if UsenetLocalResolver.usesProtectedControl { return nil }"))
         check("resolver posts the selected local NZB contract and never generic embedded", resolver.contains("StremioServer.usenetEndpoint")
               && resolver.contains("UsenetNodeClient.createStream") && nodeClient.contains("\"nzbUrls\": nzbURLs")
               && !resolver.contains("let base = StremioServer.embedded"))
+        check("the saved server editor offers an explicit backup role and preserves it on add and edit",
+              resolver.contains(".tag(UsenetProviderServer.AutomaticUse.backup)")
+                && resolver.contains("usage = server.usage") && resolver.contains("edited.usage = usage")
+                && resolver.contains("added.usage = usage") && resolver.contains("usage = .unmetered")
+                && resolver.contains("every primary confirms") && resolver.contains("Backups are paused"))
         check("add-on server order is tried before a sequential saved-provider fallback",
               resolver.contains("UsenetRoutingPolicy.localAttempts") && resolver.contains("UsenetRoutingPolicy.firstSuccessful(attempts"))
         check("local Node work is leased to its credential authority", coordinator.contains("runProvider(capture: usenetCapture, revision: usenetRevision)")
@@ -83,13 +100,17 @@ private enum UsenetNodeRoutingContractTests {
         check("resolver returns Node redirect endpoint rather than raw NZB",
               nodeClient.contains("origin.appendingPathComponent(\"nzb/stream\")")
                 && nodeClient.contains("?key=\\(encodedKey)") && resolver.contains("RoutedStream(url: created.url"))
-        check("coordinator supplies add-on mirrors and servers", coordinator.contains("nzbURLs: stream.usenetURLs, servers: stream.usenetServers"))
+        check("coordinator keeps original provider membership until route admission",
+              coordinator.contains("nzbURLs: stream.usenetURLs, servers: stream.servers ?? []")
+                && coordinator.contains("savedServers: providerSnapshot,"))
         check("explicit NZB playback has a typed result while auto retains optional resolution", coordinator.contains("enum ExplicitUsenetResolution")
               && coordinator.contains("func resolveExplicitUsenetPlayback") && coordinator.contains("func resolvedPlaybackRef"))
         check("CoreBridge server data stays on the private engine-player path", bridge.contains("private func rawStreamDict")
               && bridge.contains("func loadEnginePlayer(for stream: CoreStream"))
         let refusals = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/UsenetIndexerRefusals.swift"), encoding: .utf8)
         let sourceList = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/SourceListModel.swift"), encoding: .utf8)
+        check("saved-only release lookups exclude original add-on hints before validation",
+              sourceList.contains("(nzbURLs: $0.usenetURLs, addonServers: $0.servers ?? [])"))
         check("an indexer refusal demotes exactly the own-indexer groups CoreBridge builds",
               bridge.contains("id: \"nzbindexer:\" + config.id") && refusals.contains("indexerGroupPrefix = \"nzbindexer:\"")
                 && sourceList.contains("UsenetIndexerRefusals.shared.refusedHosts(titleID: ctx.metaId)")

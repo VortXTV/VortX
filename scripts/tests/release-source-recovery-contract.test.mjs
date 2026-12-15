@@ -12,10 +12,11 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const androidWorkflow = readFileSync(new URL('../../.github/workflows/android-release.yml', import.meta.url), 'utf8');
 const beta13 = 'v0.5.6-beta.13', beta13Candidate = beta13 + '-candidate.1';
 const source = '844782d29a93ae51991bfadc639d50bc3619d40b', code = 'a'.repeat(40), tag = 'v0.5.0-beta.1';
-const normalNative = '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac';
-// Desktop is outside the seven mobile/Apple release assets; adoption remains a separate gate. f08bb89b9 adopted
-// vortx-core 7b79b45d6 (archive and constant-time dependency updates) for Desktop alone.
-const desktopNative = '7b79b45d62dd06716661ff196a845e76330a140f';
+const normalNative = 'e398eb352b9396ae02e86557a9edd191d51065e9';
+const beta058FirstNative = '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac';
+// Keep a separate desktop pin so a mobile change cannot advance the Tauri server implicitly.
+const desktopNative = 'e398eb352b9396ae02e86557a9edd191d51065e9';
+const previousDesktopNative = '7b79b45d62dd06716661ff196a845e76330a140f';
 const historicalNative = '0c201563c6aa54eeb0545b55ad01582c0c3bcae3';
 const beta1RecordedNative = '7e3e68be5bf2b11c65d158c1823be94bd1608d1b';
 const playerDigest = '737073f587b4d78c0436d3dc08c40bfab72b26e3d3a3ac3eab11a7a3a1c288d1'; // immutable historical checkout only
@@ -273,7 +274,14 @@ function assertNativeWiring(text = workflow, android = androidWorkflows) {
   assert(abi.includes('EXPECTED_NATIVE_REVISION: ${{ steps.native_source.outputs.revision }}'));
   const abiScript = script('Verify complete native engine ABI', text);
   assert(abiScript.includes('case "$EXPECTED_NATIVE_REVISION" in'));
-  assert(abiScript.includes(`${normalNative})\n    ./scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework owner-history ;;`));
+  assert(abiScript.includes(`${normalNative})\n    ./scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework protected-server ;;`));
+  assert(abiScript.includes(`${beta058FirstNative})\n    ./scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework owner-history ;;`));
+  const rust = script('Rust nightly with rust-src (tvOS is a tier 3 target)', text);
+  assert(rust.includes(`${normalNative}) toolchain=nightly-2026-12-13 ;;`));
+  assert(rust.includes(`${historicalNative}) toolchain=nightly-2026-07-19 ;;`));
+  assert(rust.includes('echo "NATIVE_RUST_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"'));
+  assert(script('Verify native account and episode ABI against the reviewed engine', text)
+    .includes('cargo "+$NATIVE_RUST_TOOLCHAIN" build --locked'));
   assert(abiScript.includes(`${historicalNative})\n    ./scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework resource-host ;;`));
   assert(abiScript.includes('*) echo "::error::native ABI mode has no admitted source revision"; exit 1 ;;'));
   const ordered = ['Validate immutable Beta 1 source recovery', "Preserve the workflow revision's native acceptance tool",
@@ -344,7 +352,7 @@ test('Desktop engine source invariant rejects actual pure pin and lock mutations
   const mutations = [
     ['old manifest pin', manifest.replace(desktopNative, oldPin), lock],
     ['short manifest pin', manifest.replace(desktopNative, desktopNative.slice(0, 7)), lock],
-    ['mobile pin without Desktop adoption', manifest.replaceAll(desktopNative, normalNative), lock.replaceAll(desktopNative, normalNative)],
+    ['superseded desktop revision', manifest.replaceAll(desktopNative, previousDesktopNative), lock.replaceAll(desktopNative, previousDesktopNative)],
     ['wrong manifest repository', manifest.replace(repository, 'https://github.com/Other/vortx-core'), lock],
     ['duplicate manifest dependency', manifest + manifest.split('\n')[1] + '\n', lock],
     ['old query revision', manifest, lock.replace('?rev=' + desktopNative, '?rev=' + oldPin)],
@@ -375,6 +383,8 @@ test('normal and historical native selection wiring rejects scoped workflow muta
     ['Promote the vortx-core engine workspace + verify it (fail closed)', '[ "$NATIVE_REVISION" = "$EXPECTED_NATIVE_REVISION" ]', 'true'],
     ['Validate immutable Beta 1 source recovery', `native_revision=${historicalNative}`, `native_revision=${normalNative}`],
     ['Cache vortx-ffi xcframework', '${{ env.VORTX_ENGINE_SOURCE_REVISION }}', 'unbound'],
+    ['Rust nightly with rust-src (tvOS is a tier 3 target)', 'nightly-2026-12-13', 'nightly-2026-07-19'],
+    ['Verify complete native engine ABI', 'VortxEngine.xcframework protected-server ;;', 'VortxEngine.xcframework owner-history ;;'],
     ['Verify complete native engine ABI', 'VortxEngine.xcframework owner-history ;;', 'VortxEngine.xcframework resource-host ;;'],
     ['Verify complete native engine ABI', '${{ steps.native_source.outputs.revision }}', '${{ inputs.recovery_source_commit }}'],
   ];
@@ -771,12 +781,13 @@ test('hard archive gate refuses a preexisting symlink destination without changi
   assert.equal(result.sentinel, 'preserved');
 });
 
-test('actual Apple ABI gate binds normal owner-history and retained historical resource mode', () => fixture(dir => {
+test('actual Apple ABI gate binds the new server contract and both historical modes', () => fixture(dir => {
   mkdirSync(join(dir, 'scripts'), { recursive: true });
   const receipt = join(dir, 'abi-arguments');
   writeFileSync(join(dir, 'scripts/verify-native-engine-abi.sh'),
     '#!/usr/bin/env bash\nset -euo pipefail\nprintf "%s\\n" "$*" > "$ABI_ARGUMENTS"\n', { mode: 0o755 });
-  for (const [revision, mode] of [[normalNative, 'owner-history'], [historicalNative, 'resource-host'],
+  for (const [revision, mode] of [[normalNative, 'protected-server'], [beta058FirstNative, 'owner-history'],
+    [historicalNative, 'resource-host'],
     ['', null], ['main', null], ['af29b22e4c45740a1f5b6cb415b81f8430f55b9f', null], ['a'.repeat(40), null]]) {
     writeFileSync(receipt, '');
     const result = spawnSync('/bin/bash', ['-c', script('Verify complete native engine ABI')], {

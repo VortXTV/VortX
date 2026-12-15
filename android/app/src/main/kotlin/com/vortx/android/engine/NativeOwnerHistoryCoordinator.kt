@@ -142,7 +142,9 @@ internal class NativeOwnerHistoryCoordinator private constructor(
         }
         internal fun merge() {
             usable(); val p = requireNotNull(peer)
-            val reply = response(native.request(request("merge", fence, mapOf("document" to p.native, "peer" to p.capabilities)), 0, verifier.callback))
+            val reply = response(verifier.merging {
+                native.request(request("merge", fence, mapOf("document" to p.native, "peer" to p.capabilities)), 0, verifier.callback)
+            })
             require(reply.text("kind") == "source_candidate"); verifier.advance(reply, fence, true)
             fence = captureNative(native, verifier); sourceChanged = true; refresh(true)
         }
@@ -269,6 +271,12 @@ internal class NativeOwnerHistoryCoordinator private constructor(
         private val peer: Peer? = null, private val openingNative: ByteArray? = null) {
         var fence: ByteArray? = if (mode == Mode.FIXED) expected?.copyOf() else null
         var full: ByteArray? = null; var fullCount = 0
+        private var checkingPeer = false
+        fun merging(request: () -> ByteArray): ByteArray {
+            require(peer != null && !checkingPeer && fullCount == 0)
+            checkingPeer = true
+            return try { request().also { require(fullCount == 2) } } finally { checkingPeer = false }
+        }
         var keyedCheckpoints = false
             private set
         fun negotiateCheckpointFormats(raw: ByteArray?) {
@@ -283,16 +291,32 @@ internal class NativeOwnerHistoryCoordinator private constructor(
                 "full" -> {
                     val purpose = check.text("purpose")
                     require(check.text("contract") == "vortx.owner-history-complete-archive/1")
-                    require(if (mode == Mode.OPEN) purpose in setOf("session_open_input", "session_open_normalized")
-                        else purpose == "session_source_transition" || (peer != null && purpose in setOf("session_merge_peer", "session_merge")))
-                    if (purpose == "session_merge_peer") {
-                        val p = requireNotNull(peer); require(OHJson.equal(check.raw("peer"), p.capabilities) && OHJson.equal(check.raw("incomingNative"), p.native))
+                    val expectedPurpose = when {
+                        mode == Mode.OPEN -> listOf("session_open_input", "session_open_normalized").getOrNull(fullCount)
+                        checkingPeer -> listOf("session_merge_peer", "session_merge").getOrNull(fullCount)
+                        else -> "session_source_transition"
                     }
+                    require(purpose == expectedPurpose)
                     val candidate = check.raw("candidateState")
-                    if (openingNative != null) OHState.requireColdNativeConservation(openingNative, OHJson.Obj(candidate).raw("nativeSync"))
+                    if (purpose == "session_merge") require(OHJson.equal(candidate, requireNotNull(full)))
+                    val dropped = check["droppedGenreFacts"]
+                    when {
+                        purpose == "session_merge_peer" -> {
+                            val p = requireNotNull(peer)
+                            require(OHJson.equal(check.raw("peer"), p.capabilities))
+                            OHState.requirePeerNativeConservation(p.native, check.raw("incomingNative"), dropped)
+                        }
+                        mode == Mode.OPEN && openingNative != null ->
+                            OHState.requireColdNativeConservation(openingNative, OHJson.Obj(candidate).raw("nativeSync"), dropped)
+                        // A local reopen has no new authenticated checkpoint. The engine may report
+                        // zero drops, but must not silently rewrite any installed state on open.
+                        mode == Mode.OPEN -> require(dropped == null || (dropped.size <= 1024 * 1024 && OHJson.array(dropped).isEmpty()))
+                        else -> require(dropped == null)
+                    }
                     sources.validate(candidate, bindings, authority); full = candidate; fullCount++
                 }
                 "lease" -> {
+                    require(check["droppedGenreFacts"] == null)
                     require(check.text("contract") == "vortx.owner-history-session-lease/1" && check.text("purpose") != "checkpoint_accepted")
                     val raw = check.raw("fence"); val f = OHJson.Obj(raw)
                     require(f.text("scope") == scope.accountID && f.text("ownerProfileId") == scope.ownerProfileID &&

@@ -101,10 +101,49 @@ class LiveGuideTest {
         loader.request(two)
         advanceUntilIdle()
         assertEquals(2, fetched.size)
-        assertEquals(listOf("Show"), (loader.schedules.value["1"] as LiveGuideLoader.Schedule.Loaded).programmes.map { it.title })
-        assertEquals(LiveGuideLoader.Schedule.Unavailable, loader.schedules.value["2"])
+        assertEquals(listOf("Show"), (loader.schedules.value[one.stationKey] as LiveGuideLoader.Schedule.Loaded).programmes.map { it.title })
+        assertEquals(LiveGuideLoader.Schedule.Unavailable, loader.schedules.value[two.stationKey])
         loader.request(one)
         advanceUntilIdle()
         assertEquals("a fresh schedule is not fetched again", 2, fetched.size)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `schedule identity requires the exact station and a unique real provider event`() = runTest {
+        val first = LiveGuideChannel("same", "tv", "One", null, "https://a.example/private/manifest.json")
+        val other = first.copy(addonBase = "https://b.example/manifest.json")
+        val typed = first.copy(type = "channel")
+        val schedules = mutableListOf<List<LiveGuideProgramme>>()
+        val loader = LiveGuideLoader(this, onLoaded = { _, items -> schedules += items }) { url ->
+            val meta = JSONObject().put("id", "same").put("type", if ("/channel/" in url) "channel" else "tv")
+            val videos = JSONArray(listOf(video("private-event", "News", iso(0)),
+                video("repeat", "News", iso(30)), video("repeat", "News", iso(60)),
+                video("same", "Channel ID", iso(90)), JSONObject().put("released", iso(120)),
+                video("a", "Collision", iso(150)), video("b", "Collision", iso(150))))
+            JSONObject().put("meta", meta.put("videos", videos)).toString()
+        }
+        for (channel in listOf(first, other, typed)) loader.request(channel)
+        advanceUntilIdle()
+        assertEquals(3, schedules.size)
+        assertEquals(3, loader.schedules.value.size)
+        assertEquals(3, schedules.map { requireNotNull(it.first().occurrence).station }.distinct().size)
+        assertTrue(schedules.all { list -> list.drop(1).all { it.occurrence == null } })
+        assertTrue(schedules.none { "private" in it.first().occurrence.toString() })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `unattributed or contradictory metadata never moves a reminder`() = runTest {
+        val channel = LiveGuideChannel("one", "tv", "One", null, "https://a.example/manifest.json")
+        for (metadata in listOf(JSONObject(), JSONObject().put("type", "tv").put("id", "other"),
+            JSONObject().put("type", "channel").put("id", "one"))) {
+            val loader = LiveGuideLoader(this) {
+                JSONObject().put("meta", metadata.put("videos", JSONArray(listOf(video("ev", "Film", iso(10)))))).toString()
+            }
+            loader.request(channel)
+            advanceUntilIdle()
+            val loaded = loader.schedules.value[channel.stationKey] as? LiveGuideLoader.Schedule.Loaded
+            assertNull(loaded?.programmes?.single()?.occurrence)
+            if (!metadata.has("id")) assertEquals(channel.stationKey, loaded?.programmes?.single()?.stationKey)
+        }
     }
 }

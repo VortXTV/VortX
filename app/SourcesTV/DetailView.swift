@@ -35,6 +35,7 @@ struct DetailView: View {
         let video: CoreVideo
         let episodes: [CoreVideo]
     }
+    @State private var supplementalChoice: SupplementalEpisodeChoices.Selection?
     @State private var randomSeriesPlayRoute: TVRandomSeriesPlayRoute?
     @State private var didRouteRandomSeriesPlay = false
     var initialResumeSeconds: Double? = nil
@@ -42,6 +43,9 @@ struct DetailView: View {
     var initialTraktSessionID: TraktSessionID? = nil
     var initialContinueWatchingIntent: HomeContinueWatchingSelection.Intent? = nil
     var initialTraktNextEpisodeOffer: TraktNextEpisodeOffer? = nil
+    /// The episode a VortX link names by its numbers. Once the title's own videos load it becomes this page's exact
+    /// starting episode (never moved on to the next unwatched one), with the link's time as its start.
+    var linkEpisode: VortXLink.Episode? = nil
     @State private var resumeHintOpenedAt = Date()
     var client: AddonClient = AddonClient()   // kept for call-site compatibility (Search)
     /// Set only for a title page opened by a Top Shelf link decided as a trailer. It answers true once for that
@@ -63,6 +67,7 @@ struct DetailView: View {
     @ReducedMotion private var reduceMotion
 
     @State private var similarItems: [MetaPreview] = []
+    @State private var heroAccess: TVArtworkAccess?
     /// The title's trailers, featurettes, clips and behind-the-scenes videos (Trailers & Extras).
     @State private var titleVideos: [TMDBClient.TitleVideo] = []
     /// Franchise/collection this movie belongs to (TMDB belongs_to_collection -> parts, in release order),
@@ -104,6 +109,9 @@ struct DetailView: View {
     }
     /// A completed resolution for this exact title, trailer and player generation. A nil direct URL
     /// uses the fallback. The layer waits for the attempt before mounting a clip.
+    @State private var trailerActionID = UUID()
+    @State private var trailerActionTask: Task<Void, Never>?
+    @State private var trailerUnavailable = false
     @State private var heroDirectTrailer: (target: HeroTrailerTarget, url: URL?)?
     /// Dynamic dominant-color backdrop: the page art's average color (PosterImageLoader.averageColor),
     /// washed into the page background below the hero so the detail page carries the title's palette
@@ -160,7 +168,14 @@ struct DetailView: View {
         guard initialContinueWatchingIntent?.isCurrent() != false else { return nil }
         guard newerPlaybackVideoID == nil else { return nil }
         guard initialTraktSessionID == nil || TraktAuth.storedSessionID == initialTraktSessionID else { return nil }
-        return initialVideoID
+        return initialVideoID ?? linkEpisodeVideoID
+    }
+
+    /// The linked episode's video in this title, found by season and episode number once the videos have loaded.
+    private var linkEpisodeVideoID: String? {
+        guard let linkEpisode, let videos = fencedMeta?.videos else { return nil }
+        let rows = videos.map { VortXLink.EpisodeRow(id: $0.id, season: $0.season, episode: $0.episode) }
+        return VortXLink.videoID(for: linkEpisode, in: rows)
     }
 
     @ObservedObject private var detailDownloads = DownloadStore.shared
@@ -203,6 +218,8 @@ struct DetailView: View {
                 } else if let videos = meta.videos, !videos.isEmpty,
                           (effectiveType == "series" || (videos.count > 1 && meta.behaviorHints?.hasScheduledVideos != true)) {
                     seriesPage(meta, videos: videos)
+                } else if effectiveType == "series" {
+                    seriesPage(meta, videos: [])
                 } else {
                     moviePage(meta)
                 }
@@ -224,6 +241,7 @@ struct DetailView: View {
             }
         }
 
+        .supplementalEpisodeDestination($supplementalChoice, requestedID: metaRequestID, core: core, profiles: profiles)
         // BEGIN RANDOM PICK EPISODE LIFECYCLE
         .sheet(isPresented: randomEpisodePreviewPresented) {
             if let ticket = randomEpisodePreview {
@@ -304,6 +322,9 @@ struct DetailView: View {
         // on TVs that crop (field report). The backdrops self-bleed (FullBleedBackdrop ignores
         // the safe area itself), so only text and controls moved back inside the safe zone.
         .onAppear {
+            // A pre-existing shared metadata slot may belong to an earlier viewer. Only a
+            // new delivery during this presentation can feed the browse cache.
+            heroAccess = TVArtworkAccess()
             // Movies / live are a single video. Their stream request must carry the IMDB id, not the raw
             // catalog id: a TMDB/Kitsu catalog gives a tmdb:/kitsu: meta id, and imdb-keyed add-ons
             // (idPrefixes ["tt"]) are dropped from the plan for a non-imdb id (only AIOStreams-style broad
@@ -323,7 +344,6 @@ struct DetailView: View {
                 // list populates regardless of the meta race. No-op'd by hasStreams once they land.
                 loadMovieStreamsIfNeeded()
             }
-            captureHero()
             loadCredits()
             loadCollection()
             if let m = fencedMeta {
@@ -336,7 +356,10 @@ struct DetailView: View {
             }
             refreshLanguageChips()
         }
+        .alert("Trailer unavailable", isPresented: $trailerUnavailable) { Button("OK") {} }
         .onDisappear {
+            heroAccess = nil
+            retireTrailerAction()
             ratingsGeneration = nil
             ratingsTask?.cancel(); ratingsTask = nil
             langChipsDebounce?.cancel()
@@ -687,9 +710,19 @@ struct DetailView: View {
     private func loadCollection() {
         guard effectiveType != "series", let imdb = ratingsImdbID, collectionKey != imdb else { return }
         collectionKey = imdb
+        let requestedType = effectiveType
+        let request = LibraryFranchises.shared.begin(id: id, type: requestedType, imdb: imdb)
         Task {
-            let result = await TMDBClient.movieCollectionChronology(imdbID: imdb, type: effectiveType)
+            let result = await TMDBClient.movieCollectionChronology(imdbID: imdb, type: requestedType)
             await MainActor.run {
+                if let request {
+                    if !Task.isCancelled, collectionKey == imdb, request.id == id,
+                       effectiveType == requestedType, ratingsImdbID == imdb {
+                        LibraryFranchises.shared.finish(request, fact: result?.libraryFranchise)
+                    } else {
+                        LibraryFranchises.shared.discard(request)
+                    }
+                }
                 guard collectionKey == imdb else { return }   // title switched mid-fetch
                 collection = result?.collection
                 collectionNeighbors = result.map {
@@ -985,10 +1018,14 @@ struct DetailView: View {
     }
 
     @MainActor private func playExtra(_ video: TMDBClient.TitleVideo) {
-        randomPlayIntent?.revoke() // Manual trailer action owns playback now.
-        let label = "\(core.metaDetails?.meta?.name ?? id) · \(video.name)"
-        Task { @MainActor in
-            if let resolved = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080) {
+        guard let m = fencedMeta, TrailerRequest.videoID(video.key) != nil,
+              let action = beginTrailerAction(m) else { return }
+        let label = "\(m.name) · \(video.name)"
+        trailerActionTask = Task { @MainActor in
+            guard ownsTrailerAction(action) else { return }
+            let result = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080)
+            guard ownsTrailerAction(action) else { return }
+            if let resolved = result {
                 presenter.request = PlaybackRequest(url: resolved.videoURL, title: label, isTrailer: true,
                                                     trailerYouTubeID: video.key, audioSidecarURL: resolved.audioURL)
                 return
@@ -1101,8 +1138,8 @@ struct DetailView: View {
     /// Feed the browse pages' hero cache with what this page knows. The engine resolved this meta
     /// through the add-on system, so it works for every id scheme (tt, tmdb:, tvdb:, anything).
     private func captureHero() {
-        guard let m = fencedMeta else { return }
-        FocusedItemModel.noteMeta(id: m.id, type: type, title: m.name,
+        guard let heroAccess, heroAccess.isCurrent, let m = fencedMeta else { return }
+        FocusedItemModel.noteMeta(access: heroAccess, id: m.id, type: m.type, title: m.name,
                                   backdrop: m.background ?? m.poster,
                                   allowsUltraHD: m.background != nil,
                                   releaseInfo: m.releaseInfo, imdbRating: m.imdbRating,
@@ -1333,28 +1370,38 @@ struct DetailView: View {
                              onDetailMove: { direction, region in
                                  handleDetailMove(direction, from: region, using: proxy)
                              })
-                        HStack(spacing: Theme.Space.md) {
-                            Button(action: selectRandomEpisode) {
-                                Label("Random episode", systemImage: "shuffle")
+                        if videos.isEmpty {
+                            SupplementalEpisodeChoices(meta: meta, core: core) { choice in
+                                didRouteRandomSeriesPlay = true
+                                randomPlayIntent?.revoke()
+                                supplementalChoice = choice
                             }
-                            .buttonStyle(ChipButtonStyle())
-                            if let candidate = PlaybackTitleQueuePolicy.Candidate(
-                                contentID: meta.id, type: effectiveType, title: meta.name
-                            ) { PlaybackTitleQueueButton(candidate: candidate, onInteraction: { randomPlayIntent?.revoke() }) }
-                        }
-                        .padding(.horizontal, Theme.Space.screenEdge)
-                        CoreSeasonedEpisodes(meta: meta, videos: videos,
-                                             orderedEpisodes: ordered,
-                                             watched: watched,
-                                             initialSeason: resumeSeasonHint(ordered: ordered, metaID: meta.id) ?? primary?.video.season,
-                                             initialTraktSessionID: initialTraktNextEpisodeOffer == nil ? nil : initialTraktSessionID,
-                                             initialContinueWatchingIntent: initialTraktNextEpisodeOffer == nil ? nil : initialContinueWatchingIntent,
-                                             initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
-                                             playbackQueueToken: playbackQueueToken,
-                                             onSeasonPickerFocus: {
-                                                 proxy.scrollTo(CoreSeasonedEpisodes.seasonPickerAnchor, anchor: .center)
-                                             })
+                            .padding(.horizontal, Theme.Space.screenEdge)
                             .id("detailContent")
+                        } else {
+                            HStack(spacing: Theme.Space.md) {
+                                Button(action: selectRandomEpisode) {
+                                    Label("Random episode", systemImage: "shuffle")
+                                }
+                                .buttonStyle(ChipButtonStyle())
+                                if let candidate = PlaybackTitleQueuePolicy.Candidate(
+                                    contentID: meta.id, type: effectiveType, title: meta.name
+                                ) { PlaybackTitleQueueButton(candidate: candidate, onInteraction: { randomPlayIntent?.revoke() }) }
+                            }
+                            .padding(.horizontal, Theme.Space.screenEdge)
+                            CoreSeasonedEpisodes(meta: meta, videos: videos,
+                                                 orderedEpisodes: ordered,
+                                                 watched: watched,
+                                                 initialSeason: resumeSeasonHint(ordered: ordered, metaID: meta.id) ?? primary?.video.season,
+                                                 initialTraktSessionID: initialTraktNextEpisodeOffer == nil ? nil : initialTraktSessionID,
+                                                 initialContinueWatchingIntent: initialTraktNextEpisodeOffer == nil ? nil : initialContinueWatchingIntent,
+                                                 initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
+                                                 playbackQueueToken: playbackQueueToken,
+                                                 onSeasonPickerFocus: {
+                                                     proxy.scrollTo(CoreSeasonedEpisodes.seasonPickerAnchor, anchor: .center)
+                                                 })
+                                .id("detailContent")
+                        }
                         castSection
                             .onMoveCommand { handleDetailMove($0, from: .lower, using: proxy) }
                         whereToWatchSection
@@ -1382,14 +1429,17 @@ struct DetailView: View {
         // library `times_watched` stays 0. Read-only: fed into WatchedIndex, never a write. Recomputed when the
         // watched set changes (a mark) or the episode list streams in.
         .onAppear {
+            guard !videos.isEmpty else { return }
             WatchedIndex.shared.noteSeriesWatched(meta.id,
                 isFullyWatched: SeriesWatched.isFullyWatched(videos: videos, watched: watched))
         }
         .onChange(of: watched) {
+            guard !videos.isEmpty else { return }
             WatchedIndex.shared.noteSeriesWatched(meta.id,
                 isFullyWatched: SeriesWatched.isFullyWatched(videos: videos, watched: watched))
         }
         .onChange(of: videos) {
+            guard !videos.isEmpty else { return }
             WatchedIndex.shared.noteSeriesWatched(meta.id,
                 isFullyWatched: SeriesWatched.isFullyWatched(videos: videos, watched: watched))
         }
@@ -1457,6 +1507,7 @@ struct DetailView: View {
                                                                   type: m.type.isEmpty ? effectiveType : m.type,
                                                                   name: m.name, poster: m.poster,
                                                                   season: nil, episode: nil),
+                                               watchPartyOverview: m.description,
                                                titleMatchTarget: SourceTitleMatch.Target(title: m.name,
                                                    year: SourceTitleMatch.year(from: m.releaseInfo)),
                                                identityRoles: sourceIndexRoles,
@@ -1467,7 +1518,8 @@ struct DetailView: View {
                                                autoPlayOnAppear: autoPlayOnAppear, randomPlayIntent: randomPlayIntent,
                                                playbackQueueToken: playbackQueueToken,
                                                randomPlayMetadata: fencedMeta, suppressPreferenceAutoPlay: randomPlayIntent != nil,
-                                               secondaryAction: hasFullTrailer(m) ? AnyView(trailerChip(m)) : nil,
+                                               secondaryAction: hasFullTrailer(m, explicit: true) ? AnyView(trailerChip(m)) : nil,
+                                               titleShareURL: titleShareURL,
                                                onDetailMove: { direction, region in
                                                    handleDetailMove(direction, from: region, using: proxy)
                                                },
@@ -1758,13 +1810,20 @@ struct DetailView: View {
                         TVDetailActionRow(spacing: Theme.Space.sm,
                                           accessibilityLabel: String(localized: "Trailer and title actions"),
                                           onMoveCommand: { direction in onDetailMove(direction, .secondary) }) {
+                            if let episode = primaryEpisode {
+                                WatchPartyEntry(meta: .init(libraryId: m.id, videoId: episode.id, type: "series",
+                                    name: m.name, poster: m.poster, season: episode.season, episode: episode.episode),
+                                    overview: episode.overview ?? m.description, artwork: m.poster,
+                                    onInteraction: { randomPlayIntent?.revoke() })
+                            }
                             // Library is the permanent secondary focus anchor. Trailer availability can change
                             // while metadata resolves, so it remains a neighbour rather than owning focus.
                             LibraryChip()
                                 .focused($detailFocusTarget, equals: .secondary)
-                            if hasFullTrailer(m) {
+                            if hasFullTrailer(m, explicit: true) {
                                 trailerChip(m)
                             }
+                            if let titleShareURL { TVTitleShareChip(url: titleShareURL).id(titleShareURL) }
                             WatchlistChip()
                             ratingChip
                             // "I'm watching this" on Trakt, for a cinema or someone else's TV. A series checks
@@ -1847,54 +1906,24 @@ struct DetailView: View {
         heroDirectTrailer = (target, resolved?.videoURL)
     }
 
-    /// A direct (non-YouTube) trailer stream the meta carried, if any. Always preferred (needs no resolver).
-    private func directTrailerURL(_ m: CoreMetaItem) -> URL? {
-        (m.trailerStreams ?? [])
-            .compactMap { $0.ytId == nil ? $0.url : nil }
-            .compactMap { URL(string: $0) }
-            .first
+    private var titleShareURL: URL? {
+        guard let m = fencedMeta, !LiveTypes.contains(type), m.behaviorHints?.hasScheduledVideos != true else { return nil }
+        return VortXLink.titleShareURL(type: m.type, id: m.id)
     }
 
-    /// Whether a FULL trailer exists at all (drives the chip's visibility): a direct stream OR a YouTube id.
-    /// A YouTube id is resolvable on EVERY build now: the full builds via the in-process `/yt`, the Lite build
-    /// via the public `trailer.vortx.tv/yt` remote resolver (needs no local server), so the chip no longer
-    /// auto-hides on Lite for YouTube-only titles (Lite now has a working primary full-trailer path).
-    private func hasFullTrailer(_ m: CoreMetaItem) -> Bool {
-        directTrailerURL(m) != nil || (m.trailerYouTubeID?.isEmpty == false)
+    private func hasFullTrailer(_ m: CoreMetaItem, explicit: Bool = false) -> Bool {
+        !LiveTypes.contains(type) && !LiveTypes.contains(m.type) && m.behaviorHints?.hasScheduledVideos != true
+            && TrailerRequest.from(meta: m, explicit: explicit) != nil
     }
 
-    /// H13 / A6 / FINAL-TRAILER-DECISION: resolve the URL the Trailer BUTTON plays, the FULL trailer, NOT the
-    /// 10s ambient `/clip` (which is the hero billboard loop only). Mirrors the iOS/Featured paths. Order:
-    ///   1. A direct (non-YouTube) trailer stream the meta carried (`directURL`), plays as-is.
-    ///   2. A YouTube trailer -> the `/yt/{id}` InnerTube resolver (server.js on the full builds, the public
-    ///      `trailer.vortx.tv/yt` remote resolver on Lite, `StremioServer.trailerResolverBase` picks). The id
-    ///      is the D11 language-preferred id when TMDB has one (`preferredTrailerPick`, non-English prefs only),
-    ///      else the meta's default id; a `lang` hint (`TMDBClient.trailerLanguageBaseCode`, which honors the
-    ///      explicit `stremiox.trailerLanguage` picker) carries the client pick so the resolver's own fallback
-    ///      chain (user-lang -> en -> original) matches. There is NO R2 full-trailer route.
-    /// Async because the D11 localized-id pick is a TMDB round trip; fail-soft throughout (any miss falls to
-    /// the meta's default id / direct stream). nil only when neither a direct stream nor a YouTube id exists.
-    private func resolveFullTrailerURL(_ m: CoreMetaItem) async -> URL? {
-        // A direct (non-YouTube) trailer stream is always preferred and needs no resolver.
-        if let direct = directTrailerURL(m) { return direct }
-        guard let yt = await preferredTrailerYouTubeID(m) else { return nil }
-        var c = URLComponents(string: "\(StremioServer.trailerResolverBase)/yt/\(yt)")
-        let lang = TMDBClient.trailerLanguageBaseCode   // honors the stremiox.trailerLanguage picker (D11)
-        if !lang.isEmpty { c?.queryItems = [URLQueryItem(name: "lang", value: lang)] }
-        return c?.url
-    }
-
-    /// The YouTube id the trailer paths should play (split out of `resolveFullTrailerURL` so the
-    /// device-direct resolver can try the SAME D11 language-preferred id before falling back to the
-    /// worker URL): a genuinely localized id (non-English prefs only) when TMDB has one, else the
-    /// meta's default id. nil when the meta carries no YouTube trailer at all.
+    /// Resolve the preferred language once for both device and worker playback.
     private func preferredTrailerYouTubeID(_ m: CoreMetaItem) async -> String? {
         // D11: prefer a genuinely localized YouTube id (non-English prefs only), else the meta's default id.
-        var yt = m.trailerYouTubeID.flatMap { $0.isEmpty ? nil : $0 }
+        var yt = TrailerRequest.from(meta: m)?.youTubeID
         let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
         if !languages.isEmpty {
             let pick = await TMDBClient.preferredTrailerPick(metaID: m.id, type: m.type, preferredLanguages: languages)
-            if pick.matchedPreferred, let localized = pick.key, !localized.isEmpty { yt = localized }
+            if pick.matchedPreferred, let localized = TrailerRequest.videoID(pick.key) { yt = localized }
         }
         return yt.flatMap { $0.isEmpty ? nil : $0 }
     }
@@ -1904,9 +1933,9 @@ struct DetailView: View {
     /// on Lite the YouTube path resolves through the remote `trailer.vortx.tv/yt`, so the chip is no longer
     /// hidden there. The URL (incl. the D11 localized-id pick) is resolved on tap.
     @ViewBuilder private func trailerChip(_ m: CoreMetaItem) -> some View {
-        if hasFullTrailer(m) {
+        if hasFullTrailer(m, explicit: true) {
             Button {
-                Task { @MainActor in await playFullTrailerInApp(m) }
+                startTrailerAction(m, external: false)
             } label: {
                 Label("Trailer", systemImage: "movieclapper")
             }
@@ -1916,9 +1945,9 @@ struct DetailView: View {
             // account language/captions) or whose in-app path is failing. Only offered when the meta
             // actually carries a YouTube id (a direct-only trailer has nothing to open over there).
             .contextMenu {
-                if m.trailerYouTubeID?.isEmpty == false {
+                if TrailerRequest.from(meta: m)?.youTubeID != nil {
                     Button {
-                        Task { @MainActor in await openTrailerInYouTubeApp(m) }
+                        startTrailerAction(m, external: true)
                     } label: {
                         Label("Open in YouTube", systemImage: "arrow.up.forward.app")
                     }
@@ -1941,52 +1970,75 @@ struct DetailView: View {
         await playFullTrailerInApp(m)
     }
 
-    /// #95 PRIMARY path (chip tap): play the FULL trailer in-app, exactly the pre-#95 chip behavior,
-    /// but every request now carries `trailerYouTubeID` so a dead load can be rescued by the YouTube
-    /// app inside TVPlayerView instead of dead-ending on "Trailer unavailable".
-    @MainActor private func playFullTrailerInApp(_ m: CoreMetaItem) async {
-        randomPlayIntent?.revoke() // Manual trailer action owns playback now.
-        // #95: the YouTube id the player hands to the YouTube app if the in-app load dies. The D11
-        // language-preferred pick when the YouTube path resolves one; the meta's default id when a
-        // direct (non-YouTube) stream short-circuits the resolve below.
-        var rescueID = m.trailerYouTubeID.flatMap { $0.isEmpty ? nil : $0 }
-        // DEVICE-DIRECT FIRST: resolve the YouTube stream on the user's own IP (InnerTube from
-        // the app; a residential IP gets the full streamingData, incl. adaptive 1080p+). A direct
-        // (non-YouTube) trailer stream still short-circuits everything (no resolver needed).
-        if directTrailerURL(m) == nil, let yt = await preferredTrailerYouTubeID(m) {
-            rescueID = yt
-            if let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
-                NSLog("[yt-direct] tvOS trailer button: %@ h=%d", resolved.isMuxed ? "direct-muxed" : "direct-pair", resolved.height)
-                // FIX I applies here too: isTrailer keeps a dead link off the engine's content streams.
-                presenter.request = PlaybackRequest(url: resolved.videoURL, title: "\(m.name) Trailer",
-                                                    isTrailer: true, trailerYouTubeID: yt,
-                                                    audioSidecarURL: resolved.audioURL)
-                return
-            }
-        }
-        guard let url = await resolveFullTrailerURL(m) else { return }
-        NSLog("[yt-direct] tvOS trailer button: fallback-worker")
-        // FIX I: tag this as a trailer so a dead /yt route shows "Trailer unavailable" instead
-        // of failing over to the engine's content streams (which would play the actual/random movie).
-        presenter.request = PlaybackRequest(url: url, title: "\(m.name) Trailer", isTrailer: true,
-                                            trailerYouTubeID: rescueID)
+    /// #95 Capture at the tap, before any task can be scheduled. A later tap, dismissal,
+    /// viewer change or intervening player presentation retires all pending work.
+    private struct TrailerAction {
+        let id: UUID
+        let presentation: UUID
+        let owner: PlaybackMutationTarget
+        let meta: CoreMetaItem
     }
 
-    /// #95 SECONDARY action (chip long-press): open the trailer in the YouTube app with the SAME D11
-    /// language-preferred id the in-app path plays, so the user's trailer-language preference carries
-    /// over. `UIApplication.open` itself reports failure when no YouTube app is installed (no
-    /// canOpenURL, no plist allowlist); on that failure this falls back to the normal in-app playback
-    /// (whose own dead-end still ends at the "Trailer unavailable" note), so the action never
-    /// silently does nothing.
-    @MainActor private func openTrailerInYouTubeApp(_ m: CoreMetaItem) async {
-        randomPlayIntent?.revoke() // Manual trailer action owns playback now.
-        guard let yt = await preferredTrailerYouTubeID(m) else { return }
+    private func retireTrailerAction() {
+        trailerActionID = UUID()
+        trailerActionTask?.cancel()
+        trailerActionTask = nil
+    }
+
+    private func beginTrailerAction(_ m: CoreMetaItem) -> TrailerAction? {
+        guard presenter.request == nil, fencedMeta?.hasSamePresentation(as: m) == true else { return nil }
+        let owner = PlaybackMutationTarget.capture(core: core)
+        guard owner.stillOwnsCurrentContext(core: core) else { return nil }
+        retireTrailerAction()
+        randomPlayIntent?.revoke()
+        return TrailerAction(id: trailerActionID, presentation: presenter.requestGeneration, owner: owner, meta: m)
+    }
+
+    private func ownsTrailerAction(_ action: TrailerAction) -> Bool {
+        !Task.isCancelled && action.id == trailerActionID && presenter.request == nil
+            && action.presentation == presenter.requestGeneration && action.owner.stillOwnsCurrentContext(core: core)
+            && fencedMeta?.hasSamePresentation(as: action.meta) == true
+    }
+
+    private func startTrailerAction(_ m: CoreMetaItem, external: Bool) {
+        guard let action = beginTrailerAction(m) else { return }
+        trailerActionTask = Task { @MainActor in
+            guard ownsTrailerAction(action) else { return }
+            if external { await openTrailerInYouTubeApp(action) }
+            else { await playFullTrailerInApp(m, action: action) }
+        }
+    }
+
+    @MainActor private func playFullTrailerInApp(_ m: CoreMetaItem, action tap: TrailerAction? = nil) async {
+        // A shelf claim starts its own action and may only use the original trailer sources.
+        guard !Task.isCancelled, let action = tap ?? beginTrailerAction(m), ownsTrailerAction(action),
+              let request = TrailerRequest.from(meta: m, explicit: tap != nil) else { return }
+        let title = "\(m.name) Trailer"
+        if let direct = request.directURL {
+            let allowed = await AddonURLGuard.validate(direct, access: .publicNetwork) == nil
+            guard ownsTrailerAction(action) else { return }
+            if allowed {
+                presenter.request = PlaybackRequest(url: direct, title: title, isTrailer: true,
+                                                    trailerYouTubeID: request.youTubeID)
+                return
+            }
+            guard request.youTubeID != nil else { trailerUnavailable = true; return }
+        }
+        guard let yt = await preferredTrailerYouTubeID(m), ownsTrailerAction(action) else { return }
+        let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080)
+        guard ownsTrailerAction(action), let url = resolved?.videoURL
+                ?? TrailerRequest(title: title, youTubeID: yt, directURL: nil)
+                    .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode) else { return }
+        presenter.request = PlaybackRequest(url: url, title: title, isTrailer: true,
+                                            trailerYouTubeID: yt, audioSidecarURL: resolved?.audioURL)
+    }
+
+    @MainActor private func openTrailerInYouTubeApp(_ action: TrailerAction) async {
+        guard let yt = await preferredTrailerYouTubeID(action.meta), ownsTrailerAction(action) else { return }
         YouTubeAppOpener.openTrailer(youTubeID: yt) { opened in
-            if opened {
-                DiagnosticsLog.log("trailer", "tvOS trailer served by the YouTube app (chip long-press) id=\(yt)")
-            } else {
-                DiagnosticsLog.log("trailer", "YouTube app unavailable (chip long-press); falling back to in-app playback id=\(yt)")
-                Task { @MainActor in await playFullTrailerInApp(m) }
+            guard !opened, ownsTrailerAction(action) else { return }
+            trailerActionTask = Task { @MainActor in
+                await playFullTrailerInApp(action.meta, action: action)
             }
         }
     }
@@ -2113,7 +2165,8 @@ struct DetailView: View {
         if let preferred = DetailEpisodeTargetPolicy.preferred(
             orderedIDs: ordered.map(\.id), initialVideoID: validInitialVideoID,
             initialResumeSeconds: validInitialResumeSeconds, newerPlaybackID: newerPlaybackVideoID,
-            localWatched: localWatched, watched: watched),
+            localWatched: localWatched, watched: watched,
+            initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil),
            let video = ordered.first(where: { $0.id == preferred.videoID }) {
             return (video, preferred.isResume)
         }
@@ -3073,6 +3126,7 @@ struct CoreEpisodeStreams: View {
                                    meta: PlaybackMeta(libraryId: meta.id, videoId: currentVideo.id, type: meta.type,
                                                       name: meta.name, poster: meta.poster,
                                                       season: currentVideo.season, episode: currentVideo.episode),
+                                   watchPartyOverview: currentVideo.overview ?? meta.description,
                                    titleMatchTarget: SourceTitleMatch.Target(title: meta.name,
                                        season: currentVideo.season, episode: currentVideo.episode),
                                    episodes: episodes,
@@ -3196,6 +3250,52 @@ struct CoreEpisodeStreams: View {
     }
 }
 
+struct TVBackdropRequest: Equatable {
+    struct Focus: Equatable {
+        let grant: UUID
+        let id: UUID
+    }
+    let candidates: [String]
+    let maxPixel: Int
+    let focus: Focus?
+}
+
+/// One decoded frame per mounted backdrop. Only a browse focus change under the same grant
+/// may borrow that frame, and only until the replacement succeeds or exhausts its candidates.
+@MainActor final class TVBackdropFrame<Artwork>: ObservableObject {
+    @Published private var decoded: (request: TVBackdropRequest, image: Artwork)?
+    private var ticket: UUID?
+
+    func display(for request: TVBackdropRequest) -> (image: Artwork, dimmed: Bool)? {
+        guard let decoded else { return nil }
+        if decoded.request == request { return (decoded.image, false) }
+        guard let focus = request.focus, decoded.request.focus?.grant == focus.grant,
+              !request.candidates.isEmpty else { return nil }
+        return (decoded.image, true)
+    }
+
+    func retire() {
+        ticket = nil
+        if decoded != nil { decoded = nil }
+    }
+
+    func load(_ request: TVBackdropRequest, isCurrent: @MainActor () -> Bool,
+              fetch: @MainActor (String, Int) async -> Artwork?) async {
+        guard !Task.isCancelled else { return }
+        guard isCurrent(), !request.candidates.isEmpty else { retire(); return }
+        let attempt = UUID()
+        ticket = attempt
+        if decoded != nil, display(for: request) == nil { decoded = nil }
+        let image: Artwork? = await ArtworkFallbackPolicy.firstAvailable(request.candidates) { url in
+            guard self.ticket == attempt, isCurrent() else { return nil }
+            return await fetch(url, request.maxPixel)
+        }
+        guard ticket == attempt, !Task.isCancelled else { return }
+        guard isCurrent(), let image else { retire(); return }
+        decoded = (request, image)
+    }
+}
+
 /// Full-screen backdrop for the cinematic pages: the artwork fills the entire viewport (no dead black
 /// band anywhere), with canvas scrims that keep the lower text block and the leading edge readable
 /// while the image stays vivid up top. Content scrolls over it.
@@ -3207,8 +3307,11 @@ struct FullBleedBackdrop: View {
     // other call sites have a 16:9 backdrop and want it edge-to-edge), keeping those paths unchanged.
     var contentMode: ContentMode = .fill
     var allowsUltraHD = true
+    var focus: TVBackdropRequest.Focus? = nil
+    var animatesFocus = false
+    var isCurrent: @MainActor () -> Bool = { true }
     @EnvironmentObject private var theme: ThemeManager
-    @State private var image: UIImage?
+    @StateObject private var frame = TVBackdropFrame<UIImage>()
 
     private var maxPixel: Int {
         let bounds = UIScreen.main.nativeBounds
@@ -3227,10 +3330,14 @@ struct FullBleedBackdrop: View {
     }
 
     var body: some View {
+        let request = TVBackdropRequest(candidates: artworkCandidates, maxPixel: maxPixel, focus: focus)
         Color.clear
             .overlay {
-                if let image {
-                    Image(uiImage: image).resizable().aspectRatio(contentMode: contentMode)
+                if isCurrent(), let visible = frame.display(for: request) {
+                    Image(uiImage: visible.image).resizable().aspectRatio(contentMode: contentMode)
+                        .opacity(visible.dimmed ? 0.42 : 1)
+                        .animation(animatesFocus ? .easeOut(duration: 0.22) : nil, value: visible.dimmed)
+                        .accessibilityHidden(true)
                 } else {
                     Theme.Palette.surface1
                 }
@@ -3249,15 +3356,12 @@ struct FullBleedBackdrop: View {
                 LinearGradient(colors: [Theme.Palette.canvas.opacity(0.6), .clear],
                                startPoint: .leading, endPoint: .center))
             .ignoresSafeArea()
-            .task(id: "\(artworkCandidates.joined(separator: "\n"))#\(maxPixel)") {
-                // A failed new URL must not keep the previous title's artwork on screen.
-                image = nil
-                let loaded = await ArtworkFallbackPolicy.firstAvailable(artworkCandidates) {
-                    await PosterImageLoader.load($0, maxPixel: CGFloat(maxPixel))
+            .task(id: request) {
+                await frame.load(request, isCurrent: isCurrent) { url, size in
+                    await PosterImageLoader.load(url, maxPixel: CGFloat(size), grant: request.focus?.grant)
                 }
-                guard !Task.isCancelled else { return }
-                image = loaded
             }
+            .onDisappear { frame.retire() }
     }
 }
 
@@ -3270,10 +3374,13 @@ struct FullBleedBackdrop: View {
 private typealias SourceRow = SourceQuickFilterPolicy.Row
 
 struct CoreStreamList: View {
+    @Environment(\.watchPartyPage) private var watchPartyPage
+    @Environment(\.liveChannelPage) private var liveChannelPage
     let title: String
     /// The mounting detail/episode view's existing owner; never replace pending intent authority with a singleton.
     @ObservedObject var profiles: ProfileStore
     var meta: PlaybackMeta? = nil
+    var watchPartyOverview: String? = nil
     /// The mounting movie or episode owns the release target. Live pages leave it nil.
     var titleMatchTarget: SourceTitleMatch.Target? = nil
     var episodes: [CoreVideo] = []               // the season's episodes (series only), for the player's Prev/Next/Episodes
@@ -3316,6 +3423,7 @@ struct CoreStreamList: View {
     /// third row above the source controls. `AnyView` keeps this view's generic surface unchanged for the
     /// live and episodic call sites, which have no secondary page-owned action.
     var secondaryAction: AnyView? = nil
+    var titleShareURL: URL? = nil
     /// Parent detail focus graph callback. The source list owns its action/lower row transitions; it invokes
     /// this only when the primary row must hand focus to the visible metadata/top target.
     var onDetailMove: ((MoveCommandDirection, DetailFocusRegion) -> Void)? = nil
@@ -3366,6 +3474,9 @@ struct CoreStreamList: View {
 
     @EnvironmentObject private var core: CoreBridge
     @State private var sourceFilter: String? = nil
+    // Best / Size / Seeders order for the listed rows only (Watch still reads the ranked best). Loaded from and
+    // saved to the same stremiox.streaming.defaultSourceSort key iOS/Mac and Android keep.
+    @State private var sourceSort: SourceSortPolicy.Mode = .best
     @State private var sourceRefreshDebounce: Task<Void, Never>? = nil
     @State private var sourceContributionTask: Task<Void, Never>? = nil
     @State private var sourceContributionPolicy = SourceContributionWorkPolicy()
@@ -3375,7 +3486,7 @@ struct CoreStreamList: View {
     // Render only the top N ranked rows at a time; a popular title returns 4000+ sources and instantiating
     // every row (even lazily) plus reassigning identity ~4x/sec starved the tvOS focus engine. "Show more"
     // grows the window by a step. Ranking + auto-pick still run over the FULL list; this caps RENDERING only.
-    @State private var sourceRenderLimit = Self.sourceWindowInitial
+    @State private var sourceWindow = SourceResultWindow()
     private static let sourceWindowInitial = 100
     private static let sourceWindowStep = 100
     @State private var showQualityPicker = false   // level 1: pick a resolution tier
@@ -3385,6 +3496,8 @@ struct CoreStreamList: View {
     @State private var showPlayerPicker = false
     @State private var sourcePlaybackMessage: String?
     @State private var usenetResolutionInFlight = false
+    /// The TorBox waits this page began for explicit NZB plays; leaving the page stops them and keeps the jobs.
+    @State private var torBoxWaits = TorBoxUsenetWaitPage()
     @State private var hasSeatedFocus = false      // one-shot: seat focus on Watch Now once, then leave the user alone
     /// Focus anchors are visible action controls: Watch/Resume owns `.primary`, and the first secondary action
     /// owns `.secondary`. Setting either target performs a real row transition; no dummy button is inserted.
@@ -3434,6 +3547,7 @@ struct CoreStreamList: View {
     /// re-triggers; a viewer who backs out of the player lands on the full source list (the escape hatch).
     @State private var didAutoPick = false
     @State private var initialStartGate = OneShotResumeAdmissionGate<TraktSessionID>()
+    @State private var trackerPlaybackTask: Task<Void, Never>?
 
     /// Pin context derived from the title being shown - a movie pin or a show pin, both keyed by the
     /// library (meta) id. A series episode list passes a `type: "series"` PlaybackMeta, so every episode
@@ -3455,6 +3569,7 @@ struct CoreStreamList: View {
     /// state, then Unload -> Load the engine meta (via `performRefindLoad`) so expired sources are replaced. A
     /// plain re-Load would be an engine eq_update no-op; the Unload -> Load is what re-queries the add-ons.
     private func refindSources() {
+        trackerPlaybackTask?.cancel()
         randomPlayIntent?.revoke()
         if initialTraktNextEpisodeOffer != nil,
            !targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration) { return }
@@ -3484,7 +3599,9 @@ struct CoreStreamList: View {
     /// is a PlaybackMeta (no runtime), so the fallback reads the loaded CoreMetaItem off the bridge.
     /// (`state.duration` is milliseconds, like `state.timeOffset`.)
     private var traktDurationSeconds: Double? {
-        if let d = core.metaDetails?.libraryItem?.state.duration, d > 0 { return d / 1000.0 }
+        if let meta, let row = core.metaDetails?.libraryItem, row.id == meta.libraryId,
+           !meta.usesSeriesLifecycle || row.state.videoId == meta.videoId,
+           row.state.duration.isFinite, row.state.duration > 0 { return row.state.duration / 1000.0 }
         return ResidentMeta.fenced(core.metaDetails?.meta, pageID: meta?.libraryId ?? "") { $0.id }?.runtimeSeconds
     }
 
@@ -3492,12 +3609,11 @@ struct CoreStreamList: View {
     /// consulted by `resumeSeconds` or by the primary Watch/Resume button, which keep reading VortX's own
     /// authority. All policy lives in `TraktPlaybackShadow`, shared with iOS so the two cannot drift.
     /// Suppressed for live channels, which have no resume point to offer.
-    private var traktSuggestion: AccountBoundResumeSuggestion<TraktSessionID>? {
+    private var traktSuggestion: AcceptedTrackerResume? {
         guard initialTraktNextEpisodeOffer == nil else { return nil }
         guard let meta, !isLive else { return nil }
-        return TraktPlaybackShadow.shared.suggestion(for: meta,
-                                                     localSeconds: resumeSeconds,
-                                                     durationSeconds: traktDurationSeconds)
+        return AcceptedTrackerResume.offer(for: meta, localSeconds: resumeSeconds,
+                                           durationSeconds: traktDurationSeconds)
     }
 
     /// Owns the source-list assembly + ranking OFF the SwiftUI render path (see `SourceListModel`):
@@ -3560,6 +3676,87 @@ struct CoreStreamList: View {
         }
     }
 
+    private struct SourcePage: Identifiable {
+        let id: String
+        let addon: String
+        let shown: Int
+        let total: Int
+    }
+
+    private struct SourceDisplay {
+        var rows: [SourceRow] = []
+        var afterRow: [UUID: SourcePage] = [:]
+        var trailing: [SourcePage] = []
+        var unfinished: [SourcePage] = []
+    }
+
+    private func sourceDisplay(_ visible: [SourceQuickFilterPolicy.Group]) -> SourceDisplay {
+        guard showAllSources else { return SourceDisplay() }
+        var display = SourceDisplay()
+        var rows: [SourceRow] = []
+        var counts: [String: Int] = [:]
+        var lastRows: [String: UUID] = [:]
+        if sourceSort == .best {
+            let takes = sourceWindow.takes(visible.map { ($0.id, $0.rows.count) }, limit: Self.sourceWindowInitial)
+            for (g, take) in zip(visible, takes) {
+                let count = take ?? 0
+                let start = rows.count
+                for row in g.rows {
+                    if rows.count - start >= count { break }
+                    rows.append(row)
+                }
+                counts[g.id] = count
+                if count > 0 { lastRows[g.id] = g.rows[count - 1].id }
+            }
+        } else {
+            // Size and Seeders interleave add-ons. Keep one global order and put the
+            // named expansion buttons at its end, even for add-ons outside the first page.
+            let sorted = SourceSortPolicy.sorted(visible.flatMap(\.rows), by: sourceSort,
+                size: { (row: SourceRow) -> Double in StreamRanking.sizeForSort(row.stream) },
+                seeders: { (row: SourceRow) -> Int in StreamRanking.seedersForSort(row.stream) })
+            (rows, counts) = sourceWindow.sortedRows(sorted, limit: Self.sourceWindowInitial, id: \.groupID)
+        }
+        display.rows = rows
+        for group in visible {
+            let shown = counts[group.id] ?? 0
+            guard shown < group.rows.count else { continue }
+            let page = SourcePage(id: group.id, addon: group.group.addon, shown: shown, total: group.rows.count)
+            display.unfinished.append(page)
+            if let last = lastRows[group.id] { display.afterRow[last] = page }
+            else { display.trailing.append(page) }
+        }
+        return display
+    }
+
+    private var sourceBackToTop: some View {
+        Button {
+            parentFocusTarget?.wrappedValue = nil
+            sourceFocusTarget = nil
+            watchFocused = true
+        } label: {
+            Label("Back to top", systemImage: "arrow.up")
+        }
+        .buttonStyle(ChipButtonStyle())
+        .accessibilityHint("Returns to the source controls.")
+    }
+
+    private func sourcePageButton(_ page: SourcePage) -> some View {
+        HStack(spacing: Theme.Space.md) {
+            Button {
+                sourceWindow.showMore(id: page.id, shown: page.shown, total: page.total, step: Self.sourceWindowStep)
+            } label: {
+                HStack(spacing: Theme.Space.sm) {
+                    Label("Show more", systemImage: "chevron.down").fixedSize()
+                    Text(verbatim: page.addon).lineLimit(1).truncationMode(.middle)
+                    Text("· \(page.shown) of \(page.total)").fixedSize()
+                }
+            }
+            .buttonStyle(ChipButtonStyle())
+            .accessibilityLabel("Show more from \(page.addon), \(page.shown) of \(page.total) shown")
+            sourceBackToTop.fixedSize()
+        }
+    }
+
     var body: some View {
         // While the player is up the tvOS shell stays MOUNTED behind it (RootView renders the player over an
         // opacity(0).disabled() RootTabView, it does not unmount the shell), so this body re-evaluates on every
@@ -3600,21 +3797,10 @@ struct CoreStreamList: View {
         let best = sourceList.best
         let streamCount = groups.reduce(0) { $0 + $1.streams.count }
         let visible = sourceList.quickFilterGroups.filter { sourceFilter == nil || $0.group.id == sourceFilter }
-        // Window the RENDERED rows: build at most `sourceRenderLimit` stable-id rows from the visible groups,
-        // stopping the moment the budget is hit (bounded string work, no matter how many thousand sources land).
-        // Ranking + auto-pick (playBest below) still read the FULL `groups`, never these windowed rows, so
-        // Watch-Now always picks the GLOBAL best, not the best of the first 100.
-        var rows: [SourceRow] = []
-        rows.reserveCapacity(sourceRenderLimit)
-        buildRows: for g in visible {
-            for row in g.rows {
-                rows.append(row)
-                if rows.count >= sourceRenderLimit { break buildRows }
-            }
-        }
-        let shownRows = rows
-        let visibleCount = visible.reduce(0) { $0 + $1.rows.count }   // total in the filtered view, for "Show more"
-        let hasMore = visibleCount > shownRows.count
+        // The display window never limits the ranked candidates for Watch or auto-pick.
+        let display = sourceDisplay(visible)
+        let shownRows = display.rows
+        let visibleCount = visible.reduce(0) { $0 + $1.rows.count }
         // Scope the readiness gate to THIS episode too (binge-desync fix): the unscoped progress counts every
         // episode's add-ons that ever loaded into meta_details, so a stale page would read "ready" off the
         // binge-advanced episode's counts and one press would resolve against streams that are not this
@@ -3636,6 +3822,9 @@ struct CoreStreamList: View {
         let actionRows = TVDetailActionFocusPolicy.rows(for: actionState)
 
         return AnyView(VStack(alignment: .leading, spacing: Theme.Space.md) {
+            if let message = mediaServers.unavailableMessage(for: mediaServerTarget) {
+                Text(verbatim: message).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
             // Singularity renders INLINE ONLY: its merged group flows through the ranked list like any
             // add-on, sortable with the user's sort (owner decision; the pinned duplicate section that
             // floated an unsortable top-6 above the list was removed on both platforms).
@@ -3644,6 +3833,22 @@ struct CoreStreamList: View {
             // In particular, the secondary row is not nested in `if let best`: a movie trailer remains
             // visible and playable while add-ons are loading, when no source is returned, and after a failed
             // source request.
+            if let meta, !isLive {
+                WatchPartySourceChoice(meta: meta, list: sourceList, pin: sourcePin, play: { stream, origin, grant in
+                    guard presenter.request == nil, playbackQueueToken == nil,
+                          targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration),
+                          playableURL(for: stream) != nil else { return }
+                    didAutoPick = true
+                    randomPlayIntent?.revoke()
+                    trackerPlaybackTask?.cancel()
+                    await playResolving(stream, explicit: !grant.automatic, startProposal: proposedInitialStart(fromStart: false),
+                                        sourceOrigin: origin, partyLaunch: grant)
+                }, chooseAnother: {
+                    randomPlayIntent?.revoke()
+                    didAutoPick = true
+                    showAllSources = true
+                })
+            }
             // PRIMARY: playback and source selection decisions. The same semantic row remains mounted while
             // the source state changes from loading -> ready -> failed, so its focus target never disappears.
             TVDetailActionRow(accessibilityLabel: String(localized: "Playback and source actions"),
@@ -3781,7 +3986,7 @@ struct CoreStreamList: View {
                                                                             set: { if !$0 { qualityTier = nil } }),
                                                        titleVisibility: .visible) {
                             if let tier = qualityTier {
-                                ForEach(StreamRanking.variantOptions(groups, tier: tier), id: \.label) { option in
+                                ForEach(StreamRanking.variantOptions(groups, tier: tier), id: \.stream.id) { option in
                                     Button(option.label) { play(option.stream, sourceOrigin: SourceOrigin(id: option.groupID, addon: option.addon)) }
                                 }
                             }
@@ -3827,6 +4032,12 @@ struct CoreStreamList: View {
                         .buttonStyle(ChipButtonStyle())
                     }
                 }
+                if let meta, !isLive {
+                    WatchPartyEntry(meta: meta, overview: watchPartyOverview, artwork: meta.poster, onInteraction: {
+                        randomPlayIntent?.revoke()
+                        didAutoPick = true
+                    })
+                }
             }
 
             // SECONDARY: source-independent title actions are permanently mounted. Library is first and owns
@@ -3841,11 +4052,20 @@ struct CoreStreamList: View {
                     if actionRows.showsTrailer, let secondaryAction {
                         secondaryAction
                     }
+                    if let titleShareURL { TVTitleShareChip(url: titleShareURL).id(titleShareURL) }
                     if actionRows.showsDownload, let best {
-                        downloadChip(ready: watchReady) {
-                            let owner = sourcesOwner
-                            guard owner.ownsDevice else { return }
-                            requestDownload { Task { await downloadBest(best, owner: owner) } }
+                        let candidate = best.mediaServerPlaybackURL == nil ? best :
+                            StreamRanking.rankedCandidates(groups, continuity: remembered, pin: sourcePin,
+                                                           debridCachedHashes: debridCache.cachedHashes)
+                                .first { $0.mediaServerPlaybackURL == nil }
+                        if let best = candidate {
+                            downloadChip(ready: watchReady) {
+                                let owner = sourcesOwner
+                                guard owner.ownsDevice else { return }
+                                requestDownload { Task { await downloadBest(best, owner: owner) } }
+                            }
+                        } else {
+                            Text("Server download permission could not be verified.").font(Theme.Typography.label)
                         }
                     }
                     WatchlistChip()
@@ -3900,12 +4120,22 @@ struct CoreStreamList: View {
                                 } else {
                                     rowView
                                 }
+                                if let page = display.afterRow[row.id] {
+                                    sourcePageButton(page)
+                                }
                             }
-                            if hasMore {
-                                Button { sourceRenderLimit += Self.sourceWindowStep } label: {
-                                    Label("Show more · \(visibleCount - shownRows.count) more", systemImage: "chevron.down")
+                            ForEach(display.trailing) { page in sourcePageButton(page) }
+                            if display.unfinished.count > 1 {
+                                Button {
+                                    sourceWindow.showAcross(display.unfinished.map { ($0.id, $0.shown, $0.total) },
+                                                            step: Self.sourceWindowStep)
+                                } label: {
+                                    Label("Show more across add-ons", systemImage: "chevron.down")
                                 }
                                 .buttonStyle(ChipButtonStyle())
+                            }
+                            if let last = shownRows.last, display.afterRow[last.id] == nil && display.trailing.isEmpty {
+                                sourceBackToTop
                             }
                         }
                     }
@@ -3914,6 +4144,10 @@ struct CoreStreamList: View {
                     // row. Up inside the list stays native so it moves one row up (#206). There is no page-level
                     // duplicate handler to swallow top -> shell.
                     .focusSection()
+                    .modifier(SourceBadgeScope(rows: shownRows.count, playback: presenter.request != nil) {
+                        guard let stream = shownRows.first?.stream else { return nil }
+                        return StreamRanking.displayedRowFacts(stream, debridCached: nil)
+                    })
                 }
             } else {
                 // Error/no-source status is a lower region. Its single handler covers Re-find as well as the
@@ -3999,6 +4233,7 @@ struct CoreStreamList: View {
         // set) or backing out cancels/short-circuits it, leaving the full list.
         .task {
             guard !suppressPreferenceAutoPlay, randomPlayIntent == nil,
+                  !WatchPartyLobby.shared.isPartyPage(watchPartyPage),
                   initialTraktNextEpisodeOffer == nil,
                   SourcePreferences.shared.autoPickBest,
                   meta?.usesSeriesLifecycle == true,
@@ -4032,21 +4267,29 @@ struct CoreStreamList: View {
         .onChange(of: sourceIndex.streams.count, initial: false) { _, _ in scheduleSourceRefresh() }
         // Reset the render window when the list collapses (so re-expanding starts fresh at the top) or the
         // title changes (a new list should not inherit the previous title's expanded window).
-        .onChange(of: showAllSources, initial: false) { _, _ in if !showAllSources { sourceRenderLimit = Self.sourceWindowInitial } }
-        .onChange(of: sourceList.quickFilters, initial: false) { _, _ in sourceRenderLimit = Self.sourceWindowInitial }
-        .onChange(of: meta?.libraryId, initial: false) { _, _ in sourceRenderLimit = Self.sourceWindowInitial }
+        .onChange(of: showAllSources, initial: false) { _, _ in if !showAllSources { sourceWindow = SourceResultWindow() } }
+        .onChange(of: sourceList.quickFilters, initial: false) { _, _ in sourceWindow = SourceResultWindow() }
+        .onChange(of: sourceSort, initial: false) { _, _ in
+            sourceWindow = SourceResultWindow()
+            if SourcePreferences.shared.defaultSourceSort != sourceSort.rawValue {
+                SourcePreferences.shared.defaultSourceSort = sourceSort.rawValue
+            }
+        }
+        .onChange(of: meta?.libraryId, initial: false) { _, _ in sourceWindow = SourceResultWindow() }
+        .onChange(of: episodeStreamId, initial: false) { _, _ in sourceWindow = SourceResultWindow() }
         // Auxiliary contributors carry the exact title/episode token. Each owner clears the old publication
         // before loading a replacement, and SourceListModel checks the same token again before merging.
         .onAppear {
             sourcesOwner = NativeDownloadOwner()
             sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,
                             mediaServers: mediaServers, debridCache: debridCache)
+            sourceSort = SourceSortPolicy.Mode(key: SourcePreferences.shared.defaultSourceSort)
             AuxiliarySourcePipeline.refresh(
                 target: auxiliaryTarget, torBox: torboxSearch, sourceIndex: sourceIndex,
                 isSignedIn: VortXSyncManager.shared.isSignedIn
             )
             mediaServers.refresh(imdb: titleIdentity.titleID, season: meta?.season, episode: meta?.episode,
-                                 title: meta?.name, publicationTarget: mediaServerTarget)
+                                 title: meta?.name, year: titleMatchTarget?.year, publicationTarget: mediaServerTarget)
             refreshSourceIndex()
         }
         .onChange(of: mediaServerTarget, initial: false) { _, _ in
@@ -4056,12 +4299,13 @@ struct CoreStreamList: View {
                 isSignedIn: VortXSyncManager.shared.isSignedIn
             )
             mediaServers.refresh(imdb: titleIdentity.titleID, season: meta?.season, episode: meta?.episode,
-                                 title: meta?.name, publicationTarget: mediaServerTarget)
+                                 title: meta?.name, year: titleMatchTarget?.year, publicationTarget: mediaServerTarget)
             refreshSourceIndex()
             scheduleSourceRefresh()
         }
         .onChange(of: core.playerActive, initial: false) { _, active in
             if active {
+                trackerPlaybackTask?.cancel()
                 sourceRefreshPlaybackGate.playbackStarted()
                 sourceRefreshDebounce?.cancel()
                 sourceRefreshDebounce = nil
@@ -4074,8 +4318,12 @@ struct CoreStreamList: View {
             sourceRefreshDebounce?.cancel()
             sourceRefreshDebounce = nil
             sourceRefreshPlaybackGate.reset()
+            trackerPlaybackTask?.cancel()
+            trackerPlaybackTask = nil
             cancelSourceContribution(reason: "detail disappeared")
+            leaveTorBoxWaits()
         }
+        .background(TorBoxUsenetWaitAnnouncer())
         // First-download storage-eviction warning (#30). Apple TV has no user-visible file system and the
         // OS can reclaim app storage under pressure, so a saved download may be removed by the system. Show
         // this once; on confirm we remember the ack and run the queued download, on cancel we drop it.
@@ -4152,15 +4400,18 @@ struct CoreStreamList: View {
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) else { return }
         guard let pm = meta else { return }
         let hint = downloadEpisode(pm)
+        let evidence = debridCache.providerEvidence(for: best)
         let ref: DebridPlaybackRef?
         if episodeStreamId != nil, best.url == nil, hint == nil {
             ref = nil
         } else {
-            ref = await DebridCoordinator.shared.resolvedPlaybackRef(for: best, episode: hint)
+            ref = await DebridCoordinator.shared.resolvedPlaybackRef(
+                for: best, episode: hint, providerEvidence: evidence, permitsProviderCreate: true)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration
             ), owner.allows(best) else { ref?.nativeUsenetLease?.close(); return }
         }
+        guard ref != nil || evidence == nil else { return }
         guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: best.isUsenet, resolvedURL: ref?.url,
             fallbackURL: best.playableURL(isEpisode: episodeStreamId != nil)
@@ -4299,7 +4550,8 @@ struct CoreStreamList: View {
     }
 
     private var mediaServerTarget: SourceIndexIdentity.MediaServerTarget? {
-        SourceIndexIdentity.mediaServerTarget(
+        guard !isLive else { return nil }
+        return SourceIndexIdentity.mediaServerTarget(
             preferring: auxiliaryTarget,
             metaID: meta?.libraryId ?? titleIdentity.titleID,
             videoID: episodeStreamId ?? meta?.videoId
@@ -4453,6 +4705,12 @@ struct CoreStreamList: View {
         }
     }
 
+    /// Back, the player taking over, or any other way off the page: stop this page's TorBox waits. TorBox keeps
+    /// each job, and selecting the source again picks it up.
+    private func leaveTorBoxWaits() {
+        torBoxWaits.leave()
+    }
+
     private func cancelSourceContribution(reason: String) {
         let wasActive = sourceContributionTask != nil
         sourceContributionTask?.cancel()
@@ -4515,6 +4773,8 @@ struct CoreStreamList: View {
         sourceOrigin: SourceOrigin? = nil
     ) {
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
+        WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
+        trackerPlaybackTask?.cancel()
         randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.
         // #95: a tapped TRAILER row (a Streailer/YouTube `ytId` source) is NOT a content stream. Route it to
         // the trailer path (isTrailer:true, meta:nil) so a dead trailer hits TVPlayerView's isTrailer guard
@@ -4525,7 +4785,8 @@ struct CoreStreamList: View {
             return
         }
         if stream.isUsenet {
-            guard !usenetResolutionInFlight else { return }
+            // A row already waiting for TorBox shows its progress and Stop waiting, so tapping it again adds nothing.
+            guard !usenetResolutionInFlight, !torBoxWaits.isWaiting(for: stream) else { return }
             usenetResolutionInFlight = true
         }
         let proposedStart = proposedInitialStart(fromStart: false)
@@ -4572,44 +4833,47 @@ struct CoreStreamList: View {
                                             trailerYouTubeID: stream.youTubeTrailerID)
     }
 
-    /// AUTO-PICK play (the "Watch Now" button + resolution long-press): race the top few CACHED sources in
-    /// parallel so we reach a genuinely-cached link fast instead of committing to `best` alone, which, when
-    /// `best` is a false-cached row (an add-on ⚡ that this account does not actually hold), serially times
-    /// out before the user reaches a real one. `groups` is already StreamRanking-ordered (continuity / binge /
-    /// pin applied), so flattening it preserves that order as the candidate order. FAIL-SOFT: if the parallel
-    /// race yields nothing (no confirmed-cached row, or every leg failed) it falls straight through to today's
-    /// single-resolve `play(best)`, so the no-key / no-cache path is unchanged. A MANUAL row tap still calls
-    /// `play(_:)` directly (`streamRow`), resolving exactly the row the user chose.
+    private func trackerChoiceIsCurrent(_ choice: AcceptedTrackerResume?) -> Bool {
+        guard let choice else { return true }
+        return !Task.isCancelled && presenter.request == nil && choice.isCurrent(for: meta)
+    }
+
+    /// Watch resolves the exact ranked source once. The ordinary path remains available
+    /// only when the provider has not been asked to resolve the row.
     /// `resumeSuggestion` is "Play from start" generalized past 0:00: begin at an explicit second, still WITHOUT
     /// re-picking the source and still WITHOUT touching the stored resume point. It carries the Trakt
     /// "Resume from <time>" chip's offer down to the player and is the ONLY way that feature reaches
-    /// playback. Nothing on this path reads Trakt. Mirrors iOS `playMovie(fromStart:resumeSuggestion:)`.
+    /// playback. Revalidation uses only cached state. Mirrors iOS `playMovie(fromStart:resumeSuggestion:)`.
     private func playBest(
         _ best: CoreStream,
         in groups: [CoreStreamSourceGroup],
         explicitSourceChoice: Bool = true,
         fromStart: Bool = false,
-        resumeSuggestion: AccountBoundResumeSuggestion<TraktSessionID>? = nil
+        resumeSuggestion: AcceptedTrackerResume? = nil
     ) {
+        WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         randomPlayIntent?.revoke() // Explicit Watch Now/quality/resume supersedes a pending request.
+        guard trackerChoiceIsCurrent(resumeSuggestion) else { return }
+        trackerPlaybackTask?.cancel()
         let proposedStart = proposedInitialStart(
             fromStart: fromStart,
             resumeSuggestion: resumeSuggestion
         )
-        Task {
+        let task = Task {
             await playBestResolving(
                 best,
                 in: groups,
                 fromStart: fromStart,
                 explicitSourceChoice: explicitSourceChoice,
-                startProposal: proposedStart
+                startProposal: proposedStart, trackerResume: resumeSuggestion
             )
         }
+        trackerPlaybackTask = resumeSuggestion == nil ? nil : task
     }
 
     private func proposedInitialStart(
         fromStart: Bool,
-        resumeSuggestion: AccountBoundResumeSuggestion<TraktSessionID>? = nil
+        resumeSuggestion: AcceptedTrackerResume? = nil
     ) -> AccountBoundResumeProposal<TraktSessionID> {
         if initialTraktNextEpisodeOffer != nil {
             return AccountBoundResumeProposal(seconds: nil, expectedSessionID: nil, consumesInitial: false)
@@ -4649,49 +4913,60 @@ struct CoreStreamList: View {
         fromStart: Bool = false,
         explicitSourceChoice: Bool = false,
         startProposal: AccountBoundResumeProposal<TraktSessionID>,
+        trackerResume: AcceptedTrackerResume? = nil,
         randomAttempt: RandomPlayAttempt? = nil
     ) async {
+        guard trackerChoiceIsCurrent(trackerResume) else { return }
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
-        // EXACT-SOURCE RESUME (owner requirement): if this title was last played through a specific debrid
-        // source, resume THAT source directly - reresolve a fresh link for the same file - instead of
-        // re-running source selection across every add-on (the "Tried N sources / this source didn't load"
-        // failure). Only when the stored source is genuinely gone do we drop to the auto-pick race below.
-        if initialTraktNextEpisodeOffer == nil, let m = meta,
+        guard mediaServers.admits(best, for: mediaServerTarget) else {
+            sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
+        if !explicitSourceChoice, mediaServers.needsVersionChoice(best) {
+            sourcePlaybackMessage = String(localized: "Choose a server version from Sources.")
+            return
+        }
+        // A failed refresh cannot authorise a fresh submission.
+        let playbackOwner = UsenetLocalResolver.captureNativeOwner()
+        let providers = debridCache.providerSnapshot
+        if best.mediaServerPlaybackURL == nil, initialTraktNextEpisodeOffer == nil, let m = meta,
            let entry = LastStreamStore.entry(for: m.libraryId, profileID: ProfileStore.shared.activeID),
            URL(string: entry.url)?.isFileURL != true,
            entry.debridService != nil, let hash = entry.infoHash, !hash.isEmpty,
            // Movie: always this title. Series: only when the stored episode is the one being played.
            (!isEpisodePlayback || entry.videoId == (episodeStreamId ?? m.videoId)),
            !(PlaybackSettings.torrentsDisabled && entry.torrent == true) {
-            let resumeResult: (url: URL, refreshed: Bool)
+            let resumeResult: (url: URL, refreshed: Bool, torrentId: Int?, fileId: Int?)
             if isEpisodePlayback, entry.fileIdx == nil, episodeHint == nil {
-                resumeResult = (URL(string: entry.url) ?? URL(fileURLWithPath: "/"), false)
+                resumeResult = (URL(string: entry.url) ?? URL(fileURLWithPath: "/"), false, nil, nil)
             } else {
                 resumeResult = await CWResume.resolvedURL(for: entry)
-                guard targetIsCurrent(
+                guard !Task.isCancelled, await playbackOwner.isCurrent(), trackerChoiceIsCurrent(trackerResume), targetIsCurrent(
                     videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
                 ) else { return }
             }
-            let (url, refreshed) = resumeResult
+            let (url, refreshed, verifiedTorrentId, verifiedFileId) = resumeResult
             if refreshed, !url.isFileURL, let service = entry.debridService.flatMap(DebridService.init(rawValue:)) {
                 // A fresh link for the SAME source: play it as an EXPLICIT pick (no silent hop) so the resume
                 // honors the user's chosen source, exactly as a manual source-row tap would. Carry the debrid
                 // provenance so the play-record re-stores it and the NEXT resume can reresolve again.
                 let ref = DebridPlaybackRef(url: url, service: service,
-                                            infoHash: hash, torrentId: entry.debridTorrentId,
-                                            fileId: entry.debridFileId, fileIdx: entry.fileIdx)
+                                            infoHash: hash, torrentId: verifiedTorrentId,
+                                            fileId: verifiedFileId, fileIdx: entry.fileIdx)
                 guard let resumeSource = exactResumeSource(entry: entry, url: url, in: groups) else {
                     return
                 }
                 guard targetIsCurrent(
                     videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
                 ) else { return }
+                guard trackerChoiceIsCurrent(trackerResume) else { return }
                 let engineVideoID = bindEngine(to: resumeSource, resolvedURL: url, in: groups)
                 guard targetIsCurrent(
                     videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
                 ) else { return }
+                guard trackerChoiceIsCurrent(trackerResume) else { return }
                 guard let admittedStart = initialStartGate.admit(
                     startProposal,
                     currentSessionID: TraktAuth.storedSessionID
@@ -4703,31 +4978,41 @@ struct CoreStreamList: View {
                                                     bingeGroup: entry.bingeGroup, headers: entry.headers,
                                                     initialEnginePreference: launchEnginePreference,
                                                     debridRef: ref, sourceStream: resumeSource,
-                                                    debridCachedHashes: debridCache.cachedHashes,
+                                                    debridProviders: providers,
                                                     enginePlayerVideoId: engineVideoID,
                                                     wasExplicitPick: true, wasResume: true, startFromZero: fromStart,
-                                                    startAtSeconds: admittedStart.seconds,
+                                                    startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
                                                     playbackQueueToken: playbackQueueToken)
                 return
             }
+            sourcePlaybackMessage = "The saved link could not be refreshed. Choose a source to play."
+            return
         }
         // Candidate order = the already-ranked list order (continuity/binge/pin preserved), best first.
         let candidates = groups.flatMap(\.streams)
-        if (!isEpisodePlayback || episodeHint != nil),
-           let win = await DebridCoordinator.shared.resolveFirstPlayable(
-            candidates: candidates, episode: episodeHint, cachedHashes: debridCache.cachedHashes,
-            cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: best) {
+        let selection: DebridCoordinator.WatchResolution
+        if best.mediaServerPlaybackURL == nil, !isEpisodePlayback || episodeHint != nil {
+            selection = await DebridCoordinator.shared.resolveFirstPlayable(
+                candidates: candidates, episode: episodeHint, cachedHashes: providers.hashes,
+                cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: best,
+                confirmedService: debridCache.confirmedService(for: best), permitsProviderCreate: explicitSourceChoice)
+        } else {
+            selection = .unattempted
+        }
+        if let win = selection.winner {
             var randomHandedOff = false
-            defer { if randomAttempt != nil && !randomHandedOff { win.ref.nativeUsenetLease?.close() } }
+            defer { if !randomHandedOff { win.ref.nativeUsenetLease?.close() } }
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
-            // A parallel-cached winner is a remote direct link: present it exactly as the single-resolve
+            // The provider returned a remote direct link: present it exactly as the single-resolve
             // debrid branch does (engine wired for state, torrent:false, no /create, no closeTorrent).
+            guard trackerChoiceIsCurrent(trackerResume) else { return }
             let engineVideoID = bindEngine(to: win.stream, resolvedURL: win.ref.url, in: groups)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
+            guard trackerChoiceIsCurrent(trackerResume) else { return }
             guard let admittedStart = initialStartGate.admit(
                 startProposal,
                 currentSessionID: TraktAuth.storedSessionID
@@ -4742,21 +5027,24 @@ struct CoreStreamList: View {
                                                 initialEnginePreference: launchEnginePreference,
                                                 debridRef: win.ref,
                                                 sourceStream: win.stream,
-                                                debridCachedHashes: debridCache.cachedHashes,
+                                                debridProviders: providers,
                                                 enginePlayerVideoId: engineVideoID, startFromZero: fromStart,
-                                                startAtSeconds: admittedStart.seconds,
+                                                startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
                                                 playbackQueueToken: playbackQueueToken)
             return
         }
-        // No parallel-cached winner: today's single-resolve path on the ranked best, unchanged. This is an
-        // AUTO pick (the Watch-Now fallback), so it may hop normally on a start-timeout.
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
+        guard !Task.isCancelled, await playbackOwner.isCurrent(), trackerChoiceIsCurrent(trackerResume) else { return }
+        guard selection.permitsFallback else {
+            sourcePlaybackMessage = "This source could not be resolved. Try another source or check your debrid account."
+            return
+        }
         await playResolving(
             best,
             explicit: false,
             explicitSourceChoice: explicitSourceChoice,
             fromStart: fromStart,
-            startProposal: startProposal,
+            startProposal: startProposal, trackerResume: trackerResume,
             randomAttempt: randomAttempt
         )
     }
@@ -4769,15 +5057,26 @@ struct CoreStreamList: View {
         explicitSourceChoice: Bool = false,
         fromStart: Bool = false,
         startProposal: AccountBoundResumeProposal<TraktSessionID>,
+        trackerResume: AcceptedTrackerResume? = nil,
         enginePreference: PlayerEngineRouter.Override? = nil,
         sourceOrigin: SourceOrigin? = nil,
-        randomAttempt: RandomPlayAttempt? = nil
+        randomAttempt: RandomPlayAttempt? = nil,
+        partyLaunch: WatchPartySourceLaunch? = nil
     ) async {
+        var partyLaunchIsCurrent: Bool {
+            guard let partyLaunch else { return true }
+            return presenter.request == nil && partyLaunch.isCurrent
+        }
+        guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
         let targetHint = episodeHint
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt),
               sourceOrigin == nil || admittedSourceOrigin(for: stream, clicked: sourceOrigin) != nil else { return }
+        guard mediaServers.admits(stream, for: mediaServerTarget) else {
+            sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
         // Most manual picks retain the instant cache gate and their embedded fallback. A raw torrent
         // without a usable fallback needs an explicit own-provider attempt; episodes also require a semantic target.
         let resolverOnly = EpisodePlaybackIdentity.mayResolveTorrentWithoutURL(
@@ -4786,28 +5085,47 @@ struct CoreStreamList: View {
             hasOwnResolver: DebridKeys.shared.hasAnyKey, hasSemanticEpisode: targetHint != nil)
         let permitsUncachedResolution = EpisodePlaybackIdentity.mayResolveUncachedTorrentPick(
             isExplicitChoice: explicit || explicitSourceChoice, resolverOnlyEligible: resolverOnly)
+        let providers = debridCache.providerSnapshot
+        let evidence = providers.evidence(for: stream)
         let ref: DebridPlaybackRef?
-        if explicit, stream.isUsenet {
+        // The viewer's own tap on an NZB row waits for TorBox with progress on the row; nothing else does.
+        var torBoxWait: TorBoxUsenetWaitTicket?
+        // Held until the play has started or given up, so a Ready offer is said only when it outlives the play.
+        defer { torBoxWaits.finished(torBoxWait) }
+        if partyLaunch?.automatic == true {
+            guard WatchPartyCatalog.directMedia(stream, episode: isEpisodePlayback) != nil else { return }
+            ref = nil
+        } else if explicit, stream.isUsenet {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=tv \(UsenetPlaybackDiagnostics.routes(stream))")
+            torBoxWait = torBoxWaits.begin(for: stream)
+            // A wait shows on its own row and can take minutes, so it does not hold the page's other NZB rows.
+            if torBoxWait != nil { usenetResolutionInFlight = false }
             let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
                 for: stream, episode: targetHint, titleID: meta?.libraryId,
-                torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
+                torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs, wait: torBoxWait?.wait)
             DiagnosticsLog.log("usenet", "explicit play surface=tv \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             switch result {
-            case .ready(let resolved): ref = resolved
+            case .ready(let resolved):
+                guard torBoxWaits.permitsPlayback(torBoxWait) else { resolved.nativeUsenetLease?.close(); return }
+                ref = resolved
             case .unsupported(let message), .failed(let message):
-                sourcePlaybackMessage = message
+                guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
+                // Stopped or still preparing already shows on the row and is announced, so no alert on top.
+                if !TorBoxUsenetWaitPresentation.rowCarries(message, waited: torBoxWait != nil) {
+                    sourcePlaybackMessage = message
+                }
                 return
             }
-        } else if canResolveNatively(stream) {
+        } else if stream.mediaServerPlaybackURL == nil, canResolveNatively(stream) {
             ref = await DebridCoordinator.shared.resolvedPlaybackRef(
                 for: stream, episode: targetHint,
-                confirmedCachedHashes: permitsUncachedResolution ? nil : debridCache.cachedHashes,
-                confirmedUsenetURLs: debridCache.cachedUsenetURLs)
+                confirmedCachedHashes: permitsUncachedResolution ? nil : providers.hashes,
+                confirmedUsenetURLs: debridCache.cachedUsenetURLs, providerEvidence: evidence,
+                permitsProviderCreate: explicit || explicitSourceChoice)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
-            ) else { if randomAttempt != nil { ref?.nativeUsenetLease?.close() }; return }
+            ) else { ref?.nativeUsenetLease?.close(); return }
         } else {
             ref = nil
         }
@@ -4816,20 +5134,26 @@ struct CoreStreamList: View {
                 ref.nativeUsenetLease?.close(); return
             }
             var randomHandedOff = false
-            defer { if randomAttempt != nil && !randomHandedOff { ref.nativeUsenetLease?.close() } }
+            defer { if !randomHandedOff { ref.nativeUsenetLease?.close() } }
+            guard torBoxWait == nil || presenter.request == nil else { return }
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
+            guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
             let engineVideoID = bindEngine(to: stream, resolvedURL: ref.url, sourceOrigin: sourceOrigin)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
+            guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
             guard let admittedStart = initialStartGate.admit(
                 startProposal,
                 currentSessionID: TraktAuth.storedSessionID
             ) else { return }
+            // Clear the row only once the play has been admitted.
+            guard partyLaunchIsCurrent else { return }
             guard consumeRandomPlay(randomAttempt, ref: ref) else { return }
             randomHandedOff = true
+            torBoxWait?.played()
             presenter.request = PlaybackRequest(url: ref.url, title: title, meta: meta, episodes: episodes,
                                                 seriesInventoryAuthority: seriesInventoryAuthority,
                                                 sourceHint: StreamRanking.signature(stream), torrent: false,
@@ -4839,14 +5163,19 @@ struct CoreStreamList: View {
                                                 debridRef: ref,
                                                 sourceStream: stream,
                                                 sourceAddon: sourceOrigin?.addon,
-                                            debridCachedHashes: debridCache.cachedHashes,
+                                                sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
+                                            debridProviders: providers,
                                             enginePlayerVideoId: engineVideoID, wasExplicitPick: explicit,
                                             startFromZero: fromStart,
-                                            startAtSeconds: admittedStart.seconds,
+                                            startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
                                             playbackQueueToken: playbackQueueToken)
             return
         }
         // A raw NZB URL is a descriptor for the resolver, never media bytes for the player.
+        guard ref != nil || evidence == nil else {
+            sourcePlaybackMessage = "This provider could not play the selected source. Choose another source."
+            return
+        }
         guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: stream.isUsenet, resolvedURL: nil,
             fallbackURL: permitsUncachedResolution
@@ -4860,13 +5189,25 @@ struct CoreStreamList: View {
         }
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
         guard sourceOrigin == nil || admittedSourceOrigin(for: stream, clicked: sourceOrigin) != nil else { return }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
+            sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
+        guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         let engineVideoID = bindEngine(to: stream, sourceOrigin: sourceOrigin)
+        guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         prepareTorrent(stream)
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
+            sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
+        guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         guard let admittedStart = initialStartGate.admit(
             startProposal,
             currentSessionID: TraktAuth.storedSessionID
         ) else { return }
+        guard partyLaunchIsCurrent else { return }
         guard consumeRandomPlay(randomAttempt) else { return }
         presenter.request = PlaybackRequest(url: url, title: title, meta: meta, episodes: episodes,
                                             seriesInventoryAuthority: seriesInventoryAuthority,
@@ -4876,12 +5217,16 @@ struct CoreStreamList: View {
                                             initialEnginePreference: enginePreference ?? launchEnginePreference,
                                             sourceStream: stream,
                                             sourceAddon: sourceOrigin?.addon,
-                                            debridCachedHashes: debridCache.cachedHashes,
+                                            sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
+                                            debridProviders: providers,
                                             enginePlayerVideoId: engineVideoID,
                                             wasExplicitPick: explicit,
                                             startFromZero: fromStart,
-                                            startAtSeconds: admittedStart.seconds,
-                                            playbackQueueToken: playbackQueueToken)
+                                            startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
+                                            playbackQueueToken: playbackQueueToken,
+                                            liveNavigation: stream.isTorrent ? nil : meta.flatMap {
+                                                liveChannelPage?.navigation(type: $0.type, id: $0.libraryId)
+                                            })
     }
 
     private var launchPlayerLabel: String {
@@ -4898,6 +5243,7 @@ struct CoreStreamList: View {
     private func filterBar(_ groups: [CoreStreamSourceGroup], total: Int) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
+                TVSourceSearchControls(selection: sourceList.quickFilters, change: sourceList.setQuickFilters, sort: $sourceSort)
                 if groups.count > 1 {
                     Button { randomPlayIntent?.revoke(); sourceFilter = nil } label: { Text("All (\(total))") }
                         .buttonStyle(ChipButtonStyle(selected: sourceFilter == nil))
@@ -4915,14 +5261,22 @@ struct CoreStreamList: View {
     @ViewBuilder private func streamRow(_ origin: SourceOrigin, _ stream: CoreStream) -> some View {
         let addon = origin.addon
         if playableURL(for: stream) != nil || (canResolveNatively(stream) && (stream.isTorrent || stream.isUsenet)) {
-            Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(addon, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream)) }
-                .buttonStyle(RowFocusStyle())
-                .accessibilityHint("Press to play. Long-press for player options and source actions.")
-                .contextMenu {
-                    sourcePlayerMenu(stream, origin: origin)
-                    Divider()
-                    pinMenu(addon, stream)
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(origin, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream)) }
+                    .buttonStyle(RowFocusStyle())
+                    .accessibilityHint("Press to play. Long-press for player options and source actions.")
+                    .contextMenu {
+                        sourcePlayerMenu(stream, origin: origin)
+                        Divider()
+                        pinMenu(origin, stream)
+                        Divider()
+                        sourceBackToTop
+                    }
+                // An NZB the viewer chose to wait for: progress, then Play now, under its own row.
+                if stream.isUsenet {
+                    TorBoxUsenetWaitStrip(key: stream.torBoxWaitKey) { play(stream, sourceOrigin: origin) }
                 }
+            }
         } else {
             // Non-playable (Ratings/RPDB, external/youtube): keep it FOCUSABLE via an inert Button so
             // the tvOS focus engine can land here and keep scrolling DOWN past it. A bare non-focusable
@@ -4930,6 +5284,7 @@ struct CoreStreamList: View {
             // label still dims and shows the lock icon, so it reads as non-playable.
             Button {} label: { streamLabel(addon, stream, enabled: false) }
                 .buttonStyle(RowFocusStyle())
+                .contextMenu { sourceBackToTop }
         }
     }
 
@@ -4991,9 +5346,9 @@ struct CoreStreamList: View {
     }
 
     /// True when this stream matches the effective pin - drives the row's pin badge.
-    private func isPinned(_ addon: String, _ stream: CoreStream) -> Bool {
+    private func isPinned(_ origin: SourceOrigin, _ stream: CoreStream) -> Bool {
         guard let pin = sourcePin else { return false }
-        return SourcePinStore.matches(stream, addon: addon, pin: pin)
+        return SourcePinStore.matches(stream, addon: origin.addon, groupID: origin.id, pin: pin)
     }
 
     /// The source this title/episode last PLAYED (per profile), so its row can carry a "Played" mark and the
@@ -5027,16 +5382,18 @@ struct CoreStreamList: View {
 
     /// Long-press menu: pin this source for the show/movie or for everything, or unpin. A pin floats its
     /// source to the top of the list + the one-press Watch pick, but failover still hops off it if dead.
-    @ViewBuilder private func pinMenu(_ addon: String, _ stream: CoreStream) -> some View {
+    @ViewBuilder private func pinMenu(_ origin: SourceOrigin, _ stream: CoreStream) -> some View {
         if let ctx = pinContext {
-            Button {
-                randomPlayIntent?.revoke()
-                pinStore.pin(stream, addon: addon, scope: .entry, context: ctx)
-            } label: { Label("Pin for this \(ctx.entryNoun)", systemImage: "pin") }
-            Button {
-                randomPlayIntent?.revoke()
-                pinStore.pin(stream, addon: addon, scope: .global, context: ctx)
-            } label: { Label("Pin everywhere", systemImage: "pin.circle") }
+            if pinStore.canPin(origin) {
+                Button {
+                    randomPlayIntent?.revoke()
+                    pinStore.pin(stream, origin: origin, scope: .entry, context: ctx)
+                } label: { Label("Pin for this \(ctx.entryNoun)", systemImage: "pin") }
+                Button {
+                    randomPlayIntent?.revoke()
+                    pinStore.pin(stream, origin: origin, scope: .global, context: ctx)
+                } label: { Label("Pin everywhere", systemImage: "pin.circle") }
+            }
             if pinStore.entryPin(ctx) != nil {
                 Button(role: .destructive) {
                     randomPlayIntent?.revoke()
@@ -5057,7 +5414,7 @@ struct CoreStreamList: View {
         // One parse per row: the quality, range and audio pills, the facts line and the CACHED pill. Cached
         // when EITHER the native coordinator confirmed this raw torrent's hash OR the add-on's own text
         // advertises it cached (⚡ / [RD+] / "cached" / …), and never for the viewer's own media server.
-        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached)
+        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached).admitted(showSwarm: enabled)
         // A usenet release this device remembers: missing on every provider (listed last) or played. Compact
         // rows already lead their detail line with it.
         // A row that already shows "✓ PLAYED" (the source this title last played) does not repeat "Played fine".
@@ -5067,10 +5424,14 @@ struct CoreStreamList: View {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 30))
                 .foregroundStyle(enabled ? Theme.Palette.accent : Theme.Palette.textTertiary)
+                .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
             VStack(alignment: .leading, spacing: 8) {
                 TVSourceRowBadgeLine(addon: addon, facts: facts, isTorrent: stream.isTorrent, pinned: pinned,
                                      lastPlayed: lastPlayed, release: release, compact: compactLabels)
-                if compactLabels {
+                if let swarm = facts.swarmDescription, compactLabels || facts.seeders == nil {
+                    Text(verbatim: swarm).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                }
+                if compactLabels && stream.mediaServerSelectionID == nil {
                     // Compact rows (#117): one parsed line ("4K · Remux · DV · Atmos · 12.4 GB") from the
                     // SAME StreamRanking parse that powers the Watch affordances, instead of the add-on's
                     // raw release name + multi-line blurb.
@@ -5079,22 +5440,25 @@ struct CoreStreamList: View {
                         .font(Theme.Typography.cardTitle)
                         .foregroundStyle(enabled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
+                        .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                 } else {
                     if let name = stream.name, !name.isEmpty {
                         Text(name).font(Theme.Typography.cardTitle)
                             .foregroundStyle(enabled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
                             .fixedSize(horizontal: false, vertical: true)
+                            .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                     }
                     if let desc = stream.description, !desc.isEmpty {
                         Text(desc).font(.system(size: 18)).foregroundStyle(Theme.Palette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
+                            .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                     }
                 }
             }
             Spacer(minLength: 0)
         }
         .padding(Theme.Space.md)
-        .opacity(enabled ? 1 : 0.55)
+        .modifier(SourceBadgeOpacity(enabled: enabled))
         .overlay(
             // #134: a persistent accent ring on the last-played row so the chosen source stands out while
             // scanning the list even when unfocused. Matches the row shape (Theme.Radius.card, same as
@@ -5349,5 +5713,23 @@ struct CastMemberCard: View {
         .frame(width: 140, height: 140)
         .clipShape(Circle())
         .overlay(Circle().strokeBorder(Theme.Palette.textPrimary.opacity(focused ? 0.3 : 0.08), lineWidth: focused ? 3 : 1))
+    }
+}
+
+/// Display only the same public title link shared by the phone and Mac.
+private struct TVTitleShareChip: View {
+    let url: URL
+    @State private var sharing = false
+
+    var body: some View {
+        Button { sharing = true } label: {
+            Label("Share", systemImage: "square.and.arrow.up")
+        }
+        .buttonStyle(ChipButtonStyle())
+        .sheet(isPresented: $sharing) {
+            StreamLinkQRView(title: String(localized: "Share title"), link: url.absoluteString,
+                onClose: { sharing = false }, closeHighlighted: false,
+                instruction: String(localized: "Scan with your phone to open this title"), exposesNativeClose: true)
+        }
     }
 }

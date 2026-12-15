@@ -90,6 +90,10 @@ const supportsContribution = fullState.includes(contributionMember + '\n');
 if (supportsContribution) stateMembers.push(contributionMember);
 const remoteCancellationMember = '        var subtitleRemoteCancellation: MPVRemoteReferenceCancellation?';
 if (fullState.includes(remoteCancellationMember + '\n')) stateMembers.push(remoteCancellationMember);
+const downloadMember = '        var downloadSubtitle: MPVDownloadSubtitle?';
+const supportsDownload = fullState.includes(downloadMember + '\n');
+if (ref === 'current' && !supportsDownload) throw new Error('Current private caption admission is missing');
+if (supportsDownload) stateMembers.push(downloadMember);
 for (const member of stateMembers) once(fullState, member + '\n');
 const projectedNative = native.replace(fullState, '    struct State: Sendable {\n' + stateMembers.join('\n') + '\n    }');
 for (const marker of ['let transaction = NSRecursiveLock()', 'OSAllocatedUnfairLock(initialState: State())', 'transaction.lock(); defer { transaction.unlock() }']) {
@@ -110,6 +114,14 @@ const blocks = {
   contributionModels,
   properties,
   native: projectedNative,
+  downloadRecord: supportsDownload ? declaration(controller, 'private struct MPVDownloadSubtitle: Sendable') : '',
+  downloadAccess: supportsDownload ? [
+    '    private nonisolated func permitsSubtitleTrack(',
+    '    private nonisolated func downloadTrack(',
+    '    private nonisolated func selectDownloadTrack(',
+    '    private nonisolated func removeDownloadTrack(',
+    '    func withdrawExpiredDownloadSubtitle('
+  ].map(marker => declaration(controller, marker)).join('\n') : '',
   accessors: [
     '    private nonisolated var nativeContext: MPVNativeHandle?',
     '    private nonisolated var loadTokenLock: NSRecursiveLock',
@@ -179,15 +191,25 @@ for (const marker of ['setSecondarySubtitleTrack(-1)', 'enqueueManualPrimarySubt
     'self.setString(MPVProperty.subVisibility, visible ? "yes" : "no", handle: handle)']) {
   if (!blocks.primary.includes(marker)) throw new Error(`Incomplete actual primary setter: ${marker}`);
 }
-if (!blocks.secondary.includes('secondarySubtitleID = id') || !blocks.secondary.includes('MPVProperty.secondarySubPos')) throw new Error('Incomplete actual secondary setter');
+if (!blocks.secondary.includes('secondarySubtitleID = id') ||
+    !blocks.secondary.includes('enqueueManualSubtitleProperty(MPVProperty.secondarySid, String(id))') ||
+    !blocks.secondary.includes('enqueueManualSubtitleProperty(MPVProperty.secondarySid, "no")')) {
+  throw new Error('Incomplete actual secondary setter');
+}
+if (blocks.secondary.includes('secondarySubPos') || blocks.secondary.includes('secondary-sub-pos')) {
+  throw new Error('Secondary selection must preserve the current style position');
+}
 let fixture = fs.readFileSync('app/Tests/MPVManualSubtitleRetirementTests.swift', 'utf8');
 inputs['app/Tests/MPVManualSubtitleRetirementTests.swift'] = sha(fixture);
 for (const [name, body] of Object.entries(blocks)) { const marker = `// @source:${name}`; once(fixture, marker); fixture = fixture.replace(marker, body); }
 if (fixture.includes('// @source:')) throw new Error('Unfilled actual-source fixture slot');
 fs.writeFileSync(`${out}/ActualSourceTests.swift`, fixture);
-fs.writeFileSync(`${out}/source-manifest.json`, JSON.stringify({source_ref:ref, commit, supports_alignment:supportsAlignment, supports_owned_retirement:supportsOwnedRetirement, inputs, selections, projected_native_sha256:sha(projectedNative), generated_sha256:sha(fixture), projection:'Actual context/provenance/request/alignment fields and recursive transaction/storage/accessors; actual request retirement/reservation, selection, delay, scalar take and final apply. Native C API, queue-owned context and property recorder are inert checked test collaborators. Owned renderer/cancellation fields remain nil; their fixture-only collaborators reject unexpected invocation. No mounted-renderer cleanup, native owned subtitle, account/profile or full-player runtime proof.'}, null, 2) + '\n');
+fs.writeFileSync(`${out}/source-manifest.json`, JSON.stringify({source_ref:ref, commit, supports_download:supportsDownload, supports_alignment:supportsAlignment, supports_owned_retirement:supportsOwnedRetirement, inputs, selections, projected_native_sha256:sha(projectedNative), generated_sha256:sha(fixture), projection:'Actual context/provenance/request/alignment fields and recursive transaction/storage/accessors; actual request retirement/reservation, selection, delay, scalar take and final apply. Native C API, queue-owned context and property recorder are inert checked test collaborators. Owned renderer/cancellation fields remain nil; their fixture-only collaborators reject unexpected invocation. No mounted-renderer cleanup, native owned subtitle, account/profile or full-player runtime proof.'}, null, 2) + '\n');
 NODE
 alignment_flags=(-D VORTX_SUBTITLE_RETIREMENT_FIXTURE)
+if [[ "$(node -p "require('./$test_dir/source-manifest.json').supports_download")" == true ]]; then
+  alignment_flags+=(-D VORTX_DOWNLOAD_SUBTITLE)
+fi
 if [[ "$(node -p "require('./$test_dir/source-manifest.json').supports_alignment")" == true ]]; then
   alignment_flags+=(-D VORTX_CURRENT_ALIGNMENT)
 fi

@@ -1,0 +1,645 @@
+import { Storage } from "./auth-adoption.fixtures.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
+
+// The TV remote's place on the Detail overlay (LG and Samsung TV builds). Every press rebuilds the overlay's
+// markup, so the focused button is replaced; the overlay puts focus back on the same control, or on the one the
+// press opened, instead of leaving tvnav to seat it on the overlay's first button. The real Detail view renders
+// into a small DOM; only transport, storage and the player are fixtures, as in detail.sources.test.mjs.
+const mocks = {
+  "../lib/addon": `export const fetchMeta=(a,t,id)=>globalThis.tvFocusFixture.meta(id);
+    export const fetchStreams=(a,t,id)=>globalThis.tvFocusFixture.streams(id);
+    export const fetchSimilar=async()=>globalThis.tvFocusFixture.similar ?? []; export const fetchSubtitles=async()=>[];`,
+  "../lib/player": `export const play=async(url)=>{globalThis.tvFocusFixture.played.push(url);}; export const currentPlayToken=()=>1; export const setSkipSegments=()=>{};
+    export const close=()=>{}; export const isPlayerOpen=()=>false;`,
+  "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
+  "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
+  "../lib/store": `export const installedUrls=()=>globalThis.tvFocusFixture.allowed??[];
+    export const captureProgressAdmission=()=>{
+      const owner=globalThis.tvFocusFixture.account;
+      return ()=>owner===globalThis.tvFocusFixture.account;
+    };
+    export const cwPosition=()=>0; export const cwProgress=()=>0; export const cwResumeId=()=>null;
+    export const inLibrary=()=>false; export const toggleLibrary=()=>{};
+    export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
+    export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
+  "../lib/settings": `const base={useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en"};
+    export const getSettings=()=>({...base,...(globalThis.tvFocusSettings??{})});
+    export const updateSettings=(patch)=>{globalThis.tvFocusSettings={...(globalThis.tvFocusSettings??{}),...patch};};`,
+  "../lib/trailer": `export const resolveBackendTrailer=async()=>null; export const userTrailerLang=()=>"en";`,
+  "../lib/skip": `export const fetchSkipSegments=async()=>[];`,
+  "./board": `export const posterCard=()=>"";`,
+};
+registerHooks({ resolve(specifier, context, next) {
+  if (context.parentURL?.endsWith("/views/detail.ts") && mocks[specifier]) {
+    return { url: `data:text/javascript,${encodeURIComponent(mocks[specifier])}`, shortCircuit: true };
+  }
+  if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL) {
+    const url = new URL(specifier + ".ts", context.parentURL);
+    if (existsSync(fileURLToPath(url))) return { url: url.href, shortCircuit: true };
+  }
+  return next(specifier, context);
+} });
+
+globalThis.HTMLElement = class extends EventTarget {};
+const dom = createFakeDom({ Base: globalThis.HTMLElement });
+globalThis.document = dom.document;
+// Real provider-order admission needs an empty browser tab, distinct from inaccessible storage.
+globalThis.sessionStorage = new Storage();
+globalThis.localStorage = new Storage();
+const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+const { activeProfile } = await import("./profiles.ts");
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+const titled = (base, titles) => ({ transportUrl: base, addonName: base,
+  streams: titles.map((name, i) => ({ url: `https://media.invalid/${base}/${i}`, name })) });
+const movie = (id) => ({ id, type: "movie", name: id });
+const SOURCES = [titled("a", ["Film 2160p DV HEVC", "Film 1080p HDR10 x264"]), titled("b", ["Film 1080p x265", "Film 720p"])];
+
+/** A Detail overlay in the document, with the TV layer on or off. */
+async function overlay({ tv = true, streams = async () => SOURCES } = {}) {
+  globalThis.tvFocusFixture = { meta: async (id) => movie(id), streams, played: [] };
+  globalThis.tvFocusSettings = {};
+  dom.document.documentElement.classList.toggle("tv", tv);
+  const host = dom.document.createElement("div");
+  dom.document.body.appendChild(host);
+  return host;
+}
+
+/** Focus the control `selector` names, as the remote's arrows would, and press OK on it. */
+async function press(host, selector) {
+  const control = host.querySelector(selector);
+  assert.ok(control, `${selector} is on screen`);
+  control.focus();
+  await handleDetailClick(control);
+  await flush();
+}
+
+/** The focused control's data, or null when focus is not on a control in the overlay. */
+function focused(host) {
+  const active = dom.document.activeElement;
+  return active && host.contains(active) ? active.dataset : null;
+}
+
+function cleanUp(host) {
+  closeDetail();
+  host.remove();
+  dom.document.activeElement = dom.document.body;
+}
+
+test("a TV keeps focus across separate order controls and expansion", async () => {
+  const host = await overlay({ streams: async () => [
+    titled("a", ["1080p", "720p", "480p", "360p", "1080p uncached"]),
+    titled("b", ["720p"]),
+  ] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="source-separate"]');
+    assert.deepEqual(focused(host), { action: "source-separate" });
+    await press(host, '[data-action="source-other-sort"][data-sort="size"]');
+    assert.deepEqual(focused(host), { action: "source-other-sort", sort: "size" });
+    for (let i = 0; i < 2; i++) {
+      await press(host, '[data-action="source-limit"]');
+      assert.deepEqual(focused(host), { action: "source-limit" });
+    }
+  } finally { cleanUp(host); }
+});
+
+test("on a TV each source list press keeps the remote on that control, or on what it opened", async () => {
+  const host = await overlay();
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    assert.deepEqual(focused(host), { action: "toggle-sources" }, "the Sources button keeps focus as it opens the list");
+
+    await press(host, '[data-action="source-sort"][data-sort="size"]');
+    assert.deepEqual(focused(host), { action: "source-sort", sort: "size" });
+
+    await press(host, '[data-action="quick-menu"][data-menu="range"]');
+    assert.deepEqual(focused(host), { action: "quick-pick", menu: "range", facet: "" },
+      "opening Range lands on its chosen choice, All ranges");
+    await press(host, '[data-action="quick-pick"][data-menu="range"][data-facet="dv"]');
+    assert.deepEqual(focused(host), { action: "quick-menu", menu: "range" }, "a pick returns to the Range chip");
+
+    await press(host, '[data-action="quick-menu"][data-menu="range"]');
+    assert.deepEqual(focused(host), { action: "quick-pick", menu: "range", facet: "dv" }, "and reopening it lands on Dolby Vision");
+    await press(host, '[data-action="quick-menu"][data-menu="codec"]');
+    assert.deepEqual(focused(host), { action: "quick-pick", menu: "codec", facet: "" });
+    await press(host, '[data-action="quick-menu"][data-menu="codec"]');
+    assert.deepEqual(focused(host), { action: "quick-menu", menu: "codec" }, "closing the choices keeps the chip");
+
+    await press(host, '[data-action="quick-reset"]');
+    assert.deepEqual(focused(host), { action: "quick-menu", menu: "range" }, "Reset goes away, so focus moves to Range");
+
+    await press(host, '[data-action="filter"][data-base="b"]');
+    assert.deepEqual(focused(host), { action: "filter", base: "b" });
+  } finally {
+    cleanUp(host);
+  }
+});
+
+test("on a TV the page buttons keep their place, and a disabled one hands focus to its neighbour", async () => {
+  const many = titled("a", Array.from({ length: 90 }, (_, i) => `Film ${i} 1080p`));
+  const host = await overlay({ streams: async () => [many] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="source-page"][data-page="1"]');
+    assert.match(host.innerHTML, /Sources 41\u201380 of 90/);
+    assert.deepEqual(focused(host), { action: "source-page", page: "2" }, "Next stays focused for the next press");
+    await press(host, '[data-action="source-page"][data-page="2"]');
+    assert.match(host.innerHTML, /Sources 81\u201390 of 90/);
+    assert.deepEqual(focused(host), { action: "source-page", page: "1" }, "the last page disables Next, so Previous takes focus");
+  } finally {
+    cleanUp(host);
+  }
+});
+
+test("on a TV the Quality picker lands on the first release of a flavour and goes back to that flavour", async () => {
+  const host = await overlay();
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-picker"]');
+    assert.deepEqual(focused(host), { action: "toggle-picker" });
+    await press(host, '[data-action="picker-tier"][data-tier="1080p"]');
+    assert.equal(focused(host)?.action, "play-variant", "the flavour's releases take focus");
+    await press(host, '[data-action="picker-back"]');
+    assert.deepEqual(focused(host), { action: "picker-tier", tier: "1080p" });
+  } finally {
+    cleanUp(host);
+  }
+});
+
+test("on a TV sources arriving later keep the remote where it is", async () => {
+  let arrive;
+  const host = await overlay({ streams: () => new Promise((resolve) => { arrive = resolve; }) });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    assert.match(host.innerHTML, /Finding the best source/);
+    const share = host.querySelector('[data-action="share"]');
+    assert.ok(share, "Share shows while sources load");
+    share.focus();
+    arrive(SOURCES); await flush();
+    assert.match(host.innerHTML, /data-action="play-best"/, "the sources arrived and the overlay drew again");
+    assert.deepEqual(focused(host), { action: "share" });
+  } finally {
+    cleanUp(host);
+  }
+});
+
+test("off the TV the overlay never moves focus itself", async () => {
+  const host = await overlay({ tv: false });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="quick-menu"][data-menu="range"]');
+    assert.equal(focused(host), null, "the browser build is unchanged");
+  } finally {
+    cleanUp(host);
+  }
+});
+
+function search(host, text) {
+  const field = host.querySelector('input.source-query');
+  assert.ok(field, "search is reachable in the source list");
+  assert.equal(field.getAttribute("aria-label"), "Search sources");
+  field.focus();
+  field.value = text;
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.equal(document.activeElement, field);
+  assert.equal(host.querySelector('input.source-query'), field, "typing keeps the editing node");
+  return field;
+}
+
+for (const tv of [true, false]) {
+  test(`source query keeps editing focus and exact explicit playback on ${tv ? "TV" : "web"}`, async () => {
+    let calls = 0;
+    const host = await overlay({ tv, streams: async () => { calls++; return SOURCES; } });
+    try {
+      await openDetail(host, [], "movie", "tt1"); await flush();
+      await press(host, '[data-action="toggle-sources"]');
+      const stale = host.querySelector(".stream");
+      const field = search(host, "a 1080p");
+      assert.match(host.textContent, /Every word must match/);
+      assert.equal(host.querySelector(".source-count").textContent, "1 of 4 sources");
+      assert.equal(host.querySelectorAll(".stream").length, 1);
+      assert.match(host.querySelector(".stream").textContent, /1080p HDR10/);
+      assert.equal(calls, 1);
+      assert.deepEqual(globalThis.tvFocusFixture.played, []);
+      await handleDetailClick(stale);
+      assert.deepEqual(globalThis.tvFocusFixture.played, [], "a detached row cannot play a different result");
+      const escape = keydown("Escape");
+      field.dispatchEvent(escape);
+      assert.ok(escape.propagationStopped, "clearing the query does not close Detail");
+      assert.equal(field.value, "");
+      assert.equal(host.querySelectorAll(".stream").length, 4);
+      search(host, "dolby vision 4k");
+      await press(host, '[data-action="quick-menu"][data-menu="codec"]');
+      assert.equal(host.querySelector('input.source-query').value, "dolby vision 4k");
+      assert.match(host.textContent, /HEVC \/ H.265 \(1\)/);
+      await press(host, '[data-action="quick-pick"][data-facet="hevc"]');
+      search(host, "nobody");
+      assert.equal(host.querySelector(".source-count").textContent, "0 of 4 sources");
+      assert.match(host.textContent, /No sources match/);
+      await press(host, '[data-action="clear-source-search"]');
+      assert.equal(document.activeElement, host.querySelector('input.source-query'));
+      assert.equal(host.querySelectorAll(".stream").length, 2, "Clear keeps the codec");
+      search(host, "1080p");
+      await press(host, '[data-action="quick-reset"]');
+      assert.equal(host.querySelectorAll(".stream").length, 4, "Reset clears the query and codec");
+      search(host, "a 1080p");
+      await press(host, ".stream");
+      assert.deepEqual(globalThis.tvFocusFixture.played, ["https://media.invalid/a/1"]);
+    } finally {
+      cleanUp(host);
+    }
+  });
+}
+
+test("all search terms narrow the list after saved Any and Hide, with independent counts even in Show them", async () => {
+  const host = await overlay({ tv: false });
+  globalThis.tvFocusSettings = { requireWords: "2160p, 1080p", hideWords: "HDR10" };
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    assert.match(host.textContent, /2 of 4 sources pass your saved filters/);
+    assert.match(host.textContent, /any required term/i);
+    assert.match(host.textContent, /Hide takes priority/);
+    assert.equal(host.querySelectorAll(".stream").length, 2);
+    search(host, "a 1080p");
+    assert.equal(host.querySelector(".source-count").textContent, "0 of 2 sources");
+    await press(host, '[data-action="show-filtered"]');
+    assert.equal(host.querySelector(".source-count").textContent, "1 of 4 sources");
+    assert.match(host.textContent, /2 of 4 sources pass your saved filters/);
+    assert.ok(host.querySelector(".stream .qtag-filtered"));
+    await press(host, '[data-action="play-best"]');
+    assert.deepEqual(globalThis.tvFocusFixture.played, ["https://media.invalid/a/0"]);
+    globalThis.tvFocusSettings = { requireWords: "[", hideWords: "2160p|720p", keywordsAreRegex: true };
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    assert.match(host.textContent, /Invalid patterns are ignored/);
+    assert.doesNotMatch(host.textContent, /any required term/i);
+    assert.equal(host.querySelector(".source-count").textContent, "2 of 2 sources");
+  } finally {
+    cleanUp(host);
+  }
+});
+
+test("a query resets paging, survives a refresh and cannot reach a replacement episode", async () => {
+  const many = titled("a", Array.from({ length: 92 }, (_, i) => i < 55 ? "Film 1080p" : "Film 720p"));
+  const host = await overlay({ streams: async () => [many] });
+  globalThis.tvFocusFixture.meta = async id => ({ id, type: "series", name: "Show", videos: [1, 2].map(episode =>
+    ({ id: id + ":1:" + episode, season: 1, episode, title: "Episode " + episode })) });
+  try {
+    await openDetail(host, [], "series", "tt1"); await flush();
+    await press(host, '[data-action="open-episode"][data-video-id="tt1:1:1"]');
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="source-page"][data-page="1"]');
+    search(host, "1080p");
+    assert.match(host.textContent, /Sources 1–40 of 55/);
+    await press(host, '[data-action="refresh-sources"]');
+    const staleField = host.querySelector('input.source-query');
+    assert.equal(staleField.value, "1080p");
+    await press(host, '[data-action="close-episode"]');
+    await press(host, '[data-action="open-episode"][data-video-id="tt1:1:2"]');
+    await press(host, '[data-action="toggle-sources"]');
+    staleField.value = "720p";
+    staleField.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+    assert.equal(host.querySelector('input.source-query').value, "");
+    assert.equal(host.querySelector(".source-count").textContent, "92 of 92 sources");
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally {
+    cleanUp(host);
+  }
+});
+
+test("a late metadata repaint restores the field and selection without applying a detached edit", async () => {
+  const host = await overlay({ tv: false });
+  let finish;
+  globalThis.tvFocusFixture.similar = new Promise(resolve => { finish = resolve; });
+  dom.FakeElement.prototype.setSelectionRange = function (start, end) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  };
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    const previous = search(host, "1080p");
+    previous.selectionStart = 1;
+    previous.selectionEnd = 3;
+    finish([movie("tt2")]); await flush();
+    const field = host.querySelector(".source-query");
+    assert.notEqual(field, previous);
+    assert.equal(document.activeElement, field);
+    assert.deepEqual([field.value, field.selectionStart, field.selectionEnd], ["1080p", 1, 3]);
+    previous.value = "720p";
+    previous.dispatchEvent(new FakeEvent("input"));
+    assert.equal(host.querySelector(".source-count").textContent, "2 of 4 sources");
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally {
+    delete dom.FakeElement.prototype.setSelectionRange;
+    cleanUp(host);
+  }
+});
+
+test("a changed saved filter cannot redirect a visible search result to another file", async () => {
+  const host = await overlay();
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    search(host, "film");
+    assert.match(host.querySelector(".stream").textContent, /2160p/);
+    globalThis.tvFocusSettings = { hideWords: "2160p" };
+    await press(host, ".stream");
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally {
+    cleanUp(host);
+  }
+});
+
+test("two groups with the same base and index keep the second result's exact file", async () => {
+  const groups = ["first", "second"].map(name => ({
+    ...titled(name, ["Film 1080p"]), transportUrl: "same-base",
+  }));
+  const host = await overlay({ streams: async () => groups });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    search(host, "film");
+    const rows = host.querySelectorAll(".stream");
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].dataset.base, rows[1].dataset.base);
+    assert.equal(rows[0].dataset.index, rows[1].dataset.index);
+    await handleDetailClick(rows[1]);
+    assert.deepEqual(globalThis.tvFocusFixture.played, ["https://media.invalid/second/0"]);
+    search(host, "second");
+    assert.equal(host.querySelectorAll(".stream").length, 1);
+    await handleDetailClick(rows[1]);
+    assert.equal(globalThis.tvFocusFixture.played.length, 1, "the old second row has been detached");
+    await press(host, ".stream");
+    assert.equal(globalThis.tvFocusFixture.played[1], "https://media.invalid/second/0");
+  } finally {
+    cleanUp(host);
+  }
+});
+
+test("typing after a saved-filter change refreshes counts and hidden labels in the selected add-on", async () => {
+  const host = await overlay();
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="filter"][data-base="a"]');
+    const field = search(host, "1080p");
+    globalThis.tvFocusSettings = { hideWords: "2160p" };
+    field.value = "2160p";
+    field.dispatchEvent(new FakeEvent("input"));
+    assert.equal(host.querySelector(".source-count").textContent, "0 of 3 sources");
+    assert.equal(host.querySelector(".stream"), null);
+    assert.match(host.textContent, /3 of 4 sources pass/);
+    await press(host, '[data-action="show-filtered"]');
+    assert.ok(host.querySelector(".stream .qtag-filtered"));
+    assert.equal(host.querySelector(".source-count").textContent, "1 of 4 sources");
+    globalThis.tvFocusSettings = { hideWords: "1080p" };
+    const next = host.querySelector(".source-query");
+    next.value = "film";
+    next.dispatchEvent(new FakeEvent("input"));
+    assert.equal(host.querySelectorAll(".stream").length, 2);
+    assert.equal(host.querySelectorAll(".stream .qtag-filtered").length, 1);
+    assert.match(host.querySelector(".stream .qtag-filtered").closest(".stream").textContent, /1080p/);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally {
+    cleanUp(host);
+  }
+});
+
+test("a connected old host and a retired account cannot operate on a replacement list", async () => {
+  const previous = await overlay();
+  await openDetail(previous, [], "movie", "tt1"); await flush();
+  await press(previous, '[data-action="toggle-sources"]');
+  const stale = previous.querySelector(".stream");
+  const host = await overlay();
+  try {
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    assert.equal(stale.isConnected, true);
+    await handleDetailClick(stale);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+    const field = search(host, "1080p");
+    const row = host.querySelector(".stream");
+    globalThis.tvFocusFixture.account = "replacement";
+    field.value = "2160p";
+    field.dispatchEvent(new FakeEvent("input"));
+    assert.equal(host.querySelector(".stream"), null);
+    await handleDetailClick(row);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally {
+    previous.remove();
+    cleanUp(host);
+  }
+});
+
+for (const [reason, retire] of Object.entries({
+  profile: () => { activeProfile().id = "next"; },
+  binding: () => { activeProfile().nativeBinding = "changed"; },
+  owner: () => { activeProfile().badgeAccount = "changed"; },
+  kids: () => { activeProfile().kids = true; },
+  restricted: () => { activeProfile().restricted = true; },
+  removal: () => { globalThis.tvFocusFixture.allowed = []; },
+})) {
+  test(`episode list drops retired ${reason} on edit or direct row click`, async () => {
+    const host = await overlay();
+    const profile = activeProfile();
+    const saved = { ...profile };
+    globalThis.tvFocusFixture.allowed = ["fixture"];
+    globalThis.tvFocusFixture.meta = async id => ({ id, type: "series", name: "Show", videos: [
+      { id: id + ":1:1", season: 1, episode: 1, title: "Episode 1" },
+    ] });
+    try {
+      await openDetail(host, [{transportUrl:"fixture"}], "series", "tt1"); await flush();
+      await press(host, '[data-action="open-episode"][data-video-id="tt1:1:1"]');
+      await press(host, '[data-action="toggle-sources"]');
+      const field = search(host, "1080p");
+      const row = host.querySelector(".stream");
+      retire();
+      if (["kids", "binding", "profile"].includes(reason)) {
+        field.value = "2160p";
+        field.dispatchEvent(new FakeEvent("input"));
+      }
+      await handleDetailClick(row);
+      assert.deepEqual(globalThis.tvFocusFixture.played, []);
+      assert.equal(host.querySelector(".stream"), null);
+    } finally {
+      for (const key of ["nativeBinding", "kids", "badgeAccount", "restricted"]) delete profile[key];
+      Object.assign(profile, saved);
+      cleanUp(host);
+    }
+  });
+}
+
+for (const tv of [false, true]) {
+  test(`112 sources expand in place and return to the source controls on ${tv ? "TV" : "web"}`, async () => {
+    let calls = 0;
+    const source = titled("a", Array.from({ length: 112 }, (_, i) => `Film ${i} 1080p`));
+    source.addonName = "Cinema";
+    const host = await overlay({ tv, streams: async () => { calls++; return [source]; } });
+    try {
+      await openDetail(host, [], "movie", "tt1"); await flush();
+      await press(host, '[data-action="toggle-sources"]');
+      search(host, "1080p");
+      const more = '[data-action="source-more"]';
+      const stale = host.querySelector(more);
+      assert.ok(stale);
+      assert.match(stale.textContent, /Show more from Cinema/);
+      assert.match(host.textContent, /40 of 112 shown/);
+      await press(host, more);
+      assert.equal(host.querySelectorAll(".stream").length, 80);
+      assert.equal(focused(host).index, "40");
+      assert.match(host.textContent, /80 of 112 shown/);
+      assert.ok(host.querySelector('[data-action="source-page"][data-page="1"]'));
+      await handleDetailClick(stale);
+      assert.equal(host.querySelectorAll(".stream").length, 80);
+      await press(host, more);
+      assert.equal(focused(host).index, "80");
+      assert.equal(host.querySelectorAll(".stream").length, 112);
+      assert.equal(host.querySelector(more), null);
+      assert.match(host.querySelector(".source-return").textContent, /112 of 112 shown/);
+      assert.equal(host.querySelector(".source-pagination"), null, "all matches are already on screen");
+      const controls = host.querySelector(".source-search");
+      let scrolled = false;
+      controls.scrollIntoView = options => { scrolled = options.block === "start"; };
+      await press(host, '[data-action="source-top"]');
+      assert.ok(scrolled);
+      assert.equal(focused(host).action, "source-sort");
+      assert.equal(host.querySelector(".source-query").value, "1080p");
+      assert.equal(host.querySelectorAll(".stream").length, 112);
+      assert.equal(calls, 1);
+      assert.deepEqual(globalThis.tvFocusFixture.played, []);
+      await press(host, '.stream[data-index="111"]');
+      assert.deepEqual(globalThis.tvFocusFixture.played, [source.streams[111].url]);
+      await press(host, '[data-action="source-fewer"]');
+      assert.equal(host.querySelectorAll(".stream").length, 40);
+      await press(host, '[data-action="source-page"][data-page="1"]');
+      assert.match(host.textContent, /Sources 41–80 of 112/);
+      assert.equal(host.querySelectorAll(".stream").length, 40);
+      search(host, "noresults");
+      assert.equal(host.querySelector(more), null);
+      assert.equal(host.querySelector('[data-action="source-top"]'), null);
+      search(host, "1080p");
+      assert.equal(host.querySelectorAll(".stream").length, 40);
+    } finally { cleanUp(host); }
+  });
+}
+
+test("top three keeps duplicate installations and split sections independent, including the exact click", async () => {
+  const titles = Array.from({ length: 12 }, (_, i) => `${i < 6 ? "Direct" : "Uncached"} 1080p ${i + 1} GB`);
+  const a = titled("first", titles), b = titled("second", titles);
+  for (const group of [a, b]) {
+    group.transportUrl = "https://private.invalid/secret";
+    group.addonName = "Studio & Co";
+  }
+  const host = await overlay({ streams: async () => [a, b] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="source-separate"]');
+    await press(host, '[data-action="source-sort"][data-sort="size"]');
+    await press(host, '[data-action="source-limit"]');
+    const more = '[data-action="source-more"]';
+    const targets = host.querySelectorAll(more);
+    assert.equal(targets.length, 4);
+    for (const target of targets) {
+      assert.doesNotMatch(target.closest(".source-addon-page").innerHTML, /private\.invalid|secret|media\.invalid/);
+      assert.match(target.textContent, /Studio & Co/);
+    }
+    assert.match(targets[1].textContent, /Studio & Co \(2\)/);
+    await handleDetailClick(targets[1]); await flush();
+    const ids = () => host.querySelectorAll(".stream").map(n => n.dataset.group + "/" + n.dataset.index);
+    assert.deepEqual(ids().slice(0, 9), ["0/5","1/5","0/4","1/4","0/3","1/3","1/2","1/1","1/0"]);
+    assert.equal(ids().length, 15);
+    assert.equal(host.querySelectorAll(more).length, 3);
+    assert.equal(focused(host).group, "1");
+    assert.equal(focused(host).index, "2");
+    await press(host, '.stream[data-group="1"][data-index="0"]');
+    assert.equal(globalThis.tvFocusFixture.played.at(-1), b.streams[0].url);
+    await press(host, '[data-action="source-fewer"]');
+    assert.equal(ids().length, 12);
+    await press(host, more);
+    await press(host, '[data-action="source-sort"][data-sort="best"]');
+    assert.equal(ids().length, 12, "a new sort resets individual windows, not the top-three setting");
+  } finally { cleanUp(host); }
+});
+
+test("expanding an exact file leaves its alternatives closed, focusable and playable by the original index", async () => {
+  const source = titled("cinema", Array(42).fill("[RD+] WEB-DL"));
+  source.addonName = "https://private.invalid/secret";
+  source.streams.forEach((stream, i) => Object.assign(stream, {
+    url: "https://media.invalid/" + i + ".mp4", fileIdx: 0,
+    infoHash: "0123456789abcdef0123456789abcdef01234567", title: "Film 1080p",
+  }));
+  const host = await overlay({ streams: async () => [source] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    const footer = host.querySelector(".source-addon-page");
+    assert.doesNotMatch(footer.innerHTML, /private\.invalid|secret|media\.invalid|012345/);
+    assert.equal(footer.closest('[role="group"]'), null);
+    await press(host, '[data-action="source-more"]');
+    assert.equal(focused(host).action, "source-alternatives");
+    assert.equal(host.querySelectorAll('[data-action="source-alternatives"]').length, 1);
+    assert.equal(host.querySelector('.stream[data-index="41"]').disabled, true);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+    await press(host, '[data-action="source-alternatives"]');
+    await press(host, '.stream[data-index="41"]');
+    assert.deepEqual(globalThis.tvFocusFixture.played, [source.streams[41].url]);
+  } finally { cleanUp(host); }
+});
+
+test("top three counts a group crossing the 40-row boundary once, with the other groups unchanged", async () => {
+  const groups = Array.from({ length: 14 }, (_, i) => titled("studio" + i, Array(i === 13 ? 6 : 3).fill("1080p")));
+  const host = await overlay({ streams: async () => groups });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="source-limit"]');
+    assert.equal(host.querySelector(".source-count").textContent, "42 of 45 sources");
+    await press(host, '[data-action="source-more"]');
+    assert.equal(host.querySelector(".source-count").textContent, "45 of 45 sources");
+    assert.equal(host.querySelectorAll(".stream").length, 45);
+    assert.equal(host.querySelectorAll('.stream[data-group="13"]').length, 6);
+    await press(host, '[data-action="source-fewer"]');
+    assert.equal(host.querySelectorAll(".stream").length, 40);
+    await press(host, '[data-action="source-page"][data-page="1"]');
+    assert.deepEqual(host.querySelectorAll(".stream").map(n => n.dataset.index), ["1", "2"]);
+    await press(host, '[data-action="source-more"]');
+    assert.deepEqual(host.querySelectorAll(".stream").map(n => n.dataset.index), ["1", "2", "3", "4", "5"]);
+  } finally { cleanUp(host); }
+});
+
+test("112 matches can be read and collapsed from top three without leaving the selected add-on filter", async () => {
+  const a = titled("cinema", Array(112).fill("Movie 1080p")), b = titled("other", ["Movie 720p"]);
+  const host = await overlay({ streams: async () => [a, b] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="source-limit"]');
+    for (const n of [3, 43, 83, 112]) {
+      if (n > 3) await press(host, '[data-action="source-more"]');
+      assert.equal(host.querySelectorAll('.stream[data-group="0"]').length, n);
+      assert.equal(host.querySelectorAll('.stream[data-group="1"]').length, 1);
+      assert.match(host.textContent, new RegExp(n + " of 112 shown"));
+    }
+    await press(host, '[data-action="source-fewer"]');
+    assert.equal(host.querySelectorAll(".stream").length, 4);
+    await press(host, '[data-action="filter"][data-base="cinema"]');
+    await press(host, '[data-action="source-more"]');
+    await press(host, '[data-action="source-top"]');
+    assert.equal(focused(host).base, "cinema");
+    assert.equal(host.querySelectorAll(".stream").length, 80);
+    assert.equal(host.querySelector('.stream[data-group="1"]'), null);
+  } finally { cleanUp(host); }
+});

@@ -16,7 +16,7 @@ function extract(root,directory,f1Baseline=false){
   assert.equal(s.slice(a,a+t.length),t);declarations.push({source:p,anchor,end,sha256:hash(t),declarationTransformations:[]});return t+'\n';}
  function output(name,t){fs.writeFileSync(path.join(directory,name),t,{flag:'wx'});compilerInputs.push(path.join(directory,name));generated.push({name,sha256:hash(t)});}
  const S='app/SourcesShared/',M=S+'VortXSyncManager.swift',R=S+'VortxAccountFileRestore.swift';
- const wholeFiles=['VortXSyncCrypto.swift','OwnerHistoryExactJSON.swift','SyncDocumentRevisionPolicy.swift','VortxAccountFileRestoreJournal.swift','XperienceExportObservation.swift'].map(x=>S+x);
+ const wholeFiles=['VortXSyncCrypto.swift','OwnerHistoryExactJSON.swift','VortxNativeOwnerHistoryIngress.swift','SyncDocumentRevisionPolicy.swift','VortxAccountFileRestoreJournal.swift','XperienceExportObservation.swift'].map(x=>S+x);
  const frozenExternalInputs={};
  // Sole baseline override: exact immutable V1 journal, never an arbitrary file/ref or body rewrite.
  const baselineJournal='/Users/daksh/VortXTV/_recovery/backup-repair-20261103/restore-local-adoption-proposal/afterimages/app/SourcesShared/VortxAccountFileRestoreJournal.swift';
@@ -108,9 +108,10 @@ function extract(root,directory,f1Baseline=false){
  assert.equal(seam.split('// @@ACTUAL_LOCAL_ADOPTION_MANAGER@@').length,2);
  seam=seam.replace('// @@ACTUAL_LOCAL_ADOPTION_MANAGER@@',actual);
  const settingsSlot='// @@ACTUAL_SETTINGS_PURE@@';assert.equal(seam.split(settingsSlot).length,2);
- seam=seam.replace(settingsSlot,['    struct Envelope: Codable {','    enum RestoreError: LocalizedError {',
+ const settings=select(S+'SettingsBackup.swift','    static let schema = 1\n','\n    struct Envelope: Codable {');
+ seam=seam.replace(settingsSlot,settings+['    struct Envelope: Codable {','    enum RestoreError: LocalizedError {',
   '    static func encode(domain: [String: Any], bundleID: String, app: String, now: Date = Date()) throws -> Data {',
-  '    static func decodeDomain(from data: Data) throws -> [String: Any] {',
+  '    static func decodeDomain(from data: Data, badgeOwnerPrefix: String? = nil) throws -> [String: Any] {',
   '    static func appliedKeys(from data: Data, excluding excludedKeys: Set<String> = []) -> Set<String> {'].map(a=>select(S+'SettingsBackup.swift',a)).join(''));
 
  for(const [name,marker] of [['MediaServerStore','MEDIA'],['IPTVPlaylistStore','IPTV']]){
@@ -126,16 +127,16 @@ function extract(root,directory,f1Baseline=false){
  assert(install.includes('try installationSource.withActive { result = bindFacade() }'));
  installation=installation.replace('// @@ACTUAL_CORE_INSTALLATION@@',install+'\n'+select(S+'CoreBridge.swift','    @MainActor private func retireFailedNativeInstallation('));
  output('ActualCoreInstallationWithSyntheticFacade.swift',installation);
- let oauth=read('app/Tests/ProviderOAuthCloudClearSeams.swift');
+ let providerFixtureSource=read('app/Tests/ProviderOAuthCloudClearSeams.swift');
  for(const [name,slot] of [['TraktAuth','TRAKT'],['SIMKLAuth','SIMKL']]) {
-  const marker='// @@ACTUAL_'+slot+'_CLOUD_CLEAR@@'; assert.equal(oauth.split(marker).length,2);
+  const marker='// @@ACTUAL_'+slot+'_CLOUD_CLEAR@@'; assert.equal(providerFixtureSource.split(marker).length,2);
   const members=['    private func clearCredentialsAndPublishBoundary(', '    func applyNativeCredentialClear(',
    '    private func acquirePublicationBoundary(', '    private func performCredentialBoundary(',
    '    private func acquireCredentialBoundary(', '    private func releaseCredentialBoundary(', '    private func finishSessionWrite('];
   if(name==='TraktAuth') members.push('    private func waitForSessionWrites(');
-  oauth=oauth.replace(marker,members.map(anchor=>select(S+name+'.swift',anchor)).join('\n'));
+  providerFixtureSource=providerFixtureSource.replace(marker,members.map(anchor=>select(S+name+'.swift',anchor)).join('\n'));
  }
- output('ActualOAuthCloudClearWithSyntheticIO.swift',oauth);
+ output('ActualOAuthCloudClearWithSyntheticIO.swift',providerFixtureSource);
  read('test/account-file-local-adoption-inputs.cjs');read('test/xperience-harness-inputs.cjs');
  const manifest={wholeFiles,compilerInputs,generated,declarations,f1Baseline,frozenExternalInputs,
   journalSelection:f1Baseline?{kind:'exact-immutable-v1-for-F1-negative-control',path:baselineJournal,sha256:baselineJournalSHA256}:{kind:'actual-current-source',path:S+'VortxAccountFileRestoreJournal.swift'},

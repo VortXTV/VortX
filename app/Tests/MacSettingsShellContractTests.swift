@@ -119,10 +119,20 @@ require(settings.contains("private var macSettingsCategoryRail: some View"), "Se
 require(settings.contains("@State private var macSettingsCategory: MacSettingsCategory = .profile"),
         "Settings keeps explicit category selection")
 require(settings.contains("ForEach(MacSettingsCategory.allCases)"), "all desktop categories are navigable")
-require(settings.contains("private func macSettingsSection(_ section: SettingsSearchSection) -> some View"),
-        "desktop category content reuses typed real-section routing")
+require(settings.contains("private func settingsSection(_ section: SettingsSearchSection) -> AnyView") &&
+        settings.components(separatedBy: "settingsSection(section)").count == 3 &&
+        settings.contains("ForEach(SettingsSearchSection.allCases.filter(sectionMatches), id: \\.self)") &&
+        settings.components(separatedBy: "return AnyView(styledSettingsSection(").count == 19,
+        "mobile and desktop build the same 18 individual sections without a stack-heavy aggregate Form")
 require(settings.contains("SettingsSearchSection.allCases.filter(sectionMatches)"),
         "settings search spans every category")
+require(settings.contains(".safeAreaInset(edge: .top, spacing: 0) { macSettingsSearchField }") &&
+        settings.contains(".focused($macSettingsSearchFocused)") &&
+        settings.contains(".simultaneousGesture(TapGesture().onEnded { macSettingsSearchFocused = true })"),
+        "Mac Settings keeps a full clickable search field outside the dynamic form rows")
+require(settings.contains(".onDisappear { macSettingsSearchFocused = false }") &&
+        settings.contains("macSettingsSearchFocused = false\n                        macSettingsCategory = category"),
+        "leaving Settings or choosing a category releases the editor")
 for required in ["accountSection", "playbackSection", "streamsSection", "serverSection", "audioSubtitleSection", "subtitleSection", "advancedSection", "backupSection"] {
     require(settings.contains(required), "desktop settings retains \(required)")
 }

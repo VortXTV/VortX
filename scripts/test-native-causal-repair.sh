@@ -4,6 +4,8 @@ cd "$(dirname "$0")/.."
 source scripts/native-watched-swift-inputs.sh
 source scripts/xperience-observation-swift-inputs.sh
 source scripts/native-owner-history-fixture-inputs.sh
+# Runs before the SDK requirement, so it also runs on machines without the SDK.
+node test/native-causal-repair.mjs --check-markers
 causal_sdk="${VORTX_SYNC_TEST_SDK:?exact accepted dd520 macOS static SDK required}"
 causal_library="$causal_sdk/libvortx_ffi.a"
 causal_headers="$causal_sdk/Headers/vortx"

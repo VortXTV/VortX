@@ -6,6 +6,7 @@
 // Run from repository root: bash scripts/test-usenet-release-memory.sh
 
 import Foundation
+import os
 
 private let hashA = String(repeating: "a1", count: 32)
 private let hashB = String(repeating: "b2", count: 32)
@@ -73,6 +74,7 @@ private enum UsenetReleaseMemoryTests {
         reportParsing()
         await wire()
         await memory()
+        await firstResetSnapshot()
         await resolverOutcomes()
         await engineAndDevice()
         await partialLoad()
@@ -222,7 +224,10 @@ private enum UsenetReleaseMemoryTests {
         restarted.recordDead(nzbURLs: [first], postHash: hashA, now: start.addingTimeInterval(360))
         restarted.recordPlayed(nzbURLs: [third], postHash: nil, now: start.addingTimeInterval(360))
         let before = restarted.revision
+        let priorProviders = restarted.snapshot()
         restarted.clearDead()
+        check(priorProviders.verdict(forNZBURLs: [first], now: start.addingTimeInterval(400)) == nil,
+              "a captured ranking cannot reuse an absence after a provider change")
         check(restarted.verdict(forNZBURLs: [first], now: start.addingTimeInterval(400)) == nil
               && restarted.verdict(forNZBURLs: [third], now: start.addingTimeInterval(400)) == .played
               && restarted.revision != before,
@@ -236,7 +241,10 @@ private enum UsenetReleaseMemoryTests {
         check(!saved.contains("SECRET") && !saved.contains("indexer-one") && !saved.contains("indexer-two"),
               "no NZB link or indexer key is ever saved")
 
+        let priorForget = restarted.snapshot()
         restarted.forgetAll()
+        check(priorForget.verdict(forNZBURLs: [third], now: start.addingTimeInterval(400)) == nil,
+              "a captured ranking cannot show a played mark after Forget")
         await restarted.savesWritten()
         check(restarted.verdict(forNZBURLs: [third], now: start.addingTimeInterval(400)) == nil
               && defaults.data(forKey: UsenetReleaseMemory.storeKey) == nil,
@@ -263,6 +271,35 @@ private enum UsenetReleaseMemoryTests {
               "a captured snapshot answers the same as the memory")
     }
 
+    /// Subscribers can start ranking synchronously during the very first notification.
+    static func firstResetSnapshot() async {
+        let suite = "usenet-release-memory-tests.first-reset"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        let dead = ["https://indexer.example/dead"]
+        let played = ["https://indexer.example/played"]
+        for (name, reset, keepsPlayed) in [("provider edit", memory.clearDead, true),
+                                           ("Forget", memory.forgetAll, false),
+                                           ("account boundary", memory.forgetPendingDiskConfirmation, false)] {
+            memory.recordDead(nzbURLs: dead, postHash: hashA)
+            memory.recordPlayed(nzbURLs: played, postHash: hashB)
+            let first = OSAllocatedUnfairLock<UsenetReleaseMemory.Snapshot?>(initialState: nil)
+            let observer = NotificationCenter.default.addObserver(
+                forName: UsenetReleaseMemory.didChange, object: nil, queue: nil) { _ in
+                    first.withLock { if $0 == nil { $0 = memory.snapshot() } }
+                }
+            reset()
+            NotificationCenter.default.removeObserver(observer)
+            let captured = first.withLock { $0 }
+            check(captured?.revision == memory.revision && captured?.verdict(forNZBURLs: dead) == nil
+                  && captured?.verdict(forNZBURLs: played) == (keepsPlayed ? .played : nil),
+                  "first synchronous snapshot contains only current marks after " + name)
+        }
+        await memory.savesWritten()
+    }
+
     /// The routed resolver's actual rule for what one resolve teaches the memory. The engine keeps the dead and
     /// played book; the memory only ties links to posts and asks the engine again.
     static func resolverOutcomes() async {
@@ -281,6 +318,16 @@ private enum UsenetReleaseMemoryTests {
         UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [nil, nil], opened: false, memory: memory)
         check(memory.recordCount == 0 && memory.revision == revision && memory.staleEngineLinks().isEmpty,
               "an engine without release reports teaches the memory nothing")
+        let keyOnly = Report(postHash: nil, missingOnEveryProvider: false, opened: true)
+        UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [keyOnly], opened: true, memory: memory)
+        check(memory.revision == revision, "a stream key alone does not identify a post")
+        let unavailable = Report(postHash: hashA, missingOnEveryProvider: false, opened: false)
+        let different = Report(postHash: String(repeating: "c", count: 64), missingOnEveryProvider: true, opened: false)
+        for reports in [[nil, missing], [missing, nil], [unavailable, missing], [missing, different]] as [[Report?]] {
+            UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: reports, opened: false, memory: memory)
+            check(memory.knownPostHashes(forNZBURLs: link) == [nil] && memory.staleEngineLinks().isEmpty,
+                  "a missing answer cannot lend its post to an unknown, refused or different route")
+        }
         UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [missing, missing], opened: false, memory: memory)
         check(memory.verdict(forNZBURLs: link) == nil && memory.recordCount == 0,
               "a missing release is never recorded dead from a report: the engine's own book says so")
@@ -295,6 +342,21 @@ private enum UsenetReleaseMemoryTests {
         check(memory.staleEngineLinks().contains(UsenetReleaseMemory.linkKey(link[0]))
               && memory.verdict(forNZBURLs: link) == .played,
               "a release that opened on a later route stays tied to its post and is asked about again")
+        let once = Flag()
+        let observer = NotificationCenter.default.addObserver(
+            forName: UsenetReleaseMemory.didChange, object: nil, queue: nil) { _ in
+                guard !once.isRaised, memory.staleEngineLinks().contains(UsenetReleaseMemory.linkKey(sibling[0])) else { return }
+                once.raise()
+                memory.forgetAll()
+            }
+        UsenetLocalResolver.rememberRelease(nzbURLs: sibling, attempts: [missing], opened: false, memory: memory)
+        NotificationCenter.default.removeObserver(observer)
+        check(once.isRaised && memory.knownPostHashes(forNZBURLs: link + sibling) == [nil, nil]
+              && memory.staleEngineLinks().isEmpty, "forget while the resolver publishes cannot restore a post")
+        memory.recordPlayed(nzbURLs: link, postHash: hashA)
+        let priorAccount = memory.snapshot()
+        memory.forgetPendingDiskConfirmation()
+        check(priorAccount.verdict(forNZBURLs: link) == nil, "a captured ranking cannot cross an account boundary")
         await memory.savesWritten()
     }
 

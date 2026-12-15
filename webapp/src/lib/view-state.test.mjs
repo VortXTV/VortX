@@ -11,6 +11,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 const values = new Map();
+globalThis.sessionStorage = { getItem: () => null };
 globalThis.localStorage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: (key) => values.delete(key) };
 const nodes = new Map(), intervals = new Map(), timeouts = new Map(); let timer = 0;
 const node = () => ({ innerHTML: "", hidden: false, classList: { add() {}, remove() {} }, addEventListener() {}, closest: () => ({ classList: { add() {} } }) });
@@ -25,6 +26,7 @@ const { loadBoard, mountFeatured, disposeFeatured } = await import("../views/boa
 const { renderDiscoverShell, loadDiscover } = await import("../views/discover.ts");
 const media = (name) => ({ id: "tt1", type: "movie", name, poster: "https://img.test/poster.jpg" });
 const addon = { transportUrl: "https://catalog.test/manifest.json", manifest: { id: "catalog", name: "Catalog", version: "1", resources: ["catalog"], catalogs: [{ type: "movie", id: "top" }] } };
+values.set("vortx.web.addons.v1", JSON.stringify([addon.transportUrl]));
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 const native = (scope, binding = "slot", restricted = false) => ({ scope, profiles: [{ id: "owner", binding, pending: false, locked: restricted, kids: false }] });
 
@@ -61,6 +63,7 @@ test("a newer board load owns reused rail nodes even when the older request comp
   globalThis.fetch = async () => { reads++; return reads === 1 ? first.promise : new Response(JSON.stringify({ metas: [media("new board")] }), { status: 200 }); };
   const old = loadBoard([addon]); await loadBoard([addon]);
   first.resolve(new Response(JSON.stringify({ metas: [media("old board")] }), { status: 200 })); await old;
+  assert.equal(reads, 2);
   assert.match(body.innerHTML, /new board/); assert.doesNotMatch(body.innerHTML, /old board/);
 });
 

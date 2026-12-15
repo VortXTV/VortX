@@ -86,6 +86,36 @@ private func require(_ condition: @autoclosure () -> Bool, _ name: String) {
                 "detached snapshot scopes isolate, nest and restore the actual TaskLocal key")
         let sameNameA = CoreStreamSourceGroup(id: "https://a.invalid/config", addon: "AIOStreams", streams: [base])
         let sameNameB = CoreStreamSourceGroup(id: "https://b.invalid/config", addon: "AIOStreams", streams: [base])
+        let legacyPin = SourcePin(addon: sameNameB.addon, quality: "1080p", flavor: "", bingeGroup: nil)
+        let ambiguous = ResolvedPin(pin: legacyPin, scope: .entry)
+        let wrong = SourcePreferences.readingOverride.withValue(plain) {
+            StreamRanking.pinBonus(base, addon: sameNameA.addon, groupID: sameNameA.id, pin: ambiguous)
+        }
+        require(wrong == 0, "a display name alone must never authorise a pin across identical installs")
+        var exactPin = legacyPin
+        exactPin.installation = PlaybackInstallation.pinToken(for: sameNameB.id, profile: "owner")
+        let bound = ResolvedPin(pin: exactPin, scope: .entry, profile: "owner")
+        let preferredBonus = SourcePreferences.readingOverride.withValue(plain) {
+            [sameNameA, sameNameB].map { StreamRanking.pinBonus(base, addon: $0.addon, groupID: $0.id, pin: bound) }
+        }
+        require(preferredBonus == [0, 1_000_000], "only the selected installation receives a pin bonus")
+        for localID in ["mediaserver:743FBC44-2640-480A-99BD-86505747E9E6", "jsplugin:fixture",
+                        "vortx.torbox.search", "vortx.singularity.sources"] {
+            let localToken = PlaybackInstallation.pinToken(for: localID, profile: "owner")
+            require(PlaybackInstallation.token(for: localID, profile: "owner") == nil
+                    && PlaybackInstallation.pinToken(for: localID, profile: "peer") != localToken,
+                    "local pins stay profile scoped and cannot confer automatic ownership")
+            var localPin = legacyPin
+            localPin.installation = localToken
+            let local = ResolvedPin(pin: localPin, scope: .entry, profile: "owner")
+            require(SourcePinStore.matches(base, addon: localID, groupID: localID, pin: local)
+                    && !SourcePinStore.matches(base, addon: localID, groupID: sameNameB.id, pin: local),
+                    "local pin bonus follows its exact source only")
+            require(localToken != nil && localToken != exactPin.installation,
+                    "a supported local source can be pinned without retaining its transport")
+        }
+        let encodedPin = try JSONEncoder().encode(exactPin)
+        require(!String(decoding: encodedPin, as: UTF8.self).contains("invalid"), "no configured transport in a saved pin")
         let variantsA = SourcePreferences.readingOverride.withValue(plain) {
             StreamRanking.variantOptions([sameNameA, sameNameB], tier: "1080p")
         }

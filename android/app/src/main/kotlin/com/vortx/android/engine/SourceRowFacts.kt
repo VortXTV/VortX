@@ -1,6 +1,7 @@
 package com.vortx.android.engine
 
 import com.vortx.android.model.TrackPreferences
+import com.vortx.android.model.StreamSource
 import java.util.Locale
 
 /**
@@ -22,11 +23,25 @@ data class SourceRowFacts(
     val showsCached: Boolean,
     /** Advertised audio language codes, the viewer's language first, then the rest in order. */
     val languages: List<String> = emptyList(),
+    /** The same readings used in [facts], also shown separately on TV. */
+    val size: String? = null,
+    val seeders: Int? = null,
 ) {
     val factsLine: String get() = facts.joinToString(SEPARATOR)
     val tvTailLine: String get() = tvTail.joinToString(SEPARATOR)
 
     companion object {
+        private val TORRENT_HASH = Regex("[a-fA-F0-9]{40}")
+
+        /** Display only. A past cache hit is a reason to withhold a swarm count, never evidence
+         * to mark a source cached or to change a ranking or playback decision. */
+        internal fun rawSwarm(source: StreamSource): Boolean = source.isTorrent &&
+            source.url == null && source.ytId == null && source.externalUrl == null &&
+            source.nzbUrl == null && source.nzbUrls.isEmpty() && source.usenetServers.isEmpty() &&
+            source.usenetKnownHash == null && source.fileMustInclude == null &&
+            !source.isMediaServer && source.vortxProvider == null && source.accountConfirmedCacheRevision == null &&
+            TORRENT_HASH.matches(source.infoHash.orEmpty())
+
         /** The facts separator every platform draws (a middle dot with spaces, not a dash). */
         const val SEPARATOR = " · "
 
@@ -60,7 +75,7 @@ data class SourceRowFacts(
             size: String?,
             seeders: Int?,
             languageCodes: List<String>,
-            viewerLanguage: String?,
+            viewerLanguages: List<String>,
         ): SourceRowFacts {
             val sourceClass = tags.firstOrNull { it in CLASSES }
             val codec = tags.firstOrNull { it in CODECS }
@@ -70,7 +85,7 @@ data class SourceRowFacts(
             val audio = tags.firstOrNull { it in AUDIO_FORMATS }?.let { format ->
                 listOfNotNull(format.uppercase(Locale.ROOT), tags.firstOrNull { it in CHANNELS }).joinToString(" ")
             }
-            val languages = viewerFirst(languageCodes, viewerLanguage)
+            val languages = viewerFirst(languageCodes, viewerLanguages)
             val codes = languages.takeIf { it.isNotEmpty() }?.joinToString(" ") { it.uppercase(Locale.ROOT) }
             return SourceRowFacts(
                 quality = qualityLabel.takeIf { it != "Other" },
@@ -79,6 +94,8 @@ data class SourceRowFacts(
                 tvTail = listOfNotNull(sourceClass, codec, direct, codes),
                 showsCached = CACHED in tags,
                 languages = languages,
+                size = size,
+                seeders = seeders,
             )
         }
 
@@ -110,9 +127,10 @@ data class SourceRowFacts(
             return "${match.groupValues[1]} $unit"
         }
 
-        private fun viewerFirst(codes: List<String>, viewer: String?): List<String> {
-            val lead = viewer?.lowercase(Locale.ROOT)?.takeIf { it in codes } ?: return codes
-            return listOf(lead) + codes.filter { it != lead }
+        /** The viewer's audio languages first, in the viewer's order, then the rest as given (sorted). */
+        private fun viewerFirst(codes: List<String>, viewer: List<String>): List<String> {
+            val lead = viewer.map { it.trim().lowercase(Locale.ROOT) }.distinct().filter { it in codes }
+            return lead + codes.filter { it !in lead }
         }
     }
 }

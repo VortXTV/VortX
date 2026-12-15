@@ -17,6 +17,9 @@ const prefix = 'android/app/src/';
 const inputs = [
   'main/kotlin/com/vortx/android/model/Media.kt',
   'main/kotlin/com/vortx/android/sources/SourceQuickFilters.kt',
+  'main/kotlin/com/vortx/android/sources/SourceSearch.kt',
+  'main/kotlin/com/vortx/android/sources/SourceQuickFilterMemory.kt',
+  'main/kotlin/com/vortx/android/backup/SettingsBackup.kt',
   'main/kotlin/com/vortx/android/ui/components/SourceQuickFilterControls.kt',
   'main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt',
   'main/kotlin/com/vortx/android/ui/screens/DetailScreen.kt',
@@ -48,13 +51,15 @@ function body(text) {
   return text.replace(/^package [^\n]+\n/m, '').replace(/^import [^\n]+\n/gm, '');
 }
 const policy = body(read('main/kotlin/com/vortx/android/sources/SourceQuickFilters.kt'));
+const search = body(read('main/kotlin/com/vortx/android/sources/SourceSearch.kt'));
 const cases = body(read('test/kotlin/com/vortx/android/sources/SourceQuickFilterPolicyCases.kt'));
 const contractSource = read('test/kotlin/com/vortx/android/sources/SourceQuickFilterCallerContractTest.kt');
 const methods = [...contractSource.matchAll(/@Test fun `([^`]+)`\(\)/g)].map(match => match[1]);
-assert(methods.length === 7, 'review all caller-contract enrollment changes');
+assert(methods.length === 9, 'review all caller-contract enrollment changes');
 const contracts = body(contractSource).replace(/@Test /g, '');
 const generated = `import java.io.File
 import java.security.MessageDigest
+import java.text.Normalizer
 import java.util.Locale
 fun assertTrue(value: Boolean) { check(value) }
 fun assertTrue(message: String, value: Boolean) { check(value) { message } }
@@ -63,14 +68,15 @@ fun assertFalse(message: String, value: Boolean) { check(!value) { message } }
 fun assertEquals(expected: Any?, actual: Any?) { check(expected == actual) { "values differ" } }
 ${models}
 ${policy}
+${search}
 ${cases}
 ${contracts}
 fun main() {
-    check(sourceQuickFilterPolicyCases() == 17)
-    println("PASS: 17 actual-source model/policy case groups")
+    check(sourceQuickFilterPolicyCases() == 21)
+    println("PASS: 21 actual-source model/policy case groups")
     val contracts = SourceQuickFilterCallerContractTest()
 ${methods.map(name => `    contracts.\`${name}\`()` ).join('\n')}
-    println("PASS: 7 actual caller/source contract groups")
+    println("PASS: 9 actual caller/source contract groups")
 }
 `;
 await writeFile(destination, generated, { flag: 'wx', mode: 0o600 });
