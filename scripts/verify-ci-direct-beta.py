@@ -59,9 +59,35 @@ PROTECTED_RELEASES = {
     NATIVE_BETA15_TAG: ("v0.5.6-beta.15-candidate.6", "301", "beta15-candidate-preflight"),
     # Candidate 1 was cancelled and candidate 2 failed its tvOS build. Only candidate 3 can back Build 303.
     NATIVE_058_BETA1_TAG: ("v0.5.8-beta.1-candidate.3", "303", "beta058-1-candidate-preflight"),
-    # Candidate 5 failed Compose resolution before Android tests and signing.
+    # Build 306 has two exact original tags. The Android tag is the base for the release verifier.
     NATIVE_058_BETA2_TAG: ("v0.5.8-beta.2-candidate.6", "306", "beta058-2-candidate-preflight"),
 }
+# Candidate 4 finished Apple. Only CI and verification changed to recover Android on candidate 6.
+# Never infer interchangeability from version numbers or accept alternative runs for this pair.
+BUILD_306 = {
+    "apple": {
+        "headBranch": "v0.5.8-beta.2-candidate.4", "tagObjectSha": "01ba1b6a6d07c218b9beb3e0d200722325cf871c",
+        "sourceCommit": "5c9ea91bef90d1d081b694aa777f54bc7543a5c1", "sourceTree": "7a4f18b1ead0759feeccc3dcc4121bb016db27d5",
+        "workflowId": 293211344, "runId": 49422154529, "attempt": 1, "jobId": 152125103275,
+        "artifactId": 16840212918, "artifactSize": 312090175,
+        "artifactSha256": "5404cead3cf01ba2cc978355eb59e171c9d733539aa238e1d0c59584decc4bee",
+    },
+    "android": {
+        "headBranch": PROTECTED_RELEASES[NATIVE_058_BETA2_TAG][0], "tagObjectSha": "8797b7edc1b13c6fdf5a27d9edfce86e8a2c11f7",
+        "sourceCommit": "1acd7d7ce35ffd63c5df44ba41a426c154330db9", "sourceTree": "2cdbf3e7459c760229c11c040248fd5f932b352f",
+        "workflowId": 342394030, "runId": 49486567629, "attempt": 1, "jobId": 152342632511,
+        "artifactId": 16856326995, "artifactSize": 281694379,
+        "artifactSha256": "c497eaf14b598cf1d518acab8de1cf2b00928cf3dacc0571d5978f9f69c0e581",
+    },
+}
+BUILD_306_REVIEW = {b"scripts/verify-ci-direct-beta.py", b"scripts/tests/test_ci_direct_beta.py"}
+BUILD_306_CI = BUILD_306_REVIEW | {
+    b".github/workflows/release-tvos.yml", b".github/workflows/android-release.yml",
+    b".github/workflows/release-packaging-validation.yml", b"scripts/verify-protected-apple-aether.py",
+    b"scripts/tests/test_protected_apple_aether.py",
+}
+# SHA-256 of the other 4,369 raw NUL-terminated Git entries, including names, types, modes and object IDs.
+BUILD_306_PRODUCT = "103c208b0be74a538e5891d33972e665bfdd7da65397a4700ea816bda9af8a35"
 NATIVE_BACKUP_CAS_TAGS = (NATIVE_BETA13_TAG, NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, *NATIVE_058_TAGS)
 NATIVE_ACCOUNT_REGRESSION_TAGS = (NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, *NATIVE_058_TAGS)
 # Tags whose Apple build runs the Beta 15 update, trailer, short history and host preference gates.
@@ -435,8 +461,10 @@ def tag_version(tag):
     return match[1]
 
 
-def build_tag(tag):
-    """The exact tag at which both original CI lanes were dispatched."""
+def build_tag(tag, lane="android"):
+    """The original dispatch tag for this platform, including protected evidence uploads."""
+    if tag == NATIVE_058_BETA2_TAG:
+        return BUILD_306[lane]["headBranch"]
     if tag in PROTECTED_RELEASES:
         return PROTECTED_RELEASES[tag][0]
     return NATIVE_BETA11_BUILD_TAG if tag == NATIVE_BETA11_TAG else tag
@@ -493,6 +521,73 @@ def check_tag(tag, source):
     raise ValueError("tag nesting exceeds bound")
 
 
+def check_build_tags(tag, source):
+    if tag != NATIVE_058_BETA2_TAG:
+        if build_tag(tag) != tag:
+            check_tag(build_tag(tag), source)
+        return
+    for original in BUILD_306.values():
+        name, oid = original["headBranch"], original["tagObjectSha"]
+        ref = api(f"git/ref/tags/{name}")
+        obj = api(f"git/tags/{oid}")
+        require(ref["ref"] == "refs/tags/" + name and ref["object"]["type"] == "tag" and
+                ref["object"]["sha"] == obj["sha"] == oid and obj["tag"] == name and
+                obj["object"]["type"] == "commit" and obj["object"]["sha"] == original["sourceCommit"],
+                "Build 306 original annotated tag or target changed")
+
+
+BUILD_306_INTERMEDIATE = "b537769078f6d94debcfd02d6deed6b1bcb9823d"
+BUILD_306_COMPOSE = (b"100644 blob 6696f702ff3b3a9e6539a757984a34ff285abc81\t"
+                     b"scripts/prepare-android-compose-ci.sh")
+
+
+def check_306_tree(entries, *, compose=False):
+    # Only candidate 6 and its verifier merge contain the exact, reviewed resolver.
+    if compose:
+        require(entries.split(b"\0").count(BUILD_306_COMPOSE) == 1, "Build 306 Compose resolver changed")
+    product = hashlib.sha256()
+    tooling = {}
+    for record in entries.split(b"\0"):
+        if not record:
+            continue
+        if compose and record == BUILD_306_COMPOSE:
+            continue
+        metadata, path = record.split(b"\t", 1)
+        if path in BUILD_306_CI:
+            require(metadata.startswith(b"100644 blob ") and path not in tooling, "Build 306 CI file type changed")
+            tooling[path] = metadata
+        else:
+            product.update(record + b"\0")
+    require(tooling.keys() == BUILD_306_CI and product.hexdigest() == BUILD_306_PRODUCT,
+            "Build 306 product tree differs from the verified original")
+    return tooling
+
+
+def check_306_sources(root, final):
+    def rev(spec):
+        return subprocess.check_output(["git", "-C", str(root), "rev-parse", spec], text=True).strip()
+
+    def tree(commit):
+        return check_306_tree(subprocess.check_output(["git", "-C", str(root), "ls-tree", "--full-tree",
+                                                        "-r", "-z", commit]), compose=commit != apple)
+
+    apple, android = (BUILD_306[lane]["sourceCommit"] for lane in ("apple", "android"))
+    require(rev(final + "^1") == android and rev(android + "^1") == BUILD_306_INTERMEDIATE and
+            rev(BUILD_306_INTERMEDIATE + "^1") == apple and
+            all(rev(row["sourceCommit"] + "^{tree}") == row["sourceTree"] for row in BUILD_306.values()),
+            "Build 306 candidate tree or first parent changed")
+    first, second, release = tree(apple), tree(android), tree(final)
+    require({path for path in first if first[path] != second[path]} == BUILD_306_CI and
+            {path for path in second if second[path] != release[path]} == BUILD_306_REVIEW,
+            "Build 306 only permits the reviewed CI and verifier changes")
+
+
+def check_306_original(lane, record):
+    expected = BUILD_306[lane]
+    keys = expected.keys() - {"tagObjectSha", "sourceTree"}
+    require(all(record.get(key) == expected[key] for key in keys), f"wrong original Build 306 {lane} handoff")
+
+
 def release_identity(release, release_id, tag, draft, source):
     require(release.get("id") == release_id and release.get("tag_name") == tag and
             release.get("target_commitish") == source and
@@ -514,9 +609,7 @@ def provenance_binding(body):
     return match[1]
 
 
-def source_contract(root, source, version, tag):
-    require(subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip() == source,
-            "verifier checkout is not the exact source commit")
+def source_tools(root, source, tag, *, checkout):
     hashes = {}
     tools = TOOLS
     if tag in PROTECTED_RELEASES:
@@ -525,8 +618,18 @@ def source_contract(root, source, version, tag):
         tools += BETA15_APPLE_TOOLS
     for relative in tools:
         recorded = subprocess.check_output(["git", "-C", str(root), "show", f"{source}:{relative}"])
-        require((root / relative).read_bytes() == recorded, f"working file differs from source: {relative}")
+        if checkout:
+            require((root / relative).read_bytes() == recorded, f"working file differs from source: {relative}")
         hashes[relative] = hashlib.sha256(recorded).hexdigest()
+    return hashes
+
+
+def source_contract(root, source, version, tag):
+    require(subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip() == source,
+            "verifier checkout is not the exact source commit")
+    if tag == NATIVE_058_BETA2_TAG:
+        check_306_sources(root, source)
+    hashes = source_tools(root, source, tag, checkout=True)
     build = source_versions((root / "app/project.yml").read_text(),
                             (root / "android/app/build.gradle.kts").read_text(), version, tag)
     return build, hashes
@@ -712,14 +815,14 @@ def android_regression_proof(log, step, tag):
     return {"cases": total, "suites": suites}
 
 
-def protected_gate_zip(name, names, run_id, repo_id, tag, source, step, log, work):
+def protected_gate_zip(name, names, run_id, repo_id, tag, source, step, log, work, lane):
     rows = api(f"actions/runs/{run_id}/artifacts?name={name}&per_page=100")
     require(rows.get("total_count") == 1 and len(rows["artifacts"]) == 1, "missing or ambiguous native gate artifact")
     artifact_id = positive(rows["artifacts"][0]["id"])
     artifact = api(f"actions/artifacts/{artifact_id}")
     run = artifact.get("workflow_run", {})
     require(artifact.get("id") == artifact_id and artifact.get("name") == name and artifact.get("expired") is False and
-            run.get("id") == run_id and run.get("head_sha") == source and run.get("head_branch") == build_tag(tag) and
+            run.get("id") == run_id and run.get("head_sha") == source and run.get("head_branch") == build_tag(tag, lane) and
             run.get("repository_id") == repo_id and run.get("head_repository_id") == repo_id and
             type(artifact.get("size_in_bytes")) is int and 0 < artifact["size_in_bytes"] <= 16 * 1024**2 and
             re.fullmatch(r"sha256:[0-9a-f]{64}", artifact.get("digest", "")), "native gate artifact has wrong original identity")
@@ -845,7 +948,7 @@ def protected_gate_proof(lane, pointer, tag, source, repo_id, job, log, work):
                 re.escape(prefix) + r"[0-9a-f]{64}").rsplit(" ", 1)[1]
         name = f"VortX-account-backup-abi-evidence-{run_id}-{attempt}"
         names = {"eligibility.json", "gate.json", "workflow-step.json", "converter.json", "service.json", "restore.json"}
-        contents, artifact = protected_gate_zip(name, names, run_id, repo_id, tag, source, steps[BETA12_APPLE_EVIDENCE], log, work)
+        contents, artifact = protected_gate_zip(name, names, run_id, repo_id, tag, source, steps[BETA12_APPLE_EVIDENCE], log, work, lane)
         return {**artifact, **protected_apple_gate(contents, pointer, tag, source), "fullLiveAbi": runtime}
     ordered = ("Build exact host JNI for native sync release tests", BETA12_ANDROID_GATE, BETA12_ANDROID_EVIDENCE)
     if tag in NATIVE_BACKUP_CAS_TAGS:
@@ -860,7 +963,7 @@ def protected_gate_proof(lane, pointer, tag, source, repo_id, job, log, work):
     names = {f"test-results/testPlayDebugUnitTest/TEST-{key}.xml" for key in classes}
     names |= {"reports/native-sync-host/host-jni.json", "reports/native-sync-host/host-jni-accepted.json"}
     contents, artifact = protected_gate_zip("VortX-Android-native-sync-host-tests", names, run_id, repo_id, tag, source,
-                                           steps[BETA12_ANDROID_EVIDENCE], log, work)
+                                           steps[BETA12_ANDROID_EVIDENCE], log, work, lane)
     result = {**artifact, **protected_android_gate(contents, tag, source)}
     if tag in NATIVE_BACKUP_CAS_TAGS:
         prefix = "Verified protected Android backup CAS: 16 cases; XML SHA256 "
@@ -873,7 +976,7 @@ def protected_gate_proof(lane, pointer, tag, source, repo_id, job, log, work):
 
 def protected_aether_gate(contents, pointer, tag, source, app_handoff):
     identity = {"schemaVersion": 1, "sourceCommit": source, "workflowCommit": source,
-                "ref": "refs/tags/" + build_tag(tag), "runId": pointer["runId"], "attempt": pointer["attempt"]}
+                "ref": "refs/tags/" + build_tag(tag, "apple"), "runId": pointer["runId"], "attempt": pointer["attempt"]}
     raw_resolution = contents["aether-resolved.json"]
     resolved = json.loads(raw_resolution)
     lock_sha = sha(resolved["packageResolvedSha256"])
@@ -935,7 +1038,7 @@ def protected_aether_proof(pointer, tag, source, repo_id, job, log, work, app_ha
     unique_step_marker(log, steps[mac_sign], signing_marker, re.escape(signing_marker))
     names = {"aether-resolved.json"} | {f"aether-{key}.json" for key in BETA12_AETHER_APPS}
     contents, artifact = protected_gate_zip("VortX-Apple-Aether-release-evidence", names, pointer["runId"],
-        repo_id, tag, source, steps[BETA12_AETHER_EVIDENCE], log, work)
+        repo_id, tag, source, steps[BETA12_AETHER_EVIDENCE], log, work, "apple")
     return {**artifact, **protected_aether_gate(contents, pointer, tag, source, app_handoff)}
 
 
@@ -952,7 +1055,7 @@ def authenticate_build(lane, pointer, tag, source, names, work):
     require(repository.get("full_name") == head_repository.get("full_name") == REPO and
             head_repository.get("id") == repo_id and run.get("id") == run_id and
             run.get("run_attempt") == attempt and run.get("event") == "workflow_dispatch" and
-            run.get("head_sha") == source and run.get("head_branch") == build_tag(tag) and
+            run.get("head_sha") == source and run.get("head_branch") == build_tag(tag, lane) and
             run.get("path") == workflow_meta.get("path") == f".github/workflows/{workflow}" and
             run.get("workflow_id") == workflow_meta.get("id") and
             run.get("status") == "completed" and run.get("conclusion") == "success",
@@ -975,7 +1078,7 @@ def authenticate_build(lane, pointer, tag, source, names, work):
             0 < artifact["size_in_bytes"] <= MAX_ARCHIVE and
             re.fullmatch(r"sha256:[0-9a-f]{64}", artifact.get("digest", "")) and
             workflow_run.get("id") == run_id and workflow_run.get("head_sha") == source and
-            workflow_run.get("head_branch") == build_tag(tag) and workflow_run.get("repository_id") == repo_id and
+            workflow_run.get("head_branch") == build_tag(tag, lane) and workflow_run.get("repository_id") == repo_id and
             workflow_run.get("head_repository_id") == repo_id, "artifact metadata is not the original run's output")
     log = work / f"{lane}.log"
     api_download(f"actions/jobs/{positive(job['id'])}/logs", log, 512 * 1024**2)
@@ -986,11 +1089,15 @@ def authenticate_build(lane, pointer, tag, source, names, work):
     output = work / lane
     extract_exact(archive, artifact, names, output)
     public = {**pointer, "workflow": f".github/workflows/{workflow}", "workflowId": workflow_meta["id"],
-              "sourceCommit": source, "headBranch": build_tag(tag), "event": "workflow_dispatch",
+              "sourceCommit": source, "headBranch": build_tag(tag, lane), "event": "workflow_dispatch",
               "repositoryId": repo_id, "jobId": job["id"], "jobName": job_name,
               "requiredSuccessfulSteps": list(required), "artifactName": artifact_name,
               "artifactSha256": artifact["digest"][7:], "artifactSize": artifact["size_in_bytes"],
               "artifactCreatedAt": artifact["created_at"]}
+    if tag == NATIVE_058_BETA2_TAG:
+        require(repo_id == 1261501126 and run["actor"]["id"] == run["triggering_actor"]["id"] == 50227842,
+                "Build 306 original repository or actor changed")
+        check_306_original(lane, public)
     if tag in PROTECTED_RELEASES:
         public["protectedNativeGate"] = protected_gate_proof(lane, pointer, tag, source, repo_id, job, log, work)
         if lane == "apple":
@@ -1022,7 +1129,7 @@ def file_matrix(tag, version):
 
 
 def validate_dispatch(receipt, pointer, tag, source):
-    expected = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": f"refs/tags/{build_tag(tag)}",
+    expected = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": f"refs/tags/{build_tag(tag, 'apple')}",
                 "sourceCommit": source, "workflowCommit": source, "runId": pointer["runId"],
                 "attempt": pointer["attempt"], "inputs": APPLE_INPUTS}
     require(canonical(receipt) == canonical(expected), "original typed Apple dispatch inputs differ")
@@ -1097,7 +1204,7 @@ def inspect_apple(directory, pointer, tag, source, version, build, tools, helper
 def validate_android_evidence(lines, pointer, tag, source, version, build):
     engine = expected_engine(tag)
     expected = [
-        ("release tag", build_tag(tag)), ("release tag commit", source), ("source commit", source),
+        ("release tag", build_tag(tag, "android")), ("release tag commit", source), ("source commit", source),
         ("native engine source commit", engine), ("native engine Cargo features", "jni,server,resource-host"),
         ("workflow run", f"https://github.com/{REPO}/actions/runs/{pointer['runId']}"),
         ("workflow run attempt", str(pointer["attempt"])),
@@ -1167,15 +1274,27 @@ def build_manifest(args, pointers, stable, helper, work, candidate_only=False):
         check_tag(args.tag, source)
     else:
         require(args.tag in PROTECTED_RELEASES, "candidate-only verification requires an exact protected release tag")
-    if build_tag(args.tag) != args.tag:
-        check_tag(build_tag(args.tag), source)
+    check_build_tags(args.tag, source)
     apple_names, apple_matrix, android_names = file_matrix(args.tag, version)
-    apple_dir, apple_run = authenticate_build("apple", pointers["apple"], args.tag, source, apple_matrix, work)
-    android_dir, android_run = authenticate_build("android", pointers["android"], args.tag, source,
+    sources = {lane: source for lane in LANES}
+    if args.tag == NATIVE_058_BETA2_TAG:
+        sources = {lane: row["sourceCommit"] for lane, row in BUILD_306.items()}
+        for lane, original in BUILD_306.items():
+            require(pointers[lane] == {key: original[key] for key in ("runId", "attempt", "artifactId")},
+                    f"wrong original Build 306 {lane} pointer")
+    apple_dir, apple_run = authenticate_build("apple", pointers["apple"], args.tag, sources["apple"], apple_matrix, work)
+    android_dir, android_run = authenticate_build("android", pointers["android"], args.tag, sources["android"],
                                                 android_names | {"SHA256SUMS-android.txt", "SIGNING_PROVENANCE.txt"}, work)
-    apple, apple_evidence = inspect_apple(apple_dir, pointers["apple"], args.tag, source, version, build, tools,
-                                         helper, aether=apple_run.get("protectedAetherGate"))
-    android, android_evidence = inspect_android(android_dir, pointers["android"], args.tag, source, version,
+    apple_tools = tools
+    if args.tag == NATIVE_058_BETA2_TAG:
+        for lane, run in (("apple", apple_run), ("android", android_run)):
+            original = BUILD_306[lane]
+            run.update(sourceTree=original["sourceTree"], tagObjectSha=original["tagObjectSha"],
+                       sourceFileSha256=source_tools(args.repo_root, sources[lane], args.tag, checkout=False))
+        apple_tools = apple_run["sourceFileSha256"]
+    apple, apple_evidence = inspect_apple(apple_dir, pointers["apple"], args.tag, sources["apple"], version, build,
+                                         apple_tools, helper, aether=apple_run.get("protectedAetherGate"))
+    android, android_evidence = inspect_android(android_dir, pointers["android"], args.tag, sources["android"], version,
                                                build, args.repo_root, args.bundletool)
     if args.tag in PROTECTED_RELEASES:
         proof = apple_run["protectedNativeGate"]
@@ -1184,7 +1303,7 @@ def build_manifest(args, pointers, stable, helper, work, candidate_only=False):
         mac_archives = [item["sha256"] for item in native_inputs if item.get("kind") == "engine" and item.get("slice") == "macos-arm64"]
         require(headers == {proof["sdkHeaderSha256"]} == {proof["fullLiveAbi"]["headerSha256"]} and
                 mac_archives == [proof["sdkArchiveSha256"]] and
-                proof["coordinatorSha256"] == tools["scripts/run-protected-account-backup-abi.py"],
+                proof["coordinatorSha256"] == apple_tools["scripts/run-protected-account-backup-abi.py"],
                 "full live ABI or packaged-SDK proof does not bind the original Apple app inputs")
     records = sorted(apple + android, key=lambda pair: pair[1]["name"])
     manifest = {"schemaVersion": 1, "distribution": "hosted-direct-beta", "repository": REPO,
@@ -1284,7 +1403,7 @@ def main():
             manifest, _ = build_manifest(args, original_pointers(args), stable, helper, Path(temporary), candidate_only=True)
         require(stable_snapshot(args.tag, helper) == stable, "stable Latest/main/feeds/route snapshot changed")
         require_uncreated_protected_tag(args.tag)
-        check_tag(build_tag(args.tag), args.source_commit)
+        check_build_tags(args.tag, args.source_commit)
         with args.output.open("xb") as receipt:
             receipt.write(canonical(candidate_receipt(manifest)))
         print(f"Verified both original {args.tag} candidate builds; no release writes. Receipt SHA-256: {digest(args.output)}")
@@ -1341,6 +1460,7 @@ def main():
         sums = "".join(f"{item['sha256']}  {item['name']}\n" for _, item in records).encode()
         require(stable_snapshot(args.tag, helper) == stable, "stable Latest/main/feeds/route snapshot changed")
         check_tag(args.tag, args.source_commit)
+        check_build_tags(args.tag, args.source_commit)
         current_release = api(f"releases/{args.release_id}")
         release_identity(current_release, args.release_id, args.tag, args.command != "verify-published", args.source_commit)
         if args.command == "prepare":
@@ -1373,6 +1493,7 @@ def main():
                 require(destination.stat().st_size == size and digest(destination) == expected_sha, "draft bytes differ")
         require(stable_snapshot(args.tag, helper) == stable, "stable routes changed during downloads")
         check_tag(args.tag, args.source_commit)
+        check_build_tags(args.tag, args.source_commit)
         final_release = api(f"releases/{args.release_id}")
         release_identity(final_release, args.release_id, args.tag, args.command != "verify-published", args.source_commit)
         require(provenance_binding(final_release["body"]) == expected_provenance, "release provenance binding changed")

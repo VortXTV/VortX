@@ -788,6 +788,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
     tag = "v0.5.8-beta.1"
     dispatch_step = "Verify protected Beta 1 artifact-only dispatch"
     candidate = "v0.5.8-beta.1-candidate.3"
+    apple_candidate = candidate
     alternates = ()
     unreviewed = "v0.5.8-beta.1-candidate.4"
     aether_graph = MODULE.BETA058_AETHER_PACKAGES
@@ -856,12 +857,16 @@ class NativeBeta058Contract(NativeBeta12Contract):
         self.assertEqual(MODULE.source_versions(project, gradle, self.version, self.tag), self.build)
         self.assertEqual(len(MODULE.NATIVE_TAG_TARGETS[self.tag]), 6)
 
+    def rejected_apple_refs(self):
+        return ({self.tag, *self.prior, self.candidate, self.unreviewed, NativeBeta15Contract.candidate}
+                - {self.apple_candidate})
+
     def test_dispatch_and_android_evidence_bind_only_the_exact_candidate(self):
-        receipt = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": "refs/tags/" + self.candidate,
+        receipt = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": "refs/tags/" + self.apple_candidate,
                    "sourceCommit": self.source, "workflowCommit": self.source, "runId": 5, "attempt": 1,
                    "inputs": MODULE.APPLE_INPUTS}
         MODULE.validate_dispatch(receipt, self.pointer, self.tag, self.source)
-        for ref in (self.tag, *self.prior, self.unreviewed, NativeBeta15Contract.candidate):
+        for ref in self.rejected_apple_refs():
             with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "original typed Apple dispatch inputs"):
                 MODULE.validate_dispatch({**receipt, "ref": "refs/tags/" + ref}, self.pointer, self.tag, self.source)
         evidence = [f"{name}: {value}" for name, value in (
@@ -1001,21 +1006,21 @@ class NativeBeta058Contract(NativeBeta12Contract):
         for previous in self.prior:
             self.assertFalse(admitted(android, "refs/tags/" + previous, self.candidate))
 
-    def test_earlier_candidates_cannot_supply_either_original_build(self):
-        # An earlier APK or Apple receipt fails identity checks even when its version is identical.
+    def test_reject_other_candidates_for_each_platform_even_with_the_same_version(self):
         for ref, source in self.prior.items():
             with self.subTest(ref=ref):
                 self.assert_previous_build_rejected(ref, source)
 
     def assert_previous_build_rejected(self, previous, previous_source):
         self.assertEqual(MODULE.build_tag(self.tag), self.candidate)
-        receipt = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": "refs/tags/" + self.candidate,
+        receipt = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": "refs/tags/" + self.apple_candidate,
                    "sourceCommit": self.source, "workflowCommit": self.source, "runId": 5, "attempt": 1,
                    "inputs": MODULE.APPLE_INPUTS}
         MODULE.validate_dispatch(receipt, self.pointer, self.tag, self.source)
-        for changed in ({"ref": "refs/tags/" + previous},
+        wrong_ref = self.candidate if previous == self.apple_candidate else previous
+        for changed in ({"ref": "refs/tags/" + wrong_ref},
                         {"sourceCommit": previous_source, "workflowCommit": previous_source},
-                        {"ref": "refs/tags/" + previous, "sourceCommit": previous_source,
+                        {"ref": "refs/tags/" + wrong_ref, "sourceCommit": previous_source,
                          "workflowCommit": previous_source}):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "original typed Apple dispatch inputs"):
                 MODULE.validate_dispatch({**receipt, **changed}, self.pointer, self.tag, self.source)
@@ -1032,9 +1037,9 @@ class NativeBeta058Contract(NativeBeta12Contract):
             with self.subTest(label=label), \
                     self.assertRaisesRegex(ValueError, f"original Android evidence identity differs: {label}"):
                 MODULE.validate_android_evidence(changed, self.pointer, self.tag, self.source, self.version, self.build)
-        # An Aether receipt cut at an earlier candidate does not satisfy the final tag either.
+        # Aether must come from the original Apple candidate.
         contents, natives = self.aether_contents(self.aether_graph, {"libtruehd": "absent"}, self.tag)
-        stale = {**json.loads(contents["aether-resolved.json"]), "ref": "refs/tags/" + previous}
+        stale = {**json.loads(contents["aether-resolved.json"]), "ref": "refs/tags/" + wrong_ref}
         with tempfile.TemporaryDirectory() as temporary:
             for key, raw in natives.items():
                 (Path(temporary) / f"native-{key}.json").write_bytes(raw)
@@ -1219,7 +1224,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
 
     def aether_contents(self, packages, trait_gated, tag):
         identity = {"schemaVersion": 1, "sourceCommit": self.source, "workflowCommit": self.source,
-                    "ref": "refs/tags/" + MODULE.build_tag(tag), "runId": 5, "attempt": 1}
+                    "ref": "refs/tags/" + MODULE.build_tag(tag, "apple"), "runId": 5, "attempt": 1}
         resolution = {**identity, "packageResolvedSha256": "1" * 64, "packages": packages}
         if trait_gated is not None:
             resolution["traitGatedPackages"] = trait_gated
@@ -1313,7 +1318,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 ("an extra package", {**graph, "unrelated": graph["smbclient"]}, absent)):
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, "resolution source or pins"):
                 self.check_aether(packages, trait_gated)
-        for other in (*self.prior, self.unreviewed):
+        for other in self.rejected_apple_refs():
             wrong_ref, natives = self.aether_contents(graph, absent, self.tag)
             wrong_ref["aether-resolved.json"] = MODULE.canonical(
                 {**json.loads(wrong_ref["aether-resolved.json"]), "ref": "refs/tags/" + other})
@@ -1339,11 +1344,12 @@ class NativeBeta058Contract(NativeBeta12Contract):
 
 
 class NativeBeta058Beta2Contract(NativeBeta058Contract):
-    """Only candidate 6 can supply Build 306. Reject earlier receipts and local Build 305."""
+    """Build 306 uses the original Apple job on candidate 4 and Android job on candidate 6."""
 
     tag = "v0.5.8-beta.2"
     dispatch_step = "Verify protected Beta 2 artifact-only dispatch"
     candidate = "v0.5.8-beta.2-candidate.6"
+    apple_candidate = "v0.5.8-beta.2-candidate.4"
     alternates = ("v0.5.8-beta.2-candidate.2", "v0.5.8-beta.2-candidate.3",
                   "v0.5.8-beta.2-candidate.4", "v0.5.8-beta.2-candidate.5")
     unreviewed = "v0.5.8-beta.2-candidate.7"
@@ -1507,6 +1513,135 @@ python3 -c 'import os; print(*(os.environ.get(k, "absent") for k in ("VORTX_JNI_
             self.assertNotIn(other.dispatch_step, required)
             self.assertNotEqual(MODULE.build_tag(current.tag), other.candidate)
             self.assertNotEqual(MODULE.candidate_receipt({"tag": current.tag})["mode"], other.preflight_mode)
+
+
+class Build306Originals(unittest.TestCase):
+    tag = "v0.5.8-beta.2"
+
+    def test_only_the_two_original_builds_can_be_paired(self):
+        for lane, (suffix, commit, run, job) in {
+                "apple": ("4", "5c9ea91bef90d1d081b694aa777f54bc7543a5c1", 49422154529, 152125103275),
+                "android": ("6", "1acd7d7ce35ffd63c5df44ba41a426c154330db9", 49486567629, 152342632511)}.items():
+            expected = MODULE.BUILD_306[lane]
+            self.assertEqual(MODULE.build_tag(self.tag, lane), self.tag + "-candidate." + suffix)
+            self.assertEqual((expected["sourceCommit"], expected["runId"], expected["attempt"], expected["jobId"]),
+                             (commit, run, 1, job))
+            record = {key: value for key, value in expected.items() if key not in ("tagObjectSha", "sourceTree")}
+            MODULE.check_306_original(lane, record)
+            self.assertGreater(record["artifactId"], 0)
+            self.assertGreater(record["artifactSize"], 0)
+            self.assertRegex(record["artifactSha256"], r"^[0-9a-f]{64}$")
+            for key, value in record.items():
+                changed = value + 1 if isinstance(value, int) else "0" * len(value)
+                with self.subTest(lane=lane, key=key), self.assertRaisesRegex(ValueError, "original Build 306"):
+                    MODULE.check_306_original(lane, {**record, key: changed})
+
+    def test_manifest_records_the_two_actual_build_sources_and_the_separate_verification_commit(self):
+        rows = MODULE.BUILD_306
+        final = "c" * 40
+        args = MODULE.argparse.Namespace(tag=self.tag, source_commit=final, release_id=9, repo_root=ROOT, bundletool=None)
+        pointers = {lane: {k: row[k] for k in ("runId", "attempt", "artifactId")} for lane, row in rows.items()}
+        def original(lane, pointer, tag, source, names, work):
+            self.assertEqual((source, pointer), (rows[lane]["sourceCommit"], pointers[lane]))
+            proof = {"sdkHeaderSha256": "h", "sdkArchiveSha256": "l", "fullLiveAbi": {"headerSha256": "h"},
+                     "coordinatorSha256": source}
+            return Path(lane), {**pointer, "sourceCommit": source, "protectedNativeGate": proof}
+        def tools(root, source, tag, checkout):
+            self.assertFalse(checkout)
+            return {"scripts/run-protected-account-backup-abi.py": source}
+        inputs = {"inputs": [{"kind": "header", "sha256": "h"},
+                             {"kind": "engine", "sha256": "l", "slice": "macos-arm64"}]}
+        with mock.patch.object(MODULE, "source_contract", return_value=("306", {"final": final})), \
+                mock.patch.object(MODULE, "check_tag"), mock.patch.object(MODULE, "check_build_tags"), \
+                mock.patch.object(MODULE, "source_tools", side_effect=tools), \
+                mock.patch.object(MODULE, "authenticate_build", side_effect=original) as auth, \
+                mock.patch.object(MODULE, "read_json", return_value=inputs), \
+                mock.patch.object(MODULE, "inspect_apple", return_value=([], {})) as apple, \
+                mock.patch.object(MODULE, "inspect_android", return_value=([], {})) as android:
+            result, _ = MODULE.build_manifest(args, pointers, {}, None, ROOT)
+            self.assertEqual((result["sourceCommit"], result["sourceFileSha256"]), (final, {"final": final}))
+            for lane, inspection in (("apple", apple), ("android", android)):
+                build = result["builds"][lane]
+                self.assertEqual(inspection.call_args.args[3], rows[lane]["sourceCommit"])
+                for key in ("sourceCommit", "sourceTree", "tagObjectSha"):
+                    self.assertEqual(build[key], rows[lane][key])
+                self.assertEqual(build["sourceFileSha256"], tools(ROOT, rows[lane]["sourceCommit"], self.tag, False))
+            self.assertEqual(apple.call_args.args[6], result["builds"]["apple"]["sourceFileSha256"])
+            auth.reset_mock()
+            for lane in rows:
+                for key in pointers[lane]:
+                    wrong = copy.deepcopy(pointers)
+                    wrong[lane][key] += 1
+                    with self.subTest(lane=lane, key=key), self.assertRaisesRegex(ValueError, "original Build 306"):
+                        MODULE.build_manifest(args, wrong, {}, None, ROOT, candidate_only=True)
+            auth.assert_not_called()
+
+    def test_both_annotated_objects_and_their_exact_commit_targets_are_mandatory(self):
+        responses = {}
+        for original in MODULE.BUILD_306.values():
+            tag, obj = original["headBranch"], original["tagObjectSha"]
+            responses["git/ref/tags/" + tag] = {"ref": "refs/tags/" + tag, "object": {"type": "tag", "sha": obj}}
+            responses["git/tags/" + obj] = {"sha": obj, "tag": tag,
+                                            "object": {"type": "commit", "sha": original["sourceCommit"]}}
+        with mock.patch.object(MODULE, "api", side_effect=responses.__getitem__):
+            MODULE.check_build_tags(self.tag, "b" * 40)
+            for endpoint, row in responses.items():
+                for field in ("sha", "type"):
+                    with self.subTest(endpoint=endpoint, field=field), mock.patch.dict(row["object"], {field: "bad"}), \
+                            self.assertRaisesRegex(ValueError, "Build 306"):
+                        MODULE.check_build_tags(self.tag, "b" * 40)
+
+    def test_unrelated_tree_entry_or_new_mode_is_never_a_verification_only_change(self):
+        def entry(name, oid=b"1", mode=b"100644"):
+            return mode + b" blob " + oid * 40 + b"\t" + name + b"\0"
+        def tree(oid=b"1"):
+            return b"".join(entry(path, oid) for path in sorted(MODULE.BUILD_306_CI)) + product
+        product = entry(b"app/Player.swift")
+        good = tree()
+        with mock.patch.object(MODULE, "BUILD_306_PRODUCT", hashlib.sha256(product).hexdigest()):
+            self.assertEqual(set(MODULE.check_306_tree(good)), MODULE.BUILD_306_CI)
+            helper = MODULE.BUILD_306_COMPOSE + b"\0"
+            self.assertEqual(MODULE.check_306_tree(good + helper, compose=True), MODULE.check_306_tree(good))
+            for other in (b"", helper * 2, helper.replace(b"100644", b"100755"),
+                          helper.replace(b"6696", b"7696"), helper.replace(b"prepare", b"rename")):
+                with self.subTest(helper=other[:24]), self.assertRaisesRegex(ValueError, "Build 306"):
+                    MODULE.check_306_tree(good + other, compose=True)
+            with self.assertRaisesRegex(ValueError, "Build 306"):
+                MODULE.check_306_tree(good + helper)
+            for bad in (good.replace(product, entry(b"app/Player.swift", b"2")),
+                        good + entry(b"android/new.kt"), good.replace(product, b""),
+                        good.replace(b"100644", b"100755", 1), good.replace(b"100644", b"120000", 1),
+                        good.replace(b".github/", b"rogue/", 1)):
+                with self.subTest(change=bad[:40]), self.assertRaisesRegex(ValueError, "Build 306"):
+                    MODULE.check_306_tree(bad)
+
+    def test_release_must_be_directly_on_android_with_only_the_verifier_and_tests_changed(self):
+        apple, android = (MODULE.BUILD_306[name] for name in ("apple", "android"))
+        final = "c" * 40
+        revisions = {android["sourceCommit"] + "^1": MODULE.BUILD_306_INTERMEDIATE,
+                     MODULE.BUILD_306_INTERMEDIATE + "^1": apple["sourceCommit"],
+                     final + "^1": android["sourceCommit"],
+                     **{row["sourceCommit"] + "^{tree}": row["sourceTree"] for row in (apple, android)}}
+        first = {path: b"1" for path in MODULE.BUILD_306_CI}
+        second = {path: b"2" for path in first}
+        last = {**second, b"scripts/verify-ci-direct-beta.py": b"3", b"scripts/tests/test_ci_direct_beta.py": b"3"}
+        trees = {apple["sourceCommit"]: first, android["sourceCommit"]: second, final: last}
+        def git(args, **kw):
+            self.assertEqual(args[:3], ["git", "-C", str(ROOT)])
+            return revisions[args[-1]] if args[3] == "rev-parse" else args[-1]
+        with mock.patch.object(subprocess, "check_output", side_effect=git), \
+                mock.patch.object(MODULE, "check_306_tree", side_effect=lambda ref, *, compose: trees[ref]):
+            MODULE.check_306_sources(ROOT, final)
+            for ref in revisions:
+                with self.subTest(ref=ref), mock.patch.dict(revisions, {ref: "0" * 40}), \
+                        self.assertRaisesRegex(ValueError, "Build 306"):
+                    MODULE.check_306_sources(ROOT, final)
+            for tree, key, value in ((second, b".github/workflows/android-release.yml", b"1"),
+                                     (last, b".github/workflows/android-release.yml", b"4"),
+                                     (last, b"scripts/verify-ci-direct-beta.py", b"2")):
+                with self.subTest(key=key), mock.patch.dict(tree, {key: value}), \
+                        self.assertRaisesRegex(ValueError, "Build 306"):
+                    MODULE.check_306_sources(ROOT, final)
 
 
 if __name__ == "__main__":
