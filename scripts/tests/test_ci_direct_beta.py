@@ -939,7 +939,8 @@ class NativeBeta058Contract(NativeBeta12Contract):
         self.assertEqual(binding.count(f"{ref}:{candidate}"), 1)
         self.assertEqual(step("android-release.yml", MODULE.BETA13_ANDROID_BACKUP_CAS).count(ref), 1)
         # The if-list, extended, JNI and TV suite conditions, plus the new host capabilities on Beta 2.
-        capabilities = candidate in ("v0.5.8-beta.2-candidate.3", "v0.5.8-beta.2-candidate.4")
+        capabilities = candidate in ("v0.5.8-beta.2-candidate.3", "v0.5.8-beta.2-candidate.4",
+                                     "v0.5.8-beta.2-candidate.5")
         self.assertEqual(step("android-release.yml", MODULE.BETA14_ANDROID_REGRESSIONS).count(ref),
                          5 if capabilities else 4)
         self.assertEqual(MODULE.BETA058_ANDROID_SUITES,
@@ -1338,17 +1339,29 @@ class NativeBeta058Contract(NativeBeta12Contract):
 
 
 class NativeBeta058Beta2Contract(NativeBeta058Contract):
-    """Only candidate 4 can supply Build 306. Reject earlier receipts and local Build 305."""
+    """Only candidate 5 can supply Build 306. Reject earlier receipts and local Build 305."""
 
     tag = "v0.5.8-beta.2"
     dispatch_step = "Verify protected Beta 2 artifact-only dispatch"
-    candidate = "v0.5.8-beta.2-candidate.4"
-    alternates = ("v0.5.8-beta.2-candidate.2", "v0.5.8-beta.2-candidate.3")
-    unreviewed = "v0.5.8-beta.2-candidate.5"
+    candidate = "v0.5.8-beta.2-candidate.5"
+    alternates = ("v0.5.8-beta.2-candidate.2", "v0.5.8-beta.2-candidate.3", "v0.5.8-beta.2-candidate.4")
+    unreviewed = "v0.5.8-beta.2-candidate.6"
 
     @property
     def aether_graph(self):
         return MODULE.BETA058_2_AETHER_PACKAGES
+
+    def test_android_release_builds_both_editions_with_one_compiler_at_a_time(self):
+        # Full and Play both compile the TV UI. Parallel release compilers exhausted the runner heap.
+        for filename, step in (("android-release.yml", "Build release APKs and Play bundle"),
+                               ("release-packaging-validation.yml", "Build Full+Play release packages with the ephemeral identity")):
+            with self.subTest(workflow=filename):
+                workflow = (ROOT / ".github/workflows" / filename).read_text()
+                block = workflow.split("      - name: " + step + "\n", 1)[1].split("\n      - name:", 1)[0]
+                command = block.split("        run: ./gradlew ", 1)[1].splitlines()[0].split()
+                self.assertEqual(command, [":app:assembleFullRelease", ":app:assemblePlayRelease", ":app:bundlePlayRelease",
+                                           "--no-daemon", "--max-workers=1", "--no-parallel",
+                                           "-Pkotlin.compiler.execution.strategy=in-process", "--stacktrace"])
 
     def test_beta_2_rejects_beta_1_pins(self):
         absent = {"libtruehd": "absent"}
@@ -1361,15 +1374,16 @@ class NativeBeta058Beta2Contract(NativeBeta058Contract):
              NativeBeta058Contract.candidate: NativeBeta058Contract.frozen_source,
              "v0.5.8-beta.2-candidate.1": "44375796520459fee7cdf55e4715fa81d0177f0a",
              "v0.5.8-beta.2-candidate.2": "808fb9722360c5cbb9afd08b5a0a89b4e3be53c8",
-             "v0.5.8-beta.2-candidate.3": "c249b71e3f96576c4b6551bd671bee24ae3ae55b"}
+             "v0.5.8-beta.2-candidate.3": "c249b71e3f96576c4b6551bd671bee24ae3ae55b",
+             "v0.5.8-beta.2-candidate.4": "5c9ea91bef90d1d081b694aa777f54bc7543a5c1"}
     frozen_source = None
     build = "306"
     engine = "e398eb352b9396ae02e86557a9edd191d51065e9"
     jni_totals = (119, 64)
     preflight_mode = "beta058-2-candidate-preflight"
-    rejected_candidates = ("1", "2", "3", "5", "9")
+    rejected_candidates = ("1", "2", "3", "4", "6", "9")
 
-    def test_protected_regressions_require_both_engine_capabilities_after_digest_on_candidates_3_and_4(self):
+    def test_protected_regressions_require_both_engine_capabilities_after_digest_from_candidate_3(self):
         workflow = (ROOT / ".github/workflows/android-release.yml").read_text()
         step = workflow.split("      - name: " + MODULE.BETA14_ANDROID_REGRESSIONS + "\n", 1)[1].split("\n      - name:", 1)[0]
         setup = step[step.index("          suites=("):step.index("          ./gradlew ")]
@@ -1384,7 +1398,8 @@ python3 -c 'import os; print(*(os.environ.get(k, "absent") for k in ("VORTX_JNI_
             library.write_bytes(b"host digest fixture")
             env = {"PATH": os.environ["PATH"], "VORTX_JNI_LIBRARY": str(library),
                    "VORTX_JNI_EXPECTED_SHA256": hashlib.sha256(library.read_bytes()).hexdigest()}
-            for ref, expected in ((self.candidate, "1 1 1"), ("v0.5.8-beta.2-candidate.3", "1 1 1"),
+            for ref, expected in ((self.candidate, "1 1 1"), ("v0.5.8-beta.2-candidate.4", "1 1 1"),
+                                  ("v0.5.8-beta.2-candidate.3", "1 1 1"),
                                   ("v0.5.8-beta.2-candidate.2", "1 absent absent"),
                                   ("v0.5.8-beta.2-candidate.1", "1 absent absent"),
                                   (NativeBeta058Contract.candidate, "1 absent absent")):
@@ -1393,7 +1408,7 @@ python3 -c 'import os; print(*(os.environ.get(k, "absent") for k in ("VORTX_JNI_
                     result = subprocess.run(["bash", "-euc", probe], cwd=temp, env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.strip(), expected)
-            for ref in ("v0.5.8-beta.2-candidate.3", self.candidate):
+            for ref in ("v0.5.8-beta.2-candidate.3", "v0.5.8-beta.2-candidate.4", self.candidate):
                 env.update(GITHUB_REF="refs/tags/" + ref, VORTX_JNI_EXPECTED_SHA256="0" * 64)
                 with self.subTest(bad_digest=ref):
                     self.assertNotEqual(subprocess.run(["bash", "-euc", probe], cwd=temp, env=env,
