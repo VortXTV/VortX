@@ -67,6 +67,7 @@ import com.vortx.android.person.CastMember
 import com.vortx.android.person.PersonSeed
 import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.ratings.MdbListRatings
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
@@ -400,6 +401,7 @@ private fun TvDetailContent(
     var focusRestoreRevision by remember(detail.id) { mutableStateOf(0) }
     LaunchedEffect(episodeBrowseAnchor) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
+        if (viewModel.episodeBrowseAnchor.value?.revision != anchor.revision) return@LaunchedEffect
         if (anchor.showSources) {
             if (selectedEpisodeId == anchor.videoId) {
                 initialFocus.viewerActed()
@@ -892,8 +894,27 @@ private fun TvDetailContent(
                 }
             }
             if (detail.type == MediaType.SERIES && detail.videos.isNotEmpty()) {
+                val spoilerSafe = discoverPrefs.spoilerSafe
+                val profileId = ProfileStore.sharedOrNull()?.activeProfile?.collectAsStateWithLifecycle()?.value?.id
+                var revealed by remember(viewModel, profileId, detail.id, spoilerSafe) {
+                    mutableStateOf(emptySet<String>())
+                }
                 TvSeasonEpisodeSection(
                     detail = detail,
+                    spoilerSafe = spoilerSafe,
+                    revealedEpisodeIds = revealed,
+                    onRevealEpisode = { episodeId ->
+                        val previous = viewModel.episodeBrowseAnchor.value?.revision
+                        if (onQueueInteraction()) {
+                            // Cancelling queued playback can ask to refocus the old episode.
+                            // Consume just that request and keep the viewer on this card.
+                            viewModel.episodeBrowseAnchor.value?.takeIf {
+                                !it.showSources && it.revision != previous
+                            }?.let { viewModel.consumeEpisodeBrowseAnchor(it.revision) }
+                            focusRestoreEpisodeId = episodeId
+                            revealed = revealed + episodeId
+                        }
+                    },
                     selectedSeason = selectedSeason,
                     selectedEpisodeId = selectedEpisodeId,
                     focusRestoreEpisodeId = focusRestoreEpisodeId,

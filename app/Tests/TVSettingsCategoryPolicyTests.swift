@@ -47,6 +47,10 @@ private enum TVSettingsCategoryPolicyTests {
                 "related sections stay visible together")
         require(SettingsSearchSection.matchingSections(for: "restore") == [.backup],
                 "backup restore stays searchable")
+        for term in ["top shelf", "  TopShelf  ", "TOP-SHELF", "TV Home Screen"] {
+            require(SettingsSearchSection.matchingSections(for: term) == [.appearance],
+                    "Top Shelf settings are discoverable with \(term)")
+        }
         require(SettingsSearchSection.matchingSections(for: "no-such-setting-84619").isEmpty,
                 "unknown terms produce an empty result")
 

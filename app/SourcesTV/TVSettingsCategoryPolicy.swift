@@ -130,7 +130,7 @@ enum SettingsSearchSection: CaseIterable, Hashable {
                                   "streaming services", "discover & region", "budget & box office", "spoiler",
                                   "blur", "dolby vision", "hdr", "match frame rate", "frame rate", "judder",
                                   "24p", "refresh rate", "text size", "performance",
-                                  "top shelf", "tv home screen", "home screen", "continue watching",
+                                  "top shelf", "topshelf", "top-shelf", "tv home screen", "home screen", "continue watching",
                                   // INS-260722-02: the re-homed Home rows editor ("Customize Home"),
                                   // so search reaches it under Appearance.
                                   "customize home", "home rows", "top picks", "collections", "order", "hide"]

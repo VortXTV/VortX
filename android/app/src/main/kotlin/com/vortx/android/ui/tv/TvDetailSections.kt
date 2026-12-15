@@ -57,6 +57,7 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.person.CastMember
 import com.vortx.android.person.PersonSeed
 import com.vortx.android.ui.screens.PersonScreen
+import com.vortx.android.ui.screens.spoilerVeiled
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -81,6 +82,9 @@ import kotlinx.coroutines.yield
 @Composable
 fun TvSeasonEpisodeSection(
     detail: MetaDetail,
+    spoilerSafe: Boolean,
+    revealedEpisodeIds: Set<String>,
+    onRevealEpisode: (String) -> Unit,
     selectedSeason: Int?,
     selectedEpisodeId: String?,
     focusRestoreEpisodeId: String? = null,
@@ -201,11 +205,13 @@ fun TvSeasonEpisodeSection(
                     row.forEach { episode ->
                         val index = pageStart + page.indexOf(episode)
                         val watched = episode.id in detail.watchedVideoIds
+                        val preview = TvEpisodePreview(episode, spoilerSafe, watched, episode.id in revealedEpisodeIds)
                         TvEpisodeCard(
-                            episode = episode,
+                            episode = preview.visible,
+                            veiled = preview.veiled,
                             watched = watched,
                             isCurrent = episode.id == selectedEpisodeId,
-                            onSelect = { onSelectEpisode(episode.id) },
+                            onSelect = { preview.select(onRevealEpisode, onSelectEpisode) },
                             onToggleWatched = { onToggleWatched(episode, !watched) },
                             onPlayDownloaded = downloadedEpisode(downloads, episode)?.let { record -> { playDownloaded(record) } },
                             focusRequester = episodeFocusRequesters[index],
@@ -312,14 +318,26 @@ private fun TvSeasonPosterTile(
     }
 }
 
+// Remove both fields before the card can request an image or expose a summary to TalkBack.
+internal class TvEpisodePreview(episode: Episode, spoilerSafe: Boolean, watched: Boolean, revealed: Boolean) {
+    val veiled = spoilerVeiled(spoilerSafe, watched, revealed) &&
+        (!episode.thumbnail.isNullOrBlank() || !episode.overview.isNullOrBlank())
+    val visible = if (veiled) episode.copy(thumbnail = null, overview = null) else episode
+
+    fun select(reveal: (String) -> Unit, open: (String) -> Unit) {
+        if (veiled) reveal(visible.id) else open(visible.id)
+    }
+}
+
 /// One episode as a focusable card + its own watched toggle, a horizontal-rail card the couch analogue of the
-/// phone `EpisodeRow`. Selecting the card retargets the ViewModel to this episode; the toggle beneath it is a
+/// phone `EpisodeRow`. Select reveals a hidden card first, then opens it. The toggle beneath it is a
 /// second D-pad target that marks it watched/unwatched. [isCurrent] rings the episode whose sources are shown
 /// in the hero above, so "what Watch/Resume will play" stays legible while browsing the season.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun TvEpisodeCard(
     episode: Episode,
+    veiled: Boolean,
     watched: Boolean,
     isCurrent: Boolean,
     onSelect: () -> Unit,
@@ -365,7 +383,14 @@ private fun TvEpisodeCard(
                         .clip(VortXShapes.card)
                         .background(colors.surface2),
                 ) {
-                    if (!episode.thumbnail.isNullOrBlank()) {
+                    if (veiled) {
+                        Icon(
+                            imageVector = VortXIcons.eyeSlash,
+                            contentDescription = null,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.align(Alignment.Center).size(32.dp),
+                        )
+                    } else if (!episode.thumbnail.isNullOrBlank()) {
                         AsyncImage(
                             model = episode.thumbnail,
                             contentDescription = null,
@@ -418,7 +443,8 @@ private fun TvEpisodeCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(top = 2.dp),
                     )
-                    episode.overview?.takeIf { it.isNotBlank() }?.let {
+                    val summary = if (veiled) "Select to reveal" else episode.overview
+                    summary?.takeIf { it.isNotBlank() }?.let {
                         Text(
                             text = it,
                             style = VortXTheme.type.label.copy(color = colors.textTertiary),
