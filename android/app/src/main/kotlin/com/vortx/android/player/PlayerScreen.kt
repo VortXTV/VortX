@@ -1630,10 +1630,12 @@ fun PlayerScreen(
             consumed && currentPartyOwner() == captured && withCurrentSubtitleOwner {
                 val current = engine.state.value
                 if (current.hasEnded || current.hasError || control.mediaId != partyTitleToken) false else {
-                    val target = control.positionMs.coerceIn(0L,
-                        current.durationMs.takeIf { it > 0L } ?: 86_400_000L)
+                    // A later point in a longer cut is a valid room message. Consume it
+                    // without ending this episode, changing play intent or losing the room.
+                    val adjustment = control.adjustment(current.positionMs, current.durationMs)
+                        ?: return@withCurrentSubtitleOwner true
                     // Still Watching blocks play separately. Leave progress alone until the next attended heartbeat.
-                    if (!stillWatchingPrompt && control.needsSeek(current.positionMs, target)) seekLocalTo(target)
+                    if (!stillWatchingPrompt) adjustment.seekToMs?.let(::seekLocalTo)
                     when (control.action) {
                         "play" -> playbackIntent.userPlay()
                         "pause" -> playbackIntent.userPause()
@@ -3729,6 +3731,7 @@ fun PlayerScreen(
 
         PlayerChrome(
             playable = currentPlayable,
+            scrubOwner = remember(playbackSessionKey, engine) { Any() },
             trackChoices = trackSelectionPhases,
             inheritedAudio = admission.intent ?: admission.preferred,
             queueCount = queueCount,
@@ -3867,7 +3870,20 @@ fun PlayerScreen(
                 showControls()
                 userTogglePlayback()
             },
-            onSeek = { showControls(); userSeekLocalTo(it) },
+            onSeek = { position ->
+                // A release can precede disposal of the old gesture after a switch.
+                withCurrentSubtitleOwner {
+                    if (!playerExitRequested && !sourceSwitchState.isSwitching &&
+                        sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                        sourceSwitchState.sessionKey == playbackSessionKey &&
+                        builtEngine === engine && engineHolder.get() === engine
+                    ) {
+                        showControls()
+                        userSeekLocalTo(position)
+                        true
+                    } else false
+                }
+            },
             onSeekBy = seekByFromChrome,
             onSelectAudio = selectAudio@{ id ->
                 val track = engine.state.value.audioTracks.firstOrNull { it.id == id } ?: return@selectAudio

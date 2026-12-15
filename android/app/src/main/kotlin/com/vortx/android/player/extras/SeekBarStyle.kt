@@ -14,8 +14,10 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -112,6 +114,33 @@ enum class SeekBarStyle(val storageValue: String, val displayName: String, val a
  */
 data class SkipBand(val startSeconds: Double, val endSeconds: Double, val color: Color, val kind: String? = null)
 
+internal class ScrubDrag(
+    private val preview: (Float) -> Unit,
+    private val commit: (Float) -> Unit,
+    private val cancelPreview: () -> Unit,
+) {
+    private var lastFraction: Float? = null
+
+    fun move(x: Float, width: Int) {
+        if (width <= 0 || !x.isFinite()) return cancel()
+        val fraction = (x / width.toFloat()).coerceIn(0f, 1f)
+        lastFraction = fraction
+        preview(fraction)
+    }
+
+    fun end() {
+        val fraction = lastFraction ?: return
+        lastFraction = null
+        commit(fraction)
+    }
+
+    fun cancel() {
+        if (lastFraction == null) return
+        lastFraction = null
+        cancelPreview()
+    }
+}
+
 /**
  * The full player scrubber: a styled track ([SeekBarStyle]) with a YouTube-style buffered-ahead band,
  * chapter ticks, skip bands, and a grabbable knob, owning its own drag gesture. The Android analogue of the
@@ -119,11 +148,12 @@ data class SkipBand(val startSeconds: Double, val endSeconds: Double, val color:
  * geometry the drawing uses is exactly the geometry the finger scrubs (no thumb-radius mismatch).
  *
  * Controlled component: [displayProgress] is what to draw (the caller passes the live position fraction, or
- * the in-flight scrub fraction while dragging). Drag reports come back through [onScrubStart] / [onScrub]
- * (live fraction) / [onScrubEnd] (final fraction), leaving the seek policy with the caller.
+ * the in-flight scrub fraction while dragging). Only a tap or a completed drag commits a seek.
+ * [onScrubCancel] drops the preview without moving this player or any party guests.
  */
 @Composable
-fun StyledScrubber(
+internal fun StyledScrubber(
+    scrubOwner: Any,
     displayProgress: Float,
     bufferedFraction: Float,
     durationSeconds: Double,
@@ -133,7 +163,7 @@ fun StyledScrubber(
     chapterStartsSeconds: List<Double>,
     skipBands: List<SkipBand>,
     enabled: Boolean,
-    onScrubStart: () -> Unit,
+    onScrubCancel: () -> Unit,
     onScrub: (Float) -> Unit,
     onScrubEnd: (Float) -> Unit,
     /// Non-null only for the TV player. A Canvas has semantics but is not inherently remote-focusable,
@@ -157,33 +187,32 @@ fun StyledScrubber(
     val progress = displayProgress.coerceIn(0f, 1f)
     val buffered = bufferedFraction.coerceIn(0f, 1f)
 
+    // Keep duration and callbacks fresh within one playback session. A source change
+    // disposes the old gesture, including if the detector never delivered a cancel.
+    val finish by key(scrubOwner) { rememberUpdatedState(onScrubEnd) }
     val gesture = if (!enabled) {
         Modifier
     } else {
         Modifier
-            .pointerInput(Unit) {
+            .pointerInput(scrubOwner) {
                 detectTapGestures { offset ->
-                    val fraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                    onScrubStart()
-                    onScrub(fraction)
-                    onScrubEnd(fraction)
+                    if (size.width > 0 && offset.x.isFinite()) {
+                        finish((offset.x / size.width.toFloat()).coerceIn(0f, 1f))
+                    }
                 }
             }
-            .pointerInput(Unit) {
-                var lastFraction = progress
-                detectHorizontalDragGestures(
-                    onDragStart = { offset ->
-                        lastFraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        onScrubStart()
-                        onScrub(lastFraction)
-                    },
-                    onHorizontalDrag = { change, _ ->
-                        lastFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        onScrub(lastFraction)
-                    },
-                    onDragEnd = { onScrubEnd(lastFraction) },
-                    onDragCancel = { onScrubEnd(lastFraction) },
-                )
+            .pointerInput(scrubOwner) {
+                val drag = ScrubDrag(onScrub, { finish(it) }, onScrubCancel)
+                try {
+                    detectHorizontalDragGestures(
+                        onDragStart = { drag.move(it.x, size.width) },
+                        onHorizontalDrag = { change, _ -> drag.move(change.position.x, size.width) },
+                        onDragEnd = drag::end,
+                        onDragCancel = drag::cancel,
+                    )
+                } finally {
+                    drag.cancel()
+                }
             }
     }
 

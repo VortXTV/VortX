@@ -172,6 +172,7 @@ internal class ServerSkipAction(val label: Int, val onPick: () -> Unit)
 @Composable
 internal fun PlayerChrome(
     playable: Playable,
+    scrubOwner: Any,
     state: PlayerState,
     torrentStatus: String? = null,
     /// The relative-seek step (ms + whole seconds) for the transport +/- buttons, from the viewer's Skip
@@ -617,6 +618,7 @@ internal fun PlayerChrome(
 
         // Bottom transport: play/pause + scrubber, driven entirely by [state] (engine-agnostic).
         if (controlsVisible) TransportBar(
+            scrubOwner = scrubOwner,
             state = state,
             emberAccent = emberAccent,
             onTogglePause = onTogglePause,
@@ -2959,6 +2961,7 @@ private fun PlayerErrorOverlay(
 /// a mid-drag position update from the engine does not fight the gesture.
 @Composable
 private fun TransportBar(
+    scrubOwner: Any,
     state: PlayerState,
     emberAccent: Color,
     onTogglePause: () -> Unit,
@@ -2984,8 +2987,8 @@ private fun TransportBar(
     tvHeaderFocus: FocusRequester? = null,
     modifier: Modifier = Modifier,
 ) {
-    var scrubbing by remember { mutableStateOf(false) }
-    var scrubValue by remember { mutableStateOf(0f) }
+    var scrubbing by remember(scrubOwner) { mutableStateOf(false) }
+    var scrubValue by remember(scrubOwner) { mutableStateOf(0f) }
     // On TV the scrubber's Left and Right seek, so the time label after it is reached with Down.
     val tvTimeLabelFocus = remember { FocusRequester() }
     val toggleLabel = stringResource(R.string.player_transport_toggle)
@@ -3136,6 +3139,7 @@ private fun TransportBar(
                 modifier = Modifier.width(52.dp),
             )
             StyledScrubber(
+                scrubOwner = scrubOwner,
                 displayProgress = sliderValue,
                 bufferedFraction = if (duration > 0L) {
                     (state.bufferedPositionMs.toFloat() / duration.toFloat())
@@ -3164,16 +3168,14 @@ private fun TransportBar(
                 } else {
                     null
                 },
-                onScrubStart = {
-                    onInteraction()
-                    scrubbing = true
-                },
                 onScrub = {
                     onInteraction()
                     scrubbing = true
                     scrubValue = it
                 },
+                onScrubCancel = { scrubbing = false },
                 onScrubEnd = {
+                    onInteraction()
                     if (duration > 0L) onSeek((it * duration).toLong())
                     scrubbing = false
                 },

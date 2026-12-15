@@ -40,7 +40,14 @@ class PlayerScreenAutoSkipContractTest {
         assertTrue(screen.contains("fun invalidateAutoSkipPending"))
         assertTrue(screen.contains("AutoSkipActionOwner"))
         assertTrue(screen.contains("isCurrentAutoSkipAction(owner, segment)"))
-        assertTrue(screen.contains("onSeek = { showControls(); userSeekLocalTo(it) }"))
+        val scrub = screen.substringAfter("PlayerChrome(").substringAfter("onSeek = {").substringBefore("onSeekBy = seekByFromChrome")
+        val commit = scrub.indexOf("userSeekLocalTo(position)")
+        assertTrue(commit > 0)
+        for (guard in listOf("!playerExitRequested", "!sourceSwitchState.isSwitching",
+            "sourceSwitchState.sessionKey == playbackSessionKey", "sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId)",
+            "engineHolder.get() === engine", "withCurrentSubtitleOwner")) {
+            assertTrue(guard, scrub.indexOf(guard) in 0 until commit)
+        }
         assertTrue(screen.contains("val seekByFromChrome: (Long) -> Unit = { showControls(); userSeekLocalBy(it) }"))
         assertTrue(screen.contains("onSeekBy = seekByFromChrome,"))
         assertTrue("the mouse wheel seeks through the same choke point", screen.contains("onWheelSeekBy = seekByFromChrome,"))
