@@ -300,7 +300,8 @@ class SeriesSourceSticky internal constructor(
         ): Int? {
             if (explicit) return label
             if (continuation) live?.resolution?.let { return it }
-            return if (reanchors(remembered, addon, bingeGroup)) label else remembered?.resolution ?: label
+            if (remembered == null || reanchors(remembered, addon, bingeGroup)) return label
+            return remembered.resolution ?: label
         }
 
         /** Whether an accepted playback names another add-on or release than the [remembered] binge source. */

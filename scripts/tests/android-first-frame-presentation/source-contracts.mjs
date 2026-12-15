@@ -157,7 +157,7 @@ contract('media3-actual-render-event-not-ready', f => {
       'metadataInputs.acceptsPresentation(exoMetadataEventContext(time), playing, tag, period.uid)') &&
     !playbackState.includes('MEDIA3_RENDERED_FIRST_FRAME') &&
     has(f.exoInputs, 'event == playing && event == current && actualTag === load',
-      'event?.period?.periodUid == actualPeriodUID', '!context.period.isAd', 'context.period.windowSequenceNumber >= 0L');
+      'event != null && accepts(event)', 'event.period.periodUid == actualPeriodUID', '!context.period.isAd', 'context.period.windowSequenceNumber >= 0L');
 }, [['exo', '|| !acceptsStartupEvent(eventTime)', ''],
     ['exoInputs', 'event == playing && event == current && actualTag === load', 'true']]);
 

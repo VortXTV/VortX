@@ -115,9 +115,9 @@ internal class CastSessionCoordinator(
         // Late outgoing/foreign callbacks may not retarget a different explicitly chosen successor.
         if (!requested && pending != null) return null
         observe(session, client, route)
-        if (!requested) return null
+        if (pending == null) return null
         grant = null
-        return LoadTicket(requireNotNull(owner), requireNotNull(binding), pending?.caption).also { ticket = it }
+        return LoadTicket(requireNotNull(owner), requireNotNull(binding), pending.caption).also { ticket = it }
     }
     fun begin(request: LoadTicket, id: String, now: Long, content: String): Boolean {
         if (content.isBlank()) return false

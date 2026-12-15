@@ -119,13 +119,13 @@ internal class UsenetProgressiveSession(
                 var remaining = readable
                 while (remaining > 0) {
                     val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                    if (count < 0) throw IOException("Usenet cache truncated")
+                    if (count <= 0) throw IOException("Usenet cache truncated")
                     output.write(buffer, 0, count)
                     remaining -= count
-                    position += count
                 }
                 output.flush()
             }
+            position += readable
         }
     }
 

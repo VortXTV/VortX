@@ -79,7 +79,7 @@ class DetailTorBoxWaitsTest {
         val result = requireNotNull(play.await())
         val failure = result.exceptionOrNull()
         assertTrue(failure is TorBoxWaitShownOnRow)
-        assertEquals(TorBoxUsenetWaitPresentation.STOPPED_MESSAGE, failure?.message)
+        assertEquals(TorBoxUsenetWaitPresentation.STOPPED_MESSAGE, requireNotNull(failure).message)
         assertEquals(TorBoxUsenetWaitBoard.Status.Stopped, board.status(key, owner))
     }
 

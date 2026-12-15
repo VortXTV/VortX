@@ -62,7 +62,7 @@ class NetworkShareSmbClient(private val client: SMBClient = DEFAULT_CLIENT) {
                         ?: throw NetworkShareException(NetworkShareException.Reason.NOT_A_SHARE)
                     share.use { disk ->
                         if (!current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
-                        disk.list(location.path).map { it.fileName to (it.fileAttributes and DIRECTORY != 0L) }
+                        disk.list(location.path).map { it.fileName to ((it.fileAttributes and DIRECTORY) != 0L) }
                     }
                 }
             }

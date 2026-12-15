@@ -152,7 +152,7 @@ class NativeXperienceCatalogSourceTest {
         roster.remove(other)
         val failure = runCatching { NativeHostPreferences.projectProfiles(JSONObject(OHJson.utf8(raw)), JSONObject(), roster) }.exceptionOrNull()
         assertTrue(failure is IllegalArgumentException)
-        assertEquals("Host preference profile is not in native roster", failure?.message)
+        assertEquals("Host preference profile is not in native roster", requireNotNull(failure).message)
     }
     @Test fun rawObservationPreservesOtherProfileAndEqualProgressButNeverSurvivesSameProfileABA() {
         Fixture(local(register(), register())).use { f ->

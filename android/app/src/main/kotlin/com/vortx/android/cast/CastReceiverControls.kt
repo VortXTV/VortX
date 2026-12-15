@@ -58,7 +58,7 @@ internal data class ReceiverMedia(
 internal data class ReceiverFrame(
     val binding: CastSessionCoordinator.Binding, val media: ReceiverMedia, val inventory: ReceiverInventory?,
 ) {
-    fun sameMedia(other: ReceiverFrame?) = other != null && binding === other.binding && media == other.media
+    fun sameMedia(other: ReceiverFrame) = binding === other.binding && media == other.media
 }
 
 /** Main-thread transaction. Only a receiver status can supply an inventory or acknowledge the active set. */
@@ -96,8 +96,8 @@ internal class CastReceiverControls {
         confirmedAt = now
         frame = received
         val change = pending
-        if (!received.sameMedia(old) || received.inventory?.tracks != old?.inventory?.tracks ||
-            received.inventory?.editable != old?.inventory?.editable) {
+        if (old == null || !received.sameMedia(old) || received.inventory?.tracks != old.inventory?.tracks ||
+            received.inventory?.editable != old.inventory?.editable) {
             pending = null
             show(ReceiverNotice.NONE)
         } else if (change != null) {
@@ -107,7 +107,7 @@ internal class CastReceiverControls {
                 change.original -> Unit
                 else -> finish(false)
             }
-        } else if (received.inventory != old?.inventory) {
+        } else if (received.inventory != old.inventory) {
             show(ReceiverNotice.NONE)
         }
     }
@@ -121,9 +121,9 @@ internal class CastReceiverControls {
     fun revalidate(live: ReceiverFrame?, now: Long) {
         expire(now)
         val last = frame ?: return
-        if (!last.sameMedia(live) || live?.inventory?.tracks != last.inventory?.tracks ||
-            live?.inventory?.editable != last.inventory?.editable ||
-            live?.inventory?.active != last.inventory?.active && pending?.desired != live?.inventory?.active) clear()
+        if (live == null || !last.sameMedia(live) || live.inventory?.tracks != last.inventory?.tracks ||
+            live.inventory?.editable != last.inventory?.editable ||
+            live.inventory?.active != last.inventory?.active && pending?.desired != live.inventory?.active) clear()
     }
 
     fun begin(choice: CastReceiverChoice, live: ReceiverFrame?, now: Long): Change? {
@@ -132,7 +132,7 @@ internal class CastReceiverControls {
         val last = frame ?: return null
         val inventory = last.inventory ?: return null
         if (pending != null || !shown.editable || choice.selected || shown.choices.none { it === choice }) return null
-        if (!last.sameMedia(live) || inventory != live?.inventory) {
+        if (live == null || !last.sameMedia(live) || inventory != live.inventory) {
             clear()
             return null
         }

@@ -69,7 +69,7 @@ class PreparedEpisodeSlotTest {
 
     @Test fun speculativeWinnerKeepsMetadataButCannotFallThroughToAProviderOrAnotherChoice() = runTest {
         var owner = 0
-        var staged = 0
+        val staged = mutableListOf<Int>()
         repeat(100) { focus ->
             val preparation = Preparation()
             val direct = preparation.source
@@ -97,11 +97,11 @@ class PreparedEpisodeSlotTest {
             assertEquals(if (focus % 7 == 0) 0 else 1, preparation.fetches)
             assertEquals(allowed, ok)
             assertEquals(if (allowed) 1 else 0, preparation.resolves)
-            if (ok) staged++
+            if (ok) staged += focus
             slot.invalidate()
             assertEquals(1, preparation.closes)
         }
-        assertTrue(staged > 0)
+        assertEquals(listOf(12, 36), staged)
     }
 
     @Test fun instantPlaybackRejectsResolvedPeerBeforeWarmingAndReleasesExactlyOnce() = runTest {

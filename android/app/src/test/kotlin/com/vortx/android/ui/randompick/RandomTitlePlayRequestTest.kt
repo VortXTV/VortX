@@ -133,17 +133,18 @@ class RandomTitlePlayRequestTest {
         assertFalse(consumptionIsBound(source.replace("request.sameIntent(pendingLibraryPlay) &&", "")))
         assertFalse(consumptionIsBound(source.replace("routeGeneration == detailGeneration &&", "")))
         assertFalse(consumptionIsBound(source.replace("pendingLibraryPlay?.consumed != false", "false")))
+        assertFalse(consumptionIsBound(source.replace("?: return@consume false", "")))
         assertFalse(consumptionIsBound(source.replace("val request = libraryPlayRequest", "val request = pendingLibraryPlay")))
     }
 
     private fun consumptionIsBound(source: String): Boolean {
-        val callback = source.substringAfter("onAutoWatchConsumed = {", "")
+        val callback = source.substringAfter("onAutoWatchConsumed = consume@{", "")
             .substringBefore("onAutoWatchCancelled = {")
-        val guard = callback.substringBefore("if (!ownsRoute || request == null || pendingLibraryPlay?.consumed != false)")
+        val guard = callback.substringBefore("if (!ownsRoute || pendingLibraryPlay?.consumed != false)")
         val rejection = callback.substringAfter(
-            "if (!ownsRoute || request == null || pendingLibraryPlay?.consumed != false) {", "",
+            "if (!ownsRoute || pendingLibraryPlay?.consumed != false) {", "",
         ).substringBefore("} else {")
-        return guard.contains("val request = libraryPlayRequest") &&
+        return guard.contains("val request = libraryPlayRequest ?: return@consume false") &&
             guard.contains("request.sameIntent(pendingLibraryPlay) &&") &&
             guard.contains("routeGeneration == detailGeneration &&") &&
             guard.contains("detail?.type == current.type && detail?.id == current.id") &&

@@ -15,7 +15,7 @@ class WatchPartyHostStoreTest {
     private val viewer = SessionAuth().owner()
     private val account = SessionOwnerSnapshot.Account(viewer.accountId, viewer.ownerEpoch)
 
-    private class Disk : WatchPartyHostStore.Disk {
+    private class TestDisk : WatchPartyHostStore.Disk {
         val key = SecretKeySpec(ByteArray(32) { it.toByte() }, "AES")
         var bytes: ByteArray? = null
         var unavailable = false
@@ -31,7 +31,7 @@ class WatchPartyHostStoreTest {
     }
 
     @Test fun sealedRecordIsBoundToTheViewerTitleAndAccountEvenAfterRestart() = runTest {
-        val disk = Disk()
+        val disk = TestDisk()
         fun store() = WatchPartyHostStore(backgroundScope, disk) { SessionValues.epoch + testScheduler.currentTime }
         val original = store()
         original.follow(account)
@@ -61,7 +61,7 @@ class WatchPartyHostStoreTest {
     }
 
     @Test fun latestOnlyAndDelayedClearCannotRetireANewerHost() = runTest {
-        val disk = Disk()
+        val disk = TestDisk()
         val store = WatchPartyHostStore(backgroundScope, disk) { SessionValues.epoch + testScheduler.currentTime }
         val old = store.save(viewer, SessionValues.handle, SessionValues.expiresAt)
         val next = viewer.copy(titleToken = "X".repeat(43))
@@ -77,7 +77,7 @@ class WatchPartyHostStoreTest {
     }
 
     @Test fun signOutAndAccountChangesEraseTheReservationEvenAcrossAnOwnerAba() = runTest {
-        val disk = Disk()
+        val disk = TestDisk()
         val store = WatchPartyHostStore(backgroundScope, disk) { SessionValues.epoch }
         for (change in listOf(SessionOwnerSnapshot.SignedOutLocal(2), account.copy(generation = 3),
             SessionOwnerSnapshot.Account("12345678-1234-1234-1234-123456789ddd", 2))) {
@@ -94,7 +94,7 @@ class WatchPartyHostStoreTest {
     }
 
     @Test fun hardExpiryClearsDiskAndKeystoreFailureNeverFallsBackToPlaintext() = runTest {
-        val disk = Disk()
+        val disk = TestDisk()
         val store = WatchPartyHostStore(backgroundScope, disk) { SessionValues.epoch + testScheduler.currentTime }
         store.save(viewer, SessionValues.handle, SessionValues.epoch + 1000)
         runCurrent(); assertNotNull(disk.bytes)

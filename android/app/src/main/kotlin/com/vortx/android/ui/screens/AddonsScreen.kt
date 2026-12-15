@@ -98,7 +98,7 @@ fun AddonsScreen(
     val accountReadiness by viewModel.accountReadiness.collectAsStateWithLifecycle()
     val canManageAddons = accountReadiness == AddonAccountReadiness.Ready
     val current = viewModel.retains(viewer)
-    val canEdit = canManageAddons && current && viewer?.canEdit == true
+    val canEdit = canManageAddons && viewer?.canEdit == true && current
     val state = if (observed is UiState.Success) {
         management?.takeIf { current && it.viewerToken === viewer?.token }?.let { UiState.Success(it.addons) }
             ?: UiState.Loading
@@ -259,11 +259,12 @@ fun AddonsScreen(
                             // Install by QR: pair a phone once, then paste as many add-on URLs there as you
                             // like and install each here. Handy without a keyboard, offered on every platform
                             // (Apple `AddonsView` "Install by QR").
-                            if (viewer?.token != null) Chip(
+                            val qrToken = viewer?.token
+                            if (qrToken != null) Chip(
                                 label = "Install by QR",
                                 selected = false,
                                 leadingIcon = VortXIcons.qrCode,
-                                onClick = { if (viewModel.retains(viewer)) viewer?.token?.let(onInstallByQr) },
+                                onClick = { if (viewModel.retains(viewer)) onInstallByQr(qrToken) },
                             )
                         }
                         installMessage?.let { (message, failed) ->

@@ -3548,31 +3548,27 @@ fun PlayerScreen(
                     // whole transport bar. The phone host passes isTvPlayer=false, so this is inert there and
                     // Back keeps its "leave the player" meaning.
                     val activeSkip = visibleSkip.takeIf { isTvPlayer }
-                    val skipPillVisible = activeSkip != null &&
-                        activeSkip.start != dismissedSkipStart &&
-                        !autoSkipCountdown.isSuppressed(activeSkip)
-                    val countdownPromptVisible = skipPillVisible && activeSkip?.serverPrompt == false &&
-                        (autoSkipDecision as? AutoSkipCountdownDecision.Prompt)
-                            ?.segment == activeSkip?.let(::AutoSkipSegmentKey)
-                    val activeSkipOwner = activeSkip?.let {
-                        AutoSkipActionOwner(
+                    if (activeSkip != null && activeSkip.start != dismissedSkipStart &&
+                        !autoSkipCountdown.isSuppressed(activeSkip)) {
+                        val countdownPromptVisible = !activeSkip.serverPrompt &&
+                            (autoSkipDecision as? AutoSkipCountdownDecision.Prompt)
+                                ?.segment == AutoSkipSegmentKey(activeSkip)
+                        val activeSkipOwner = AutoSkipActionOwner(
                             mediaId = autoSkipIdentity,
                             sessionKey = playbackSessionKey,
                             engine = engine,
                             epoch = autoSkipCountdown.epoch,
                         )
-                    }
-                    if (skipPillVisible) {
                         when (event.key) {
                             Key.Back, Key.Escape -> {
-                                cancelAutomaticSkip(activeSkip!!, activeSkipOwner!!)
+                                cancelAutomaticSkip(activeSkip, activeSkipOwner)
                                 return@onKeyEvent true
                             }
                             Key.Enter, Key.NumPadEnter, Key.DirectionCenter -> {
                                 if (countdownPromptVisible && skipPillFocusedCancel) {
-                                    cancelAutomaticSkip(activeSkip!!, activeSkipOwner!!)
+                                    cancelAutomaticSkip(activeSkip, activeSkipOwner)
                                 } else {
-                                    manualSkip(activeSkip!!, activeSkipOwner!!)
+                                    manualSkip(activeSkip, activeSkipOwner)
                                 }
                                 return@onKeyEvent true
                             }

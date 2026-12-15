@@ -141,7 +141,7 @@ class ServerSegmentReaderTest {
         assertTrue(requests.all { it.method == "GET" && it.url.host == "server.invalid" &&
             !it.url.toString().contains(secret) && it.header("Authorization")?.contains(secret) == true })
         assertFalse(segments.toString().contains(id))
-        assertFalse(playable.serverSegmentReader(runtime).toString().contains(secret))
+        assertFalse(java.util.Objects.toString(requireNotNull(playable.serverSegmentReader(runtime))).contains(secret))
         playable.playbackLease?.close()
         assertNull(playable.serverSegmentReader(runtime))
     }

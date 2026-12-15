@@ -1095,9 +1095,9 @@ object DownloadManager {
         mutate: (DownloadRecord) -> DownloadRecord,
     ): DownloadRecord? {
         synchronized(lock) {
-            val record = DownloadStore.record(id)
+            val record = DownloadStore.record(id) ?: return null
             if (!ownsTransferLocked(record, generation)) return null
-            if (record != null && (record.remoteURL == PeerDownload.MARKER || generation in peerTransfers) &&
+            if ((record.remoteURL == PeerDownload.MARKER || generation in peerTransfers) &&
                 checkTransferAccessLocked(record, generation) != DownloadTransferAdmission.AUTHORIZED) return null
             return DownloadStore.updateIf(
                 id = id,

@@ -2222,10 +2222,11 @@ fun VortXApp(
                             return@DetailScreen
                         }
                         if (detailVm.isRouteAdmissionCurrent() && (queued == null || randomTitlePlayIsCurrent())) {
-                            val firstQueueAcceptance = queued != null && !pendingQueueAccepted
-                            if (firstQueueAcceptance) {
+                            val firstQueueMount = queued?.takeUnless { pendingQueueAccepted }
+                            val firstQueueAcceptance = firstQueueMount != null
+                            if (firstQueueMount != null) {
                                 pendingQueueAccepted = true
-                                if (playbackQueue?.consumeAfterAccepted(requireNotNull(queued)) != true) {
+                                if (playbackQueue?.consumeAfterAccepted(firstQueueMount) != true) {
                                     pendingQueueAccepted = false
                                     playable.playbackLease?.close()
                                     return@DetailScreen
@@ -2238,7 +2239,7 @@ fun VortXApp(
                             )
                             playingMeta = loadedMeta
                             detailVm.acceptPlayerMount(playable)
-                            if (firstQueueAcceptance) queued?.bindMount(playable)
+                            firstQueueMount?.bindMount(playable)
                             playing = playable
                             autoAdvanceStreak[0] = if (firstQueueAcceptance && pendingQueueAutomatic) autoAdvanceStreak[0] + 1 else 0
                         } else playable.playbackLease?.close()

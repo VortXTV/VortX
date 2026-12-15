@@ -1267,10 +1267,10 @@ internal class DebridResolver(
                 continue
             }
             missing = 0
-            id = item.positiveId("id") ?: throw DebridException.NotReady
+            val readyId = item.positiveId("id") ?: throw DebridException.NotReady
+            id = readyId
             val look = usenetLook(item, wait)
-            val readyId = id
-            if (look.files != null && readyId != null) return readyId to look.files
+            if (look.files != null) return readyId to look.files
             last = look.progress
             if (System.nanoTime() >= deadline) break
         }

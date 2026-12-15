@@ -576,7 +576,7 @@ class DownloadTransferPolicyTest {
         val failure = runCatching { gate.withLock { Unit } }.exceptionOrNull()
 
         assertTrue(failure is IllegalStateException)
-        assertEquals("DownloadStore must hydrate before mutation", failure?.message)
+        assertEquals("DownloadStore must hydrate before mutation", requireNotNull(failure).message)
     }
 
     @Test

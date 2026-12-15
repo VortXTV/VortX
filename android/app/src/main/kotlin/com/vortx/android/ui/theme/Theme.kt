@@ -25,7 +25,7 @@ fun VortXTheme(
     useProfileTheme: Boolean = true,
     content: @Composable () -> Unit,
 ) {
-    @Suppress("UNUSED_VARIABLE") val systemDark = isSystemInDarkTheme() // read, not branched on — see kdoc above
+    isSystemInDarkTheme()
     val accent = if (materialYou) materialYouAccent() else VortXAccents.byId(accentId)
     val local = if (useProfileTheme && !materialYou) rememberProfileTheme() else null
     val colors = local?.palette?.colors ?: vortxColors(accent, oled)

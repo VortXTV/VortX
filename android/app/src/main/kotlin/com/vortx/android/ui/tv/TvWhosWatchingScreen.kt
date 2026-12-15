@@ -130,7 +130,7 @@ internal fun TvProfilePicker(
     privatePicker: Boolean = false,
 ) {
     var refresh by remember { mutableStateOf(0) }
-    @Suppress("UNUSED_VARIABLE") val redraw = refresh
+    val redraw = refresh
     // Keep the visible roster and active marker from one owner-gate snapshot. Separate reads can observe an
     // account/roster replacement between calls and paint a profile grid that never belonged to one state.
     val snapshot = gateway.read()
@@ -362,7 +362,7 @@ internal fun TvProfilePicker(
         }
     }
 
-    LaunchedEffect(restore, refresh, pinTarget) {
+    LaunchedEffect(restore, redraw, pinTarget) {
         if (pinTarget == null) {
             withFrameNanos { }
             restore?.let { runCatching { requester(it).requestFocus() } }

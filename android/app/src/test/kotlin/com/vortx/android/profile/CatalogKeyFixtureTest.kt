@@ -117,11 +117,11 @@ internal class LayoutMemoryPreferences(initial: Map<String, Any?> = emptyMap()) 
     override fun getFloat(key: String, defValue: Float): Float = values[key] as? Float ?: defValue
     override fun getBoolean(key: String, defValue: Boolean): Boolean = values[key] as? Boolean ?: defValue
     override fun contains(key: String): Boolean = values.containsKey(key)
-    override fun edit(): SharedPreferences.Editor = Editor()
+    override fun edit(): SharedPreferences.Editor = FixtureEditor()
     override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) { listeners += listener }
     override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) { listeners -= listener }
 
-    private inner class Editor : SharedPreferences.Editor {
+    private inner class FixtureEditor : SharedPreferences.Editor {
         private val writes = mutableMapOf<String, Any?>()
         private val removals = mutableSetOf<String>()
         private var clear = false

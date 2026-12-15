@@ -365,9 +365,9 @@ class AddonsViewModel(
     /// queued IO and acknowledgment. Disabled add-ons remain in management and installed state;
     /// only the profile's active catalog/source registry excludes them.
     internal fun toggleAddon(addon: InstalledAddon, expected: AddonViewer? = viewer.value) {
-        if (!retains(expected) || _loadingManagement.value || visibilityOperation != null) return
+        if (expected == null || !retains(expected) || _loadingManagement.value || visibilityOperation != null) return
         val snapshot = managementSnapshot ?: return
-        if (snapshot.viewerToken !== expected?.token) return
+        if (snapshot.viewerToken !== expected.token) return
         val generation = managementGeneration
         val operation = Any()
         var reserved = false

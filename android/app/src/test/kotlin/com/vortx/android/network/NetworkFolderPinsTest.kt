@@ -41,7 +41,7 @@ class NetworkFolderPinsTest {
         assertTrue(pins.permits(owner, pin))
         for (forbidden in listOf(share.name, share.url, "private.invalid", share.username, "profile-id", "owner-id"))
             assertFalse(memory.toString().contains(forbidden))
-        assertFalse(pin.toString().contains("Vacation"))
+        assertFalse(java.util.Objects.toString(pin).contains("Vacation"))
         assertTrue(pins.change(owner, share, folder, listed = false, save = false))
         assertFalse(pins.permits(owner, pin))
         assertTrue(pins.visible(owner).isEmpty())

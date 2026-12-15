@@ -34,7 +34,7 @@ class AddonUsenetRoutesTest {
         assertNull(AddonUsenetStore({ error("unavailable") }, { _, _ -> true }).capture("slot"))
         data.clear()
         for (mask in 0..7) {
-            val next = AddonUsenetRoutes(mask and 1 != 0, mask and 2 != 0, mask and 4 != 0)
+            val next = AddonUsenetRoutes((mask and 1) != 0, (mask and 2) != 0, (mask and 4) != 0)
             assertTrue(first.save(requireNotNull(first.capture("slot")), next))
             assertEquals(next, store().capture("slot")?.routes)
             assertTrue(Regex("[01]{3}").matches(data.getValue("slot")))

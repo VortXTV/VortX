@@ -1106,7 +1106,8 @@ fun TvApp(
                             if (currentRoute && detailVm.isRouteAdmissionCurrent()) {
                                 // The original catalog route remains the lease witness after mount.
                                 // Retire only this exact queue entry; a failed acknowledgement may not play.
-                                val firstQueueAcceptance = queuePlayRequest != null && !pendingQueueAccepted
+                                val firstQueueMount = queuePlayRequest?.takeUnless { pendingQueueAccepted }
+                                val firstQueueAcceptance = firstQueueMount != null
                                 val acknowledged = queuePlayRequest == null || pendingQueueAccepted || run {
                                     pendingQueueAccepted = true
                                     if (playbackQueue?.consumeAfterAccepted(queuePlayRequest) == true) true else {
@@ -1130,7 +1131,7 @@ fun TvApp(
                                 )
                                 playingMeta = loadedMeta
                                 detailVm.acceptPlayerMount(resolved)
-                                if (firstQueueAcceptance) queuePlayRequest?.bindMount(resolved)
+                                firstQueueMount?.bindMount(resolved)
                                 playing = resolved
                                 // Keep the consumed Random request and original token live for lease
                                 // admission/retries. Later edits affect future entries, not this stream.
@@ -1148,12 +1149,12 @@ fun TvApp(
                             libraryPlayRequest != null && libraryPlayRequest.sameIntent(pendingLibraryPlay) &&
                                 isLibraryPlayCurrent(libraryPlayRequest)
                         },
-                        onAutoWatchConsumed = {
-                            val request = libraryPlayRequest
-                            val ownsRoute = request != null && request.sameIntent(pendingLibraryPlay) &&
+                        onAutoWatchConsumed = consume@{
+                            val request = libraryPlayRequest ?: return@consume false
+                            val ownsRoute = request.sameIntent(pendingLibraryPlay) &&
                                 routeGeneration == detailGeneration &&
                                 detail?.type == current.type && detail?.id == current.id
-                            if (!ownsRoute || request == null || pendingLibraryPlay?.consumed != false) {
+                            if (!ownsRoute || pendingLibraryPlay?.consumed != false) {
                                 // An old composition must not consume or retire a replacement intent.
                                 false
                             } else {

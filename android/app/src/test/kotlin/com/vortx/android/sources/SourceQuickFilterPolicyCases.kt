@@ -179,15 +179,15 @@ internal fun sourceQuickFilterPolicyCases(): Int {
         check(SourceQuickFilters(search = SourceSearchQuery("4k")).active && !SourceQuickFilters(search = SourceSearchQuery("4k")).pills.active)
     }
     case("search words are built once per snapshot and only once a search is typed") {
-        var reads = 0
+        val reads = java.util.concurrent.atomic.AtomicInteger()
         val input = groups(source("Movie 2160p HDR10 HEVC"), source("Movie 1080p SDR AVC"))
-        val index = SourceQuickFilterIndex(input) { reads++; listOf("4K") }
+        val index = SourceQuickFilterIndex(input) { reads.incrementAndGet(); listOf("4K") }
         index.matchingGroups(SourceQuickFilters(range = SourceRangeFacet.SDR))
         index.matchingGroups(SourceQuickFilters(cache = SourceCacheFacet.UNKNOWN))
-        check(reads == 0)
+        check(reads.get() == 0)
         check(index.matchingGroups(SourceQuickFilters(search = SourceSearchQuery("4k"))).single().streams.size == 2)
         check(index.matchingGroups(SourceQuickFilters(search = SourceSearchQuery("hevc"))).single().streams.size == 1)
-        check(reads == 2)
+        check(reads.get() == 2)
     }
     return count
 }

@@ -1288,7 +1288,9 @@ internal class NativeCatalogRepository(
         if (fresh.isNull("videos") || fresh.optJSONArray("videos")?.length() == 0) return true
         val rows = supplementalEpisodes(shown, fresh)
         return rows.isNotEmpty() && rows.all { row ->
-            (row.id == selected.id) == (row.season == selected.season && row.episode == selected.episode)
+            val sameEpisode = row.season == selected.season && row.episode == selected.episode
+            val sameId = row.id == selected.id
+            sameId == sameEpisode
         }
     }
 

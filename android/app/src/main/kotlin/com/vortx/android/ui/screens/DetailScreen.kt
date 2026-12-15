@@ -2706,7 +2706,7 @@ private fun SourcesSection(
                 val animeOrder = rememberAnimeOrder(anime, pinMenuFor != null)
                 var previewFacts: SourceRowFacts? = null
                 val anchoredAddons = HashSet<String>()
-                filtered.forEach { group ->
+                for (group in filtered) {
                     val instanceId = group.sourceInstanceId
                     val isCollapsed = instanceId in collapsed
                     // One exact configuration can contribute both embedded and resource groups. Anchor

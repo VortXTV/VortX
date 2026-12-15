@@ -103,7 +103,7 @@ class SkipDBSubmissionTest {
                 else SkipHttp.Result(403, """{"error":"test-private"}""")
             }
             assertEquals(listOf(0, 1, 2), sent.sorted())
-            assertEquals(mask and 1 != 0, result.stored)
+            assertEquals((mask and 1) != 0, result.stored)
             assertEquals((0..2).map { if (mask and (1 shl it) != 0) Outcome.SUBMITTED else Outcome.REJECTED },
                 result.receipts.map { it.outcome })
             assertFalse(result.message.contains("private") || result.message.contains("tt1234567"))

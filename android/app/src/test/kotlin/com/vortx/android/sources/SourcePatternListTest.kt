@@ -47,7 +47,7 @@ class SourcePatternListTest {
         assertNotNull(local.preview((1..32).joinToString("\n") { "a".repeat(46) + it }))
         assertNull(SourcePatternList.decode("v2\n" + local.export))
         assertNull(SourcePatternList.decode(local.encoded + "\n"))
-        assertFalse(local.toString().contains("remux"))
+        assertFalse(java.util.Objects.toString(local).contains("remux"))
     }
 
     @Test fun phoneAndTvListsAutomaticPickAndCachedRanksUseTheSameEffectiveTerms() {

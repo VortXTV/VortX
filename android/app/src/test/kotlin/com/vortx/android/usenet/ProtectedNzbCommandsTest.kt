@@ -1199,7 +1199,7 @@ class ProtectedNzbCommandsTest {
         val payload = OHJson.Obj(f.payloads.last())
         assertEquals(setOf("servers", "nzbUrls", "operationId"), payload.keys)
         val id = UUID.fromString(payload.text("operationId")).toString()
-        assertFalse(result.toString().contains(key))
+        assertFalse(java.util.Objects.toString(result).contains(key))
         val lease = requireNotNull(result.lease)
         assertTrue(lease.remove())
         assertEquals(key, f.controls.last().text("key"))

@@ -102,7 +102,7 @@ internal fun TvAddonsScreen(
     val accountReadiness by viewModel.accountReadiness.collectAsStateWithLifecycle()
     val canManageAddons = accountReadiness == AddonAccountReadiness.Ready
     val viewerCurrent = viewModel.retains(viewer)
-    val canEdit = canManageAddons && viewerCurrent && viewer?.canEdit == true
+    val canEdit = canManageAddons && viewer?.canEdit == true && viewerCurrent
     val state = if (observed is UiState.Success) {
         management?.takeIf { viewerCurrent && it.viewerToken === viewer?.token }?.let { UiState.Success(it.addons) }
             ?: UiState.Loading
@@ -184,10 +184,11 @@ internal fun TvAddonsScreen(
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md)) {
-                if (canEdit && viewer?.token != null) {
+                val qrToken = viewer?.token
+                if (canEdit && qrToken != null) {
                     TvAddonAction(
                         label = stringResource(R.string.addon_install_by_qr),
-                        onClick = { if (viewModel.retains(viewer)) viewer?.token?.let(onInstallByQr) },
+                        onClick = { if (viewModel.retains(viewer)) onInstallByQr(qrToken) },
                         modifier = Modifier.width(260.dp),
                     )
                 }

@@ -168,10 +168,11 @@ internal class ReferenceMedia3(private val run: ReferenceRun) {
             requireLive()
             if (length == 0) return 0
             if (remaining == 0L) return C.RESULT_END_OF_INPUT
-            val count = try {
-                checkNotNull(response).body.byteStream().read(buffer, offset, minOf(length, remaining.toInt()))
+            val count: Int
+            try {
+                count = checkNotNull(response).body.byteStream().read(buffer, offset, minOf(length, remaining.toInt()))
             } catch (_: IOException) { throw IOException("Reference read failed") }
-            if (count < 0) throw IOException("Incomplete reference")
+            if (count <= 0) throw IOException("Incomplete reference")
             requireLive()
             remaining -= count
             bytesTransferred(count)

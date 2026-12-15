@@ -121,12 +121,12 @@ internal class ExoMetadataInputs {
     }
     /** Event, playing period and actual tagged item must all identify this exact physical load. */
     fun acceptsPresentation(event: Context?, playing: Context?, actualTag: Any?, actualPeriodUID: Any?): Boolean =
-        accepts(event) && event == playing && event == current && actualTag === load &&
-            actualPeriodUID != null && event?.period?.periodUid == actualPeriodUID
+        event != null && accepts(event) && event == playing && event == current && actualTag === load &&
+            actualPeriodUID != null && event.period.periodUid == actualPeriodUID
     fun snapshot(actualTag: Any?, actualPeriodUID: Any?): Pair<Format?, Format?> {
-        val active = current
+        val active = current ?: return null to null
         if (!accepts(active) || actualTag !== load || actualPeriodUID == null ||
-            active?.period?.periodUid != actualPeriodUID) return null to null
+            active.period.periodUid != actualPeriodUID) return null to null
         return video?.takeIf { it.context == active }?.format to
             audio?.takeIf { it.context == active }?.format
     }

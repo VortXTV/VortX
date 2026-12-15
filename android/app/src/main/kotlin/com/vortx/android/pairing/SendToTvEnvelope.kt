@@ -293,9 +293,9 @@ object SendToTvEnvelope {
 
     /** X25519 public keys must be canonical: the top bit clear and the value below 2^255 - 19. */
     internal fun isCanonicalPublicKey(key: ByteArray): Boolean {
-        if (key.size != PUBLIC_KEY_BYTES || key[31].toInt() and 0x80 != 0) return false
-        if (key[31].toInt() and 0xFF != 0x7F || key[0].toInt() and 0xFF < 0xED) return true
-        return (1..30).any { key[it].toInt() and 0xFF != 0xFF }
+        if (key.size != PUBLIC_KEY_BYTES || (key[31].toInt() and 0x80) != 0) return false
+        if ((key[31].toInt() and 0xFF) != 0x7F || (key[0].toInt() and 0xFF) < 0xED) return true
+        return (1..30).any { (key[it].toInt() and 0xFF) != 0xFF }
     }
 
     private class Derived(val key: ByteArray, val matchCode: String)

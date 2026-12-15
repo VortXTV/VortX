@@ -121,8 +121,8 @@ internal fun ProtectedReferenceControl() {
 private fun secureDisplay(manager: DisplayManager, display: Display?): Boolean = runCatching {
     val flags = Display.FLAG_SECURE or Display.FLAG_SUPPORTS_PROTECTED_BUFFERS
     display != null && display.displayId == Display.DEFAULT_DISPLAY && display.isValid &&
-        display.state == Display.STATE_ON && display.flags and flags == flags &&
-        display.flags and Display.FLAG_PRESENTATION == 0 &&
+        display.state == Display.STATE_ON && (display.flags and flags) == flags &&
+        (display.flags and Display.FLAG_PRESENTATION) == 0 &&
         manager.displays.singleOrNull()?.displayId == display.displayId
 }.getOrDefault(false)
 

@@ -188,14 +188,15 @@ internal class Mp4DolbyVision {
                     require(result == null && size == 32 && data.getShort(at + 8).toInt() == 0x100)
                     val flags = data.getShort(at + 10).toInt() and 65535
                     val declaration = requireNotNull(declaredDolbyVision(flags ushr 9, (flags ushr 3) and 63))
-                    require((type == "dvcC") == (declaration.profile <= 7))
+                    val expectsDvcC = declaration.profile <= 7
+                    require((type == "dvcC") == expectsDvcC)
                     require(when (declaration.profile) {
                         9 -> coding in listOf("avc1", "avc3", "dvav", "dva1")
                         10 -> coding in listOf("av01", "dav1")
                         else -> coding in listOf("hvc1", "hev1", "dvh1", "dvhe")
                     })
-                    require(data.get(at + 12).toInt() and 3 == 0 && (13..31).all { data.get(at + it).toInt() == 0 })
-                    result = declaration.copy(base = flags and 1 != 0, enhancement = flags and 2 != 0, rpu = flags and 4 != 0)
+                    require((data.get(at + 12).toInt() and 3) == 0 && (13..31).all { data.get(at + it).toInt() == 0 })
+                    result = declaration.copy(base = (flags and 1) != 0, enhancement = (flags and 2) != 0, rpu = (flags and 4) != 0)
                 }
             }
             at += size

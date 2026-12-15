@@ -136,9 +136,9 @@ private fun protectedChatWindow(): Boolean {
     val flag = WindowManager.LayoutParams.FLAG_SECURE
     var secured by remember(window) { mutableStateOf(false) }
     DisposableEffect(window) {
-        val already = window.attributes.flags and flag != 0
+        val already = (window.attributes.flags and flag) != 0
         if (!already) window.addFlags(flag)
-        secured = window.attributes.flags and flag != 0
+        secured = (window.attributes.flags and flag) != 0
         onDispose { if (!already) window.clearFlags(flag) }
     }
     return secured

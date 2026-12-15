@@ -218,9 +218,9 @@ class PreparedEpisodePickStoreTest {
         assertEquals("an instant binge never starts a raw torrent", "stickyChanged",
             decide(pick(torrent = true, row = source.copy(isTorrent = true, infoHash = "b".repeat(40)))).reason)
         assertEquals("stickyChanged", decide(pick(row = source.copy(addon = " "))).reason)
-        assertEquals("stale", decide(pick(at = NOW - PreparedEpisodePickPolicy.MAX_AGE_MS - 1L)).reason)
+        assertEquals("stale", decide(pick(at = (NOW - PreparedEpisodePickPolicy.MAX_AGE_MS) - 1L)).reason)
         assertEquals("stale", decide(pick(at = NOW + 10L * 60_000L)).reason)
-        assertTrue(decide(pick(at = NOW - PreparedEpisodePickPolicy.MAX_AGE_MS + 1L)).start)
+        assertTrue(decide(pick(at = (NOW - PreparedEpisodePickPolicy.MAX_AGE_MS) + 1L)).start)
     }
 
     @Test fun `the same row cannot revive a changed or forgotten sticky choice while waiting`() {

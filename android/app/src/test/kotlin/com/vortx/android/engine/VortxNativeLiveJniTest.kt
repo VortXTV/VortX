@@ -205,8 +205,8 @@ class VortxNativeLiveJniTest {
         val checkpoints = VortxEncryptedCheckpointStore(directory) { key }
         val account = SessionOwnerSnapshot.Account("00000000-0000-0000-0000-000000000123", 4)
         var current: SessionOwnerSnapshot.Account? = account
-        var mutations = 0
-        fun coordinator() = NativeAccountCoordinator(bindings(), checkpoints, { noNetwork }, { current == it }, { it() }, {}, { mutations++ })
+        val mutations = java.util.concurrent.atomic.AtomicInteger()
+        fun coordinator() = NativeAccountCoordinator(bindings(), checkpoints, { noNetwork }, { current == it }, { it() }, {}, { mutations.incrementAndGet() })
         val owner = UserProfile(id = "00000000-0000-0000-0000-000000000111", name = "Historical owner", avatar = "star", isOwner = true)
         val doc = JSONObject().put("vortx", JSONObject().put("roster", JSONArray().put(owner.encode()
             .put("auth", "never-copy-secret-profile-auth").put("dataKey", "never-copy-secret-profile-key"))).put("rosterModified", 123.5)
@@ -217,7 +217,7 @@ class VortxNativeLiveJniTest {
             assertTrue(runtime.applyDocument(account, doc) { current == account })
             val first = runtime.session().read().owner
             assertEquals("account.00000000-0000-0000-0000-000000000123", first.scope.accountID)
-            assertEquals(0, mutations)
+            assertEquals(0, mutations.get())
             val retained = runtime.session().read().state.getJSONObject("legacyImportMaterial").toString()
             assertEquals(123.5, JSONObject(retained).getDouble("rosterModifiedSeconds"), 0.0)
             assertFalse(runtime.session().read().state.toString().contains("never-copy-secret"))
@@ -234,7 +234,7 @@ class VortxNativeLiveJniTest {
             assertEquals(guest.id, runtime.session().read().owner.profileID)
             profiles.remove(guest.id)
             assertEquals(owner.id, runtime.session().read().owner.profileID)
-            assertTrue(mutations >= 4)
+            assertTrue(mutations.get() >= 4)
             val exported = runtime.exportDocument(account)!!
             assertEquals("moon", exported.roster.single().avatar)
             assertFalse(exported.nativeSync.has("activeProfileId"))

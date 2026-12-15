@@ -372,7 +372,6 @@ internal fun PlayerChrome(
     val sourcesTitle = stringResource(R.string.player_sources)
     val sourcesDescription = stringResource(R.string.player_sources_action_description)
     val qualityTitle = stringResource(R.string.player_quality)
-    val qualityDescription = stringResource(R.string.player_quality_action_description)
     val switchingSource = stringResource(R.string.player_switching_source)
     val switchFailed = stringResource(R.string.player_source_switch_failed)
     // The player opens above a previously focused detail screen. Explicitly park the TV remote on the
@@ -401,7 +400,6 @@ internal fun PlayerChrome(
         }
     }
     val chaptersTitle = stringResource(R.string.player_chapters)
-    val chaptersDescription = stringResource(R.string.player_chapters_action_description)
     val subtitleSettingsTitle = stringResource(R.string.player_subtitle_settings)
     val subtitleTimingStrings = rememberSubtitleTimingStrings()
     val subtitleSettingsCopy = SubtitleSettingsCopy(

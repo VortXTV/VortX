@@ -99,11 +99,11 @@ internal fun isOrdinaryDash(url: String): Boolean =
 
 /** Media3 has no unambiguous hearing-impaired audio flag. Enhanced dialogue is a different role. */
 internal fun media3TrackDisposition(type: Int, roles: Int, selection: Int) = TrackDisposition(
-    described = type == C.TRACK_TYPE_AUDIO && roles and C.ROLE_FLAG_DESCRIBES_VIDEO != 0,
-    sdh = type == C.TRACK_TYPE_TEXT && roles and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0 &&
+    described = type == C.TRACK_TYPE_AUDIO && (roles and C.ROLE_FLAG_DESCRIBES_VIDEO) != 0,
+    sdh = type == C.TRACK_TYPE_TEXT && (roles and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND) != 0 &&
         roles and (C.ROLE_FLAG_TRANSCRIBES_DIALOG or C.ROLE_FLAG_CAPTION) != 0,
-    commentary = roles and C.ROLE_FLAG_COMMENTARY != 0,
-    containerDefault = selection and C.SELECTION_FLAG_DEFAULT != 0,
+    commentary = (roles and C.ROLE_FLAG_COMMENTARY) != 0,
+    containerDefault = (selection and C.SELECTION_FLAG_DEFAULT) != 0,
 )
 
 /// The Media3/ExoPlayer [PlayerEngine]: the DV/Atmos-preferred engine AND the runtime fallback when

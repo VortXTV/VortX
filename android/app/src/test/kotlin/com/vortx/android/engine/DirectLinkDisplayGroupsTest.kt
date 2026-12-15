@@ -166,7 +166,6 @@ class DirectLinkDisplayGroupsTest {
         val targetAdvance = startLoad.indexOf("sourceRequestFence.begin")
 
         assertTrue(acceptedGuard >= 0)
-        assertTrue(cancel >= 0)
         assertTrue(targetCancel >= 0)
         assertTrue(targetAdvance >= 0)
         assertTrue("Cancellation must be owned by the token-matching lease invalidation", cancel >= 0)

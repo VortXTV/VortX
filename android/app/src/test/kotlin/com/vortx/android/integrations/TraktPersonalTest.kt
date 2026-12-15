@@ -154,7 +154,7 @@ class TraktPersonalTest {
         val catalog = lists.read(200, "[$row]") as TraktPersonal.Lists
         val selected = catalog.entries.single()
         assertEquals("Private example", selected.name)
-        assertFalse(selected.toString().contains("Private example"))
+        assertFalse(java.util.Objects.toString(selected).contains("Private example"))
         assertFalse(catalog.toString().contains("Private example"))
         assertNull(selected.open(0))
         assertNull(selected.open(201))

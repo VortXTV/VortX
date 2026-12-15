@@ -294,7 +294,7 @@ class TorBoxUsenetWaitTest {
     @Test fun disabledRoutesCannotProbeFallbackOrCreateEvenWithACacheHint() = runBlocking {
         for (mask in 0..7) for (cached in listOf(true, false)) {
             fixture.reset()
-            val routes = AddonUsenetRoutes(mask and 1 != 0, mask and 2 != 0, mask and 4 != 0)
+            val routes = AddonUsenetRoutes((mask and 1) != 0, (mask and 2) != 0, (mask and 4) != 0)
             val store = AddonUsenetStore({ routes.encode() }, { _, _ -> false })
             val localAttempts = AtomicInteger()
             val transport = NativeNzbTransport(serverBase = { localAttempts.incrementAndGet(); null })
