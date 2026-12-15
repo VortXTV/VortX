@@ -25,13 +25,30 @@ enum Keychain {
     }
 }
 
+typealias CredentialScope = String
 struct CredentialScopeRegistry {
-    struct Capture: Sendable {
+    struct Capture: Sendable, Equatable {
         let namespace: String
+        var scope: CredentialScope { namespace }
         var generation: UInt64 = 1
     }
     static let shared = Self()
+    func capture() -> Capture { .init(namespace: "fixture") }
     func isCurrent(_ capture: Capture) -> Bool { capture.generation == 1 }
+}
+
+@MainActor final class ProfileStore {
+    static let shared = ProfileStore()
+    var activeID: UUID? = UUID()
+}
+@MainActor final class CoreBridge {
+    static let shared = CoreBridge()
+    var session = UUID()
+}
+struct PlaybackMutationTarget: Equatable, Sendable {
+    let session: UUID
+    @MainActor static func capture(core: CoreBridge) -> Self { .init(session: core.session) }
+    @MainActor func stillOwnsCurrentContext(core: CoreBridge) -> Bool { session == core.session }
 }
 
 enum DebridProbe {
@@ -44,6 +61,7 @@ enum DebridService: String, Sendable { case torBox, realDebrid, allDebrid, premi
 @MainActor final class DebridKeys {
     static let shared = DebridKeys()
     var revision: UInt64 = 7
+    var credentialSnapshot: UInt64 { revision }
 }
 enum DebridPublicURLPolicy {
     static func playbackURL(from raw: String, failure: Error) async throws -> URL {
@@ -55,11 +73,16 @@ enum DebridHTTPSession { static func make() -> FixtureTransport { FixtureTranspo
 
 actor FixtureTransport {
     static let shared = FixtureTransport()
-    enum Mode { case owned, empty, wrongID, wrongHash, missingFlag, partial, contradiction, noFile,
+    enum Mode { case cloud, cloudMoved, cloudQueued, cloudCachedPartial, cloudNoState, cloudZeroID, cloudBadHash,
+                     cloudDuplicateID, cloudRejected, cloudEdited, cloudZeroFile, cloudNoSize, cloudReordered,
+                     cloudSubtitle, cloudArchive, cloudDuplicateRow, cloudOversize, cloudMissingFlag, cloudRemoved, cloudEmpty,
+                     owned, empty, wrongID, wrongHash, missingFlag, partial, contradiction, noFile,
                 duplicateLink, duplicateAlias, hiddenAlias, featureSample, editions, zeroID,
                      badFile, ambiguous, auth, throttle, dropped, invisible, queued, missingHash, duplicate,
                      wrongEpisode, joinedWrongEpisode, mixedEpisode, staleBeforeSelect, staleBeforeLink, mismatchedSelection, wrongTransfer }
     var mode: Mode = .owned
+    private var beforeReturn: (@MainActor @Sendable () -> Void)?
+    func retireOnResponse(_ action: @escaping @MainActor @Sendable () -> Void) { beforeReturn = action }
     var creates = 0
     var links = 0
     var edits: [String] = []
@@ -69,6 +92,7 @@ actor FixtureTransport {
 
     func reset(_ mode: Mode) {
         self.mode = mode
+        beforeReturn = nil
         isCurrent = true
         edits = []
         creates = 0
@@ -150,6 +174,41 @@ actor FixtureTransport {
                     (mode == .wrongEpisode ? "Show.S01E03.mkv" : "Show.S01E02-E03.mkv")
                 item["files"] = [["id": 4, "name": name, "size": 800]]
             }
+            switch mode {
+            case .cloud, .cloudMoved, .cloudQueued, .cloudCachedPartial, .cloudNoState, .cloudZeroID,
+                 .cloudBadHash, .cloudDuplicateID, .cloudRejected, .cloudEdited, .cloudZeroFile, .cloudNoSize,
+                 .cloudReordered, .cloudSubtitle, .cloudArchive, .cloudDuplicateRow, .cloudOversize, .cloudMissingFlag, .cloudRemoved, .cloudEmpty:
+                item["hash"] = String(repeating: mode == .cloudMoved ? "b" : "a", count: 40)
+                if mode == .cloudEmpty { item["files"] = [] }
+                if mode == .cloudRemoved { item["files"] = [["id": 5, "name": "Show.S01E02.mkv", "size": 900]] }
+                if mode == .cloudBadHash { item["hash"] = "bad" }
+                if mode == .cloudSubtitle || mode == .cloudArchive {
+                    item["files"] = [["id": 4, "name": mode == .cloudArchive ? "Show.rar" : "Show.srt", "size": 810]]
+                }
+                if mode == .cloudOversize {
+                    item["files"] = [["id": 4, "name": "Film.mkv", "size": Int64.max],
+                                     ["id": 5, "name": "Film.srt", "size": 80]]
+                }
+                if mode == .cloudMissingFlag { item["download_finished"] = nil }
+                if mode == .cloudQueued { item["download_state"] = "queued" }
+                if mode == .cloudNoState { item["download_state"] = nil }
+                if mode == .cloudZeroID { item["id"] = 0 }
+                if mode == .cloudCachedPartial {
+                    item["download_present"] = false
+                    item["download_state"] = "cached"
+                }
+                if mode == .cloudEdited {
+                    item["files"] = [["id": 4, "name": "Show.S01E03.mkv", "size": 800]]
+                }
+                if mode == .cloudDuplicateID || mode == .cloudReordered {
+                    item["files"] = [["id": mode == .cloudDuplicateID ? 4 : 5, "name": "Other.mkv", "size": 950],
+                                     ["id": 4, "name": "Show.S01E02.mkv", "size": 900]]
+                }
+                if mode == .cloudZeroFile || mode == .cloudNoSize {
+                    item["files"] = [["id": 0, "name": "Movie.mkv", "size": mode == .cloudNoSize ? 0 : 990]]
+                }
+            default: break
+            }
             if mode == .missingHash { item["hash"] = nil }
             if mode == .missingFlag { item["download_finished"] = nil }
             if mode == .noFile { item["files"] = [] }
@@ -163,15 +222,20 @@ actor FixtureTransport {
             }
             let empty = mode == .invisible || ((mode == .empty || mode == .dropped || mode == .queued) && !accepted)
             if url.query?.contains("id=") == true { data = empty ? NSNull() as Any : item }
-            else { data = empty ? [] : (mode == .duplicate ? [item, item] : [item]) }
+            else { data = empty ? [] : (mode == .duplicate || mode == .cloudDuplicateRow ? [item, item] : [item]) }
         case "requestdl":
             links += 1
+            edits.append(url.query ?? "")
             data = "https://fixture.invalid/chosen.mkv"
         default: fatalError("unexpected provider operation")
         }
+        if let action = beforeReturn {
+            beforeReturn = nil
+            await action()
+        }
         if mode == .auth { status = 401 }
         if mode == .throttle { status = 429 }
-        let result = try JSONSerialization.data(withJSONObject: ["success": status == 200, "data": data])
+        let result = try JSONSerialization.data(withJSONObject: ["success": status == 200 && mode != .cloudRejected, "data": data])
         return (result, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }
 }
@@ -234,6 +298,27 @@ enum StreamRanking { static func resolutionRank(_ stream: CoreStream) -> Int { s
 
 actor DebridCoordinator {
     static let shared = DebridCoordinator()
+
+    var latestCredentialRevision: UInt64 = 7
+    var generation: UInt64 = 1
+    let resolvers: [DebridService: any DebridResolving] = [.torBox: TorBoxResolver(apiKey: "fixture")]
+    func changeOwner() { generation += 1 }
+    func changeKey() { latestCredentialRevision += 1 }
+    func warmIfNeeded() async {}
+    func reload(snapshot: UInt64) async { latestCredentialRevision = max(snapshot, latestCredentialRevision) }
+    func currentAuthorityCapture() -> CredentialScopeRegistry.Capture? {
+        .init(namespace: "fixture", generation: generation)
+    }
+    func isCurrent(_ capture: CredentialScopeRegistry.Capture, revision: UInt64) -> Bool {
+        currentAuthorityCapture() == capture && latestCredentialRevision == revision
+    }
+    func runProvider<Value: Sendable>(
+        capture: CredentialScopeRegistry.Capture, revision: UInt64,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        guard isCurrent(capture, revision: revision) else { throw DebridError.sessionChanged }
+        return try await operation()
+    }
     func reresolveOwned(service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
                         episode: DebridEpisode?, requiresSemanticSelection: Bool,
                         inheritedOwner owner: UsenetLocalResolver.NativeOwner,
@@ -280,7 +365,135 @@ enum DebridPlayAuthorityTests {
         await DebridResolve.$submissionOwner.withValue({ true }) { await run() }
     }
 
+    static func testPublishedRevision() async {
+        let registry = DebridProviderTaskRegistry()
+        let capture = CredentialScopeRegistry.shared.capture()
+        guard let transition = await registry.beginTransition(to: 7) else {
+            check(false, "first key change admitted")
+            return
+        }
+        // Both cloud refresh and the settings observer can request the same change.
+        let concurrent = Task { await registry.beginTransition(to: 7) }
+        await registry.finishTransition(transition, owner: capture.scope, capture: capture, revision: 7)
+        let duplicate = await concurrent.value
+        check(duplicate == nil, "same credential change cannot open another drain")
+        if let duplicate { await registry.finishTransition(duplicate) }
+        let current = await registry.start(owner: capture.scope, capture: capture, revision: 7) { () }
+        let stale = await registry.beginTransition(to: 6)
+        let retained = await registry.contains(current?.lease)
+        check(stale == nil && retained, "delayed key change preserves current library reads")
+        if let stale { await registry.finishTransition(stale) }
+        let next = await registry.beginTransition(to: 8)
+        let retired = await registry.activeCount == 0
+        check(next != nil && retired, "newer revision still drains old reads")
+        if let next { await registry.finishTransition(next) }
+    }
+
+    static func testCloudLibrary() async {
+        await testPublishedRevision()
+        defer { DebridKeys.shared.revision = 7 }
+        let transport = FixtureTransport.shared
+        let coordinator = DebridCoordinator()
+        for mode in [FixtureTransport.Mode.cloudQueued, .cloudCachedPartial, .cloudBadHash,
+                     .cloudZeroID, .cloudDuplicateID, .cloudRejected, .cloudNoSize, .cloudSubtitle,
+                     .cloudArchive, .cloudDuplicateRow, .cloudMissingFlag] {
+            await transport.reset(mode)
+            let rows = await coordinator.cloudLibrary()
+            let stats = await transport.count()
+            check(rows.isEmpty && stats.reads == 1 && stats.links == 0 && stats.creates == 0,
+                  "cloud hides unusable entries and never redeems during browse \(mode)")
+        }
+        await transport.reset(.cloudOversize)
+        let large = await coordinator.cloudLibrary()[.torBox]?.first
+        check(large?.size == 0, "cloud omits an unrepresentable transfer total")
+        for mode in [FixtureTransport.Mode.cloud, .cloudNoState, .cloudZeroFile] {
+            await transport.reset(mode)
+            guard let item = await coordinator.cloudLibrary()[.torBox]?.first else {
+                check(false, "missing ready cloud row \(mode)")
+                continue
+            }
+            let result = try? await coordinator.resolveLibraryItem(item)
+            let stats = await transport.count()
+            check(result != nil && stats.reads == 2 && stats.links == 1 && stats.creates == 0,
+                  "cloud confirms the selected transfer at play \(mode)")
+        }
+        await transport.reset(.cloud)
+        guard let item = await coordinator.cloudLibrary()[.torBox]?.first else {
+            check(false, "missing selected cloud row")
+            return
+        }
+        for mode in [FixtureTransport.Mode.cloudQueued, .cloudCachedPartial, .cloudMoved, .cloudEdited,
+                     .cloudDuplicateID, .wrongID, .missingHash, .cloudEmpty, .cloudRemoved, .invisible, .auth, .throttle] {
+            await transport.reset(mode)
+            let result = try? await coordinator.resolveLibraryItem(item)
+            let stats = await transport.count()
+            check(result == nil && stats.reads == 1 && stats.links == 0 && stats.creates == 0,
+                  "cloud rejects a stale selection without redeeming or adding a transfer \(mode)")
+        }
+        await transport.reset(.cloudReordered)
+        let reordered = try? await coordinator.resolveLibraryItem(item)
+        let queries = await transport.edits
+        check(reordered != nil && queries.count == 1 && queries.first?.contains("file_id=4&") == true,
+              "cloud never substitutes a larger file after the provider reorders a pack")
+        for change in ["viewer", "session", "key", "viewer during lookup", "key during lookup"] {
+            await transport.reset(.cloud)
+            let context = DebridCoordinator()
+            guard let active = await context.cloudLibrary()[.torBox]?.first else {
+                check(false, "missing listing before change")
+                continue
+            }
+            let retire: @MainActor @Sendable () -> Void = {
+                if change.hasPrefix("key") { DebridKeys.shared.revision += 1 }
+                else if change == "session" { CoreBridge.shared.session = UUID() }
+                else { ProfileStore.shared.activeID = UUID() }
+            }
+            let during = change.contains("during")
+            if during { await transport.retireOnResponse(retire) } else { retire() }
+            let next = try? await context.resolveLibraryItem(active)
+            let counts = await transport.count()
+            check(next == nil && counts.reads == (during ? 2 : 1) && counts.links == 0 && counts.creates == 0,
+                  "cloud rejects stale \(change) before redemption")
+            DebridKeys.shared.revision = 7
+        }
+        await transport.reset(.cloud)
+        await transport.retireOnResponse { ProfileStore.shared.activeID = UUID() }
+        let stale = await coordinator.cloudLibrary()
+        check(stale.isEmpty, "cloud does not publish after the viewer changes")
+        await transport.reset(.cloud)
+        let lagging = DebridCoordinator()
+        DebridKeys.shared.revision += 1
+        let fresh = await lagging.cloudLibrary()
+        check(fresh[.torBox]?.count == 1, "an immediate reload after changing keys does not cache an empty cloud")
+        DebridKeys.shared.revision = 7
+        await transport.reset(.cloud)
+        guard let current = await coordinator.cloudLibrary()[.torBox]?.first else {
+            check(false, "missing cloud row before cancellation")
+            return
+        }
+        await transport.reset(.cloud)
+        let cancelled = Task { @MainActor in try? await coordinator.resolveLibraryItem(current) }
+        cancelled.cancel()
+        let afterCancel = await cancelled.value
+        let cancelledCounts = await transport.count()
+        check(afterCancel == nil && cancelledCounts.reads == 0 && cancelledCounts.links == 0,
+              "dismissal before selection does not make another request")
+        for keyChange in [true, false] {
+            await transport.reset(.cloud)
+            guard let active = await coordinator.cloudLibrary()[.torBox]?.first else {
+                check(false, "missing cloud row before change")
+                continue
+            }
+            if keyChange { await coordinator.changeKey() } else { await coordinator.changeOwner() }
+            let result = try? await coordinator.resolveLibraryItem(active)
+            if keyChange { DebridKeys.shared.revision += 1 }
+            let stats = await transport.count()
+            check(result == nil && stats.reads == 1 && stats.links == 0 && stats.creates == 0,
+                  "cloud selections expire before any request on \(keyChange ? "key" : "owner") change")
+        }
+    }
+
     static func run() async {
+        await testCloudLibrary()
         let ordinary = DefaultResolver()
         for _ in 0..<10 {
             _ = try? await ordinary.reresolveLink(infoHash: "chosen", torrentId: nil, fileId: nil,

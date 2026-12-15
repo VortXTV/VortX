@@ -79,6 +79,12 @@ require(cloud.contains("DebridCoordinator.shared.cloudLibrary()"),
         "Debrid Cloud reuses the existing provider aggregation")
 require(cloud.contains("DebridCoordinator.shared.resolveLibraryItem(item)"),
         "Debrid Cloud reuses the existing item resolver")
+require(containsInOrder(cloud, ["DebridCoordinator.shared.resolveLibraryItem(item)", "item.listing?.isCurrent == true",
+                                "presenter.request = PlaybackRequest"]), "recheck the viewer on the main actor before launching")
+require(cloud.contains(".task(id: listing)") && cloud.contains("model.loadedFor == listing"),
+        "only show rows belonging to the live listing")
+require(containsInOrder(cloud, [".onDisappear", "playTask?.cancel()"]),
+        "leaving the browser cancels pending play")
 require(cloud.contains("presenter.request = PlaybackRequest(url: url, title: item.name)"),
         "Apple TV selection launches through PlayerPresenter")
 require(cloud.contains(".iOSPlayerCover($launch, account: account, core: core)"),

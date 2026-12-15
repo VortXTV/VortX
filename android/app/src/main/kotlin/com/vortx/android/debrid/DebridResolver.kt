@@ -260,6 +260,7 @@ internal class DebridResolver(
         val torrentHash: String? = null,
         val credentialRevision: Long? = null,
         val listedOwner: DebridOwnerToken? = null,
+        val listedFile: DebridFile? = null,
     )
 
     /// Only an unconfigured provider permits the ordinary peer route. A failed or uncertain attempt
@@ -1445,7 +1446,8 @@ internal class DebridResolver(
         return withContext(Dispatchers.IO + ProviderCredential(item.service, snapshot)) {
             when (item.service) {
                 DebridService.TOR_BOX -> reresolveLink(item.service, item.torrentHash.orEmpty(),
-                    item.providerId.toIntOrNull(), item.fileId, null, null, owner, item.credentialRevision)
+                    item.providerId.toIntOrNull(), item.fileId, null, null, owner, item.credentialRevision,
+                    expectedFile = item.listedFile ?: throw DebridException.NoMatchingFile)
                 DebridService.REAL_DEBRID -> realDebridResolveLibrary(item, owner)
                 DebridService.ALL_DEBRID -> allDebridResolveLibrary(item, owner)
                 DebridService.PREMIUMIZE -> premiumizeResolveLibrary(item)
@@ -1495,20 +1497,34 @@ internal class DebridResolver(
         return un.optStringOrNull("download") ?: throw DebridException.Provider("no download url")
     }
 
+    private fun librarySize(files: List<DebridFile>): Long {
+        var total = 0L
+        for (file in files) {
+            if (file.size < 0 || Long.MAX_VALUE - total < file.size) return 0L
+            total += file.size
+        }
+        return total
+    }
+
     /// TorBox cloud: `GET /mylist?bypass_cache=true` -> `data` array; a row is playable when [torBoxReady].
     /// Picks the file that would stream (largest video; no episode target for a bare browse). Mirrors the Apple
     /// TorBoxResolver.listCloudLibrary.
     private suspend fun torBoxLibrary(owner: DebridOwnerToken, snapshot: DebridCredentialSnapshot): List<DebridLibraryItem> {
         val apiKey = snapshot.key
         val env = requestForOwner(owner) { getJson("$TORBOX_BASE/mylist?bypass_cache=true", apiKey) }
+        if (env.opt("success") != true) return emptyList()
         val data = env.optJSONArray("data") ?: return emptyList()
+        val counts = (0 until data.length()).mapNotNull { data.optJSONObject(it)?.positiveId("id") }
+            .groupingBy { it }.eachCount()
         val out = ArrayList<DebridLibraryItem>()
         for (i in 0 until data.length()) {
             val row = data.optJSONObject(i) ?: continue
             if (!torBoxReady(row)) continue
             val files = torBoxFiles(row)
             val pick = DebridFileSelection.pick(files, episode = null, providerFileIdx = null) ?: continue
+            if (!pick.isVideo || pick.size <= 0L) continue
             val rowId = row.positiveId("id") ?: continue
+            if (counts[rowId] != 1) continue
             val hash = row.optString("hash").takeIf { it.matches(Regex("[0-9a-fA-F]{40}")) } ?: continue
             val name = (row.optStringOrNull("name") ?: pick.shortName).ifEmpty { "Untitled" }
             val declared = row.optLong("size", 0L)
@@ -1516,12 +1532,13 @@ internal class DebridResolver(
                 id = "${DebridService.TOR_BOX.id}:$rowId",
                 service = DebridService.TOR_BOX,
                 name = name,
-                size = if (declared > 0) declared else files.sumOf { it.size },
+                size = if (declared > 0) declared else librarySize(files),
                 addedEpochMillis = parseIsoMillis(row.optStringOrNull("created_at")),
                 providerId = rowId.toString(),
                 torrentHash = hash,
                 credentialRevision = snapshot.revision,
                 fileId = pick.id,
+                listedFile = pick,
                 restrictedLink = null,
                 directLink = null,
             )

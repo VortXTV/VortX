@@ -156,8 +156,30 @@ struct DebridLibraryItem: Sendable, Identifiable, Equatable {
     let added: Date?
     /// The provider's own item id (torrent / magnet / file id) in string form, for the resolve leg.
     let providerId: String
-    /// A chosen file id inside the item, when the list step already picked one (TorBox).
-    let fileId: Int?
+    /// In-memory proof of the selection. An account change invalidates even a matching provider ID.
+    struct Listing: Sendable, Equatable {
+        let owner: CredentialScopeRegistry.Capture
+        let revision: UInt64
+        let profile: UUID?
+        let target: PlaybackMutationTarget
+
+        @MainActor static func capture() -> Self {
+            .init(owner: CredentialScopeRegistry.shared.capture(), revision: DebridKeys.shared.revision,
+                  profile: ProfileStore.shared.activeID, target: .capture(core: CoreBridge.shared))
+        }
+
+        @MainActor var isCurrent: Bool {
+            !Task.isCancelled && CredentialScopeRegistry.shared.isCurrent(owner) &&
+            DebridKeys.shared.revision == revision && profile == ProfileStore.shared.activeID &&
+            target.stillOwnsCurrentContext(core: CoreBridge.shared)
+        }
+    }
+    var listing: Listing?
+    struct TorrentSelection: Sendable, Equatable {
+        let hash: String
+        let file: DebridFile
+    }
+    let torrent: TorrentSelection?
     /// A restricted link the provider must unlock/unrestrict to a direct URL (AllDebrid).
     let restrictedLink: String?
     /// An already-direct, immediately playable link (Premiumize stream link).
@@ -561,11 +583,14 @@ actor TorBoxResolver: DebridResolving {
     }
 
     private func playback(item: Item, hash: String, fileID: Int?, episode: DebridEpisode?,
-                          deliberatePlay: Bool = false)
+                          deliberatePlay: Bool = false, listedFile: DebridFile? = nil)
         async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
         guard item.id > 0, item.hash?.lowercased() == hash, item.ready else { throw DebridError.notReady }
         let files = (item.files ?? []).map(file(from:))
         guard let pick = DebridResolve.verifiedFile(files, episode: episode, fileID: fileID, deliberatePlay: deliberatePlay) else {
+            throw DebridError.noMatchingFile
+        }
+        if let listedFile, pick.name != listedFile.name || pick.size != listedFile.size {
             throw DebridError.noMatchingFile
         }
         try Task.checkCancellation()
@@ -1736,7 +1761,7 @@ actor DebridCoordinator {
         // from the previous owner/revision before publishing this snapshot. While this await is in flight,
         // the registry rejects new provider admissions, so a new owner fails fast rather than waiting behind
         // old network work.
-        let transition = await taskRegistry.beginTransition()
+        guard let transition = await taskRegistry.beginTransition(to: incomingRevision) else { return }
         guard snapshot.owner == snapshot.authorityCapture.scope,
               CredentialScopeRegistry.shared.isCurrent(snapshot.authorityCapture),
               !didWarm || incomingRevision > latestCredentialRevision else {
@@ -2937,60 +2962,70 @@ final class DebridCacheAwareness: ObservableObject {
 // file-pick logic that powers streaming also picks the playable file inside a browsed torrent.
 
 extension TorBoxResolver {
-    /// A `/torrents/mylist` row, richer than the resolve-path `Item` (adds name / size / created_at).
+    /// Decode the same transfer and readiness fields used for regular playback.
     private struct LibraryRow: Decodable {
-        let id: Int
+        let transfer: Item
         let name: String?
         let size: Int64?
         let createdAt: String?
-        let downloadFinished: Bool?
-        let downloadPresent: Bool?
-        let downloadState: String?
-        let files: [Cached.File]?
+
         enum CodingKeys: String, CodingKey {
-            case id, name, size, files
+            case name, size
             case createdAt = "created_at"
-            case downloadFinished = "download_finished", downloadPresent = "download_present"
-            case downloadState = "download_state"
         }
-        var ready: Bool {
-            (downloadFinished == true && downloadPresent == true)
-                || downloadState == "cached" || downloadState == "completed"
+        init(from decoder: Decoder) throws {
+            transfer = try Item(from: decoder)
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            name = try fields.decodeIfPresent(String.self, forKey: .name)
+            size = try fields.decodeIfPresent(Int64.self, forKey: .size)
+            createdAt = try fields.decodeIfPresent(String.self, forKey: .createdAt)
         }
+    }
+
+    private static func librarySize(_ files: [DebridFile]) -> Int64 {
+        var total: Int64 = 0
+        for file in files {
+            let (sum, overflow) = total.addingReportingOverflow(file.size)
+            guard !overflow, file.size >= 0 else { return 0 }
+            total = sum
+        }
+        return total
     }
 
     func listCloudLibrary() async throws -> [DebridLibraryItem] {
         guard let url = URL(string: "\(Self.base)/mylist?bypass_cache=true") else { return [] }
         let env: Envelope<[LibraryRow]> = try await get(url)
-        return (env.data ?? []).compactMap { row -> DebridLibraryItem? in
-            guard row.ready else { return nil }
-            let files = (row.files ?? []).map(file(from:))
-            // Pick the file that would stream (largest video; no episode target for a bare library browse).
-            guard let pick = DebridResolve.pickFile(files, episode: nil) else { return nil }
+        guard env.success, let rows = env.data else { return [] }
+        let counts = rows.reduce(into: [Int: Int]()) { $0[$1.transfer.id, default: 0] += 1 }
+        return rows.compactMap { row -> DebridLibraryItem? in
+            let transfer = row.transfer
+            guard transfer.id > 0, counts[transfer.id] == 1, transfer.ready,
+                  let hash = transfer.hash, hash.utf8.count == 40,
+                  hash.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+            let files = (transfer.files ?? []).map(file(from:))
+            guard let pick = DebridResolve.pickFile(files, episode: nil),
+                  pick.isVideo, pick.id >= 0, pick.size > 0, files.filter({ $0.id == pick.id }).count == 1 else { return nil }
             let name = (row.name?.isEmpty == false) ? row.name! : pick.shortName
             return DebridLibraryItem(
-                id: "\(service.rawValue):\(row.id)",
+                id: "\(service.rawValue):\(transfer.id)",
                 service: service,
                 name: name.isEmpty ? "Untitled" : name,
-                size: row.size ?? files.reduce(Int64(0)) { $0 + $1.size },
+                size: row.size ?? Self.librarySize(files),
                 added: DebridDate.parse(iso: row.createdAt),
-                providerId: String(row.id),
-                fileId: pick.id,
+                providerId: String(transfer.id),
+                torrent: .init(hash: hash.lowercased(), file: pick),
                 restrictedLink: nil,
                 directLink: nil)
         }
     }
 
     func resolveLibraryItem(_ item: DebridLibraryItem) async throws -> URL {
-        guard let tid = Int(item.providerId) else { throw DebridError.providerError("bad torrent id") }
-        if let fid = item.fileId {
-            return try await requestDL(torrentId: tid, fileId: fid)
-        }
-        // No stored file id (defensive): fetch the item and pick the largest video before minting the link.
-        guard let row = try await fetchItem(id: tid) else { throw DebridError.notCached }
-        let files = (row.files ?? []).map(file(from:))
-        guard let pick = DebridResolve.pickFile(files, episode: nil) else { throw DebridError.noMatchingFile }
-        return try await requestDL(torrentId: tid, fileId: pick.id)
+        guard item.service == service, let tid = Int(item.providerId), tid > 0,
+              let selected = item.torrent else { throw DebridError.noMatchingFile }
+        try Task.checkCancellation()
+        guard let current = try await fetchItem(id: tid) else { throw DebridError.notCached }
+        return try await playback(item: current, hash: selected.hash, fileID: selected.file.id,
+                                  episode: nil, listedFile: selected.file).url
     }
 }
 
@@ -3015,7 +3050,7 @@ extension RealDebridResolver {
                 size: r.bytes ?? 0,
                 added: DebridDate.parse(iso: r.added),
                 providerId: r.id,
-                fileId: nil,
+                torrent: nil,
                 restrictedLink: nil,
                 directLink: nil)
         }
@@ -3077,7 +3112,7 @@ extension AllDebridResolver {
                 size: m.size ?? links.reduce(Int64(0)) { $0 + ($1.size ?? 0) },
                 added: m.uploadDate.map { Date(timeIntervalSince1970: TimeInterval($0)) },
                 providerId: String(m.id ?? 0),
-                fileId: nil,
+                torrent: nil,
                 restrictedLink: links[pick.id].link,
                 directLink: nil)
         }
@@ -3130,7 +3165,7 @@ extension PremiumizeResolver {
                 size: e.size ?? 0,
                 added: e.createdAt.map { Date(timeIntervalSince1970: TimeInterval($0)) },
                 providerId: e.id ?? "",
-                fileId: nil,
+                torrent: nil,
                 restrictedLink: nil,
                 directLink: direct)
         }
@@ -3152,43 +3187,60 @@ extension PremiumizeResolver {
 // MARK: - Coordinator: cloud library aggregate
 
 extension DebridCoordinator {
+    private func accepts(_ listing: DebridLibraryItem.Listing) async -> Bool {
+        guard !Task.isCancelled, await listing.isCurrent else { return false }
+        return !Task.isCancelled && isCurrent(listing.owner, revision: listing.revision)
+    }
+
     /// Every configured provider's cloud library, keyed by service, queried CONCURRENTLY (the resolvers are
     /// actors). FAIL-SOFT: with no key the map is empty; a provider that errors or is empty simply does not
     /// appear (its `try?` collapses to no entry), so the browse UI hides that section rather than erroring.
     func cloudLibrary() async -> [DebridService: [DebridLibraryItem]] {
+        let listing = await DebridLibraryItem.Listing.capture()
         await warmIfNeeded()
-        guard let capture = currentAuthorityCapture(), !resolvers.isEmpty else { return [:] }
-        let revision = latestCredentialRevision
+        // A key change publishes on the main actor before the queued coordinator reload.
+        if latestCredentialRevision < listing.revision, await listing.isCurrent {
+            await reload(snapshot: DebridKeys.shared.credentialSnapshot)
+        }
+        guard await accepts(listing), !resolvers.isEmpty else { return [:] }
         let result = await withTaskGroup(of: (DebridService, [DebridLibraryItem]).self) { group in
             for (service, resolver) in resolvers {
                 group.addTask {
-                    let items = (try? await self.runProvider(
-                        capture: capture,
-                        revision: revision
+                    let items: [DebridLibraryItem] = (try? await self.runProvider(
+                        capture: listing.owner,
+                        revision: listing.revision
                     ) {
-                        try await resolver.listCloudLibrary()
+                        guard await self.accepts(listing) else { throw DebridError.sessionChanged }
+                        return try await resolver.listCloudLibrary()
                     }) ?? []
-                    return (service, items)
+                    return (service, items.map { item in
+                        var row = item
+                        row.listing = listing
+                        return row
+                    })
                 }
             }
             var out: [DebridService: [DebridLibraryItem]] = [:]
             for await (service, items) in group where !items.isEmpty { out[service] = items }
             return out
         }
-        return isCurrent(capture, revision: revision) ? result : [:]
+        return await accepts(listing) ? result : [:]
     }
 
     /// Resolve a chosen library item to a direct, streamable URL through its own provider's resolver.
     /// Throws `.noKey` when that provider is no longer configured; other `DebridError`s when the file is gone.
     func resolveLibraryItem(_ item: DebridLibraryItem) async throws -> URL {
-        await warmIfNeeded()
-        guard let capture = currentAuthorityCapture() else { throw DebridError.sessionChanged }
-        let revision = latestCredentialRevision
+        guard let listing = item.listing, await accepts(listing) else { throw DebridError.sessionChanged }
         guard let resolver = resolvers[item.service] else { throw DebridError.noKey }
-        let result = try await runProvider(capture: capture, revision: revision) {
-            try await resolver.resolveLibraryItem(item)
+        let result = try await runProvider(capture: listing.owner, revision: listing.revision) {
+            guard await self.accepts(listing) else { throw DebridError.sessionChanged }
+            return try await DebridResolve.$continuingOwner.withValue({
+                await self.accepts(listing)
+            }) {
+                try await resolver.resolveLibraryItem(item)
+            }
         }
-        guard isCurrent(capture, revision: revision) else { throw DebridError.sessionChanged }
+        guard await accepts(listing) else { throw DebridError.sessionChanged }
         return result
     }
 }

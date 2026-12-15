@@ -315,7 +315,7 @@ private func testProductionWiring() -> (resolver: Bool, keys: Bool, sync: Bool) 
     ])
     return (
         resolver.contains("DebridProviderTaskRegistry")
-            && resolver.contains("beginTransition()")
+            && resolver.contains("beginTransition(to: incomingRevision)")
             && resolver.contains("runProvider")
             && resolver.contains("await taskRegistry.finishTransition")
             && providerLeaseCalls >= 8,
@@ -532,7 +532,7 @@ private func testCancellationLifecycle() async -> (
     }
 
     let captureB = await MainActor.run { CredentialScopeRegistry.shared.bind(accountB) }
-    let transitionTask = Task { await registry.beginTransition() }
+    let transitionTask = Task { await registry.beginTransition(to: 3) }
     let transferStarted = await waitUntil { await registry.isTransitionInProgress }
     let duringTransfer = await registry.start(
         owner: accountB,
@@ -542,7 +542,9 @@ private func testCancellationLifecycle() async -> (
     ) == nil
     let newOwnerDidNotWait = transferStarted && duringTransfer
 
-    let transition = await transitionTask.value
+    guard let transition = await transitionTask.value else {
+        return (false, false, false, false, false, false, exactRevisionFence)
+    }
     await registry.finishTransition(transition)
     let probeResult = probe.snapshot()
     let oldTaskCancelled = probeResult.cancelled && probeResult.completions == 0
@@ -562,9 +564,13 @@ private func testCancellationLifecycle() async -> (
     if let newLease { await registry.finish(newLease.lease) }
     await registry.finish(admitted.lease)
 
-    let secondTransition = await registry.beginTransition()
+    guard let secondTransition = await registry.beginTransition(to: 4) else {
+        return (false, false, false, false, false, false, exactRevisionFence)
+    }
     await registry.finishTransition(secondTransition)
-    let thirdTransition = await registry.beginTransition()
+    guard let thirdTransition = await registry.beginTransition(to: 5) else {
+        return (false, false, false, false, false, false, exactRevisionFence)
+    }
     await registry.finishTransition(thirdTransition)
     let repeatedTransitionIdempotent = await registry.activeCount == 0
 

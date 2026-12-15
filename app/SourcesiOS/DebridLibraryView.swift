@@ -22,16 +22,19 @@ struct DebridLibraryView: View {
     @EnvironmentObject private var core: CoreBridge
     #endif
     @ObservedObject private var debrid = DebridKeys.shared
+    @ObservedObject private var profiles = ProfileStore.shared
     @StateObject private var model = DebridLibraryModel()
+    @State private var playTask: Task<Void, Never>?
     #if !os(tvOS)
     @State private var launch: iOSPlayerLaunch?
     #endif
 
     var body: some View {
+        let listing = DebridLibraryItem.Listing.capture()
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 header
-                content(for: model.phase)
+                content(for: model.phase, listing: listing)
             }
             .padding(.horizontal, Theme.Space.screenInset)
             .padding(.vertical, Theme.Space.xl)
@@ -39,7 +42,14 @@ struct DebridLibraryView: View {
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
-        .task { await model.loadIfNeeded(hasKey: debrid.hasAnyKey) }
+        .task(id: listing) {
+            guard listing.profile == profiles.activeID else { return }
+            await model.loadIfNeeded(hasKey: debrid.hasAnyKey)
+        }
+        .onDisappear {
+            playTask?.cancel()
+            playTask = nil
+        }
         .refreshable { await model.reload(hasKey: debrid.hasAnyKey) }
         #if !os(tvOS)
         .iOSPlayerCover($launch, account: account, core: core)
@@ -78,7 +88,7 @@ struct DebridLibraryView: View {
 
     // MARK: State-driven body
 
-    @ViewBuilder private func content(for phase: DebridLibraryModel.Phase) -> some View {
+    @ViewBuilder private func content(for phase: DebridLibraryModel.Phase, listing: DebridLibraryItem.Listing) -> some View {
         if !debrid.hasAnyKey {
             noKeyState
         } else {
@@ -86,7 +96,11 @@ struct DebridLibraryView: View {
             case .idle, .loading:
                 loadingState
             case .loaded:
-                if model.sections.isEmpty { emptyState } else { sections }
+                if model.loadedFor == listing && listing.isCurrent {
+                    if model.sections.isEmpty { emptyState } else { sections }
+                } else {
+                    loadingState
+                }
             }
         }
     }
@@ -226,13 +240,16 @@ struct DebridLibraryView: View {
         // Hop to the main actor for the whole flow: the resolve awaits the DebridCoordinator actor, then the
         // published state (`resolvingID`, `resolveError`) and the view's `launch` binding are mutated back on
         // main. One resolve at a time; ignore taps while another is in flight.
-        Task { @MainActor in
-            guard model.resolvingID == nil else { return }
+        guard model.resolvingID == nil else { return }
+        playTask?.cancel()
+        playTask = Task { @MainActor in
+            guard item.listing?.isCurrent == true else { return }
             model.resolvingID = item.id
             model.resolveError = nil
             defer { model.resolvingID = nil }
             do {
                 let url = try await DebridCoordinator.shared.resolveLibraryItem(item)
+                guard item.listing?.isCurrent == true else { return }
                 // Paste-a-link style launch: a direct URL with no library item to record progress against.
                 #if os(tvOS)
                 presenter.request = PlaybackRequest(url: url, title: item.name)
@@ -240,6 +257,7 @@ struct DebridLibraryView: View {
                 launch = iOSPlayerLaunch(url: url, title: item.name, isTorrent: false)
                 #endif
             } catch {
+                guard item.listing?.isCurrent == true else { return }
                 model.resolveError = "Could not start \"\(item.name)\". The file may have expired from your cloud."
             }
         }
@@ -290,24 +308,35 @@ final class DebridLibraryModel: ObservableObject {
     /// A user-facing resolve failure, shown inline above the sections. Cleared on the next play attempt.
     @Published var resolveError: String?
 
-    private var didLoad = false
+    private(set) var loadedFor: DebridLibraryItem.Listing?
+    private var request = UUID()
 
-    /// First appearance load, guarded so tab re-entry does not re-hit every provider.
+    /// Tab re-entry may reuse rows for the same viewer and credential revision only.
     func loadIfNeeded(hasKey: Bool) async {
-        guard !didLoad else { return }
-        didLoad = true
+        guard sections.isEmpty || loadedFor?.isCurrent != true else { return }
         await reload(hasKey: hasKey)
     }
 
     /// (Re)read every configured provider's cloud library and group it in a deterministic provider order.
     func reload(hasKey: Bool) async {
+        let generation = UUID()
+        request = generation
+        let listing = DebridLibraryItem.Listing.capture()
+        loadedFor = nil
+        sections = []
+        resolveError = nil
         guard hasKey else {
-            sections = []
             phase = .loaded
             return
         }
         phase = .loading
         let library = await DebridCoordinator.shared.cloudLibrary()
+        guard generation == request else { return }
+        guard listing.isCurrent else {
+            phase = .loaded
+            return
+        }
+        loadedFor = listing
         // DebridService.allCases order keeps the sections stable (Real-Debrid first, TorBox last).
         sections = DebridService.allCases.compactMap { service -> DebridLibrarySection? in
             guard let items = library[service], !items.isEmpty else { return nil }

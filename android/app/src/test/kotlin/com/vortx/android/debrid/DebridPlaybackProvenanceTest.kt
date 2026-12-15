@@ -534,6 +534,8 @@ class DebridPlaybackProvenanceTest {
         var onRequest: (String) -> Unit = {}
         var status: (String) -> Int = { 200 }
         var listed = true
+        var success = true
+        var duplicate = false
         var readyLink: Any = link
         var accepted = JSONObject().put("torrent_id", 35)
         val resolver = DebridResolver(keys, connection = { address ->
@@ -552,7 +554,10 @@ class DebridPlaybackProvenanceTest {
                 }
                 override fun getInputStream(): ByteArrayInputStream {
                     val data = when (path) {
-                        "mylist" -> if (url.query.contains("id=")) row else JSONArray().also { if (listed) it.put(row) }
+                        "mylist" -> if (url.query.contains("id=")) row else JSONArray().also {
+                            if (listed) it.put(row)
+                            if (duplicate) it.put(row)
+                        }
                         "requestdl" -> {
                             check(url.query.contains("torrent_id=35&file_id=7&redirect=false"))
                             readyLink
@@ -560,7 +565,7 @@ class DebridPlaybackProvenanceTest {
                         "createtorrent" -> accepted
                         else -> error("unexpected dispatch")
                     }
-                    return ByteArrayInputStream(JSONObject().put("success", true).put("data", data).toString().toByteArray())
+                    return ByteArrayInputStream(JSONObject().put("success", success).put("data", data).toString().toByteArray())
                 }
             }
         })
@@ -763,6 +768,56 @@ class DebridPlaybackProvenanceTest {
         assertEquals(35, result.torrentId)
         assertEquals(7, result.fileId)
         assertEquals(listOf("mylist", "createtorrent", "mylist", "requestdl"), fake.calls)
+    }
+
+    @Test fun cloudBrowserOnlyListsFinishedVideosWithUnambiguousIds() = runBlocking {
+        for (reason in listOf("subtitle", "archive", "empty", "refused", "duplicate", "queued", "partial")) {
+            val fake = TorrentFixture()
+            when (reason) {
+                "subtitle" -> fake.file.put("name", "Movie.srt")
+                "archive" -> fake.file.put("name", "Movie.rar")
+                "empty" -> fake.file.put("size", 0L)
+                "refused" -> fake.success = false
+                "duplicate" -> fake.duplicate = true
+                "queued" -> fake.row.put("download_state", "queued")
+                "partial" -> fake.row.put("download_present", false)
+            }
+            assertTrue(reason, fake.resolver.listCloudLibrary(DebridService.TOR_BOX).isEmpty())
+            assertEquals(listOf("mylist"), fake.calls)
+        }
+    }
+
+    @Test fun cloudResolutionRejectsChangedFileUnderSameNumber() = runBlocking {
+        for (reason in listOf("name", "size", "state", "hash", "refused")) {
+            val fake = TorrentFixture()
+            val listed = fake.resolver.listCloudLibrary(DebridService.TOR_BOX).single()
+            when (reason) {
+                "name" -> fake.file.put("name", "Other.mkv")
+                "size" -> fake.file.put("size", 1200L)
+                "state" -> fake.row.put("download_state", "queued")
+                "hash" -> fake.row.put("hash", "c".repeat(40))
+                "refused" -> fake.success = false
+            }
+            assertTrue(reason, runCatching { fake.resolver.resolveLibraryItem(listed) }.isFailure)
+            assertEquals(listOf("mylist", "mylist"), fake.calls)
+        }
+    }
+
+    @Test fun cloudResolutionKeepsOriginalFileAfterReordering() = runBlocking {
+        val fake = TorrentFixture()
+        val listed = fake.resolver.listCloudLibrary(DebridService.TOR_BOX).single()
+        val other = JSONObject().put("id", 9).put("name", "Larger.mkv").put("size", 1500L)
+        fake.row.put("files", JSONArray().put(other).put(fake.file))
+        assertEquals(fake.link, fake.resolver.resolveLibraryItem(listed))
+        assertEquals(listOf("mylist", "mylist", "requestdl"), fake.calls)
+    }
+
+    @Test fun invalidCloudTransferTotalRemainsUnknown() = runBlocking {
+        val fake = TorrentFixture()
+        fake.file.put("size", Long.MAX_VALUE)
+        fake.row.getJSONArray("files").put(JSONObject().put("id", 8).put("name", "Film.srt").put("size", 64L))
+        assertEquals(0L, fake.resolver.listCloudLibrary(DebridService.TOR_BOX).single().size)
+        assertEquals(listOf("mylist"), fake.calls)
     }
 
     @Test fun cloudLibraryRechecksTheRecordedFileAfterTheListing() = runBlocking {
