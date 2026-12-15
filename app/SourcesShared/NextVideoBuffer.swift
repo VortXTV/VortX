@@ -117,9 +117,14 @@ final class NextVideoBuffer: Sendable {
         }.min()
     }
 
-    fileprivate func canContinue(at now: Date) -> Bool {
-        guard let expires, file.length > byteCount else { return true }
-        return expires.timeIntervalSince(now) > 120
+    fileprivate func deliveryLifetime(from start: Date) -> TimeInterval? {
+        file.length > byteCount ? expires?.timeIntervalSince(start) : nil
+    }
+
+    fileprivate func canRenew(from source: URL) -> Bool { source != delivery }
+
+    fileprivate func sameOpening(as previous: NextVideoBuffer) -> Bool {
+        file == previous.file && start == previous.start && end == previous.end
     }
 
     private static func request(_ url: URL, _ range: Range<Int>, file: File?) -> PinnedHTTPClient.Request {
@@ -223,8 +228,8 @@ final class NextVideoBuffer: Sendable {
         throw Refusal.invalid
     }
 
-    /// A pause can outlast the handoff window. Only renew the same entity
-    /// on the delivery host. Never run the add-on resolver a second time.
+    /// A long pause with an otherwise valid URL needs only an identity check.
+    /// This never extends the declared lifetime of a signed URL.
     fileprivate func revalidate(current: @escaping Current) async throws {
         guard file.length > byteCount else { return }
         let check = try await Self.read(delivery, range: 0..<16, expectedSize: Int64(file.length),
@@ -312,9 +317,27 @@ final class NextVideoPreloader {
 
     struct Ready {
         fileprivate let key: Key
-        fileprivate let checked: Date
+        fileprivate let issued: Date
+        fileprivate var checked: Date
         fileprivate let video: NextVideoBuffer
         fileprivate let current: Owner
+        fileprivate let renewed: Bool
+
+        // An uncached read or initial seek still needs the signed URL after the switch.
+        // A fully buffered file has no delivery deadline.
+        private let margin: TimeInterval = 120
+
+        fileprivate func canContinue(at now: Date) -> Bool {
+            video.deliveryLifetime(from: now).map { $0 > margin } ?? true
+        }
+
+        /// Renew once, allowing for the countdown and the initial uncached reads.
+        fileprivate func renewWithin(at now: Date, remaining: TimeInterval) -> TimeInterval? {
+            guard !renewed, video.canRenew(from: key.source),
+                  let lifetime = video.deliveryLifetime(from: issued), lifetime > margin,
+                  let left = video.deliveryLifetime(from: now), left <= remaining + margin + 8 else { return nil }
+            return min(90, max(5, lifetime - margin - 8))
+        }
     }
 
     private let maxAge: TimeInterval
@@ -355,7 +378,14 @@ final class NextVideoPreloader {
             let checked = now()
             let age = checked.timeIntervalSince(ready.checked)
             guard age >= 0, ready.current() else { invalidate(); return }
-            guard age >= maxAge - 120 else { return }
+            let remaining = duration - position
+            if let window = ready.renewWithin(at: checked, remaining: remaining) {
+                guard remaining <= window, permitted(), allow() else { return }
+                self.ready = nil
+                begin(key, expectedSize: expectedSize, permitted: permitted, current: current, previous: ready.video)
+                return
+            }
+            guard age >= maxAge - 120, ready.canContinue(at: checked) else { return }
             guard allow() else { invalidate(); return }
             task = Task(priority: .utility) { [weak self] in
                 defer { if !Task.isCancelled { self?.task = nil } }
@@ -364,7 +394,7 @@ final class NextVideoPreloader {
                         try await ready.video.revalidate { await permitted() }
                     }
                     guard !Task.isCancelled, let self, self.attempt == key, permitted() else { return }
-                    self.ready = Ready(key: key, checked: checked, video: ready.video, current: ready.current)
+                    self.ready?.checked = checked
                 } catch {
                     if !Task.isCancelled { self?.ready = nil }
                 }
@@ -373,15 +403,25 @@ final class NextVideoPreloader {
         }
         guard attempt == nil, permitted(), allow() else { return }
         attempt = key
-        let started = now()
         DiagnosticsLog.log("binge", "next video loading remainingSeconds=\(Int(duration - position))")
+        begin(key, expectedSize: expectedSize, permitted: permitted, current: current, previous: nil)
+    }
+
+    private func begin(_ key: Key, expectedSize: Int64?, permitted: @escaping Owner,
+                       current: @escaping Owner, previous: NextVideoBuffer?) {
+        let started = now()
         task = Task(priority: .utility) { [weak self, prepare] in
             defer { if !Task.isCancelled { self?.task = nil } }
             do {
                 guard !Task.isCancelled, permitted() else { return }
                 let video = try await prepare(key.source, expectedSize, { await permitted() })
+                if let previous {
+                    let same = await Task.detached(priority: .utility) { video.sameOpening(as: previous) }.value
+                    guard same else { throw URLError(.cannotDecodeContentData) }
+                }
                 guard !Task.isCancelled, let self, self.attempt == key, permitted() else { return }
-                self.ready = Ready(key: key, checked: started, video: video, current: current)
+                self.ready = Ready(key: key, issued: started, checked: started, video: video, current: current,
+                                   renewed: previous != nil)
                 DiagnosticsLog.log("binge", "next video ready bytes=\(video.byteCount)")
             } catch {
                 if !Task.isCancelled { DiagnosticsLog.log("binge", "next video unavailable, keeping normal playback") }
@@ -392,7 +432,7 @@ final class NextVideoPreloader {
     private func fresh(_ ready: Ready) -> Bool {
         let clock = now()
         let age = clock.timeIntervalSince(ready.checked)
-        return age >= 0 && age < maxAge && ready.video.canContinue(at: clock) && ready.current()
+        return age >= 0 && age < maxAge && ready.canContinue(at: clock) && ready.current()
     }
 
     func take(_ key: Key?) -> Ready? {

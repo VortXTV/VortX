@@ -463,6 +463,9 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
                 && refresh.contains("episodePanel") && refresh.contains("isolatedEpisodeSourceOwner?.isCurrent == true")
                 && refresh.contains("mountedInstallation") && refresh.contains("curSourceStream"),
                 "a partial refresh keeps accepted evidence under the same episode, profile and installation")
+            let rollback = region(host, "private func currentEpisodeSourceSnapshot()", "private func restoreEpisodeSourceSnapshot(")
+            check(rollback.contains("groups: mountedSourceEvidence") && origin.contains("groups: mountedSourceEvidence"),
+                  "rollback before the first frame preserves the mounted installation even when a partial refresh omits it")
             check(host.contains("episode advance declined reason="), "a refused transition names the failed gate without a URL")
         }
         check(player.contains("owner: owner, refreshing: true)") &&

@@ -327,6 +327,13 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         return age >= 0 && age <= preparedValueMaxAge
     }
 
+    /// Keep the existing age limit. Reserve time for the countdown and source admission as well as playback.
+    static func needsNewSelection(preparedAt: Date?, now: Date, position: Double, duration: Double) -> Bool {
+        guard NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration) else { return false }
+        guard preparedValueIsFresh(preparedAt: preparedAt, now: now), let preparedAt else { return true }
+        return now.timeIntervalSince(preparedAt) + (duration - position) + 15 >= preparedValueMaxAge
+    }
+
     static func shouldRearmAfterSourceSwitch(
         hasPendingAdvance: Bool,
         isEpisodePlayback: Bool,
@@ -351,12 +358,20 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         now: TimeInterval,
         advanceInFlightTo: String? = nil,
         retainedIsRawTorrent: Bool = false,
-        retainedRefreshesTransport: Bool = false
+        retainedRefreshesTransport: Bool = false,
+        replaceForAdvance: Bool = false
     ) -> Attempt? {
         guard advanceInFlightTo == nil else { return nil }
         if targetEpisodeID != requestedTarget { reset(for: requestedTarget) }
         guard activeAttempt == nil,
               Self.isCommitted(position: position, duration: duration) else { return nil }
+        if ready && replaceForAdvance && !nearCreditsAttempted &&
+            NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration) {
+            // A fresh selection must pass all of the original release and owner checks. Re-warming
+            // the old URL could produce usable bytes for a selection the advance is about to discard.
+            retainedValueDied()
+            return launch(target: requestedTarget, nearCredits: true, refresh: false, now: now)
+        }
         if ready {
             return refreshAttemptIfDue(
                 target: requestedTarget, position: position, duration: duration, now: now,

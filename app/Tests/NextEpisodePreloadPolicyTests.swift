@@ -95,6 +95,8 @@ struct NextEpisodePreloadPolicyTests {
                     && !video.contains("speculativeURL"),
                    "approved buffer relies on ready selection, independent of the unused legacy warmer")
             let prepare = body("private func preloadNextIfNeeded()")
+            expect(prepare.contains("PreparedEpisodeAttemptPolicy.needsNewSelection("),
+                   "replace a selection that cannot last through the end before fetching media")
             if let decision = prepare.range(of: ".evaluate("), let registries = prepare.range(of: "EpisodeSourceOwner("),
                let catalog = prepare.range(of: "allEpisodes.map") {
                 expect(decision.lowerBound < registries.lowerBound && decision.lowerBound < catalog.lowerBound,

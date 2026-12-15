@@ -300,6 +300,36 @@ private enum NextVideoBufferTests {
         for _ in 0..<100 where expiring.busy { try await Task.sleep(nanoseconds: 3_000_000) }
         viewer.now.addTimeInterval(301)
         check(expiring.take(key) == nil, "an expired delivery URL cannot strand playback after the cached prefix")
+        for lifetime in [30, 90, 120, 180, 300, 900] {
+            let delivery = Origin()
+            let signedSlot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in try await load(delivery) })
+            for remaining in stride(from: 360, through: 5, by: -5) {
+                let stamp = Int(viewer.now.timeIntervalSince1970) + lifetime
+                await delivery.signed(URL(string: target.absoluteString + "?expires=\(stamp)")!)
+                signedSlot.update(key, position: Double(1000 - remaining), duration: 1000, eligible: true,
+                                  expectedSize: nil, allow: { true }, current: { true })
+                for _ in 0..<100 where signedSlot.busy { try await Task.sleep(nanoseconds: 3_000_000) }
+                viewer.now.addTimeInterval(5)
+            }
+            viewer.now.addTimeInterval(6)
+            check((signedSlot.take(key) != nil) == (lifetime > 120),
+                  "a partial \(lifetime)-second redirect needs runway for uncached ranges after handoff")
+            let calls = await delivery.calls
+            check(calls.filter { $0.url == source }.count == (lifetime > 120 && lifetime < 480 ? 2 : 1),
+                  "only one renewal for a \(lifetime)-second link that cannot survive the advance")
+        }
+        let stale = Origin()
+        let changedSlot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in try await load(stale) })
+        for pos in [640, 960, 980] {
+            if pos == 960 { await stale.replace() }
+            await stale.signed(URL(string: target.absoluteString + "?exp=\(Int(viewer.now.timeIntervalSince1970) + 300)")!)
+            changedSlot.update(key, position: Double(pos), duration: 1000, eligible: true, expectedSize: nil,
+                               allow: { true }, current: { true })
+            for _ in 0..<100 where changedSlot.busy { try await Task.sleep(nanoseconds: 3_000_000) }
+            viewer.now.addTimeInterval(pos == 640 ? 320 : 20)
+        }
+        check(changedSlot.take(key) == nil, "a changed file cannot replace the confirmed video during link renewal")
+        check(await stale.calls.filter { $0.url == source }.count == 2, "a failed renewal never loops")
         let untrusted = URL(string: "https://addon.example/access/secret.mkv?token=private")!
         var rejected = false
         do {

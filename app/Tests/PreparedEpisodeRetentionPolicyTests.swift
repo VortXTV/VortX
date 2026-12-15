@@ -362,6 +362,38 @@ struct PreparedEpisodeRetentionPolicyTests {
             ),
             "a wall clock that moved backwards cannot vouch for a value"
         )
+        // A source picked 40% into a long episode must still be current when the decoder opens it.
+        for minutes in [23, 45, 50, 52, 60, 90] {
+            let runtime = Double(minutes * 60)
+            let acquired = runtime * 0.4
+            let atWindow = preparedAt.addingTimeInterval(runtime - 360 - acquired)
+            let replace = PreparedEpisodeAttemptPolicy.needsNewSelection(
+                preparedAt: preparedAt, now: atWindow, position: runtime - 360, duration: runtime)
+            expect(replace == (minutes >= 50), "projected 30-minute lifetime includes the countdown for \(minutes) minutes")
+            expect(!PreparedEpisodeAttemptPolicy.needsNewSelection(
+                preparedAt: preparedAt, now: atWindow, position: runtime - 361, duration: runtime),
+                "do not reselect before the six-minute window")
+            var simulated = PreparedEpisodeAttemptPolicy()
+            let early = simulated.evaluate(targetEpisodeID: "show:1:2", position: acquired,
+                                           duration: runtime, now: 100)!
+            _ = simulated.complete(early, succeeded: true, now: 101)
+            let attempt = simulated.evaluate(targetEpisodeID: "show:1:2", position: runtime - 360,
+                duration: runtime, now: 2000, replaceForAdvance: replace)
+            if minutes >= 50 {
+                expect(attempt?.nearCredits == true && attempt?.refreshesReadyValue == false,
+                       "an expiring pick needs a fresh selection, not a speculative URL refresh")
+                if let attempt {
+                    _ = simulated.complete(attempt, succeeded: false, now: 2001)
+                    expect(simulated.evaluate(targetEpisodeID: "show:1:2", position: runtime - 50,
+                        duration: runtime, now: 2300, replaceForAdvance: true) == nil,
+                        "a failed final replacement cannot spend another request")
+                }
+            } else {
+                expect(attempt?.refreshesReadyValue == true, "a short episode keeps its original receipt")
+            }
+        }
+        expect(PreparedEpisodeAttemptPolicy.needsNewSelection(preparedAt: preparedAt, now: preparedAt.addingTimeInterval(-1),
+            position: 1_150, duration: 1_500), "backwards wall time cannot validate an old candidate")
         var ttl = PreparedEpisodeAttemptPolicy()
         ttl.preparedValueExpired()
         expect(!ttl.ready && ttl.evaluate(
@@ -700,6 +732,14 @@ struct PreparedEpisodeRetentionPolicyTests {
             contentsOf: root.appendingPathComponent("app/Sources/PlayerScreen.swift"),
             encoding: .utf8
         )
+        if let player, let accepted = player.range(of: "guard accepted, completion == .ready, let result"),
+           let publish = player.range(of: "preparedEpisode = result", range: accepted.upperBound..<player.endIndex) {
+            let handoff = player[accepted.upperBound..<publish.lowerBound]
+            expect(handoff.contains("!attempt.refreshesReadyValue") && handoff.contains("nextVideo.invalidate()"),
+                   "a fresh selection after a pause drops old bytes even when the add-on reuses its URL")
+        } else {
+            expect(false, "missing acceptance of replacement episode")
+        }
         if let detail,
            let create = detail.range(of: "prepareWarmTorrentEngine(best, request: request)"),
            let range = detail.range(of: "var mediaRequest = URLRequest(url: url)",

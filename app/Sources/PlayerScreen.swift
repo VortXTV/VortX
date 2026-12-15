@@ -8940,17 +8940,19 @@ struct PlayerScreen: View {
         guard isEpisodePlaybackContext, seriesStickyKey != nil, downloadedPlayback == nil,
               let profile = ProfileStore.shared.activeID?.uuidString else { return nil }
         let ref = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
-        let evidence: [CoreStreamSourceGroup]
-        if let meta = pendingAdvance?.meta ?? curMeta, let panel = isolatedEpisodeSources[meta.videoId] {
-            guard panel.titleID == meta.libraryId, isolatedEpisodeSourceOwner?.isCurrent == true else { return nil }
-            evidence = panel.evidence
-        } else {
-            evidence = currentSourceGroups
-        }
         return WatchedRelease.mountedOrigin(
             stream: currentStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
-            groups: evidence, profile: profile, selectedInstallation: mountedInstallation
+            groups: mountedSourceEvidence, profile: profile, selectedInstallation: mountedInstallation
         )
+    }
+
+    // A superseded load may need restoration between panel refresh and first frame.
+    // Only its attribution can use retained rows. Source selection still uses the live panel.
+    private var mountedSourceEvidence: [CoreStreamSourceGroup] {
+        guard let meta = pendingAdvance?.meta ?? curMeta,
+              let panel = isolatedEpisodeSources[meta.videoId] else { return currentSourceGroups }
+        guard panel.titleID == meta.libraryId, isolatedEpisodeSourceOwner?.isCurrent == true else { return [] }
+        return panel.evidence
     }
 
     private var ownsWatchedRelease: Bool {
@@ -10090,7 +10092,9 @@ struct PlayerScreen: View {
                 && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
                                                       default: PreparedTransportPolicy.bakedDefault)
         }, allow: {
-            guard held.debridRef == nil, held.stream.requestHeaders?.isEmpty ?? true,
+            guard !PreparedEpisodeAttemptPolicy.needsNewSelection(
+                    preparedAt: preparedEpisodeReadyAt, now: Date(), position: position, duration: duration),
+                  held.debridRef == nil, held.stream.requestHeaders?.isEmpty ?? true,
                   ["mkv", "webm", "mp4", "m4v", "mov"].contains(key.source.pathExtension.lowercased()),
                   EpisodePlaybackIdentity.canIssueEpisodeSwitch(currentVideoID: meta.videoId, targetVideoID: key.episode,
                                                                 currentURL: curURL, targetURL: key.source),
@@ -10180,6 +10184,9 @@ struct PlayerScreen: View {
         // first: the source owner below snapshots every installed add-on manifest, so it is built only
         // when the policy would launch an attempt or change its own state.
         var evaluated = nextEpisodeAttemptPolicy
+        let replaceForAdvance = warmedEpisodeID == nextID && preparedEpisode?.isRawTorrent == false
+            && PreparedEpisodeAttemptPolicy.needsNewSelection(
+                preparedAt: preparedEpisodeReadyAt, now: Date(), position: currentTime, duration: duration)
         if warmedEpisodeID == nextID,
            !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
             preparedAt: preparedEpisodeReadyAt, now: Date()
@@ -10200,7 +10207,8 @@ struct PlayerScreen: View {
                                                          default: PreparedTransportPolicy.bakedDefault)
                     && PreparedTransportPolicy.refreshesNearCredits(
                         url: $0.url, requestHeaders: $0.stream.requestHeaders, rawTorrent: $0.isRawTorrent)
-            } ?? false
+            } ?? false,
+            replaceForAdvance: replaceForAdvance
         )
         guard attempt != nil || evaluated != nextEpisodeAttemptPolicy else { return }
         guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
@@ -10209,7 +10217,7 @@ struct PlayerScreen: View {
             nextID, after: curMeta?.videoId, in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) }
         ) else { return }
         let sourceOwner: EpisodeSourceOwner
-        if attempt?.refreshesReadyValue == true {
+        if attempt?.refreshesReadyValue == true || replaceForAdvance {
             // Never stamp a retained URL and its headers with a newly captured account or inventory.
             guard let retainedOwner = preparedEpisodeSourceOwner, retainedOwner.isCurrent,
                   preparedEpisodeChoice == choice, preparedEpisode?.meta.videoId == nextID else {
@@ -10360,6 +10368,9 @@ struct PlayerScreen: View {
                     retirePreparedTorrentEngine(previousLease, reason: "replacement prepared value")
                 }
             }
+            // An add-on can reuse its URL for a new file. Only a rewarm of the
+            // retained selection can keep bytes from the previous receipt.
+            if preparedEpisode != nil, !attempt.refreshesReadyValue { nextVideo.invalidate() }
             preparedEpisode?.preparedRemux?.abandon(reason: "replacement prepared episode")
             warmedEpisodeID = nextID
             preparedEpisode = result
@@ -10616,7 +10627,7 @@ struct PlayerScreen: View {
             url: curURL, headers: curHeaders, stream: stream, debridRef: curDebridRef,
             hint: curHint, binge: curBingeState, isTorrent: curIsTorrent,
             engineVideoID: enginePlayerVideoId,
-            engineAddonBase: stream.flatMap { engineAddonBase(for: $0) }
+            engineAddonBase: stream.flatMap { engineAddonBase(for: $0, groups: mountedSourceEvidence) }
         )
     }
 
@@ -14938,8 +14949,9 @@ struct PlayerScreen: View {
         )
     }
 
-    private func engineAddonBase(for stream: CoreStream) -> String? {
-        WatchedRelease.engineBase(for: stream, groups: currentSourceGroups,
+    private func engineAddonBase(for stream: CoreStream,
+                                 groups: [CoreStreamSourceGroup]? = nil) -> String? {
+        WatchedRelease.engineBase(for: stream, groups: groups ?? currentSourceGroups,
                                   profile: ProfileStore.shared.activeID?.uuidString ?? "",
                                   selectedInstallation: mountedInstallation)
     }

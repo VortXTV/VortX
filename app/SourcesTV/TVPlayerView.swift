@@ -373,17 +373,19 @@ struct TVPlayerView: View {
         guard isEpisodePlaybackContext, seriesStickyKey != nil, downloadedPlayback == nil,
               let profile = ProfileStore.shared.activeID?.uuidString else { return nil }
         let ref = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
-        let evidence: [CoreStreamSourceGroup]
-        if let meta = pendingAdvance?.meta ?? curMeta, let panel = isolatedEpisodeSources[meta.videoId] {
-            guard panel.titleID == meta.libraryId, isolatedEpisodeSourceOwner?.isCurrent == true else { return nil }
-            evidence = panel.evidence
-        } else {
-            evidence = currentSourceGroups
-        }
         return WatchedRelease.mountedOrigin(
             stream: currentStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
-            groups: evidence, profile: profile, selectedInstallation: mountedInstallation
+            groups: mountedSourceEvidence, profile: profile, selectedInstallation: mountedInstallation
         )
+    }
+
+    // A superseded load may need restoration between panel refresh and first frame.
+    // Only its attribution can use retained rows. Source selection still uses the live panel.
+    private var mountedSourceEvidence: [CoreStreamSourceGroup] {
+        guard let meta = pendingAdvance?.meta ?? curMeta,
+              let panel = isolatedEpisodeSources[meta.videoId] else { return currentSourceGroups }
+        guard panel.titleID == meta.libraryId, isolatedEpisodeSourceOwner?.isCurrent == true else { return [] }
+        return panel.evidence
     }
 
     private var ownsWatchedRelease: Bool {
@@ -12034,7 +12036,7 @@ struct TVPlayerView: View {
             url: curURL, headers: curHeaders, stream: stream, debridRef: curDebridRef,
             hint: curHint, binge: curBinge, isTorrent: curIsTorrent, isLive: curIsLive,
             engineVideoID: enginePlayerVideoId,
-            engineAddonBase: stream.flatMap { engineAddonBase(for: $0) },
+            engineAddonBase: stream.flatMap { engineAddonBase(for: $0, groups: mountedSourceEvidence) },
             resumeSeconds: resumeSeconds
         )
     }
@@ -12811,11 +12813,13 @@ struct TVPlayerView: View {
         // A value older than thirty minutes (a long pause, a sleeping box) is dropped here and prepared again
         // once in the final six minutes. Its Up next pick stays: a debrid pick can still be re-minted at the press.
         if let held = preloaded, held.episodeID == next.id, held.generation == preloadTarget.generation,
-           !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: held.preparedAt, now: Date()),
+           (!PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: held.preparedAt, now: Date())
+                || PreparedEpisodeAttemptPolicy.needsNewSelection(
+                    preparedAt: held.preparedAt, now: Date(), position: currentTime, duration: duration)),
            preloadPolicy.preparedValueExpired(for: preloadTarget) {
             let age = Int(Date().timeIntervalSince(held.preparedAt))
             DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(next.id)) age=\(age)s; preparing again in the final six minutes")
-            discardPreparedEpisode(held, reason: "prepared value older than thirty minutes", keepPersistedPick: true)
+            discardPreparedEpisode(held, reason: "prepared value expires before advance", keepPersistedPick: true)
         }
         var evaluated = preloadPolicy
         guard let attempt = evaluated.evaluate(
