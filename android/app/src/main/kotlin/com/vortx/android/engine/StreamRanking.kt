@@ -1224,7 +1224,15 @@ object StreamRanking {
     /// sources cannot bury every other add-on's answers.
     private const val PER_ADDON_CAP = 12
 
-    private val scoreCache = ConcurrentHashMap<String, Int>()
+    // Add-ons can reuse an ID across episodes, refreshed files and delivery types.
+    // Preserve field boundaries for language detection. No URL, hash or request headers are retained.
+    private data class ScoreKey(
+        val title: String, val description: String?, val quality: String?, val filename: String?,
+        val mediaServer: Boolean, val usenet: Boolean, val torrent: Boolean,
+        val hasUrl: Boolean, val hasHash: Boolean, val preferences: String, val demoted: Boolean,
+    )
+
+    private val scoreCache = ConcurrentHashMap<ScoreKey, Int>()
 
     /// Drop memoized scores; called when ranking preferences or pins change (scores embed them). Mirrors
     /// Apple `invalidateCaches`.
@@ -1232,12 +1240,15 @@ object StreamRanking {
         scoreCache.clear()
     }
 
-    /// The score for [source] under [prefs]. Memoized by (stream id + preference fingerprint) so two
-    /// different snapshots never share a cached score, mirroring Apple's per-preference cache invalidation.
+    /// A score is reusable only when the fields read by computeScore and the preferences agree.
     fun score(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): Int {
         // Add-ons may reuse a handle for a changed title. Never reuse a demotion after a list match changes.
         val demoted = prefs.patterns.active && prefs.avoidBehavior == "rank" && prefs.patterns.matches(qualityText(source))
-        val key = source.id + "\u0000" + prefs.cacheTag + if (demoted) "|imported" else ""
+        val key = ScoreKey(
+            source.title, source.description, source.quality, source.filename,
+            source.isMediaServer, source.isUsenet, source.isTorrent,
+            source.url != null, source.infoHash != null, prefs.cacheTag, demoted,
+        )
         scoreCache[key]?.let { return it }
         val value = computeScore(source, prefs)
         if (scoreCache.size > 32_768) scoreCache.clear()
