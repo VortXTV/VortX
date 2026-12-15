@@ -2844,6 +2844,7 @@ struct PlayerScreen: View {
     @State private var committedLoadToken: PlayerLoadToken?
     @State private var uncommittedIdentityBlocked = false
     /// The one add-on fallback of the load that opened a prepared final URL.
+    @State private var nextVideo = NextVideoPreloader(maxAge: PreparedTransportPolicy.maxAge)
     @State private var finalTransportFallback = PreparedTransportFallback<PlayerLoadToken>()
     @State private var persistenceBlockedForExit = false
     private var hasUncommittedIssuedMedia: Bool {
@@ -5078,10 +5079,11 @@ struct PlayerScreen: View {
                     // cold-starts" case). The attempt policy bounds retries, re-warms once late in the
                     // episode, refreshes an expired value, and reserves one final credits recovery.
                     if assetSanityAccepted, !effectivelyLive,
-                       ((duration > 60 && d / duration >= PreparedEpisodeAttemptPolicy.halfwayFraction)
-                        || (duration <= 0 && d >= PreparedEpisodeAttemptPolicy.durationlessStartSeconds)) {
+                       (duration <= 0 || duration > 60),
+                       PreparedEpisodeAttemptPolicy.isCommitted(position: d, duration: duration) {
                         warmNextIfNeeded()
                     }
+                    updateNextVideo(position: d, accepted: assetSanityAccepted)
                     // In the last 150 s, once the next episode's URL has settled, let mpv open it while this
                     // one ends, so the auto-advance adopts that open (BingePrefetchHandoff.swift).
                     if assetSanityAccepted, !effectivelyLive { armBingePrefetchIfEligible(position: d) }
@@ -6194,6 +6196,7 @@ struct PlayerScreen: View {
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
         if issuedToken == nil { avSurfaceResumeOrigin = priorSurfaceResumeOrigin }
         if let issuedToken {
+            nextVideo.didLoad(opensFinalTransport ? finalTransport : nil)
             // Only the load that opened a final URL may fall back to the add-on link, once.
             if opensFinalTransport {
                 finalTransportFallback.arm(owner: issuedToken)
@@ -10064,6 +10067,39 @@ struct PlayerScreen: View {
         return nil
     }
 
+    private func updateNextVideo(position: Double, accepted: Bool) {
+        guard let held = preparedEpisode, let owner = preparedEpisodeSourceOwner,
+              let choice = preparedEpisodeChoice, let meta = curMeta else { return }
+        let key = NextVideoPreloader.Key(episode: held.meta.videoId,
+                                         generation: nextEpisodePreparationGeneration, source: held.url)
+        // A transient pause or buffering sample can delay a new read. Only an
+        // ownership or policy change revokes a request already sent to the add-on.
+        let eligible = accepted && hasStartedPlaying && !buffering && !isPaused && !scrubbing
+        nextVideo.update(key, position: position, duration: duration, eligible: eligible,
+                         expectedSize: held.stream.behaviorHints?.videoSize, authorized: {
+            !loadFailed && !playbackExited && !effectivelyLive && !skipEditActive && !castOwnsPlayback && episodeAdvanceInFlightTarget == nil
+                && !sleepAtEpisodeEnd && !upNextSuppressed && downloadedPlayback == nil
+                && coordinator.player is MPVMetalViewController
+                && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                      default: PreparedTransportPolicy.bakedDefault)
+        }, allow: {
+            guard held.debridRef == nil, held.stream.requestHeaders?.isEmpty ?? true,
+                  ["mkv", "webm", "mp4", "m4v", "mov"].contains(key.source.pathExtension.lowercased()),
+                  EpisodePlaybackIdentity.canIssueEpisodeSwitch(currentVideoID: meta.videoId, targetVideoID: key.episode,
+                                                                currentURL: curURL, targetURL: key.source),
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core), ownsWatchedRelease,
+                  choice == seriesStickyKey.map({ SeriesSourceSticky.currentSnapshot(for: $0) }), canNextEpisode,
+                  WatchedRelease.isSuccessor(key.episode, after: meta.videoId,
+                                             in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) }),
+                  owner.watchedRelease(choice)?.admitsPrepared(held.stream, url: key.source, base: held.engineAddonBase) == true,
+                  !PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: meta),
+                  !BingePrefetchArmGate.stillWatchingDue(promptEnabled: stillWatchingPromptEnabled,
+                      consecutiveAutoAdvances: consecutiveAutoAdvances, after: stillWatchingAfterEpisodes)
+            else { return false }
+            return true
+        }, current: { owner.isCurrent })
+    }
+
     /// Arms the libmpv prefetch of the next episode (BingePrefetchHandoff.swift) on a tick whose end would
     /// auto-advance to the prepared episode, once that episode's URL can no longer change before the advance.
     /// The controller arms once per load and refuses another request identity.
@@ -10427,6 +10463,7 @@ struct PlayerScreen: View {
         keepPersistedPick: Bool = false,
         resetAttemptPolicy: Bool = true
     ) {
+        nextVideo.invalidate()
         // Every in-session reason (source, audio, continuity, owner change) also retires the persisted pick.
         if !keepPersistedPick { removePersistedPreparedPick() }
         nextEpisodePreparationGeneration &+= 1
@@ -10562,6 +10599,7 @@ struct PlayerScreen: View {
         switchingEpisode = false
         coordinator.player?.invalidateLoadToken()
         // Exit keeps the persisted pick: it is what Continue Watching "Up next" starts directly.
+        nextVideo.stop()
         invalidatePreparedEpisode(reason: "player exit", keepPersistedPick: true)
     }
 
@@ -10679,7 +10717,11 @@ struct PlayerScreen: View {
             return false
         }
         let rejectedStreams = languageRejectedStreams
+        let heldGeneration = nextEpisodePreparationGeneration
         let retainedPreparedEpisode = takePreparedEpisode(for: videoId)
+        let buffered = nextVideo.take(retainedPreparedEpisode.map {
+            .init(episode: $0.meta.videoId, generation: heldGeneration, source: $0.url)
+        })
         if let pending = pendingAdvance,
            IssuedPendingEpisodeReentryPolicy.shouldPreserve(
             issued: pending.issued, terminal: pending.terminal
@@ -10909,7 +10951,11 @@ struct PlayerScreen: View {
             // A prefetch armed for this episode and link opens exactly the URL it froze, even if a refresh landed
             // since: any other URL would make mpv drop the open it already made. Only while mpv can still adopt
             // that open and a frozen final URL is inside the transport age limit.
-            let finalTransport = BingePrefetchArmRecord.advanceTransport(
+            let useBuffer = coordinator.player is MPVMetalViewController
+                && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                      default: PreparedTransportPolicy.bakedDefault)
+            let mounted = useBuffer ? nextVideo.open(buffered, episode: es.meta.videoId, source: es.url) : nil
+            let finalTransport = mounted ?? BingePrefetchArmRecord.advanceTransport(
                 bingePrefetchArm, reusableURL: (coordinator.player as? MPVMetalViewController)?.bingePrefetchReusableURL,
                 episodeID: es.meta.videoId, sourceURL: es.url, now: Date(), adopt: adoptTransport)
             bingePrefetchArm = nil
@@ -10926,6 +10972,7 @@ struct PlayerScreen: View {
                 expectedPreparedRemuxOwner: expectedPreparedRemuxOwner,
                 finalTransport: finalTransport
             )
+            if !issued { nextVideo.discardOpening() }
             admissionCommandIssued = issued
             if issued, advancesEpisode { currentEpisodeIsInPlayerAdvance = true }
             if issued {

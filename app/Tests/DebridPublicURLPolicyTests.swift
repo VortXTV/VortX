@@ -52,6 +52,11 @@ struct DebridPublicURLPolicyTests {
                "multicast DNS answer is rejected")
         expect(!permits("https://cdn.example.test/video.mkv", addresses: []), "unresolved host is rejected")
 
+        for host in ["127.0.0.1", "10.0.0.7", "[::1]", "[fd00::7]", "[::ffff:127.0.0.1]"] {
+            expect(!permits("https://\(host)/video.mkv", addresses: ["8.8.8.8"]),
+                   "a resolver cannot replace a non-public numeric address")
+        }
+
         let publicRedirect = URLRequest(url: URL(string: "https://redirect.example.test/path")!)
         let privateRedirect = URLRequest(url: URL(string: "https://127.0.0.1/path")!)
         expect(DebridPublicURLPolicy.permittedRedirectRequest(publicRedirect, resolvingAddresses: { _ in ["8.8.8.8"] }) != nil,

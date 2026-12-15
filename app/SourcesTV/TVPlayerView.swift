@@ -1073,6 +1073,7 @@ struct TVPlayerView: View {
     @State private var pendingBoundaryAdvanceAfterPlay = false
     @State private var uncommittedIdentityBlocked = false
     /// The one add-on fallback of the load that opened a prepared final URL.
+    @State private var nextVideo = NextVideoPreloader(maxAge: PreparedTransportPolicy.maxAge)
     @State private var finalTransportFallback = PreparedTransportFallback<PlayerLoadToken>()
     @State private var persistenceBlockedForExit = false
     private var hasUncommittedIssuedMedia: Bool {
@@ -2353,6 +2354,7 @@ struct TVPlayerView: View {
         VortXSyncManager.shared.releasePlaybackProgressUploads(
             owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
         LoopbackPlaybackAssertion.end()   // #130: release the loopback-playback background assertion
+        nextVideo.stop()
         invalidateNextEpisodePreparation(reason: "player view disappeared", keepPersistedPick: true)
         invalidateLocalTrickplayCapture()
         cancelAssetSanityObservationDeadline()
@@ -2990,11 +2992,11 @@ struct TVPlayerView: View {
                 // triggers alone never fired for them and the next episode never prewarmed - the "next episode
                 // used to prefetch/prewarm, now it cold-starts" regression. preload/warm are idempotent per ep.
                 if assetSanityAccepted,
-                   ((duration > 0 && d / duration >= 0.4) || (duration <= 0 && d >= 90)) {
+                   NextEpisodePreloadPolicy.isCommitted(position: d, duration: duration) {
                     preloadNextIfNeeded()
                 }
-                // Wake the provider (ranged read of the preloaded source): near the end when duration is known,
-                // or once we're a few minutes in when it isn't (best-effort for durationless streams).
+                updateNextVideo(position: d, accepted: assetSanityAccepted)
+                // Wake the provider (ranged read of the preloaded source) only in the final six minutes.
                 if assetSanityAccepted,
                    NextEpisodePreloadPolicy.isTransportWarmEligible(
                     position: d,
@@ -5382,6 +5384,7 @@ struct TVPlayerView: View {
             "source attempt route=\(route) headers=\(safeHeaderReceipt(headers)) issued=\(issuedToken != nil) hop=\(sourceHops)"
         )
         if let issuedToken {
+            nextVideo.didLoad(route == "libmpv-final" ? finalTransport : nil)
             // Only the load that opened a final URL may fall back to the add-on link, once.
             if route == "libmpv-final" {
                 finalTransportFallback.arm(owner: issuedToken)
@@ -12191,6 +12194,9 @@ struct TVPlayerView: View {
         } else {
             preparedEpisode = nil
         }
+        let buffered = nextVideo.take(preparedEpisode.map {
+            .init(episode: $0.episodeID, generation: $0.generation, source: $0.url)
+        })
         // An early Next refuses an unwarmed raw-torrent preparation and resolves cold, which usually ranks the same
         // hash first. Hold that engine through the cold resolve, under the generation this advance claims below
         // (no return in between), so the invalidation does not remove a swarm the cold pick is about to reuse.
@@ -12334,7 +12340,11 @@ struct TVPlayerView: View {
                 // A prefetch armed for this episode and link opens exactly the URL it froze: any other URL would
                 // make mpv drop the open it already made. Only while mpv can still adopt that open and a frozen
                 // final URL is inside the transport age limit.
-                let finalTransport = BingePrefetchArmRecord.advanceTransport(
+                let useBuffer = coordinator.player is MPVMetalViewController
+                    && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                          default: PreparedTransportPolicy.bakedDefault)
+                let mounted = useBuffer ? nextVideo.open(buffered, episode: v.id, source: pre.url) : nil
+                let finalTransport = mounted ?? BingePrefetchArmRecord.advanceTransport(
                     bingePrefetchArm, reusableURL: (coordinator.player as? MPVMetalViewController)?.bingePrefetchReusableURL,
                     episodeID: v.id, sourceURL: pre.url, now: Date(), adopt: adoptTransport)
                 bingePrefetchArm = nil
@@ -12350,6 +12360,7 @@ struct TVPlayerView: View {
                     finalTransport: finalTransport,
                     nativeSource: .incoming(pre.debridRef?.nativeUsenetLease)
                 ) else {
+                    nextVideo.discardOpening()
                     discardPreparedEpisode(pre, reason: "player rejected prepared episode command")
                     if episodeSwitchIsCurrent(
                         generation: episodeGeneration, sourceGeneration: sourceGeneration,
@@ -12764,12 +12775,7 @@ struct TVPlayerView: View {
         guard downloadedPlayback == nil else { return }
         guard !switchingEpisode, !leftPlayback,
               let i = episodeIndex, i + 1 < allEpisodes.count else { return }
-        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
-        guard sourceOwner.isCurrent else { return }
         let next = allEpisodes[i + 1]
-        guard ownsWatchedRelease, WatchedRelease.isSuccessor(
-            next.id, after: curMeta?.videoId, in: allEpisodes.map { ($0.id, $0.season, $0.episode) }
-        ) else { return }
         var preloadTarget = NextEpisodePreloadPolicy.Target(
             episodeID: next.id, generation: preloadGeneration
         )
@@ -12778,20 +12784,30 @@ struct TVPlayerView: View {
             preloadTarget = .init(episodeID: next.id, generation: preloadGeneration)
         }
         // A value older than thirty minutes (a long pause, a sleeping box) is dropped here and prepared again
-        // once in the credits window. Its Up next pick stays: a debrid pick can still be re-minted at the press.
+        // once in the final six minutes. Its Up next pick stays: a debrid pick can still be re-minted at the press.
         if let held = preloaded, held.episodeID == next.id, held.generation == preloadTarget.generation,
            !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: held.preparedAt, now: Date()),
            preloadPolicy.preparedValueExpired(for: preloadTarget) {
             let age = Int(Date().timeIntervalSince(held.preparedAt))
-            DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(next.id)) age=\(age)s; preparing again in the credits window")
+            DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(next.id)) age=\(age)s; preparing again in the final six minutes")
             discardPreparedEpisode(held, reason: "prepared value older than thirty minutes", keepPersistedPick: true)
         }
-        guard let attempt = preloadPolicy.evaluate(
+        var evaluated = preloadPolicy
+        guard let attempt = evaluated.evaluate(
             target: preloadTarget,
             position: currentTime,
             duration: duration,
             now: ProcessInfo.processInfo.systemUptime
+        ) else {
+            if evaluated != preloadPolicy { preloadPolicy = evaluated }
+            return
+        }
+        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
+        guard sourceOwner.isCurrent else { return }
+        guard ownsWatchedRelease, WatchedRelease.isSuccessor(
+            next.id, after: curMeta?.videoId, in: allEpisodes.map { ($0.id, $0.season, $0.episode) }
         ) else { return }
+        preloadPolicy = evaluated
 
         let providers = sourceOwner.providers(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id)
         // Snapshot the main-actor @State continuity hints here (on the main actor) so the background
@@ -13164,6 +13180,7 @@ struct TVPlayerView: View {
     /// Every in-session reason (source, audio, continuity, owner or engine change) also retires the Up next pick.
     /// Leaving the player and a cold advance keep it, as on iPhone: Home decides at the press whether it still fits.
     private func invalidateNextEpisodePreparation(reason: String, keepPersistedPick: Bool = false) {
+        nextVideo.invalidate()
         if !keepPersistedPick { removePersistedPreparedPick() }
         preloadGeneration &+= 1
         preloadTask?.cancel()
@@ -13225,6 +13242,7 @@ struct TVPlayerView: View {
     private func discardPreparedEpisode(_ episode: PreloadedEpisode, reason: String, keepPersistedPick: Bool = false) {
         guard preloaded?.episodeID == episode.episodeID,
               preloaded?.generation == episode.generation else { return }
+        nextVideo.invalidate()
         if !keepPersistedPick { removePersistedPreparedPick() }
         abandonPreparedTorrentEngine(fallback: episode)
         episode.preparedRemux?.abandon(reason: reason)
@@ -13570,6 +13588,40 @@ struct TVPlayerView: View {
         }
     }
 
+    private func updateNextVideo(position: Double, accepted: Bool) {
+        guard let held = preloaded, held.generation == preloadGeneration,
+              let owner = preloadedSourceOwner,
+              preloadPolicy.isReady(for: .init(episodeID: held.episodeID, generation: held.generation)),
+              let choice = held.choice, let meta = curMeta else { return }
+        let key = NextVideoPreloader.Key(episode: held.episodeID, generation: held.generation, source: held.url)
+        // A transient pause or buffering sample can delay a new read. Only an
+        // ownership or policy change revokes a request already sent to the add-on.
+        let eligible = accepted && hasStartedPlaying && !buffering && !isPaused && !scrubbing
+        nextVideo.update(key, position: position, duration: duration, eligible: eligible,
+                         expectedSize: held.stream.behaviorHints?.videoSize, authorized: {
+            !loadFailed && !leftPlayback && !isCurrentLiveStream && !switchingEpisode && pendingAdvance == nil
+                && !sleepAtEpisodeEnd && !upNextSuppressed && downloadedPlayback == nil
+                && coordinator.player is MPVMetalViewController
+                && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                      default: PreparedTransportPolicy.bakedDefault)
+        }, allow: {
+            guard held.debridRef == nil, held.stream.requestHeaders?.isEmpty ?? true,
+                  ["mkv", "webm", "mp4", "m4v", "mov"].contains(key.source.pathExtension.lowercased()),
+                  EpisodePlaybackIdentity.canIssueEpisodeSwitch(currentVideoID: meta.videoId, targetVideoID: key.episode,
+                                                                currentURL: curURL, targetURL: key.source),
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core), ownsWatchedRelease,
+                  choice == continuityChoice, hasNextEpisode,
+                  WatchedRelease.isSuccessor(key.episode, after: meta.videoId,
+                                             in: allEpisodes.map { ($0.id, $0.season, $0.episode) }),
+                  owner.watchedRelease(choice)?.admitsPrepared(held.stream, url: key.source, base: held.addonBase) == true,
+                  !PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: meta),
+                  !BingePrefetchArmGate.stillWatchingDue(promptEnabled: stillWatchingPromptEnabled,
+                      consecutiveAutoAdvances: consecutiveAutoAdvances, after: stillWatchingAfterEpisodes)
+            else { return false }
+            return true
+        }, current: { owner.isCurrent })
+    }
+
     /// Arms the libmpv prefetch of the held next episode (BingePrefetchHandoff.swift) in the last 150 s, on a
     /// tick whose end would hand off to playNext, once the near-credits refresh can no longer move its URL.
     /// Baked off on Apple TV; the remote switch turns it on.
@@ -13834,6 +13886,7 @@ struct TVPlayerView: View {
         subtitleTiming.endPlayback()   // writes a debounced hand timing at once and removes the load's subtitle files
         invalidateEpisodeResolution()
         eofFrozenAtTerminal = false; terminalAdvanceDeadlineTask?.cancel(); terminalAdvanceDeadlineTask = nil
+        nextVideo.stop()
         invalidateNextEpisodePreparation(reason: "playback exit", keepPersistedPick: true)
         avToMPVHandoffTask?.cancel()
         invalidateLocalTrickplayCapture()

@@ -1,0 +1,425 @@
+import Foundation
+
+private let source = URL(string: "https://addon.example/api/next/video.mkv")!
+private let target = URL(string: "https://delivery.example/video.mkv")!
+private let tag = "\"edition-42\""
+private let headBytes = 64
+private let tailBytes = 16
+private let content = Data([0x1a, 0x45, 0xdf, 0xa3] + (4..<240).map(UInt8.init))
+
+private actor Origin {
+    enum Fault: CaseIterable {
+        case insecure, credentials, loopback, loop, badStatus, missingRange, differentRange
+        case noValidator, weakValidator, html, badMedia, truncated, tooLong, changed, compressed
+    }
+    var calls: [PinnedHTTPClient.Request] = []
+    var revokeDuringBody = false
+    var switched = false
+    var useDate = false
+    var dateAge = 0
+    var playlist = false
+    var redirected: URL?
+    func signed(_ url: URL) { redirected = url }
+    var fault: Fault?
+
+    func useDate(age: Int) { useDate = true; dateAge = age }
+    func revokeAfterHead() { revokeDuringBody = true }
+    func redirectToPlaylist() { playlist = true }
+    var valid = true
+
+    init(_ fault: Fault? = nil) { self.fault = fault }
+    func revoke() { valid = false }
+    func replace() { fault = .changed; switched = true }
+
+    var stream: CommunityStreamGateway.StreamOperation {
+        get {
+            { request, head, body in
+                try await self.serve(request, head, body)
+            }
+        }
+    }
+
+    private func serve(_ req: PinnedHTTPClient.Request,
+                       _ head: @Sendable (PinnedHTTPClient.ResponseHead) async throws -> Void,
+                       _ body: @Sendable (Data) async throws -> Void) async throws {
+        calls.append(req)
+        guard req.url == source || req.url == target || req.url == redirected else { throw URLError(.unsupportedURL) }
+        if req.url == source {
+            var location = playlist ? "https://delivery.example/playlist.m3u8" : target.absoluteString
+            if let redirected { location = redirected.absoluteString }
+            switch fault {
+            case .credentials: location = "https://user:pw@delivery.example/video.mkv"
+            case .insecure: location = "http://delivery.example/video.mkv"
+            case .loopback: location = "https://127.0.0.1/video.mkv"
+            case .loop: location = source.absoluteString
+            default: break
+            }
+            try await head(.init(statusCode: 302, headers: ["location": location]))
+            return
+        }
+        let range = req.headers["Range"]!.dropFirst(6).split(separator: "-").compactMap { Int($0) }
+        let first = range[0], last = min(range[1], content.count - 1)
+        var bytes = content.subdata(in: first..<(last + 1))
+        var fields = [
+            "content-type": "video/x-matroska", "content-length": String(bytes.count),
+            "content-range": "bytes \(first)-\(last)/\(content.count)", "etag": tag,
+        ]
+        if useDate {
+            fields.removeValue(forKey: "etag")
+            fields["last-modified"] = "Sun, 06 Nov 1994 08:49:37 GMT"
+            fields["date"] = dateAge == 90 ? "Sun, 06 Nov 1994 08:51:07 GMT" : "Sun, 06 Nov 1994 08:49:37 GMT"
+        }
+        switch fault {
+        case .missingRange: fields.removeValue(forKey: "content-range")
+        case .differentRange: fields["content-range"] = "bytes 1-64/240"
+        case .noValidator: fields.removeValue(forKey: "etag")
+        case .weakValidator: fields["etag"] = "W/" + tag
+        case .html: fields["content-type"] = "text/html"
+        case .badMedia: bytes = Data(repeating: 0, count: bytes.count)
+        case .truncated: bytes.removeLast()
+        case .tooLong: bytes.append(0)
+        case .changed: if first != 0 || switched { fields["etag"] = "\"different\"" }
+        case .compressed: fields["content-encoding"] = "gzip"
+        default: break
+        }
+        try await head(.init(statusCode: fault == .badStatus ? 200 : 206, headers: fields))
+        try await body(bytes.prefix(3))
+        if revokeDuringBody { valid = false }
+        try await body(bytes.dropFirst(3))
+    }
+}
+
+@main
+private enum NextVideoBufferTests {
+    @MainActor private static var checks = 0
+    @MainActor private static var failures = 0
+
+    @MainActor private static func check(_ ok: Bool, _ message: String) {
+        if !ok { print("FAIL \(message)"); failures += 1 }
+        checks += 1
+    }
+
+    static func load(_ origin: Origin, size: Int64? = nil) async throws -> NextVideoBuffer {
+        try await NextVideoBuffer.load(source: source, expectedSize: size, headBytes: headBytes,
+                                       tailBytes: tailBytes, stream: await origin.stream,
+                                       current: { await origin.valid })
+    }
+
+    static func get(_ url: URL, _ range: String?, head: Bool = false) async throws -> (Data, Int, String?) {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        req.httpMethod = head ? "HEAD" : "GET"
+        req.setValue(range.map { "bytes=" + $0 }, forHTTPHeaderField: "Range")
+        let (bytes, response) = try await URLSession.shared.data(for: req)
+        let http = response as! HTTPURLResponse
+        return (bytes, http.statusCode, http.value(forHTTPHeaderField: "Content-Range"))
+    }
+
+    @MainActor private final class Viewer {
+        var valid = true
+        var now = Date()
+        var opens = 0
+        var retiring: URL?
+        func retireDuringRead(_ gateway: CommunityStreamGateway) -> Bool {
+            opens += 1
+            if opens == 3, let retiring { gateway.retireBufferedFile(retiring) }
+            return true
+        }
+        var approved = true
+    }
+
+    private actor Delay {
+        var calls = 0
+        func begin() { calls += 1 }
+    }
+
+    @MainActor private static func socketDeadlines() async throws {
+        let delay = Delay()
+        let gateway = CommunityStreamGateway(streamOperation: { _, head, body in
+            await delay.begin()
+            try await Task.sleep(nanoseconds: 630_000_000)
+            try await head(.init(statusCode: 200, headers: ["content-length": "3"]))
+            try await body(Data("one".utf8))
+        })
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<12 { group.addTask { try await gateway.start() } }
+            try await group.waitForAll()
+        }
+        defer { gateway.stop() }
+        let url = try gateway.register(upstream: source)
+        do {
+            try await PinnedHTTPClient.delayedSingleSend(url, delayBudget: 2.4)
+            check(true, "one resolver can use the remaining response budget")
+        } catch { check(false, "lost the only resolver request after one eighth of the response budget") }
+        do {
+            try await PinnedHTTPClient.delayedSingleSend(url, delayBudget: 0.25)
+            check(false, "a slow resolver still obeys the total deadline")
+        } catch PinnedHTTPClient.Failure.timedOut { check(true, "total deadline still enforced") }
+        check(await delay.calls == 2, "no retries after either request was sent")
+        gateway.stop()
+        try await gateway.start()
+        check((try? gateway.register(upstream: target)) != nil, "listener restarts after stopping")
+    }
+
+    @MainActor private static func sessions() async throws {
+        let viewer = Viewer(), origin = Origin(), gateway = CommunityStreamGateway.shared
+        let key = NextVideoPreloader.Key(episode: "episode-2", generation: 7, source: source)
+        let other = NextVideoPreloader.Key(episode: "episode-2", generation: 8, source: source)
+        let slot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in
+            viewer.opens += 1
+            return try await load(origin)
+        })
+        func tick(_ position: Double, healthy: Bool = true) {
+            slot.update(key, position: position, duration: 1000, eligible: healthy, expectedSize: nil,
+                        authorized: { viewer.approved }, allow: { true }, current: { viewer.valid })
+        }
+        func settle() async throws {
+            for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
+            check(!slot.busy, "operation completed")
+        }
+        tick(639)
+        tick(640, healthy: false)
+        viewer.approved = false
+        tick(641)
+        try await settle()
+        check(viewer.opens == 0, "no preparation before admission")
+        viewer.approved = true
+        for _ in 0..<100 { tick(642) }
+        try await settle()
+        tick(753)
+        check(viewer.opens == 1, "one opener for the same source")
+        check(slot.take(other) == nil, "cannot adopt a different generation")
+        slot.invalidate()
+        tick(780)
+        try await settle()
+        viewer.valid = false
+        check(slot.take(key) == nil, "owner change")
+        viewer.valid = true
+        slot.invalidate()
+        tick(800)
+        try await settle()
+        viewer.now.addTimeInterval(601)
+        check(slot.take(key) == nil, "sleep expired the buffer")
+        slot.invalidate()
+        tick(814)
+        try await settle()
+        let opens = viewer.opens
+        tick(639)
+        tick(640)
+        try await settle()
+        check(viewer.opens == opens && slot.take(key) != nil, "scrubbing across six minutes keeps one prepared file")
+        slot.invalidate()
+        tick(642)
+        try await settle()
+        viewer.approved = false
+        tick(643)
+        check(slot.take(key) == nil, "revoked permission discarded the ready file")
+        viewer.approved = true
+        slot.invalidate()
+        tick(822)
+        try await settle()
+        let prepared = slot.take(key)
+        check(prepared != nil && slot.take(key) == nil, "single use")
+        check(slot.open(prepared, episode: "episode-3", source: source) == nil, "wrong episode")
+        check(slot.open(prepared, episode: key.episode, source: target) == nil, "wrong URL")
+        let local = slot.open(prepared, episode: key.episode, source: key.source)!
+        slot.didLoad(local)
+        let started = try await get(local, "0-10")
+        check(started.1 == 206, "adopted generation is independent of the old preparation")
+        gateway.invalidateCommunity()
+        check(try await get(local, "0-1").1 == 206, "provider refresh kept active playback")
+        let refused = slot.open(prepared, episode: key.episode, source: key.source)!
+        slot.discardOpening()
+        check(try await get(refused, "0-1").1 == 404, "rejected candidate removed")
+        check(try await get(local, "0-1").1 == 206, "rejected candidate kept previous playback")
+        slot.didLoad(nil)
+        let gone = try await get(local, "0-10")
+        check(gone.1 == 404, "next load retired the previous file")
+        let slow = NextVideoPreloader(prepare: { _, _, _ in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            return try await load(origin)
+        })
+        slow.update(key, position: 780, duration: 1000, eligible: true, expectedSize: nil,
+                    allow: { true }, current: { true })
+        await Task.yield()
+        check(slow.take(key) == nil, "pressing Next never waits")
+        try await Task.sleep(nanoseconds: 10_000_000)
+        check(slow.take(key) == nil, "a late opener cannot publish")
+        let discontinuity = NextVideoPreloader(prepare: { _, _, _ in
+            viewer.opens += 1
+            try await Task.sleep(nanoseconds: 12_000_000)
+            return try await load(origin)
+        })
+        let before = viewer.opens
+        func progress(_ healthy: Bool, _ permission: Bool) {
+            discontinuity.update(key, position: 680, duration: 1000, eligible: healthy, expectedSize: nil,
+                                 authorized: { permission }, allow: { true }, current: { viewer.valid })
+        }
+        progress(true, true)
+        progress(false, true)
+        progress(true, true)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        check(viewer.opens == before + 1 && discontinuity.take(key) != nil,
+              "transient buffering tick does not abandon the only opener")
+        progress(true, true)
+        try await Task.sleep(nanoseconds: 3_000_000)
+        progress(true, false)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        check(discontinuity.take(key) == nil, "disabling preload while reading stops publication")
+        let long = Origin()
+        let recheck = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in try await load(long) })
+        func watch(_ pos: Double) async throws {
+            recheck.update(key, position: pos, duration: 3000, eligible: true, expectedSize: nil,
+                           allow: { true }, current: { viewer.valid })
+            for _ in 0..<100 where recheck.busy { try await Task.sleep(nanoseconds: 3_000_000) }
+        }
+        try await watch(2250)
+        try await watch(2639)
+        check(await long.calls.isEmpty, "start at six minutes remaining even on a long episode")
+        try await watch(2640)
+        check(await long.calls.count == 3, "range read starts at six minutes")
+        viewer.now.addTimeInterval(500)
+        try await watch(2840)
+        try await watch(2841)
+        let requests = await long.calls
+        check(requests.count == 4 && requests.last?.headers["Range"] == "bytes=0-15" &&
+              requests.last?.headers["If-Range"] == tag, "one small validation on a long episode")
+        check(requests.filter { $0.url == source }.count == 1, "no second add-on open")
+        viewer.now.addTimeInterval(151)
+        check(recheck.take(key) != nil, "long episode stayed prepared")
+        try await watch(2640)
+        await long.replace()
+        viewer.now.addTimeInterval(501)
+        try await watch(2751)
+        check(recheck.take(key) == nil, "changed file cannot renew")
+        let signed = Origin()
+        let expiry = Int(viewer.now.timeIntervalSince1970) + 300
+        await signed.signed(URL(string: target.absoluteString + "?expires=\(expiry)")!)
+        let expiring = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in try await load(signed) })
+        expiring.update(key, position: 640, duration: 1000, eligible: true, expectedSize: nil,
+                        allow: { true }, current: { true })
+        for _ in 0..<100 where expiring.busy { try await Task.sleep(nanoseconds: 3_000_000) }
+        viewer.now.addTimeInterval(301)
+        check(expiring.take(key) == nil, "an expired delivery URL cannot strand playback after the cached prefix")
+        let untrusted = URL(string: "https://addon.example/access/secret.mkv?token=private")!
+        var rejected = false
+        do {
+            try await PinnedHTTPClient.stream(.init(url: untrusted), resolver: { _ in
+                fatalError("revoked before resolution")
+            }, current: { false }, onHead: { _ in }, onBody: { _ in })
+        } catch { rejected = true }
+        check(rejected, "owner checked before resolving")
+        gateway.stop()
+    }
+
+    @MainActor private static func edgeCases() async throws {
+        let interrupted = Origin()
+        await interrupted.revokeAfterHead()
+        check((try? await load(interrupted)) == nil, "revoked between chunks")
+        let playlist = Origin()
+        await playlist.redirectToPlaylist()
+        _ = try? await load(playlist)
+        check(await playlist.calls.count == 1, "playlist redirect must stop before sending")
+        let unknown = Origin()
+        check((try? await load(unknown, size: 0)) != nil, "zero videoSize means unknown")
+        let dated = Origin()
+        await dated.useDate(age: 90)
+        let receipt = try? await load(dated)
+        check(receipt != nil, "unambiguous modification date")
+        check(await dated.calls.last?.headers["If-Range"] == "Sun, 06 Nov 1994 08:49:37 GMT", "conditional by date")
+        let sameSecond = Origin()
+        await sameSecond.useDate(age: 0)
+        check((try? await load(sameSecond)) == nil, "ambiguous modification date")
+        let small = Origin(.noValidator)
+        let whole = try? await NextVideoBuffer.load(source: source, expectedSize: nil, stream: await small.stream, current: { true })
+        check(whole?.byteCount == content.count, "one complete response needs no splice")
+        let mid = Origin(), gateway = CommunityStreamGateway.shared
+        let buffered = try await load(mid)
+        let url = try buffered.mount(on: gateway, current: { await mid.valid })
+        defer { gateway.retireBufferedFile(url) }
+        await mid.revokeAfterHead()
+        let attempt = try? await get(url, "64-150")
+        check(attempt == nil || attempt!.0.count <= 3, "owner revoked during the open GET")
+    }
+
+    @MainActor static func main() async throws {
+        for (position, duration, expect) in [(639.9, 1000.0, false), (640, 1000, true),
+                                              (4320, 5760, false), (5400, 5760, true),
+                                              (0, 300, false), (1, 300, true), (1, 361, true),
+                                              (0, 0, false), (-1, 300, false), (10, .nan, false),
+                                              (875, 1000, true), (1000, 1000, false),
+                                              (.nan, 1000, false), (400, 0, false), (800, .infinity, false)] {
+            check(NextVideoBuffer.inWindow(position: position, duration: duration) == expect, "at \(position)/\(duration)")
+        }
+        for fault in Origin.Fault.allCases {
+            let origin = Origin(fault)
+            do {
+                _ = try await load(origin)
+                check(false, "accepted \(fault)")
+            } catch { check(true, "rejected \(fault)") }
+            if [.insecure, .credentials, .loopback, .loop].contains(fault) {
+                check(await origin.calls.count == 1, "contacted a rejected redirect")
+            }
+        }
+        let invalid = Origin()
+        await invalid.revoke()
+        check((try? await load(invalid)) == nil, "revoked owner")
+        check(await invalid.calls.isEmpty, "network after revocation")
+        let wrong = Origin()
+        check((try? await load(wrong, size: 1000)) == nil, "wrong size")
+        let origin = Origin(), gateway = CommunityStreamGateway.shared
+        let video = try await load(origin, size: Int64(content.count))
+        let calls = await origin.calls
+        check(calls.map(\.url) == [source, target, target], "only one add-on resolution")
+        check(calls.map { $0.headers["Range"] } == ["bytes=0-63", "bytes=0-63", "bytes=224-239"], "bounded header and index")
+        check(calls.last?.headers["If-Range"] == tag, "same file at end")
+        check(calls.allSatisfy { $0.headers["User-Agent"] == PlayerMediaRequestIdentity.defaultUserAgent }, "same media identity")
+        try await gateway.start()
+        defer { gateway.stop() }
+        let handoff = Viewer()
+        let interrupted = try video.mount(on: gateway, current: { await handoff.retireDuringRead(gateway) })
+        handoff.retiring = interrupted
+        _ = try? await get(interrupted, nil)
+        check(handoff.opens >= 3, "retired while crossing from prefix to network")
+        check(await origin.calls.count == 3, "retiring the route blocked a new origin request")
+        let local = try video.mount(on: gateway, current: { await origin.valid })
+        check(local.host == "127.0.0.1" && !local.absoluteString.contains("example"), "private route")
+        let meta = try await get(local, nil, head: true)
+        check(meta.1 == 200 && meta.0.isEmpty, "local HEAD")
+        for (range, start, end) in [("0-63", 0, 63), ("8-11", 8, 11), ("-12", 228, 239), ("224-", 224, 239)] {
+            let (bytes, code, returned) = try await get(local, range)
+            check(code == 206 && returned == "bytes \(start)-\(end)/240", "range \(range)")
+            check(bytes == content.subdata(in: start..<(end + 1)), "cached \(range)")
+        }
+        check(await origin.calls.count == 3, "no second file open for first bytes or end index")
+        let eof = try await get(local, "240-")
+        check(eof.1 == 416 && eof.2 == "bytes */240", "end of file is not an expired route")
+        for index in 0..<260 {
+            _ = try gateway.register(upstream: URL(string: "https://origin.example/item/\(index)")!)
+        }
+        check(try await get(local, "0-5").1 == 206, "a large source list cannot evict active playback")
+        gateway.invalidateCommunity()
+        let full = try await get(local, nil)
+        check(full.1 == 200 && full.0 == content, "exact file with no gaps or duplicate bytes")
+        let continuation = await origin.calls.last!
+        check(continuation.url == target && continuation.headers["Range"] == "bytes=64-223"
+              && continuation.headers["If-Range"] == tag, "continue only missing bytes with the same validator")
+        let span = try await get(local, "60-71")
+        check(span.0 == content.subdata(in: 60..<72), "overlapping range")
+        await origin.replace()
+        do {
+            let changed = try await get(local, "88-99")
+            check(changed.1 >= 400, "changed bytes delivered")
+        } catch { check(true, "truncated changed response") }
+        await origin.revoke()
+        let after = try await get(local, "0-8")
+        check(after.1 >= 400, "old viewer cannot reuse even a local hit")
+        gateway.retireBufferedFile(local)
+        let retired = try await get(local, "0-8")
+        check(retired.1 == 404, "explicit removal")
+        try await edgeCases()
+        try await sessions()
+        try await socketDeadlines()
+        if failures > 0 { exit(1) }
+        print("Next video buffer passed \(checks) checks")
+    }
+}

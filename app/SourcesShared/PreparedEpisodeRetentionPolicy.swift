@@ -252,10 +252,6 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     static let durationlessStartSeconds = 90.0
     static let nearCreditsRemainingSeconds = 100.0
     static let durationlessNearCreditsSeconds = 300.0
-    /// Same window as the tvOS transport warm: the last quarter or the last three minutes.
-    static let transportRewarmFraction = 0.75
-    static let transportRewarmRemainingSeconds = 180.0
-    static let durationlessTransportRewarmSeconds = 240.0
     /// A value that became ready this recently is already fresh for the re-warm window.
     static let transportRewarmMinimumAge: TimeInterval = 120
     /// A retained HTTP link is refreshed once in this many final seconds, so the final URL the advance may
@@ -299,6 +295,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     static func isCommitted(position: Double, duration: Double) -> Bool {
         duration > 0
             ? position / duration >= halfwayFraction
+                || NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration)
             : position >= durationlessStartSeconds
     }
 
@@ -318,14 +315,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
 
     /// Mirrors `NextEpisodePreloadPolicy.isTransportWarmEligible`. No scheduling side effects.
     static func isTransportRewarmEligible(position: Double, duration: Double) -> Bool {
-        guard position.isFinite, duration.isFinite, position >= 0, duration >= 0 else {
-            return false
-        }
-        if duration > 0 {
-            return position / duration >= transportRewarmFraction
-                || duration - position <= transportRewarmRemainingSeconds
-        }
-        return position >= durationlessTransportRewarmSeconds
+        NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration)
     }
 
     /// Wall-clock freshness for consuming a prepared value. Uptime stops while a Mac sleeps, so the age

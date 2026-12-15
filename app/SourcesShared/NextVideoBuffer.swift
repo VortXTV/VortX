@@ -1,0 +1,444 @@
+import Foundation
+
+#if CINEMA_UI_SMOKE_RENDERER
+// The offline screenshot target excludes every live network path.
+@MainActor
+final class NextVideoPreloader {
+    struct Key { let episode: String; let generation: Int; let source: URL }
+    struct Ready {}
+    init(maxAge: TimeInterval) {}
+    func update(_ key: Key, position: Double, duration: Double, eligible: Bool, expectedSize: Int64?,
+                authorized: () -> Bool, allow: () -> Bool, current: () -> Bool) {}
+    func take(_ key: Key?) -> Ready? { nil }
+    func open(_ ready: Ready?, episode: String, source: URL) -> URL? { nil }
+    func didLoad(_ url: URL?) {}
+    func invalidate() {}
+    func discardOpening() {}
+    func stop() {}
+}
+#else
+
+/// A bounded, seekable opening for one progressive video. The chosen add-on URL
+/// remains the playback identity. The player receives only an ephemeral local URL.
+final class NextVideoBuffer: Sendable {
+    typealias Stream = CommunityStreamGateway.StreamOperation
+    typealias Current = @Sendable () async -> Bool
+    private typealias Head = PinnedHTTPClient.ResponseHead
+    private typealias Sink = @Sendable (Data) async throws -> Void
+    private enum Refusal: Error { case invalid, expired, redirect(String) }
+
+    static func inWindow(position: Double, duration: Double) -> Bool {
+        NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration)
+    }
+
+    private struct File: Equatable, Sendable {
+        let length: Int
+        let validator: String?
+
+        // Use a strong entity tag, or a modification time sufficiently older
+        // than the server's Date to account for clock skew (RFC 9110, 8.8.2.2).
+        private static func condition(_ headers: [String: String]) -> String? {
+            if let tag = headers["etag"] {
+                guard tag.utf8.count <= 512, tag.count > 2, tag.first == "\"", tag.last == "\"",
+                      tag.dropFirst().dropLast().utf8.allSatisfy({ $0 == 33 || (35...126).contains($0) })
+                else { return nil }
+                return tag
+            }
+            guard let modified = headers["last-modified"], let date = headers["date"],
+                  modified.utf8.count == 29, date.utf8.count == 29 else { return nil }
+            let parser = DateFormatter()
+            parser.locale = Locale(identifier: "en_US_POSIX")
+            parser.timeZone = TimeZone(secondsFromGMT: 0)
+            parser.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+            guard let start = parser.date(from: modified), let served = parser.date(from: date),
+                  parser.string(from: start) == modified, parser.string(from: served) == date,
+                  served.timeIntervalSince(start) >= 60 else { return nil }
+            return modified
+        }
+
+        init(_ head: Head, requested: Range<Int>, expectedSize: Int64?) throws {
+            let headers = head.headers
+            let type = (headers["content-type"] ?? "").lowercased().split(separator: ";").first
+            guard head.statusCode == 206, let type, type.hasPrefix("video/") || type == "application/octet-stream",
+                  (headers["content-encoding"] ?? "identity").lowercased() == "identity",
+                  let field = headers["content-range"], let slash = field.lastIndex(of: "/"),
+                  let size = Int(field[field.index(after: slash)...]), size > requested.lowerBound,
+                  expectedSize == nil || expectedSize == Int64(size) else { throw Refusal.invalid }
+            let end = min(size, requested.upperBound)
+            guard field == "bytes \(requested.lowerBound)-\(end - 1)/\(size)",
+                  headers["content-length"] == String(end - requested.lowerBound) else { throw Refusal.invalid }
+            length = size
+            validator = Self.condition(headers)
+            // One complete response never needs to be joined to another.
+            guard validator != nil || (requested.lowerBound == 0 && end == size) else { throw Refusal.invalid }
+        }
+    }
+
+    private let delivery: URL
+    private let expires: Date?
+    private let file: File
+    private let start: Data
+    private let end: Data
+    private let stream: Stream?
+    var byteCount: Int { start.count + end.count }
+
+    private init(delivery: URL, file: File, start: Data, end: Data, stream: Stream?) {
+        self.delivery = delivery
+        self.expires = Self.deliveryExpiry(delivery)
+        self.file = file
+        self.start = start
+        self.end = end
+        self.stream = stream
+    }
+
+    // A redirect may resolve to a signed CDN link with a shorter lifetime
+    // than its parent. Never start with cached bytes we know cannot continue.
+    private static func deliveryExpiry(_ url: URL) -> Date? {
+        let fields = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        return fields.compactMap { item -> Date? in
+            let name = item.name.lowercased()
+            switch name {
+            case "expires", "expiry", "exp", "e":
+                guard let value = item.value, let stamp = Int64(value), stamp > 0 else { return .distantPast }
+                return Date(timeIntervalSince1970: Double(stamp > 10_000_000_000 ? stamp / 1000 : stamp))
+            case "x-amz-expires", "x-goog-expires":
+                let key = name == "x-amz-expires" ? "x-amz-date" : "x-goog-date"
+                let times = fields.filter { $0.name.lowercased() == key }
+                let parser = DateFormatter()
+                parser.locale = Locale(identifier: "en_US_POSIX")
+                parser.timeZone = TimeZone(secondsFromGMT: 0)
+                parser.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+                guard let value = item.value, let lifetime = Int(value), (1...604800).contains(lifetime),
+                      times.count == 1, let raw = times[0].value, raw.utf8.count == 16,
+                      let issued = parser.date(from: raw) else { return .distantPast }
+                return issued.addingTimeInterval(TimeInterval(lifetime))
+            default: return nil
+            }
+        }.min()
+    }
+
+    fileprivate func canContinue(at now: Date) -> Bool {
+        guard let expires, file.length > byteCount else { return true }
+        return expires.timeIntervalSince(now) > 120
+    }
+
+    private static func request(_ url: URL, _ range: Range<Int>, file: File?) -> PinnedHTTPClient.Request {
+        var fields = ["Range": "bytes=\(range.lowerBound)-\(range.upperBound - 1)",
+                      "User-Agent": PlayerMediaRequestIdentity.defaultUserAgent, "Accept-Encoding": "identity"]
+        if let condition = file?.validator { fields["If-Range"] = condition }
+        return .init(url: url, headers: fields)
+    }
+
+    private static func admitted(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil &&
+        url.fragment == nil && !["m3u8", "mpd"].contains(url.pathExtension.lowercased()) &&
+        JSProviderURLPolicy.default.isAllowed(url)
+    }
+
+    // The same representation must supply the opening, index and every later
+    // seek. A 200 fallback to If-Range would splice two different releases.
+    private actor Part {
+        var file: File?
+        var data = Data()
+        var remaining = 0
+
+        func accept(_ head: Head, range: Range<Int>, expectedSize: Int64?, expected: File?) throws {
+            if expected == nil, [301, 302, 303, 307, 308].contains(head.statusCode),
+               let location = head.headers["location"] { throw Refusal.redirect(location) }
+            let parsed = try File(head, requested: range, expectedSize: expectedSize)
+            guard file == nil, expected == nil || expected == parsed else { throw Refusal.invalid }
+            file = parsed
+            remaining = min(parsed.length, range.upperBound) - range.lowerBound
+        }
+
+        func accept(_ bytes: Data, sink: Sink?) async throws {
+            guard file != nil, bytes.count <= remaining else { throw Refusal.invalid }
+            remaining -= bytes.count
+            if let sink { try await sink(bytes) }
+            else { data.append(bytes) }
+        }
+
+        func finish() throws -> (File, Data) {
+            guard let file, remaining == 0 else { throw Refusal.invalid }
+            return (file, data)
+        }
+    }
+
+    private static func read(_ url: URL, range: Range<Int>, expectedSize: Int64?, expected: File?,
+                             stream: Stream?, current: @escaping Current, sink: Sink? = nil) async throws -> (File, Data) {
+        guard !Task.isCancelled, await current() else { throw Refusal.expired }
+        let part = Part()
+        let request = request(url, range, file: expected)
+        let receiveHead: @Sendable (Head) async throws -> Void = { head in
+            guard !Task.isCancelled, await current() else { throw Refusal.expired }
+            try await part.accept(head, range: range, expectedSize: expectedSize, expected: expected)
+        }
+        let receiveBody: Sink = { bytes in
+            guard !Task.isCancelled, await current() else { throw Refusal.expired }
+            try await part.accept(bytes, sink: sink)
+        }
+        if let stream {
+            try await stream(request, receiveHead, receiveBody)
+        } else {
+            var limits = PinnedHTTPClient.Limits()
+            // A resolver may have started a transfer even if its reply was lost.
+            limits.retryAfterSend = expected != nil
+            if expected == nil { limits.idleTimeout = limits.timeout }
+            limits.maximumStreamBytes = range.count
+            try await PinnedHTTPClient.stream(request, limits: limits, current: current,
+                                              onHead: receiveHead, onBody: receiveBody)
+        }
+        guard !Task.isCancelled, await current() else { throw Refusal.expired }
+        return try await part.finish()
+    }
+
+    static func load(source: URL, expectedSize: Int64?, headBytes: Int = 8 << 20, tailBytes: Int = 1 << 20,
+                     stream: Stream? = nil, current: @escaping Current) async throws -> NextVideoBuffer {
+        let expectedSize = expectedSize.flatMap { $0 > 0 ? $0 : nil }
+        guard (16...(8 << 20)).contains(headBytes), (1...(1 << 20)).contains(tailBytes) else { throw Refusal.invalid }
+        var seen = Set<URL>(), url = source
+        while seen.count <= 3, admitted(url), seen.insert(url).inserted {
+            let file: File, start: Data
+            do {
+                (file, start) = try await read(url, range: 0..<headBytes, expectedSize: expectedSize,
+                                               expected: nil, stream: stream, current: current)
+            } catch Refusal.redirect(let location) {
+                guard let next = URL(string: location, relativeTo: url)?.absoluteURL else { throw Refusal.invalid }
+                url = next
+                continue
+            }
+            // Never hand a playlist, an add-on error page or a JSON reply to a
+            // demuxer on the loopback origin.
+            guard start.count >= 12,
+                  start.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) || start[4..<8].elementsEqual("ftyp".utf8)
+            else { throw Refusal.invalid }
+            let tailOffset = max(start.count, file.length - tailBytes)
+            var end = Data()
+            if tailOffset < file.length {
+                end = try await read(url, range: tailOffset..<file.length, expectedSize: expectedSize,
+                                     expected: file, stream: stream, current: current).1
+            }
+            return NextVideoBuffer(delivery: url, file: file, start: start, end: end, stream: stream)
+        }
+        throw Refusal.invalid
+    }
+
+    /// A pause can outlast the handoff window. Only renew the same entity
+    /// on the delivery host. Never run the add-on resolver a second time.
+    fileprivate func revalidate(current: @escaping Current) async throws {
+        guard file.length > byteCount else { return }
+        let check = try await Self.read(delivery, range: 0..<16, expectedSize: Int64(file.length),
+                                        expected: file, stream: stream, current: current).1
+        guard check.elementsEqual(start.prefix(16)) else { throw Refusal.invalid }
+    }
+
+    func mount(on gateway: CommunityStreamGateway, current: @escaping Current) throws -> URL {
+        let route = CommunityStreamGateway.BufferedFile { [self] live in
+            { [self] request, head, body in
+                try await serve(method: request.method, field: request.headers["Range"],
+                                current: { await current() && live() }, head: head, body: body)
+            }
+        }
+        return try gateway.registerBufferedFile(upstream: delivery, file: route)
+    }
+
+    private func bounds(_ field: String?) throws -> Range<Int> {
+        guard let field else { return 0..<file.length }
+        let parts = field.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
+        guard field.hasPrefix("bytes="), parts.count == 2 else { throw Refusal.invalid }
+        if parts[0].isEmpty {
+            guard let count = Int(parts[1]), count > 0 else { throw Refusal.invalid }
+            return max(0, file.length - count)..<file.length
+        }
+        guard let first = Int(parts[0]), first >= 0, first < file.length else { throw Refusal.invalid }
+        if parts[1].isEmpty { return first..<file.length }
+        guard let last = Int(parts[1]), last >= first else { throw Refusal.invalid }
+        return first..<(min(last, file.length - 1) + 1)
+    }
+
+    private func serve(method: String, field: String?, current: @escaping Current,
+                       head: @Sendable (Head) async throws -> Void, body: @escaping Sink) async throws {
+        guard !Task.isCancelled, await current() else { throw Refusal.expired }
+        let range: Range<Int>
+        do { range = try bounds(field) }
+        catch {
+            try await head(.init(statusCode: 416, headers: [
+                "content-range": "bytes */\(file.length)", "content-length": "0"
+            ]))
+            return
+        }
+        var headers = ["content-type": "application/octet-stream", "content-length": String(range.count),
+                       "accept-ranges": "bytes", "cache-control": "no-store"]
+        if field != nil { headers["content-range"] = "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(file.length)" }
+        try await head(.init(statusCode: field == nil ? 200 : 206, headers: headers))
+        if method == "HEAD" { return }
+        let tailOffset = file.length - end.count
+        let prefix = range.clamped(to: 0..<start.count)
+        if !prefix.isEmpty { try await send(start[prefix], current: current, to: body) }
+        let missing = range.clamped(to: start.count..<tailOffset)
+        if !missing.isEmpty {
+            _ = try await Self.read(delivery, range: missing, expectedSize: Int64(file.length), expected: file,
+                                    stream: stream, current: current, sink: body)
+        }
+        let suffix = range.clamped(to: tailOffset..<file.length)
+        if !suffix.isEmpty {
+            try await send(end[(suffix.lowerBound - tailOffset)..<(suffix.upperBound - tailOffset)], current: current, to: body)
+        }
+    }
+
+    private func send(_ data: Data, current: Current, to body: Sink) async throws {
+        var rest = data
+        while !rest.isEmpty {
+            guard !Task.isCancelled, await current() else { throw Refusal.expired }
+            let chunk = rest.prefix(128 * 1024)
+            try await body(chunk)
+            rest = rest.dropFirst(chunk.count)
+        }
+    }
+}
+
+/// Owned by a single mounted player. Selecting a candidate (usually at 40%)
+/// never opens it. Only healthy playback of its predecessor may do that.
+@MainActor
+final class NextVideoPreloader {
+    struct Key: Equatable {
+        let episode: String
+        let generation: Int
+        let source: URL
+    }
+
+    typealias Owner = @MainActor @Sendable () -> Bool
+    typealias Prepare = @MainActor @Sendable (URL, Int64?, @escaping NextVideoBuffer.Current) async throws -> NextVideoBuffer
+
+    struct Ready {
+        fileprivate let key: Key
+        fileprivate let checked: Date
+        fileprivate let video: NextVideoBuffer
+        fileprivate let current: Owner
+    }
+
+    private let maxAge: TimeInterval
+    private let now: () -> Date
+    private let prepare: Prepare
+    private var task: Task<Void, Never>?
+    private var attempt: Key?
+    private var ready: Ready?
+    private var opening: URL?
+    private var active: URL?
+    var busy: Bool { task != nil }
+
+    init(maxAge: TimeInterval = 600, now: @escaping () -> Date = Date.init, prepare: @escaping Prepare = { source, size, current in
+        try await CommunityStreamGateway.shared.start()
+        return try await PinnedHTTPClient.withTimeout(30) {
+            try await NextVideoBuffer.load(source: source, expectedSize: size, current: current)
+        }
+    }) {
+        self.maxAge = maxAge
+        self.now = now
+        self.prepare = prepare
+    }
+
+    func update(_ key: Key, position: Double, duration: Double, eligible: Bool, expectedSize: Int64?,
+                authorized: @escaping Owner = { true }, allow: () -> Bool, current: @escaping Owner) {
+        if attempt != nil && attempt != key { invalidate() }
+        guard attempt == nil || (authorized() && current()) else {
+            task?.cancel()
+            task = nil
+            ready = nil
+            // Keep the attempt identity. Re-enabling the option must not send
+            // a second account-backed request for this generation.
+            return
+        }
+        guard eligible, NextVideoBuffer.inWindow(position: position, duration: duration) else { return }
+        let permitted: Owner = { current() && authorized() }
+        if let ready, task == nil {
+            let checked = now()
+            let age = checked.timeIntervalSince(ready.checked)
+            guard age >= 0, ready.current() else { invalidate(); return }
+            guard age >= maxAge - 120 else { return }
+            guard allow() else { invalidate(); return }
+            task = Task(priority: .utility) { [weak self] in
+                defer { if !Task.isCancelled { self?.task = nil } }
+                do {
+                    try await PinnedHTTPClient.withTimeout(10) {
+                        try await ready.video.revalidate { await permitted() }
+                    }
+                    guard !Task.isCancelled, let self, self.attempt == key, permitted() else { return }
+                    self.ready = Ready(key: key, checked: checked, video: ready.video, current: ready.current)
+                } catch {
+                    if !Task.isCancelled { self?.ready = nil }
+                }
+            }
+            return
+        }
+        guard attempt == nil, permitted(), allow() else { return }
+        attempt = key
+        let started = now()
+        DiagnosticsLog.log("binge", "next video loading remainingSeconds=\(Int(duration - position))")
+        task = Task(priority: .utility) { [weak self, prepare] in
+            defer { if !Task.isCancelled { self?.task = nil } }
+            do {
+                guard !Task.isCancelled, permitted() else { return }
+                let video = try await prepare(key.source, expectedSize, { await permitted() })
+                guard !Task.isCancelled, let self, self.attempt == key, permitted() else { return }
+                self.ready = Ready(key: key, checked: started, video: video, current: current)
+                DiagnosticsLog.log("binge", "next video ready bytes=\(video.byteCount)")
+            } catch {
+                if !Task.isCancelled { DiagnosticsLog.log("binge", "next video unavailable, keeping normal playback") }
+            }
+        }
+    }
+
+    private func fresh(_ ready: Ready) -> Bool {
+        let clock = now()
+        let age = clock.timeIntervalSince(ready.checked)
+        return age >= 0 && age < maxAge && ready.video.canContinue(at: clock) && ready.current()
+    }
+
+    func take(_ key: Key?) -> Ready? {
+        defer { invalidate() }
+        guard let ready, key == ready.key, fresh(ready) else { return nil }
+        return ready
+    }
+
+    func invalidate() {
+        task?.cancel()
+        task = nil
+        ready = nil
+        attempt = nil
+    }
+
+    func open(_ ready: Ready?, episode: String, source: URL) -> URL? {
+        guard let ready, episode == ready.key.episode, source == ready.key.source, fresh(ready) else { return nil }
+        discardOpening()
+        let current = ready.current
+        opening = try? ready.video.mount(on: .shared) { await current() }
+        return opening
+    }
+
+    func discardOpening() {
+        if let opening { CommunityStreamGateway.shared.retireBufferedFile(opening) }
+        opening = nil
+    }
+
+    /// Release the old mount only after the new player command has succeeded.
+    func didLoad(_ url: URL?) {
+        if let active, active != url { CommunityStreamGateway.shared.retireBufferedFile(active) }
+        if let opening, opening != url { CommunityStreamGateway.shared.retireBufferedFile(opening) }
+        if opening != nil, opening == url { DiagnosticsLog.log("binge", "next video mounted") }
+        active = opening == url ? opening : (active == url ? active : nil)
+        opening = nil
+    }
+
+    func stop() {
+        invalidate()
+        didLoad(nil)
+    }
+
+    deinit {
+        task?.cancel()
+        if let active { CommunityStreamGateway.shared.retireBufferedFile(active) }
+        if let opening { CommunityStreamGateway.shared.retireBufferedFile(opening) }
+    }
+}
+#endif

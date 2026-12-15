@@ -16,6 +16,7 @@ enum PinnedHTTPClient {
         /// A separate stream policy cap. `Int.max` removes the former arbitrary 8 GiB rejection while
         /// retaining overflow-safe accounting and allowing a route to impose a smaller hard limit.
         var maximumStreamBytes = Int.max
+        var retryAfterSend = true
         var maximumPeers = 8
         var maximumPeersPerFamily = 4
         var minimumPeerAttempt: TimeInterval = 0.25
@@ -163,15 +164,17 @@ enum PinnedHTTPClient {
     /// Peers are retried only before a response head reaches the consumer: retrying after a head would create
     /// two downstream HTTP responses for one client request.
     static func stream(_ request: Request, limits: Limits = .init(), resolver: @escaping Resolver = PinnedHTTPClient.systemResolver,
+                       current: @escaping @Sendable () async -> Bool = { true },
                        onHead: @escaping @Sendable (ResponseHead) async throws -> Void,
                        onBody: @escaping @Sendable (Data) async throws -> Void) async throws {
         try Task.checkCancellation()
         let deadline = ProcessInfo.processInfo.systemUptime + limits.timeout
         let (peers, bytes) = try await withTimeout(limits.timeout) {
-            try await prepare(request, limits: limits, resolver: resolver)
+            guard !Task.isCancelled, await current() else { throw Failure.cancelled }
+            return try await prepare(request, limits: limits, resolver: resolver)
         }
         try await stream(peers: peers, bytes: bytes, method: request.method, deadline: deadline, limits: limits,
-                         onHead: onHead, onBody: onBody)
+                         current: current, onHead: onHead, onBody: onBody)
     }
 
     /// A personal server may live on the LAN. Freeze its numeric peers once for this
@@ -251,9 +254,9 @@ enum PinnedHTTPClient {
             let timeout = try peerAttemptTimeout(for: index, peers: peers, deadline: deadline, limits: limits)
             let operation = StreamingConnection(connection: makeConnection(endpoint), request: bytes, method: method,
                                                limits: limits, onHead: onHead, onBody: onBody)
-            do { try await operation.run(responseHeadTimeout: timeout, current: current); return }
+            do { try await operation.run(responseHeadTimeout: timeout, deadline: deadline, current: current); return }
             catch {
-                if operation.didDeliverHead { throw error }
+                if operation.didDeliverHead || (!limits.retryAfterSend && operation.didStartSending) { throw error }
                 lastFailure = error
             }
         }
@@ -1001,6 +1004,7 @@ private final class StreamingConnection: @unchecked Sendable {
     private var responseHeadTimer: DispatchWorkItem?
     private var hardLifetimeTimer: DispatchWorkItem?
     private var framer: StreamFramer
+    private var startedSending = false
     private var deliveredHead = false
     private var finished = false
 
@@ -1011,9 +1015,10 @@ private final class StreamingConnection: @unchecked Sendable {
         self.onHead = onHead; self.onBody = onBody; self.framer = StreamFramer(method: method, limits: limits)
     }
 
+    var didStartSending: Bool { lock.withLock { startedSending } }
     var didDeliverHead: Bool { lock.lock(); defer { lock.unlock() }; return deliveredHead }
 
-    func run(responseHeadTimeout: TimeInterval, current: @escaping @Sendable () async -> Bool) async throws {
+    func run(responseHeadTimeout: TimeInterval, deadline: TimeInterval, current: @escaping @Sendable () async -> Bool) async throws {
         try Task.checkCancellation()
         guard responseHeadTimeout > 0, responseHeadTimeout.isFinite else { throw PinnedHTTPClient.Failure.timedOut }
         try await withTaskCancellationHandler(operation: {
@@ -1021,6 +1026,15 @@ private final class StreamingConnection: @unchecked Sendable {
             armResponseHeadTimeout(responseHeadTimeout)
             try await start()
             guard await current(), !Task.isCancelled else { throw PinnedHTTPClient.Failure.cancelled }
+            // The fair share limits a failed TCP/TLS attempt. A resolver that
+            // can be sent only once gets the rest of the original deadline.
+            if !limits.retryAfterSend {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { throw PinnedHTTPClient.Failure.timedOut }
+                disarmResponseHeadTimeout()
+                armResponseHeadTimeout(remaining)
+            }
+            lock.withLock { startedSending = true }
             try await sendRequest()
             while true {
                 let received = try await receiveNext()

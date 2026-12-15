@@ -2839,7 +2839,8 @@ final class MPVMetalViewController: PlatformViewController {
         // 161 -> 499 MB and still rising) until tvOS jetsam-killed the app -- the "server died" with the
         // torrent still playing. So a LOCAL (torrent) stream gets a small read-ahead; a remote debrid or
         // direct CDN keeps the full buffer for network resilience. Set per file at runtime.
-        let isLocalStream = StreamRequestHeaderPolicy.isLocalPlaybackURL(playURL)
+        // A buffered episode has a loopback address but still reads remote media.
+        let isLocalStream = StreamRequestHeaderPolicy.isLocalPlaybackURL(finalTransportOrigin ?? playURL)
             // A trailer is a short clip and never needs the big remote read-ahead. A googlevideo trailer is
             // already proxied to 127.0.0.1 (small), but a worker-fallback trailer (trailer.vortx.tv, a remote
             // host) otherwise takes the full 256 MiB remote buffer and contributes to the tvOS jetsam that the
@@ -2953,9 +2954,8 @@ final class MPVMetalViewController: PlatformViewController {
             appliedCap = readAhead
             #endif
         }
-        // Log only scheme://host/path: debrid and direct-CDN URLs carry API tokens / signed queries in the
-        // userinfo and query string, which must not land in the device's persistent unified log.
-        let redactedURL = "\(playURL.scheme ?? "?")://\(playURL.host ?? "?")\(playURL.path)"
+        // Local gateway tokens and provider credentials can also be part of the path.
+        let redactedURL = "\(playURL.scheme ?? "?")://\(playURL.host ?? "?")"
         mpvLog.log("loadFile → \(redactedURL, privacy: .public)\(sidecar != nil ? " (+audio sidecar)" : "", privacy: .public)\(loadStart.map { String(format: " start=%.1fs", $0) } ?? "", privacy: .public)")
         // Apply before load admission so the first frame cannot outrun the NNTP cushion. A rejected
         // replacement restores the prior profile, including an outstanding manual-seek hold.
