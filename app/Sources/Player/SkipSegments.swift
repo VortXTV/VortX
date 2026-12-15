@@ -14,6 +14,8 @@ struct SkipSegment: Equatable, Identifiable {
     let end: Double
     var id: String { "\(kind.rawValue)-\(Int(start))" }
 
+    func contains(_ position: Double) -> Bool { position >= start && position < end }
+
     // Each action is a complete phrase. Word order and the case of the segment name vary by language.
     var label: String {
         switch kind {
@@ -300,6 +302,16 @@ enum SegmentResolver {
     static func resolve(_ candidates: [SegmentCandidate], duration: Double) -> [SkipSegment] {
         guard duration > 0 else { return [] }
         var pool = candidates.compactMap { clamp($0, duration: duration) }
+        // A timestamp for another cut can combine the recap and opening. Respect a split
+        // named in this file, while still accepting corrections within the same section.
+        let opening = pool.filter { $0.source == .chapter && ($0.kind == .intro || $0.kind == .recap) }
+        if opening.contains(where: { $0.kind == .intro }), opening.contains(where: { $0.kind == .recap }) {
+            pool.removeAll { span in
+                guard span.source == .crowdAPI, span.kind == .intro || span.kind == .recap else { return false }
+                let matched = opening.filter { $0.start < span.end && span.start < $0.end }
+                return matched.isEmpty || matched.contains { $0.kind != span.kind }
+            }
+        }
         var result: [SkipSegment] = []
         while let seed = pool.first {
             var cluster = [seed]
@@ -338,13 +350,13 @@ enum SkipSegments {
     /// `(token, requiresWholeWord)`. Short ambiguous tokens (anime "OP"/"ED") need a word boundary so
     /// they don't match inside longer words ("op" must not fire on "Opening" or "Stop").
     private static let introTokens: [(String, Bool)] = [
-        ("opening", false), ("intro", false), ("op", true),
+        ("opening", true), ("intro", true), ("op", true),
     ]
     private static let recapTokens: [(String, Bool)] = [
         ("recap", false), ("previously", false),
     ]
     private static let creditsTokens: [(String, Bool)] = [
-        ("ending", false), ("outro", false), ("credits", false), ("closing", false), ("ed", true),
+        ("ending", true), ("outro", false), ("credits", false), ("closing", false), ("ed", true),
     ]
     private static let previewTokens: [(String, Bool)] = [
         ("preview", false), ("next episode", false),

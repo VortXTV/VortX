@@ -4972,6 +4972,7 @@ struct PlayerScreen: View {
                         togglePause: { viewerToggleFromWatchPartyInput() },
                         seekBy: { delta in
                             AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
+                            if let visible = currentSkip, !visible.contains(currentTime + delta) { currentSkip = nil }
                             if handleDeferredResumeUserSeek(.relative(delta)) { return }
                             cancelPendingResumeForUserSeek()
                             let target = currentTime + delta
@@ -4980,6 +4981,7 @@ struct PlayerScreen: View {
                         },
                         seekTo: { position in
                             AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
+                            if let visible = currentSkip, !visible.contains(position) { currentSkip = nil }
                             if handleDeferredResumeUserSeek(.absolute(position)) { return }
                             cancelPendingResumeForUserSeek()
                             coordinator.player?.seek(to: position)
@@ -11689,6 +11691,7 @@ struct PlayerScreen: View {
         // countdown that was built from the old playhead. Cancelled/completed segment memory lives in the
         // policy, so this fencing does not make Back/X or a manual Skip forget the user's choice.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
+        if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         if handleDeferredResumeUserSeek(.absolute(target)) { return }
         cancelPendingResumeForUserSeek()
@@ -12335,7 +12338,8 @@ struct PlayerScreen: View {
     }
 
     private func skipImmediately(_ segment: SkipSegment) {
-        guard hasStartedPlaying, !loadFailed, !isLocked, currentSkip == segment else { return }
+        guard hasStartedPlaying, !loadFailed, !isLocked, currentSkip == segment,
+              segment.contains(currentTime), !autoSkipCountdown.isSuppressed(for: segment) else { return }
         AutoSkipCountdownPolicy.complete(state: &autoSkipCountdown, segment: segment)
         Haptics.success()
         issueSeek(to: segment.end, reason: "skip-\(segment.kind.rawValue)")
@@ -12373,17 +12377,21 @@ struct PlayerScreen: View {
         let interactionMediaID = autoSkipMediaIdentity
         // The ledger and rendered epochs are equal; body already depends on the rendered copy here.
         let interactionEpoch = autoSkipCountdown.epoch
+        let interactionSource = sourceSwitchGeneration
+        let interactionEpisode = episodeSwitchGeneration
         return VStack {
             Spacer()
             HStack {
                 Spacer()
                 HStack(spacing: 6) {
                     Button {
-                        guard AutoSkipCountdownPolicy.isCurrent(
-                            state: autoSkipCountdown, mediaID: interactionMediaID,
-                            segment: segment, epoch: interactionEpoch
-                        ) else { return }
-                        skipImmediately(segment)
+                        // Timing may improve between touch-down and release. Manual Skip follows
+                        // the current marker for this file independently of the automatic timer.
+                        guard autoSkipMediaIdentity == interactionMediaID,
+                              sourceSwitchGeneration == interactionSource,
+                              episodeSwitchGeneration == interactionEpisode,
+                              let latest = currentSkip, latest.kind == segment.kind else { return }
+                        skipImmediately(latest)
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "forward.fill").foregroundStyle(Theme.Palette.accent)
@@ -12440,7 +12448,7 @@ struct PlayerScreen: View {
     }
 
     private func updateCurrentSkip(at time: Double) {
-        let skip = hasStartedPlaying ? skipSegments.first { time >= $0.start && time < $0.end } : nil
+        let skip = hasStartedPlaying ? skipSegments.first { $0.contains(time) } : nil
         let promptAvailable = !controlsVisible && !isLocked && panel == nil && !skipEditActive
             && !stillWatchingPrompt && !loadFailed
             && (skip?.kind == .credits || upNextRemaining == nil)
@@ -12470,7 +12478,7 @@ struct PlayerScreen: View {
             if currentSkip != nil { withAnimation { currentSkip = nil } }
             return
         }
-        if skip?.start != currentSkip?.start {
+        if skip != currentSkip {
             withAnimation(.easeInOut(duration: 0.2)) { currentSkip = skip }
         }
     }

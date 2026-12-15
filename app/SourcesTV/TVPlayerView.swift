@@ -11028,7 +11028,7 @@ struct TVPlayerView: View {
     /// Recompute the active skip span for a playhead value, assigning only on change
     /// so the player body re-renders when the pill appears/disappears, not per tick.
     private func updateCurrentSkip(at time: Double) {
-        let skip = hasStartedPlaying ? skipSegments.first { time >= $0.start && time < $0.end } : nil
+        let skip = hasStartedPlaying ? skipSegments.first { $0.contains(time) } : nil
         let promptAvailable = controlsHidden && !showOptions && !stillWatching && !loadFailed
             && (skip?.kind == .credits || upNextRemaining == nil)
         let decision = AutoSkipCountdownPolicy.advance(
@@ -11152,7 +11152,7 @@ struct TVPlayerView: View {
 
     /// Jump past a skip segment to its end, updating the playhead so the pill clears immediately.
     private func skipTo(_ segment: SkipSegment) {
-        guard skipPillSegment == segment else { return }
+        guard skipPillSegment == segment, segment.contains(currentTime) else { return }
         AutoSkipCountdownPolicy.complete(state: &autoSkipCountdown, segment: segment)
         skipPillFocusedCancel = false
         issueSeek(to: segment.end, reason: "skip")
@@ -11220,17 +11220,21 @@ struct TVPlayerView: View {
     private func skipPill(_ segment: SkipSegment) -> some View {
         let interactionMediaID = autoSkipMediaIdentity
         let interactionEpoch = autoSkipCountdown.epoch
+        let interactionSource = sourceSwitchGeneration
+        let interactionEpisode = episodeSwitchGeneration
         return VStack {
             Spacer()
             HStack {
                 Spacer()
                 HStack(spacing: Theme.Space.xs) {
                     Button {
-                        guard AutoSkipCountdownPolicy.isCurrent(
-                            state: autoSkipCountdown, mediaID: interactionMediaID,
-                            segment: segment, epoch: interactionEpoch
-                        ) else { return }
-                        skipTo(segment)
+                        // Timing may improve between touch-down and release. Manual Skip follows
+                        // the current marker for this file independently of the automatic timer.
+                        guard autoSkipMediaIdentity == interactionMediaID,
+                              sourceSwitchGeneration == interactionSource,
+                              episodeSwitchGeneration == interactionEpisode,
+                              let latest = skipPillSegment, latest.kind == segment.kind else { return }
+                        skipTo(latest)
                     } label: {
                         HStack(spacing: Theme.Space.sm) {
                             Image(systemName: "forward.fill").foregroundStyle(Theme.Palette.accent)
@@ -14125,6 +14129,7 @@ struct TVPlayerView: View {
         // Retire any countdown accumulated against the old playhead before issuing a user or automatic seek;
         // cancellation/completion memory remains keyed to this media identity in the policy state.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
+        if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         let sharesUserSeek = ["restart", "scrub", "skip", "automatic-skip", "chapter", "system-seek"].contains(reason)
         if handleDeferredResumeUserSeek(.absolute(target)) {
@@ -14150,6 +14155,7 @@ struct TVPlayerView: View {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         subtitleTiming.playbackSeeked()
         let partyTarget = currentTime.isFinite && delta.isFinite ? max(0, currentTime + delta) : Double.nan
+        if let visible = currentSkip, !visible.contains(partyTarget) { currentSkip = nil }
         if handleDeferredResumeUserSeek(.relative(delta)) {
             shareWatchPartyControl("seek", at: partyTarget)
             flashControls(); return

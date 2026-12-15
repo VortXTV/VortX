@@ -101,9 +101,16 @@ enum AutoSkipCountdownWiringContractTests {
         for (name, text) in [("iOS", player), ("tvOS", tv)] {
             let pill = section(text, from: "private func skipPill(", to: "\n    ///")
             check(pill.contains("let interactionMediaID = autoSkipMediaIdentity") &&
-                  pill.contains("let interactionEpoch = autoSkipCountdown.epoch") &&
-                  pill.components(separatedBy: "AutoSkipCountdownPolicy.isCurrent(").count == 3,
-                  "\(name) Skip and X closures capture immutable media and countdown ownership")
+                  pill.contains("autoSkipMediaIdentity == interactionMediaID") &&
+                  pill.contains("sourceSwitchGeneration == interactionSource") &&
+                  pill.contains("episodeSwitchGeneration == interactionEpisode") &&
+                  pill.contains("latest.kind == segment.kind") &&
+                  pill.contains(name == "iOS" ? "skipImmediately(latest)" : "skipTo(latest)"),
+                  "\(name) Skip uses the current marker for the same media, episode and source")
+            check(pill.contains("let interactionEpoch = autoSkipCountdown.epoch") &&
+                  pill.contains("AutoSkipCountdownPolicy.isCurrent(") &&
+                  pill.contains("segment: segment, epoch: interactionEpoch"),
+                  "\(name) X still requires the exact countdown ownership")
             let watchCredits = section(text, from: "private func watchCredits()", to: "\n    private func")
             check(watchCredits.contains("AutoSkipCountdownPolicy.cancel") &&
                   watchCredits.contains("upNextSuppressed = true"),
@@ -116,6 +123,9 @@ enum AutoSkipCountdownWiringContractTests {
 
         let playerNowPlaying = section(player, from: "NowPlayingCenter.wireCommands(", to: "updateNowPlaying(at: d, force: true)")
         let tvNowPlaying = section(tv, from: "NowPlayingCenter.wireCommands(", to: "refreshNowPlaying(at: d, force: true)")
+        check(playerNowPlaying.contains("!visible.contains(currentTime + delta)") &&
+              playerNowPlaying.contains("!visible.contains(position)"),
+              "system seeks past a marker immediately retire the old Skip action")
         check(playerNowPlaying.contains("seekBy: { delta in") &&
               playerNowPlaying.contains("AutoSkipCountdownPolicy.invalidatePending"),
               "iOS system transport seeks invalidate countdowns")

@@ -55,9 +55,14 @@ data class SegmentCandidate(
 /// crowd entry or mis-titled chapter can never cause a wild mid-episode skip.
 object SegmentResolver {
 
-    fun resolve(candidates: List<SegmentCandidate>, duration: Double): List<SkipSegment> {
+    fun resolve(
+        candidates: List<SegmentCandidate>,
+        duration: Double,
+        chapters: List<MpvChapter> = emptyList(),
+    ): List<SkipSegment> {
         if (!duration.isFinite() || duration <= 0) return emptyList()
-        val pool = candidates.mapNotNull { clamp(it, duration) }.toMutableList()
+        val pool = (candidates + SkipSegments.chapterCandidates(chapters, duration))
+            .mapNotNull { clamp(it, duration) }.toMutableList()
         val result = mutableListOf<SkipSegment>()
         // A title-wide estimate may describe the same section with a different label. Remove every
         // overlap with the chosen boundary, including estimates that do not overlap each other.
@@ -68,6 +73,17 @@ object SegmentResolver {
             if (result.any { it.start < span.end && span.start < it.end }) continue
             result.add(SkipSegment(span.kind, span.start, span.end, span.source == SegmentCandidate.Source.SERVER))
             pool.removeAll { it.start < span.end && span.start < it.end }
+        }
+        // Keep this file’s distinct recap and opening if a title estimate crosses their boundary.
+        val opening = pool.filter { it.source == SegmentCandidate.Source.CHAPTER &&
+            (it.kind == SkipSegment.Kind.INTRO || it.kind == SkipSegment.Kind.RECAP) }
+        if (opening.any { it.kind == SkipSegment.Kind.INTRO } && opening.any { it.kind == SkipSegment.Kind.RECAP }) {
+            pool.removeAll { span ->
+                if (span.source != SegmentCandidate.Source.CROWD_API ||
+                    (span.kind != SkipSegment.Kind.INTRO && span.kind != SkipSegment.Kind.RECAP)) return@removeAll false
+                val matched = opening.filter { it.start < span.end && span.start < it.end }
+                matched.isEmpty() || matched.any { it.kind != span.kind }
+            }
         }
         while (pool.isNotEmpty()) {
             val seed = pool.removeAt(0)
@@ -113,11 +129,19 @@ object SegmentResolver {
 /// timestamps ([SkipTimestampService]) layer on top via [SegmentResolver]. Mirrors Apple `SkipSegments`.
 object SkipSegments {
 
+    fun activeAt(segments: List<SkipSegment>, positionMs: Long): SkipSegment? {
+        val seconds = positionMs.coerceAtLeast(0L) / 1000.0
+        return segments.asSequence().filter { seconds >= it.start && seconds < it.end }.minByOrNull { it.start }
+    }
+
+    fun manualTarget(segments: List<SkipSegment>, positionMs: Long, kind: SkipSegment.Kind): SkipSegment? =
+        activeAt(segments, positionMs)?.takeIf { it.kind == kind }
+
     /// `(token, requiresWholeWord)`. Short ambiguous tokens (anime "OP"/"ED") need a word boundary so they
     /// don't match inside longer words ("op" must not fire on "Opening" or "Stop").
-    private val introTokens = listOf("opening" to false, "intro" to false, "op" to true)
+    private val introTokens = listOf("opening" to true, "intro" to true, "op" to true)
     private val recapTokens = listOf("recap" to false, "previously" to false)
-    private val creditsTokens = listOf("ending" to false, "outro" to false, "credits" to false, "closing" to false, "ed" to true)
+    private val creditsTokens = listOf("ending" to true, "outro" to false, "credits" to false, "closing" to false, "ed" to true)
     private val previewTokens = listOf("preview" to false, "next episode" to false)
 
     /// Intro is checked before credits so "opening credits" reads as an intro, not credits.

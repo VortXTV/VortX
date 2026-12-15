@@ -1,0 +1,65 @@
+package com.vortx.android.skip
+
+import com.vortx.android.skip.SegmentCandidate.Source
+import com.vortx.android.skip.SkipSegment.Kind
+import org.junit.Assert.*
+import org.junit.Test
+
+class PlayerChapterSkipTest {
+    private fun chapters(intro: Double, scene: Double) = listOf(
+        MpvChapter("Main", scene), MpvChapter("Previously", 0.0), MpvChapter("OP", intro),
+        MpvChapter("ED", 1290.0), MpvChapter("Preview", 1385.0),
+    )
+
+    @Test fun timingComesFromTheMountedEpisodeEvenWithoutAnOnlineMatch() {
+        for ((intro, scene) in listOf(25.5 to 115.5, 148.0 to 227.0)) {
+            val segments = SegmentResolver.resolve(emptyList(), 1400.0, chapters(intro, scene))
+            assertEquals(listOf(
+                SkipSegment(Kind.RECAP, 0.0, intro), SkipSegment(Kind.INTRO, intro, scene),
+                SkipSegment(Kind.CREDITS, 1290.0, 1385.0), SkipSegment(Kind.PREVIEW, 1385.0, 1400.0),
+            ), segments)
+        }
+        assertTrue(SegmentResolver.resolve(emptyList(), 1400.0, emptyList()).isEmpty())
+    }
+
+    @Test fun verifiedBoundariesRetainPrecedenceAndDoNotEnableAutomaticServerSeeks() {
+        val file = chapters(25.0, 115.0)
+        val server = SegmentCandidate(Kind.INTRO, 24.0, 120.0, Source.SERVER, 0.9)
+        val segments = SegmentResolver.resolve(listOf(server), 1400.0, file)
+        assertEquals(SkipSegment(Kind.INTRO, 24.0, 120.0, serverPrompt = true), segments.first())
+        assertEquals(0.0, segments.first().automaticDelaySeconds(5), 0.0)
+        val manual = server.copy(end = 122.0, source = Source.MANUAL)
+        assertEquals(122.0, SegmentResolver.resolve(listOf(server, manual), 1400.0, file).first().end, 0.0)
+    }
+
+    @Test fun titleEstimateCannotEraseTheRecapAndIntroBoundaryOfTheCurrentCut() {
+        val split = SkipSegments.chapterCandidates(chapters(40.0, 120.0), 1400.0)
+        val across = SegmentCandidate(Kind.INTRO, 0.0, 90.0, Source.CROWD_API, 0.95)
+        for (candidates in listOf(split + across, listOf(across) + split)) {
+            assertEquals(listOf(SkipSegment(Kind.RECAP, 0.0, 40.0), SkipSegment(Kind.INTRO, 40.0, 120.0)),
+                SegmentResolver.resolve(candidates, 1400.0).take(2))
+        }
+        val otherCut = across.copy(start = 180.0, end = 260.0)
+        assertEquals(1, SegmentResolver.resolve(split + otherCut, 1400.0).count { it.kind == Kind.INTRO })
+        assertEquals(125.0,
+            SegmentResolver.resolve(split + across.copy(start = 40.0, end = 125.0), 1400.0)[1].end, 0.0)
+    }
+
+    @Test fun chapterNamesDoNotTurnOrdinaryScenesIntoSkipButtons() {
+        val file = listOf(MpvChapter("Stop", 1.0), MpvChapter("Introduction to algebra", 40.0),
+            MpvChapter("Reopening the shop", 80.0), MpvChapter("The neverending story", 800.0),
+            MpvChapter("Scene", 930.0))
+        assertTrue(SegmentResolver.resolve(emptyList(), 1400.0, file).isEmpty())
+    }
+
+    @Test fun manualActionUsesTheCurrentMarkerAndNeverCrossesFromRecapToIntro() {
+        val corrected = SkipSegment(Kind.INTRO, 25.5, 118.3)
+        val recap = SkipSegment(Kind.RECAP, 0.0, 25.5)
+        val active = listOf(recap, corrected)
+        assertEquals(corrected, SkipSegments.manualTarget(active, 25500, Kind.INTRO))
+        assertEquals(recap, SkipSegments.manualTarget(active, 25499, Kind.RECAP))
+        assertNull(SkipSegments.manualTarget(active, 25500, Kind.RECAP))
+        assertNull(SkipSegments.manualTarget(active, 118300, Kind.INTRO))
+        assertNull(SkipSegments.manualTarget(emptyList(), 40000, Kind.INTRO))
+    }
+}

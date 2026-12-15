@@ -80,6 +80,35 @@ class PlayerScreenAutoSkipContractTest {
         assertTrue(screen.contains("skipPillFocusedCancel = event.key == Key.DirectionRight"))
     }
 
+    @Test fun correctionsCanUpdateAButtonButInterveningSeeksInvalidateTheHeldAction() {
+        val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
+        val owner = screen.substringAfter("fun ownsSkipAction(").substringBefore("fun isCurrentAutoSkipAction(")
+        assertTrue(owner.contains("skipSeekRevision == owner.seekRevision"))
+        assertTrue(owner.contains("sourceSwitchState.sessionKey == owner.sessionKey"))
+        assertTrue(owner.contains("originalPlaybackOwner?.isActive == true"))
+        assertTrue(owner.contains("sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId)"))
+        for ((start, seek) in listOf(
+            "fun seekLocalTo(" to "engine.seekTo(positionMs)",
+            "fun userSeekLocalBy(" to "engine.seekBy(deltaMs)",
+            "fun manualSkip(" to "engine.seekTo(target)",
+            "if (stillCurrent)" to "expectedEngine.seekTo(decision.targetPositionMs)",
+        )) {
+            val startIndex = screen.indexOf(start)
+            val revisionIndex = screen.indexOf("skipSeekRevision++", startIndex)
+            assertTrue(start, startIndex >= 0 && revisionIndex in startIndex until screen.indexOf(seek, startIndex))
+        }
+        assertTrue(screen.contains("SkipSegments.manualTarget(latestSkipSegments"))
+    }
+
+    @Test fun tvDismissalAndCountdownUseTheSameFullMarker() {
+        val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
+        assertFalse(screen.contains("dismissedSkipStart"))
+        assertTrue(screen.contains("key(playbackSessionKey, engine, skipSeekRevision, visibleSkip.kind)"))
+        assertTrue(screen.contains("remember(playbackSessionKey, visibleSkip?.kind, skipSeekRevision, autoSkipDelaySeconds)"))
+        assertTrue(screen.contains("countdownState.isSuppressed(active)"))
+        assertTrue(screen.contains("!autoSkipCountdown.isSuppressed(activeSkip)"))
+    }
+
     private fun source(relativePath: String): String {
         val candidates = listOf(
             File(relativePath),
