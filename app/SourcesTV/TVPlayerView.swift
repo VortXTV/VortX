@@ -5366,6 +5366,8 @@ struct TVPlayerView: View {
         coordinator.prepareNativeLoad(url, lease: nativeSource.lease(mounted: activeNativeLease), on: player)
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused
+        let bufferedInput = nextVideo.remuxInput(matching: finalTransport)
+        (player as? AVPlayerEngineController)?.nextVideoRemuxInput = bufferedInput
         let candidateToken: PlayerLoadToken
         // AVFoundation and the remux server consume the raw URL + headers. Only libmpv needs the embedded
         // proxy's server-side header injection and playlist rewriting.
@@ -5404,9 +5406,10 @@ struct TVPlayerView: View {
             "source attempt route=\(route) headers=\(safeHeaderReceipt(headers)) issued=\(issuedToken != nil) hop=\(sourceHops)"
         )
         if let issuedToken {
-            nextVideo.didLoad(route == "libmpv-final" ? finalTransport : nil)
+            let opensFinalTransport = route == "libmpv-final" || bufferedInput?.adopted == true
+            nextVideo.didLoad(opensFinalTransport ? finalTransport : nil)
             // Only the load that opened a final URL may fall back to the add-on link, once.
-            if route == "libmpv-final" {
+            if opensFinalTransport {
                 finalTransportFallback.arm(owner: issuedToken)
             } else {
                 finalTransportFallback.clear()
@@ -8958,6 +8961,7 @@ struct TVPlayerView: View {
                         // Before SwiftUI has installed the AV controller there is nothing to demote. This
                         // matches the old fixed path's post-sleep active-engine guard.
                         guard isAVPlayerActive else { return }
+                        if ownerCurrent, retryBufferedRemuxIfNeeded(owner: watchedLoadToken) { return }
                         let reason = remuxExpectedNow
                             ? "expected remux did not attach within \(Int(avRemuxAttachWatchdogSeconds))s"
                             : "direct AVPlayer produced no frame within \(Int(avStartWatchdogSeconds))s"
@@ -8997,6 +9001,7 @@ struct TVPlayerView: View {
                 // failed=true, produced=0 held for 15s). Dead input hops immediately; a remux/mux failure
                 // with input evidence keeps the existing same-source AV -> libmpv fallback.
                 if let terminal = last {
+                    if terminal.failed, ownerCurrent, retryBufferedRemuxIfNeeded(owner: watchedLoadToken) { return }
                     switch AppleRemuxRecoveryPolicy.terminalDecision(
                         failed: terminal.failed,
                         inputProvablyDead: terminal.inputProvablyDead,
@@ -9036,6 +9041,7 @@ struct TVPlayerView: View {
                 // a genuinely dead source always fails soft to libmpv eventually.
                 let trueStall = stalled >= avRemuxStallDemoteSeconds && !(last?.inputOpenInFlight ?? false)
                 if trueStall || elapsed >= avRemuxStartHardCeilingSeconds {
+                    if ownerCurrent, retryBufferedRemuxIfNeeded(owner: watchedLoadToken) { return }
                     let why = trueStall
                         ? "TRUE STALL, no remux progress for \(Int(stalled))s"
                         : "hard ceiling \(Int(avRemuxStartHardCeilingSeconds))s with no playable frame"
@@ -9566,6 +9572,18 @@ struct TVPlayerView: View {
             }
             retryLoad(resetAutoRetries: false)
         }
+    }
+
+    // A local input failure is not evidence against the selected source. The watchdog
+    // and the terminal event share the same one-shot retry before the first frame.
+    private func retryBufferedRemuxIfNeeded(owner: PlayerLoadToken?) -> Bool {
+        guard let owner, let player = coordinator.player as? AVPlayerEngineController,
+              player.activeLoadToken == owner,
+              finalTransportFallback.takeFallback(failedOwner: owner, hasStartedPlaying: hasStartedPlaying)
+        else { return false }
+        DiagnosticsLog.log("binge", "buffered remux failed, reopening original source")
+        retryLoad(resetAutoRetries: false)
+        return true
     }
 
     /// Reload the current stream. Manual retries and fresh loads reset the auto-recovery budget; the
@@ -12366,7 +12384,9 @@ struct TVPlayerView: View {
                 // A prefetch armed for this episode and link opens exactly the URL it froze: any other URL would
                 // make mpv drop the open it already made. Only while mpv can still adopt that open and a frozen
                 // final URL is inside the transport age limit.
-                let useBuffer = coordinator.player is MPVMetalViewController
+                let useBuffer = (coordinator.player is MPVMetalViewController
+                    || (pre.preparedRemux == nil && (coordinator.player as? AVPlayerEngineController)?
+                        .acceptsBufferedVideo(pre.url, stream: pre.stream) == true))
                     && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
                                                           default: PreparedTransportPolicy.bakedDefault)
                 let mounted = useBuffer ? nextVideo.open(buffered, episode: v.id, source: pre.url) : nil
@@ -13630,10 +13650,14 @@ struct TVPlayerView: View {
                          expectedSize: held.stream.behaviorHints?.videoSize, authorized: {
             !loadFailed && !leftPlayback && !isCurrentLiveStream && !switchingEpisode && pendingAdvance == nil
                 && !sleepAtEpisodeEnd && !upNextSuppressed && downloadedPlayback == nil
-                && coordinator.player is MPVMetalViewController
+                && (coordinator.player is MPVMetalViewController
+                    || (coordinator.player as? AVPlayerEngineController)?.canMountBufferedVideo == true)
                 && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
                                                       default: PreparedTransportPolicy.bakedDefault)
         }, allow: {
+            if let av = coordinator.player as? AVPlayerEngineController {
+                guard held.preparedRemux == nil, av.acceptsBufferedVideo(held.url, stream: held.stream) else { return false }
+            }
             guard held.debridRef == nil, held.stream.requestHeaders?.isEmpty ?? true,
                   ["mkv", "webm", "mp4", "m4v", "mov"].contains(key.source.pathExtension.lowercased()),
                   EpisodePlaybackIdentity.canIssueEpisodeSwitch(currentVideoID: meta.videoId, targetVideoID: key.episode,

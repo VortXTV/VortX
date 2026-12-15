@@ -222,7 +222,25 @@ private enum NextVideoBufferTests {
         check(slot.open(prepared, episode: "episode-3", source: source) == nil, "wrong episode")
         check(slot.open(prepared, episode: key.episode, source: target) == nil, "wrong URL")
         let local = slot.open(prepared, episode: key.episode, source: key.source)!
+        check(slot.remuxInput(matching: target) == nil, "a redirect is not a buffered remux input")
+        check(slot.remuxInput(matching: nil) == nil, "a normal retry does not consume the opening")
+        let input = slot.remuxInput(matching: local)!
+        func consume(_ url: URL, headers: [String: String]? = nil, live: Bool = false,
+                     sidecar: URL? = nil, plain: Bool = true, localMount: Bool = true) -> URL? {
+            input.take(source: url, headers: headers, live: live, audioSidecar: sidecar,
+                       plainRemux: plain, localMount: localMount)
+        }
+        check(consume(target) == nil, "wrong add-on")
+        check(consume(key.source, headers: ["X-Test": "denied"]) == nil, "no request headers on loopback")
+        check(consume(key.source, live: true) == nil, "no live remux")
+        check(consume(key.source, sidecar: target) == nil, "no secondary audio")
+        check(consume(key.source, plain: false) == nil, "no Dolby Vision remux")
+        check(consume(key.source, localMount: false) == nil, "no external receiver")
+        check(!input.adopted, "rejected routes do not retain the opening")
+        check(consume(key.source) == local && input.adopted, "the plain remuxer gets exactly the mounted file")
+        check(consume(key.source) == nil, "no implicit reuse on retry")
         slot.didLoad(local)
+        check(slot.remuxInput(matching: local) == nil, "a mounted input is no longer an opening")
         let started = try await get(local, "0-10")
         check(started.1 == 206, "adopted generation is independent of the old preparation")
         gateway.invalidateCommunity()
@@ -234,6 +252,15 @@ private enum NextVideoBufferTests {
         slot.didLoad(nil)
         let gone = try await get(local, "0-10")
         check(gone.1 == 404, "next load retired the previous file")
+        let remount = slot.open(prepared, episode: key.episode, source: key.source)!
+        let attached = slot.remuxInput(matching: remount)!
+        check(attached.take(source: key.source, headers: nil, live: false, audioSidecar: nil,
+                            plainRemux: true, localMount: true) == remount, "local input adopted")
+        slot.didLoad(remount)
+        check(try await get(remount, "0-1").1 == 206, "mounted HLS can keep reading the input")
+        attached.retire()
+        check(try await get(remount, "0-1").1 == 404, "internal audio or seek remount releases its input")
+        slot.stop()
         let slow = NextVideoPreloader(prepare: { _, _, _ in
             try? await Task.sleep(nanoseconds: 500_000_000)
             return try await load(origin)

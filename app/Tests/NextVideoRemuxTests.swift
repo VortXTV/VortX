@@ -1,0 +1,87 @@
+import Foundation
+
+// Supply routing state to the production AVPlayer eligibility methods.
+struct CoreStream { var dv = false }
+enum StreamRanking {
+    static func signature(_ stream: CoreStream) -> Bool { stream.dv }
+    static func isDolbyVision(_ hint: Bool) -> Bool { hint }
+}
+@MainActor enum VortXRemuxHLSServer { static var deliveryEnabled = true }
+@MainActor enum VortXExternalEngine {
+    enum Plan { case onDevice, external }
+    static let shared = TypeBox()
+    final class TypeBox { var mountPlan = Plan.onDevice }
+}
+@MainActor enum PlayerEngineRouter {
+    static var enabled = true
+    static func shouldPlainRemux(url: URL) -> Bool { enabled && url.pathExtension.lowercased() == "mkv" }
+}
+@MainActor final class Controller {
+    struct Player { var isExternalPlaybackActive = false }
+    var player = Player()
+    /* ROUTING */
+}
+
+typealias PlayerLoadToken = Int
+enum DiagnosticsLog { static func log(_ channel: String, _ text: String) {} }
+final class AVPlayerEngineController { var activeLoadToken = 7 }
+final class RetryHost {
+    struct Coordinator { var player: Any = AVPlayerEngineController() }
+    let coordinator = Coordinator()
+    var finalTransportFallback = PreparedTransportFallback<PlayerLoadToken>()
+    var hasStartedPlaying = false
+    var retries = 0
+
+    func retryLoad(resetAutoRetries: Bool) {
+        precondition(!resetAutoRetries)
+        retries += 1
+    }
+
+    /* RETRY */
+
+    func run(terminalEventFirst: Bool) {
+        finalTransportFallback.arm(owner: 7)
+        precondition(!retryBufferedRemuxIfNeeded(owner: nil))
+        precondition(!retryBufferedRemuxIfNeeded(owner: 6))
+        func terminalEvent() {
+            if finalTransportFallback.takeFallback(failedOwner: 7, hasStartedPlaying: hasStartedPlaying) {
+                retryLoad(resetAutoRetries: false)
+            }
+        }
+        if terminalEventFirst { terminalEvent() }
+        precondition(retryBufferedRemuxIfNeeded(owner: 7) != terminalEventFirst)
+        terminalEvent()
+        precondition(retries == 1)
+        finalTransportFallback.arm(owner: 7)
+        hasStartedPlaying = true
+        precondition(!retryBufferedRemuxIfNeeded(owner: 7))
+        precondition(retries == 1)
+    }
+}
+
+@main enum NextVideoRemuxTests {
+    @MainActor static func main() {
+        RetryHost().run(terminalEventFirst: true)
+        RetryHost().run(terminalEventFirst: false)
+        let av = Controller()
+        let source = URL(string: "https://addon.example/s02e04.mkv")!
+        let ordinary = CoreStream()
+        precondition(av.acceptsBufferedVideo(source, stream: ordinary))
+        precondition(!av.acceptsBufferedVideo(source, stream: CoreStream(dv: true)))
+        precondition(!av.acceptsBufferedVideo(source.deletingPathExtension().appendingPathExtension("mp4"), stream: ordinary))
+        VortXRemuxHLSServer.deliveryEnabled = false
+        precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
+        VortXRemuxHLSServer.deliveryEnabled = true
+        PlayerEngineRouter.enabled = false
+        precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
+        PlayerEngineRouter.enabled = true
+        VortXExternalEngine.shared.mountPlan = .external
+        precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
+        VortXExternalEngine.shared.mountPlan = .onDevice
+        av.player.isExternalPlaybackActive = true
+        precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
+        av.player.isExternalPlaybackActive = false
+        precondition(av.acceptsBufferedVideo(source, stream: ordinary))
+        print("AVPlayer next video route passed")
+    }
+}

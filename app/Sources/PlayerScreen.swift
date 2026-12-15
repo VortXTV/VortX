@@ -5288,6 +5288,7 @@ struct PlayerScreen: View {
             // A pre-first-frame failure demotes SILENTLY (no notice); a genuine mid-play decode failure keeps
             // the informative DV notice. Either way it re-loads the SAME source on libmpv, never a source hop.
             if coordinator.player is AVPlayerEngineController, !avEngineFailed {
+                if retryBufferedRemuxIfNeeded(owner: loadToken) { return }
                 let avFailureMessage = (data as? String) ?? "-"
                 // A provider-issued transport URL can fail on either native engine without proving a decoder
                 // fault. Re-mint this exact debrid file once before an AV -> MPV handoff, so the fallback
@@ -6189,6 +6190,8 @@ struct PlayerScreen: View {
         coordinator.prepareNativeLoad(u, lease: nativeSource.lease(mounted: activeNativeLease), on: player)
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused
+        let bufferedInput = nextVideo.remuxInput(matching: finalTransport)
+        (player as? AVPlayerEngineController)?.nextVideoRemuxInput = bufferedInput
         let candidateToken = player.loadFile(
             p.url, headers: p.headers, live: live, audioSidecar: sidecar,
             reusing: loadToken
@@ -6196,6 +6199,7 @@ struct PlayerScreen: View {
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
         if issuedToken == nil { avSurfaceResumeOrigin = priorSurfaceResumeOrigin }
         if let issuedToken {
+            opensFinalTransport = opensFinalTransport || bufferedInput?.adopted == true
             nextVideo.didLoad(opensFinalTransport ? finalTransport : nil)
             // Only the load that opened a final URL may fall back to the add-on link, once.
             if opensFinalTransport {
@@ -6791,6 +6795,18 @@ struct PlayerScreen: View {
             }
             retryLoad(resetAutoRetries: false)
         }
+    }
+
+    // A local input failure is not evidence against the selected source. The watchdog
+    // and the terminal event share the same one-shot retry before the first frame.
+    private func retryBufferedRemuxIfNeeded(owner: PlayerLoadToken?) -> Bool {
+        guard let owner, let player = coordinator.player as? AVPlayerEngineController,
+              player.activeLoadToken == owner,
+              finalTransportFallback.takeFallback(failedOwner: owner, hasStartedPlaying: hasStartedPlaying)
+        else { return false }
+        DiagnosticsLog.log("binge", "buffered remux failed, reopening original source")
+        retryLoad(resetAutoRetries: false)
+        return true
     }
 
     /// Reload the current stream in place. Manual retries reset the auto-recovery budget; the auto-retry
@@ -8631,6 +8647,7 @@ struct PlayerScreen: View {
                         DiagnosticsLog.log("dv", "start watchdog transitioned to progress-aware remux monitoring (attached after \(String(format: "%.1f", elapsed))s)")
                     case .demote:
                         guard current != nil else { return }
+                        if ownerCurrent, retryBufferedRemuxIfNeeded(owner: watchedLoadToken) { return }
                         let reason = remuxExpectedNow
                             ? "expected remux did not attach within \(Int(avRemuxAttachWatchdogSeconds))s"
                             : "direct AVPlayer produced no frame within \(Int(avStartWatchdogSeconds))s"
@@ -8664,6 +8681,7 @@ struct PlayerScreen: View {
                 // log13 had a failed, zero-output remux held as “progressing” for 15s. Keep the decision
                 // shared with tvOS and require the exact watchdog owner before mutating the player.
                 if let terminal = last {
+                    if terminal.failed, ownerCurrent, retryBufferedRemuxIfNeeded(owner: watchedLoadToken) { return }
                     switch AppleRemuxRecoveryPolicy.terminalDecision(
                         failed: terminal.failed,
                         inputProvablyDead: terminal.inputProvablyDead,
@@ -8699,6 +8717,7 @@ struct PlayerScreen: View {
                 // a genuinely dead source always fails soft to libmpv eventually.
                 let trueStall = stalled >= avRemuxStallDemoteSeconds && !(last?.inputOpenInFlight ?? false)
                 if trueStall || elapsed >= avRemuxStartHardCeilingSeconds {
+                    if ownerCurrent, retryBufferedRemuxIfNeeded(owner: watchedLoadToken) { return }
                     let why = trueStall
                         ? "TRUE STALL, no remux progress for \(Int(stalled))s"
                         : "hard ceiling \(Int(avRemuxStartHardCeilingSeconds))s with no playable frame"
@@ -10088,10 +10107,14 @@ struct PlayerScreen: View {
                          expectedSize: held.stream.behaviorHints?.videoSize, authorized: {
             !loadFailed && !playbackExited && !effectivelyLive && !skipEditActive && !castOwnsPlayback && episodeAdvanceInFlightTarget == nil
                 && !sleepAtEpisodeEnd && !upNextSuppressed && downloadedPlayback == nil
-                && coordinator.player is MPVMetalViewController
+                && (coordinator.player is MPVMetalViewController
+                    || (coordinator.player as? AVPlayerEngineController)?.canMountBufferedVideo == true)
                 && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
                                                       default: PreparedTransportPolicy.bakedDefault)
         }, allow: {
+            if let av = coordinator.player as? AVPlayerEngineController {
+                guard held.preparedRemux == nil, av.acceptsBufferedVideo(held.url, stream: held.stream) else { return false }
+            }
             guard !PreparedEpisodeAttemptPolicy.needsNewSelection(
                     preparedAt: preparedEpisodeReadyAt, now: Date(), position: position, duration: duration),
                   held.debridRef == nil, held.stream.requestHeaders?.isEmpty ?? true,
@@ -10972,7 +10995,9 @@ struct PlayerScreen: View {
             // A prefetch armed for this episode and link opens exactly the URL it froze, even if a refresh landed
             // since: any other URL would make mpv drop the open it already made. Only while mpv can still adopt
             // that open and a frozen final URL is inside the transport age limit.
-            let useBuffer = coordinator.player is MPVMetalViewController
+            let useBuffer = (coordinator.player is MPVMetalViewController
+                || (es.preparedRemux == nil && (coordinator.player as? AVPlayerEngineController)?
+                    .acceptsBufferedVideo(es.url, stream: es.stream) == true))
                 && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
                                                       default: PreparedTransportPolicy.bakedDefault)
             let mounted = useBuffer ? nextVideo.open(buffered, episode: es.meta.videoId, source: es.url) : nil

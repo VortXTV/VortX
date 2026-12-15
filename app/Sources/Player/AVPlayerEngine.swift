@@ -963,6 +963,22 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         let handle: VortXPreparedRemuxHandle
         let ownerIdentity: VortXPreparedRemuxOwnerIdentity
     }
+    // Configured immediately before loadFile and consumed even on rejection.
+    var nextVideoRemuxInput: NextVideoRemuxInput?
+    private var mountedNextVideo: NextVideoRemuxInput?
+
+    var canMountBufferedVideo: Bool {
+        guard !player.isExternalPlaybackActive, case .onDevice = VortXExternalEngine.shared.mountPlan else {
+            return false
+        }
+        return VortXRemuxHLSServer.deliveryEnabled
+    }
+
+    func acceptsBufferedVideo(_ source: URL, stream: CoreStream) -> Bool {
+        canMountBufferedVideo && PlayerEngineRouter.shouldPlainRemux(url: source)
+            && !StreamRanking.isDolbyVision(StreamRanking.signature(stream))
+    }
+
     /// One transport-only next load candidate. The caller must configure the exact owner immediately before
     /// issuing that load. `loadFile` consumes this slot even on rejection, so it cannot leak into a later title.
     private var configuredPreparedRemux: ConfiguredPreparedRemux?
@@ -1225,6 +1241,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // MARK: Loading + transport
 
     func invalidateLoadToken() {
+        nextVideoRemuxInput = nil
+        if coldLocalRemuxPreparation != nil, remuxHLSServer == nil {
+            mountedNextVideo?.retire()
+            mountedNextVideo = nil
+        }
         retireSubtitleContributionLoad()
         retireSubtitleAlignment(cause: .successor)
         replacementReadyDeadlineTask?.cancel()
@@ -1434,6 +1455,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         retireSubtitleContributionLoad()
         // A same-logical-token remount still retires preparation made against the previous mount.
         retireSubtitleAlignment(cause: .successor)
+        let buffered = nextVideoRemuxInput
+        nextVideoRemuxInput = nil
         guard admitNativeLoad(url) else {
             discardPreparedRemuxForNextLoad()
             return PlayerLoadToken()
@@ -1704,8 +1727,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 "dv",
                 "\(lane) adopted (prepared local HLS) host=\(url.host ?? "?") -> 127.0.0.1:\(adopted.server.port)")
         } else if wantsRemux, VortXRemuxHLSServer.deliveryEnabled {
+            // Only this local container reader may use the opening. Keep the original
+            // URL for playback identity, retries, seek recovery and audio changes.
+            let bufferedInput = buffered?.take(
+                source: url, headers: headers, live: live, audioSidecar: audioSidecar,
+                plainRemux: wantsPlainRemux, localMount: canMountBufferedVideo)
+            if bufferedInput != nil { mountedNextVideo = buffered }
             beginColdLocalRemuxMount(
-                url: url, headers: headers,
+                url: url, headers: headers, bufferedInput: bufferedInput,
                 wantsPlainRemux: wantsPlainRemux, wantsDVRemux: wantsDVRemux,
                 startAtSeconds: requestedRemuxOrigin,
                 selectedAudioStreamIndex: selectedRemuxAudioSourceIndex,
@@ -1751,7 +1780,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func beginColdLocalRemuxMount(
-        url: URL, headers: [String: String]?,
+        url: URL, headers: [String: String]?, bufferedInput: URL? = nil,
         wantsPlainRemux: Bool, wantsDVRemux: Bool,
         startAtSeconds: Double,
         selectedAudioStreamIndex: Int?,
@@ -1768,7 +1797,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         let work = Task.detached(priority: .utility) {
             guard !preparation.isCancelled, admission?() != false else { return }
             let mounted = VortXRemuxHLSServer.make(
-                input: url, headers: headers,
+                input: bufferedInput ?? url, headers: bufferedInput == nil ? headers : nil,
                 mode: wantsPlainRemux ? .plain : .dolbyVision,
                 startAtSeconds: startAtSeconds,
                 selectedAudioStreamIndex: selectedAudioStreamIndex,
@@ -3470,6 +3499,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         remuxLoader = nil
         remuxHLSServer?.invalidate()
         remuxHLSServer = nil
+        mountedNextVideo?.retire()
+        mountedNextVideo = nil
         remuxRemoteMount?.invalidate()
         remuxRemoteMount = nil
         remuxRemoteOpeningGeneration = nil
@@ -6745,6 +6776,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         NotificationCenter.default.removeObserver(self)   // matches teardownObservers(): drop AVPlayerItem note observers before dealloc
         remuxLoader?.invalidate()
         remuxHLSServer?.invalidate()
+        mountedNextVideo?.retire()
         configuredPreparedRemux?.handle.abandon(reason: "engine-deinit")
     }
 }

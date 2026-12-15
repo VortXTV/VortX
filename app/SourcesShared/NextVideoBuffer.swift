@@ -1,5 +1,34 @@
 import Foundation
 
+/// A one-load handoff from an owned opening to the on-device remuxer.
+/// No caller can construct one from an arbitrary final URL or HLS playlist.
+@MainActor
+final class NextVideoRemuxInput {
+    private let source: URL
+    fileprivate let url: URL
+    private(set) var adopted = false
+
+    fileprivate init(source: URL, url: URL) {
+        self.source = source
+        self.url = url
+    }
+
+    func take(source: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
+              plainRemux: Bool, localMount: Bool) -> URL? {
+        guard !adopted, source == self.source, headers?.isEmpty ?? true, !live,
+              audioSidecar == nil, plainRemux, localMount else { return nil }
+        adopted = true
+        return url
+    }
+
+    // A seek or audio change can remount inside AVPlayer without going through the screen.
+    func retire() {
+        #if !CINEMA_UI_SMOKE_RENDERER
+        if adopted { CommunityStreamGateway.shared.retireBufferedFile(url) }
+        #endif
+    }
+}
+
 #if CINEMA_UI_SMOKE_RENDERER
 // The offline screenshot target excludes every live network path.
 @MainActor
@@ -11,6 +40,7 @@ final class NextVideoPreloader {
                 authorized: () -> Bool, allow: () -> Bool, current: () -> Bool) {}
     func take(_ key: Key?) -> Ready? { nil }
     func open(_ ready: Ready?, episode: String, source: URL) -> URL? { nil }
+    func remuxInput(matching transport: URL?) -> NextVideoRemuxInput? { nil }
     func didLoad(_ url: URL?) {}
     func invalidate() {}
     func discardOpening() {}
@@ -346,7 +376,7 @@ final class NextVideoPreloader {
     private var task: Task<Void, Never>?
     private var attempt: Key?
     private var ready: Ready?
-    private var opening: URL?
+    private var opening: NextVideoRemuxInput?
     private var active: URL?
     var busy: Bool { task != nil }
 
@@ -452,21 +482,27 @@ final class NextVideoPreloader {
         guard let ready, episode == ready.key.episode, source == ready.key.source, fresh(ready) else { return nil }
         discardOpening()
         let current = ready.current
-        opening = try? ready.video.mount(on: .shared) { await current() }
+        guard let url = try? ready.video.mount(on: .shared, current: { await current() }) else { return nil }
+        opening = NextVideoRemuxInput(source: source, url: url)
+        return url
+    }
+
+    func remuxInput(matching transport: URL?) -> NextVideoRemuxInput? {
+        guard let opening, opening.url == transport else { return nil }
         return opening
     }
 
     func discardOpening() {
-        if let opening { CommunityStreamGateway.shared.retireBufferedFile(opening) }
+        if let opening { CommunityStreamGateway.shared.retireBufferedFile(opening.url) }
         opening = nil
     }
 
     /// Release the old mount only after the new player command has succeeded.
     func didLoad(_ url: URL?) {
         if let active, active != url { CommunityStreamGateway.shared.retireBufferedFile(active) }
-        if let opening, opening != url { CommunityStreamGateway.shared.retireBufferedFile(opening) }
-        if opening != nil, opening == url { DiagnosticsLog.log("binge", "next video mounted") }
-        active = opening == url ? opening : (active == url ? active : nil)
+        if let opening, opening.url != url { CommunityStreamGateway.shared.retireBufferedFile(opening.url) }
+        if let opening, opening.url == url { DiagnosticsLog.log("binge", "next video mounted") }
+        active = opening?.url == url ? url : (active == url ? active : nil)
         opening = nil
     }
 
@@ -478,7 +514,7 @@ final class NextVideoPreloader {
     deinit {
         task?.cancel()
         if let active { CommunityStreamGateway.shared.retireBufferedFile(active) }
-        if let opening { CommunityStreamGateway.shared.retireBufferedFile(opening) }
+        if let opening { CommunityStreamGateway.shared.retireBufferedFile(opening.url) }
     }
 }
 #endif
