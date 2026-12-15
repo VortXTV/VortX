@@ -5,6 +5,13 @@ import SwiftUI
 
 extension Theme.Palette { static let surface1 = Color.gray }
 
+extension View {
+    func vortxGlassListRow<S: InsettableShape>(in shape: S) -> some View { self }
+    func vortxGlassActive<S: InsettableShape>(
+        _ active: Bool, tint: Color = Theme.Palette.accent, in shape: S
+    ) -> some View { self }
+}
+
 enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
 
 struct CoreMeta: Identifiable {

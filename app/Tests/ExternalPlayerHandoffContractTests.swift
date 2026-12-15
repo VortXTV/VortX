@@ -280,7 +280,7 @@ private enum ExternalPlayerHandoffContractTests {
                     && active.contains("infusePreviewTracks.remember(selected, on: player)"))
             check("\(name) public selection is user-entered and has a real sheet",
                   chooser.contains("previewInfuseCaption()")
-                    && view.contains(".sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0) }"))
+                    && view.contains(".sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0).vortxDialogSurface() }"))
         }
         check("the load index remembers older local tracks and checks reusable engine identities",
               ordered(["struct InfusePreviewTracks", "files[choice.track]", "let file = files[track]",

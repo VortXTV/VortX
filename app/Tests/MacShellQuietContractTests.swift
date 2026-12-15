@@ -153,24 +153,28 @@ private func homeContracts(_ root: String) throws {
 }
 
 private func glassContracts(player: String, glass: String, theme: String) throws {
-    let surface = try region(player, from: "@ViewBuilder private var surface: some View {",
-                             to: "// The accessibility face remains opaque.")
-    let macPlayer = try region(surface, from: "#if os(macOS)", to: "#else")
-    try require(macPlayer.contains(".glassEffect(.clear.tint(") && !macPlayer.contains(".interactive()"),
-                "macOS player controls keep the tinted clear glass without the interactive variant")
+    let surface = try region(player, from: "private struct PlayerControlSurfaceModifier<", to: "\n}\n")
+    try require(surface.contains("VortXGlass.liquidGlass(Color.clear, in: shape, interactive: isEnabled)")
+                    && surface.contains("else if onGlass {")
+                    && surface.contains("shape.fill(VortXGlass.fill())")
+                    && surface.contains(".shadow(color: .black.opacity(isEnabled ? 0.22 : 0.08), radius: 4, y: 2)")
+                    && !surface.contains(".glassEffect(") && !surface.contains(".interactive()"),
+                "macOS player controls route through the shared glass, with a light shadow and no local tracking")
     let system = try region(glass, from: "static func liquidGlass<", to: "\n    }\n")
-    let macSystem = try region(system, from: "#if os(macOS)", to: "#else")
-    try require(macSystem.contains(".glassEffect(.clear.tint(glassTint), in: shape)")
-                    && macSystem.contains(".shadow(color: .black.opacity(0.20), radius: 8, y: 4)")
-                    && !macSystem.contains(".interactive()"),
-                "macOS controls use clear tinted glass with a light shadow and no pointer tracking")
+    let macSystem = try region(system, from: "#else", to: "#endif")
+    try require(system.contains("#if os(iOS)")
+                    && macSystem.contains("let material: Glass = .clear")
+                    && !macSystem.contains(".interactive()")
+                    && system.contains(".glassEffect(material, in: shape)")
+                    && system.contains(".overlay { shape.fill(tint ?? fill()) }")
+                    && glass.contains("Theme.Palette.accent.opacity(min(normalTint, max(0, alpha)))"),
+                "the shared macOS glass uses a clear non-interactive material under the profile tint")
     try require(!glass.contains("static func blurLayer"), "the tier gate is the only route to the system glass")
     let chrome = try region(theme, from: "struct GlassChromeModifier<", to: "\n}\n")
-    // Glass chrome takes the shared helper (non-interactive on macOS like tvOS, checked above) with a scrim
-    // tint, never its own untinted glassEffect.
-    try require(chrome.contains("VortXGlass.liquidGlass(") && chrome.contains("tone: .scrim")
-                    && !chrome.contains(".glassEffect("),
-                "macOS glass chrome uses the shared scrim-tinted, non-interactive system glass")
+    try require(chrome.contains("VortXGlass.liquidGlass(content.vortxGlassInk(), in: shape, interactive: interactive)")
+                    && chrome.contains(".shadow(color: .black.opacity(0.22), radius: 4, y: 2)")
+                    && !chrome.contains(".glassEffect(") && !chrome.contains(".interactive()"),
+                "macOS chrome shares the non-interactive tinted glass and light shadow")
 }
 
 private func sourceContracts(root: URL) throws {

@@ -18,9 +18,12 @@ enum Theme {
     }
 }
 
+enum VortXGlassRole { case badge }
+
 enum VortXGlass {
-    static let barFillAlpha = 0.55
-    static let badgeFillAlpha = 0.72
+    static let normalTint = 0.10
+    static let barFillAlpha = normalTint
+    static let badgeFillAlpha = normalTint
     struct Shadow {
         let radius: CGFloat
         static let bar = Shadow(radius: 22)
@@ -36,9 +39,10 @@ extension View {
         highlight: Double = 0.14,
         shadow: VortXGlass.Shadow = .bar,
         tone: VortXGlass.Tone = .lift,
-        materialOpacity: Double = 1
+        materialOpacity: Double = 1,
+        role: VortXGlassRole? = nil
     ) -> some View {
-        background(shape.fill(Color.gray.opacity(fillAlpha)))
+        background(shape.fill(Theme.Palette.accent.opacity(fillAlpha)))
     }
 }
 

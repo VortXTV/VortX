@@ -112,12 +112,18 @@ private func runSourceRowBadgeContracts() throws {
     let neutral = section(badges, from: "case .neutral:", to: "case .status:")
     let status = section(badges, from: "case .status:", to: "case .quality:")
     let quality = section(badges, from: "case .quality:", to: "@ViewBuilder private var label")
-    expect(neutral.contains("Theme.Palette.textSecondary") && neutral.contains("VortXGlass.badgeFillAlpha"),
+    let glass = try source("app/SourcesShared/GlassStyle.swift")
+    let face = ".vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)"
+    expect(glass.contains("static let normalTint = 0.10") && glass.contains("static let badgeFillAlpha = normalTint")
+           && glass.contains("Theme.Palette.accent.opacity(min(normalTint, max(0, alpha)))")
+           && [neutral, status, quality].allSatisfy { $0.contains(face) && !$0.contains(".background(") },
+           "all three pills use a single flat profile glass badge at the standard ten percent tint")
+    expect(neutral.contains("Theme.Palette.textSecondary") && !neutral.contains("strokeBorder"),
            "add-on, TORRENT, range and audio pills keep the neutral glass pill")
-    expect(status.contains("Theme.Palette.textPrimary") && status.contains("Theme.Palette.accent.opacity(0.22)")
+    expect(status.contains("Theme.Palette.textPrimary")
            && !status.contains("strokeBorder"),
            "PLAYED and CACHED read cream on the accent tint, with no edge")
-    expect(quality.contains("Theme.Palette.textPrimary") && quality.contains("Theme.Palette.accent.opacity(0.22)")
+    expect(quality.contains("Theme.Palette.textPrimary")
            && quality.contains("strokeBorder(Theme.Palette.accent, lineWidth: Self.qualityEdgeWidth)"),
            "the quality pill adds a solid accent edge")
     expect(inOrder(badges, ["#if os(tvOS)", "static let qualityEdgeWidth: CGFloat = 1.5", "#else",
