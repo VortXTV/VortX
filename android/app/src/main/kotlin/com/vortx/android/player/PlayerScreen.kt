@@ -149,6 +149,7 @@ import com.vortx.android.player.subtitles.TimedCue
 import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import com.vortx.android.player.subtitles.runAutomaticPooledSubtitleSelection
 import com.vortx.android.player.subtitles.subtitlePoolPlaybackQuery
+import com.vortx.android.player.warm.NextVideoPublication
 import com.vortx.android.profile.ContinueWatchingOwnerGate
 import com.vortx.android.singularity.SourceIndexLifecycle
 import com.vortx.android.skip.AutoSkipCountdownDecision
@@ -275,7 +276,8 @@ fun PlayerScreen(
     /// end would not take the in-player advance (a queue, no episode resolver) or nothing is settled. The return
     /// rides this hook because the composable body sits at the JVM's 64 KiB method limit: a new parameter costs
     /// more than the remaining room.
-    onWarmNext: (positionMs: Long, durationMs: Long) -> Playable? = { _, _ -> null },
+    /// Only a non-null playingVideo admits the separate, six-minute video read.
+    onWarmNext: (positionMs: Long, durationMs: Long, playingVideo: Playable?) -> Playable? = { _, _, _ -> null },
     /// How many episodes auto-advanced back-to-back (with no interaction) to reach THIS playback, so the
     /// binge boundary of the "Still watching?" guard can fire. The host counts the streak across the
     /// auto-advance chain and resets it on any manual play. 0 (the default) never trips the binge boundary.
@@ -694,7 +696,12 @@ fun PlayerScreen(
     DisposableEffect(outerPlaybackSessionId) {
         onDispose { resourceReleaseGate.sessionDisposed() }
     }
+    val videoPublication = remember(outerPlaybackSessionId) { NextVideoPublication() }
+    DisposableEffect(videoPublication) {
+        onDispose { videoPublication.close() }
+    }
     DisposableEffect(currentPlayable.playbackLease) {
+        videoPublication.bound(currentPlayable)
         currentPlayable.playbackLease?.let { resourceReleaseGate.leaseBound() }
         onDispose {
             runCatching { currentPlayable.playbackLease?.close() }
@@ -740,7 +747,9 @@ fun PlayerScreen(
         if (partyFollower()) playbackIntent.userPause()
         val original = originalPlaybackOwner
         val needsDownloadAdmission = currentPlayable.downloadedPlaybackAdmission != null && !downloadedFileMounted
-        fun downloadAdmissionCurrent() = !needsDownloadAdmission || isDownloadedPlaybackAdmissionCurrent(currentPlayable)
+        fun downloadAdmissionCurrent() =
+            (!needsDownloadAdmission || isDownloadedPlaybackAdmissionCurrent(currentPlayable)) &&
+                com.vortx.android.player.warm.NextVideoPlayback.permitsOpen(currentPlayable)
         if (!downloadAdmissionCurrent()) {
             retirePlayer()
             return@LaunchedEffect
@@ -1323,6 +1332,7 @@ fun PlayerScreen(
                 if (replacement.revision > sourceSwitchState.revision) {
                     downloadBoundaryFence.invalidate()
                     engine.pause()
+                    videoPublication.publish(replacement.playable)
                 }
                 sourceSwitchState = replacement
                 acknowledgePublished()
@@ -1362,6 +1372,7 @@ fun PlayerScreen(
                 if (accepted.revision > previous.revision) {
                     downloadBoundaryFence.invalidate()
                     engine.pause()
+                    videoPublication.publish(accepted.playable)
                 }
                 // The engine already opens exactly this episode (its prefetch arm): park it for the new key BEFORE
                 // the key changes, so the old key's release finds an empty holder and never destroys the open.
@@ -3040,9 +3051,14 @@ fun PlayerScreen(
                 // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
                 // A LOCAL session never drives it: warming resolves through the host's detail ViewModel,
                 // which for a download play can belong to an earlier streamed title (AND-DL-01).
+                val castOwned = castManager.state.value.let { it.isConnected && it.owner == castOwner }
                 if (!isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested &&
                     !currentPlayable.serverAccessEnded()) {
-                    val prepared = currentOnWarmNext(s.positionMs, s.durationMs)
+                    val playingVideo = currentPlayable.takeIf {
+                        !s.isBuffering && !s.hasError && !sleepAtEpisodeEnd && !partyFollower() &&
+                            !stillWatchingPrompt && !it.isTrailer && !it.isLive && !isJunkDuration(s.durationMs, it)
+                    }
+                    val prepared = currentOnWarmNext(s.positionMs, s.durationMs, playingVideo)
                     // NEXT EPISODE PREFETCH (BingePrefetchHandoff.kt): in the last 150 s, let the engine open the
                     // prepared next episode ahead of the advance, once per file. The advance input mirrors the
                     // end-of-episode branch; the host's value already accounts for the queue and the resolver.

@@ -82,6 +82,7 @@ import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.player.PlaybackAudioIntent
 import com.vortx.android.player.PlayerSourceSwitchResolution
+import com.vortx.android.player.warm.NextVideoPlayback
 import com.vortx.android.player.warm.PreparedTransportPolicy
 import com.vortx.android.player.warm.SourceWarmer
 import com.vortx.android.singularity.SourceIndexClient
@@ -2921,9 +2922,7 @@ class DetailViewModel(
         // The captured final URL opens only for this consumed episode and link, fresh, with the switch on.
         val adoptedTransport = PreparedTransportPolicy.adoptedUrl(claimed.transport, target.id, prepared.playable.url,
             finalTransportEnabled(), System.nanoTime() / 1_000_000L)
-        DiagnosticsLog.log("binge", "next prepare transport target=${DiagnosticRedaction.identityToken(target.id)} " +
-            "adopt=${if (adoptedTransport != null) "final" else "addon"} host=${claimed.transport?.host ?: "-"}")
-        val incoming = prepared.playable.copy(startPositionMs = 0L, mountIdentity = Any(),
+        val original = prepared.playable.copy(startPositionMs = 0L, mountIdentity = Any(),
                 bingeMeasuredHeight = selection?.proof?.measuredHeight,
                 inheritedAudioIntent = selection?.inheritedAudioIntent,
                 mediaRef = buildMediaRef(type, id, target, detail.name, detail.releaseInfo?.take(4)?.toIntOrNull()),
@@ -2932,6 +2931,11 @@ class DetailViewModel(
                 isLive = isLivePlayback(), episodeTitle = target.title.takeIf { it.isNotBlank() },
                 bingeQualityFloor = selection?.qualityFloor(preference?.resolution), transportUrl = adoptedTransport,
                 transportResolvedAtMs = claimed.transport?.resolvedAtMs?.takeIf { adoptedTransport != null })
+        val incoming = prepared.nextVideo.adopt(original, finalTransportEnabled())
+        val buffered = incoming.playbackLease as? NextVideoPlayback
+        val route = if (buffered != null) "buffer" else if (adoptedTransport != null) "final" else "addon"
+        DiagnosticsLog.log("binge", "next prepare transport target=${DiagnosticRedaction.identityToken(target.id)} " +
+            "adopt=$route bytes=${buffered?.bytes ?: 0}")
         return Result.success(preparedEpisodeHandoff(
             prepared = prepared,
             playable = incoming,
@@ -3818,6 +3822,37 @@ class DetailViewModel(
             lastCtx = updated
             sourceModel.setContext(updated)
         }
+    }
+
+    internal fun stopNextVideo() = preparedEpisodeSlot.stopVideo()
+
+    /** Only a confirmed player tick can open a selected successor. Browsing and ranking remain local. */
+    internal fun preloadNextVideo(playing: Playable, episodeId: String, positionMs: Long, durationMs: Long) {
+        if (!NextEpisodePreloadPolicy.isTransportRewarmEligible(positionMs, durationMs) ||
+            type != MediaType.SERIES || !finalTransportEnabled()) return
+        preparedEpisodeSlot.retireExpiringSelection(episodeId, positionMs, durationMs)
+        val prepared = preparedEpisodeSlot.peek(episodeId) ?: return
+        if (prepared.source.url != prepared.playable.url || prepared.source.isMediaServer ||
+            !SourceWarmer.canStageLocally(prepared.source) || !prepared.nextVideo.needsRead()) return
+        val epoch = seriesOwner ?: return
+        val lifetime = viewModelScope.coroutineContext[Job] ?: return
+        val profile = ProfileStore.sharedOrNull()?.preparedPlaybackAccess ?: return
+        val revision = DebridKeys.credentialRevision.value
+        if (partyAcceptedSource(playing) == null || !admitsPreparedEpisode(prepared, bingePreference())) return
+        // The request fence changes when this very episode is installed. Keep checking the original
+        // viewer and provider access across that transfer without crossing JNI on every video packet.
+        val media = prepared.playable
+        val access = automaticAccess()?.takeUnless { it.metered } ?: return
+        val job = prepared.nextVideo.start(viewModelScope, playing, positionMs, durationMs,
+            com.vortx.android.player.MpvEngineFactory.transportUserAgent, finalTransportEnabled(),
+            canRequest = {
+                finalTransportEnabled() && access.accepts(automaticAccess()) && prepared.preparation.isCurrent()
+            }) {
+            lifetime.isActive && PlaybackOwnerEpoch.isCurrent(epoch) && isRouteAdmissionCurrent() &&
+                ProfileStore.sharedOrNull()?.preparedPlaybackAccess === profile &&
+                DebridKeys.credentialRevision.value == revision && media.providerIsCurrent()
+        }
+        if (job != null) DiagnosticsLog.log("binge", "next video start remainingMs=${durationMs - positionMs}")
     }
 
     fun hasPreparedNextEpisode(episodeId: String): Boolean =

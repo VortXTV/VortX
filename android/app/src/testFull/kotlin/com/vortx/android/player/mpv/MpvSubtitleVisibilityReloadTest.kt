@@ -32,7 +32,11 @@ class MpvSubtitleVisibilityReloadTest {
     @Test fun `the reopen of the add-on link is a plain load`() {
         val terminal = player.substringAfter("override fun eventTerminal(event: MpvTerminalEvent) {")
             .substringBefore("val applied = terminalGate.onTerminal(event)")
-        assertTrue(terminal.contains("mainHandler.post { load(origin.copy(transportUrl = null)) }"))
+        val posted = terminal.substringAfter("mainHandler.post {").substringBefore("return")
+        assertTrue(posted.contains("!released.get()"))
+        assertTrue(posted.contains("subtitleLoadGeneration.get() == failedGeneration"))
+        assertTrue(posted.contains("finalTransportOrigin === origin"))
+        assertTrue(posted.contains("load(origin.copy(transportUrl = null))"))
         assertFalse(terminal.contains("PROP_SUB_VISIBILITY"))
         assertFalse(terminal.contains("\"sub-visibility\""))
     }

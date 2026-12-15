@@ -1,0 +1,224 @@
+package com.vortx.android.player.warm
+
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
+
+internal class EpisodeOrigin(size: Int = 128) {
+    val data = ByteArray(size) { it.toByte() }.apply {
+        byteArrayOf(0x1a, 0x45, 0xdf.toByte(), 0xa3.toByte()).copyInto(this)
+    }
+    val requests = CopyOnWriteArrayList<Request>()
+    var redirect: String? = "https://media.example/serve?signature=hidden"
+    var edit: Response.Builder.(Request) -> Unit = {}
+    var body: (ByteArray) -> ByteArray = { it }
+    val client = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
+        val req = chain.request()
+        requests.add(req)
+        val response = Response.Builder().request(req).code(206).protocol(Protocol.HTTP_1_1).message("video")
+        val jump = redirect
+        if (req.url.host == "addon.example" && jump != null) {
+            return@Interceptor response.code(302).header("Location", jump).body(ByteArray(0).toResponseBody()).build()
+        }
+        val (lo, hi) = req.header("Range")!!.removePrefix("bytes=").split('-').map(String::toInt)
+        val end = minOf(hi, data.lastIndex)
+        response.header("Content-Type", "video/x-matroska")
+            .header("Content-Range", "bytes $lo-$end/${data.size}")
+            .header("Content-Length", "${end - lo + 1}").header("ETag", "\"one\"")
+            .body(body(data.copyOfRange(lo, end + 1)).toResponseBody())
+            .apply { edit(req) }.build()
+    }).build()
+
+    fun connection(current: () -> Boolean = { true }) = NextVideoRequests("VortX-test", client, current)
+    fun buffered(
+        requests: NextVideoRequests = connection(),
+        size: Long? = data.size.toLong(),
+        url: String = link,
+    ) = NextVideoBuffer.load(requests, url, size, headBytes = 32, tailBytes = 12)
+    companion object { const val link = "https://addon.example/debrid/movie.mkv?token=private" }
+}
+
+class NextVideoBufferTest {
+    private fun bytes(video: NextVideoBuffer, low: Long, end: Long): ByteArray =
+        ByteArrayOutputStream().apply { video.write(low, end, this) }.toByteArray()
+
+    @Test fun consumesTheExactOpeningAndIndexThenReadsOnlyTheMissingBytes() {
+        val origin = EpisodeOrigin()
+        val video = origin.buffered()
+        assertEquals(128L, video.length)
+        assertEquals(44, video.byteCount)
+        assertFalse(video.toString().contains("hidden"))
+        assertArrayEquals(origin.data.copyOfRange(0, 11), bytes(video, 0, 11))
+        assertArrayEquals(origin.data.copyOfRange(120, 128), bytes(video, 120, 128))
+        assertEquals(3, origin.requests.size)
+        assertArrayEquals(origin.data, bytes(video, 0, 128))
+        assertEquals(listOf("bytes=0-31", "bytes=0-31", "bytes=116-127", "bytes=32-115"),
+            origin.requests.map { it.header("Range") })
+        assertEquals(1, origin.requests.count { it.url.host == "addon.example" })
+        origin.requests.forEachIndexed { i, request ->
+            assertEquals(if (i < 2) null else "\"one\"", request.header("If-Range"))
+            assertEquals("identity", request.header("Accept-Encoding"))
+            assertEquals("VortX-test", request.header("User-Agent"))
+            assertNull(request.header("Authorization"))
+            assertNull(request.header("Cookie"))
+        }
+    }
+
+    @Test fun partialAndAdjacentReadsDoNotReopenTheResolver() {
+        for (size in listOf(25, 32, 39, 44, 103)) {
+            val origin = EpisodeOrigin(size)
+            val video = origin.buffered()
+            for (low in listOf(0, 1, 22, size - 1)) {
+                for (end in listOf(low + 1, size)) {
+                    assertArrayEquals(origin.data.copyOfRange(low, end), bytes(video, low.toLong(), end.toLong()))
+                }
+            }
+            assertEquals(1, origin.requests.count { it.url.host == "addon.example" })
+            assertEquals(minOf(44, size), video.byteCount)
+        }
+    }
+
+    @Test fun neverSplicesTwoFilesOrFollowsAnotherRedirectAfterTheFirstRead() {
+        listOf<Response.Builder.() -> Unit>(
+            { header("ETag", "\"changed\"") }, { code(200) }, { header("Content-Range", "bytes 32-115/130") },
+            { code(302).header("Location", "https://bad.example") }, { header("Content-Encoding", "gzip") }
+        ).forEach { change ->
+            val origin = EpisodeOrigin()
+            val video = origin.buffered()
+            origin.edit = { change() }
+            val out = ByteArrayOutputStream()
+            assertThrows(IOException::class.java) { video.write(32, 116, out) }
+            assertEquals(0, out.size())
+            assertEquals(4, origin.requests.size)
+        }
+    }
+
+    @Test fun failsClosedOnProtocolAndSizeErrors() {
+        listOf<Response.Builder.() -> Unit>(
+            { code(200) }, { code(416) }, { header("Content-Encoding", "br") },
+            { header("Content-Type", "application/vnd.apple.mpegURL") }, { header("Content-Type", "text/html") },
+            { header("Content-Length", "20000") }, { removeHeader("Content-Range") },
+            { header("Content-Range", "bytes 0-31/99999999999999999999999") },
+            { addHeader("Content-Range", "bytes 0-31/128") }, { addHeader("ETag", "\"two\"") },
+            { removeHeader("ETag") }, { header("ETag", "W/\"weak\"") }, { header("ETag", "\"\"") },
+        ).forEach { change ->
+            val origin = EpisodeOrigin()
+            origin.edit = { change() }
+            assertThrows(IOException::class.java) { origin.buffered() }
+        }
+        assertThrows(IOException::class.java) { EpisodeOrigin().buffered(size = 65L) }
+        assertThrows(IOException::class.java) { EpisodeOrigin().apply { body = { it.copyOf(it.size - 1) } }.buffered() }
+        assertThrows(IOException::class.java) { EpisodeOrigin().apply { body = { it + 1.toByte() } }.buffered() }
+        assertThrows(IOException::class.java) { EpisodeOrigin().apply { data.fill(0) }.buffered() }
+        assertThrows(IOException::class.java) {
+            EpisodeOrigin().apply { edit = { if (it.header("If-Range") != null) header("ETag", "\"two\"") } }.buffered()
+        }
+    }
+
+    @Test fun permitsOneCompleteResponseWithoutAValidatorOrAProvableModificationDate() {
+        val short = EpisodeOrigin(27).apply { edit = { removeHeader("ETag") } }
+        assertArrayEquals(short.data, bytes(short.buffered(), 0, 27))
+        val origin = EpisodeOrigin()
+        val modified = "Wed, 21 Oct 2015 07:28:00 GMT"
+        var date = "Wed, 21 Oct 2015 07:29:00 GMT"
+        origin.edit = { removeHeader("ETag").header("Date", date).header("Last-Modified", modified) }
+        assertArrayEquals(origin.data, bytes(origin.buffered(), 0, 128))
+        assertEquals(modified, origin.requests.last().header("If-Range"))
+        date = "Wed, 21 Oct 2015 07:28:59 GMT"
+        assertThrows(IOException::class.java) { origin.buffered() }
+    }
+
+    @Test fun checksEveryHopAndNeverReissuesTheOriginalRequest() {
+        for (forbidden in listOf("http://media.example/serve", "https://localhost/o",
+            "https://127.0.0.1/a", "https://0x7f000001/a", "https://[::1]/a", "https://192.168.1.4/x",
+            "https://u:p@media.example/a", "https://media.example/x.m3u8?x=1", "https://media.example/x.mpd",
+            "https://media.example/a#ignored", EpisodeOrigin.link)) {
+            val origin = EpisodeOrigin().apply { redirect = forbidden }
+            assertThrows(forbidden, IOException::class.java) { origin.buffered() }
+            assertEquals(forbidden, 1, origin.requests.size)
+        }
+        val bad = EpisodeOrigin()
+        assertThrows(IOException::class.java) { bad.buffered(url = "https://127.0.0.1/private") }
+        assertTrue(bad.requests.isEmpty())
+    }
+
+    @Test fun revokedAndRetiredReadsCannotAcquireOrServeBytes() {
+        var current = true
+        val origin = EpisodeOrigin()
+        val requests = origin.connection { current }
+        val video = origin.buffered(requests)
+        current = false
+        assertThrows(IOException::class.java) { bytes(video, 0, 3) }
+        assertThrows(IOException::class.java) { bytes(video, 32, 64) }
+        requests.close()
+        current = true
+        assertThrows(IOException::class.java) { bytes(video, 32, 64) }
+        assertThrows(IOException::class.java) { origin.buffered(requests) }
+        assertEquals(3, origin.requests.size)
+    }
+
+    @Test fun refusesAStaleDeliveryUrlBeforeOpeningThePlayer() {
+        val now = 1_750_000_000_000L
+        fun usable(query: String) = EpisodeOrigin().apply {
+            redirect = "https://media.example/file?$query"
+        }.buffered().canContinue(now)
+        assertFalse(usable("exp=1750000120"))
+        assertFalse(usable("expires=1750000120000"))
+        assertTrue(usable("exp=1750000121"))
+        assertFalse(usable("exp=invalid"))
+        assertFalse(usable("exp=1750000121&expires=1"))
+        assertFalse(usable("X-Amz-Date=20250101T080000Z&X-Amz-Expires=600"))
+        assertFalse(usable("X-Goog-Expires=600"))
+        assertTrue(usable("X-Goog-Date=20260101T080000Z&X-Goog-Expires=600"))
+        assertTrue(usable("token=opaque"))
+    }
+
+    @Test fun resolverIsRecheckedAfterConnectingAndOnlySentOnce() {
+        for (changed in listOf(true, false)) {
+            var active = true
+            var hits = 0
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    active = !changed
+                    val request = chain.request()
+                    if (!changed) chain.proceed(request).close()
+                    chain.proceed(request)
+                }
+                .addInterceptor(NextVideoRequests.beforeSend)
+                .addInterceptor { chain ->
+                    hits++
+                    Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                        .code(206).message("synthetic").body(byteArrayOf().toResponseBody()).build()
+                }.build()
+            val gate = NextVideoRequests("test", client) { active }
+            assertThrows(IOException::class.java) { EpisodeOrigin().buffered(gate) }
+            assertEquals(if (changed) 0 else 1, hits)
+        }
+    }
+
+    @Test fun aConcurrentRejectionStopsOtherReadsBeforeTheNextChunk() {
+        val src = EpisodeOrigin()
+        val video = src.buffered()
+        val out = object : ByteArrayOutputStream() {
+            override fun write(bytes: ByteArray, offset: Int, count: Int) {
+                super.write(bytes, offset, count)
+                if (size() == 32) {
+                    src.edit = { header("ETag", "\"changed\"") }
+                    assertThrows(IOException::class.java) { video.write(32, 48, ByteArrayOutputStream()) }
+                    src.edit = {}
+                }
+            }
+        }
+        assertThrows(IOException::class.java) { video.write(0, 128, out) }
+        assertEquals(32, out.size())
+        assertEquals(4, src.requests.size)
+    }
+}

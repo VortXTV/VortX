@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.SystemClock
+import com.vortx.android.player.warm.NextVideoPlayback
+import com.vortx.android.player.withPlaybackError
 import com.vortx.android.player.warm.PreparedTransportFallback
 import android.util.Log
 import android.view.SurfaceHolder
@@ -647,7 +649,12 @@ class MpvPlayer private constructor(
                     fileStarted = finalTransportStarted) && origin != null) {
                 // The prepared final URL did not open: reopen the add-on link once, before any error is shown.
                 DiagnosticsLog.log("binge", "final transport open failed; reopening the add-on link")
-                mainHandler.post { load(origin.copy(transportUrl = null)) }
+                val failedGeneration = subtitleLoadGeneration.get()
+                mainHandler.post {
+                    if (!released.get() && subtitleLoadGeneration.get() == failedGeneration && finalTransportOrigin === origin) {
+                        load(origin.copy(transportUrl = null))
+                    }
+                }
                 return
             }
             // The kept-open file's end was already synthesized from eof-reached: its later real END_FILE eof
@@ -926,7 +933,9 @@ class MpvPlayer private constructor(
 
         // Record this stream so the adaptive tuner can measure its host in the background for the NEXT play
         // (opt-in + unmetered gated inside noteStream). Fail-soft.
-        AdaptiveTuning.noteStream(appContext, playable.url, playable.headers)
+        if (playable.playbackLease !is NextVideoPlayback) {
+            AdaptiveTuning.noteStream(appContext, playable.url, playable.headers)
+        }
 
         // Associate adaptive trailer audio BEFORE loading its video. An immediate audio-add after loadfile
         // races file initialization and may attach to the outgoing file (or no file). Always clear first,
@@ -951,6 +960,10 @@ class MpvPlayer private constructor(
             // reloads often and is not narrated.
             // A prepared final URL is opened in place of the add-on link; the add-on link stays the identity.
             val target = prefetchTarget(playable)
+            if (!NextVideoPlayback.permitsOpen(playable)) {
+                _state.update { it.withPlaybackError().copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE) }
+                return
+            }
             opened = target
             if (target != playable.url) {
                 finalTransportOrigin = playable
@@ -2507,7 +2520,10 @@ class MpvPlayer private constructor(
         /// The URL libmpv opens: a prepared final URL only for a headerless link with no bound user agent (the
         /// probe that captured it sent exactly this engine's identity), else the add-on link.
         internal fun loadTarget(playable: Playable): String =
-            playable.transportUrl?.takeIf { it.isNotBlank() && playable.headers.isEmpty() && playable.userAgent == null }
+            playable.transportUrl?.takeIf {
+                it.isNotBlank() && playable.headers.isEmpty() && playable.userAgent == null &&
+                    NextVideoPlayback.permitsTransport(playable)
+            }
                 ?: playable.url
 
         /**

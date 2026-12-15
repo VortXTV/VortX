@@ -700,7 +700,10 @@ fun TvApp(
                 preloadPolicy.invalidate()
             }
             DisposableEffect(historyIdentity, playerOwnerKey) {
-                onDispose { cancelPreload() }
+                onDispose {
+                    cancelPreload()
+                    launchedPlayerViewModel?.stopNextVideo()
+                }
             }
             var retryingSource by remember(playable) { mutableStateOf(false) }
             var manualSourcePick by remember(playable) { mutableStateOf(false) }
@@ -895,12 +898,15 @@ fun TvApp(
                         playerVm?.recordBingeDimensions(video, width, height)
                     }
                 },
-                onWarmNext = onWarmNext@{ positionMs, durationMs ->
-                    if (advancingEpisode || retryingSource) return@onWarmNext null
+                onWarmNext = onWarmNext@{ positionMs, durationMs, playingVideo ->
+                    if (!ownsReplacement() || advancingEpisode || retryingSource || manualSourcePick) return@onWarmNext null
                     if (launchedPlayerViewModel !== playerVm) return@onWarmNext null
                     if (launchedPlayerPrincipal != currentPlayerPrincipal) return@onWarmNext null
                     val vm = playerVm ?: return@onWarmNext null
                     val next = vm.nextEpisode() ?: return@onWarmNext null
+                    if (playingVideo != null && visibleQueueState?.entries.isNullOrEmpty()) {
+                        vm.preloadNextVideo(playingVideo, next.id, positionMs, durationMs)
+                    }
                     val target = NextEpisodePreloadPolicy.Target(next.id, historyIdentity.acceptedRevision)
                     if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
                     // The warm the ready value got when it became ready: the only one it may get again.

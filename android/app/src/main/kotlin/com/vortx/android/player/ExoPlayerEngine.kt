@@ -36,6 +36,7 @@ import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
+import com.vortx.android.player.warm.NextVideoPlayback
 import com.vortx.android.player.audio.AudioRoute
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
@@ -262,7 +263,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             // only while nothing of this load has played.
             val origin = transportOrigin
             val failedLoad = embeddedReferenceLoad
-            if (origin != null && failedLoad != null && transportFallback.takeFallback(failedLoad,
+            if (origin != null && failedLoad != null && NextVideoPlayback.permitsOpen(origin) &&
+                transportFallback.takeFallback(failedLoad,
                     _state.value.startupEvidence != PlaybackStartupEvidence.AWAITING)) {
                 DiagnosticsLog.log("binge", "final transport open failed; reopening the add-on link")
                 load(origin.copy(transportUrl = null))
@@ -690,7 +692,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         // probing, manifests, sidecars, prepared redirects or another player.
         val server = playable.playbackLease as? MediaServerPlayback
         val transport = media3TransportTarget(playable, MpvEngineFactory.transportUserAgent)
-        if (server == null && (isOrdinaryDash(playable.url) || transport?.let(::isOrdinaryDash) == true)) {
+        if (!NextVideoPlayback.permitsOpen(playable) ||
+            (server == null && (isOrdinaryDash(playable.url) || transport?.let(::isOrdinaryDash) == true))) {
             player.stop()
             player.clearMediaItems()
             reference.retire()
@@ -1622,7 +1625,7 @@ internal fun noteAdaptiveStreamIfTrusted(
     playable: Playable,
     probe: (String, Map<String, String>) -> Unit,
 ) {
-    if (!playable.communityJsTransport) probe(playable.url, playable.headers)
+    if (!playable.communityJsTransport && playable.playbackLease !is NextVideoPlayback) probe(playable.url, playable.headers)
 }
 
 internal fun selectMedia3DataSourceFactory(
@@ -1693,7 +1696,8 @@ internal fun ExoMuteState.withRequestedVolume(requestedVolume: Float): ExoMuteTr
  */
 internal fun media3TransportTarget(playable: Playable, identity: String?): String? =
     playable.transportUrl?.takeIf {
-        it.isNotBlank() && !identity.isNullOrBlank() && playable.headers.isEmpty() && playable.userAgent == null &&
+        it.isNotBlank() && !identity.isNullOrBlank() && NextVideoPlayback.permitsTransport(playable) &&
+            playable.headers.isEmpty() && playable.userAgent == null &&
             playable.audioUrl == null && !playable.communityJsTransport && !playable.isTrailer
     }
 

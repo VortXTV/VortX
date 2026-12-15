@@ -1,0 +1,277 @@
+package com.vortx.android.player.warm
+
+import com.vortx.android.engine.DeadlinePublicDns
+import com.vortx.android.engine.PublicAddressPolicy
+import okhttp3.Call
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
+import java.io.OutputStream
+import java.net.Proxy
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+private fun refused(): Nothing = throw IOException("Next video unavailable")
+
+/** One cancellable set of reads for one selected video. No cookies, ambient proxy, disk cache or auth. */
+internal class NextVideoRequests(
+    private val userAgent: String,
+    private val client: Call.Factory = videoClient,
+    private val current: () -> Boolean,
+) : AutoCloseable {
+    private class Send(val checkOwner: () -> Unit) {
+        val sent = AtomicBoolean()
+    }
+
+    private val calls = mutableSetOf<Call>()
+    @Volatile private var closed = false
+    @Volatile var pendingAccess: (() -> Boolean)? = null
+
+    private fun admitRequest() {
+        checkCurrent()
+        if (pendingAccess?.invoke() == false) refused()
+    }
+
+    fun reader(available: () -> Boolean) = NextVideoRequests(userAgent, client) { !closed && available() && current() }
+
+    fun checkCurrent() {
+        if (closed || !current()) refused()
+    }
+
+    override fun close() {
+        val running = synchronized(calls) { closed = true; calls.toList() }
+        running.forEach { it.cancel() }
+    }
+
+    fun <T> fetch(url: HttpUrl, low: Long, end: Long, condition: String?, deadline: Long?,
+                  receive: (Response) -> T): T {
+        checkCurrent()
+        val host = url.host.trimEnd('.')
+        if (!url.isHttps || url.username.isNotEmpty() || url.password.isNotEmpty() || url.fragment != null ||
+            host.isEmpty() || host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
+            host.split('.').any { it.startsWith("0x") && it.drop(2).all { c -> c.digitToIntOrNull(16) != null } } ||
+            url.pathSegments.last().substringAfterLast('.').lowercase() in listOf("m3u8", "mpd")) refused()
+        PublicAddressPolicy.requireLiteralPublicOrHostname(host)
+        val request = Request.Builder().url(url).header("User-Agent", userAgent)
+            .header("Range", "bytes=$low-${end - 1}").header("Accept-Encoding", "identity")
+            .tag(Send::class.java, Send(::admitRequest))
+        if (condition != null) request.header("If-Range", condition)
+        val call = client.newCall(request.build())
+        if (deadline != null) {
+            if (deadline - System.nanoTime() <= 0) refused()
+            call.timeout().deadlineNanoTime(deadline)
+        }
+        synchronized(calls) {
+            if (closed) refused()
+            calls.add(call)
+        }
+        try {
+            admitRequest()
+            return call.execute().use { response ->
+                admitRequest()
+                receive(response)
+            }
+        } finally {
+            synchronized(calls) { calls.remove(call) }
+        }
+    }
+
+    companion object {
+        // Network interceptors run after DNS and TLS. Recheck the same viewer at the wire, and
+        // never replay a resolver with account side effects, including a 503 with Retry-After: 0.
+        internal val beforeSend = Interceptor { chain ->
+            val request = chain.request()
+            val send = request.tag(Send::class.java) ?: refused()
+            if (!send.sent.compareAndSet(false, true)) refused()
+            send.checkOwner()
+            chain.proceed(request)
+        }
+
+        private val videoClient = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).dns(DeadlinePublicDns(8_000))
+            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(10, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS)
+            .addNetworkInterceptor(beforeSend).build()
+    }
+}
+
+/** A progressive file's opening and seek index. The middle streams on demand after the player takes ownership. */
+internal class NextVideoBuffer private constructor(
+    private val requests: NextVideoRequests,
+    private val delivery: HttpUrl,
+    private val file: Entity,
+    private val prefix: ByteArray,
+    private val suffix: ByteArray,
+) {
+    val length get() = file.length
+    val byteCount get() = prefix.size + suffix.size
+    val mediaType = if (prefix[0] == 0x1a.toByte()) "video/x-matroska" else "video/mp4"
+    private val expiry = expiresAt(delivery)
+    private val suffixStart get() = length - suffix.size
+    @Volatile var unavailable = false
+        private set
+
+    fun deliveryLifetime(nowMs: Long): Long? =
+        expiry?.takeIf { byteCount.toLong() != length }?.minus(nowMs)
+
+    fun canContinue(nowMs: Long, marginMs: Long = 120_000L): Boolean =
+        deliveryLifetime(nowMs)?.let { it > marginMs } ?: true
+
+    fun reader() = requests.reader { !unavailable }
+
+    fun write(low: Long, end: Long, out: OutputStream, reader: NextVideoRequests = reader()) {
+        if (unavailable || low < 0 || end <= low || end > length) refused()
+        reader.checkCurrent()
+        val start = minOf(prefix.size.toLong(), end)
+        if (low < start) writeMemory(reader, prefix, low.toInt(), start.toInt(), out)
+        val gap = maxOf(start, low)
+        val limit = minOf(end, suffixStart)
+        if (gap < limit) {
+            reader.fetch(delivery, gap, limit, file.validator, null) { response ->
+                // A cancelled seek or transient network error may be retried. A different entity,
+                // ignored If-Range or expired delivery must never restart on a stale cached opening.
+                try {
+                    if (entity(response, gap, limit) != file || unavailable) refused()
+                } catch (failure: IOException) {
+                    if (response.code in 200..399 || response.code in listOf(401, 403, 404, 410, 416)) {
+                        unavailable = true
+                    }
+                    throw failure
+                }
+                reader.copy(response, limit - gap, out)
+            }
+        }
+        if (suffixStart < end) {
+            writeMemory(reader, suffix, maxOf(0, low - suffixStart).toInt(), (end - suffixStart).toInt(), out)
+        }
+    }
+
+    private fun writeMemory(reader: NextVideoRequests, data: ByteArray, from: Int, end: Int, out: OutputStream) {
+        var offset = from
+        while (offset < end) {
+            reader.checkCurrent()
+            val size = minOf(end - offset, CHUNK)
+            out.write(data, offset, size)
+            offset += size
+        }
+    }
+
+    private data class Entity(val length: Long, val validator: String?)
+
+    companion object {
+        private const val CHUNK = 64 * 1024
+        private const val HEAD = 8 shl 20
+        private const val TAIL = 1 shl 20
+        private val tag = Regex("\"[!#-~]{1,510}\"")
+        private val httpDate = DateTimeFormatter.ofPattern("EEE, dd MMM uuuu HH:mm:ss 'GMT'", Locale.US)
+            .withResolverStyle(ResolverStyle.STRICT)
+        private val signedDate = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss'Z'", Locale.US)
+            .withResolverStyle(ResolverStyle.STRICT)
+
+        private fun epoch(value: String?, format: DateTimeFormatter): Long? = value?.let {
+            runCatching { LocalDateTime.parse(it, format).toInstant(ZoneOffset.UTC).toEpochMilli() }.getOrNull()
+        }
+
+        private fun expiresAt(url: HttpUrl): Long? {
+            val fields = (0 until url.querySize).map { url.queryParameterName(it).lowercase() to url.queryParameterValue(it) }
+            return fields.mapNotNull { (key, value) ->
+                when (key) {
+                    "expires", "expiry", "exp", "e" -> {
+                        val raw = value?.toLongOrNull()?.takeIf { it > 0 } ?: return 0L
+                        if (raw > 10_000_000_000L) raw else raw * 1000
+                    }
+                    "x-amz-expires", "x-goog-expires" -> {
+                        val startKey = key.removeSuffix("expires") + "date"
+                        val start = epoch(fields.singleOrNull { it.first == startKey }?.second, signedDate) ?: return 0L
+                        val seconds = value?.toIntOrNull()?.takeIf { it in 1..604800 } ?: return 0L
+                        start + seconds * 1000L
+                    }
+                    else -> null
+                }
+            }.minOrNull()
+        }
+
+        private fun Response.field(key: String): String? {
+            val fields = headers.values(key)
+            if (fields.size > 1) refused()
+            return fields.singleOrNull()
+        }
+
+        private fun entity(response: Response, low: Long, end: Long): Entity = with(response) {
+            if (code != 206 || !field("Content-Encoding").orEmpty().ifEmpty { "identity" }.equals("identity", true) ||
+                !PreparedTransportPolicy.acceptsContentType(field("Content-Type")) || field("Transfer-Encoding") != null) refused()
+            val range = field("Content-Range") ?: refused()
+            val length = range.substringAfterLast('/').toLongOrNull()?.takeIf { it > low } ?: refused()
+            val upper = minOf(length, end)
+            if (range != "bytes $low-${upper - 1}/$length" || field("Content-Length") != (upper - low).toString()) refused()
+            // A strong If-Range validator is necessary whenever two requests would supply one file.
+            val etag = field("ETag")
+            val validator = if (etag != null) etag.takeIf(tag::matches) else {
+                val last = field("Last-Modified")
+                val modified = epoch(last, httpDate)
+                val served = epoch(field("Date"), httpDate)
+                last?.takeIf { modified != null && served != null && served - modified >= 60_000L }
+            }
+            if (validator == null && !(low == 0L && upper == length)) refused()
+            return Entity(length, validator)
+        }
+
+        private fun NextVideoRequests.copy(response: Response, length: Long, out: OutputStream? = null): ByteArray {
+            val input = response.body.byteStream()
+            val data = ByteArray(if (out == null) length.toInt() else CHUNK)
+            var read = 0L
+            while (read < length) {
+                checkCurrent()
+                val offset = if (out == null) read.toInt() else 0
+                val count = input.read(data, offset, minOf(CHUNK.toLong(), length - read).toInt())
+                if (count <= 0) refused()
+                checkCurrent()
+                out?.write(data, offset, count)
+                read += count
+            }
+            if (input.read() != -1) refused()
+            return data
+        }
+
+        fun load(requests: NextVideoRequests, source: String, expectedSize: Long?,
+                 headBytes: Int = HEAD, tailBytes: Int = TAIL): NextVideoBuffer {
+            if (headBytes !in 16..HEAD || tailBytes !in 1..TAIL) refused()
+            var url = source.toHttpUrlOrNull() ?: refused()
+            val seen = mutableSetOf<HttpUrl>()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            while (seen.size <= 3 && seen.add(url)) {
+                val opening = requests.fetch(url, 0, headBytes.toLong(), null, deadline) { response ->
+                    if (response.code in listOf(301, 302, 303, 307, 308)) {
+                        url = url.resolve(response.field("Location") ?: refused()) ?: refused()
+                        return@fetch null
+                    }
+                    val file = entity(response, 0, headBytes.toLong())
+                    if (expectedSize != null && expectedSize > 0 && file.length != expectedSize) refused()
+                    file to requests.copy(response, minOf(file.length, headBytes.toLong()))
+                } ?: continue
+                val (file, start) = opening
+                if (start.size < 12 || !(start.copyOfRange(0, 4).contentEquals(byteArrayOf(0x1a, 0x45, 0xdf.toByte(), 0xa3.toByte())) ||
+                        start.copyOfRange(4, 8).contentEquals("ftyp".toByteArray()))) refused()
+                val from = maxOf(start.size.toLong(), file.length - tailBytes)
+                val tail = if (from < file.length) {
+                    requests.fetch(url, from, file.length, file.validator, deadline) { response ->
+                        if (entity(response, from, file.length) != file) refused()
+                        requests.copy(response, file.length - from)
+                    }
+                } else ByteArray(0)
+                return NextVideoBuffer(requests, url, file, start, tail)
+            }
+            refused()
+        }
+    }
+}

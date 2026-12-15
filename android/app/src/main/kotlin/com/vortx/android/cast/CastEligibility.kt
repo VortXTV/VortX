@@ -1,5 +1,6 @@
 package com.vortx.android.cast
 
+import com.vortx.android.player.warm.NextVideoPlayback
 import com.vortx.android.model.ExternalSubtitle
 import com.vortx.android.model.Playable
 import com.vortx.android.player.subtitles.SubtitleTimingMemory
@@ -18,7 +19,10 @@ object CastEligibility {
     /// their existing receiver route; only a torrent requires selected-server origin/path authority.
     fun isCastable(playable: Playable): Boolean {
         if (playable.isTrailer || playable.headers.isNotEmpty() || playable.audioUrl != null ||
-            playable.userAgent != null || playable.playbackLease != null) return false
+            playable.userAgent != null) return false
+        // The receiver always gets playable.url. A video buffer belongs to the local player only.
+        val lease = playable.playbackLease
+        if (lease != null && (lease !is NextVideoPlayback || !lease.matches(playable))) return false
         if (!isRemoteHttpUrl(playable.url)) return false
         if (playable.isTorrent) {
             // The actual resolver captures this exact server/hash/file before I/O. Neither a caller's

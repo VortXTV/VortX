@@ -1,0 +1,242 @@
+package com.vortx.android.player.warm
+
+import com.vortx.android.model.Playable
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class NextVideoSlotTest {
+    private val origin = EpisodeOrigin()
+    private val nowPlaying = Playable("https://addon.example/e1", "Episode one", mountIdentity = Any(),
+        watchPartyVideoId = "e1")
+    private val selected = Playable(EpisodeOrigin.link, "Two")
+    private val incoming = selected.copy(mountIdentity = Any(), watchPartyVideoId = "e2")
+    private var clock = 123L
+    private var current = true
+    private fun slot(value: Playable = selected) = NextVideoSlot("e2", value, 128, nowMs = { clock },
+        connection = { _, valid -> origin.connection(valid) })
+    private fun NextVideoSlot.start(scope: CoroutineScope, pos: Long = 180_000, dur: Long = 540_000,
+        source: Playable = nowPlaying, enabled: Boolean = true) =
+        start(scope, source, pos, dur, "VortX", enabled) { current }
+
+    @Test fun justInsideSixMinutesStartsOnceAndOnlyTheRightMountGetsTheResult() = runBlocking {
+        val slot = slot()
+        assertNull(slot.start(this, pos = 179_999))
+        assertNull(slot.start(this, pos = 0, dur = 90_000))
+        assertNull(slot.start(this, dur = 0))
+        assertNull(slot.start(this, dur = 180_000))
+        assertNull(slot.start(this, source = nowPlaying.copy(watchPartyVideoId = "e2")))
+        assertNull(slot.start(this, source = nowPlaying.copy(mountIdentity = null)))
+        assertNull(slot.start(this, enabled = false))
+        assertEquals(0, origin.requests.size)
+        requireNotNull(slot.start(this)).join()
+        assertNull(slot.start(this, pos = 181_000))
+        assertNull(slot.start(this, pos = 200_000))
+        assertEquals(2, origin.requests.size)
+        val adopted = slot.adopt(incoming, true)
+        val relay = adopted.playbackLease as NextVideoPlayback
+        try {
+            assertTrue(relay.matches(adopted))
+            assertEquals(selected.url, adopted.url)
+            assertSame(incoming, slot.adopt(incoming, true))
+            slot.close()
+            assertTrue(relay.matches(adopted))
+            current = false
+            assertFalse(relay.matches(adopted))
+        } finally { relay.close() }
+    }
+
+    @Test fun ownerTurnoverOrMismatchedResolutionNeverAdopts() = runBlocking {
+        for (other in listOf(incoming.copy(url = "https://addon.example/other.mkv"),
+                incoming.copy(watchPartyVideoId = "e3"), incoming.copy(playbackLease = AutoCloseable {}),
+                incoming.copy(isLive = true), incoming.copy(headers = mapOf("Cookie" to "no")),
+                incoming.copy(mountIdentity = null), incoming.copy(transportUrl = "https://example.org/"))) {
+            val slot = slot()
+            requireNotNull(slot.start(this)).join()
+            assertSame(other, slot.adopt(other, true))
+            assertSame(incoming, slot.adopt(incoming, true))
+        }
+        val slot = slot()
+        requireNotNull(slot.start(this)).join()
+        current = false
+        assertSame(incoming, slot.adopt(incoming, true))
+        current = true
+        val disabled = slot()
+        requireNotNull(disabled.start(this)).join()
+        assertSame(incoming, disabled.adopt(incoming, false))
+    }
+
+    @Test fun expiryAllowsOneNewReadAndNeverReplaysLate() = runBlocking {
+        val slot = slot()
+        requireNotNull(slot.start(this)).join()
+        clock += PreparedTransportPolicy.MAX_AGE_MS
+        requireNotNull(slot.start(this)).join()
+        clock += PreparedTransportPolicy.MAX_AGE_MS
+        assertNull(slot.start(this))
+        assertSame(incoming, slot.adopt(incoming, true))
+        assertEquals(4, origin.requests.size)
+    }
+
+    @Test fun refreshOrExitDiscardsUnadoptedVideo() = runBlocking {
+        val slot = slot()
+        requireNotNull(slot.start(this)).join()
+        slot.close()
+        assertNull(slot.start(this))
+        assertSame(incoming, slot.adopt(incoming, true))
+    }
+
+    @Test fun inFlightAdvanceDoesNotWaitForOrResurrectSlowResolver() = runBlocking {
+        val opened = CountDownLatch(1)
+        val gate = CountDownLatch(1)
+        origin.body = { data -> opened.countDown(); gate.await(5, TimeUnit.SECONDS); data }
+        val slot = slot()
+        val warm = requireNotNull(slot.start(this))
+        try {
+            assertTrue(opened.await(3, TimeUnit.SECONDS))
+            assertSame(incoming, slot.adopt(incoming, true))
+        } finally { gate.countDown() }
+        warm.join()
+        assertNull(slot.start(this))
+        assertSame(incoming, slot.adopt(incoming, true))
+    }
+
+    @Test fun unsafeRoutesDoNotStartAndFailureCannotPoisonTheSelectedEpisode() = runBlocking {
+        for (candidate in listOf(selected.copy(url = "http://addon.example/"),
+                selected.copy(isTrailer = true), selected.copy(isTorrent = true), selected.copy(communityJsTransport = true),
+                selected.copy(playbackLease = AutoCloseable {}), selected.copy(audioUrl = "https://audio.example/"),
+                selected.copy(headers = mapOf("Auth" to "no")), selected.copy(userAgent = "custom"))) {
+            assertNull(slot(candidate).start(this))
+        }
+        assertEquals(0, origin.requests.size)
+        origin.edit = { code(404) }
+        val slot = slot()
+        requireNotNull(slot.start(this)).join()
+        assertNull(slot.start(this))
+        assertSame(incoming, slot.adopt(incoming, true))
+        assertEquals(2, origin.requests.size)
+    }
+
+    @Test fun childCancellationAbortsThePendingResolverAndNeverFollowsItsRedirect() = runBlocking {
+        val entered = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        var count = 0
+        val client = okhttp3.Call.Factory { request ->
+            count++
+            val call = origin.client.newCall(request)
+            object : okhttp3.Call by call {
+                override fun clone(): okhttp3.Call = call.clone()
+                override fun execute(): okhttp3.Response {
+                    entered.countDown()
+                    cancelled.await(5, TimeUnit.SECONDS)
+                    return call.execute()
+                }
+                override fun cancel() {
+                    call.cancel()
+                    cancelled.countDown()
+                }
+            }
+        }
+        val slot = NextVideoSlot("e2", selected, 128, connection = { _, valid ->
+            NextVideoRequests("test", client, valid)
+        })
+        val job = requireNotNull(slot.start(this))
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            job.cancel()
+            assertTrue("the blocked call must be cancelled before completing", cancelled.await(1, TimeUnit.SECONDS))
+            job.join()
+            assertEquals(1, count)
+            assertSame(incoming, slot.adopt(incoming, true))
+        } finally { slot.close() }
+    }
+
+    @Test fun aShortSignedLinkUsesItsLastRefreshNearTheHandoff() = runBlocking {
+        for (lifetime in listOf(90_000L, 180_000L)) {
+            val large = EpisodeOrigin((9 shl 20) + 128)
+            var wall = 1_750_000_000_000L
+            val slot = NextVideoSlot("e2", selected, null, nowMs = { clock }, wallMs = { wall },
+                connection = { _, valid -> large.connection(valid) })
+            large.redirect = "https://media.example/file?expires=${wall + lifetime}"
+            requireNotNull(slot.start(this)).join()
+            wall += 240_000
+            clock += 240_000
+            assertNull("don't spend the only renewal too early", slot.start(this, pos = 420_000))
+            wall += 100_000
+            clock += 100_000
+            large.redirect = "https://media.example/file?expires=${wall + lifetime}"
+            requireNotNull(slot.start(this, pos = 520_000)).join()
+            clock += 20_000
+            wall += 20_000
+            val mounted = slot.adopt(incoming, true)
+            assertTrue(mounted.playbackLease is NextVideoPlayback)
+            mounted.playbackLease?.close()
+            assertEquals(2, large.requests.count { it.url.host == "addon.example" })
+        }
+    }
+
+    @Test fun deviceSleepCountsTowardMaximumAgeEvenWhenElapsedClockStandsStill() = runBlocking {
+        var wall = 1_750_000_000_000L
+        val slot = NextVideoSlot("e2", selected, null, nowMs = { clock }, wallMs = { wall },
+            connection = { _, valid -> origin.connection(valid) })
+        requireNotNull(slot.start(this)).join()
+        wall += PreparedTransportPolicy.MAX_AGE_MS
+        assertSame(incoming, slot.adopt(incoming, true))
+    }
+
+    @Test fun pendingAccessIsCheckedAcrossTheRedirectAndDetachedAfterAdoption() = runBlocking {
+        var pending = true
+        val failed = NextVideoSlot("e2", selected, null, connection = { _, valid ->
+            val client = okhttp3.OkHttpClient.Builder()
+            val responder = origin.client.interceptors.single()
+            client.addInterceptor { chain ->
+                responder.intercept(chain).also { pending = false }
+            }
+            NextVideoRequests("test", client.build(), valid)
+        })
+        requireNotNull(failed.start(this, nowPlaying, 180_000, 540_000, "VortX", true, { pending }) { true }).join()
+        assertSame(incoming, failed.adopt(incoming, true))
+        assertEquals(1, origin.requests.size)
+        pending = true
+        val next = slot()
+        requireNotNull(next.start(this, nowPlaying, 180_000, 540_000, "VortX", true, { pending }) { current }).join()
+        val player = next.adopt(incoming, true)
+        pending = false
+        val lease = player.playbackLease as NextVideoPlayback
+        try {
+            assertTrue(lease.matches(player))
+            current = false
+            assertFalse(lease.matches(player))
+        } finally { lease.close() }
+    }
+
+    @Test fun anotherEpisodeCannotPreloadTheExactCurrentlyPlayingFile() = runBlocking {
+        val pending = slot()
+        try {
+            assertNull(pending.start(this, source = nowPlaying.copy(url = selected.url)))
+            assertTrue(origin.requests.isEmpty())
+        } finally { pending.close() }
+    }
+
+    @Test fun thirtySecondLinkIsFreshAtTheActualHandoffAfterThePhoneCountdown() = runBlocking {
+        val large = EpisodeOrigin((9 shl 20) + 128)
+        var wall = 1_750_000_000_000L
+        val slot = NextVideoSlot("e2", selected, null, nowMs = { clock }, wallMs = { wall },
+            connection = { _, valid -> large.connection(valid) })
+        for (remaining in 360_000L downTo 5_000L step 5_000L) {
+            large.redirect = "https://media.example/file?expires=${wall + 30_000L}"
+            slot.start(this, pos = 540_000L - remaining)?.join()
+            clock += 5_000L
+            wall += 5_000L
+        }
+        clock += 6_000L
+        wall += 6_000L
+        val accepted = slot.adopt(incoming, true)
+        try {
+            assertTrue(accepted.playbackLease is NextVideoPlayback)
+            assertEquals(2, large.requests.count { it.url.host == "addon.example" })
+        } finally { accepted.playbackLease?.close() }
+    }
+}

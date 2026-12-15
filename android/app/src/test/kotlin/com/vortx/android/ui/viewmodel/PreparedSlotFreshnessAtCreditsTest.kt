@@ -64,6 +64,7 @@ class PreparedSlotFreshnessAtCreditsTest {
         var pauseLeft = 0L
         var paused = false
         while (position < durationMs) {
+            slot.retireExpiringSelection(EPISODE, position, durationMs)
             if (policy.isReady(target) && !slot.hasReady(EPISODE)) policy.warmFailed(target)
             policy.evaluate(target, position, durationMs, testScheduler.currentTime, attemptTimeoutMs)?.let { attempt ->
                 launch {
@@ -101,13 +102,24 @@ class PreparedSlotFreshnessAtCreditsTest {
     }
 
     @Test
-    fun anHourLongEpisodeReplacesItsExpiredValueSeventySecondsBeforeTheEnd() = runTest {
+    fun anHourLongEpisodeReplacesItsExpiredValueInTheSixMinuteWindow() = runTest {
         val outcome = replay(durationMs = HOUR_MS)
         assertEquals("the 40 percent value, then the refresh near the credits", 2, outcome.readyAtRemainingMs.size)
         assertTrue("the 40 percent value is 36 minutes from the end", outcome.readyAtRemainingMs.first() > 2_100_000L)
-        assertTrue("the refresh keeps its 70 s timing", outcome.readyAtRemainingMs.last() <= 70_000L)
+        assertTrue("the 5s selection completes just inside the 6 min window $outcome",
+            outcome.readyAtRemainingMs.last() in 353_000L..360_000L)
         assertTrue(outcome.freshAtEnd)
         assertTrue(outcome.freshAfterUpNextCountdown)
+    }
+
+    @Test
+    fun anAboutToExpireSelectionIsReplacedBeforeSpendingTheOnlyVideoRead() = runTest {
+        for (minutes in listOf(50L, 52L, 58L)) {
+            val result = replay(durationMs = minutes * 60_000)
+            assertEquals("minutes=$minutes: $result", 2, result.readyAtRemainingMs.size)
+            assertEquals("minutes=$minutes: $result", 356_000L, result.readyAtRemainingMs.last())
+            assertTrue(result.freshAfterUpNextCountdown)
+        }
     }
 
     @Test

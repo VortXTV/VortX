@@ -23,7 +23,7 @@ class BingePrefetchScreenWiringTest {
     @Test fun `the progress tick arms the value the warm hook returns through the shared gate`() {
         val loop = screen.substringAfter("// Periodic progress writeback while playing")
             .substringBefore("// Save-on-exit")
-        assertTrue(loop.contains("val prepared = currentOnWarmNext(s.positionMs, s.durationMs)"))
+        assertTrue(loop.contains("val prepared = currentOnWarmNext(s.positionMs, s.durationMs, playingVideo)"))
         val tick = loop.substringAfter("// NEXT EPISODE PREFETCH (BingePrefetchHandoff.kt)")
         assertTrue(tick.contains("BingePrefetchArmTick.nextToArm("))
         assertTrue(tick.contains("BingePrefetchConfig.isEnabled(RemoteConfig::isFeatureOn)"))
@@ -176,7 +176,7 @@ class BingePrefetchScreenWiringTest {
     }
 
     @Test fun `the warm hook returns the settled prepared next episode, with no new composable parameter`() {
-        assertTrue(screen.contains("onWarmNext: (positionMs: Long, durationMs: Long) -> Playable? = { _, _ -> null },"))
+        assertTrue(screen.contains("onWarmNext: (positionMs: Long, durationMs: Long, playingVideo: Playable?) -> Playable? = { _, _, _ -> null },"))
         assertFalse(screen.contains("preparedNextForPrefetch:"))
     }
 

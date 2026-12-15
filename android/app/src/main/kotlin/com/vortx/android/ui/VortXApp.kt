@@ -1206,6 +1206,7 @@ fun VortXApp(
             val preloadTaskOwner = remember(historyIdentity, advanceVm) { NextEpisodePreloadTaskOwner(preloadScope) }
             DisposableEffect(historyIdentity, advanceVm) {
                 onDispose {
+                    advanceVm?.stopNextVideo()
                     preloadTaskOwner.cancel()
                     preloadPolicy.invalidate()
                 }
@@ -1391,10 +1392,13 @@ fun VortXApp(
                             advanceVm?.recordBingeDimensions(video, width, height)
                         }
                     },
-                    onWarmNext = onWarmNext@{ pos, dur ->
+                    onWarmNext = onWarmNext@{ pos, dur, playingVideo ->
                         if (!ownsReplacement() || retryingSource || manualSourcePick) return@onWarmNext null
                         val vm = advanceVm ?: return@onWarmNext null
                         val next = vm.nextEpisode() ?: return@onWarmNext null
+                        if (playingVideo != null && visibleQueueState?.entries.isNullOrEmpty()) {
+                            vm.preloadNextVideo(playingVideo, next.id, pos, dur)
+                        }
                         val target = NextEpisodePreloadPolicy.Target(
                             episodeId = next.id,
                             generation = historyIdentity.acceptedRevision,
