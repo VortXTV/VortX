@@ -1,5 +1,6 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { Locks } from "./auth-adoption.fixtures.mjs";
 import { registerHooks } from "node:module";
 import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
@@ -37,7 +38,9 @@ globalThis.localStorage = {
 const rosterKey = "vortx.web.profiles.v1";
 const roster = [{ id: "one", name: "Owner", look: {} }, { id: "two", name: "Guest", look: {} }];
 saved.set(rosterKey, JSON.stringify(roster));
-globalThis.sessionStorage = { getItem: () => null };
+globalThis.sessionStorage = { getItem: () => null, removeItem: () => {} };
+// A real logout takes the exclusive browser lock even on test runners without Web Locks.
+Object.defineProperty(globalThis, "navigator", { configurable: true, value: { locks: new Locks() } });
 const sessionKey = "vortx.session.v1";
 const synthetic = JSON.stringify({ account: { id: "fixture" }, token: "synthetic", dataKey: btoa("x".repeat(32)) });
 saved.set(sessionKey, synthetic);
@@ -803,7 +806,8 @@ test("same-tab logout hides the synopsis synchronously before any replacement ma
   assert.ok(!modal());
   assert.equal(location.hash, "#/discover/movie");
   assert.equal(requests.length, 1);
-  await leaving;
+  assert.equal((await leaving).status, "not-persisted");
+  assert.equal(saved.has(sessionKey), false);
 });
 
 test("Discover gestures stay with the current catalogue and yield to the open preview", async () => {
