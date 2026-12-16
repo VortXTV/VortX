@@ -130,6 +130,20 @@ final class ServerOriginalFixture: URLProtocol, @unchecked Sendable {
             fatalError("The child item denied download")
         } catch {}
         precondition(ServerOriginalFixture.requests.count == 2 && !FileManager.default.fileExists(atPath: file.path))
+        @MainActor final class Retired {
+            var granted = true
+            func admit() -> Bool {
+                defer { granted = false }
+                return granted
+            }
+        }
+        let retired = Retired()
+        ServerOriginalFixture.load([Reply(body: pms), good])
+        do {
+            try await plex.transfer(to: file, current: { retired.admit() }, progress: { _ in })
+            fatalError("Retired owner could still open the file")
+        } catch {}
+        precondition(ServerOriginalFixture.requests.isEmpty, "Retired owner sent the metadata request")
         let viewer = String(repeating: "e", count: 64)
         let stranger = String(repeating: "f", count: 64)
         let archive = ServerOriginalArchive(root: root.appendingPathComponent("Offline", isDirectory: true))

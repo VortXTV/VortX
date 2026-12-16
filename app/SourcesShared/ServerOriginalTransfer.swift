@@ -54,7 +54,12 @@ private final class ServerOriginalRead: NSObject, URLSessionDataDelegate, @unche
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let task = session.dataTask(with: request)
-        task.resume()
+        // The owner can retire during session construction. No suspension between recheck and open.
+        try await MainActor.run {
+            try Task.checkCancellation()
+            guard current() else { throw CancellationError() }
+            task.resume()
+        }
         var iterator = result.stream.makeAsyncIterator()
         guard let value = try await iterator.next(), !Task.isCancelled, await current() else { throw CancellationError() }
         return value
