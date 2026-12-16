@@ -248,6 +248,7 @@ object DiagnosticsLog {
 /** The log writer serializes access. The byte window includes a one-byte lookbehind for a clean cut. */
 internal object DiagnosticFiles {
     private const val LF: Byte = 10
+    private val stagedShare = Regex("""VortX-diagnostics-[0-9]{1,20}[.]txt""")
 
     // The main process owns both writers. A crash before the atomic rename leaves the
     // original log authoritative and at most one private scratch file per channel.
@@ -307,7 +308,7 @@ internal object DiagnosticFiles {
             if (Files.isSymbolicLink(directory.toPath())) return
             val cutoff = now - TimeUnit.DAYS.toMillis(1)
             directory.listFiles()?.forEach { file ->
-                if (file.name.startsWith("VortX-diagnostics-") && file.name.endsWith(".txt") &&
+                if (stagedShare.matches(file.name) &&
                     !Files.isSymbolicLink(file.toPath()) && file.isFile && file.lastModified() < cutoff) file.delete()
             }
         }

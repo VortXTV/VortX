@@ -65,6 +65,8 @@ class DiagnosticRetentionTest {
         val boundary = share("VortX-diagnostics-101.txt", cutoff)
         val fresh = share("VortX-diagnostics-102.txt", now)
         val unrelated = share("other.txt")
+        val notes = share("VortX-diagnostics-notes.txt")
+        val empty = share("VortX-diagnostics-.txt")
         val link = File(folder, "VortX-diagnostics-103.txt")
         Files.createSymbolicLink(link.toPath(), unrelated.toPath())
         val alias = File(scratch.root, "alias")
@@ -73,6 +75,6 @@ class DiagnosticRetentionTest {
         assertTrue(stale.exists())
         DiagnosticFiles.expireExports(folder, now)
         assertFalse(stale.exists())
-        for (kept in listOf(boundary, fresh, unrelated, link)) assertTrue(kept.exists())
+        for (kept in listOf(boundary, fresh, unrelated, notes, empty, link)) assertTrue(kept.exists())
     }
 }
