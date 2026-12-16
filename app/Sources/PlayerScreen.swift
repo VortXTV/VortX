@@ -3145,6 +3145,7 @@ struct PlayerScreen: View {
     @State private var curHeaders: [String: String]?
     @State private var curIsTorrent = false
     @State private var curSourceStream: CoreStream?
+    @StateObject private var movieFiles = MovieFileChooser()
     @State private var torrentWarmupsUsed = 0          // bounded torrent peer-discovery warm-up rounds
     @State private var torrentStatus: TorrentWarmup.Status?
     // Auto-failover: when a source spends its retry / stall budget, hop to the best-ranked UNTRIED
@@ -3411,6 +3412,7 @@ struct PlayerScreen: View {
 
     private var playerContent: some View {
         playerSceneWithWatchPartyOwnership
+        .movieFileDialog(movieFiles)
         // The timing notice and the ear bar: over the top of the picture, outside every alert, panel and
         // sheet. The notice is never focusable (design 5.10); the bar takes its own presses (design S3).
         .overlay(alignment: .top) {
@@ -12207,7 +12209,7 @@ struct PlayerScreen: View {
             audio: audioTracks.isEmpty ? nil : controlButton("waveform", PlayerTimeChrome.control("Audio")) { openPanel(.audio) },
             aspect: controlButton("aspectratio", PlayerTimeChrome.control("Aspect")) { openPanel(.video) },
             quality: StreamRanking.hasMultipleResolutions(sourceGroups) ? controlButton("4k.tv", PlayerTimeChrome.control("Quality")) { openPanel(.quality) } : nil,
-            sources: PlayerSourceAvailability.hasAlternates(sourceGroups, playable: { playableURL(for: $0) != nil }) ? controlButton("rectangle.stack", PlayerTimeChrome.control("Sources")) { openPanel(.sources) } : nil,
+            sources: PlayerSourceAvailability.hasAlternates(sourceGroups, playable: { canPickSource($0) }) ? controlButton("rectangle.stack", PlayerTimeChrome.control("Sources")) { openPanel(.sources) } : nil,
             episodes: isEpisodePlaybackContext ? controlButton("list.bullet", PlayerTimeChrome.control("Episodes")) { openPanel(.episodes) } : nil,
             chapters: hasChapters ? controlButton("list.bullet.below.rectangle", PlayerTimeChrome.control("Chapters")) { openPanel(.chapters) } : nil,
             watchParty: !partyAvailable
@@ -15153,10 +15155,7 @@ struct PlayerScreen: View {
                 Row(label: opt.label, detail: StreamRanking.sizeText(opt.stream) ?? "",
                     selected: playableURL(for: opt.stream) == curURL,
                     accessibilityHint: "Switches at the current playback position") {
-                    if let url = playableURL(for: opt.stream) {
-                        switchStream(to: opt.stream, url: url, userInitiated: true, explicitPick: true,
-                                     addon: addonName(for: opt.stream))
-                    }
+                    pickSource(opt.stream, origin: nil)
                 }
             }
         case .sources:
@@ -15459,6 +15458,42 @@ struct PlayerScreen: View {
         return core.streamGroups()
     }
 
+    private func canPickSource(_ stream: CoreStream) -> Bool {
+        playableURL(for: stream) != nil ||
+            (stream.needsMovieFile && !isEpisodePlaybackContext && curMeta?.type == "movie")
+    }
+
+    private func pickSource(_ stream: CoreStream, origin: SourceOrigin?) {
+        if let url = playableURL(for: stream) {
+            movieFiles.cancel()
+            switchStream(to: stream, url: url, userInitiated: true, explicitPick: true,
+                         addon: origin?.addon ?? addonName(for: stream), engineAddonBaseOverride: origin?.engineBase)
+            return
+        }
+        guard let meta = curMeta, meta.type == "movie", !isEpisodePlaybackContext, pendingAdvance == nil,
+              let attempt = movieFiles.begin(stream, movie: true) else { return }
+        guard let actual = SourceOrigin.current(for: stream, clicked: origin, groups: currentSourceGroups) else {
+            if origin == nil { movieFiles.message = String(localized: "Choose the movie from Sources to confirm its provider.") }
+            return
+        }
+        let mount = sourceSwitchGeneration
+        let current = curURL
+        let revision = DebridKeys.shared.revision
+        @MainActor func admitted() -> Bool {
+            !playbackExited && !isEpisodePlaybackContext && pendingAdvance == nil &&
+                sourceSwitchGeneration == mount && curURL == current && curMeta?.videoId == meta.videoId &&
+                curMeta?.libraryId == meta.libraryId && revision == DebridKeys.shared.revision &&
+                playbackMutationTarget.stillOwnsCurrentContext(core: core) &&
+                SourceOrigin.current(for: stream, clicked: actual, groups: currentSourceGroups) != nil
+        }
+        Task { @MainActor in
+            guard let selected = await movieFiles.resolve(attempt, current: admitted),
+                  admitted(), movieFiles.admits(attempt), let url = playableURL(for: selected) else { return }
+            switchStream(to: selected, url: url, userInitiated: true, explicitPick: true,
+                         addon: actual.addon, engineAddonBaseOverride: actual.engineBase)
+        }
+    }
+
     private func playableURL(for stream: CoreStream) -> URL? {
         EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: stream.isUsenet, resolvedURL: nil,
@@ -15483,7 +15518,7 @@ struct PlayerScreen: View {
 
     /// True when more than one playable source is loaded for the current title / episode.
     private var hasAlternateSources: Bool {
-        PlayerSourceAvailability.hasAlternates(currentSourceGroups, playable: { playableURL(for: $0) != nil })
+        PlayerSourceAvailability.hasAlternates(currentSourceGroups, playable: { canPickSource($0) })
     }
 
     /// The stream currently on screen: the loaded source whose playable URL matches what mpv is playing.
@@ -15604,7 +15639,7 @@ struct PlayerScreen: View {
         // (Auto) installs nothing and falls back to the persisted profile preference, exactly as tvOS/iOS.
         TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages) {
             for group in groups {
-                let best = group.streams.filter { playableURL(for: $0) != nil }
+                let best = group.streams.filter { canPickSource($0) }
                     .map { (stream: $0, rank: StreamRanking.score($0)) }
                     .sorted { $0.rank > $1.rank }
                     .prefix(perAddon)
@@ -15614,7 +15649,8 @@ struct PlayerScreen: View {
                 let heading = SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)")
                 rs.append(Row(label: heading, isHeader: true))
                 for stream in best {
-                    guard count < maxInPlayerSources, let sURL = playableURL(for: stream) else { continue }
+                    guard count < maxInPlayerSources else { continue }
+                    let sURL = playableURL(for: stream)
                     count += 1
                     let info = StreamRanking.sourceRowDetail(stream)
                     let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")
@@ -15623,8 +15659,7 @@ struct PlayerScreen: View {
                     rs.append(Row(label: "\(info.tags)   \(name)", detail: info.size ?? "",
                                   selected: sURL == curURL,
                                   accessibilityHint: "Switches at the current playback position", sourceBadges: badges) {
-                        switchStream(to: stream, url: sURL, userInitiated: true, explicitPick: true,
-                                     addon: group.addon, engineAddonBaseOverride: SourceOrigin(id: group.id, addon: group.addon).engineBase)
+                        pickSource(stream, origin: SourceOrigin(id: group.id, addon: group.addon))
                     })
                 }
             }
@@ -15699,6 +15734,7 @@ struct PlayerScreen: View {
         withAnimation(.easeInOut(duration: 0.15)) { panel = p }
     }
     private func close() {
+        movieFiles.cancel()
         refreshTask?.cancel()   // a debounced refresh keyed to the now-closing panel must not fire (#20)
         withAnimation(.easeInOut(duration: 0.15)) { panel = nil }
         scheduleHide()

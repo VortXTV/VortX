@@ -9,7 +9,7 @@ struct OpenLinkView: View {
     @State private var input = ""
     @State private var working = false
     @State private var status: String?
-    @State private var fileChoices: [LinkOpener.TorrentFile]? = nil   // multi-file pack → show the picker
+    @StateObject private var magnetFiles = MovieFileChooser()
     @State private var magnetLink: String? = nil                     // the magnet the open picker belongs to (#81)
     @State private var saved: [SavedLinksStore.Entry] = []           // saved magnets/links for this profile (#81)
     @State private var resolveTask: Task<Void, Never>? = nil          // in-flight resolve (Twitch/YouTube/magnet), cancelled on dismiss
@@ -17,7 +17,7 @@ struct OpenLinkView: View {
 
     var body: some View {
         Group {
-            if let choices = fileChoices {
+            if let choices = magnetFiles.linkFiles {
                 filePicker(choices)
             } else {
                 inputForm
@@ -25,7 +25,7 @@ struct OpenLinkView: View {
         }
         .padding(Theme.Space.xxl)
         .onAppear { saved = SavedLinksStore.all(profileID: ProfileStore.shared.activeID) }
-        .onDisappear { resolveTask?.cancel() }
+        .onDisappear { resolveTask?.cancel(); magnetFiles.cancel() }
     }
 
     private var inputForm: some View {
@@ -183,29 +183,25 @@ struct OpenLinkView: View {
     private func playMagnet(_ magnet: LinkOpener.Magnet, link: String) {
         working = true
         status = "Fetching torrent info… this can take up to a minute"
+        let request = magnetFiles.beginMagnet()
         resolveTask = Task { @MainActor in
             defer { working = false }
-            let resolution = await LinkOpener.resolveMagnet(magnet)
-            guard !Task.isCancelled else { return }   // sheet closed mid-resolve → don't present the player
-            guard let resolution else {
-                status = "Could not fetch the torrent. No reachable peers, or a dead magnet."
+            let result = await magnetFiles.magnet(request, hash: magnet.infoHash, name: magnet.name, trackers: magnet.trackers)
+            guard magnetFiles.permits(request) else {
+                if !Task.isCancelled { status = String(localized: "The selection changed. Select the link again.") }
                 return
             }
-            switch resolution {
-            case .single(let url, let fileName):
-                let savedName = magnet.name ?? fileName
-                dismiss()
-                presenter.request = PlaybackRequest(url: url, title: savedName, torrent: true)
-                Task { await PlayedLinkLibrary.savePlayedTorrent(displayName: savedName) }   // #81
-                // #81: if this magnet is in the user's Saved list, bind it to the exact file it just
-                // resolved to, so re-opening rebuilds the play URL directly instead of re-resolving.
-                SavedLinksStore.bindPlayedFile(magnetLink: link, playURL: url,
-                                               profileID: ProfileStore.shared.activeID)
-            case .choose(let files):
-                status = nil
-                magnetLink = link     // remember which magnet this picker belongs to, for the exact-file bind
-                fileChoices = files   // a multi-file pack: show the picker, the user clicks a file to play
+            guard let file = result else {
+                status = magnetFiles.message
+                magnetLink = magnetFiles.linkFiles == nil ? nil : link
+                return
             }
+            let savedName = magnet.name ?? file.name
+            SavedLinksStore.bindPlayedFile(magnetLink: link, playURL: file.url, profileID: ProfileStore.shared.activeID)
+            guard magnetFiles.consume(request) else { return }
+            dismiss()
+            presenter.request = PlaybackRequest(url: file.url, title: savedName, torrent: true)
+            Task { await PlayedLinkLibrary.savePlayedTorrent(displayName: savedName) }
         }
     }
 
@@ -247,31 +243,38 @@ struct OpenLinkView: View {
     }
 
     /// The multi-file magnet picker: each video file in the pack as a focusable row (name + size).
-    @ViewBuilder private func filePicker(_ files: [LinkOpener.TorrentFile]) -> some View {
+    @ViewBuilder private func filePicker(_ files: [MovieFileChooser.MagnetFile]) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.lg) {
             Text("Pick a file")
                 .font(Theme.Typography.sectionTitle)
                 .foregroundStyle(Theme.Palette.textPrimary)
-            Text("This magnet has \(files.count) videos. Choose which one to play.")
+            Text("Check the file and quality before playing.")
                 .font(Theme.Typography.body)
                 .foregroundStyle(Theme.Palette.textSecondary)
             ScrollView {
                 VStack(spacing: Theme.Space.md) {
                     ForEach(files) { file in
                         Button {
+                            guard magnetFiles.owns(file.request) else { return }
+                            guard magnetFiles.permits(file.request) else {
+                                status = String(localized: "The selection changed. Select the link again.")
+                                magnetFiles.cancel()
+                                return
+                            }
                             if let link = magnetLink {   // #81: bind the saved magnet to this chosen file
                                 SavedLinksStore.bindPlayedFile(magnetLink: link, playURL: file.url,
                                                                profileID: ProfileStore.shared.activeID)
                             }
+                            guard magnetFiles.consume(file.request) else { return }
                             dismiss()
                             presenter.request = PlaybackRequest(url: file.url, title: file.name, torrent: true)
                             Task { await PlayedLinkLibrary.savePlayedTorrent(displayName: file.name) }   // #81
                         } label: {
                             HStack(spacing: Theme.Space.md) {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(file.name).lineLimit(2)
+                                    Text("File \(file.id + 1) · \(file.name)\(file.qualityHint)").lineLimit(2)
                                     if file.sizeBytes > 0 {
-                                        Text(LinkOpener.sizeString(file.sizeBytes))
+                                        Text(ByteCountFormatter.string(fromByteCount: file.sizeBytes, countStyle: .file))
                                             .font(Theme.Typography.label)
                                             .foregroundStyle(Theme.Palette.textSecondary)
                                     }
@@ -285,7 +288,11 @@ struct OpenLinkView: View {
                     }
                 }
             }
-            Button("Back") { fileChoices = nil }
+            Button("Back") {
+                guard let request = files.first?.request, magnetFiles.owns(request) else { return }
+                magnetFiles.cancel()
+                magnetLink = nil
+            }
                 .buttonStyle(ChipButtonStyle(selected: false))
         }
     }
@@ -296,17 +303,6 @@ enum LinkOpener {
         let infoHash: String
         let name: String?
         let trackers: [String]
-    }
-
-    /// One selectable video file inside a multi-file magnet (a season pack / playlist). `id` is the
-    /// torrent file index used to build the `/{infoHash}/{idx}` play URL.
-    struct TorrentFile: Identifiable { let id: Int; let name: String; let sizeBytes: Double; let url: URL }
-
-    /// A resolved magnet: either one file to auto-play, or several videos for the user to choose from.
-    enum Resolution { case single(url: URL, fileName: String); case choose([TorrentFile]) }
-
-    static func sizeString(_ bytes: Double) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
     }
 
     static func parseMagnet(_ text: String) -> Magnet? {
@@ -331,57 +327,6 @@ enum LinkOpener {
         }
         guard let hash else { return nil }
         return Magnet(infoHash: hash, name: name, trackers: trackers)
-    }
-
-    /// Ask the embedded engine for the torrent. The create call returns once the metadata is in (it
-    /// needs at least one peer), with the file list. A single-video torrent (a movie plus the usual
-    /// junk) auto-plays the one video as before; a multi-video torrent (a season pack / playlist)
-    /// returns the list so the user can pick which file to play instead of just getting the biggest (#81).
-    static func resolveMagnet(_ magnet: Magnet) async -> Resolution? {
-        guard !PlaybackSettings.torrentsDisabled else { return nil }
-        let sources = TorrentTrackers.sources(forHash: magnet.infoHash,
-                                              streamSources: nil,
-                                              addonTrackers: magnet.trackers)
-        guard let createURL = URL(string: "\(StremioServer.base)/\(magnet.infoHash)/create") else { return nil }
-        var request = URLRequest(url: createURL)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 75
-        let payload: [String: Any] = [
-            "torrent": ["infoHash": magnet.infoHash],
-            "peerSearch": ["sources": sources, "min": 40, "max": 150],
-        ]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-        struct CreateResponse: Decodable {
-            struct File: Decodable { let name: String?; let length: Double? }
-            let files: [File]?
-        }
-        guard let (data, _) = try? await URLSession.shared.data(for: request),
-              let response = try? JSONDecoder().decode(CreateResponse.self, from: data),
-              let files = response.files, !files.isEmpty else { return nil }
-        let videoExtensions: Set<String> = ["mp4", "mkv", "avi", "mov", "m4v", "ts", "webm", "wmv", "mpg", "mpeg"]
-        func playURL(_ idx: Int) -> URL? { URL(string: "\(StremioServer.base)/\(magnet.infoHash)/\(idx)") }
-        let indexed = Array(files.enumerated())
-        let videos = indexed.filter { entry in
-            let ext = (entry.element.name ?? "").split(separator: ".").last.map { String($0).lowercased() } ?? ""
-            return videoExtensions.contains(ext)
-        }
-        // Multiple videos = a pack/playlist: hand back the list in natural name order (so episodes read
-        // 1, 2, 3) for the user to choose from.
-        if videos.count > 1 {
-            let choices = videos
-                .sorted { ($0.element.name ?? "").localizedStandardCompare($1.element.name ?? "") == .orderedAscending }
-                .compactMap { entry -> TorrentFile? in
-                    guard let url = playURL(entry.offset) else { return nil }
-                    return TorrentFile(id: entry.offset, name: entry.element.name ?? "File \(entry.offset + 1)",
-                                       sizeBytes: entry.element.length ?? 0, url: url)
-                }
-            if choices.count > 1 { return .choose(choices) }
-        }
-        // One video (or none): play the biggest file, exactly as before.
-        guard let best = (videos.isEmpty ? indexed : videos).max(by: { ($0.element.length ?? 0) < ($1.element.length ?? 0) }),
-              let url = playURL(best.offset) else { return nil }
-        return .single(url: url, fileName: best.element.name ?? "Torrent")
     }
 
     /// #81: re-create the torrent on the embedded server (fire-and-forget) so a saved magnet's already

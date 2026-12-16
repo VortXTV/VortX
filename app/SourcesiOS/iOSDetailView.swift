@@ -650,6 +650,7 @@ struct iOSDetailView: View {
     @State private var trackerPlaybackTask: Task<Void, Never>?
     @State private var moviePlaybackMessage: String?
     @State private var retryServerSelection: UUID?
+    @StateObject private var movieFiles = MovieFileChooser()
     /// The TorBox waits this page began for tapped NZB rows; leaving the page stops them and keeps the jobs.
     @State private var torBoxWaits = TorBoxUsenetWaitPage()
     @State private var launchEnginePreference: PlayerEngineRouter.Override? = nil
@@ -1296,6 +1297,7 @@ struct iOSDetailView: View {
 
     var body: some View {
         detailLifecycle
+        .movieFileDialog(movieFiles)
         .alert("Playback", isPresented: Binding(
             get: { moviePlaybackMessage != nil },
             set: { if !$0 { moviePlaybackMessage = nil; retryServerSelection = nil } }
@@ -2979,7 +2981,7 @@ struct iOSDetailView: View {
                         ForEach(StreamRanking.variantOptions(groups, tier: tier), id: \.stream.id) { option in
                             if let url = option.stream.playableURL {
                                 Button(option.label) { Task { await playStream(option.stream, url: url, sourceOrigin: SourceOrigin(id: option.groupID, addon: option.addon)) } }
-                            } else if canResolveMovieWithoutURL(option.stream) {
+                            } else if option.stream.needsMovieFile || canResolveMovieWithoutURL(option.stream) {
                                 Button(option.label) { Task { await playStream(option.stream, sourceOrigin: SourceOrigin(id: option.groupID, addon: option.addon)) } }
                             }
                         }
@@ -3576,7 +3578,7 @@ struct iOSDetailView: View {
     private func canResolveMovieWithoutURL(_ stream: CoreStream) -> Bool {
         EpisodePlaybackIdentity.mayResolveTorrentWithoutURL(
             isEpisode: false, isRawTorrent: stream.isTorrent,
-            hasPlayableURL: EpisodePlaybackIdentity.usableTorrentFallbackURL(stream.playableURL) != nil,
+            hasPlayableURL: stream.hasMoviePeerRoute || EpisodePlaybackIdentity.usableTorrentFallbackURL(stream.playableURL) != nil,
             hasOwnResolver: debridKeys.hasAnyKey, hasSemanticEpisode: false)
     }
 
@@ -3903,6 +3905,8 @@ struct iOSDetailView: View {
             return
         }
         let stream = automatic.stream
+        let movieAttempt = movieFiles.begin(stream, movie: moviePlaybackMeta.type == "movie")
+        let movieOrigin = SourceOrigin.current(for: stream, clicked: nil, groups: sourceList.groups)
         // Resume renews the saved source without starting a replacement transfer.
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
         if stream.mediaServerPlaybackURL == nil, let entry = LastStreamStore.entry(for: moviePlaybackMeta.libraryId, profileID: ProfileStore.shared.activeID),
@@ -4046,10 +4050,25 @@ struct iOSDetailView: View {
         defer {
             if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() }
         }
+        @MainActor func movieCurrent() -> Bool {
+            guard let movieOrigin, route == quickWatchRouteGeneration, presentation == nil,
+                  initialContinueWatchingIntent?.isCurrent() != false, trackerChoiceIsCurrent(),
+                  SourceOrigin.current(for: stream, clicked: movieOrigin, groups: sourceList.groups) != nil else { return false }
+            return quickWatchScope.map { quickWatchScopeIsCurrent($0) } ?? true
+        }
+        var playbackStream = stream
+        if ref == nil, let movieAttempt {
+            guard movieOrigin != nil else {
+                if movieFiles.admits(movieAttempt) { movieFiles.message = String(localized: "Choose the movie from Sources to confirm its provider.") }
+                return
+            }
+            guard let chosen = await movieFiles.resolve(movieAttempt, current: movieCurrent) else { return }
+            playbackStream = chosen
+        }
         guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: stream.isUsenet, resolvedURL: ref?.url,
             fallbackURL: permitsUncachedResolution
-                ? EpisodePlaybackIdentity.usableTorrentFallbackURL(stream.playableURL) : stream.playableURL
+                ? EpisodePlaybackIdentity.usableTorrentFallbackURL(playbackStream.playableURL) : playbackStream.playableURL
         ) else {
             if permitsUncachedResolution {
                 moviePlaybackMessage = "This source could not be resolved. Try another source or check your debrid account."
@@ -4063,8 +4082,7 @@ struct iOSDetailView: View {
         guard trackerChoiceIsCurrent() else { return }
         let prime = ref == nil
         if stream.mediaServerPlaybackURL == nil {
-            if prime { primePlayback(stream) } else { core.loadEnginePlayer(for: stream) }
-            if prime { attemptPrime = torrentPrime }
+            if prime && movieAttempt == nil { primePlayback(stream); attemptPrime = torrentPrime } else { core.loadEnginePlayer(for: stream) }
         }
         let pm = moviePlaybackMeta
         // fromStart: hand the player resume 0 so it starts at the beginning. The stored resume point is NOT
@@ -4094,15 +4112,16 @@ struct iOSDetailView: View {
             resumeProposal,
             currentSessionID: TraktAuth.storedSessionID
         ) else { return }
+        if prime, let movieAttempt { guard movieFiles.admits(movieAttempt), movieCurrent() else { return } }
         guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }
         if stream.mediaServerPlaybackURL != nil { primePlayback(stream) }
         didTransferPlayback = true
         presentation = .player(PlayerLaunch(url: url, title: pm.name, headers: stream.requestHeaders,
                                             resume: admittedResume.seconds ?? 0, meta: pm, trackerResume: resumeSuggestion,
-                                            qualityText: StreamRanking.signature(stream),
+                                            qualityText: StreamRanking.signature(playbackStream),
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: prime && stream.isTorrent, debridRef: ref,
-                                            sourceStream: ServerEditionPlayback.shared.launch(stream, meta: pm),
+                                            sourceStream: ServerEditionPlayback.shared.launch(playbackStream, meta: pm),
                                             enginePreference: launchEnginePreference,
                                             playbackQueueToken: playbackQueueToken))
     }
@@ -4157,6 +4176,9 @@ struct iOSDetailView: View {
         defer { torBoxWaits.finished(torBoxWait) }
         let preparingAttempt: UUID? = torBoxWait == nil ? preparation.begin() : nil
         defer { if let preparingAttempt { preparation.finish(preparingAttempt) } }
+        let movieAttempt = movieFiles.begin(stream, movie: moviePlaybackMeta.type == "movie")
+        let movieOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
+        let movieRoute = quickWatchRouteGeneration
         let permitsUncachedResolution = canResolveMovieWithoutURL(stream)
         let ref: DebridPlaybackRef?
         if partyLaunch?.automatic == true {
@@ -4207,9 +4229,23 @@ struct iOSDetailView: View {
         let pm = moviePlaybackMeta
         // A tapped source-list row / quality pick is an EXPLICIT choice: the player honors it on a
         // start-timeout (retries in place) rather than hopping to a different, lower-quality source.
+        @MainActor func movieCurrent() -> Bool {
+            guard let movieOrigin, movieRoute == quickWatchRouteGeneration, presentation == nil,
+                  initialContinueWatchingIntent?.isCurrent() != false, partyLaunch?.isCurrent != false else { return false }
+            return SourceOrigin.current(for: stream, clicked: movieOrigin, groups: sourceList.groups) != nil
+        }
+        var playbackStream = stream
+        if prime, let movieAttempt {
+            guard movieOrigin != nil else {
+                if movieFiles.admits(movieAttempt) { movieFiles.message = String(localized: "Choose the movie from Sources to confirm its provider.") }
+                return
+            }
+            guard let chosen = await movieFiles.resolve(movieAttempt, current: movieCurrent) else { return }
+            playbackStream = chosen
+        }
         guard let playURL = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: stream.isUsenet, resolvedURL: ref?.url,
-            fallbackURL: permitsUncachedResolution
+            fallbackURL: movieAttempt != nil ? playbackStream.playableURL : permitsUncachedResolution
                 ? EpisodePlaybackIdentity.usableTorrentFallbackURL(stream.playableURL) : (url ?? stream.playableURL)
         ) else {
             if permitsUncachedResolution {
@@ -4222,7 +4258,7 @@ struct iOSDetailView: View {
             return
         }
         let currentOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
-        if prime, stream.mediaServerPlaybackURL == nil {
+        if prime, movieAttempt == nil, stream.mediaServerPlaybackURL == nil {
             torrentPrime?.cancel(); torrentPrime = prepareTorrentStream(stream); attemptPrime = torrentPrime
         }
         // A wait can finish over another player. Bind it only once it owns the launch and its progress.
@@ -4260,6 +4296,7 @@ struct iOSDetailView: View {
             currentSessionID: TraktAuth.storedSessionID
         ) else { return }
         let launchOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
+        if prime, let movieAttempt { guard movieFiles.admits(movieAttempt), movieCurrent() else { return } }
         guard sourceOrigin == nil || launchOrigin != nil,
               admitQueuedSource(pm, ref: ref) else { return }
         if stream.mediaServerPlaybackURL != nil { primePlayback(stream, origin: launchOrigin) }
@@ -4268,10 +4305,10 @@ struct iOSDetailView: View {
         didTransferPlayback = true
         presentation = .player(PlayerLaunch(url: playURL, title: pm.name, headers: stream.requestHeaders,
                                             resume: admittedResume.seconds ?? 0, meta: pm,
-                                            qualityText: StreamRanking.signature(stream),
+                                            qualityText: StreamRanking.signature(playbackStream),
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: prime && stream.isTorrent, debridRef: ref,
-                                            sourceStream: ServerEditionPlayback.shared.launch(stream, meta: pm),
+                                            sourceStream: ServerEditionPlayback.shared.launch(playbackStream, meta: pm),
                                             sourceAddon: sourceOrigin?.addon,
                                             sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             enginePreference: enginePreference ?? launchEnginePreference,
@@ -8972,7 +9009,9 @@ struct iOSSourceList: View {
             }
             .buttonStyle(iOSSourceRowFocusStyle(
                 reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased))
-            .accessibilityHint("Double-tap to resolve this source with your debrid account and play the selected title.")
+            .accessibilityHint(!isEpisode && stream.needsMovieFile
+                ? Text("Double-tap to check the movie files and choose what to play.")
+                : Text("Double-tap to resolve this source with your debrid account and play the selected title."))
             .contextMenu {
                 Button("VortX Player") { playUnresolvedSource?(stream, origin, .mpv) }
                 Button("AVPlayer when compatible") { playUnresolvedSource?(stream, origin, .avfoundation) }
@@ -8995,7 +9034,8 @@ struct iOSSourceList: View {
     }
 
     private func canResolveWithoutURL(_ stream: CoreStream) -> Bool {
-        playUnresolvedSource != nil && EpisodePlaybackIdentity.mayResolveTorrentWithoutURL(
+        if playUnresolvedSource != nil && !isEpisode && stream.needsMovieFile { return true }
+        return playUnresolvedSource != nil && EpisodePlaybackIdentity.mayResolveTorrentWithoutURL(
             isEpisode: isEpisode, isRawTorrent: stream.isTorrent,
             hasPlayableURL: EpisodePlaybackIdentity.usableTorrentFallbackURL(stream.playableURL(isEpisode: isEpisode)) != nil,
             hasOwnResolver: unresolvedTorrentResolutionAvailable,

@@ -1281,6 +1281,11 @@ struct CoreContinueWatchingRow: View {
         if hasEpisodicPhysicalIdentity, let cwVideo = item.state.videoId, cwVideo != entry.videoId {
             LastStreamStore.logResume("episodeMoved:\(cwVideo)|\(entry.videoId)", libraryId: item.id, profileID: pid); return nil
         }
+        if entry.debridService == nil,
+           EpisodePlaybackIdentity.needsMovieFileSelection(torrent: entry.torrent, fileIdx: entry.fileIdx,
+                                                          isEpisode: hasEpisodicPhysicalIdentity, refreshed: false) {
+            return nil
+        }
         LastStreamStore.logResume("hit", libraryId: item.id, profileID: pid)
         return { startRemembered(item, entry: entry, profileID: pid, upNextLock: nil) }
     }
@@ -1424,6 +1429,11 @@ struct CoreContinueWatchingRow: View {
             guard traktSessionID == nil
                     || TraktAuth.storedSessionID == traktSessionID else { return }
             let bridge = CoreBridge.shared   // this row has no `core` env-object; use the shared engine bridge
+            if EpisodePlaybackIdentity.needsMovieFileSelection(torrent: entry.torrent, fileIdx: entry.fileIdx,
+                                                               isEpisode: hasEpisodicPhysicalIdentity, refreshed: refreshed) {
+                openDetails(item)
+                return
+            }
             if hasEpisodicPhysicalIdentity, entry.torrent == true,
                entry.fileIdx == nil, !refreshed {
                 LastStreamStore.logResume(

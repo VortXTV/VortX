@@ -219,6 +219,22 @@ struct TorrentCreateTransportTests {
             "canceling create stops its underlying URL loading exactly once"
         )
 
+        TorrentCreateRedirectProbe.reset()
+        var refused = 0
+        for status in redirectStatuses {
+            do {
+                _ = try await transport.movieFiles(url: URL(string: "https://create.test/\(status)")!, jsonBody: body)
+            } catch let error as URLError where error.code == .badServerResponse {
+                refused += 1
+            } catch { break }
+        }
+        let listings = TorrentCreateRedirectProbe.snapshot()
+        expect(refused == redirectStatuses.count, "movie listings refuse every redirect status")
+        expect(listings.originalRequests.map(\.path) == redirectStatuses.map { "/\($0)" } &&
+               listings.originalRequests.allSatisfy { $0.method == "POST" && $0.body == body },
+               "movie listings issue exactly one original request per endpoint")
+        expect(listings.targetHits == 0 && listings.targetBodies.isEmpty, "movie listings never forward a body")
+
         if failures > 0 {
             exit(1)
         }

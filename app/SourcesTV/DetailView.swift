@@ -3523,6 +3523,7 @@ struct CoreStreamList: View {
     @State private var launchEnginePreference: PlayerEngineRouter.Override? = nil
     @State private var showPlayerPicker = false
     @State private var sourcePlaybackMessage: String?
+    @StateObject private var movieFiles = MovieFileChooser()
     @State private var usenetResolutionInFlight = false
     /// The TorBox waits this page began for explicit NZB plays; leaving the page stops them and keeps the jobs.
     @State private var torBoxWaits = TorBoxUsenetWaitPage()
@@ -4218,6 +4219,7 @@ struct CoreStreamList: View {
         // FIX H: on appear, seat focus on Watch Now (above) rather than letting the focus engine pick the
         // first focusable view, which on the movie page is the Trailer chip laid out higher up.
         .defaultFocus($watchFocused, true)
+        .movieFileDialog(movieFiles)
         .alert("Playback", isPresented: Binding(
             get: { sourcePlaybackMessage != nil },
             set: { if !$0 { sourcePlaybackMessage = nil } }
@@ -4988,6 +4990,7 @@ struct CoreStreamList: View {
             return
         }
         let best = automatic.stream
+        let movieAttempt = movieFiles.begin(best, movie: !isEpisodePlayback && meta?.type == "movie")
         // A failed refresh cannot authorise a fresh submission.
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
         let providers = debridCache.providerSnapshot
@@ -5105,7 +5108,7 @@ struct CoreStreamList: View {
             explicitSourceChoice: explicitSourceChoice,
             fromStart: fromStart,
             startProposal: startProposal, trackerResume: trackerResume,
-            randomAttempt: randomAttempt, automaticChoice: automatic
+            randomAttempt: randomAttempt, automaticChoice: automatic, capturedMovie: movieAttempt
         )
     }
 
@@ -5122,7 +5125,8 @@ struct CoreStreamList: View {
         sourceOrigin: SourceOrigin? = nil,
         randomAttempt: RandomPlayAttempt? = nil,
         partyLaunch: WatchPartySourceLaunch? = nil,
-        automaticChoice: ServerEditionPlayback.Automatic? = nil
+        automaticChoice: ServerEditionPlayback.Automatic? = nil,
+        capturedMovie: MovieFileChooser.Attempt? = nil
     ) async {
         var partyLaunchIsCurrent: Bool {
             guard let partyLaunch else { return true }
@@ -5139,11 +5143,16 @@ struct CoreStreamList: View {
             sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
+        let movieAttempt = automaticChoice == nil
+            ? movieFiles.begin(stream, movie: !isEpisodePlayback && meta?.type == "movie")
+            : capturedMovie
+        let movieOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
         // Most manual picks retain the instant cache gate and their embedded fallback. A raw torrent
         // without a usable fallback needs an explicit own-provider attempt; episodes also require a semantic target.
         let resolverOnly = EpisodePlaybackIdentity.mayResolveTorrentWithoutURL(
             isEpisode: isEpisodePlayback, isRawTorrent: stream.isTorrent,
-            hasPlayableURL: EpisodePlaybackIdentity.usableTorrentFallbackURL(playableURL(for: stream)) != nil,
+            hasPlayableURL: (!isEpisodePlayback && stream.hasMoviePeerRoute)
+                || EpisodePlaybackIdentity.usableTorrentFallbackURL(playableURL(for: stream)) != nil,
             hasOwnResolver: DebridKeys.shared.hasAnyKey, hasSemanticEpisode: targetHint != nil)
         let permitsUncachedResolution = EpisodePlaybackIdentity.mayResolveUncachedTorrentPick(
             isExplicitChoice: explicit || explicitSourceChoice, resolverOnlyEligible: resolverOnly)
@@ -5238,10 +5247,27 @@ struct CoreStreamList: View {
             sourcePlaybackMessage = "This provider could not play the selected source. Choose another source."
             return
         }
+        @MainActor func movieCurrent() -> Bool {
+            guard let movieOrigin, presenter.request == nil, !isEpisodePlayback, meta?.type == "movie",
+                  partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume),
+                  targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt)
+            else { return false }
+            return admittedSourceOrigin(for: stream, clicked: movieOrigin) != nil
+        }
+        var playbackStream = stream
+        if let movieAttempt {
+            guard movieOrigin != nil else {
+                if movieFiles.admits(movieAttempt) { movieFiles.message = String(localized: "Choose the movie from Sources to confirm its provider.") }
+                return
+            }
+            guard movieAttempt.source == stream,
+                  let chosen = await movieFiles.resolve(movieAttempt, current: movieCurrent) else { return }
+            playbackStream = chosen
+        }
         guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: stream.isUsenet, resolvedURL: nil,
             fallbackURL: permitsUncachedResolution
-                ? EpisodePlaybackIdentity.usableTorrentFallbackURL(playableURL(for: stream)) : playableURL(for: stream)
+                ? EpisodePlaybackIdentity.usableTorrentFallbackURL(playableURL(for: playbackStream)) : playableURL(for: playbackStream)
         ) else {
             if (explicit || explicitSourceChoice), stream.isTorrent,
                targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) {
@@ -5277,7 +5303,7 @@ struct CoreStreamList: View {
         guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         let engineVideoID = bindEngine(to: stream, sourceOrigin: sourceOrigin)
         guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
-        prepareTorrent(stream)
+        if movieAttempt == nil { prepareTorrent(stream) }
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
         guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
             sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
@@ -5289,14 +5315,15 @@ struct CoreStreamList: View {
             currentSessionID: TraktAuth.storedSessionID
         ) else { return }
         guard partyLaunchIsCurrent, liveChoiceIsCurrent(stream, origin: sourceOrigin) else { return }
+        if let movieAttempt { guard movieFiles.admits(movieAttempt), movieCurrent() else { return } }
         guard consumeRandomPlay(randomAttempt) else { return }
         presenter.request = PlaybackRequest(url: url, title: title, meta: meta, episodes: episodes,
                                             seriesInventoryAuthority: seriesInventoryAuthority,
-                                            sourceHint: StreamRanking.signature(stream), torrent: stream.isTorrent,
+                                            sourceHint: StreamRanking.signature(playbackStream), torrent: stream.isTorrent,
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             headers: stream.requestHeaders,
                                             initialEnginePreference: enginePreference ?? launchEnginePreference,
-                                            sourceStream: ServerEditionPlayback.shared.launch(stream, meta: meta),
+                                            sourceStream: ServerEditionPlayback.shared.launch(playbackStream, meta: meta),
                                             sourceAddon: sourceOrigin?.addon,
                                             sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             debridProviders: providers,

@@ -1534,11 +1534,17 @@ enum EpisodePlaybackIdentity {
         return rawFileIdx == selectedFileIdx
     }
 
-    /// Movies preserve the embedded server's legacy file-zero fallback. An episode must carry a selector:
-    /// silently turning a hash-only season-pack row into `/hash/0` can play a different episode.
+    /// A hash names a transfer, never the first media file. Either kind of playback needs a selector.
     static func playableTorrentFileIndex(fileIdx: Int?, isEpisode: Bool) -> Int? {
-        if let fileIdx { return fileIdx >= 0 ? fileIdx : nil }
-        return isEpisode ? nil : 0
+        guard let fileIdx, fileIdx >= 0 else { return nil }
+        return fileIdx
+    }
+
+    /// A legacy movie URL can end in /0 even when no file was selected. Only replay an explicit
+    /// peer selector or the provider's separately confirmed direct link.
+    static func needsMovieFileSelection(torrent: Bool?, fileIdx: Int?, isEpisode: Bool, refreshed: Bool) -> Bool {
+        !isEpisode && torrent == true && !refreshed &&
+            playableTorrentFileIndex(fileIdx: fileIdx, isEpisode: false) == nil
     }
 
     /// Own-provider resolution is distinct from a P2P URL. Movies need an own configured resolver;
@@ -1674,12 +1680,12 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     let url: String?
     let ytId: String?
     let infoHash: String?
-    let fileIdx: Int?
+    private(set) var fileIdx: Int?
     let sources: [String]?
     let externalUrl: String?
-    let name: String?
-    let description: String?
-    let behaviorHints: CoreStreamBehaviorHints?
+    private(set) var name: String?
+    private(set) var description: String?
+    private(set) var behaviorHints: CoreStreamBehaviorHints?
     /// Native Stremio USENET source fields (part of the stream spec, alongside url / ytId / infoHash):
     /// `nzbUrl` is an http(s) link to an `.nzb`, and `fileMustInclude` is an optional regex that picks the
     /// video inside the (potentially multi-file) usenet download. A stream with a non-nil `nzbUrl` is a
@@ -1817,6 +1823,36 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     /// resolver needs no embedded server, so this is playable on every scheme including Lite.
     /// Without this, every Streailer stream rendered as an inert lock-icon row.
     var playableURL: URL? { playableURL(isEpisode: false) }
+
+    /// A candidate for an explicit movie lookup, never an episode fallback or a playback URL.
+    var needsMovieFile: Bool {
+        guard isTorrent, fileIdx == nil, !PlaybackSettings.torrentsDisabled, !isCommunityJavaScriptProvider,
+              ytId?.isEmpty != false, externalUrl?.isEmpty != false,
+              let hash = infoHash, hash.utf8.count == 40 else { return false }
+        return hash.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
+    }
+
+    /// Keep the old candidate set for ranking only. A playable URL still requires a proven index.
+    var isPlaybackCandidate: Bool { playableURL != nil || needsMovieFile }
+
+    /// Removing an invented URL must not change when an explicit tap can create a provider transfer.
+    var hasMoviePeerRoute: Bool {
+        needsMovieFile && URL(string: StremioServer.base).map { $0.port != 0 } == true
+    }
+
+    func selectingMovieFile(_ index: Int, filename: String, length: Int64, alternative: Bool) -> Self? {
+        guard needsMovieFile, index >= 0, !filename.isEmpty, length > 0 else { return nil }
+        var selected = self
+        selected.fileIdx = index
+        if alternative {
+            selected.name = filename
+            selected.description = nil
+        }
+        selected.behaviorHints = CoreStreamBehaviorHints(notWebReady: behaviorHints?.notWebReady,
+            bingeGroup: behaviorHints?.bingeGroup, filename: filename, proxyHeaders: behaviorHints?.proxyHeaders,
+            videoHash: nil, videoSize: length)
+        return selected
+    }
 
     /// Episode-aware playable URL. Direct, usenet, and YouTube sources keep their existing behavior. Raw
     /// episode torrents require an explicit file selector so a season-pack hash can never default to file 0.

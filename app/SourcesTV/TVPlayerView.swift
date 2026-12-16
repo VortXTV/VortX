@@ -1021,6 +1021,7 @@ struct TVPlayerView: View {
     @State private var engineAttributionInitialized = false
     @State private var curDebridRef: DebridPlaybackRef?
     @State private var curSourceStream: CoreStream?
+    @StateObject private var movieFiles = MovieFileChooser()
     @State private var sourceSwitchGeneration = 0
     @State private var sourceResolutionTask: Task<Void, Never>?
     @State private var resumeRetryGeneration = 0
@@ -1669,6 +1670,7 @@ struct TVPlayerView: View {
 
     var body: some View {
         playerSceneWithSessionObservers
+        .movieFileDialog(movieFiles)
         .sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0).vortxDialogSurface() }
         // The timing notice and the ear bar: over the top of the picture, outside every panel. The notice is
         // never focusable (design 5.10); the remote reaches the bar through handlePress (design S3).
@@ -5120,7 +5122,7 @@ struct TVPlayerView: View {
         let episode = isEpisodePlaybackContext
         let request = TVPlayerSourceRanking.Request(
             target: target, revision: revision, groups: groups, scoring: sourcePanelScoring()
-        ) { playableURL(for: $0, episode: episode) != nil }
+        ) { playableURL(for: $0, episode: episode) != nil || (!episode && sourceTargetMeta?.type == "movie" && $0.needsMovieFile) }
         let accepted = sourceRanking.update(request, owner: EpisodeSourceOwner(core: core, account: account)) { ready in
             guard !self.leftPlayback, self.sourcePanelTarget == target else { return }
             if ready { self.refreshSourceOptionCounts() }
@@ -5881,6 +5883,7 @@ struct TVPlayerView: View {
     private func resolveAndSwitchStream(_ row: TVSourcePanelPolicy.Row) {
         guard admitsSourcePanelRow(row), let target = sourceTargetMeta else { return }
         let stream = row.stream
+        let movieAttempt = movieFiles.begin(stream, movie: !isEpisodePlaybackContext && target.type == "movie")
         if loadFailed {
             playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
         }
@@ -5907,9 +5910,21 @@ struct TVPlayerView: View {
                 ref?.nativeUsenetLease?.close()
                 return
             }
+            var playbackStream = stream
+            var prepared = false
+            if ref == nil, knownCachedHash(for: stream) == nil, let movieAttempt {
+                @MainActor func admitted() -> Bool {
+                    admitsSourcePanelRow(row, claimedGeneration: generation) && !isEpisodePlaybackContext &&
+                        knownCachedHash(for: stream) == nil && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+                }
+                guard let selected = await movieFiles.resolve(movieAttempt, current: admitted),
+                      admitted(), movieFiles.admits(movieAttempt) else { return }
+                playbackStream = selected
+                prepared = true
+            }
             guard let newURL = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
                 isUsenet: stream.isUsenet, resolvedURL: ref?.url,
-                fallbackURL: knownCachedHash(for: stream) == nil ? playableURL(for: stream) : nil
+                fallbackURL: knownCachedHash(for: stream) == nil ? playableURL(for: playbackStream) : nil
             ) else {
                 if let replacementOwner {
                     failEpisodeResolutionIfCurrent(
@@ -5920,9 +5935,10 @@ struct TVPlayerView: View {
                 return
             }
             if !switchStream(
-                to: stream, url: newURL, debridRef: ref,
+                to: playbackStream, url: newURL, debridRef: ref,
                 targetMeta: target, userInitiated: true,
-                sourceGenerationAlreadyClaimed: true, addon: row.origin.addon, selectedBase: row.origin.id
+                sourceGenerationAlreadyClaimed: true, preparedMovie: prepared,
+                addon: row.origin.addon, selectedBase: row.origin.id
             ) { ref?.nativeUsenetLease?.close() }
         }
         sourceResolutionTask = resolutionTask
@@ -5994,7 +6010,7 @@ struct TVPlayerView: View {
                               targetMeta: PlaybackMeta? = nil,
                               userInitiated: Bool = true,
                               resumeOverride: Double? = nil,
-                              sourceGenerationAlreadyClaimed: Bool = false,
+                              sourceGenerationAlreadyClaimed: Bool = false, preparedMovie: Bool = false,
                               addon: String? = nil, selectedBase: String? = nil,
                               preservingSubtitleChoice: SubtitleChoice? = nil,
                               preservingAudioChoice: PlayerRecoveryAudioChoice? = nil) -> Bool {
@@ -6113,7 +6129,7 @@ struct TVPlayerView: View {
             // Suppress autoplay before first frame as well; the token-bound intent handles later ready echoes.
             if viewerWasPaused { coordinator.player?.pause() }
         }
-        if debridRef == nil { prepareTorrent(stream) }
+        if debridRef == nil && !preparedMovie { prepareTorrent(stream) }
         resetRuntimeForIssuedSourceSwitch(
             userInitiated: userInitiated,
             preservingSubtitleChoice: preservingSubtitleChoice,
@@ -6825,6 +6841,7 @@ struct TVPlayerView: View {
         withAnimation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.2)) { showOptions = true }
     }
     private func closePanel() {
+        movieFiles.cancel()
         withAnimation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.2)) { showOptions = false }
         showInfo = true; selected = .play; scheduleHide()
     }

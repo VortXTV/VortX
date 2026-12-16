@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Client for the embedded VortX streaming server (in-process on iOS/tvOS, a child process on
 /// macOS). Direct/debrid streams play straight from their URL; torrents are created on the local
@@ -35,6 +36,8 @@ enum StremioServer {
         return endpoint?.publication == publication ? endpoint : nil
     }
     private static let urlKey = "stremiox.serverURL"
+    private static let movieSelection = OSAllocatedUnfairLock(initialState: UUID())
+    static var movieSelectionID: UUID { movieSelection.withLock { $0 } }
 
     /// The active streaming-server base, the user's custom URL if set, else the embedded one.
     static var base: String {
@@ -123,9 +126,13 @@ enum StremioServer {
     @discardableResult
     static func setBase(_ raw: String?) -> String {
         UserDefaults.standard.setValue(normalize(raw), forKey: urlKey)
+        movieSelection.withLock { $0 = UUID() }
         return base
     }
-    static func useEmbedded() { UserDefaults.standard.removeObject(forKey: urlKey) }
+    static func useEmbedded() {
+        UserDefaults.standard.removeObject(forKey: urlKey)
+        movieSelection.withLock { $0 = UUID() }
+    }
 
     static func normalize(_ raw: String?) -> String? {
         StreamingServerConnectionPolicy.normalizedBase(raw)
@@ -175,8 +182,8 @@ enum StremioServer {
     static func resolveURL(for stream: Stream) -> URL? {
         if let u = stream.url, let url = URL(string: u) { return url }
         guard !PlaybackSettings.torrentsDisabled else { return nil }
-        guard let ih = stream.infoHash?.lowercased() else { return nil }
-        return URL(string: "\(base)/\(ih)/\(stream.fileIdx ?? 0)")
+        guard let ih = stream.infoHash?.lowercased(), let file = stream.fileIdx, file >= 0 else { return nil }
+        return URL(string: "\(base)/\(ih)/\(file)")
     }
 
     /// For torrents, tell the server to create the torrent (start fetching peers) before playback.

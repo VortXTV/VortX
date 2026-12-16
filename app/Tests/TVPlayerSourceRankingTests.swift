@@ -35,6 +35,8 @@ enum PanelProbe {
     var current = true
     func stillOwnsCurrentContext(core: Int) -> Bool { current }
     var isEpisodePlaybackContext = true
+    struct Target { let type: String }
+    var sourceTargetMeta: Target? { Target(type: isEpisodePlaybackContext ? "series" : "movie") }
     var sessionAudioLanguages: [String]?
     enum Control { case quality, sources, playback, scrub }
     var selected: Control = .playback
@@ -99,7 +101,8 @@ enum PanelProbe {
             for group in groups {
                 let eligible = group.streams.filter {
                     EpisodePlaybackIdentity.resolvedEpisodeMediaURL(isUsenet: $0.isUsenet, resolvedURL: nil,
-                        fallbackURL: $0.playableURL(isEpisode: host.isEpisodePlaybackContext)) != nil
+                        fallbackURL: $0.playableURL(isEpisode: host.isEpisodePlaybackContext)) != nil ||
+                    (!host.isEpisodePlaybackContext && $0.needsMovieFile)
                 }
                 playable += eligible.count
                 let picks = eligible.map { ($0, StreamRanking.score($0)) }
@@ -110,7 +113,12 @@ enum PanelProbe {
                 }
             }
         }
-        let quality = StreamRanking.resolutionOptions(groups)
+        // A hash-only movie can ask for a file. The episode panel cannot offer this as a quality switch.
+        let quality = StreamRanking.resolutionOptions(groups.map { group in
+            .init(id: group.id, addon: group.addon, streams: group.streams.filter {
+                !host.isEpisodePlaybackContext || !$0.needsMovieFile
+            })
+        })
         check(host.altSourceCount == playable, "exact playable count")
         check(host.hasQualityOptions == (quality.count > 1), "quality button matches eligibility")
         check(prepared.sources == sources, "complete origin, order, file identity and stable ties")
@@ -198,6 +206,7 @@ enum PanelProbe {
         await host.drain()
         compare(host)
         check(host.prepared?.sources.first?.streams == [pack, trailer], "no episode fallback to torrent file zero")
+        check(host.prepared?.quality.contains(where: { $0.stream == torrent }) == false, "no unindexed episode quality switch")
         let oldQuality = host.prepared?.quality.map(\.stream)
         host.sessionAudioLanguages = ["ja"]
         host.refresh()
@@ -209,6 +218,8 @@ enum PanelProbe {
         host.refresh()
         await host.drain()
         compare(host)
+        check(host.prepared?.sources.first?.streams.contains(torrent) == true && torrent.playableURL == nil,
+              "movie source can ask for a file without a speculative URL")
         host.sourcePanelGroups = [.init(id: "base1", addon: "Same", streams: [unusable, nzb])]
         host.refresh()
         await host.drain()

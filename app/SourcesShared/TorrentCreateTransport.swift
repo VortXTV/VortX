@@ -4,9 +4,12 @@ import Foundation
 ///
 /// A create body contains the torrent hash and tracker list. URLSession's default 307/308 handling preserves
 /// the method and body, so a redirect could disclose that payload to a different origin. This transport always
-/// refuses redirects and returns the original response status. The response body is never consumed.
+/// refuses redirects. Primes need status only. A movie file choice reads one bounded manifest.
 final class TorrentCreateTransport: @unchecked Sendable {
     static let shared = TorrentCreateTransport()
+    // A trickle can extend a request's idle timeout. Bound the whole manifest transfer as well.
+    static let movieListing = TorrentCreateTransport(resourceTimeout: 15)
+    static let magnetListing = TorrentCreateTransport(resourceTimeout: 75)
 
     private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         func urlSession(
@@ -22,7 +25,8 @@ final class TorrentCreateTransport: @unchecked Sendable {
 
     private let session: URLSession
 
-    init(configuration: URLSessionConfiguration = .ephemeral) {
+    init(configuration: URLSessionConfiguration = .ephemeral, resourceTimeout: TimeInterval? = nil) {
+        if let resourceTimeout { configuration.timeoutIntervalForResource = resourceTimeout }
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpCookieStorage = nil
@@ -38,6 +42,37 @@ final class TorrentCreateTransport: @unchecked Sendable {
 
     deinit {
         session.invalidateAndCancel()
+    }
+
+    /// Only an explicit unindexed movie selection consumes the response. Reject redirects before reading
+    /// bytes, including responses without a length or with a compressed body.
+    func movieFiles(url: URL, jsonBody: Data, timeout: TimeInterval = 15,
+                    isolation: isolated (any Actor)? = nil) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = jsonBody
+        try Task.checkCancellation()
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, http.url == url else { throw URLError(.badServerResponse) }
+        if [404, 405, 501].contains(http.statusCode) { throw URLError(.unsupportedURL) }
+        let limit = 1_048_576
+        guard http.statusCode == 200, http.expectedContentLength <= limit else { throw URLError(.badServerResponse) }
+        return try await Self.readManifest(bytes, limit: limit)
+    }
+
+    /// Keep per-byte processing off the UI actor after the admitted POST.
+    private static func readManifest(_ bytes: URLSession.AsyncBytes, limit: Int) async throws -> Data {
+        var result = Data()
+        for try await byte in bytes {
+            guard result.count < limit else { throw URLError(.dataLengthExceedsMaximum) }
+            if result.count.isMultiple(of: 4096) { try Task.checkCancellation() }
+            result.append(byte)
+        }
+        try Task.checkCancellation()
+        guard !result.isEmpty else { throw URLError(.zeroByteResource) }
+        return result
     }
 
     /// Returns the exact status from the original endpoint. Redirects therefore remain 30x and fail the

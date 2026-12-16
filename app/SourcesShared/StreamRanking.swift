@@ -383,7 +383,7 @@ enum StreamRanking {
 
     /// The add-on-order pick: the first playable row, skipping a known-dead release while another is left.
     static func firstPlayable(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
-        knownDeadLast(groups.flatMap { $0.streams }).first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+        knownDeadLast(groups.flatMap { $0.streams }).first { $0.isPlaybackCandidate && !$0.isYouTubeTrailer }
     }
 
     /// The source the viewer last chose BY HAND for this show, remembered across episodes and launches
@@ -614,6 +614,7 @@ enum StreamRanking {
         }
         var seenURLs = Set<String>()
         return releaseOrdered.filter { s in
+            if s.needsMovieFile, let hash = s.infoHash { return seenURLs.insert("movie:" + hash.lowercased()).inserted }
             guard let u = s.playableURL?.absoluteString else { return false }
             return seenURLs.insert(u).inserted
         }
@@ -725,7 +726,7 @@ enum StreamRanking {
     /// loses which add-on it came from, which the `global`/provider pin keys on).
     private static func playablePairs(_ groups: [CoreStreamSourceGroup]) -> [(addon: String, groupID: String, stream: CoreStream)] {
         groups.flatMap { g in g.streams.map { (addon: g.addon, groupID: g.id, stream: $0) } }
-            .filter { $0.stream.playableURL != nil && !$0.stream.isYouTubeTrailer }
+            .filter { $0.stream.isPlaybackCandidate && !$0.stream.isYouTubeTrailer }
     }
 
     /// The first playable stream that matches a pin, in add-on/list order. Used by the add-on-order path.
@@ -1515,7 +1516,7 @@ enum StreamRanking {
     static func hasMultipleResolutions(_ groups: [CoreStreamSourceGroup]) -> Bool {
         var firstLabel: String?
         for group in groups {
-            for stream in group.streams where stream.playableURL != nil && !stream.isYouTubeTrailer {
+            for stream in group.streams where stream.isPlaybackCandidate && !stream.isYouTubeTrailer {
                 let label = qualityLabel(stream)
                 if let firstLabel, firstLabel != label { return true }
                 if firstLabel == nil { firstLabel = label }
@@ -1531,7 +1532,7 @@ enum StreamRanking {
     }
     private static func resolutionOptions(_ groups: [CoreStreamSourceGroup],
                                           scoring: (CoreStream) -> Int) -> [(label: String, stream: CoreStream)] {
-        let playable = groups.flatMap { $0.streams }.filter { $0.playableURL != nil && !$0.isYouTubeTrailer }
+        let playable = groups.flatMap { $0.streams }.filter { $0.isPlaybackCandidate && !$0.isYouTubeTrailer }
         var bestByLabel: [String: CoreStream] = [:]
         for s in playable {
             let label = qualityLabel(s)
@@ -1631,7 +1632,7 @@ enum StreamRanking {
             if pin != nil, let hit = firstPinned(automatic, pin: pin) { best = hit }
             else {
                 best = knownDeadLast(automatic.flatMap(\.streams), in: releases)
-                    .first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+                    .first { $0.isPlaybackCandidate && !$0.isYouTubeTrailer }
             }
         } else {
             let eligible = playablePairs(automatic)
@@ -1692,7 +1693,7 @@ enum StreamRanking {
                                      debridCachedHashes: Set<String> = []) -> Int {
         var best = 0
         for group in groups {
-            for s in group.streams where s.playableURL != nil && !s.isYouTubeTrailer {
+            for s in group.streams where s.isPlaybackCandidate && !s.isYouTubeTrailer {
                 guard isCached(s, qualityText(s), debridCachedHashes: debridCachedHashes) else { continue }
                 best = max(best, resolution(qualityText(s)))
             }
@@ -1720,7 +1721,7 @@ enum StreamRanking {
     /// combination, labeled the way people actually choose ("4K · Dolby Vision · Remux",
     /// "1080p · BluRay · Atmos"). Best-first, so the top option is what Watch Now would play.
     static func qualityOptions(_ groups: [CoreStreamSourceGroup]) -> [(label: String, stream: CoreStream)] {
-        let playable = groups.flatMap { $0.streams }.filter { $0.playableURL != nil && !$0.isYouTubeTrailer }
+        let playable = groups.flatMap { $0.streams }.filter { $0.isPlaybackCandidate && !$0.isYouTubeTrailer }
         var best: [String: (label: String, score: Int, stream: CoreStream)] = [:]
         for s in playable {
             let t = qualityText(s)
@@ -1751,7 +1752,7 @@ enum StreamRanking {
     /// The resolution tiers that actually have playable sources, in fixed order, for the first
     /// level of the quality picker. Everything that is not 4K/1080p/720p lands in "Others".
     static func tiers(_ groups: [CoreStreamSourceGroup]) -> [String] {
-        let playable = groups.flatMap { $0.streams }.filter { $0.playableURL != nil && !$0.isYouTubeTrailer }
+        let playable = groups.flatMap { $0.streams }.filter { $0.isPlaybackCandidate && !$0.isYouTubeTrailer }
         var present = Set<String>()
         for s in playable { present.insert(tier(of: s)) }
         return ["4K", "1080p", "720p", "Others"].filter { present.contains($0) }

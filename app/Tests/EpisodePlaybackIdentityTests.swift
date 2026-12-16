@@ -42,10 +42,22 @@ enum LastStreamStore {
     }
 }
 
+enum CoreBridge {
+    struct Bridge { func restoredDebridID(slot: UUID?, service: DebridService) -> UUID? { nil } }
+    static let shared = Bridge()
+}
+extension LastStreamStore.Entry {
+    var debridOrigin: UUID? { nil }
+}
+enum InstalledDebridAccess {
+    struct Access { func permits(_ id: UUID?, _ service: DebridService) -> Bool { id == nil } }
+    static let shared = Access()
+}
+
 actor DebridCoordinator {
     static let shared = DebridCoordinator()
     func reresolve(service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
-                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool) async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
+                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool, installedServiceID: UUID?) async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
         throw StubError.unavailable
     }
 }
@@ -1180,12 +1192,35 @@ private struct EpisodePlaybackIdentityTests {
                "episode raw URL retains E2 file selector")
         expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: nil, isEpisode: true) == nil,
                "hash-only episode row fails closed instead of selecting file zero")
-        expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: nil, isEpisode: false) == 0,
-               "movie hash-only behavior remains file-zero compatible")
+        expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: nil, isEpisode: false) == nil,
+               "a hash-only movie requires an admitted file manifest")
+        expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: 0, isEpisode: false) == 0,
+               "an explicitly selected first file remains playable")
         expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: -1, isEpisode: true) == nil,
                "negative episode file selector fails closed")
         expect(EpisodePlaybackIdentity.playableTorrentFileIndex(fileIdx: -1, isEpisode: false) == nil,
                "negative movie file selector fails closed")
+        let rawMovie = try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: [
+            "name": "Feature 1080p", "description": "Dolby Vision", "infoHash": hash,
+            "behaviorHints": ["filename": "Feature.mkv", "videoHash": "old", "videoSize": 123] as [String: Any],
+        ]))
+        expect(rawMovie.needsMovieFile && rawMovie.isPlaybackCandidate && rawMovie.playableURL == nil,
+               "a movie can be offered without granting a URL")
+        let chosen = rawMovie.selectingMovieFile(2, filename: "Other.mkv", length: 456, alternative: true)
+        expect(chosen?.playableURL?.absoluteString == "\(StremioServer.base)/\(hash)/2" && rawMovie.fileIdx == nil,
+               "only the selected copy gains the checked file URL")
+        expect(chosen?.behaviorHints?.filename == "Other.mkv" && chosen?.behaviorHints?.videoSize == 456 &&
+               chosen?.behaviorHints?.videoHash == nil && chosen?.name == "Other.mkv" && chosen?.description == nil,
+               "an alternate file cannot inherit a sibling's subtitle hash or quality claims")
+        expect(chosen?.selectingMovieFile(0, filename: "A.mkv", length: 100, alternative: false) == nil,
+               "an explicit movie file cannot be replaced by a manifest")
+        expect(EpisodePlaybackIdentity.needsMovieFileSelection(torrent: true, fileIdx: nil, isEpisode: false, refreshed: false),
+               "a stored implicit movie URL needs fresh selection")
+        expect(!EpisodePlaybackIdentity.needsMovieFileSelection(torrent: true, fileIdx: 0, isEpisode: false, refreshed: false) &&
+               !EpisodePlaybackIdentity.needsMovieFileSelection(torrent: true, fileIdx: nil, isEpisode: false, refreshed: true) &&
+               !EpisodePlaybackIdentity.needsMovieFileSelection(torrent: false, fileIdx: nil, isEpisode: false, refreshed: false) &&
+               !EpisodePlaybackIdentity.needsMovieFileSelection(torrent: true, fileIdx: nil, isEpisode: true, refreshed: false),
+               "a saved explicit file, refreshed provider, plain URL or episode retains its own admission")
         let unavailableMovieURL = URL(string: "http://127.0.0.1:0/fixture/0")!
         let availableMovieURL = URL(string: "http://127.0.0.1:11470/fixture/0")!
         expect(EpisodePlaybackIdentity.usableTorrentFallbackURL(unavailableMovieURL) == nil,

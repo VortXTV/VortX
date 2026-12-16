@@ -60,7 +60,7 @@ final class TVPlayerSourceRanking {
                 group.streams.map { stream in
                     let source = sourcePlayable(stream)
                     if source { count += 1 }
-                    let quality = stream.playableURL != nil && !stream.isYouTubeTrailer
+                    let quality = (stream.playableURL != nil || (source && stream.needsMovieFile)) && !stream.isYouTubeTrailer
                     if quality && pair.isEmpty && inspected < 16 {
                         inspected += 1
                         let label = StreamRanking.qualityLabel(stream)
