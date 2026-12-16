@@ -143,11 +143,13 @@ class BingePrefetchScreenWiringTest {
         // (MpvPrefetchHandoffWiringTest), so this one effect guards both.
         val ended = screen.substringAfter("var queueCompletionAttempted by remember(playbackSessionKey)")
             .substringBefore("// Periodic progress writeback while playing")
-        val guardLine = "if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable)) {"
+        val guardLine = "if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||"
         val guard = ended.indexOf(guardLine)
         assertTrue("the end effect checks the end against the expected runtime", guard >= 0)
         assertTrue("the end effect reads the hasEnded state the engine publishes", ended.indexOf("!playerState.hasEnded") in 0 until guard)
         val rejected = ended.substring(guard).substringBefore("\n        }\n")
+        assertTrue("the current file's protected story tightens the same terminal guard",
+            rejected.substringBefore("{").contains("skipTimeline.endsBeforeStory(s.positionMs, s.durationMs))"))
         assertTrue("a rejected end disarms and leaves without advancing",
             rejected.contains("engine.disarmNextEpisodePrefetch(\"junk\")") && rejected.contains("return@LaunchedEffect"))
         val accepted = ended.indexOf("progressTimeline.finish(s.positionMs, s.durationMs)")

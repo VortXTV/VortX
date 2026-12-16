@@ -9873,7 +9873,8 @@ struct TVPlayerView: View {
                                             seekEOF: SeekEOFRecoveryExhaustion? = nil) -> Bool {
         guard loadToken == coordinator.player?.activeLoadToken else { return true }
         switch completionEvidence.consumeEOF(owner: loadToken, isLive: isCurrentLiveStream, isTrailer: isTrailer,
-                                             knownDurationFallback: seekEOF?.duration) {
+                                             knownDurationFallback: seekEOF?.duration,
+                                             protectedUntil: skipTimeline.protectedUntil) {
         case .allowCompletion:
             return false
         case .ignore:
@@ -11756,7 +11757,11 @@ struct TVPlayerView: View {
         chapterCount = chapters.count   // the Chapters button reads this instead of re-fetching per body pass
         let chapterCandidates = SkipSegments.chapterCandidates(chapters: chapters, duration: duration)
         let remote = skipFetchOwner == currentSkipLookupOwner ? apiSkipCandidates : []
-        skipTimeline = SegmentResolver.timeline(chapterCandidates + remote, duration: duration)
+        // A closing decoder may clear its duration before EOF. Retire its buttons immediately,
+        // but keep the terminal scene guard until the next admitted source resets this timeline.
+        skipTimeline = duration.isFinite && duration > 0
+            ? SegmentResolver.timeline(chapterCandidates + remote, duration: duration)
+            : SkipTimeline(segments: [], protectedUntil: skipTimeline.protectedUntil)
         chapterFractions = ChapterMarks.fractions(chapters: chapters, duration: duration)
         updateCurrentSkip(at: currentTime)
     }

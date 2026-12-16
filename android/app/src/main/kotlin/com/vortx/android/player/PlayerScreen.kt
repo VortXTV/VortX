@@ -3183,7 +3183,8 @@ fun PlayerScreen(
                 playerExitRequested
         ) return@LaunchedEffect
         if (currentPlayable.serverAccessEnded()) return@LaunchedEffect
-        if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable)) {
+        if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||
+            skipTimeline.endsBeforeStory(s.positionMs, s.durationMs)) {
             // Let an explicitly chosen file play out, then return to details without auto-advancing.
             engine.disarmNextEpisodePrefetch("junk")
             if (currentPlayable.userForcedSource) retirePlayer() else runtimeMismatch = true

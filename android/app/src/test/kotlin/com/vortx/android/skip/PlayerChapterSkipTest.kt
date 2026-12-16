@@ -80,4 +80,15 @@ class PlayerChapterSkipTest {
         assertEquals(78.125, SkipSegments.manualTarget(segments, 69000, Kind.CREDITS)!!.end, 0.0)
         assertNull(SkipSegments.manualTarget(segments, 78125, Kind.CREDITS))
     }
+
+    @Test fun aShortSourceInTheNormalEndToleranceCannotCompleteAcrossAStory() {
+        for (end in listOf(1498.0, Double.POSITIVE_INFINITY)) {
+            val timeline = SegmentResolver.timeline(listOf(SegmentCandidate.story(1480.0, end, Source.CHAPTER)), 1500.0)
+            assertTrue(timeline.endsBeforeStory(1_490_000L, 1_500_000L))
+            assertTrue(!timeline.endsBeforeStory(1_499_500L, 1_500_000L))
+        }
+        val after = SegmentResolver.timeline(listOf(SegmentCandidate.story(1480.0, 1490.0, Source.CHAPTER)), 1500.0)
+        assertTrue(!after.endsBeforeStory(1_490_000L, 1_500_000L))
+        assertTrue(!SegmentResolver.timeline(emptyList(), 1500.0).endsBeforeStory(1_490_000L, 1_500_000L))
+    }
 }

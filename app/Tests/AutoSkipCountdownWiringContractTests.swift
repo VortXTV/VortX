@@ -99,7 +99,7 @@ enum AutoSkipCountdownWiringContractTests {
         check(tvCancel.contains("guard skipPillSegment == segment"),
               "tvOS cancellation requires the current visible and remote segment")
         for (name, text) in [("iOS", player), ("tvOS", tv)] {
-            check(text.contains("skipTimeline = SegmentResolver.timeline(") &&
+            check(text.contains("SegmentResolver.timeline(chapterCandidates + remote, duration: duration)") &&
                   text.contains("!skipTimeline.holdsAdvance(at: event.seconds)") &&
                   text.contains("skipTimeline.permitsHistory(at:") &&
                   text.contains("!skipTimingPending") &&

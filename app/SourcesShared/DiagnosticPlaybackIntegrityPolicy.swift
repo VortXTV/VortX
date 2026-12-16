@@ -121,14 +121,16 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
     }
 
     mutating func consumeEOF(owner: Token, isLive: Bool, isTrailer: Bool,
-                             knownDurationFallback: Double? = nil) -> Decision {
+                             knownDurationFallback: Double? = nil, protectedUntil: Double = 0) -> Decision {
         guard self.owner == owner, !rejectedEOF else { return .ignore }
         // A same-source reopen can end before its duration notification arrives. Only a caller's
         // exact owned finite source receipt may provide this fallback; a current duration wins.
         let finiteFallback = knownDurationFallback.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        guard !isLive, !isTrailer, let position,
-              let duration = duration ?? finiteFallback else { return .allowCompletion }
-        let tailTolerance = min(30, max(2, duration * 0.01))
+        guard !isLive, !isTrailer, let duration = duration ?? finiteFallback else { return .allowCompletion }
+        // A short source inside the usual tail can still cut off a scene. Allow only the decoder's
+        // final tick margin until that scene ends, including a story with no declared end.
+        guard let position = position ?? (protectedUntil > 0 ? 0 : nil) else { return .allowCompletion }
+        let tailTolerance = position < protectedUntil ? 2 : min(30, max(2, duration * 0.01))
         guard position < duration - tailTolerance else { return .allowCompletion }
         rejectedEOF = true
         return .premature(position: position, duration: duration)
