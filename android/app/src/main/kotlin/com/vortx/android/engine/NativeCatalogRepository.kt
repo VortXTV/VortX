@@ -221,20 +221,50 @@ internal class NativeCatalogRepository(
         val title: String get() = catalog.optString("name", id)
         val key: String get() = com.vortx.android.home.CatalogLayoutKey.of(addon.transportUrl, type, id)
         val extras: List<JSONObject> get() = catalog.optJSONArray("extra").objects()
-        fun accepts(name: String) = extras.any { it.getString("name") == name }
+        fun accepts(name: String) = extras.any { it.getString("name") == name } ||
+            catalog.optJSONArray("extraSupported")?.strings()?.contains(name) == true
         fun request(extra: List<Pair<String, String>> = emptyList()) = VortxResourceRequest(VortxResourceRequest.Resource.CATALOG, type, id, extra)
         fun wire(extra: List<Pair<String, String>> = emptyList()) = JSONObject().put("addon", addon.id).put("request", request(extra).json()).toString()
     }
+    /** Private to one mounted session and one selection. Count all provider entries, including
+     * overlaps and policy-hidden titles. The UI only receives an opaque generation and a Boolean. */
+    private class CatalogCursor(
+        session: VortxNativeSession, spec: CatalogSpec, page: VortxResourceSnapshot, previous: CatalogCursor? = null,
+    ) {
+        val mount = java.lang.ref.WeakReference(session)
+        val generation = java.util.UUID.randomUUID()
+        val offset: Int
+        val more: Boolean
+        private val seen: Set<Pair<String, String>>
+        var loading = false // guarded by the repository monitor
+
+        init {
+            val ids = previous?.seen?.toMutableSet() ?: mutableSetOf()
+            val before = ids.size
+            var count = previous?.offset ?: 0
+            page.groups.forEach { group ->
+                val items = group.items(page.request.resource)
+                count = Math.addExact(count, items.size)
+                items.forEach { ids.add(it.getString("type") to it.getString("id")) }
+            }
+            offset = count
+            more = spec.accepts("skip") && ids.size > before
+            seen = if (more) ids else emptySet()
+        }
+    }
+
     private data class DiscoverPage(val owner: VortxNativeOwner, val spec: CatalogSpec, val extra: List<Pair<String, String>>,
-                                    val items: List<MetaItem>, val count: Int)
+                                    val items: List<MetaItem>, val cursor: CatalogCursor)
     private class Playing(val token: PlaybackSessionToken, val owner: VortxNativeOwner, val context: PlaybackContext) {
         var importedWatch = false
     }
     private var discoverPage: DiscoverPage? = null
+    private var discoverSelection = java.util.UUID.randomUUID()
+    private var homeSelection = java.util.UUID.randomUUID()
     // Scoped to the native owner revision. Registry edits retire this revision even on remove/reinstall.
     private var installationOwner: VortxNativeOwner? = null
     private val installations = mutableMapOf<String, SourceInstallation>()
-    private data class HomePage(val owner: VortxNativeOwner, val spec: CatalogSpec, val catalog: Catalog, val count: Int)
+    private data class HomePage(val owner: VortxNativeOwner, val spec: CatalogSpec, val catalog: Catalog, val cursor: CatalogCursor)
     private val homePages = linkedMapOf<String, HomePage>()
     private val homePageChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     private val detailCache = mutableMapOf<Pair<MediaType, String>, Pair<VortxNativeOwner, MetaDetail>>()
@@ -812,7 +842,9 @@ internal class NativeCatalogRepository(
         }
         return XperienceInstalledCatalogSnapshot.capture(read.owner, addonOwner(read), ordered, rejectedIDs, rejectedConfigurations)
     }
-    private fun canLoad(spec: CatalogSpec, extras: Set<String>) = spec.extras.none { it.optBoolean("isRequired") && it.getString("name") !in extras }
+    private fun canLoad(spec: CatalogSpec, extras: Set<String>) =
+        spec.extras.none { it.optBoolean("isRequired") && it.getString("name") !in extras } &&
+            spec.catalog.optJSONArray("extraRequired")?.strings().orEmpty().all { it in extras }
     private fun parental(read: VortxNativeRead): Boolean = profile(read).getJSONObject("parental").let {
         it.getBoolean("kids") || (!it.isNull("maturityCeiling") && it.has("maturityCeiling"))
     }
@@ -1024,22 +1056,27 @@ internal class NativeCatalogRepository(
     override suspend fun home(): Result<List<Catalog>> = attempt {
         val session = session(); val read = session.read()
         val specs = catalogs(read).filter { canLoad(it, emptySet()) }
+        val selection = synchronized(this) {
+            homePages.clear()
+            java.util.UUID.randomUUID().also { homeSelection = it }
+        }
         val pages = session.load("board", read.owner, specs.map { it.request() to listOf(it.addon) })
         requireAnySettled(pages)
-        val rawCounts = specs.zip(pages).associate { (spec, page) -> spec.key to rawCount(page) }
+        val cursors = specs.zip(pages).associate { (spec, page) -> spec.key to CatalogCursor(session, spec, page) }
         val parsedRows = EngineState.parseCatalogs(board(pages, registry(read), read, "board"), specs.associate { it.key to it.title }).associateBy { it.id }
         val rows = specs.mapNotNull { spec ->
-            val more = spec.accepts("skip") && (rawCounts[spec.key] ?: 0) > 0
+            val cursor = cursors.getValue(spec.key)
             // The presentation decoder omits empty rows; retain this cursor when policy filtered
             // the entire raw page, otherwise an allowed later page becomes unreachable.
-            (parsedRows[spec.key] ?: if (more) Catalog(spec.key, spec.title, emptyList()) else null)?.copy(hasNextPage = more)
+            val row = parsedRows[spec.key] ?: if (cursor.more) Catalog(spec.key, spec.title, emptyList()) else return@mapNotNull null
+            HomePage(read.owner, spec, row.copy(hasNextPage = cursor.more, pageGeneration = cursor.generation), cursor)
         }
         session.publish("board", read.owner, pages) {
             synchronized(this) {
-                homePages.clear()
-                rows.forEach { row -> specs.find { it.key == row.id }?.let { homePages[row.id] = HomePage(read.owner, it, row, rawCounts[row.id] ?: 0) } }
+                check(homeSelection == selection && sessionProvider() === session)
+                rows.forEach { homePages[it.catalog.id] = it }
             }
-            listOf(Catalog("continue", "Continue Watching", cw(session.read()))) + rows
+            listOf(Catalog("continue", "Continue Watching", cw(session.read()))) + rows.map { it.catalog }
         }
     }
     override fun homeUpdates(): Flow<HomeUpdate> = kotlinx.coroutines.flow.channelFlow {
@@ -1067,27 +1104,41 @@ internal class NativeCatalogRepository(
     } }
     override suspend fun loadHomeRowNextPage(catalog: Catalog) = attempt {
         val session = session(); val read = session.read()
-        val previous = synchronized(this) { requireNotNull(homePages[catalog.id]) }
-        check(previous.owner == read.owner && previous.spec.accepts("skip")) { "Native catalog changed" }
-        if (!previous.catalog.hasNextPage) return@attempt Unit
-        val page = session.load("board:${catalog.id}", read.owner,
-            listOf(previous.spec.request(listOf("skip" to previous.count.toString())) to listOf(previous.spec.addon))).single()
-        requireSettled(page)
-        val next = EngineState.parseCatalogs(board(listOf(page), listOf(previous.spec.addon), read, "board:${catalog.id}")).flatMap { it.items }
-        session.publish("board:${catalog.id}", read.owner, listOf(page)) {
-            synchronized(this) {
-                check(homePages[catalog.id] === previous) { "Native catalog reload superseded page" }
-                homePages[catalog.id] = previous.copy(catalog = previous.catalog.copy(
-                    items = (previous.catalog.items + next).distinctBy { it.type to it.id }, hasNextPage = rawCount(page) > 0), count = previous.count + rawCount(page))
+        val previous = synchronized(this) {
+            val entry = homePages[catalog.id] ?: return@attempt Unit
+            check(entry.owner == read.owner && entry.cursor.mount.get() === session) { "Native catalog changed" }
+            if (!entry.cursor.more || entry.cursor.loading || entry.cursor.generation != catalog.pageGeneration) return@attempt Unit
+            entry.cursor.loading = true
+            entry
+        }
+        val slot = "board:${catalog.id}"
+        try {
+            val page = session.load(slot, read.owner,
+                listOf(previous.spec.request(listOf("skip" to previous.cursor.offset.toString())) to listOf(previous.spec.addon))).single()
+            requireSettled(page)
+            val next = EngineState.parseCatalogs(board(listOf(page), listOf(previous.spec.addon), read, slot)).flatMap { it.items }
+            val cursor = CatalogCursor(session, previous.spec, page, previous.cursor)
+            val updated = previous.catalog.copy(items = (previous.catalog.items + next).distinctBy { it.type to it.id },
+                hasNextPage = cursor.more, pageGeneration = cursor.generation)
+            session.publish(slot, read.owner, listOf(page)) {
+                synchronized(this) {
+                    check(sessionProvider() === session && homePages[catalog.id] === previous) { "Native catalog reload superseded page" }
+                    homePages[catalog.id] = previous.copy(catalog = updated, cursor = cursor)
+                }
+                homePageChanges.tryEmit(Unit)
             }
-            homePageChanges.tryEmit(Unit)
-        }; Unit
+            Unit
+        } finally { synchronized(this) { previous.cursor.loading = false } }
     }
     override suspend fun loadMoreHomeRows() = attempt { session(); Unit } // all available catalogs already loaded
     override suspend fun ensureLiveCatalogsLoaded() = home().map { true }
 
     override suspend fun discover(requestJson: String?): Result<DiscoverResult> = attempt {
         val session = session(); val read = session.read(); val specs = catalogs(read)
+        val selection = synchronized(this) {
+            discoverPage = null
+            java.util.UUID.randomUUID().also { discoverSelection = it }
+        }
         if (specs.isEmpty()) {
             val empty = session.load("discover", read.owner, emptyList())
             return@attempt session.publish("discover", read.owner, empty) { DiscoverResult() }
@@ -1103,34 +1154,56 @@ internal class NativeCatalogRepository(
         val page = session.load("discover", read.owner, listOf(spec.request(extras) to listOf(spec.addon))).single()
         requireSettled(page)
         val items = EngineState.parseCatalogs(board(listOf(page), listOf(spec.addon), read, "discover")).flatMap { it.items }
+        val cursor = CatalogCursor(session, spec, page)
         session.publish("discover", read.owner, listOf(page)) {
-            synchronized(this) { discoverPage = DiscoverPage(read.owner, spec, extras, items, rawCount(page)) }
-            DiscoverResult(items, discoverFilters(specs, spec, extras, rawCount(page) > 0))
+            synchronized(this) {
+                check(sessionProvider() === session && discoverSelection == selection)
+                discoverPage = DiscoverPage(read.owner, spec, extras, items, cursor)
+            }
+            DiscoverResult(items, discoverFilters(specs, spec, extras, cursor))
         }
     }
-    override suspend fun discoverNextPage(): Result<DiscoverResult> = attempt {
-        val session = session(); val read = session.read()
-        val previous = synchronized(this) { requireNotNull(discoverPage) }
-        check(previous.owner == read.owner) { "Native owner changed" }
-        check(previous.spec.accepts("skip")) { "Catalog does not support pagination" }
-        val request = previous.spec.request(previous.extra + ("skip" to previous.count.toString()))
-        val page = session.load("discover", read.owner, listOf(request to listOf(previous.spec.addon))).single()
-        requireSettled(page)
-        val next = EngineState.parseCatalogs(board(listOf(page), listOf(previous.spec.addon), read, "discover")).flatMap { it.items }
-        val items = (previous.items + next).distinctBy { it.type to it.id }
-        session.publish("discover", read.owner, listOf(page)) {
-            synchronized(this) { check(discoverPage === previous); discoverPage = previous.copy(items = items, count = previous.count + rawCount(page)) }
-            DiscoverResult(items, discoverFilters(catalogs(read), previous.spec, previous.extra, rawCount(page) > 0))
+
+    override suspend fun discoverNextPage() = continueDiscover(null)
+    override suspend fun discoverNextPage(pageGeneration: java.util.UUID) = continueDiscover(pageGeneration)
+
+    private suspend fun continueDiscover(expected: java.util.UUID?): Result<DiscoverResult> = attempt {
+        val session = session()
+        val read = session.read()
+        val previous = synchronized(this) {
+            val entry = requireNotNull(discoverPage)
+            check(entry.owner == read.owner && entry.cursor.mount.get() === session) { "Native owner changed" }
+            check(expected == null || entry.cursor.generation == expected) { "Catalog selection changed" }
+            check(!entry.cursor.loading) { "Catalog page already loading" }
+            entry.cursor.loading = entry.cursor.more
+            entry
         }
+        if (!previous.cursor.more) return@attempt DiscoverResult(previous.items,
+            discoverFilters(catalogs(read), previous.spec, previous.extra, previous.cursor))
+        try {
+            val request = previous.spec.request(previous.extra + ("skip" to previous.cursor.offset.toString()))
+            val page = session.load("discover", read.owner, listOf(request to listOf(previous.spec.addon))).single()
+            requireSettled(page)
+            val next = EngineState.parseCatalogs(board(listOf(page), listOf(previous.spec.addon), read, "discover")).flatMap { it.items }
+            val items = (previous.items + next).distinctBy { it.type to it.id }
+            val cursor = CatalogCursor(session, previous.spec, page, previous.cursor)
+            session.publish("discover", read.owner, listOf(page)) {
+                synchronized(this) {
+                    check(sessionProvider() === session && discoverPage === previous)
+                    discoverPage = previous.copy(items = items, cursor = cursor)
+                }
+                DiscoverResult(items, discoverFilters(catalogs(read), previous.spec, previous.extra, cursor))
+            }
+        } finally { synchronized(this) { previous.cursor.loading = false } }
     }
-    private fun discoverFilters(specs: List<CatalogSpec>, selected: CatalogSpec, extra: List<Pair<String, String>>, more: Boolean): DiscoverFilters {
+    private fun discoverFilters(specs: List<CatalogSpec>, selected: CatalogSpec, extra: List<Pair<String, String>>, cursor: CatalogCursor): DiscoverFilters {
         val visible = specs.filter { canLoad(it, emptySet()) || it === selected }
         val genres = selected.extras.find { it.getString("name") == "genre" }?.optJSONArray("options")?.strings().orEmpty()
         return DiscoverFilters(
             types = visible.distinctBy { it.type }.map { DiscoverTypeOption(it.type, it.type == selected.type, it.wire()) },
             catalogs = visible.filter { it.type == selected.type }.map { DiscoverCatalogOption(it.title, it.key == selected.key, it.wire()) },
             genres = genres.map { genre -> DiscoverGenreOption(genre, extra.contains("genre" to genre), selected.wire(listOf("genre" to genre))) },
-            hasNextPage = selected.accepts("skip") && more)
+            hasNextPage = cursor.more, pageGeneration = cursor.generation)
     }
     override suspend fun search(query: String): Result<List<MetaItem>> = attempt {
         var result = emptyList<MetaItem>()

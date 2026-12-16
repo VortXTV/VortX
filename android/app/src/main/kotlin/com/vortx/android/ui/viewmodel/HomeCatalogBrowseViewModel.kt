@@ -35,6 +35,7 @@ class HomeCatalogBrowseViewModel(
                     current = catalog
                     _state.value = UiState.Success(catalog)
                 } else if (update.authoritative) {
+                    current = null
                     _state.value = UiState.Error("${target.title} is no longer available.")
                 }
             }

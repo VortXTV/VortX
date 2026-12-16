@@ -62,7 +62,7 @@ internal object EngineState {
         for (catalogIdx in 0 until catalogs.length()) {
             val pages = catalogs.optJSONArray(catalogIdx) ?: continue
             val items = mutableListOf<MetaItem>()
-            val seenIds = mutableSetOf<String>()
+            val seenIds = mutableSetOf<Pair<MediaType, String>>()
             var title: String? = null
             var rowId: String? = null
             // The catalog's declared content type (`request.path.type`), mirroring Apple `CoreBoardRow.type`.
@@ -84,7 +84,7 @@ internal object EngineState {
                 val content = page.readyArray("content") ?: continue
                 for (metaIdx in 0 until content.length()) {
                     val item = content.optJSONObject(metaIdx)?.let { parseMetaPreview(it) } ?: continue
-                    if (seenIds.add(item.id)) items += item
+                    if (seenIds.add(item.type to item.id)) items += item
                 }
             }
             if (items.isNotEmpty()) {
@@ -104,8 +104,7 @@ internal object EngineState {
 
     /**
      * Flatten one search snapshot in engine order and report whether any requested page is unsettled.
-     * Search uses a raw parser because [parseCatalogs] intentionally omits loading-only rows and
-     * de-duplicates each Home row by bare id. Search identity is `(type, id)`, first answer wins.
+     * Search includes loading-only rows and de-duplicates typed titles across providers.
      */
     fun parseSearchUpdate(json: String, requestedEnd: Int): Pair<List<MetaItem>, Boolean> {
         val root = json.toJsonObjectOrNull() ?: return emptyList<MetaItem>() to false

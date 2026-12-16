@@ -129,6 +129,7 @@ fun DiscoverScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val loadingMore by viewModel.loadingMore.collectAsStateWithLifecycle()
+    val pageFailed by viewModel.pageFailed.collectAsStateWithLifecycle()
     val advancedFilters by viewModel.advancedFilters.collectAsStateWithLifecycle()
     val filters = (state as? UiState.Success<DiscoverResult>)?.data?.filters
     var showAdvancedFilters by remember { mutableStateOf(false) }
@@ -220,7 +221,7 @@ fun DiscoverScreen(
                             onRetryProviders = { hubScope.launch { collectionsHub.load() } }) }
                     } else null,
                     footer = if (s.data.filters.hasNextPage) {
-                        { LoadMoreFooter(loading = loadingMore, onClick = viewModel::loadMore) }
+                        { LoadMoreFooter(loading = loadingMore, failed = pageFailed, onClick = viewModel::loadMore) }
                     } else {
                         null
                     },
@@ -897,7 +898,7 @@ internal fun PosterGrid(
     /** Search keeps wide artwork, facts and synopsis together instead of reusing a catalog tile. */
     cinemaSearch: Boolean = false,
 ) {
-    if (items.isEmpty() && header == null) {
+    if (items.isEmpty() && header == null && footer == null) {
         EmptyState(emptyHint, modifier)
         return
     }
@@ -991,7 +992,7 @@ private fun RemoveBadge(onClick: () -> Unit, modifier: Modifier = Modifier) {
 /// The "Load more" control at the bottom of a Discover grid with another page available
 /// (DESIGN-SYSTEM.md §4 "Discover / Search": "'Load more' (per-catalog skip)").
 @Composable
-private fun LoadMoreFooter(loading: Boolean, onClick: () -> Unit) {
+private fun LoadMoreFooter(loading: Boolean, failed: Boolean, onClick: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = VortXTheme.spacing.md),
         horizontalArrangement = Arrangement.Center,
@@ -999,7 +1000,7 @@ private fun LoadMoreFooter(loading: Boolean, onClick: () -> Unit) {
         if (loading) {
             CircularProgressIndicator(color = VortXTheme.colors.accent, modifier = Modifier.size(28.dp))
         } else {
-            Chip(label = "Load more", selected = false, onClick = onClick)
+            Chip(label = stringResource(if (failed) R.string.action_retry else R.string.discover_load_more), selected = false, onClick = onClick)
         }
     }
 }

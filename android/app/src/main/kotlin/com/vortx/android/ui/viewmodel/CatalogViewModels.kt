@@ -1061,6 +1061,7 @@ internal class DiscoverPaginationState {
     }
 
     fun surface(result: DiscoverResult): DiscoverResult {
+        if (result.filters.pageGeneration != null) return result
         val hasNextPage = result.filters.hasNextPage || (!exhausted && result.items.isNotEmpty())
         return result.copy(filters = result.filters.copy(hasNextPage = hasNextPage))
     }
@@ -1086,6 +1087,11 @@ class DiscoverViewModel(
 
     private val _loadingMore = MutableStateFlow(false)
     val loadingMore: StateFlow<Boolean> = _loadingMore.asStateFlow()
+    private val _pageFailed = MutableStateFlow(false)
+    val pageFailed = _pageFailed.asStateFlow()
+    private var automaticPages = 0
+    private data class GridReturn(val type: MediaType, val id: String, val filters: AdvancedDiscoverFilters)
+    private var gridReturn: GridReturn? = null
 
     val advancedFilters: StateFlow<AdvancedDiscoverFilters> = catalogPreferences.filters
 
@@ -1109,7 +1115,11 @@ class DiscoverViewModel(
             repo.ctxUpdates().collect { reconcileSelection() }
         }
         viewModelScope.launch {
-            advancedFilters.drop(1).collectLatest { maybeAutoFillFilteredGrid() }
+            advancedFilters.drop(1).collectLatest {
+                automaticPages = 0
+                gridReturn = null
+                maybeAutoFillFilteredGrid()
+            }
         }
     }
 
@@ -1169,7 +1179,19 @@ class DiscoverViewModel(
         selectJob?.autoFillOnSuccess(token)
     }
 
-    fun retry() = select(null)
+    fun retry() = select(currentRequestJson)
+
+    internal fun rememberGridReturn(item: MetaItem) {
+        if (selectJob?.isActive != true) gridReturn = GridReturn(item.type, item.id, advancedFilters.value)
+    }
+
+    internal fun takeGridReturn(): MetaItem? {
+        val target = gridReturn ?: return null
+        gridReturn = null
+        if (target.filters != advancedFilters.value) return null
+        val result = (_state.value as? UiState.Success)?.data ?: return null
+        return filteredItems(result).firstOrNull { it.type == target.type && it.id == target.id }
+    }
 
     fun setAdvancedFilters(filters: AdvancedDiscoverFilters) = catalogPreferences.setFilters(filters)
 
@@ -1191,34 +1213,31 @@ class DiscoverViewModel(
     /// "Load more" (DESIGN-SYSTEM.md §4 "Discover / Search": "'Load more' (per-catalog skip)"). The
     /// engine APPENDS the next page to the already-loaded catalog, so the returned items already
     /// contain everything loaded so far -- no manual merge needed here.
-    ///
-    /// GROUP 2a (device-verified crash): root-caused to a duplicate poster id across a page boundary
-    /// hitting `LazyVerticalGrid`'s `key = { it.id }` in [com.vortx.android.ui.screens.PosterGrid] --
-    /// fixed at the source in [com.vortx.android.engine.EngineState.parseCatalogWithFilters] (dedupe
-    /// while flattening pages) plus a defense-in-depth dedupe in the grid itself. A caught and
-    /// logged failure here is additional hardening so a genuinely NEW crash mode surfaces as a caught,
-    /// logged error (visible via `adb logcat -s StremioXDiscover`) instead of taking the app down again,
-    /// and captures the next device round's logcat if this was not the only failure mode.
     fun loadMore() {
+        automaticPages = 0
+        requestPage()
+    }
+
+    private fun requestPage() {
         val current = (_state.value as? UiState.Success)?.data ?: return
         if (!current.filters.hasNextPage || _loadingMore.value || selectJob?.isActive == true) return
         val token = pagination.begin(current.items.size)
         _loadingMore.value = true
+        _pageFailed.value = false
         pageJob = viewModelScope.launch {
             var shouldAutoFill = false
             try {
-                repo.discoverNextPage()
-                    .onSuccess { result ->
-                        pagination.settle(token, result)?.let {
-                            _state.value = UiState.Success(it)
-                            shouldAutoFill = true
-                        }
+                val page = current.filters.pageGeneration?.let { repo.discoverNextPage(it) } ?: repo.discoverNextPage()
+                page.onSuccess { result ->
+                    pagination.settle(token, result)?.let {
+                        _state.value = UiState.Success(it)
+                        shouldAutoFill = true
                     }
-                    .onFailure { Log.e(TAG, "loadMore: discoverNextPage failed", it) }
+                }.onFailure { if (pagination.isCurrent(token)) _pageFailed.value = true }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                Log.e(TAG, "loadMore: discoverNextPage threw", error)
+                if (pagination.isCurrent(token)) _pageFailed.value = true
             } finally {
                 if (pagination.isCurrent(token)) _loadingMore.value = false
             }
@@ -1230,8 +1249,10 @@ class DiscoverViewModel(
     private fun maybeAutoFillFilteredGrid() {
         val current = (_state.value as? UiState.Success)?.data ?: return
         val filters = advancedFilters.value
-        if (!filters.isActive || filteredItems(current).size >= filterFillFloor) return
-        loadMore()
+        if (!filters.isActive || filteredItems(current).size >= filterFillFloor ||
+            !current.filters.hasNextPage || _pageFailed.value || _loadingMore.value || automaticPages >= MAX_AUTOMATIC_PAGES) return
+        automaticPages++
+        requestPage()
     }
 
     private fun beginSelection(showLoading: Boolean): Long {
@@ -1254,13 +1275,16 @@ class DiscoverViewModel(
 
     private fun resetPagination() {
         pagination.reset()
+        gridReturn = null
+        automaticPages = 0
+        _pageFailed.value = false
         pageJob?.cancel()
         pageJob = null
         _loadingMore.value = false
     }
 
     private companion object {
-        const val TAG = "StremioXDiscover"
+        const val MAX_AUTOMATIC_PAGES = 4
         const val FILTER_FILL_FLOOR = 18
     }
 }

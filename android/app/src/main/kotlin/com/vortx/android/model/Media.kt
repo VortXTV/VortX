@@ -232,6 +232,8 @@ data class Catalog(
     val pageLoading: Boolean = false,
     val type: String? = null,
     val statusMessage: String? = null,
+    /** Opaque continuation identity. Copies of an older row cannot advance its replacement. */
+    val pageGeneration: java.util.UUID? = null,
 )
 
 /// One episode of a series, mirroring the engine's `CoreVideo`. [season]/[episode] drive the season

@@ -96,6 +96,7 @@ class VortxNativeSessionTest {
         var emptyStreams = false
         var failedStreams = false
         var failedCatalog = ""
+        var catalogPage: ((String?) -> JSONArray)? = null
         val catalogSkips = java.util.Collections.synchronizedList(mutableListOf<String>())
         override fun makeCancellation() = object : VortxResourceCancellation { override fun cancel() {}; override fun close() {} }
         override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
@@ -103,7 +104,12 @@ class VortxNativeSessionTest {
             if (request.getString("id") == "slow" || request.getJSONArray("extra").toString().contains("slow")) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
             val skip = request.getJSONArray("extra").let { extras -> (0 until extras.length()).map { extras.getJSONArray(it) }.find { it.getString(0) == "skip" }?.getString(1) }
             if (skip != null) catalogSkips += skip
-            val content = if (skip != null && request.getString("resource") == "catalog") JSONObject().put("metas", JSONArray()) else fixture.getJSONObject(request.getString("resource"))
+            val content = when {
+                request.getString("resource") != "catalog" -> fixture.getJSONObject(request.getString("resource"))
+                catalogPage != null -> JSONObject().put("metas", catalogPage!!.invoke(skip))
+                skip != null -> JSONObject().put("metas", JSONArray())
+                else -> fixture.getJSONObject("catalog")
+            }
             val addons = input.getJSONArray("addons")
             return JSONObject().put("kind", "resource_result").put("requestId", input.getString("requestId")).put("generation", input.getLong("generation"))
                 .put("request", request).put("cancelled", false).put("groups", JSONArray((0 until if (emptyStreams && request.getString("resource") == "stream") 0 else addons.length()).map {
@@ -438,7 +444,7 @@ class VortxNativeSessionTest {
         assertEquals("https://addon.example/config%2Fsecret%3Fvalue/manifest.json", repo.normalizedAddonUrl("https://ADDON.example/config%2Fsecret%3Fvalue/"))
         assertNull(repo.normalizedAddonUrl("https://addon.example/manifest.json?token=never-forward"))
     }
-    @Test fun `repository reads native resource fixtures and durable library without legacy engine`() = runBlocking {
+    private fun catalogFixture(transport: Transport, hidden: Set<String> = emptySet()): VortxNativeSession {
         val runtime = Runtime(); val store = Store(); open(runtime, store).close()
         val state = JSONObject(store.value!!)
         val addon = JSONObject().put("transportUrl", "https://fixture.invalid/manifest.json").put("flags", JSONObject()).put("manifest", JSONObject()
@@ -450,11 +456,141 @@ class VortxNativeSessionTest {
             .put("addedAt", 1).put("removedAt", 0).put("valueAt", 1).put("value", addon))).put("order", JSONObject().put("ids", JSONArray())))
         // Hydration does not alter an existing sync carrier in this focused fake.
         val bindings = object : VortxRuntimeBindings by runtime {
+            override fun resolve(handle: Long, request: String): String {
+                val query = JSONObject(request)
+                if (query.getString("kind") != "catalog") return runtime.resolve(handle, request)
+                val rows = query.getJSONArray("metas")
+                return query.put("metas", JSONArray((0 until rows.length()).map(rows::getJSONObject)
+                    .filterNot { it.getString("id") in hidden })).toString()
+            }
             override fun dispatch(handle: Long, action: String): String = if (JSONObject(action).getString("type") == "bind_sync_scope") "{\"ok\":true}" else runtime.dispatch(handle, action)
         }
+        if (hidden.isNotEmpty()) state.getJSONObject("roster").getJSONObject("profiles")
+            .getJSONObject("owner").getJSONObject("parental").put("kids", true)
         store.value = state.toString()
+        return VortxNativeSession.open(scope, "Owner", bindings, store, transport)
+    }
+
+    private fun catalogTitles(vararg ids: String) = JSONArray(ids.map { id ->
+        JSONObject().put("type", if (id.startsWith("movie:")) "movie" else "series")
+            .put("id", id.substringAfter(':')).put("name", id)
+    })
+
+    @Test fun `catalog pages count raw overlaps but stop at a reordered repeat and keep types separate`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { skip -> when (skip) {
+                null -> catalogTitles("a", "b")
+                "2" -> catalogTitles("b", "c", "movie:a")
+                "5" -> catalogTitles("c", "b")
+                else -> error("Requested past end")
+            } }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            repo.discover().getOrThrow()
+            val more = repo.discoverNextPage().getOrThrow()
+            assertEquals(listOf("a", "b", "c", "movie:a"), more.items.map { it.name })
+            assertTrue(more.filters.hasNextPage)
+            val last = repo.discoverNextPage().getOrThrow()
+            assertEquals(more.items, last.items)
+            assertFalse(last.filters.hasNextPage)
+            assertEquals(last.items, repo.discoverNextPage().getOrThrow().items)
+            assertEquals(listOf("2", "5"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `catalog page failure retries the same raw offset and a hidden page is progress`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { skip -> when (skip) {
+                null -> catalogTitles("first")
+                "1" -> catalogTitles("hidden", "hidden2")
+                "3" -> catalogTitles("last")
+                else -> catalogTitles("hidden2")
+            } }
+        }
+        catalogFixture(transport, setOf("hidden", "hidden2")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val first = repo.discover().getOrThrow()
+            transport.failedCatalog = "popular"
+            assertTrue(repo.discoverNextPage().isFailure)
+            transport.failedCatalog = ""
+            val filtered = repo.discoverNextPage().getOrThrow()
+            assertEquals(first.items, filtered.items)
+            assertTrue(filtered.filters.hasNextPage)
+            assertEquals(listOf("first", "last"), repo.discoverNextPage().getOrThrow().items.map { it.id })
+            assertFalse(repo.discoverNextPage().getOrThrow().filters.hasNextPage)
+            assertEquals(listOf("1", "1", "3", "4"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `catalog home stale and duplicate end events never advance a replacement row`() = runBlocking {
+        val transport = Transport().apply {
+            failedCatalog = "broken"
+            catalogPage = { skip ->
+                if (skip != null) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+                catalogTitles("a", "b", "a")
+            }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val old = repo.home().getOrThrow().last()
+            val current = repo.home().getOrThrow().last()
+            assertEquals(listOf("a", "b"), current.items.map { it.id })
+            val held = async(Dispatchers.Default) { repo.loadHomeRowNextPage(current) }
+            try {
+                assertTrue(transport.entered.await(5, TimeUnit.SECONDS))
+                withTimeout(2000) { repo.loadHomeRowNextPage(current) }
+            } finally { transport.release.countDown() }
+            held.await().getOrThrow()
+            repo.loadHomeRowNextPage(current)
+            assertEquals(listOf("3"), transport.catalogSkips)
+            repo.home().getOrThrow()
+            repo.loadHomeRowNextPage(old)
+            assertEquals(listOf("3"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `catalog selection and session changes retire pending continuations`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { skip ->
+                if (skip != null) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+                catalogTitles("a", "movie:a")
+            }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val first = repo.discover().getOrThrow()
+            assertEquals(2, first.items.size)
+            val pending = async(Dispatchers.Default) { runCatching { repo.discoverNextPage().getOrThrow() } }
+            try {
+                assertTrue(transport.entered.await(5, TimeUnit.SECONDS))
+                session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), session.read().owner)
+            } finally { transport.release.countDown() }
+            assertTrue(pending.await().isFailure)
+            assertTrue(repo.discoverNextPage().isFailure)
+            assertEquals(listOf("2"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `a new selection and a reopened session reject the original page generation`() = runBlocking {
+        val transport = Transport()
+        catalogFixture(transport).use { first ->
+            catalogFixture(transport).use { second ->
+                var active = first
+                val repo = NativeCatalogRepository { active }
+                val original = repo.discover().getOrThrow()
+                val replacement = repo.discover().getOrThrow()
+                assertTrue(repo.discoverNextPage(requireNotNull(original.filters.pageGeneration)).isFailure)
+                active = second
+                assertTrue(repo.discoverNextPage(requireNotNull(replacement.filters.pageGeneration)).isFailure)
+                assertTrue(transport.catalogSkips.isEmpty())
+            }
+        }
+    }
+
+    @Test fun `repository reads native resource fixtures and durable library without legacy engine`() = runBlocking {
         val transport = Transport().also { it.failedCatalog = "broken" }
-        VortxNativeSession.open(scope, "Owner", bindings, store, transport).use { session ->
+        catalogFixture(transport).use { session ->
             val repo = NativeCatalogRepository { session }
             val stats = WatchStatsModel(repo)
             stats.load(); assertNull(stats.state.value.error)

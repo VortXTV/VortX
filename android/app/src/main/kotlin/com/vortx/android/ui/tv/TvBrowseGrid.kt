@@ -41,7 +41,7 @@ internal fun TvBrowseGrid(
 ) {
     // An empty grid with NO header is a calm hint; with a header (e.g. the Collections hub) the header still
     // renders so the surface is never a dead black panel while the catalog is empty.
-    if (items.isEmpty() && header == null) {
+    if (items.isEmpty() && header == null && footer == null) {
         TvEmpty(emptyHint, modifier)
         return
     }

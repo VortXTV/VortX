@@ -242,6 +242,7 @@ interface CatalogRepository {
 
     /// Load the next page of the CURRENTLY selected Discover catalog (infinite scroll / "Load more").
     suspend fun discoverNextPage(): Result<DiscoverResult>
+    suspend fun discoverNextPage(pageGeneration: java.util.UUID): Result<DiscoverResult> = discoverNextPage()
 
     /// The user's saved Library (bookmarked titles) plus the type/sort pivot chips. [requestJson]
     /// is null for the default (all types, last-watched), or a verbatim echo of a [LibraryFilters]
