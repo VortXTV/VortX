@@ -118,11 +118,13 @@ struct AddonPairingHardeningTests {
     @MainActor
     private static func pairingSessionStaysWithTheOriginalViewer() {
         typealias Client = AddonPairingClient
-        let profile = UUID(), stay = UUID(), account = UUID(), installation = UUID()
+        let profile = UUID(), stay = UUID(), account = UUID(), installation = UUID(), permission = UUID()
         func owner(_ id: UUID, _ generation: UUID, _ accountGeneration: UUID, _ session: UUID,
-                   _ credential: UInt64 = 1, _ publication: UInt64 = 1) -> AddonPairingReducer.Viewer {
+                   _ credential: UInt64 = 1, _ publication: UInt64 = 1,
+                   _ permissionEpoch: UUID = permission) -> AddonPairingReducer.Viewer {
             .init(profileID: id, profileGeneration: generation, accountGeneration: accountGeneration,
-                  installation: session, credentialGeneration: credential, publicationEpoch: publication)
+                  installation: session, credentialGeneration: credential, publicationEpoch: publication,
+                  permissionEpoch: permissionEpoch)
         }
         let original = owner(profile, stay, account, installation)
         let token = "abcdefghijklmnopqrstuvwx"
@@ -149,7 +151,8 @@ struct AddonPairingHardeningTests {
 
         let changes = [owner(UUID(), stay, account, installation), owner(profile, UUID(), account, installation),
                        owner(profile, stay, UUID(), installation), owner(profile, stay, account, UUID()),
-                       owner(profile, stay, account, installation, 2), owner(profile, stay, account, installation, 1, 2)]
+                       owner(profile, stay, account, installation, 2), owner(profile, stay, account, installation, 1, 2),
+                       owner(profile, stay, account, installation, 1, 1, UUID())]
         for (index, changed) in changes.enumerated() {
             let first = Client.begin(for: original)
             Client.persist(valid, for: first)

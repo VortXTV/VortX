@@ -92,8 +92,8 @@ enum AddonPairingReducer {
         let installation: UUID
         let credentialGeneration: UInt64
         let publicationEpoch: UInt64
+        let permissionEpoch: UUID
     }
-
 
     // MARK: State
 

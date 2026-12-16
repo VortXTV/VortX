@@ -2454,6 +2454,33 @@ final class CoreBridge: ObservableObject {
         let alreadyInstalled: Bool
     }
 
+    @MainActor private var addonPairingEpoch = UUID()
+    @MainActor private var pairingObservers = Set<AnyCancellable>()
+
+    /// Retain the permission boundary while the sheet is shut. The picker can return to the
+    /// same profile, and a roster publication can temporarily remove installation rights.
+    @MainActor private func observeAddonPairingPermissions() {
+        guard pairingObservers.isEmpty else { return }
+        let profiles = ProfileStore.shared
+        let retire = { [weak self] in
+            guard let self else { return }
+            self.addonPairingEpoch = UUID()
+            self.manifestPreviewCache.removeAll()
+            AddonPairingClient.retireViewer()
+        }
+        profiles.$activeID.removeDuplicates().dropFirst().sink { _ in retire() }.store(in: &pairingObservers)
+        profiles.$pickedThisLaunch.dropFirst().sink { picked in
+            if !picked { retire() }
+        }.store(in: &pairingObservers)
+        // Published sends the incoming roster while the previous viewer is still available.
+        profiles.$profiles.dropFirst().sink { [weak profiles] roster in
+            guard let profiles, let current = profiles.active,
+                  let next = roster.first(where: { $0.id == current.id }), !next.isKids,
+                  current.isOwner == next.isOwner, current.usesOwnAccount == next.usesOwnAccount,
+                  profiles.pickedThisLaunch || roster.count == 1 else { retire(); return }
+        }.store(in: &pairingObservers)
+    }
+
     /// A replacement sheet can supersede a pending fallback without changing viewer or account.
     @MainActor
     private func addonPairingIsCurrent() -> Bool {
@@ -2463,13 +2490,15 @@ final class CoreBridge: ObservableObject {
 
     @MainActor
     func captureAddonPairingViewer() -> AddonPairingReducer.Viewer? {
+        observeAddonPairingPermissions()
         let publication = capturePublicationToken()
         guard let target = captureNativeAddonEditTarget(requirePublishedOrder: false),
               nativeNavigationTargetIsCurrent(target.viewer), addonMutationStillAllowed(publication) else { return nil }
         let viewer = target.viewer.owner
         return .init(profileID: viewer.owner.profileID, profileGeneration: viewer.binding.profileGeneration,
                      accountGeneration: viewer.binding.accountGeneration, installation: viewer.owner.sessionGeneration,
-                     credentialGeneration: viewer.owner.credential.generation, publicationEpoch: publication.epoch)
+                     credentialGeneration: viewer.owner.credential.generation, publicationEpoch: publication.epoch,
+                     permissionEpoch: addonPairingEpoch)
     }
 
     /// Typed preview used by the durable QR reducer. It caches a guarded, final-redirect identity for the
