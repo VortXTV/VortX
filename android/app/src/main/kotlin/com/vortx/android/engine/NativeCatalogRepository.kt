@@ -1295,7 +1295,8 @@ internal class NativeCatalogRepository(
         fun snapshot(loading: Boolean) = SearchPageSnapshot(items, loading, sources.values.map { it.action })
         if (text.length >= 2) emit(snapshot(true))
         // An empty query starts an empty batch too, revoking the preceding native consumer slot.
-        session.loadIncrementally("search", read.owner, specs.map { it.request(queryExtra) to listOf(it.addon) }) { pages, pending, ticket ->
+        session.loadIncrementally("search", read.owner, specs.map { it.request(queryExtra) to listOf(it.addon) },
+            publishUnavailable = requests != null) { pages, pending, ticket ->
             if (!pending && requests == null) requireAnySettled(pages)
             items = session.publish("search", read.owner, pages, ticket) {
                 check(sessionProvider() === session) { "Search session changed" }
@@ -1330,7 +1331,11 @@ internal class NativeCatalogRepository(
             check(current()) { "Search changed" }
             try {
                 val page = session.load(slot, read.owner, listOf(spec.request(extras) to listOf(spec.addon))).single()
-                requireSettled(page)
+                // This request always targets one provider. A missing receipt is not a ready
+                // provider returning zero matches.
+                check(page.groups.singleOrNull()?.let { it.addonId == spec.addon.id && it.status == "ready" } == true) {
+                    "Search source unavailable"
+                }
                 session.publish(slot, read.owner, listOf(page)) {
                     check(current()) { "Search changed" }
                     val next = EngineState.parseCatalogs(board(listOf(page), listOf(spec.addon), read, slot)).flatMap { it.items }

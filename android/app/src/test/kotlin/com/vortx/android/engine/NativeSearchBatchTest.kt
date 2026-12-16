@@ -88,6 +88,17 @@ class NativeSearchBatchTest {
         assertFalse(result.exceptionOrNull() is kotlinx.coroutines.TimeoutCancellationException)
     }
 
+    @Test fun `retryable batch still fails on loader cancellation and missing native runtime`() = runBlocking {
+        for (cause in listOf(CancellationException("Cancelled"), UnsatisfiedLinkError("Native runtime unavailable"))) {
+            val result = runCatching {
+                collectNativeResourceBatch<Int>(1, publishUnavailable = true, load = { throw cause }) { _, _ ->
+                    fail("A cancelled request or missing runtime cannot become a provider retry")
+                }
+            }
+            assertTrue(result.exceptionOrNull()?.let { cause.javaClass.isInstance(it) } == true)
+        }
+    }
+
     @Test fun `session query clear closes every bridge and fences a late completion`() = runBlocking {
         val transport = BlockingTransport(2)
         open(transport).use { session ->

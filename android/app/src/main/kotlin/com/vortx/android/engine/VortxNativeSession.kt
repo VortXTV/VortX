@@ -2047,11 +2047,12 @@ internal class VortxNativeSession private constructor(
     /** One batch lease, independent bridges, and serialized receipts for incremental search. */
     suspend fun loadIncrementally(name: String, owner: VortxNativeOwner,
                                   requests: List<Pair<VortxResourceRequest, List<VortxResourceAddon>>>,
+                                  publishUnavailable: Boolean = false,
                                   onUpdate: suspend (List<VortxResourceSnapshot>, Boolean, UUID) -> Unit) {
         val slot = begin(name, owner)
         var completed = false
         try {
-            collectNativeResourceBatch(requests.size, load = { index ->
+            collectNativeResourceBatch(requests.size, publishUnavailable = publishUnavailable, load = { index ->
                 val bridge = bridge(name, slot)
                 val (request, addons) = requests[index]
                 try {

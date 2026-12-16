@@ -103,6 +103,7 @@ class VortxNativeSessionTest {
         var emptyStreams = false
         var failedStreams = false
         var failedCatalog = ""
+        var emptyCatalogGroups = false
         val catalogVisits = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String?>>())
         val catalogQueries = java.util.Collections.synchronizedList(mutableListOf<String>())
         var catalogPage: ((String?) -> JSONArray)? = null
@@ -128,8 +129,10 @@ class VortxNativeSessionTest {
                 else -> fixture.getJSONObject("catalog")
             }
             val addons = input.getJSONArray("addons")
+            val noGroups = (emptyStreams && request.getString("resource") == "stream") ||
+                (emptyCatalogGroups && request.getString("resource") == "catalog")
             return JSONObject().put("kind", "resource_result").put("requestId", input.getString("requestId")).put("generation", input.getLong("generation"))
-                .put("request", request).put("cancelled", false).put("groups", JSONArray((0 until if (emptyStreams && request.getString("resource") == "stream") 0 else addons.length()).map {
+                .put("request", request).put("cancelled", false).put("groups", JSONArray((0 until if (noGroups) 0 else addons.length()).map {
                     JSONObject().put("addonId", addons.getJSONObject(it).getString("id")).put("status", if (failedStreams && request.getString("resource") == "stream" || failedCatalog == request.getString("id")) "error" else "ready").put("content", content)
                 })).toString()
         }
@@ -537,6 +540,58 @@ class VortxNativeSessionTest {
             assertEquals(listOf("first", "last"), repo.discoverNextPage().getOrThrow().items.map { it.id })
             assertFalse(repo.discoverNextPage().getOrThrow().filters.hasNextPage)
             assertEquals(listOf("1", "1", "3", "4"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `Search offers individual retries for a transport outage while one shot still fails`() = runBlocking {
+        val transport = Transport().apply { catalogPage = { throw java.io.IOException("Transport unavailable") } }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            assertTrue(repo.search("bird").isFailure)
+            val result = withTimeout(3000) {
+                repo.searchPagesForDisplay("bird", kotlinx.coroutines.flow.emptyFlow()).first { !it.loading }
+            }
+            assertTrue(result.items.isEmpty())
+            assertEquals(2, result.actions.size)
+            assertTrue(result.actions.all { it.retry })
+        }
+    }
+
+    @Test fun `Search keeps retry on a missing source receipt until it returns a ready empty result`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { catalogTitles("first") }
+            failedCatalog = "broken"
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val requests = Channel<SearchPageAction>(Channel.UNLIMITED)
+            val updates = Channel<SearchPageSnapshot>(Channel.UNLIMITED)
+            val observing = launch { repo.searchPagesForDisplay("bird", requests.receiveAsFlow()).collect { updates.send(it) } }
+            suspend fun settled() = withTimeout(3000) {
+                var value = updates.receive()
+                while (value.loading) value = updates.receive()
+                value
+            }
+            try {
+                val initial = settled()
+                val retry = initial.actions.single { it.retry }
+                transport.catalogVisits.clear()
+                transport.failedCatalog = ""
+                transport.emptyCatalogGroups = true
+                requests.send(retry)
+                val missing = settled()
+                assertEquals(initial.items, missing.items)
+                val again = missing.actions.single { it.retry }
+                assertNotEquals(retry.generation, again.generation)
+                transport.emptyCatalogGroups = false
+                transport.catalogPage = { JSONArray() }
+                requests.send(again)
+                val empty = settled()
+                assertEquals(initial.items, empty.items)
+                assertEquals(initial.actions.filterNot { it.retry }, empty.actions)
+                assertEquals(listOf("broken" to null, "broken" to null), transport.catalogVisits)
+                assertEquals(List(4) { "bird" }, transport.catalogQueries)
+            } finally { observing.cancel() }
         }
     }
 
