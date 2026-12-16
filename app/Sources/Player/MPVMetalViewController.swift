@@ -6527,6 +6527,14 @@ final class MPVMetalViewController: PlatformViewController {
         return mountGeneration
     }
 
+    func isMountedAddonSubtitle(track: Int, load: PlayerLoadToken, url: URL, key: String) -> Bool {
+        guard activeLoadToken == load else { return false }
+        if let receipt = originalSubtitleMounts.reusable(url: url.absoluteString, load: load) {
+            return receipt.trackID == Int64(track) && receipt.snapshot.permitsUse()
+        }
+        return mountedSubtitleTracks[SubtitleMountID(subtitleKey: key, base: .original)] == track
+    }
+
     func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool {
         guard let track = mountedSubtitleTracks[id] else { return false }
         setSubtitleTrack(track, visible: true)

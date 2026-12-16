@@ -2964,6 +2964,7 @@ struct PlayerScreen: View {
     // External subtitles from the account's subtitle add-ons, listed beside the file's embedded tracks.
     @State private var addonSubs: [AddonSubtitle] = []
     @State private var addedSubURLs: Set<String> = []
+    @State private var mountedForcedFiles = PlayerAutomaticCaptionChoice.MountedFiles()
     @State private var addonSubsKey = ""
     private struct AddonSubtitleFetchOwner: Equatable {
         let player: ObjectIdentifier
@@ -12978,6 +12979,7 @@ struct PlayerScreen: View {
             query: .init(type: m.type, libraryID: m.libraryId, videoID: m.videoId))
         if addonSubsOwner != owner || addonSubsLoadLifetime?.isCurrent == false {
             addonSubsOwner = owner; addonSubsLoadLifetime = loadLifetime
+            mountedForcedFiles = .init()
             addonSubsRequests.reset(); addonSubsKey = ""
             addonSubsResolution.reset(); addonSubsResolveTried = false
             addonSubs = []; addedSubURLs = []
@@ -13266,6 +13268,7 @@ struct PlayerScreen: View {
             return
         }
         userPickedSubtitle = true
+        pendingSubtitleReapply = nil
         if id < 0 {
             VXProbe.log("subs", "selected track off")
         } else {
@@ -13281,6 +13284,7 @@ struct PlayerScreen: View {
     private func selectPrimaryPooledSubtitle(_ sub: SubtitlePoolClient.PooledSubtitle) {
         invalidateSubtitleAlignmentPresentation()
         userPickedSubtitle = true
+        pendingSubtitleReapply = nil
         seriesSubtitleHold.clear()
         SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .community, forced: false)
         selectPooledSubtitle(sub)
@@ -13301,6 +13305,10 @@ struct PlayerScreen: View {
         seriesSubtitleHold.clear()
         if off {
             SeriesSubtitleMemory.recordOff(seriesKey: series)
+        } else if let track, let player = coordinator.player,
+                  let file = mountedForcedFiles.forcedFile(track: track.id, series: series, player: player) {
+            SeriesSubtitleMemory.recordOn(seriesKey: series, language: file.language, kind: .addon, forced: true,
+                                          forcedInstallation: file.installation)
         } else {
             SeriesSubtitleMemory.recordOn(seriesKey: series, language: track?.lang, kind: kind,
                                           forced: track.map { $0.forced || $0.title.lowercased().contains("forced") } ?? false)
@@ -13951,6 +13959,7 @@ struct PlayerScreen: View {
             autoAddonSubTried = true
         } else {
             userPickedSubtitle = true
+            pendingSubtitleReapply = nil
             seriesSubtitleHold.clear()
             let series = seriesSubtitleMemoryKey
             SeriesSubtitleMemory.recordOn(seriesKey: series ?? "", language: sub.lang, kind: .addon,
@@ -14026,7 +14035,13 @@ struct PlayerScreen: View {
                         self.addonSubtitlePreparationTask = nil
                     }
                 }
-                let mounted: @MainActor () -> Void = { self.releaseSubtitleLoading(marker) }
+                let mounted: @MainActor () -> Void = {
+                    if player === self.coordinator.player, loadLifetime.isCurrent {
+                        self.mountedForcedFiles.record(sub, identity: source.identityURL, key: subtitleKey,
+                            series: self.seriesSubtitleMemoryKey, player: player, lifetime: loadLifetime)
+                    }
+                    self.releaseSubtitleLoading(marker)
+                }
                 let permits: @MainActor () -> Bool = {
                     self.permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
                 }

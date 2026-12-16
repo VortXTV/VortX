@@ -578,6 +578,7 @@ struct TVPlayerView: View {
     // which it lives in the normal track list; addedSubURLs hides its add-on row.
     @State private var addonSubs: [AddonSubtitle] = []
     @State private var addedSubURLs: Set<String> = []
+    @State private var mountedForcedFiles = PlayerAutomaticCaptionChoice.MountedFiles()
     @State private var subtitleLoadingURL: String?     // an add-on subtitle is downloading (shows Loading… in its row)
     @State private var subtitleAlignmentPresentation: SubtitleAlignmentPresentationRequest?
     @State private var addonSubtitlePreparationTask: Task<Void, Never>?
@@ -10115,6 +10116,7 @@ struct TVPlayerView: View {
             query: .init(type: m.type, libraryID: m.libraryId, videoID: m.videoId))
         if addonSubsOwner != owner || addonSubsLoadLifetime?.isCurrent == false {
             addonSubsOwner = owner; addonSubsLoadLifetime = loadLifetime
+            mountedForcedFiles = .init()
             addonSubsRequests.reset(); addonSubsKey = ""
             addonSubsResolution.reset(); addonSubsResolveTried = false
             addonSubs = []; addedSubURLs = []
@@ -10250,6 +10252,10 @@ struct TVPlayerView: View {
         seriesSubtitleHold.clear()
         if off {
             SeriesSubtitleMemory.recordOff(seriesKey: series)
+        } else if let track, let player = coordinator.player,
+                  let file = mountedForcedFiles.forcedFile(track: track.id, series: series, player: player) {
+            SeriesSubtitleMemory.recordOn(seriesKey: series, language: file.language, kind: .addon, forced: true,
+                                          forcedInstallation: file.installation)
         } else {
             SeriesSubtitleMemory.recordOn(seriesKey: series, language: track?.lang, kind: kind,
                                           forced: track.map { $0.forced || $0.title.lowercased().contains("forced") } ?? false)
@@ -11054,7 +11060,13 @@ struct TVPlayerView: View {
                         self.addonSubtitlePreparationTask = nil
                     }
                 }
-                let mounted: @MainActor () -> Void = { self.releaseSubtitleLoading(marker) }
+                let mounted: @MainActor () -> Void = {
+                    if player === self.coordinator.player, loadLifetime.isCurrent {
+                        self.mountedForcedFiles.record(sub, identity: source.identityURL, key: subtitleKey,
+                            series: self.seriesSubtitleMemoryKey, player: player, lifetime: loadLifetime)
+                    }
+                    self.releaseSubtitleLoading(marker)
+                }
                 let permits: @MainActor () -> Bool = {
                     self.permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
                 }

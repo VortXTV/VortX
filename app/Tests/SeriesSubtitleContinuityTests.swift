@@ -566,6 +566,18 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
                   reapply.contains("subtitleLoadDecision(TrackPreferences.current).forcedFile") &&
                   reapply.contains("applySubtitleDecision(track: -1, visible: false)") &&
                   reapply.contains("if file.installation != nil") && reapply.contains("autoAddonSubTried = false"))
+            for marker in ["selectPrimarySubtitleTrack", "selectPrimaryPooledSubtitle", "selectAddonSubtitle"] {
+                let body = source.components(separatedBy: "private func \(marker)(").last?
+                    .components(separatedBy: "\n    }").first ?? ""
+                let manual = body.components(separatedBy: "userPickedSubtitle = true").last ?? ""
+                check("\(name) \(marker) supersedes pending recovery",
+                      manual.contains("pendingSubtitleReapply = nil"))
+            }
+            check("\(name) records a mounted role only on the current player's successful mount",
+                  source.contains("self.mountedForcedFiles.record(sub, identity: source.identityURL, key: subtitleKey,") &&
+                  source.contains("series: self.seriesSubtitleMemoryKey, player: player, lifetime: loadLifetime)") &&
+                  source.contains("mountedForcedFiles.forcedFile(track: track.id, series: series, player: player)") &&
+                  source.contains("forcedInstallation: file.installation"))
             let memoryUses = lines.filter { $0.contains("SeriesSubtitleMemory.") }
             check("\(name) never reaches the subtitle memory through the unfenced series key",
                   !memoryUses.isEmpty && memoryUses.allSatisfy { line in
