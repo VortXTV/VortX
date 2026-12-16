@@ -31,6 +31,22 @@ class PlayerSubtitleDropWiringTest {
         assertTrue(modifier.contains("SubtitleFileDrop.mayCarry(event.mimeTypes())"))
     }
 
+    @Test fun `a multi-track import asks before it changes any row or mount`() {
+        val add = screen.substringAfter("fun addOwnSubtitleFile(document: OwnSubtitleDocument) {")
+            .substringBefore("val ownSubtitleFilePicker")
+        val choose = add.indexOf("is ViewerSubtitleFile.Result.Choices -> subtitleImports.choose(request, result)")
+        val confirm = add.indexOf("if (!current()) return@launch", choose)
+        val rows = add.indexOf("ownSubtitleFiles =")
+        assertTrue(choose >= 0 && confirm > choose && rows > confirm && add.indexOf("selectOwnSubtitleFile(file)") > rows)
+        assertTrue(add.contains("subtitleImports.current(request, engine::isSubtitleSelectionCurrent)"))
+        val picker = source("PlayerChrome.kt").substringAfter("private fun SubtitleFileTrackPicker(")
+            .substringBefore("private fun ControlSelectionSheet(")
+        assertTrue(picker.contains("stringResource(R.string.subtitle_sami_choose_track)"))
+        assertTrue(picker.contains("prompt.tracks.map { track ->"))
+        assertTrue(picker.contains("imports.answer(prompt, track)"))
+        assertTrue(picker.contains("imports.answer(prompt, null)"))
+    }
+
     @Test fun `a drop and a picked file share one document import`() {
         val add = screen.substringAfter("fun addOwnSubtitleFile(document: OwnSubtitleDocument) {")
             .substringBefore("val ownSubtitleFilePicker")

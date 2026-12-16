@@ -82,7 +82,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -120,6 +122,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.vortx.android.R
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.SourceRowFacts
@@ -139,6 +143,7 @@ import com.vortx.android.player.subtitles.SubtitlePoolClient
 import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import com.vortx.android.player.subtitles.SubtitleFrameRatio
 import com.vortx.android.player.subtitles.SubtitleTimingRow
+import com.vortx.android.player.subtitles.SubtitleFileImport
 import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import com.vortx.android.model.Episode
 import com.vortx.android.model.LanguagePriority
@@ -1019,7 +1024,8 @@ internal fun PlayerChrome(
                         addDownloadCaptions(context, downloadCaptions, subtitleTiming, controlSheet)
                     }
                     if (onAddSubtitleFile != null) {
-                        add(SheetOption(subtitleTimingStrings.addFile, false, onPick = onAddSubtitleFile))
+                        add(SheetOption(subtitleTimingStrings.addFile, false,
+                            detail = context.getString(R.string.subtitle_file_formats), onPick = onAddSubtitleFile))
                     } else if (isTvPlayer) {
                         add(SheetOption(subtitleTimingStrings.ownFilesTv, false, enabled = false, isStatus = true))
                     }
@@ -2672,6 +2678,41 @@ private fun SubtitleLinePickerSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+/** The player's sheet is in its own focus window while a dropped or picked file is awaiting a choice. */
+@Composable
+internal fun rememberSubtitleFileImport(
+    session: PlayerPlaybackSessionKey,
+    engine: PlayerEngine,
+    isTvPlayer: Boolean,
+    emberAccent: Color,
+): SubtitleFileImport {
+    val imports = remember(session, engine) { SubtitleFileImport() }
+    DisposableEffect(imports) { onDispose { imports.clear() } }
+    key(imports) { SubtitleFileTrackPicker(imports, isTvPlayer, emberAccent) }
+    return imports
+}
+
+@Composable
+private fun SubtitleFileTrackPicker(imports: SubtitleFileImport, isTvPlayer: Boolean, emberAccent: Color) {
+    val pending by imports.pending.collectAsState()
+    val prompt = pending ?: return
+    val dismiss = { imports.answer(prompt, null) }
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        CompositionLocalProvider(LocalPlayerChromeIsTv provides isTvPlayer) {
+            val cancel = stringResource(android.R.string.cancel)
+            ControlSelectionSheet(
+                title = stringResource(R.string.subtitle_sami_choose_track),
+                options = prompt.tracks.map { track ->
+                    SheetOption(track.title, false, isChoice = true, dismissOnPick = false,
+                        onPick = { imports.answer(prompt, track) })
+                } + SheetOption(cancel, false, dismissOnPick = false, onPick = dismiss),
+                emberAccent = emberAccent,
+                onDismiss = dismiss,
+            )
         }
     }
 }

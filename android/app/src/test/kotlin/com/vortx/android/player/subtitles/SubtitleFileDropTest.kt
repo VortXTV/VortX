@@ -11,7 +11,7 @@ import org.junit.Test
 /** A subtitle file dropped on the player on an Android tablet (design S6): which drags and items it takes. */
 class SubtitleFileDropTest {
     @Test fun `a drop takes a file named like a subtitle file`() {
-        listOf("Movie.srt", "MOVIE.SRT", "show.s01e01.en.vtt", "a.ass", "a.ssa", "primary:Download/Show.srt")
+        listOf("Movie.srt", "MOVIE.SRT", "show.s01e01.en.vtt", "a.ass", "a.ssa", "film.smi", "Film.SAMI", "primary:Download/Show.srt")
             .forEach { assertTrue(it, SubtitleFileDrop.takes(it)) }
     }
 
@@ -21,16 +21,16 @@ class SubtitleFileDropTest {
         assertFalse(SubtitleFileDrop.takes(null))
     }
 
-    @Test fun `the endings are the ones every Apple drop takes`() {
+    @Test fun `Android accepts the Apple endings plus SAMI sidecars`() {
         val apple = File(repositoryRoot(), "app/SourcesShared/ViewerSubtitleFile.swift").readText()
         val declared = Regex("""static let dropExtensions: Set<String> = \[([^\]]*)]""").find(apple)
             ?.groupValues?.get(1) ?: error("Apple dropExtensions moved")
-        assertEquals(Regex("\"([a-z]+)\"").findAll(declared).map { it.groupValues[1] }.toSet(), SubtitleFileDrop.EXTENSIONS)
+        assertEquals(Regex("\"([a-z]+)\"").findAll(declared).map { it.groupValues[1] }.toSet() + setOf("smi", "sami"), SubtitleFileDrop.EXTENSIONS)
     }
 
     @Test fun `a drag that may hold a subtitle file is offered the player`() {
         listOf("application/x-subrip", "text/vtt", "text/x-ssa", "text/x-ass", "application/octet-stream",
-            "text/plain", "TEXT/PLAIN; charset=utf-8", "text/uri-list")
+            "application/x-sami", "text/sami", "text/plain", "TEXT/PLAIN; charset=utf-8", "text/uri-list")
             .forEach { assertTrue(it, SubtitleFileDrop.mayCarry(listOf(it))) }
         assertTrue(SubtitleFileDrop.mayCarry(listOf("image/png", "application/x-subrip")))
     }

@@ -11,17 +11,17 @@ import java.util.Locale
 
 /**
  * The viewer's own subtitle file (design S6, task K9). The picked file is read once within
- * [SubtitleTimingContract.VIEWER_FILE_MAX_BYTES], its content decides the format (SRT, WebVTT, ASS or SSA;
+ * [SubtitleTimingContract.VIEWER_FILE_MAX_BYTES], its content decides the format (SRT, WebVTT, ASS, SSA or SAMI;
  * archives, pages and anything else are refused), its bytes are decoded (UTF-8, UTF-16, then Latin-1), and it
  * becomes plain text cues written out again as plain SRT. Only that SRT ever reaches a player, so an ASS file's
  * styles, fonts, pictures and drawings are never opened: the cost is that styling shows as plain text.
  *
- * Its timing key is the file kind and a hash of its bytes, so the same file finds its saved timing whatever it
+ * Its timing key is the file kind and a hash of its bytes and any SAMI class, so the same file finds its saved timing whatever it
  * is called; the name is shown in the list only and is never part of the key or the identity. The identity is
  * an address on the reserved `.invalid` domain that nothing can fetch. No network and no storage here.
  */
 internal object ViewerSubtitleFile {
-    enum class Format(val label: String) { SRT("SRT"), VTT("VTT"), ASS("ASS") }
+    enum class Format(val label: String) { SRT("SRT"), VTT("VTT"), ASS("ASS"), SAMI("SAMI") }
 
     enum class Failure(val notice: SubtitleTimingNotice) {
         UNREADABLE(SubtitleTimingNotice.N_FILE_UNREADABLE),
@@ -48,6 +48,11 @@ internal object ViewerSubtitleFile {
             override fun toString(): String = "Loaded($format, ${cues.size} cues)"
         }
 
+        /** Distinct tracks from one document. Never auto-select a language from this list. */
+        class Choices internal constructor(tracks: List<Loaded>) : Result {
+            val tracks: List<Loaded> = Collections.unmodifiableList(ArrayList(tracks))
+        }
+
         data class Refused(val failure: Failure) : Result
     }
 
@@ -61,16 +66,35 @@ internal object ViewerSubtitleFile {
 
     /**
      * Too big: more than the bound, checked before anything else. Unreadable: empty, an archive, bytes that are
-     * not text, or text that is not SRT, WebVTT, ASS or SSA with at least one usable cue.
+     * not text, or text that is not SRT, WebVTT, ASS, SSA or SAMI with at least one usable cue.
      */
     fun load(bytes: ByteArray, fileName: String): Result {
         if (bytes.size > SubtitleTimingContract.VIEWER_FILE_MAX_BYTES) return TOO_BIG
         if (bytes.isEmpty() || isArchive(bytes)) return UNREADABLE
         val text = decode(bytes) ?: return UNREADABLE
+        if (text.trimStart().startsWith("<sami>", ignoreCase = true)) return sami(text, bytes, fileName)
         val parsed = parse(text, fileName) ?: return UNREADABLE
         val srt = plainSrt(parsed.cues) ?: return UNREADABLE
         val key = SubtitleTimingMemory.fileSubtitleKey(bytes) ?: return UNREADABLE
         return Result.Loaded(title(fileName, parsed.format), key, identityUrl(key), parsed.format, parsed.cues, srt)
+    }
+
+    private fun sami(text: String, bytes: ByteArray, fileName: String): Result {
+        val classes = SamiSubtitle.parse(text, ::decodeEntities) ?: return UNREADABLE
+        val document = SubtitleTimingMemory.fileSubtitleKey(bytes) ?: return UNREADABLE
+        val name = title(fileName, Format.SAMI)
+        var remaining = SubtitleReferencePresentationCore.maximumSrtBytes
+        val tracks = classes.map { track ->
+            if (track.cues.any { usableCue(it.startMs, it.endMs, it.text) == null }) return UNREADABLE
+            val srt = plainSrt(track.cues, remaining) ?: return TOO_BIG
+            remaining -= srt.size
+            // Keep timing for the same class across renames, even with identical text in two classes.
+            val key = SubtitleTimingMemory.fileSubtitleKey("sami\u0000$document\u0000${track.id}".toByteArray())
+                ?: return UNREADABLE
+            val label = if (track.label.isEmpty()) name else title("${track.label} · $name", Format.SAMI)
+            Result.Loaded(label, key, identityUrl(key), Format.SAMI, track.cues, srt)
+        }
+        return tracks.singleOrNull() ?: Result.Choices(tracks)
     }
 
     /**
@@ -218,11 +242,14 @@ internal object ViewerSubtitleFile {
         return usableCue(startMs, endMs, plainCueText(lines.subList(at + 1, lines.size)))
     }
 
+    private fun decodeEntities(text: String): String =
+        ENTITY.replace(text) { ENTITY_TEXT.getValue(it.groupValues[1]) }
+
     /** Tags and ASS-style override blocks removed, then the common entities decoded in one pass. */
     private fun plainCueText(lines: List<String>): String = lines.asSequence()
         .map { line ->
             val bare = OVERRIDE_BLOCK.replace(MARKUP_TAG.replace(line, ""), "")
-            ENTITY.replace(bare) { ENTITY_TEXT.getValue(it.groupValues[1]) }.trim()
+            decodeEntities(bare).trim()
         }
         .filter { it.isNotEmpty() }
         .joinToString("\n")
@@ -337,15 +364,15 @@ internal object ViewerSubtitleFile {
     /** Markup characters become entities, so no cue text can open a tag or a second cue. */
     private fun escape(text: String): String = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    private fun plainSrt(cues: List<TimedCue>): ByteArray? {
+    private fun plainSrt(cues: List<TimedCue>, limit: Int = SubtitleReferencePresentationCore.maximumSrtBytes): ByteArray? {
         val out = StringBuilder()
         cues.forEachIndexed { index, cue ->
             out.append(index + 1).append('\n')
                 .append(srtTime(cue.startMs)).append(" --> ").append(srtTime(cue.endMs)).append('\n')
                 .append(escape(cue.text)).append("\n\n")
+            if (out.length > limit) return null
         }
-        return out.toString().toByteArray(Charsets.UTF_8)
-            .takeIf { it.size in 1..SubtitleReferencePresentationCore.maximumSrtBytes }
+        return out.toString().toByteArray(Charsets.UTF_8).takeIf { it.size in 1..limit }
     }
 
     private fun srtTime(ms: Long): String = String.format(

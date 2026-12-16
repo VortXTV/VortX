@@ -2285,26 +2285,40 @@ fun PlayerScreen(
         val original = engine.beginSubtitleSelection() ?: return null
         return mountAddonSubtitle(file.asExternalSubtitle(), original, viewerFile = file)
     }
+    val subtitleImports = rememberSubtitleFileImport(playbackSessionKey, engine, isTvPlayer, emberAccent)
     // A document the picker returned or the viewer dropped on the player (design S6): read once off the main thread
     // within the bound, added to this title's list and turned on. A refused file says why; a mounted one says it was
     // added, unless the timing has already said something about it. A drop that holds no subtitle file reads as null
     // and changes nothing; whatever the document holds (a drop's read grant) is given back however the work ends.
     // Import itself is memory-only. Keeping a plain SRT with an admitted download is a separate action.
     fun addOwnSubtitleFile(document: OwnSubtitleDocument) {
+        val request = if (document is PickedSubtitleFile) subtitleImports.takePicker()
+            else subtitleImports.start(engine.captureSubtitleSelection())
+        if (request == null) {
+            document.release()
+            return
+        }
         val resolver = context.contentResolver
         subtitlePoolScope.launch {
+            fun current() = admitCaptionAction { subtitleImports.current(request, engine::isSubtitleSelectionCurrent) }
+            if (!current()) return@launch
             val result = withContext(Dispatchers.IO) {
                 document.read(resolver) { uri -> readOwnSubtitleFile(resolver, uri) }
             } ?: return@launch
-            if (!admitCurrentSubtitleEngine { true }) return@launch
+            if (!current()) return@launch
             val file = when (result) {
                 is ViewerSubtitleFile.Result.Refused -> {
                     subtitleTimingHost.notify(result.failure.notice)
                     return@launch
                 }
                 is ViewerSubtitleFile.Result.Loaded -> result
+                is ViewerSubtitleFile.Result.Choices -> subtitleImports.choose(request, result) ?: return@launch
             }
-            ownSubtitleFiles = ownSubtitleFiles.filterNot { it.subtitleKey == file.subtitleKey } + file
+            if (!current()) return@launch
+            // A confirmed import leaves all its tracks available for switching without a second document read.
+            val tracks = (result as? ViewerSubtitleFile.Result.Choices)?.tracks ?: listOf(file)
+            val keys = tracks.mapTo(mutableSetOf()) { it.subtitleKey }
+            ownSubtitleFiles = ownSubtitleFiles.filterNot { it.subtitleKey in keys } + tracks
             val serial = subtitleTimingHost.ui.value.noticeSerial
             val mount = selectOwnSubtitleFile(file) ?: return@launch
             awaitSubtitleMount(mount)
@@ -2320,11 +2334,14 @@ fun PlayerScreen(
     val ownSubtitleFilePicker = rememberLauncherForActivityResult(OpenableSubtitleDocument) { uri ->
         // Picker cancelled: nothing changes.
         if (uri != null) importOwnSubtitleFile(PickedSubtitleFile(uri))
+        else subtitleImports.takePicker()
     }
     fun openOwnSubtitlePicker() {
+        if (!subtitleImports.openPicker(engine.captureSubtitleSelection())) return
         try {
             ownSubtitleFilePicker.launch(arrayOf("*/*"))
         } catch (_: ActivityNotFoundException) {
+            subtitleImports.takePicker()
             ownSubtitlePickerAvailable = false
         }
     }
