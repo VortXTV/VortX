@@ -193,6 +193,9 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         }
     }
 
+    internal var tvLists: com.vortx.android.tv.TvListManager? = null
+        private set
+
     private fun hasWatchNextLauncher(): Boolean =
         runCatching { packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) }.getOrDefault(false)
 
@@ -362,6 +365,9 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         // ProfileStore.shared/activeProfileId available to the source-pin per-profile key.
         runCatching { ProfileStore.init(this) }
             .onFailure { Log.w(TAG, "Profile store init failed; profiles stay at defaults", it) }
+        if (hasWatchNextLauncher()) {
+            tvLists = runCatching { com.vortx.android.tv.TvListManager(this, applicationScope) }.getOrNull()
+        }
         // Playlist receipts survive same-owner native metadata/settings refreshes, but not an
         // admitted profile/account/credential boundary. This callback is local-only on ProfileStore's lane.
         ProfileStore.sharedOrNull()?.addPlaylistScopeTransitionListener { transition ->
@@ -552,6 +558,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                 watchPartyHosts.follow(current)
                 if (current is SessionOwnerSnapshot.SignedOutLocal) retireWatchNextAfterSignOut(manager, current)
                 val watchNextAccount = current as? SessionOwnerSnapshot.Account
+                tvLists?.accountChanged(manager, current)
                 if (watchNextAccount == null) {
                     checkedWatchNextAccount = null
                 } else if (watchNextAccount != checkedWatchNextAccount && retireWatchNextOtherAccounts(manager, watchNextAccount)) {

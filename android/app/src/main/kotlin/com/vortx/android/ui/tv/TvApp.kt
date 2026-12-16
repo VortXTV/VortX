@@ -417,6 +417,24 @@ fun TvApp(
             }
         }
 
+        val listHost = LocalTvListHost.current
+        val listToken = listHost?.listToken
+        LaunchedEffect(listToken, pickerRoster, showPicker, pickerUnavailable, pickerFileRecoveryPaused) {
+            if (listToken == null || listHost == null || showPicker || pickerUnavailable || pickerFileRecoveryPaused ||
+                pickerRoster == null || app?.isPickerRosterCurrent(syncManager, pickerRoster) != true) return@LaunchedEffect
+            val target = app.tvLists?.resolve(listToken)
+            if (listHost.listToken != listToken) return@LaunchedEffect
+            listHost.listToken = null
+            if (target == null || fileRecoveryPausedNow() || !app.isPickerRosterCurrent(syncManager, pickerRoster) ||
+                !target.current()) return@LaunchedEffect
+            playing = null
+            playingMeta = null
+            importedCollectionsEntry = null
+            showingPlaybackQueueFor = null
+            autoAdvanceStreak[0] = 0
+            openDetail(target.item)
+        }
+
         LaunchedEffect(deepLinkEvent, pickerRoster) {
             val event = deepLinkEvent ?: return@LaunchedEffect
             // The picker and any PIN come first, under the account roster that is current now.

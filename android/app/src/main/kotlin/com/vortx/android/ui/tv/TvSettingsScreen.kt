@@ -632,6 +632,14 @@ fun TvSettingsScreen(
                         detail = "Reorder or hide Home rows",
                         onClick = { route = TvSettingsRoute.CUSTOMIZE_HOME },
                     )
+                    (appContext as? com.vortx.android.VortXApplication)?.tvLists?.let { lists ->
+                        val pinned by lists.pinned.collectAsStateWithLifecycle()
+                        if (pinned != null) TvSettingsNavigationRow(
+                            label = "Remove pinned list from Android TV",
+                            detail = "Remove the public Collections row. Play Next stays separate.",
+                            onClick = lists::unpin,
+                        )
+                    }
                     TvToggleRow(
                         label = "Continue Watching on the TV home screen",
                         detail = "Show your Continue Watching titles on the Android TV Play Next row.",

@@ -245,7 +245,9 @@ internal fun TvCollectionsBrowseScreen(
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
         ) {
             TvPlayButton(stringResource(R.string.collections_action_back), enabled = true, onClick = onBack)
-            Text(state.target?.title?.resolve().orEmpty(), style = VortXTheme.type.screenTitle)
+            Text(state.target?.title?.resolve().orEmpty(), style = VortXTheme.type.screenTitle,
+                modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            TvListAction(state)
         }
         LazyRow(
             contentPadding = PaddingValues(horizontal = TvDimens.edge),

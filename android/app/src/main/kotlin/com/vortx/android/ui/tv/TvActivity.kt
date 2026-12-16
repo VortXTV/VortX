@@ -2,6 +2,15 @@ package com.vortx.android.ui.tv
 
 import android.content.Intent
 import android.os.Bundle
+import android.media.tv.TvContract
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import com.vortx.android.tv.AndroidListProvider
+import com.vortx.android.tv.LaunchResult
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
@@ -31,6 +40,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal val LocalTvListHost = staticCompositionLocalOf<TvActivity?> { null }
+
 /// Android TV (10-foot / D-pad) entry point. This is the activity the `LEANBACK_LAUNCHER` intent lands on
 /// (see AndroidManifest.xml), kept DISTINCT from the phone [com.vortx.android.MainActivity] so the two
 /// form factors can diverge in layout and focus model while sharing one process and one data path.
@@ -50,6 +61,40 @@ import kotlinx.coroutines.withContext
 /// TV with no extra code). Splash + edge-to-edge mirror [com.vortx.android.MainActivity].
 class TvActivity : ComponentActivity() {
     private val deepLinks = ActivityDeepLinkDelivery()
+    internal var listToken by mutableStateOf<String?>(null)
+    private var requestId: Long? = null
+    private val requestChannel = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val id = requestId ?: return@registerForActivityResult
+        requestId = null
+        (application as VortXApplication).tvLists?.finish(id, result.resultCode == RESULT_OK, ::listResult)
+    }
+
+    internal fun listResult(result: LaunchResult) {
+        if (result is LaunchResult.Ask) {
+            val intent = Intent(TvContract.ACTION_REQUEST_CHANNEL_BROWSABLE)
+                .putExtra(TvContract.EXTRA_CHANNEL_ID, result.id)
+            val opened = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && requestId == null &&
+                runCatching { requestChannel.launch(intent) }.isSuccess
+            if (opened) requestId = result.id
+            else (application as VortXApplication).tvLists?.finish(result.id, false) { listResult(LaunchResult.Unavailable) }
+            return
+        }
+        if (isDestroyed || isFinishing) return
+        val message = when (result) {
+            LaunchResult.Pinned -> "List pinned to Android TV"
+            LaunchResult.Declined -> "List not pinned"
+            else -> "This TV could not pin the list"
+        }
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun routePreview(source: Intent?): Boolean {
+        val card = AndroidListProvider.token(source) ?: return false
+        deepLinks.pendingEvent?.let(deepLinks::acknowledge)
+        listToken = card
+        source?.data = null
+        return true
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Same cold-start splash contract as MainActivity: install before super.onCreate so the brand
@@ -59,7 +104,9 @@ class TvActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         deepLinks.restore(savedInstanceState)
-        deepLinks.route(intent)
+        requestId = savedInstanceState?.getLong("vortx.preview.request")?.takeIf { it > 0 }
+        listToken = savedInstanceState?.getString("vortx.preview.token")
+        if (!routePreview(intent)) deepLinks.route(intent)
 
         val app = application as VortXApplication
         setContent {
@@ -67,13 +114,15 @@ class TvActivity : ComponentActivity() {
             if (startup === VortXApplication.AccountSyncStartup.Preparing) {
                 AccountStartupLoading()
             } else {
-                TvApp(
-                    repo = app.catalogRepository,
-                    auth = app.authRepository,
-                    syncManager = (startup as? VortXApplication.AccountSyncStartup.Ready)?.manager,
-                    deepLinkEvent = deepLinks.pendingEvent,
-                    onDeepLinkHandled = deepLinks::acknowledge,
-                )
+                CompositionLocalProvider(LocalTvListHost provides this) {
+                    TvApp(
+                        repo = app.catalogRepository,
+                        auth = app.authRepository,
+                        syncManager = (startup as? VortXApplication.AccountSyncStartup.Ready)?.manager,
+                        deepLinkEvent = deepLinks.pendingEvent,
+                        onDeepLinkHandled = deepLinks::acknowledge,
+                    )
+                }
             }
         }
 
@@ -113,7 +162,8 @@ class TvActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        deepLinks.route(intent, forceNewDelivery = true)
+        listToken = null
+        if (!routePreview(intent)) deepLinks.route(intent, forceNewDelivery = true)
         setIntent(intent)
     }
 
@@ -126,6 +176,8 @@ class TvActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         deepLinks.save(outState)
+        requestId?.let { outState.putLong("vortx.preview.request", it) }
+        listToken?.let { outState.putString("vortx.preview.token", it) }
         super.onSaveInstanceState(outState)
     }
 
