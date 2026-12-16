@@ -542,6 +542,32 @@ class NativeDurableWatchReceiptJniTest {
         } finally { mounted?.close() }
     }
 
+    @Test fun `finishing an earlier episode never erases or seeks to the later episode's exact resume`() = runBlocking {
+        val title = "tt123456"
+        fun episode(number: Int) = context("$title:2:$number", series = true).copy(contentId = title, season = 2, episode = number)
+        for (order in listOf(listOf(5, 2), listOf(2, 5))) {
+            open(Store()).use { session ->
+                val repo = repository { session }
+                fun resume(number: Int) = session.resolve(JSONObject().put("kind", "resume_point").put("id", episode(number).videoId))
+                    .optJSONObject("resume")?.getLong("offsetMs")
+                for (number in order) finish(repo, episode(number), if (number == 5) 50_000L else 96_000L)
+                assertEquals(50_000L, resume(5))
+                assertNull(resume(2))
+                val watched = session.resolve(JSONObject().put("kind", "profile_playback").put("profileId", "owner"))
+                    .getJSONObject("watchedVideoIdsByTitle").getJSONArray(title)
+                assertEquals(1, watched.length())
+                assertEquals(episode(2).videoId, watched.getString(0))
+                val start = com.vortx.android.ui.viewmodel.selectedPlaybackStartPosition(
+                    nativeEnabled = true, resolved = resume(2) ?: 0, cached = requireNotNull(resume(5)))
+                assertEquals(0L, start)
+                finish(repo, episode(5), 0L)
+                assertEquals(0L, resume(5))
+                finish(repo, episode(5), 96_000L)
+                assertNull(resume(5))
+            }
+        }
+    }
+
     @Test fun `ordinary progress completion followed by terminal completion issues a fresh receipt`() = runBlocking {
         open(Store()).use { session ->
             val repository = repository { session }
