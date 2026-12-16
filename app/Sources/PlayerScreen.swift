@@ -4854,7 +4854,7 @@ struct PlayerScreen: View {
                         String(
                             format: "first frame position=%.3fs lane=%@ resume=%.3fs autoSkip=%@",
                             d,
-                            isAVPlayerActive ? "avplayer" : "libmpv",
+                            coordinator.player?.diagnosticLane ?? "unknown",
                             // The framed load's own requested start; the launch resume belongs to the
                             // episode the viewer opened, not to an advanced one.
                             avSurfaceResumeOrigin ?? episodeResumeOrigin,
@@ -5783,7 +5783,7 @@ struct PlayerScreen: View {
         localTrickplayCaptureGeneration &+= 1
         let captureGeneration = localTrickplayCaptureGeneration
         localTrickplayCaptureInFlight = true
-        let engine = (player is AVPlayerEngineController) ? "avplayer" : "libmpv"
+        let engine = player.diagnosticLane
         // In-flight watchdog: the libmpv capture is serviced on mpv's VO thread inside nextDrawable(), which
         // only ticks while the layer is actively rendering. If the VO thread is momentarily idle the handler
         // may never fire, and without this the in-flight flag would wedge true forever (every later capture
@@ -5793,7 +5793,7 @@ struct PlayerScreen: View {
             guard !Task.isCancelled,
                   self.ownsLocalTrickplayCapture(captureGeneration) else { return }
             self.localTrickplayCaptureInFlight = false
-            VXProbe.log("tp", "\(engine) capture at \(Int(time))s never serviced (VO idle) - releasing guard")
+            VXProbe.log("tp", "\(engine) capture at \(Int(time))s timed out - releasing guard")
         }
         player.captureFrameJPEGData(maxWidth: 480) { data in
             // MAIN-ACTOR HOP (the owner-device zero-contribution fix): the libmpv engine calls this completion
@@ -11955,7 +11955,7 @@ struct PlayerScreen: View {
         DiagnosticsLog.log("skip", SkipEditPolicy.visibilityDiagnostic(
             canEdit: true, isLiveContent: isLive,
             hasSubmittableId: (curMeta.map { SkipEditPolicy.isSubmittableContentId($0.libraryId) } ?? false),
-            engine: (coordinator.player is AVPlayerEngineController) ? "avplayer" : "libmpv"))
+            engine: coordinator.player?.diagnosticLane ?? "unknown"))
         let snapped = (currentTime * 2).rounded() / 2
         skipDBEditStart = max(0, snapped)
         skipDBEditEnd = min(snapped + 30, duration > 0 ? duration : snapped + 60)

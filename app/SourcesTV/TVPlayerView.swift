@@ -2772,7 +2772,7 @@ struct TVPlayerView: View {
                         String(
                             format: "first frame position=%.3fs lane=%@ resume=%@ autoSkip=%@",
                             d,
-                            isAVPlayerActive ? "avplayer" : "libmpv",
+                            coordinator.player?.diagnosticLane ?? "unknown",
                             startupResume,
                             autoSkipDelaySeconds > 0 ? "on" : "off"
                         )
@@ -3806,7 +3806,7 @@ struct TVPlayerView: View {
         DiagnosticsLog.log("skip", SkipEditPolicy.visibilityDiagnostic(
             canEdit: canEditSkip, isLiveContent: isCurrentLiveStream,
             hasSubmittableId: (curMeta.map { SkipEditPolicy.isSubmittableContentId($0.libraryId) } ?? false),
-            engine: isAVPlayerActive ? "avplayer" : "libmpv"))
+            engine: coordinator.player?.diagnosticLane ?? "unknown"))
         let snapped = (currentTime * 2).rounded() / 2
         skipEditStart = max(0, snapped)
         skipEditEnd = min(snapped + 30, duration > 0 ? duration : snapped + 60)
@@ -14213,7 +14213,7 @@ struct TVPlayerView: View {
             }
             return
         }
-        let resumeLane = coordinator.player is AVPlayerEngineController ? "avplayer" : "libmpv"
+        let resumeLane = coordinator.player?.diagnosticLane ?? "unknown"
         // A5: clamp the carried resume head into THIS stream before seeking. A mid-play source switch hands over
         // the ORIGIN stream's live play head, which can land past the end of a different or much shorter
         // replacement asset (a 19.728s head seeked into an 8.000s decoy). A head at or past this duration is out
@@ -14787,7 +14787,7 @@ struct TVPlayerView: View {
         let captureGeneration = localTrickplayCaptureGeneration
         localTrickplayCaptureInFlight = true
         trickplayCaptureAttemptsSinceReceipt &+= 1
-        let engine = (player is AVPlayerEngineController) ? "avplayer" : "libmpv"
+        let engine = player.diagnosticLane
         // In-flight watchdog: the libmpv capture is serviced on mpv's VO thread inside nextDrawable(); if that
         // thread is momentarily idle the handler may never fire, so release the guard after 3s to avoid a
         // permanent wedge that would silently skip every later capture.
@@ -14796,7 +14796,7 @@ struct TVPlayerView: View {
             guard !Task.isCancelled,
                   self.ownsLocalTrickplayCapture(captureGeneration) else { return }
             self.localTrickplayCaptureInFlight = false
-            VXProbe.log("tp", "\(engine) capture at \(Int(time))s never serviced (VO idle, tvOS) - releasing guard")
+            VXProbe.log("tp", "\(engine) capture at \(Int(time))s timed out (tvOS) - releasing guard")
         }
         player.captureFrameJPEGData(maxWidth: 480) { data in
             // MAIN-ACTOR HOP (parity with PlayerScreen; the owner-device zero-contribution fix): the libmpv
