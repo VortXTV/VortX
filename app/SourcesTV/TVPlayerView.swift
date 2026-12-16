@@ -1464,24 +1464,16 @@ struct TVPlayerView: View {
             // keeps the launch route, and the demote lane (avEngineFailed) stays outside the latch.
             if engineLatch == nil { engineLatch = routedToAVPlayer }
             if aetherLatch == nil { aetherLatch = routedToAether }
-            // Guardrail (message-only): an "Always libmpv" engine override short-circuits the router BEFORE
-            // the DV rules, silently disabling the true-DV remux lane; a DV title then tone-maps to HDR10
-            // with no clue why. Say so once, in the log AND on screen, so the setting is discoverable.
-            if StreamRanking.isDolbyVision(sourceHint ?? ""), PlayerEngineRouter.currentOverride == .mpv {
-                DiagnosticsLog.log("dv", "engine override 'Always libmpv' is forcing libmpv on a Dolby Vision stream; the DV remux lane is disabled")
-                showEngineNote("Player engine override is forcing libmpv, so Dolby Vision plays as HDR10. Set Settings > Player engine to Auto for true Dolby Vision.")
-            } else if StreamRanking.isDolbyVision(sourceHint ?? ""),
+            // A source tag and a routing preference cannot establish the display's output.
+            if curURL == url, StreamRanking.isDolbyVision(curHint ?? ""), PlayerEngineRouter.currentOverride == .mpv {
+                DiagnosticsLog.log("dv", "Dolby Vision source tag with libmpv override")
+                showEngineNote("Source tagged Dolby Vision. Player engine is set to VortX Player.")
+            } else if curURL == url, StreamRanking.isDolbyVision(curHint ?? ""),
                       DVDisplaySupport.isCapable,
                       PlayerEngineRouter.isDVRemuxCandidate(url),
                       !PlayerEngineRouter.dvRemuxEngaged(dvDisplayCapable: DVDisplaySupport.isCapable) {
-                // Same guardrail, second cause: the DV-for-MKV lane is OFF, so the router sent a Dolby Vision
-                // title this display COULD have shown in true DV down the libmpv tone-map lane. That decision
-                // was invisible to the viewer (the engine only writes an internal "requesting HDR10 output"
-                // line), which is how a stray Off went hours unnoticed. Gated on a DV-CAPABLE display and a
-                // real remux candidate so it names the SETTING and never a hardware limit: a display that
-                // cannot present DV keeps the honest "HDR10 output" note at first frame instead.
-                DiagnosticsLog.log("dv", "Dolby Vision for MKV is off: a DV title routed to the libmpv HDR10 lane on a DV-capable display")
-                showEngineNote("Dolby Vision for MKV is Off, so this plays as HDR10. Settings > Dolby Vision for MKV.")
+                DiagnosticsLog.log("dv", "Dolby Vision source tag with MKV remux disabled")
+                showEngineNote("Source tagged Dolby Vision. Dolby Vision for MKV is off in Settings.")
             }
             startStallWatchdog()
             scheduleHide(); startHideLoop(); noteInteraction()   // arm the "Still watching?" idle deadline at open
@@ -2859,12 +2851,10 @@ struct TVPlayerView: View {
                         autoRetryTask?.cancel()
                     }
                     applyDefaultVolume()            // D5: start at the user's saved "Default volume" (the launch mount begins at 100%)
-                    // Honest badge (message-only): a Dolby Vision title on the libmpv lane (a DV torrent, or
-                    // a demoted remux) outputs tone-mapped HDR10, and the mpv lane no longer requests the
-                    // panel's DV mode over decoded pixels. Say so once, so an HDR10 badge on a DV title is
-                    // understood instead of being reported as "DV doesn't work".
-                    if !isAVPlayerActive, StreamRanking.isDolbyVision(curHint ?? sourceHint ?? "") {
-                        showEngineNote("Dolby Vision title, HDR10 output (this source is playing on the built-in player)")
+                    if let mounted = coordinator.player as? MPVMetalViewController,
+                       mounted.activeLoadToken == event.loadToken,
+                       StreamRanking.isDolbyVision(curHint ?? "") {
+                        showEngineNote("Source tagged Dolby Vision. Playing on VortX Player.")
                     }
                     // #157: register this playback with the system. Until this landed the Apple TV held an
                     // active .playback audio session while telling the OS nothing was playing, so the Control
@@ -9159,7 +9149,7 @@ struct TVPlayerView: View {
                     DiagnosticsLog.log("player", "AVPlayer start watchdog demoting (remux mounted=true, \(why), elapsed=\(Int(elapsed))s, \(state)), falling back to libmpv")
                     // The [dv] demote reason for the exportable trail: this is the exact edge that turns a DV
                     // + Atmos session into HDR10 + multichannel PCM, so name it explicitly.
-                    DiagnosticsLog.log("dv", "remux demoted: \(why) -> libmpv HDR10")
+                    DiagnosticsLog.log("dv", "remux demoted: \(why) -> libmpv")
                     // Carry the dead-input verdict INTO the demote: only a leg whose upstream provably delivered
                     // nothing pays the shortened post-demote budget (this is the hop-was-refused fallback, so the
                     // same url is about to be handed to libmpv). Every other demote keeps the full 30s.

@@ -4283,7 +4283,7 @@ final class MPVMetalViewController: PlatformViewController {
         #if os(tvOS)
         // A13: one breadcrumb per real HDR10 transition (it fired 4x in 91ms when it sat above the guard).
         if contentIsDolbyVision, range == .hdr10 {
-            DiagnosticsLog.log("dv", "DV title on the libmpv lane: requesting HDR10 output (tone-mapped PQ; true DV plays only on the AVPlayer remux lane)")
+            DiagnosticsLog.log("dv", "Dolby Vision source tag on libmpv, requesting HDR10 rendering")
         }
         #endif
 
@@ -4319,8 +4319,8 @@ final class MPVMetalViewController: PlatformViewController {
         metalLayer.wantsExtendedDynamicRangeContent = (range != .sdr)
         #endif
         DiagnosticsLog.logSync("mpv", "layer colorspace tagged")
-        mpvLog.log("output range → \(range.rawValue, privacy: .public) (gamma=\(gamma, privacy: .public) sigPeak=\(sigPeak, privacy: .public))")
-        DiagnosticsLog.log("mpv", "output range → \(range.rawValue) (gamma=\(gamma) sigPeak=\(sigPeak))")
+        mpvLog.log("requested range → \(range.rawValue, privacy: .public) (gamma=\(gamma, privacy: .public) sigPeak=\(sigPeak, privacy: .public))")
+        DiagnosticsLog.log("mpv", "requested range → \(range.rawValue) (gamma=\(gamma) sigPeak=\(sigPeak))")
 
 #if os(tvOS)
         // Ambient hero previews (#44, startMuted) must NEVER drive the panel's display mode: assigning
@@ -6836,9 +6836,22 @@ final class MPVMetalViewController: PlatformViewController {
         let w = getInt("video-params/w"), h = getInt("video-params/h")
         if w > 0 { rows.append(("Video", "\(w)×\(h)  \(getString("video-format") ?? getString("video-codec") ?? "")")) }
         let gamma = getString("video-params/gamma") ?? ""
-        let primaries = getString("video-params/primaries") ?? ""
-        let range = gamma == "pq" ? "HDR (PQ)" : gamma == "hlg" ? "HLG" : "SDR"
-        rows.append(("Range", primaries.isEmpty ? range : "\(range)  \(primaries)"))   // #76: primaries shows BT.2020 vs 709
+        if w > 0, h > 0, callbackLoadToken(requiresLoadedFile: true) != nil {
+            let primaries = getString("video-params/primaries") ?? ""
+            let range = switch PlaybackMetadataFacts.mpvRange(gamma) {
+            case .pq: "HDR (PQ)"
+            case .hlg: "HLG"
+            case .sdr: "SDR"
+            case .dolbyVision: "Dolby Vision"
+            case .unknown: "Unknown"
+            }
+            rows.append(("Input range", primaries.isEmpty ? range : "\(range)  \(primaries)"))
+            if let appliedDynamicRange {
+                let target = appliedDynamicRange == .dolbyVision ? "Dolby Vision" : appliedDynamicRange.rawValue.uppercased()
+                rows.append(("Renderer request", target))
+            }
+            rows.append(("Display HDR output", "Unknown"))
+        }
         let activeDecoder = getString("hwdec-current")
         if MPVHardwareDecodePolicy.isSoftwareFallback(
             requested: requestedHardwareDecoder, active: activeDecoder) {

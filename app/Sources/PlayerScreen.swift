@@ -3757,7 +3757,7 @@ struct PlayerScreen: View {
             if upNextRemaining != nil, panel == nil, !loadFailed, hasStartedPlaying { upNextBand }
 
             #if os(iOS) || os(macOS)
-            // Transient engine notice (e.g. the Dolby Vision -> HDR10 demotion), top-centred and auto-hiding.
+            // Transient engine notice, top-centred and auto-hiding.
             if let notice = engineNotice {
                 VStack {
                     Text(notice)
@@ -8069,8 +8069,8 @@ struct PlayerScreen: View {
     /// Demote the active AVFoundation engine to libmpv IN PLACE, re-loading the SAME stream URL. Flipping
     /// `avEngineFailed` re-renders `playerSurface` to the mpv surface on the SAME view, which re-loads
     /// `initialPlayback` from scratch. This does NOT touch `sourceHops` and never calls `hopToNextSource`, so
-    /// it is not a failover attempt and the "trying another source" overlay never appears; libmpv just
-    /// tone-maps a DV link to HDR10 (an acceptable fallback). `silent` suppresses the DV notice: the no-frame
+    /// it is not a failover attempt and the "trying another source" overlay never appears.
+    /// `silent` suppresses the DV notice: the no-frame
     /// start watchdog demotes silently, while a genuine mid-play decode failure keeps the informative notice.
     private func demoteAVPlayerToMPV(silent: Bool) {
         // Consume the one-shot dead-input evidence FIRST, so it can never leak into a later demote.
@@ -8169,8 +8169,8 @@ struct PlayerScreen: View {
             avToMPVHandoff = nil
             avEngineFailed = true
             avDemotedAt = Date()
-            if !silent, StreamRanking.isDolbyVision(recordQualityText ?? "") {
-                showEngineNotice("Dolby Vision isn't supported for this file. Playing HDR10 instead.")
+            if !silent, StreamRanking.isDolbyVision(curHint ?? "") {
+                showEngineNotice("Source tagged Dolby Vision. Switching to VortX Player.")
             }
             let mounted = await awaitReplacementMPVMount(for: handoff)
             guard !Task.isCancelled,
@@ -8753,7 +8753,7 @@ struct PlayerScreen: View {
                     }
                     NSLog("%@", "[Player] AVPlayer start watchdog demoting (remux mounted=true, \(why), elapsed=\(Int(elapsed))s, \(state)), demoting to libmpv in place")
                     srcProbe("AV start-watchdog FIRED (remux, \(why)) -> silent demote to libmpv")
-                    DiagnosticsLog.log("dv", "remux demoted: \(why) -> libmpv HDR10")
+                    DiagnosticsLog.log("dv", "remux demoted: \(why) -> libmpv")
                     // Carry the dead-input verdict INTO the demote: only a leg whose upstream provably delivered
                     // nothing pays the shortened post-demote budget (this is the hop-was-refused fallback, so the
                     // same url is about to be handed to libmpv). Every other demote keeps the full 30s.
@@ -14735,12 +14735,8 @@ struct PlayerScreen: View {
                 rows.append(Row(label: "Playback", isHeader: true))
                 rows.append(contentsOf: stats.map { Row(label: $0.0, detail: $0.1) })
             }
-            // DV honesty: when the stream was flagged Dolby Vision but plays on libmpv, what renders is the
-            // HDR10 tone-map (libmpv cannot emit true DV); say exactly that instead of implying true DV.
-            if StreamRanking.isDolbyVision(recordQualityText ?? "") {
-                rows.append(Row(label: "Dynamic range",
-                                detail: isAVPlayerActive ? "Dolby Vision" : "HDR10 (tone-mapped from Dolby Vision)",
-                                wraps: true))
+            if StreamRanking.isDolbyVision(curHint ?? "") {
+                rows.append(Row(label: "Source tag", detail: "Dolby Vision", wraps: true))
             }
             return rows   // the title block is always present, so the sheet is never empty
         case .chapters:
