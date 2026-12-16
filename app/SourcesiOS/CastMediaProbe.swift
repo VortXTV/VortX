@@ -33,7 +33,7 @@ final class CastMediaProbe: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         self.makeConfiguration = makeConfiguration
     }
 
-    func prepare(_ url: URL) async throws -> (URL, String) {
+    func prepare(_ url: URL) async throws -> (URL, String, Bool) {
         guard await Task.detached(priority: .utility, operation: { self.allowed(url) }).value else { throw Failure.unsafe }
         let config = makeConfiguration()
         config.httpCookieStorage = nil; config.httpShouldSetCookies = false; config.urlCredentialStorage = nil
@@ -49,7 +49,13 @@ final class CastMediaProbe: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         guard (200...299).contains(response.statusCode), let finalURL = response.url else { throw Failure.unavailable }
         guard let type = GoogleCastFormatPolicy.contentType(responseType: response.value(forHTTPHeaderField: "Content-Type"), url: finalURL) else { throw Failure.format }
         if localTorrentBase != nil && type != "video/mp4" { throw Failure.format }
-        return (finalURL, type)
+        // The default receiver reads cross-origin media when a text track is attached.
+        // Do not risk breaking ordinary video playback by guessing server support.
+        let allowsCaptions = !torrent && finalURL == url && finalURL.scheme == "https"
+            && ["video/mp4", "video/webm"].contains(type)
+            && response.value(forHTTPHeaderField: "Access-Control-Allow-Origin") == "*"
+            && response.value(forHTTPHeaderField: "Access-Control-Allow-Credentials") == nil
+        return (finalURL, type, allowsCaptions)
     }
 
     private func headers(in session: URLSession, request: URLRequest) async throws -> HTTPURLResponse {

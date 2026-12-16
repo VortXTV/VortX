@@ -4140,8 +4140,10 @@ struct PlayerScreen: View {
                     if let caption = selectedInfuseCaption {
                         Button("Send video and selected public subtitles to Infuse") { open(caption) }
                     }
-                    Button("Preview public WebVTT or SRT in VortX") { previewInfuseCaption() }
                 }
+            }
+            if infuseCaptionScope != nil {
+                Button("Preview public WebVTT or SRT in VortX") { previewInfuseCaption() }
             }
             Button("Share or open in…") { showShare = true }
             Button("Copy stream link") {
@@ -11373,10 +11375,15 @@ struct PlayerScreen: View {
 
 
     #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
-    /// Only the one visible, unambiguous in-band track can match a receiver's own track.
-    /// A language guess from an add-on, pooled source or secondary selection is insufficient.
+    /// Only the explicit public preview can request a sidecar. Private tracks
+    /// cannot be substituted by a language guess.
     private var castCaptionSelection: GoogleCastCaptionPolicy.Selection {
         guard let player = coordinator.player else { return .off }
+        if let caption = infuseCaption, caption.proof.allowsCast, caption.scope == publicCaptionScope,
+           caption.presentation == subtitlePresentationEpoch, subtitleLoadingURL == nil,
+           pendingSubtitleReapply == nil, caption.matchesSelection(in: player) {
+            return .shared(caption.id)
+        }
         guard subtitleLoadingURL == nil, pendingSubtitleReapply == nil,
               !infusePreviewTracks.selected(in: player),
               selectedAetherExternalSubtitle == nil, player.alignedExternalSubtitle == nil,
@@ -11421,19 +11428,28 @@ struct PlayerScreen: View {
         }
         let session = playbackSessionID, sourceGeneration = sourceSwitchGeneration
         let episodeGeneration = episodeSwitchGeneration, target = playbackMutationTarget
+        let route = UUID()
+        let preview = selectedInfuseCaption.flatMap { $0.proof.allowsCast ? $0 : nil }
         let isCurrent: @MainActor @Sendable () -> Bool = {
-            !playbackExited && coordinator.player?.activeLoadToken == loadToken
+            !playbackExited && externalRouteGeneration == route && coordinator.player?.activeLoadToken == loadToken
                 && playbackSessionID == session && sourceSwitchGeneration == sourceGeneration
                 && episodeSwitchGeneration == episodeGeneration && (curURL ?? url) == sourceURL
                 && playbackMutationTarget == target && target.stillOwnsCurrentContext(core: core)
+                && !ProfileStore.shared.needsPicker && ProfileStore.shared.pickerPresentation().pinChallenge == nil
+                && !effectivelyLive && !isTrailer && downloadedPlayback == nil && audioSidecarURL == nil
+                && (curHeaders?.isEmpty ?? true) && curDebridRef?.nativeUsenetLease == nil
                 && !hasUncommittedIssuedMedia && !persistenceBlockedForExit
         }
         acceptedCastProgress = nil
-        externalRouteGeneration = UUID()
+        externalRouteGeneration = route
         googleCast.cast(.init(owner: UUID(), url: sourceURL, title: curTitle,
-            position: currentTime, duration: duration, paused: isPaused || playbackDeadlineClock.isPaused, torrent: curIsTorrent,
+            transport: {
+                guard isCurrent(), !scrubbing, pendingLibmpvResumeSeek == nil,
+                      postFrameResumeSeekWatchdogTarget == nil, suppressedResumeFloor == nil else { return nil }
+                return (currentTime, duration, isPaused || playbackDeadlineClock.isPaused)
+            }, torrent: curIsTorrent,
             selectedServer: selectedServer, nativeBase: nativeBase, isCurrent: isCurrent,
-            caption: castCaptionSelection, currentCaption: { castCaptionSelection },
+            caption: castCaptionSelection, currentCaption: { castCaptionSelection }, preview: preview,
             takeOver: {
                 guard isCurrent() else { return }
                 if trackerResume != nil { trackerAttempt.cancel() }
@@ -13731,6 +13747,10 @@ struct PlayerScreen: View {
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         guard !googleCast.state.connecting, !googleCast.state.owned, !googleCast.state.suspended else { return nil }
         #endif
+        return publicCaptionScope
+    }
+
+    private var publicCaptionScope: InfuseSelectedCaption.Scope? {
         guard !playbackExited, !switchingEpisode, !isTrailer, !curIsTorrent,
               !hasUncommittedIssuedMedia, pendingAdvance == nil, supersededAdvance == nil,
               hasStartedPlaying, !effectivelyLive, audioSidecarURL == nil, downloadedPlayback == nil,
@@ -13786,7 +13806,7 @@ struct PlayerScreen: View {
                 infuseCaption = selected
                 if let selected { infusePreviewTracks.remember(selected, on: player) }
                 let message = selectedInfuseCaption != nil
-                    ? "Public subtitles selected. Open Play in to send them to Infuse."
+                    ? "Public subtitles selected. Choose where to send them within 10 minutes."
                     : (selected == nil ? "Could not select those subtitles. Playback stays in VortX."
                                       : "Subtitles selected for local playback.")
                 showEngineNotice(message)

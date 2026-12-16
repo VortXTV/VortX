@@ -116,15 +116,30 @@ enum GoogleCastStartPolicy {
     }
 }
 
-/// Match only a track already on the receiver. No subtitle URL, title, language or file leaves
-/// this device. Local decoder IDs and receiver IDs are separate namespaces.
+/// A displayed choice belongs to one physical receiver binding. A newly connected device or
+/// an intervening local selection must never inherit permission from the old button.
+struct GoogleCastLoadApproval: Equatable {
+    let owner: UUID
+    let binding: UUID
+    let preview: UUID?
+
+    func permits(owner: UUID, binding: UUID, currentSession: Bool, currentClient: Bool,
+                 selected: UUID?, sharing: Bool) -> Bool {
+        self.owner == owner && self.binding == binding && currentSession && currentClient
+            && (!sharing || (preview != nil && preview == selected))
+    }
+}
+
+/// Local decoder IDs and receiver IDs are separate namespaces. A shared track is
+/// identified by the adapter from the exact address and ID in this load.
 enum GoogleCastCaptionPolicy {
     enum Selection: Equatable {
         case off, localOnly
+        case shared(UUID)
         case primary(id: Int, revision: UInt64, language: String, title: String)
     }
     struct Track {
-        enum Kind { case caption, text, other }
+        enum Kind { case caption, shared, text, other }
         let id: Int
         let kind: Kind
         var language = ""
@@ -137,18 +152,24 @@ enum GoogleCastCaptionPolicy {
 
     static func action(for selected: Selection, current: Selection, owner: UUID, tracks: [Track], active: [Int]?) -> Action {
         if current == .off { return .off }
-        guard selected == current, case let .primary(_, _, language, title) = selected, !language.isEmpty,
-              language.lowercased() != "und", tracks.count <= 128,
+        guard selected == current, tracks.count <= 128,
               let active, active.count <= tracks.count, Set(active).count == active.count,
               tracks.allSatisfy({ $0.id >= 0 }), Set(tracks.map(\.id)).count == tracks.count,
               Set(active).isSubset(of: tracks.map(\.id)) else { return .unavailable }
+        let activeText = tracks.filter { $0.kind != .other && active.contains($0.id) }
+        guard activeText.count <= 1 else { return .unavailable }
+        if case .shared = selected {
+            return activeText.first?.kind == .shared ? .active : .unavailable
+        }
+        guard case let .primary(_, _, language, title) = selected, !language.isEmpty,
+              language.lowercased() != "und" else { return .unavailable }
         let matches = tracks.filter {
             $0.kind == .caption && $0.language.lowercased() == language.lowercased() && $0.title == title
         }
         guard matches.count == 1, let id = matches.first?.id else { return .unavailable }
         if active.contains(id) { return .active }
         // Leave the receiver's own active caption choice alone. Retain every other active ID.
-        guard !tracks.contains(where: { $0.kind != .other && active.contains($0.id) }) else { return .unavailable }
+        guard activeText.isEmpty else { return .unavailable }
         return .offer(owner: owner, ids: active + [id])
     }
 

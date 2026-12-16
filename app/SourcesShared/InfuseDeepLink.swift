@@ -117,6 +117,7 @@ struct PublicCaptionProof: Sendable {
     let url: URL
     private let digest: Data
     private let received: TimeInterval
+    let allowsCast: Bool
 
     var isWebVTT: Bool { url.pathExtension == "vtt" }
     var title: String { isWebVTT ? "Public WebVTT" : "Public SRT" }
@@ -165,14 +166,18 @@ struct PublicCaptionProof: Sendable {
                              options: .regularExpression) != nil else { return nil }
         }
         self.url = url
+        self.allowsCast = url.pathExtension == "vtt" && headers["access-control-allow-origin"] == "*"
+            && headers["access-control-allow-credentials"] == nil
         self.digest = Data(SHA256.hash(data: data))
         self.received = received
     }
 
     func usable(at now: TimeInterval) -> Bool { (0...600).contains(now - received) }
 
-    func release(verified: Self, consent: Bool, current: Bool, now: TimeInterval) -> ExternalSubtitle? {
+    func release(verified: Self, consent: Bool, current: Bool, now: TimeInterval,
+                 forCast: Bool = false) -> ExternalSubtitle? {
         guard consent, current, usable(at: now), verified.received >= received,
+              !forCast || (allowsCast && verified.allowsCast),
               url.absoluteString == verified.url.absoluteString, digest == verified.digest else { return nil }
         let subtitle = ExternalSubtitle(url: url, verifiedAt: verified.received)
         return subtitle.isFresh(at: now) ? subtitle : nil

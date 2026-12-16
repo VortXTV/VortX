@@ -76,6 +76,17 @@ enum InfuseReturnPolicyTests {
               proof(headers: ["content-type": "text/vtt", "cache-control": "private, max-age=90"]) == nil &&
               proof(headers: ["content-type": "text/vtt", "cache-control": "no-store"]) == nil)
         let permitted = selected.release(verified: refreshed, consent: true, current: true, now: 103)
+        let cors = ["content-type": "text/vtt", "access-control-allow-origin": "*"]
+        let cast = proof(headers: cors)!
+        let freshCast = proof(headers: cors, time: 102)!
+        check("a public WebVTT must allow anonymous cross-origin reads on both checks for Cast",
+              cast.release(verified: freshCast, consent: true, current: true, now: 103, forCast: true)?.url == subtitleURL &&
+              selected.release(verified: freshCast, consent: true, current: true, now: 103, forCast: true) == nil &&
+              cast.release(verified: refreshed, consent: true, current: true, now: 103, forCast: true) == nil &&
+              cast.release(verified: freshCast, consent: true, current: false, now: 103, forCast: true) == nil &&
+              cast.release(verified: freshCast, consent: false, current: true, now: 103, forCast: true) == nil)
+        let otherFormat = proof(srtURL, srt, headers: ["content-type": "text/srt", "access-control-allow-origin": "*"])
+        check("SRT remains outside the WebVTT receiver route", otherFormat?.allowsCast == false)
         let withSubtitle = InfuseDeepLink.playURL(stream: stream, metadata: episode, startSeconds: 754.9,
                                                   subtitle: permitted, success: success, failure: failure)!
         let subtitleItems = URLComponents(url: withSubtitle, resolvingAgainstBaseURL: false)!.queryItems!

@@ -36,7 +36,18 @@ struct GoogleCastPlaybackOverlay: View {
     @State private var seekTarget = 0.0
     @State private var scrubbing = false
     var body: some View {
-        if manager.state.owned {
+        if let approval = manager.state.approval {
+            ZStack {
+                Color.black.opacity(0.78).ignoresSafeArea()
+                ViewThatFits(in: .vertical) {
+                    prompt(approval)
+                    ScrollView { prompt(approval) }
+                }
+                .padding(16)
+            }
+            .accessibilityAddTraits(.isModal)
+            .accessibilityAction(.escape) { manager.cancelLoad(approval) }
+        } else if manager.state.owned {
             ScrollView {
             VStack(spacing: 24) {
                 HStack {
@@ -73,7 +84,7 @@ struct GoogleCastPlaybackOverlay: View {
                     case .off:
                         EmptyView()
                     case .unavailable:
-                        Text("These captions stay on this device. Choose a subtitle track on the receiver if available.")
+                        Text("The receiver hasn’t confirmed these captions. Choose a subtitle track there if available.")
                     case .active:
                         Text("Matching captions are on.")
                     case .offer(let owner, let ids):
@@ -103,6 +114,33 @@ struct GoogleCastPlaybackOverlay: View {
             .background(Theme.Palette.canvas).foregroundStyle(Theme.Palette.textPrimary)
             .buttonStyle(.plain)
         }
+    }
+
+    private func prompt(_ approval: GoogleCastLoadApproval) -> some View {
+        VStack(spacing: 16) {
+            Text("Cast to \(manager.state.device)?").font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
+            if approval.preview != nil {
+                Text("You can also send the address of the public WebVTT file you previewed. The receiver downloads that file separately.")
+                Button(manager.state.verifyingPreview ? "Checking subtitles…" : "Send video and public subtitles") {
+                    manager.confirmLoad(approval, sharing: true)
+                }
+                .frame(minHeight: 44)
+                .disabled(manager.state.verifyingPreview)
+            }
+            Button(approval.preview == nil ? "Send video" : "Send video only") {
+                manager.confirmLoad(approval, sharing: false)
+            }
+            .frame(minHeight: 44)
+            .disabled(manager.state.verifyingPreview)
+            Button("Cancel", role: .cancel) { manager.cancelLoad(approval) }
+                .frame(minHeight: 44)
+        }
+        .padding(24).frame(maxWidth: 440)
+        .multilineTextAlignment(.center)
+        .background(Theme.Palette.canvas, in: RoundedRectangle(cornerRadius: 22))
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .buttonStyle(.bordered)
     }
 }
 #endif

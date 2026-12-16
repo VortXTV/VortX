@@ -205,6 +205,25 @@ import Foundation
 
         typealias Captions = GoogleCastCaptionPolicy
         let chosen = Captions.Selection.primary(id: 2, revision: 4, language: "en", title: "English")
+        let route = UUID(), preview = UUID()
+        let permission = GoogleCastLoadApproval(owner: owner, binding: route, preview: preview)
+        func allows(owner current: UUID, binding: UUID, selected: UUID?, sameSession: Bool = true,
+                    sameClient: Bool = true, sharing: Bool = true) -> Bool {
+            permission.permits(owner: current, binding: binding, currentSession: sameSession, currentClient: sameClient,
+                               selected: selected, sharing: sharing)
+        }
+        check("only this selected receiver and viewer preview can receive both addresses",
+              allows(owner: owner, binding: route, selected: preview) &&
+              !allows(owner: other, binding: route, selected: preview) &&
+              !allows(owner: owner, binding: UUID(), selected: preview) &&
+              !allows(owner: owner, binding: route, selected: preview, sameSession: false) &&
+              !allows(owner: owner, binding: route, selected: preview, sameClient: false) &&
+              !allows(owner: owner, binding: route, selected: UUID()) &&
+              !allows(owner: owner, binding: route, selected: nil) &&
+              allows(owner: owner, binding: route, selected: nil, sharing: false))
+        check("a video-only approval cannot be upgraded later",
+              !GoogleCastLoadApproval(owner: owner, binding: route, preview: nil).permits(owner: owner, binding: route,
+                  currentSession: true, currentClient: true, selected: nil, sharing: true))
         let english = Captions.Track(id: 11, kind: .caption, language: "EN", title: "English")
         let audio = Captions.Track(id: 13, kind: .other)
         let otherText = Captions.Track(id: 15, kind: .text)
@@ -215,6 +234,14 @@ import Foundation
                                    tracks: tracks ?? [english, audio], active: active)
         }
         let french = Captions.Selection.primary(id: 8, revision: 5, language: "fr", title: "French")
+        let publicTrack = Captions.Track(id: 16, kind: .shared)
+        let approved = Captions.Selection.shared(preview)
+        check("only a current, active, echoed public caption is confirmed",
+              offer(approved, tracks: [audio, publicTrack], active: [13, 16]) == .active &&
+              offer(approved, tracks: [audio, publicTrack], active: [13]) == .unavailable &&
+              offer(approved, tracks: [audio, otherText], active: [13, 15]) == .unavailable &&
+              offer(approved, tracks: [audio, publicTrack], active: [13, 16], current: .shared(UUID())) == .unavailable &&
+              offer(approved, tracks: [audio, publicTrack], active: [13, 16], current: .off) == .off)
         for active in [[13], [13, 11]] {
             check("a selection changed during connection cannot publish an old offer or active claim",
                   offer(active: active, current: .off) == .off &&
@@ -225,6 +252,8 @@ import Foundation
         check("only the receiver's own matching caption ID joins the active audio",
               offer() == .offer(owner: owner, ids: [13, 11]))
         check("an already active caption stays untouched", offer(active: [11, 13]) == .active)
+        check("a receiver reporting several active text tracks cannot confirm a single choice",
+              offer(tracks: [english, otherText, audio], active: [11, 13, 15]) == .unavailable)
         check("a different active text track is never replaced silently",
               offer(tracks: [english, otherText, audio], active: [13, 15]) == .unavailable)
         check("explicit Off and local-only subtitles never offer a remote change",

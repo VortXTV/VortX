@@ -57,7 +57,11 @@ struct InfuseCaptionPicker: View {
                 .textInputAutocapitalization(.never)
                 #endif
                 .disabled(checking)
+            #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+            Text("Preview selects the file locally. Within 10 minutes, use Play in for Infuse or choose Cast for supported public WebVTT. You’ll be asked before sharing both addresses.")
+            #else
             Text("Preview downloads the file and selects it in VortX. To send the video and subtitle addresses to Infuse, choose the separate send option in Play in within 10 minutes.")
+            #endif
             if failed {
                 Text("Could not verify that public subtitle file. Check the address or keep playing here.")
             }
@@ -169,8 +173,11 @@ struct InfuseSelectedCaption: Identifiable {
     }
 
     func selected(in player: any PlayerEngine) -> Bool {
-        permit() && proof.usable(at: Date().timeIntervalSinceReferenceDate)
-            && player.subtitleAlignmentRevision == revision && player.secondarySubtitleID < 0
+        proof.usable(at: Date().timeIntervalSinceReferenceDate) && matchesSelection(in: player)
+    }
+
+    func matchesSelection(in player: any PlayerEngine) -> Bool {
+        permit() && player.subtitleAlignmentRevision == revision && player.secondarySubtitleID < 0
             && isMountedTrack(in: player)
     }
 
@@ -192,9 +199,10 @@ struct InfuseSelectedCaption: Identifiable {
         return false
     }
 
-    func release(consent: Bool, current: @MainActor () -> Bool) async -> ExternalSubtitle? {
+    func release(consent: Bool, current: @MainActor () -> Bool, forCast: Bool = false) async -> ExternalSubtitle? {
         guard consent, current(), let (fresh, _) = await Self.read(proof.url), !Task.isCancelled else { return nil }
-        return proof.release(verified: fresh, consent: consent, current: current(), now: Date().timeIntervalSinceReferenceDate)
+        return proof.release(verified: fresh, consent: consent, current: current(),
+                             now: Date().timeIntervalSinceReferenceDate, forCast: forCast)
     }
 }
 
