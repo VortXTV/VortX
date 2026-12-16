@@ -272,12 +272,15 @@ mod child_supervisor {
                 return;
             }
             match target.try_wait() {
-                Ok(Some(_)) => return,
+                // The caller sees this helper's status. Never let a target crash
+                // (even after a final event) become a clean playback exit.
+                Ok(Some(status)) if status.success() => return,
+                Ok(Some(_)) => std::process::exit(1),
                 Ok(None) => std::thread::sleep(POLL_INTERVAL),
                 Err(_) => {
                     let _ = target.kill();
                     let _ = target.wait();
-                    return;
+                    std::process::exit(1);
                 }
             }
         }
@@ -418,6 +421,38 @@ mod child_supervisor {
         }
 
         #[test]
+        fn failed_target_cannot_look_like_a_clean_end() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("failed-target");
+            let program = std::env::current_exe().unwrap();
+            let args = harness_args("child_supervisor::tests::supervised_target_entry");
+            let mut command = SupervisedChild::command(&program, &args).unwrap();
+            command
+                .args(harness_args(
+                    "child_supervisor::tests::supervisor_watchdog_entry",
+                ))
+                .env(CASE_ENV, "target-failed")
+                .env(TARGET_PID_ENV, &target)
+                .env(RECEIPT_ENV, dir.path().join("receipt"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut child =
+                SupervisedChild::spawn_with_private_env(command, &[(PRIVATE_ENV, "target-only")])
+                    .unwrap();
+            child.start().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(exit) = child.try_wait().unwrap() {
+                    assert!(target.is_file());
+                    assert!(!exit.success(), "the failed player must not advance");
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        }
+
+        #[test]
         #[ignore]
         fn supervisor_surrogate_entry() {
             let case = std::env::var(CASE_ENV).expect("supervisor test case");
@@ -479,6 +514,9 @@ mod child_supervisor {
             let target_pid =
                 PathBuf::from(std::env::var_os(TARGET_PID_ENV).expect("target pid path"));
             std::fs::write(target_pid, std::process::id().to_string()).expect("write target pid");
+            if std::env::var(CASE_ENV).as_deref() == Ok("target-failed") {
+                std::process::exit(9);
+            }
             loop {
                 std::thread::sleep(Duration::from_secs(60));
             }

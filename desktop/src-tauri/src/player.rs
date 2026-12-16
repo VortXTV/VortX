@@ -809,7 +809,9 @@ impl PlaybackEvents {
             {
                 Ended(*active)
             }
-            (Some("start-file" | "file-loaded" | "end-file"), _) | (None, _) => Invalid,
+            (Some("start-file" | "file-loaded" | "end-file" | "queue-overflow"), _) | (None, _) => {
+                Invalid
+            }
             _ => return,
         };
     }
@@ -1330,11 +1332,13 @@ mod tests {
 
         let mut broken = end.clone();
         broken["file_error"] = json!("decode");
+        let lost = json!({"event":"queue-overflow"});
         for sequence in [
             vec![&end],
             vec![&start, &end],
             vec![&start, &start, &loaded, &end],
             vec![&start, &loaded, &broken],
+            vec![&start, &loaded, &lost, &end],
             vec![&start, &loaded, &end, &start],
             vec![&start, &loaded, &end, &end],
         ] {
