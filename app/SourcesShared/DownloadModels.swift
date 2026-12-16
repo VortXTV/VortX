@@ -18,6 +18,25 @@ enum DownloadState: String, Codable, Sendable {
     case failed
 }
 
+/// Rebuilt from the current free space and mounted tasks for each admission.
+/// The visible file prefix has already reduced free space. Never add it again.
+struct DownloadStorageBudget {
+    static let progressWindow: Int64 = 8_000_000
+    private var available: Int64
+
+    init(freeBytes: Int64) {
+        available = max(0, freeBytes) - 200 * 1024 * 1024
+    }
+
+    mutating func reserve(total: Int64, done: Int64) -> Bool {
+        let remaining = total > 0 ? max(0, total - max(0, done)) : Self.progressWindow
+        guard remaining > 0 else { return true }
+        guard remaining <= available else { return false }
+        available -= remaining
+        return true
+    }
+}
+
 /// Display only. A resume token or suspended task may allow byte reuse. The server can still refuse.
 enum DownloadRetryAction: String {
     case start = "Start", retry = "Retry", resume = "Resume", restart = "Restart"

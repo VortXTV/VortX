@@ -47,6 +47,22 @@ enum DownloadStorageAccountingTests {
               "measure installed packages on reconciliation and install")
         check(ios.contains("store.recordedSize(of: [record])") && tv.contains("store.recordedSize(of: [record])"),
               "single rows share the package-aware group formatter")
+        let mib: Int64 = 1_048_576
+        for workers in 1...5 {
+            var budget = DownloadStorageBudget(freeBytes: (200 + 40 * Int64(workers)) * mib)
+            for _ in 0..<workers {
+                check(budget.reserve(total: 60 * mib, done: 20 * mib), "each active job reserves its remaining bytes")
+            }
+            check(!budget.reserve(total: 1, done: 0), "retain the margin with \(workers) active workers")
+        }
+        var unknown = DownloadStorageBudget(freeBytes: 200 * mib + 8_000_000)
+        check(unknown.reserve(total: 0, done: 8_000_000), "retain a progress window for unknown bodies")
+        check(!unknown.reserve(total: 0, done: 0), "two unknown bodies cannot spend the same bytes")
+        var huge = DownloadStorageBudget(freeBytes: .max)
+        check(!huge.reserve(total: .max, done: .min), "an impossible total cannot overflow")
+        var tiny = DownloadStorageBudget(freeBytes: -1)
+        check(tiny.reserve(total: 2, done: 2), "no allocation for a completed transfer")
+        check(!tiny.reserve(total: 2, done: 1), "one remaining byte needs positive headroom")
         var item = fixture()
         check(item.fractionComplete == 0.25, "old time coverage survives while in flight")
         item.state = .completed

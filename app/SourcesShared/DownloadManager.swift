@@ -1163,32 +1163,66 @@ final class DownloadManager: NSObject, ObservableObject {
 
     // MARK: Task lifecycle
 
-    /// Fail EARLY with a clear message when the Downloads volume can't hold the expected file, instead of
-    /// letting iOS run a full multi-GB transfer that ends in an opaque -3000 "cannot create file". Returns
-    /// true only on a HARD shortfall; an unknown size (bytesTotal == 0) is allowed through.
-    private func storageShortfall(for record: DownloadRecord) -> Bool {
-        guard record.bytesTotal > 0 else { return false }
-        // Only the REMAINING bytes still have to be written. A resumed (or -3000 self-heal restarted) partial
-        // already occupies its downloaded bytes on the volume, so comparing the FULL size double-counted them
-        // and failed a nearly-complete resume as "not enough storage" with ample free space (the reported bug).
-        let remaining = max(0, record.bytesTotal - record.bytesDone)
-        guard remaining > 0 else { return false }
+    private func freeSpace(at directory: URL) -> Int64? {
         #if os(iOS)
-        // ForImportantUsage reports the space the OS will actually free (purgeable caches included) for a
-        // user-initiated write, so the raw key does not UNDER-report free space and false-fail. tvOS lacks it.
-        let free = (try? DownloadStore.downloadsDirectory.resourceValues(
+        // Include caches that iOS can purge for a user-initiated download. tvOS lacks this key.
+        return (try? directory.resourceValues(
             forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
         #else
-        let free = (try? DownloadStore.downloadsDirectory.resourceValues(
+        return (try? directory.resourceValues(
             forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity.map(Int64.init)
         #endif
-        guard let free else { return false }
-        // Need the remaining bytes plus a ~200 MB margin (the background daemon stages a temp copy before the move).
-        return free < remaining + 200 * 1024 * 1024
+    }
+
+    private func sameVolume(_ lhs: URL, _ rhs: URL) -> Bool {
+        if lhs == rhs { return true }
+        #if os(macOS)
+        // Two different selected folders can share a volume. Use the current mount, never its display name.
+        let fm = FileManager.default
+        guard let left = try? fm.attributesOfItem(atPath: lhs.path)[.systemNumber] as? NSNumber,
+              let right = try? fm.attributesOfItem(atPath: rhs.path)[.systemNumber] as? NSNumber else { return true }
+        return left == right
+        #else
+        return true
+        #endif
+    }
+
+    /// Rebuild on the main actor from the live ownership maps. Releasing a task releases its claim,
+    /// even when a cancelled worker later sends another delegate callback.
+    private func storageShortfall(for record: DownloadRecord) -> Bool {
+        guard let directory = store.storedFileURL(for: record)?.deletingLastPathComponent(),
+              let free = freeSpace(at: directory) else { return false }
+        var budget = DownloadStorageBudget(freeBytes: free)
+        guard budget.reserve(total: record.bytesTotal, done: record.bytesDone) else { return true }
+        #if os(macOS)
+        let active = Set(taskForRecord.keys).union(macExternalTasks.keys)
+        #else
+        let active = taskForRecord.keys
+        #endif
+        for id in active where id != record.id {
+            guard let row = store.progressRecord(id: id), row.state == .downloading else { continue }
+            #if os(macOS)
+            if let external = macExternalTasks[id] {
+                guard row.macDownloadAttemptID == external.attempt else { continue }
+            } else {
+                guard let task = taskForRecord[id], task.taskIdentifier == row.taskIdentifier else { continue }
+            }
+            #else
+            guard let task = taskForRecord[id], task.taskIdentifier == row.taskIdentifier else { continue }
+            #endif
+            guard let folder = store.storedFileURL(for: row)?.deletingLastPathComponent(),
+                  sameVolume(directory, folder) else { continue }
+            guard budget.reserve(total: row.bytesTotal, done: row.bytesDone) else { return true }
+        }
+        return false
     }
 
     private func startTask(for record: DownloadRecord, url: URL) -> DownloadStartDisposition {
-        if storageShortfall(for: record) {
+        var start = record
+        // Only a genuine resume can claim credit for the previous prefix.
+        if resumeData[record.id]?.isEmpty == true { resumeData[record.id] = nil }
+        if resumeData[record.id] == nil { start.bytesDone = 0 }
+        if storageShortfall(for: start) {
             store.update(id: record.id) {
                 $0.state = .failed
                 $0.errorText = "Not enough storage to save this download. Free up space and try again."
@@ -1205,7 +1239,11 @@ final class DownloadManager: NSObject, ObservableObject {
         } else {
             task = makeTask(on: session, url: url, headers: nativeSources[record.id] == nil ? record.headers : nil)
         }
-        store.update(id: record.id) { $0.state = .downloading; $0.errorText = nil }
+        store.update(id: record.id) {
+            $0.state = .downloading
+            $0.bytesDone = start.bytesDone
+            $0.errorText = nil
+        }
         bind(task: task, to: record.id, on: session)
         // Persist the destination filename on the task (survives relaunch via the background session). See
         // the matching note in resume(): this is how the off-main delegate recovers the destination after a
@@ -1486,8 +1524,9 @@ final class DownloadManager: NSObject, ObservableObject {
             return .rejected
         }
         let directory = destination.deletingLastPathComponent()
-        if let free = (try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity,
-           record.bytesTotal > Int64(free) {
+        var start = record
+        start.bytesDone = 0
+        if storageShortfall(for: start) {
             parkMacDownload(id, message: String(localized: "Free up space on the selected download drive and try again."))
             return .rejected
         }
@@ -1528,11 +1567,29 @@ final class DownloadManager: NSObject, ObservableObject {
         } else { admitsPeer = nil }
         let transfer = MacExternalDownloadTransfer(request: request, directory: directory, locationID: location, filename: filename,
             admitsPeer: admitsPeer,
+            reserveLength: { [weak self] total in
+                guard let self, self.macExternalTasks[id]?.attempt == attempt,
+                      var row = self.store.progressRecord(id: id), row.macDownloadAttemptID == attempt,
+                      row.state == .downloading, self.mayTransfer(row), !self.sourceExpired(for: row),
+                      self.store.storedFileURL(for: row)?.deletingLastPathComponent() == directory else { return false }
+                row.bytesDone = 0
+                row.bytesTotal = total
+                guard !self.storageShortfall(for: row) else { return false }
+                self.store.update(id: id, persistIndex: false) { $0.bytesTotal = total }
+                return true
+            },
             progress: { [weak self] done, total in
                 Task { @MainActor in
                     guard let self, self.macExternalTasks[id]?.attempt == attempt,
-                          let row = self.store.record(id: id), row.state == .downloading else { return }
+                          var row = self.store.progressRecord(id: id), row.macDownloadAttemptID == attempt,
+                          row.state == .downloading else { return }
                     if localPeer, self.sourceExpired(for: row) { self.failNativeSource(id: id); return }
+                    row.bytesDone = done
+                    if total <= 0, self.storageShortfall(for: row) {
+                        self.parkMacDownload(id, message: String(localized: "Free up space on the selected download drive and try again."))
+                        self.macExternalTasks[id]?.transfer.cancel()
+                        return
+                    }
                     self.store.update(id: id, persistIndex: false) {
                         $0.bytesDone = done
                         if total > 0 { $0.bytesTotal = total }
@@ -1894,9 +1951,11 @@ final class DownloadManager: NSObject, ObservableObject {
         // native/torrent task and let its late callback corrupt a resumed task with the same record id.
         guard session.configuration.identifier == Self.backgroundSessionIdentifier else { return nil }
         guard let filename else { return nil }
-        // A pre-upgrade transfer may finish before reconciliation sees it.
+        // A pre-upgrade transfer may finish before reconciliation sees it. A delayed callback
+        // after a storage refusal must never promote the failed row by filename.
         return store.records.first {
-            $0.macDownloadLocationID == nil && $0.localFilename == filename && $0.state != .completed &&
+            $0.macDownloadLocationID == nil && $0.localFilename == filename &&
+            $0.state != .completed && $0.state != .failed &&
                 ($0.taskIdentifier == nil || $0.taskIdentifier == task.taskIdentifier) &&
                 (taskForRecord[$0.id] == nil || taskForRecord[$0.id] === task) &&
                 !NativeDownloadOwner.isPersonalFile($0.remoteURL) && !$0.isTorrent && !sourceExpired(for: $0)
@@ -2085,21 +2144,41 @@ extension DownloadManager: URLSessionDownloadDelegate {
                                 didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                                 totalBytesExpectedToWrite: Int64) {
         Task { @MainActor [weak self] in
-            guard let self, let id = self.recordID(for: downloadTask, on: session) else { return }
+            guard let self, let id = self.recordID(for: downloadTask, on: session),
+                  self.taskForRecord[id] === downloadTask,
+                  let row = self.store.progressRecord(id: id), row.state == .downloading else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            if let last = self.lastProgressPush[id],
-               totalBytesWritten - last.bytes < 8_000_000, now - last.at < 0.5 {
+            let changed = totalBytesExpectedToWrite > row.bytesTotal || totalBytesWritten < row.bytesDone
+            if !changed, let last = self.lastProgressPush[id],
+               totalBytesWritten - last.bytes < DownloadStorageBudget.progressWindow, now - last.at < 0.5 {
                 return
             }
-            if let row = self.store.record(id: id), row.remoteURL == Self.peerSourceMarker, self.sourceExpired(for: row) {
+            if row.remoteURL == Self.peerSourceMarker, self.sourceExpired(for: row) {
                 self.failNativeSource(id: id)
                 self.fillAvailableSlots()
                 return
             }
+            var current = row
+            current.bytesDone = totalBytesWritten
+            current.bytesTotal = max(0, totalBytesExpectedToWrite)
+            if (changed || self.lastProgressPush[id] == nil || current.bytesTotal == 0),
+               self.storageShortfall(for: current) {
+                downloadTask.taskDescription = nil
+                downloadTask.cancel()
+                self.store.update(id: id) {
+                    $0.state = .failed
+                    $0.bytesDone = 0
+                    $0.bytesTotal = current.bytesTotal
+                    $0.errorText = "Not enough storage to save this download. Free up space and try again."
+                }
+                self.releaseNativeSource(id: id)
+                self.clearTask(id: id)
+                return
+            }
             self.lastProgressPush[id] = (bytes: totalBytesWritten, at: now)
             self.store.update(id: id, persistIndex: false) {
-                $0.bytesDone = totalBytesWritten
-                if totalBytesExpectedToWrite > 0 { $0.bytesTotal = totalBytesExpectedToWrite }
+                $0.bytesDone = current.bytesDone
+                $0.bytesTotal = current.bytesTotal
             }
         }
     }
@@ -2252,7 +2331,14 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     $0.errorText = finalFailureText ?? String(localized: "Could not save downloaded file")
                 } else {
                     $0.state = .completed
-                    $0.bytesDone = max($0.bytesDone, $0.bytesTotal)
+                    // The installed file is authoritative, even if its last progress tick was
+                    // coalesced or a background completion arrived before reconnection.
+                    if srcBytes > 0 {
+                        $0.bytesDone = Int64(srcBytes)
+                        $0.bytesTotal = Int64(srcBytes)
+                    } else {
+                        $0.bytesDone = max($0.bytesDone, $0.bytesTotal)
+                    }
                     $0.errorText = nil
                 }
             }

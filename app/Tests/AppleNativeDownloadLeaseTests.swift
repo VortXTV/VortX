@@ -126,7 +126,7 @@ enum AppleNativeDownloadLeaseTests {
             source += try function(manager, marker) + "\n"
         }
         if baseline.isEmpty {
-            for marker in ["private func releaseNativeSource(", "private func nativeSourceDidClose(", "private func failNativeSource(",
+            for marker in ["private func storageShortfall(", "private func releaseNativeSource(", "private func nativeSourceDidClose(", "private func failNativeSource(",
                            "nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,\n                                willPerformHTTPRedirection",
                            "nonisolated static func nativeDownloadFailureDetail(", "private func startMacExternalTask(",
                            "private func parkMacDownload(", "private func finishMacExternalTask(",
@@ -417,6 +417,7 @@ let NSURLSessionDownloadTaskResumeData = "synthetic-resume-data"
     func updateMacTransfer(id: UUID, _ change: (inout DownloadRecord) -> Void) throws { update(id: id, change) }
     #endif
     func record(id: UUID) -> DownloadRecord? { records.first { $0.id == id } }
+    func progressRecord(id: UUID) -> DownloadRecord? { record(id: id) }
     func refreshSeasonBoundaries(libraryID: String, type: String, owner: PlaybackMutationTarget, afterEnqueuing: DownloadRecord) {}
     /// How often the whole index was written, as the production store writes it on each change.
     var indexWrites = 0
@@ -467,11 +468,16 @@ final class MacExternalDownloadTransfer: Sendable {
     let completion: @Sendable (Result<StagedFile, Failure>) -> Void
     @MainActor private var reserve: (@Sendable (UInt64) async -> Bool)?
     let admitsPeer: (@MainActor @Sendable () -> Bool)?
+    let reserveLength: @MainActor @Sendable (Int64) -> Bool
+    let progress: @Sendable (Int64, Int64) -> Void
     init(request: URLRequest, directory: URL, locationID: UUID, filename: String,
          admitsPeer: (@MainActor @Sendable () -> Bool)? = nil,
+         reserveLength: @escaping @MainActor @Sendable (Int64) -> Bool,
          progress: @escaping @Sendable (Int64, Int64) -> Void,
          completion: @escaping @Sendable (Result<StagedFile, Failure>) -> Void) {
         self.admitsPeer = admitsPeer
+        self.reserveLength = reserveLength
+        self.progress = progress
         self.completion = completion
     }
     @MainActor func start(reserve: @escaping @Sendable (UInt64) async -> Bool) { self.reserve = reserve }
@@ -504,8 +510,14 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
     let backgroundSession = URLSession(configuration: .background(withIdentifier: DownloadManager.backgroundSessionIdentifier))
     var bgTask = UIBackgroundTaskIdentifier.invalid
     var insufficientStorage = false
+    var volumeFree: Int64 = .max
     var isProtectedDataAvailable = true
+    #if BASELINE
     func storageShortfall(for record: DownloadRecord) -> Bool { insufficientStorage }
+    #else
+    func freeSpace(at directory: URL) -> Int64? { insufficientStorage ? 0 : volumeFree }
+    func sameVolume(_ lhs: URL, _ rhs: URL) -> Bool { lhs.path == rhs.path }
+    #endif
     nonisolated func logDownload(_ message: String) { LogLedger.shared.add(message) }
     nonisolated func beginByteBackgroundEventWork(for session: URLSession) -> HLSBackgroundEventBarrier? { nil }
     static func finishBackgroundEventWork(_ barrier: HLSBackgroundEventBarrier?) {}
@@ -989,6 +1001,47 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         let refusedLease = makeLease(); let refused = await admit(refusedLease)
         check("actual storage admission refusal closes native operation", refused.state == .failed && refusedLease.isClosed)
         manager.insufficientStorage = false
+
+        let mib: Int64 = 1_048_576
+        manager.volumeFree = 300 * mib
+        let smallLease = makeLease(), extraLease = makeLease()
+        let small = await admit(smallLease)
+        let extra = await admit(extraLease)
+        let smallTask = manager.taskForRecord[small.id]!, extraTask = manager.taskForRecord[extra.id]!
+        func report(_ task: URLSessionDownloadTask, written: Int64, length: Int64) async {
+            manager.urlSession(manager.foregroundSession, downloadTask: task, didWriteData: 1,
+                               totalBytesWritten: written, totalBytesExpectedToWrite: length)
+            await flush()
+        }
+        await report(smallTask, written: 1, length: 60 * mib)
+        await report(extraTask, written: 1, length: 60 * mib)
+        check("two first lengths cannot spend the same reserve", !smallTask.cancelled && !smallLease.isClosed
+              && extraTask.cancelled && extraLease.isClosed && manager.store.record(id: extra.id)?.state == .failed)
+        await report(smallTask, written: 2, length: 120 * mib)
+        check("a larger response bypasses progress throttling and closes only its owner",
+              smallTask.cancelled && smallLease.isClosed && manager.store.record(id: small.id)?.state == .failed)
+        manager.cancel(id: small.id); manager.cancel(id: extra.id)
+        let unknownLease = makeLease(), unknown = await admit(unknownLease)
+        let unknownTask = manager.taskForRecord[unknown.id]!
+        await report(unknownTask, written: 1, length: -1)
+        manager.volumeFree = 201 * mib
+        await report(unknownTask, written: 9 * mib, length: -1)
+        check("unknown bodies must keep room for the next progress interval",
+              unknownTask.cancelled && unknownLease.isClosed && manager.store.record(id: unknown.id)?.state == .failed)
+        manager.cancel(id: unknown.id)
+        manager.volumeFree = 300 * mib
+        for token in [Data(), Data([42])] {
+            manager.maxConcurrentDownloads = 0
+            let admission = await admit(makeLease())
+            manager.store.update(id: admission.id) { $0.bytesDone = 50 * mib; $0.bytesTotal = 120 * mib }
+            manager.resumeData[admission.id] = token
+            manager.maxConcurrentDownloads = 2
+            manager.fillAvailableSlots()
+            check("only nonempty resume data can claim a saved prefix",
+                  manager.store.record(id: admission.id)?.state == (token.isEmpty ? .failed : .downloading))
+            manager.cancel(id: admission.id)
+        }
+        manager.volumeFree = .max
         let networkLease = makeLease(); let network = await admit(networkLease)
         let privateURL = URL(string: "http://127.0.0.1:11470/nzb/stream?key=must-not-export")!
         let privateError = NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost, userInfo: [
@@ -1052,7 +1105,13 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         check("external row freezes the chosen drive and bypasses the OS temp download task",
               external.macDownloadLocationID == locationA && mac.taskForRecord[external.id] == nil &&
               reservedFirst && mac.store.record(id: external.id)?.macDownloadStagedFileID == 1)
+        mac.volumeFree = 300 * mib
+        check("selected drive refuses a length before reading the body", !oldAttempt.transfer.reserveLength(150 * mib))
+        check("selected drive publishes the actual admitted length", oldAttempt.transfer.reserveLength(60 * mib)
+              && mac.store.record(id: external.id)?.bytesTotal == 60 * mib)
+        mac.volumeFree = .max
         mac.pause(id: external.id)
+        check("cancelled selected-drive attempt cannot announce another length", !oldAttempt.transfer.reserveLength(1))
         MacDownloadLocations.shared.selectedLocationID = locationB
         mac.resume(id: external.id)
         check("resume waits for the old direct writer to close", mac.macExternalTasks[external.id]?.attempt == oldAttempt.attempt
@@ -1075,6 +1134,23 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         check("previous completed Mac records keep their verified original filename",
               previousCompletion.macDownloadFilename == previousCompletion.localFilename)
 
+        for sealed in [false, true] {
+            mac.volumeFree = 211 * mib
+            let body = await mac.download(stream: CoreStream(), meta: meta(), resolvedURL: mediaURL,
+                                          sourceName: nil, qualityText: nil, nativeOwner: NativeDownloadOwner())
+            let writer = mac.macExternalTasks[body.id]!.transfer
+            let admitted = await writer.reserveFile()
+            check("selected drive admits an unknown body with one window free", admitted && writer.reserveLength(0))
+            mac.volumeFree = 204 * mib
+            writer.progress(7 * mib, sealed ? 7 * mib : 0)
+            await flush()
+            writer.completion(.success(.init(bytes: 7 * mib)))
+            await flush()
+            check("unknown bodies pause on growth but need no further space after sealing",
+                  mac.store.record(id: body.id)?.state == (sealed ? .completed : .paused))
+            mac.cancel(id: body.id)
+        }
+        mac.volumeFree = .max
         let removed = await mac.download(stream: CoreStream(), meta: meta(), resolvedURL: mediaURL,
                                          sourceName: nil, qualityText: nil, nativeOwner: NativeDownloadOwner())
         let pendingRemoval = mac.macExternalTasks[removed.id]!
@@ -1208,6 +1284,12 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
             try await deliverLegacyCompletion()
             check("an ordinary completed file is never replaced by a duplicate relaunch callback",
                   (try? Data(contentsOf: destination)) == preserved && manager.store.record(id: paused.id)?.state == .completed)
+            paused.state = .failed
+            paused.taskIdentifier = nil
+            manager.store.upsert(paused)
+            try await deliverLegacyCompletion()
+            check("a late background finish cannot revive a failed storage admission",
+                  manager.store.record(id: paused.id)?.state == .failed && (try? Data(contentsOf: destination)) == preserved)
             paused.state = .downloading
             paused.taskIdentifier = staleTask.taskIdentifier + 1
             manager.store.upsert(paused)
@@ -1227,6 +1309,8 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
             try FileManager.default.removeItem(at: destination)
             staleTask.request = URLRequest(url: URL(string: paused.remoteURL)!)
             try await deliverLegacyCompletion()
+            check("an unreported length uses the installed file size after relaunch",
+                  manager.store.record(id: paused.id)?.bytesDone == 8 && manager.store.record(id: paused.id)?.bytesTotal == 8)
             check("ordinary signed background completion still installs its own bytes after relaunch",
                   (try? Data(contentsOf: destination)) == Data([0, 0, 0, 24, 102, 116, 121, 112]) &&
                   manager.store.record(id: paused.id)?.state == .completed)

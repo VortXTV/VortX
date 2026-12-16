@@ -183,6 +183,11 @@ final class DownloadStore: ObservableObject {
 
     func record(id: UUID) -> DownloadRecord? { records.first { $0.id == id } }
 
+    /// Scheduling cannot wait for the next coalesced UI publication to see a new response length.
+    func progressRecord(id: UUID) -> DownloadRecord? {
+        pendingProgressRecords[id] ?? record(id: id)
+    }
+
     func playableDownload(id: UUID, expected: PlaybackMeta) -> AppleDownloadedPlayback? {
         guard let current = record(id: id) else {
             return ServerOriginalStore.shared.playback(id: id, expected: expected)
