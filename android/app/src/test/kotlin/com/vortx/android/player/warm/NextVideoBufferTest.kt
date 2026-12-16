@@ -170,6 +170,7 @@ class NextVideoBufferTest {
             { code(200) }, { code(416) }, { header("Content-Encoding", "br") },
             { header("Content-Type", "application/vnd.apple.mpegURL") }, { header("Content-Type", "text/html") },
             { header("Content-Type", "video/mp4, text/html") }, { header("Content-Encoding", "") },
+            { header("Content-Type", "video/mp4; charset=utf-8, text/html") },
             { header("Transfer-Encoding", "chunked") },
             { header("Content-Length", "20000") }, { removeHeader("Content-Range") },
             { header("Content-Range", "bytes 0-31/99999999999999999999999") },
@@ -190,7 +191,7 @@ class NextVideoBufferTest {
     }
 
     @Test fun deliveryMustMatchTheAdmittedDestinationAndRange() {
-        val exact = "https://media.example/Part%2F1.mp4?signature=x%2By&flag=one&flag=two"
+        val exact = "https://media.example/Part%2F1.mp4?signature=x%2By,z%20w&flag=one&flag=two"
         val signed = EpisodeOrigin().apply {
             redirect = exact
             edit = { header("Content-Type", "video/mp4; codecs=\"avc1, mp4a\"") }
@@ -234,7 +235,7 @@ class NextVideoBufferTest {
         for (forbidden in listOf("http://media.example/serve", "https://localhost/o",
             "https://127.0.0.1/a", "https://0x7f000001/a", "https://[::1]/a", "https://192.168.1.4/x",
             "https://u:p@media.example/a", "https://media.example/x.m3u8?x=1", "https://media.example/x.mpd",
-            "https://media.example/a#ignored", EpisodeOrigin.link)) {
+            "https://media.example/a#ignored", "https://media.example/a, /other", EpisodeOrigin.link)) {
             val origin = EpisodeOrigin().apply { redirect = forbidden }
             assertThrows(forbidden, IOException::class.java) { origin.buffered() }
             assertEquals(forbidden, 1, origin.requests.size)

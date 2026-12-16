@@ -140,9 +140,23 @@ final class NextVideoBuffer: Sendable {
             return modified
         }
 
+        // Content-Type is single-valued. The pinned client joins repeated
+        // fields with a comma, which is valid only inside a quoted parameter.
+        private static func singleMediaType(_ value: String) -> Bool {
+            var quoted = false, escaped = false
+            for character in value {
+                if escaped { escaped = false }
+                else if quoted && character == "\\" { escaped = true }
+                else if character == "\"" { quoted.toggle() }
+                else if character == "," && !quoted { return false }
+            }
+            return !quoted
+        }
+
         init(_ head: Head, requested: Range<Int>, expectedSize: Int64?) throws {
             let headers = head.headers
-            let type = headers["content-type"]?.lowercased()
+            guard let media = headers["content-type"], Self.singleMediaType(media) else { throw Refusal.invalid }
+            let type = media.lowercased()
                 .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first?
                 .trimmingCharacters(in: .whitespaces)
             guard head.statusCode == 206, headers["transfer-encoding"] == nil, let type,
@@ -315,7 +329,10 @@ final class NextVideoBuffer: Sendable {
                 (file, start) = try await read(url, range: 0..<headBytes, expectedSize: expectedSize,
                                                expected: nil, stream: stream, current: current)
             } catch Refusal.redirect(let location) {
+                // A comma may be signed into a URL. A folded field separator
+                // must never be percent-encoded into a different destination.
                 guard location.utf8.count <= maximumURLBytes,
+                      !location.contains(", "), !location.contains(",\t"),
                       let next = URL(string: location, relativeTo: url)?.absoluteURL else { throw Refusal.invalid }
                 url = next
                 continue

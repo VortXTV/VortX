@@ -316,7 +316,10 @@ internal class NextVideoBuffer private constructor(
             while (seen.size <= 3 && seen.add(url)) {
                 val opening = requests.fetch(url, 0, headBytes.toLong(), null, deadline) { response ->
                     if (response.code in listOf(301, 302, 303, 307, 308)) {
-                        url = url.resolve(response.field("Location")?.requireBoundedURL() ?: refused()) ?: refused()
+                        val location = response.field("Location")?.requireBoundedURL() ?: refused()
+                        // Decline folded Location fields without rewriting signed commas.
+                        if (", " in location || ",\t" in location) refused()
+                        url = url.resolve(location) ?: refused()
                         return@fetch null
                     }
                     val file = entity(response, 0, headBytes.toLong())

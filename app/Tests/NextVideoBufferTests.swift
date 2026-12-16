@@ -11,7 +11,7 @@ private actor Origin {
     enum Fault: CaseIterable {
         case insecure, credentials, loopback, loop, badStatus, missingRange, differentRange
         case noValidator, weakValidator, html, badMedia, truncated, tooLong, changed, compressed
-        case ambiguousType, emptySubtype, conflictingLength
+        case ambiguousType, foldedType, foldedLocation, emptySubtype, conflictingLength
     }
     var calls: [PinnedHTTPClient.Request] = []
     var revokeDuringBody = false
@@ -73,6 +73,13 @@ private actor Origin {
             case .insecure: location = "http://delivery.example/video.mkv"
             case .loopback: location = "https://127.0.0.1/video.mkv"
             case .loop: location = source.absoluteString
+            case .foldedLocation:
+                let wire = "HTTP/1.1 302 Found\r\nLocation: \(location)\r\nLocation: /other\r\n\r\n"
+                guard let response = try PinnedHTTPClient.decodeHead(Data(wire.utf8), limits: .init()) else {
+                    throw URLError(.badServerResponse)
+                }
+                try await head(response.head)
+                return
             default: break
             }
             try await head(.init(statusCode: 302, headers: ["location": location]))
@@ -89,6 +96,7 @@ private actor Origin {
             "content-type": "video/x-matroska", "content-length": String(bytes.count),
             "content-range": "bytes \(first)-\(last)/\(content.count)", "etag": tag,
         ]
+        if redirected != nil { fields["content-type"] = "video/mp4; codecs=\"avc1, mp4a\"" }
         if useDate {
             fields.removeValue(forKey: "etag")
             fields["last-modified"] = "Sun, 06 Nov 1994 08:49:37 GMT"
@@ -106,6 +114,7 @@ private actor Origin {
         case .changed: if first != 0 || switched { fields["etag"] = "\"different\"" }
         case .compressed: fields["content-encoding"] = "gzip"
         case .ambiguousType: fields["content-type"] = "video/mp4, text/html"
+        case .foldedType: fields["content-type"] = "video/mp4; charset=utf-8, text/html"
         case .emptySubtype: fields["content-type"] = "video/"
         case .conflictingLength: fields["transfer-encoding"] = "chunked"
         default: break
@@ -474,7 +483,7 @@ private enum NextVideoBufferTests {
             check(await origin.calls.count == 1, "no transfer to an excluded destination")
         }
         let signed = Origin()
-        let exact = URL(string: "https://delivery.example/Part%2F1.mp4?signature=x%2By&flag=one&flag=two")!
+        let exact = URL(string: "https://delivery.example/Part%2F1.mp4?signature=x%2By,z%20w&flag=one&flag=two")!
         await signed.signed(exact)
         _ = try await load(signed)
         let signedReads = await signed.calls
@@ -525,7 +534,7 @@ private enum NextVideoBufferTests {
                 _ = try await load(origin)
                 check(false, "accepted \(fault)")
             } catch { check(true, "rejected \(fault)") }
-            if [.insecure, .credentials, .loopback, .loop].contains(fault) {
+            if [.insecure, .credentials, .loopback, .loop, .foldedLocation].contains(fault) {
                 check(await origin.calls.count == 1, "contacted a rejected redirect")
             }
         }
