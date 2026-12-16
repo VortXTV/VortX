@@ -1979,7 +1979,7 @@ private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Lo
         when {
             choice?.loading == true -> status(context.getString(R.string.jf_progress_loading))
             choice == null || preview == null -> status(context.getString(R.string.jf_progress_unavailable))
-            choice.changed -> status("Couldn’t confirm both resume points", "Reopen the comparison to check again.")
+            choice.changed -> status(context.getString(R.string.jf_saved_changed), context.getString(R.string.jf_saved_retry))
             choice.comparisonState == JellyfinProgressChoice.Comparison.CHECKING ->
                 status(context.getString(R.string.jf_trakt_loading))
             else -> {
@@ -2024,10 +2024,10 @@ private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Lo
                     val target = if (server) preview.positionMs else pause.positionMs
                     val provider = if (server) "Jellyfin" else "Trakt"
                     if (target != positionMs) {
-                        add(SheetOption("Resume from $provider · " + formatTime(target), true,
-                            detail = "Saved for this cut · " + direction(target),
+                        add(SheetOption(context.getString(R.string.jf_saved_resume, provider, formatTime(target)), true,
+                            detail = context.getString(R.string.jf_saved_cut, direction(target)),
                             onPick = { choice.chooseSaved(memory, preview, pause, positionMs) }))
-                    } else status("At your saved $provider position", formatTime(target))
+                    } else status(context.getString(R.string.jf_saved_at, provider), formatTime(target))
                 }
                 if (saved != ResumeDecision.Source.JELLYFIN && choice.canSeek(preview, positionMs)) {
                     add(SheetOption(context.getString(R.string.jf_progress_use, formatTime(preview.positionMs)), false,
@@ -2039,7 +2039,7 @@ private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Lo
                 if (viewer != null) when (choice.comparisonState) {
                     JellyfinProgressChoice.Comparison.OFFER -> if (choice.importState == JellyfinProgressChoice.Import.OFFER) {
                         add(SheetOption(context.getString(R.string.jf_trakt_check), false,
-                            detail = "Read pauses from your linked Trakt account and recheck this Jellyfin file.",
+                            detail = context.getString(R.string.jf_saved_probe),
                             dismissOnPick = false, onPick = {
                                 choice.compare(scope, preview, viewer.current, viewer::admitted,
                                     NativeProviderAccess.resumeDecisions(viewer.account, viewer.epoch, viewer.profileId),
@@ -2057,16 +2057,16 @@ private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Lo
                     }
                 }
                 if (memory != null) {
-                    status("Remember on this device", "Only if Trakt refers to this cut. Saving won’t seek or update either service.")
+                    status(context.getString(R.string.jf_saved_memory), context.getString(R.string.jf_saved_note))
                     if (saved != ResumeDecision.Source.JELLYFIN) {
-                        add(SheetOption("Remember Jellyfin · " + formatTime(preview.positionMs), false,
+                        add(SheetOption(context.getString(R.string.jf_saved_server, formatTime(preview.positionMs)), false,
                             dismissOnPick = false, onPick = { choice.resolve(scope, memory, ResumeDecision.Source.JELLYFIN) }))
                     }
                     if (saved != ResumeDecision.Source.TRAKT) {
-                        add(SheetOption("Same cut · Remember Trakt · " + formatTime(pause.positionMs), false,
+                        add(SheetOption(context.getString(R.string.jf_saved_trakt, formatTime(pause.positionMs)), false,
                             dismissOnPick = false, onPick = { choice.resolve(scope, memory, ResumeDecision.Source.TRAKT) }))
                     }
-                    if (saved != null) add(SheetOption("Forget saved choice", false, dismissOnPick = false,
+                    if (saved != null) add(SheetOption(context.getString(R.string.jf_saved_forget), false, dismissOnPick = false,
                         onPick = { choice.resolve(scope, memory, null) }))
                 }
                 if (positionMs > 0) add(SheetOption(context.getString(R.string.jf_progress_restart), false,

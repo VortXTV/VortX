@@ -35,4 +35,15 @@
     <string name="jf_trakt_time">Trakt · about %1$s</string>
     <string name="jf_trakt_pause">Paused %1$s · Estimated from the title percentage. The edition may differ.</string>
     <string name="jf_trakt_use">Use Trakt estimate · %1$s</string>
+    <string name="jf_saved_changed">Couldn’t confirm both resume points</string>
+    <string name="jf_saved_retry">Reopen the comparison to check again.</string>
+    <string name="jf_saved_resume">Resume from %1$s · %2$s</string>
+    <string name="jf_saved_cut">Saved for this cut · %1$s</string>
+    <string name="jf_saved_at">At your saved %1$s position</string>
+    <string name="jf_saved_probe">Read pauses from your linked Trakt account and recheck this Jellyfin file.</string>
+    <string name="jf_saved_memory">Remember on this device</string>
+    <string name="jf_saved_note">Choose Trakt only if it refers to this cut. Saving won’t seek or update either service.</string>
+    <string name="jf_saved_server">Remember Jellyfin · %1$s</string>
+    <string name="jf_saved_trakt">Same cut · Remember Trakt · %1$s</string>
+    <string name="jf_saved_forget">Forget saved choice</string>
 </resources>
