@@ -189,6 +189,8 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
             fake.onFirstFrame?(); fake.onTime?(120)
             check(delegate.positions.last?.positionSettled == true, "first session remains usable before replacement")
             let previousCount = delegate.properties.count
+            let staleFrame = fake.onFirstFrame, staleTime = fake.onTime, staleBuffer = fake.onBuffering
+            let staleTrack = fake.onTracksChanged, staleSubtitle = fake.onSubtitleText
             let next = issue(controller, fake, sourceB)
             check(fake.stops == 1 && fake.loads == [sourceA], "completed session stops synchronously before queued replacement enters")
             check(delegate.properties.count == previousCount, "synchronous stop publications cannot be stamped with successor token")
@@ -202,6 +204,10 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
                     && controller.playbackPositionSeconds == 0,
                   "retired engine readback is cleared before replacement starts")
             _ = await next.value()
+            let afterStart = delegate.properties
+            staleFrame?(); staleTime?(100); staleBuffer?(true); staleTrack?(); staleSubtitle?("old")
+            check(delegate.properties == afterStart && controller.subtitleOverlay.text == nil,
+                  "captured kit callbacks cannot publish after successor starts")
             fake.onTime?(1)
             check(delegate.positions.last?.positionSettled == false,
                   "retired first-frame callback cannot settle successor's first clock")

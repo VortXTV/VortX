@@ -15,6 +15,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     private var subtitleTask: Task<Void, Never>?
     private var subtitleGeneration: UInt64 = 0
     private var loadGeneration = 0
+    private var seekRevision: UInt64 = 0
     /// Opens only when this generation actually enters its engine load. Cancelling a
     /// completed load Task does not retire the session that Task already opened.
     private var enteredSession = false
@@ -38,8 +39,11 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     private init(player: VortXAetherPlayer) {
         self.player = player
         super.init()
+    }
+
+    private func wire(generation: Int) {
         player.onState = { [weak self] state in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             switch state {
             case .idle: self.onState?(.idle, nil)
             case .loading: self.onState?(.loading, nil)
@@ -51,31 +55,31 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
             }
         }
         player.onTime = { [weak self] value in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onTime?(value)
         }
         player.onDuration = { [weak self] value in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onDuration?(value)
         }
         player.onBuffering = { [weak self] value in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onBuffering?(value)
         }
         player.onBufferedPosition = { [weak self] value in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onBufferedPosition?(value)
         }
         player.onTracksChanged = { [weak self] in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onTracksChanged?()
         }
         player.onFirstFrame = { [weak self] in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onFirstFrame?()
         }
         player.onSubtitleText = { [weak self] value in
-            guard let self, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             onSubtitleText?(value)
         }
     }
@@ -111,6 +115,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
                 completion(Self.error(.cancelled))
                 return
             }
+            wire(generation: generation)
             enteredSession = true
             loadAdmission = admission
             defer {
@@ -146,11 +151,13 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     public func pause() { player.pause() }
     public func stop() { cancelLoad() }
     public func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?) {
-        let generation = loadGeneration
+        // Keep the last unissued seek in a burst. Do not interrupt a running SDK seek.
+        seekRevision &+= 1
+        let revision = seekRevision, generation = loadGeneration
         Task { [weak self] in
-            guard let self, generation == self.loadGeneration, acceptsCallbacks else { return }
+            guard let self, generation == loadGeneration, revision == seekRevision, acceptsCallbacks else { return }
             await player.seek(to: seconds, exact: exact)
-            guard generation == loadGeneration, acceptsCallbacks else { return }
+            guard generation == loadGeneration, revision == seekRevision, acceptsCallbacks else { return }
             completion?()
         }
     }

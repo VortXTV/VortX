@@ -143,6 +143,11 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
             let exact = Receipt<Bool>(); bridge.seek(to: 92.5, exact: true) { exact.record(true) }
             check(await exact.value() && fake.seeks == [20, 92.5] && fake.exactSeeks == [false, true],
                   "the bridge hands a scrub's keyframe seek and a skip's exact seek to the engine unchanged")
+            let obsolete = Receipt<Bool>(), final = Receipt<Bool>()
+            bridge.seek(to: 25, exact: false) { obsolete.record(true) }
+            bridge.seek(to: 35, exact: true) { final.record(true) }
+            check(await final.value() && fake.seeks == [20, 92.5, 35] && fake.exactSeeks.last == true
+                    && obsolete.results.isEmpty, "a burst forwards only the latest queued intent and precision")
         }
         do {
             let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!

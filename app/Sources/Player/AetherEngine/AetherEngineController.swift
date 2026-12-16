@@ -21,6 +21,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private var resumeOriginSeconds = 0.0
     private var loadedResumeOriginSeconds: Double?
     private var settledProgressPosition: Double?
+    // A logical playback token may survive a retry. Callbacks belong to one physical load.
+    private var mount: UInt64 = 0
     private var seekRevision = 0
     private var awaitingSeekCompletion = false
     private var speed = 1.0
@@ -65,7 +67,6 @@ final class AetherEngineController: NSObject, PlayerEngine {
             startError = error.localizedDescription
         }
         super.init()
-        wire()
     }
 
     private func emit(_ name: String, _ data: Any?) {
@@ -73,10 +74,14 @@ final class AetherEngineController: NSObject, PlayerEngine {
         playDelegate?.propertyChange(propertyName: name, data: data, loadToken: token)
     }
 
-    private func wire() {
+    private func ownsMount(_ generation: UInt64) -> Bool {
+        generation == mount && activeLoadToken != nil && nativeMediaAdmission?() != false
+    }
+
+    private func wire(generation: UInt64) {
         guard let player else { return }
         player.onState = { [weak self] (state: VortXAetherBridgeState, message: String?) in
-            guard let self else { return }
+            guard let self, ownsMount(generation) else { return }
             switch state {
             case .playing: emitPause(false)
             case .paused: emitPause(true)
@@ -85,28 +90,42 @@ final class AetherEngineController: NSObject, PlayerEngine {
             case .idle, .loading, .seeking: break
             }
         }
-        player.onFirstFrame = { [weak self] in self?.hasFirstFrame = true }
-        player.onTime = { [weak self] (seconds: Double) in self?.publishTime(seconds) }
+        player.onFirstFrame = { [weak self] in
+            guard let self, ownsMount(generation) else { return }
+            hasFirstFrame = true
+        }
+        player.onTime = { [weak self] (seconds: Double) in
+            guard let self, ownsMount(generation) else { return }
+            publishTime(seconds)
+        }
         player.onDuration = { [weak self] (seconds: Double) in
-            guard let self, seconds.isFinite, seconds > 0 else { return }
+            guard let self, ownsMount(generation), seconds.isFinite, seconds > 0 else { return }
             emit(MPVProperty.duration, seconds)
-            emitSeekability()
+            if ownsMount(generation) { emitSeekability() }
         }
-        player.onBuffering = { [weak self] (buffering: Bool) in self?.emit(MPVProperty.pausedForCache, buffering) }
+        player.onBuffering = { [weak self] (buffering: Bool) in
+            guard let self, ownsMount(generation) else { return }
+            emit(MPVProperty.pausedForCache, buffering)
+        }
         player.onBufferedPosition = { [weak self] (seconds: Double) in
-            guard seconds.isFinite else { return }
-            self?.emit(MPVProperty.demuxerCacheTime, seconds)
+            guard let self, ownsMount(generation), seconds.isFinite else { return }
+            emit(MPVProperty.demuxerCacheTime, seconds)
         }
-        player.onTracksChanged = { [weak self] in self?.emit(MPVProperty.trackList, nil) }
+        player.onTracksChanged = { [weak self] in
+            guard let self, ownsMount(generation) else { return }
+            emit(MPVProperty.trackList, nil)
+        }
         player.onSubtitleText = { [weak self] (text: String?) in
-            guard let self, activeLoadToken != nil, subtitlePublications[false]?.isRevoked != true else { return }
+            guard let self, ownsMount(generation), subtitlePublications[false]?.isRevoked != true else { return }
             subtitleOverlay.setText(text)
         }
     }
 
     private func publishTime(_ seconds: Double) {
         guard let token = activeLoadToken, seconds.isFinite, seconds >= 0 else { return }
+        let generation = mount
         emitSeekability()
+        guard generation == mount else { return }
         let settled = hasFirstFrame && !awaitingSeekCompletion && player?.positionIsSettled == true
         if settled { settledProgressPosition = seconds }
         playDelegate?.propertyChange(propertyName: MPVProperty.timePos,
@@ -148,6 +167,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
         resumeOriginSeconds = 0
         let autoplay = !holdsNextLoadPaused
         holdsNextLoadPaused = false
+        mount &+= 1
+        let generation = mount
         // A retry may retain its logical token, but never an older subtitle request.
         retireAllSubtitlePublications()
         contributionLoad?.retire(); contributionLoad = nil
@@ -171,7 +192,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
             // Reported on the next turn, after the surface finishes mounting, like any engine's own failure.
             let reason = startError ?? "AetherEngine could not start"
             Task { @MainActor [weak self] in
-                guard let self, activeLoadToken == token else { return }
+                guard let self, ownsMount(generation) else { return }
                 emit(MPVProperty.endFileError, reason)
             }
             return token
@@ -181,6 +202,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
             emit(MPVProperty.endFileError, String(localized: "AetherEngine can't play a source with separate audio. Choose VortX Player for this source."))
             return token
         }
+        wire(generation: generation)
         loadedResumeOriginSeconds = start?.doubleValue ?? 0
         player.keepsPlayingInBackground = Self.keepsPlayingInBackground
         if let admission {
@@ -191,10 +213,10 @@ final class AetherEngineController: NSObject, PlayerEngine {
             authorise(admission)
         }
         player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay) { [weak self] (error: NSError?) in
-            guard let self, activeLoadToken == token, admission?() != false else { return }
+            guard let self, ownsMount(generation) else { return }
             guard let error else {
                 emitSeekability()
-                self.player?.setRate(speed)
+                if ownsMount(generation) { self.player?.setRate(speed) }
                 return
             }
             if error.domain == VortXAetherBridgeErrorDomain, error.code == VortXAetherBridgeErrorCode.cancelled.rawValue {
@@ -218,6 +240,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     }
 
     func invalidateLoadToken() {
+        mount &+= 1
         retireAllSubtitlePublications()
         contributionLoad?.retire(); contributionLoad = nil
         localSubtitleTask?.cancel(); localSubtitleTask = nil
@@ -286,6 +309,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         emit(MPVProperty.speed, speed)
     }
     func stop() {
+        mount &+= 1
         retireAllSubtitlePublications()
         contributionLoad?.retire(); contributionLoad = nil
         localSubtitleTask?.cancel(); localSubtitleTask = nil

@@ -60,6 +60,7 @@ enum SubtitleFileFetcher {
 @MainActor class FakeAetherBridge: NSObject, VortXAetherBridging {
     struct Load { let start: Double?; let autoplay: Bool; let live: Bool; let keepsPlayingInBackground: Bool }
     var loads: [Load] = []
+    var loadCompletions: [(NSError?) -> Void] = []
     var sidecars: [URL] = []
     var selections: [Int] = []
     var publishDuringStop = false
@@ -83,6 +84,7 @@ enum SubtitleFileFetcher {
         loads.append(Load(start: startPosition?.doubleValue, autoplay: autoplay, live: live,
                           keepsPlayingInBackground: keepsPlayingInBackground))
         isPaused = !autoplay
+        loadCompletions.append(completion)
         completion(nil)
     }
     func cancelLoad() {}
@@ -192,6 +194,24 @@ enum SubtitleFileFetcher {
         return completion
     }
     static func main() async {
+        do {
+            let (controller, fake) = fresh(), delegate = Delegate()
+            controller.playDelegate = delegate
+            let token = controller.activeLoadToken
+            let frame = fake.onFirstFrame, time = fake.onTime, state = fake.onState
+            let buffer = fake.onBuffering, duration = fake.onDuration, range = fake.onBufferedPosition
+            let tracks = fake.onTracksChanged, text = fake.onSubtitleText
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: token)
+            let initial = delegate.properties
+            frame?(); time?(111); state?(.ended, nil); buffer?(true); duration?(222); range?(150); tracks?()
+            text?("stale"); fake.loadCompletions[0](NSError(domain: "old", code: 5))
+            check(delegate.properties == initial && controller.subtitleOverlay.text == nil,
+                  "captured runtime callbacks cannot cross a same-token retry after it starts")
+            fake.onTime?(1)
+            check(delegate.positions.last?.positionSettled == false, "retired frame cannot settle a reused token")
+            fake.onFirstFrame?(); fake.onTime?(2)
+            check(controller.admittedProgressPosition(2, owner: token) == 2, "replacement owns its own progress")
+        }
         for protected in [false, true] {
             let fake = AdmittedBridge(); AetherEngineLoader.next = fake
             let controller = AetherEngineController(), delegate = Delegate()
