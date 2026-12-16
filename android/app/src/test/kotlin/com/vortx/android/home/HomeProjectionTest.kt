@@ -56,11 +56,11 @@ class HomeProjectionTest {
         val verified = expected.map { it.copy() }
         val got = HomeProjection.project(true, true, setOf(1,0), rows, true) { request ->
             asked++
-            assertEquals(setOf("viewerEligible", "tasteEnabled", "excluded", "rows"), request.keySet())
+            assertEquals(setOf("viewerEligible", "tasteEnabled", "excluded", "rows"), request.keys().asSequence().toSet())
             val row = request.getJSONArray("rows").getJSONObject(1)
-            assertEquals(setOf("slot", "allowed", "personalised", "cap", "items"), row.keySet())
+            assertEquals(setOf("slot", "allowed", "personalised", "cap", "items"), row.keys().asSequence().toSet())
             val item = row.getJSONArray("items").getJSONObject(3)
-            assertEquals(setOf("slot", "identity", "taste", "allowed"), item.keySet())
+            assertEquals(setOf("slot", "identity", "taste", "allowed"), item.keys().asSequence().toSet())
             assertEquals(21, item.getInt("taste"))
             assertEquals(1, request.getJSONArray("excluded").length())
             verified
