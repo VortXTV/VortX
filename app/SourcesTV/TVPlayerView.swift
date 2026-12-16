@@ -559,6 +559,7 @@ struct TVPlayerView: View {
     @State private var aetherProgressOwner: PlayerLoadToken?
     @State private var lastSaved = -1.0               // last position persisted (throttle)
     @State private var showInfo = true
+    @State private var captionTransportHeight: CGFloat = 0
     @State private var hideTask: Task<Void, Never>?
     @State private var hideDeadline: Date = .distantFuture   // controls auto-hide once now passes this
     @State private var audioTracks: [MPVTrack] = []
@@ -1308,6 +1309,8 @@ struct TVPlayerView: View {
 
             if downloadedPlayback == nil || downloadMountAdmitted {
                 playerSurface
+                    .environment(\.captionTransportHeight,
+                                 showInfo && !showOptions && !loadFailed ? captionTransportHeight : 0)
             }
 
             // Shared launch/incoming-episode art replaces the existing pending-advance black gate.
@@ -4015,6 +4018,12 @@ struct TVPlayerView: View {
                 }
             }
             .padding(.horizontal, 60).padding(.bottom, 50)
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.preference(key: CaptionTransportHeight.self, value: geometry.size.height)
+                }
+            }
+            .onPreferenceChange(CaptionTransportHeight.self) { captionTransportHeight = $0 }
             .background(VortXPlayerBackdrop(platform: .television))
         }
         .transition(.opacity)

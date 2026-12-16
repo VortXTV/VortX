@@ -586,6 +586,7 @@ final class SubtitleOverlayView: UIView {
     /// The letterbox bar height (points) between the picture's bottom edge and the host view's bottom, for the
     /// current gravity. Zero when the video fills the height (fill/zoom/stretch, or an exact aspect match).
     private var letterboxBottom: CGFloat = 0
+    private var controlsHeight: CGFloat = 0
     /// Last text pushed into the label, so `setText` can skip the reassign (and its layout invalidation) on the
     /// ~99% of ~4 Hz ticks where the active cue is unchanged.
     private var lastText: String?
@@ -749,6 +750,7 @@ final class SubtitleOverlayView: NSView {
     private var captionLook = SubtitleStyle.Look()
     private var styledSize = CGSize.zero
     private var letterboxBottom: CGFloat = 0
+    private var controlsHeight: CGFloat = 0
     /// Last text pushed into the label; lets `setText` skip the reassign (and its layout invalidation) on the
     /// ~99% of ~4 Hz ticks where the active cue is unchanged. See the UIKit twin.
     private var lastText: String?
@@ -888,6 +890,17 @@ final class SubtitleOverlayView: NSView {
 }
 #endif
 
+extension SubtitleOverlayView {
+    /// Only this app's text overlay follows the transport. No embedded, bitmap or
+    /// authored subtitle track is modified and the viewer's saved position stays intact.
+    func setControlsHeight(_ value: CGFloat) {
+        let height = value.isFinite ? max(0, value) : 0
+        guard abs(height - controlsHeight) > 0.5 else { return }
+        controlsHeight = height
+        refreshAppearance()
+    }
+}
+
 private extension SubtitleOverlayView {
     func updatePlacement(fontScale: CGFloat) -> CGFloat {
         #if canImport(UIKit)
@@ -896,8 +909,10 @@ private extension SubtitleOverlayView {
         let normal = Self.baseInset
         #endif
         let position = captionLook.adjustments.position
-        let inset = position.inset(height: bounds.height, letterbox: letterboxBottom, normal: normal)
+        let saved = position.inset(height: bounds.height, letterbox: letterboxBottom, normal: normal)
         let top = position == .top
+        let clearance = min(bounds.height * 0.48, controlsHeight + 12)
+        let inset = top || controlsHeight == 0 ? saved : max(saved, clearance)
         if labelTop.isActive != top {
             if top { labelBottom.isActive = false } else { labelTop.isActive = false }
             if top { labelTop.isActive = true } else { labelBottom.isActive = true }

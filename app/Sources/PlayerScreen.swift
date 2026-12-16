@@ -3664,6 +3664,7 @@ struct PlayerScreen: View {
 
             if downloadedPlayback == nil || downloadMountAdmitted {
                 playerSurface
+                    .environment(\.captionTransportHeight, controlsVisible && !isLocked ? bottomChromeHeight : 0)
             }
 
             firstFrameCoverLayer

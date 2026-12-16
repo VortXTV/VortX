@@ -174,6 +174,21 @@ enum SubtitleAppearanceTests {
                 if position != .bottom {
                     check(bottom + 1 >= height * 0.3, "\(width) \(position) clears visible lower controls")
                 }
+                let transport = height * 0.27
+                overlay.setControlsHeight(transport)
+                overlay.layoutSubtreeIfNeeded()
+                let visible = label.alignmentRect(forFrame: label.frame)
+                let clear = overlay.isFlipped ? height - visible.maxY : visible.minY
+                if position == .top {
+                    check(abs(clear - bottom) < 1, "the transport leaves an explicit top choice alone")
+                } else {
+                    check(clear >= transport, "the measured transport clears \(position) text on \(width)")
+                }
+                overlay.setControlsHeight(0)
+                overlay.layoutSubtreeIfNeeded()
+                let hidden = label.alignmentRect(forFrame: label.frame)
+                let restored = overlay.isFlipped ? height - hidden.maxY : hidden.minY
+                check(abs(restored - bottom) < 1.1, "hiding the transport restores original layout")
                 check(label.attributedStringValue.attribute(.strokeWidth, at: 0, effectiveRange: nil) != nil,
                       "\(width) \(position) strong edge drawn on live text")
             }

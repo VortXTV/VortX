@@ -62,7 +62,9 @@ struct AetherEngineView: PlatformViewRepresentable {
 
     #if os(macOS)
     func makeNSView(context: Context) -> HostView { makeHostView() }
-    func updateNSView(_ view: HostView, context: Context) {}
+    func updateNSView(_ view: HostView, context: Context) {
+        view.engine?.subtitleOverlay.setControlsHeight(context.environment.captionTransportHeight)
+    }
     static func dismantleNSView(_ view: HostView, coordinator: MPVMetalPlayerView.Coordinator) {
         view.engine?.stop()
         view.engine = nil
@@ -93,7 +95,9 @@ struct AetherEngineView: PlatformViewRepresentable {
     }
     #else
     func makeUIView(context: Context) -> HostView { makeHostView() }
-    func updateUIView(_ view: HostView, context: Context) {}
+    func updateUIView(_ view: HostView, context: Context) {
+        view.engine?.subtitleOverlay.setControlsHeight(context.environment.captionTransportHeight)
+    }
     static func dismantleUIView(_ view: HostView, coordinator: MPVMetalPlayerView.Coordinator) {
         view.engine?.stop()
         view.engine = nil

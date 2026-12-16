@@ -3,6 +3,20 @@ import SwiftUI
 import AVKit
 import AVFoundation
 
+struct CaptionTransportHeight: EnvironmentKey, PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+extension EnvironmentValues {
+    var captionTransportHeight: CGFloat {
+        get { self[CaptionTransportHeight.self] }
+        set { self[CaptionTransportHeight.self] = newValue }
+    }
+}
+
 /// SwiftUI surface that renders an `AVPlayerEngineController` into an `AVPlayerLayer` and wires it to the
 /// SHARED `MPVMetalPlayerView.Coordinator`, so the full PlayerScreen chrome drives AVPlayer exactly as it
 /// drives the libmpv controller. The mirror of `MPVMetalPlayerView` for the AVFoundation engine: same fluent
@@ -82,7 +96,9 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
 
     #if os(macOS)
     func makeNSView(context: Context) -> AVPlayerLayerHostView { makeHostView() }
-    func updateNSView(_ view: AVPlayerLayerHostView, context: Context) {}
+    func updateNSView(_ view: AVPlayerLayerHostView, context: Context) {
+        view.subtitleOverlay.setControlsHeight(context.environment.captionTransportHeight)
+    }
     static func dismantleNSView(_ view: AVPlayerLayerHostView, coordinator: MPVMetalPlayerView.Coordinator) {
         view.engine?.stop(); view.engine = nil
     }
@@ -128,7 +144,9 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
         view.backgroundColor = .black
         return view
     }
-    func updateUIView(_ view: AVPlayerLayerHostView, context: Context) {}
+    func updateUIView(_ view: AVPlayerLayerHostView, context: Context) {
+        view.subtitleOverlay.setControlsHeight(context.environment.captionTransportHeight)
+    }
     static func dismantleUIView(_ view: AVPlayerLayerHostView, coordinator: MPVMetalPlayerView.Coordinator) {
         view.engine?.stop(); view.engine = nil
     }
