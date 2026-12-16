@@ -22,7 +22,7 @@ source_file=app/SourcesShared/DebridResolver.swift
   for type in 'enum DebridCacheCheckResult' 'struct DebridProviderEvidence' 'struct DebridProviderSnapshot' 'enum DebridQuery' 'struct DebridFile' 'struct DebridEpisode' 'enum DebridError' \
               'struct DebridLibraryItem' 'enum DebridDate' 'protocol DebridResolving' 'extension DebridResolving' \
               'enum DebridSubmissionReceipt' 'enum DebridResolve' 'actor TorBoxResolver' 'extension TorBoxResolver' \
-              'actor RealDebridResolver' 'actor AllDebridResolver' 'actor PremiumizeResolver' 'enum DebridForm' 'enum DebridHTTP' 'private extension Array'; do
+              'actor RealDebridResolver' 'extension RealDebridResolver' 'actor AllDebridResolver' 'actor PremiumizeResolver' 'enum DebridForm' 'enum DebridHTTP' 'private extension Array'; do
     sed -n "/^$type[ :{]/,/^}/p" "$source_file"
   done | sed 's/session: URLSession/session: FixtureTransport/g'
   sed -n '/^\/\/ MARK: - Coordinator: cloud library aggregate/,$p' "$source_file"

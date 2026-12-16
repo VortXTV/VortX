@@ -1628,6 +1628,9 @@ enum EpisodePlaybackIdentity {
     /// by an exact normalized source path/name when available, then a sole effective file; ambiguity closes.
     static func pickFileOffset(_ files: [FileCandidate], season: Int?, episode: Int?,
                                sourceFilename: String? = nil) -> Int? {
+        guard (sourceFilename?.utf8.count ?? 0) <= 4096 else { return nil }
+        let semanticFilename = sourceFilename?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = semanticFilename.flatMap { $0.isEmpty ? nil : normalizedFileIdentity($0) }
         let videos = files.filter(\.isVideo)
         let pool = videos.isEmpty ? files : videos
         if let numbers = provenEpisodeNumbers(season: season, episode: episode) {
@@ -1637,17 +1640,27 @@ enum EpisodePlaybackIdentity {
                 ))
             }
             let matches = scored.filter { $0.1 > 0 }
-            if matches.count == 1 { return matches[0].0.offset }
+            if matches.count == 1 {
+                let match = matches[0].0
+                if let source, source.path != source.name {
+                    let candidate = normalizedFileIdentity(match.name)
+                    guard candidate.path == source.path || candidate.path == source.name else { return nil }
+                }
+                return match.offset
+            }
         }
-        let semanticFilename = sourceFilename?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let semanticFilename, !semanticFilename.isEmpty {
-            let source = normalizedFileIdentity(semanticFilename)
+        if let source {
             let exactPath = pool.filter { normalizedFileIdentity($0.name).path == source.path }
             if exactPath.count == 1 { return exactPath[0].offset }
             let exactName = pool.filter { normalizedFileIdentity($0.name).name == source.name }
-            if exactName.count == 1 { return exactName[0].offset }
+            if exactName.count == 1 {
+                let candidate = normalizedFileIdentity(exactName[0].name)
+                guard source.path == source.name || candidate.path == candidate.name else { return nil }
+                return exactName[0].offset
+            }
+            if source.path != source.name { return nil }
         }
-        let attemptedSemanticSelection = season != nil || episode != nil || semanticFilename?.isEmpty == false
+        let attemptedSemanticSelection = season != nil || episode != nil || source != nil
         if !attemptedSemanticSelection {
             return pool.max(by: { $0.size < $1.size })?.offset
         }

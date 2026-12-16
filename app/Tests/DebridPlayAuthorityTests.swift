@@ -97,6 +97,7 @@ actor FixtureTransport {
                      cloudSubtitle, cloudArchive, cloudDuplicateRow, cloudOversize, cloudMissingFlag, cloudRemoved, cloudEmpty,
                      declaredBelow, declaredLimit, declaredOver, bytesBelow, bytesLimit, bytesOver,
                      countBeforeDecode, lengthBeforeTail,
+                     combinedFiles, alignedFiles, moreLinks, repeatedLink, replacedListing,
                      owned, empty, wrongID, wrongHash, missingFlag, partial, contradiction, noFile,
                 duplicateLink, duplicateAlias, hiddenAlias, featureSample, editions, zeroID,
                      badFile, ambiguous, auth, throttle, dropped, invisible, queued, missingHash, duplicate,
@@ -108,6 +109,7 @@ actor FixtureTransport {
     func changeFileAfterList() { replaceAfterList = true }
     private var beforeReturn: (@MainActor @Sendable () -> Void)?
     func retireOnResponse(_ action: @escaping @MainActor @Sendable () -> Void) { beforeReturn = action }
+    var lastUnrestricted: Data?
     var creates = 0
     var links = 0
     var edits: [String] = []
@@ -122,6 +124,7 @@ actor FixtureTransport {
         duplicateJSONKey = false
         beforeReturn = nil
         isCurrent = true
+        lastUnrestricted = nil
         edits = []
         creates = 0
         links = 0
@@ -182,6 +185,20 @@ actor FixtureTransport {
                 data = [String: String]()
             case "job":
                 reads += 1
+                if [.combinedFiles, .alignedFiles, .moreLinks, .repeatedLink, .replacedListing].contains(mode) {
+                    let selections: [[String: Any]] = [
+                        ["id": 2, "path": "notes.txt", "bytes": 30, "selected": 0],
+                        ["id": 4, "path": "Film.mkv", "bytes": 900, "selected": 1],
+                        ["id": 9, "path": "Film.Sample.mkv", "bytes": 1000, "selected": 1]
+                    ]
+                    var links = ["feature", "sample"]
+                    if mode == .combinedFiles { links = ["archive"] }
+                    if mode == .moreLinks { links.append("other") }
+                    if mode == .repeatedLink { links = ["feature", "feature"] }
+                    data = ["id": mode == .replacedListing ? "other" : "job", "hash": "chosen",
+                            "status": "downloaded", "files": selections, "links": links]
+                    break
+                }
                 if mode == .staleBeforeSelect || (mode == .staleBeforeLink && reads == 2) { isCurrent = false }
                 let file: [String: Any] = ["id": mode == .zeroID ? 0 : 4, "path": "Show.S01E02.mkv", "bytes": 900,
                                            "selected": reads == 2 && mode != .mismatchedSelection ? 1 : 0]
@@ -190,6 +207,7 @@ actor FixtureTransport {
                         "files": [file], "links": ["opaque-link"]]
             case "link":
                 edits.append("link")
+                lastUnrestricted = request.httpBody
                 data = ["download": "https://fixture.invalid/movie"]
             case "upload":
                 edits.append("add")
@@ -921,6 +939,37 @@ enum DebridPlayAuthorityTests {
               DebridResolve.verifiedFile([otherCut, real], episode: specified)?.id == real.id &&
               DebridResolve.verifiedFile([otherCut, real], episode: target, fileID: 4)?.id == 4,
               "two valid cuts require precise path or saved ID evidence")
+        for prefix in ["2024", "1080", "720", "27"] {
+            let hint = DebridEpisode(season: 1, episode: 2, sourceFilename: "\(prefix).Show.S01E02.mkv")
+            let wrong = [row(1, "\(prefix).Bonus.mkv"), row(2, "Show.S01E03.mkv")]
+            check(DebridResolve.verifiedFile(wrong, episode: hint) == nil &&
+                  DebridResolve.verifiedFile(wrong, episode: hint, fileID: 1) == nil,
+                  "a shared prefix cannot turn a bonus into a numbered episode \(prefix)")
+        }
+        let cut = DebridEpisode(season: 1, episode: 2, sourceFilename: "CutA/Show.S01E02.mkv")
+        let cutB = row(3, "CutB/Show.S01E02.mkv")
+        let cutC = row(2, "CutC/Alternate.S01E02.mkv")
+        check(DebridResolve.verifiedFile([cutB, cutC], episode: cut) == nil &&
+              DebridResolve.verifiedFile([cutB], episode: cut) == nil,
+              "a different named folder cannot impersonate the requested cut")
+        check(DebridResolve.verifiedFile([row(1, "Show.S01E02.mkv"), cutC], episode: cut)?.id == 1 &&
+              DebridResolve.verifiedFile([row(1, "CutA\\Show.S01E02.mkv"), cutB], episode: cut)?.id == 1,
+              "an exact normalized path or an unqualified provider name still identifies the cut")
+        let qualified = EpisodePlaybackIdentity.FileCandidate(offset: 0, name: cutB.name, size: cutB.size, isVideo: true)
+        check(EpisodePlaybackIdentity.pickFileOffset([qualified], season: 1, episode: 2, sourceFilename: cut.sourceFilename) == nil,
+              "the generic episode scorer cannot override conflicting qualified paths")
+        let absolute = DebridEpisode(season: 2, episode: 3, sourceFilename: "Show - 27.mkv")
+        check(DebridResolve.verifiedFile([row(1, "027.mkv"), row(2, "Show - 28.mkv")], episode: absolute)?.id == 1,
+              "a bare numeric episode can corroborate a separately supplied absolute number")
+        for bytes in [4095, 4096, 4097] {
+            let name = String(repeating: "é", count: 2000) + String(repeating: "a", count: bytes - 4001 - "Show.S01E02.mkv".utf8.count)
+                + "/Show.S01E02.mkv"
+            let hint = DebridEpisode(season: 1, episode: 2, sourceFilename: name)
+            let plain = row(1, "Show.S01E02.mkv")
+            check((DebridResolve.verifiedFile([plain], episode: hint) != nil) == (bytes <= 4096) &&
+                  (DebridResolve.verifiedFile([plain], episode: hint, fileID: 1) != nil) == (bytes <= 4096),
+                  "bound a supplied file hint to UTF-8 bytes \(bytes)")
+        }
         let raw = ["Show.S01E02/opaque.mkv", "Show.S01E03.mkv"].enumerated().map {
             EpisodePlaybackIdentity.FileCandidate(offset: $0.offset, name: $0.element, size: 500, isVideo: true)
         }
@@ -985,6 +1034,20 @@ enum DebridPlayAuthorityTests {
         let transport = FixtureTransport.shared
         let resolver = TorBoxResolver(apiKey: "fixture")
         let episode = DebridEpisode(season: 1, episode: 2)
+        let libraryItem = DebridLibraryItem(id: "fixture", service: .realDebrid, name: "Film", size: 0,
+            added: nil, providerId: "job", torrent: nil, restrictedLink: nil, directLink: nil)
+        for mode: FixtureTransport.Mode in [.combinedFiles, .alignedFiles, .moreLinks, .repeatedLink, .replacedListing] {
+            await transport.reset(mode)
+            let rd = RealDebridResolver(apiKey: "fixture")
+            let resolved = try? await rd.resolveLibraryItem(libraryItem)
+            let edits = await transport.edits
+            let unrestrict = await transport.lastUnrestricted
+            let allowed = mode == .alignedFiles
+            let reads = await transport.reads
+            check(reads == 1 && (resolved != nil) == allowed && edits == (allowed ? ["link"] : []) &&
+                  unrestrict == (allowed ? Data("link=feature".utf8) : nil),
+                  "library redemption requires one unique aligned link per selected file \(mode)")
+        }
         for mode: FixtureTransport.Mode in [.declaredBelow, .declaredLimit, .declaredOver, .bytesBelow, .bytesLimit,
                                             .bytesOver, .countBeforeDecode, .lengthBeforeTail] {
             await transport.reset(mode)

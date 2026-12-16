@@ -209,8 +209,18 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
             .init(id: 7, name: "Movie.mkv", size: 3000),
             .init(id: 9, name: "Special.mkv", size: 2000)
         ]
-        try await selectorCase("absent selector retains ordinary largest-file choice", selector: nil,
-                               selected: 7, videos: videos, session: session)
+        try await selectorCase("an unselected movie with multiple cuts cannot use size or raw NZB index",
+                               selector: nil, selected: nil, videos: [
+                                .init(id: 7, name: "Film.mkv", size: 2000),
+                                .init(id: 9, name: "Film.Directors.Cut.mkv", size: 3000)
+                               ], session: session)
+        try await selectorCase("a lone movie remains selectable when a smaller sample is present",
+                               selector: nil, selected: 7, videos: [
+                                .init(id: 7, name: "Film.mkv", size: 2000),
+                                .init(id: 9, name: "Film.Sample.mkv", size: 500)
+                               ], session: session)
+        try await selectorCase("an unselected movie cannot presume that another video is an extra", selector: nil,
+                               selected: nil, videos: videos, session: session)
         try await selectorCase("slash-delimited i chooses Special rather than larger Movie",
                                selector: "/special/i", selected: 9, videos: videos, session: session)
         try await selectorCase("bare selector is case-sensitive", selector: "^Special\\.mkv$",

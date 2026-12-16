@@ -97,6 +97,29 @@ struct DebridFile: Sendable, Equatable {
         return files.count <= InventoryBudget.maximumRows && files.allSatisfy { budget.admit($0.name, $0.shortName) }
     }
 
+    /// Parse the independent add-on hint once for the entire provider inventory. A shared
+    /// leading year, resolution or other title prefix is not absolute episode evidence.
+    struct EpisodeHint {
+        let filename: String?
+        let absolute: Int?
+
+        init?(_ raw: String?) {
+            guard (raw?.utf8.count ?? 0) <= 4096 else { return nil }
+            filename = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            absolute = filename.flatMap { path in
+                let leaf = (path.removingPercentEncoding ?? path).split { $0 == "/" || $0 == "\\" }.last
+                return leaf.flatMap { Self.absoluteNumber(String($0)) }
+            }
+        }
+
+        static func absoluteNumber(_ leaf: String) -> Int? {
+            let pattern = #"(?i)(?:\s+\p{Pd}\s+[0-9]{1,4}(?=(?:v[0-9]+)?(?:[ ._\[]|$))|^[0-9]{1,4}(?=(?:v[0-9]+)?(?:\.(?:mkv|mp4|avi|mov|ts|m2ts|webm|wmv|flv|m4v))?$))"#
+            guard let range = leaf.range(of: pattern, options: .regularExpression),
+                  let number = Int(leaf[range].filter(\.isNumber)), number > 0 else { return nil }
+            return number
+        }
+    }
+
     fileprivate static let episodeExpression = try? NSRegularExpression(
         pattern: #"(?i)(?<![0-9])(?:s([0-9]{1,4})e([0-9]{1,4})|(?!(?:[0-9]{3,5})x[0-9]{3,5}(?![0-9]))([0-9]{1,4})x([0-9]{1,4})|season[ ._-]+([0-9]{1,4})[ ._-]+episode[ ._-]+([0-9]{1,4}))"#
     )
@@ -467,15 +490,14 @@ enum DebridResolve {
     /// episode or an ambiguous movie pack into a winner by size or a source-array index.
     static func verifiedFile(_ files: [DebridFile], episode: DebridEpisode?, fileID: Int? = nil,
                              deliberatePlay: Bool = false) -> DebridFile? {
-        guard DebridFile.withinBudget(files) else { return nil }
+        guard let hint = DebridFile.EpisodeHint(episode?.sourceFilename), DebridFile.withinBudget(files) else { return nil }
         let videos = files.filter { $0.isVideo && $0.size > 0 && $0.id >= 0 }
         let selected: DebridFile?
         if let fileID {
             // The saved provider ID identifies a particular cut. A second valid cut of the same
             // episode is not grounds to reject or switch it. Conflicting provenance still vetoes.
             guard let pinned = videos.first(where: { $0.id == fileID }) else { return nil }
-            if let source = episode?.sourceFilename?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !source.isEmpty {
+            if let source = hint.filename, !source.isEmpty {
                 let expected = fileComponents(source.lowercased())
                 let actual = fileComponents((pinned.name.isEmpty ? pinned.shortName : pinned.name).lowercased())
                 guard !expected.isEmpty, expected.last == actual.last,
@@ -496,10 +518,10 @@ enum DebridResolve {
                   videos.allSatisfy({ $0.id == feature.id || $0.size < feature.size }) else { return nil }
             selected = feature
         } else {
-            selected = pickFile(videos, episode: episode)
+            selected = pickFile(videos, episode: episode, preparedHint: hint)
         }
         guard let selected, !selected.isSample, files.filter({ $0.id == selected.id }).count == 1,
-              episodeMatches(selected, episode: episode) else { return nil }
+              episodeMatches(selected, episode: episode, preparedHint: hint) else { return nil }
         return selected
     }
 
@@ -508,8 +530,10 @@ enum DebridResolve {
             .split(separator: "/").map(String.init).filter { $0 != "." }
     }
 
-    static func episodeMatches(_ file: DebridFile, episode: DebridEpisode?, directRow: Bool = false) -> Bool {
+    static func episodeMatches(_ file: DebridFile, episode: DebridEpisode?, directRow: Bool = false,
+                               preparedHint: DebridFile.EpisodeHint? = nil) -> Bool {
         guard let episode else { return true }
+        guard let hint = preparedHint ?? DebridFile.EpisodeHint(episode.sourceFilename) else { return false }
         guard let expected = EpisodePlaybackIdentity.provenEpisodeNumbers(
             season: episode.season, episode: episode.episode
         ) else { return false }
@@ -538,7 +562,7 @@ enum DebridResolve {
                 // absolute episode. Do not infer an absolute number from an ambiguous range.
                 // On direct rows the same add-on supplies both fields. An adjacent end
                 // point can be the end of a range even when the filename repeats it.
-                guard let source = episode.sourceFilename, let absolute = absoluteNumber(source),
+                guard let absolute = hint.absolute,
                       !directRow || absolute - 1 > expected.episode,
                       let dual = suffix.range(of: #"^\s+\p{Pd}\s+0*\#(absolute)(?=[ ._\[]|$)"#,
                                               options: .regularExpression),
@@ -550,13 +574,6 @@ enum DebridResolve {
             return true
         }
 
-        func absoluteNumber(_ name: String) -> Int? {
-            guard let part = fileComponents(name).last,
-                  let range = part.range(of: #"(?i)(?:^|\s+\p{Pd}\s+)[0-9]{1,4}(?=(?:v[0-9]+)?(?:[ ._\[]|$))"#,
-                                         options: .regularExpression) else { return nil }
-            return Int(part[range].filter(\.isNumber))
-        }
-        let absolute = episode.sourceFilename.flatMap(absoluteNumber)
         let paths = [file.name, file.shortName].map(fileComponents)
         var recognizedBasename = false
         for path in paths {
@@ -565,7 +582,7 @@ enum DebridResolve {
                 guard matches else { return false }
                 recognizedBasename = true
             }
-            if let absolute, let actual = absoluteNumber(basename) {
+            if let absolute = hint.absolute, let actual = DebridFile.EpisodeHint.absoluteNumber(basename) {
                 guard absolute == actual else { return false }
                 recognizedBasename = true
             }
@@ -588,10 +605,12 @@ enum DebridResolve {
         return directRow || recognizedBasename
     }
 
-    static func pickFile(_ files: [DebridFile], episode: DebridEpisode?) -> DebridFile? {
-        guard DebridFile.withinBudget(files) else { return nil }
+    static func pickFile(_ files: [DebridFile], episode: DebridEpisode?,
+                         preparedHint: DebridFile.EpisodeHint? = nil) -> DebridFile? {
+        guard let hint = preparedHint ?? DebridFile.EpisodeHint(episode?.sourceFilename),
+              DebridFile.withinBudget(files) else { return nil }
         let candidates = files.enumerated().compactMap { offset, file -> EpisodePlaybackIdentity.FileCandidate? in
-            guard file.isVideo, !file.isSample, episodeMatches(file, episode: episode) else { return nil }
+            guard file.isVideo, !file.isSample, episodeMatches(file, episode: episode, preparedHint: hint) else { return nil }
             return EpisodePlaybackIdentity.FileCandidate(
                 offset: offset,
                 name: file.name.isEmpty ? file.shortName : file.name,
@@ -600,11 +619,10 @@ enum DebridResolve {
             )
         }
         // Every remaining edition proved the episode. Only an exact file hint may break a tie.
-        if episode != nil, candidates.count > 1,
-           episode?.sourceFilename?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false { return nil }
+        if episode != nil, candidates.count > 1, hint.filename?.isEmpty != false { return nil }
         guard let offset = EpisodePlaybackIdentity.pickFileOffset(
             candidates, season: nil, episode: nil,
-            sourceFilename: episode?.sourceFilename
+            sourceFilename: hint.filename
         ), files.indices.contains(offset) else { return nil }
         return files[offset]
     }
@@ -1209,15 +1227,16 @@ actor TorBoxUsenetResolver {
     /// Raw fileIdx remains provenance: provider IDs/order are independent of the source NZB.
     private func pickUsenetFile(_ files: [DebridFile], selector: NSRegularExpression?,
                                 fileIdx: Int?, episode: DebridEpisode?) -> DebridFile? {
-        guard DebridFile.withinBudget(files) else { return nil }
         if let selector {
+            guard let hint = DebridFile.EpisodeHint(episode?.sourceFilename),
+                  DebridFile.withinBudget(files) else { return nil }
             // Providers may include a containing folder only in name, or expose just short_name.
             let named = files.filter { f in
                 f.isVideo && [f.name, f.shortName].contains { name in
                     !name.isEmpty && selector.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil
                 }
             }
-            if let episode, let strict = DebridResolve.pickFile(named, episode: episode) { return strict }
+            if let episode, let strict = DebridResolve.pickFile(named, episode: episode, preparedHint: hint) { return strict }
             // Strict found nothing: follow the add-on's own episode mapping when its pattern names exactly
             // one video, the Stremio contract for `fileMustInclude`. Anime packs number episodes differently
             // from the catalogue (catalogue S2 E53 can be a file named S04E36), and the add-on maps them.
@@ -1236,7 +1255,7 @@ actor TorBoxUsenetResolver {
             }) else { return nil }
             return only
         }
-        return DebridResolve.pickFile(files, episode: episode)
+        return DebridResolve.verifiedFile(files, episode: episode, deliberatePlay: true)
     }
 
     /// The `requestdl` leg: mint a direct stream URL for a known usenet_id+file_id.
@@ -3407,11 +3426,15 @@ extension RealDebridResolver {
     }
 
     func resolveLibraryItem(_ item: DebridLibraryItem) async throws -> URL {
-        // `/torrents/info/{id}`: `links` align 1:1 with the SELECTED files, in file order, so pick the
-        // largest video among the selected files and unrestrict its aligned link.
+        // A multi-file selection can yield just one archive. Redeem a file link only
+        // when the selected members still align one-to-one with this transfer's links.
+        guard item.service == service, !item.providerId.isEmpty else { throw DebridError.noMatchingFile }
         let info: Info = try await get("\(Self.base)/torrents/info/\(item.providerId)")
         guard let links = info.links, !links.isEmpty else { throw DebridError.notReady }
         let selected = (info.files?.rows ?? []).filter { $0.selected == 1 }
+        guard info.id == item.providerId, info.status == "downloaded", links.count == selected.count,
+              Set(links).count == links.count, links.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        else { throw DebridError.noMatchingFile }
         let dfiles = selected.enumerated().map { idx, f -> DebridFile in
             DebridFile(id: idx, name: f.path, shortName: (f.path as NSString).lastPathComponent, size: f.bytes, mimetype: nil)
         }
