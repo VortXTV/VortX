@@ -18,7 +18,6 @@ enum StreamSubtitleChoices {
         return stream.streamSubtitles.compactMap { file in
             let code = file.lang.lowercased()
             counts[code, default: 0] += 1
-            guard !ids.contains(file.id), !urls.contains(file.url) else { return nil }
             let fallback = file.forced ? String(localized: "Forced") :
                 (languages[code]?.count == 1 ? nil : "#\(counts[code, default: 1])")
             let label = (file.label ?? fallback).map { name in
@@ -27,6 +26,7 @@ enum StreamSubtitleChoices {
                 let number = titles[key, default: 1]
                 return number == 1 ? name : "\(name) #\(number)"
             }
+            guard !ids.contains(file.id), !urls.contains(file.url) else { return nil }
             return AddonSubtitle(id: file.id, url: file.url, lang: file.lang, addonName: addon.manifest.name,
                                  installedBaseURL: origin, releaseName: label, forced: file.forced,
                                  streamSession: session)

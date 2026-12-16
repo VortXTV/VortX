@@ -51,6 +51,9 @@ struct CoreDescriptor {
         let forced = StreamSubtitleChoices.offered(by: try decode([unlabelled, sibling]),
             base: base, installed: [addon], disabled: [], session: session, excluding: [])
         precondition(forced.count == 2 && forced[0].displayTitle != forced[1].displayTitle)
+        let remaining = StreamSubtitleChoices.offered(by: try decode([unlabelled, sibling]),
+            base: base, installed: [addon], disabled: [], session: session, excluding: [forced[0]])
+        precondition(remaining == [forced[1]])
         for key in ["headers", "requestHeaders", "proxyHeaders", "drm", "drmInfo", "license", "licenseUrl"] {
             let restricted = try decode([first], fields: ["behaviorHints": [key: ["example": "demo"]]])
             precondition(restricted.streamSubtitles.isEmpty)
