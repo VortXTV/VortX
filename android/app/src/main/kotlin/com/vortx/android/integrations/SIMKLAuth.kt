@@ -147,6 +147,18 @@ object SIMKLAuth {
         }
     }
 
+    internal fun playbackPost(account: SessionOwnerSnapshot.Account): PlaybackPost? {
+        if (!isConfigured) return null
+        val snapshot = tokenMutations.snapshotForOwner(account) { tokenStore?.validToken() } ?: return null
+        val token = snapshot.value ?: return null
+        return post@ { action, body, current ->
+            if (action != TrackerCall.HISTORY) return@post null
+            ProviderMirrorTransport.postPlayback(snapshot.operation,
+                { current() && tokenStore?.validToken() == token },
+                "$API_BASE${action.path}?${requiredQuery()}", authHeaders(token), body)?.status
+        }
+    }
+
     /// A live access token, or throws [SIMKLException.NotSignedIn]. SIMKL tokens are long-lived and do not
     /// refresh; a recorded expiry in the past (rare) throws so the UI can re-prompt.
     fun validToken(): String {

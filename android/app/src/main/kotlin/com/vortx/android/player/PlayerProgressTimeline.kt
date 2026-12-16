@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import com.vortx.android.cast.CastConfirmedProgress
+import com.vortx.android.integrations.TrackerPosition
 import com.vortx.android.model.Playable
 import com.vortx.android.model.cwItemIsFinished
 
@@ -134,12 +135,13 @@ internal class PlayerProgressTimeline(
         return lastPublished?.takeIf { admittedPositionMs == null || (remoteProtected && remote == it) }
             ?.positionMs ?: current
     }
-    fun scrobbleStopProgress(rejected: Boolean): Double? {
+    fun scrobbleStopProgress(rejected: Boolean): Double? = scrobbleStopPoint(rejected)?.percent
+    fun scrobbleStopPoint(rejected: Boolean): TrackerPosition? {
         // A real Back closes timeline admission before disposal. Only an owner change revokes this token.
         if (originalPlaybackOwner?.isActive != true) return null
         val point = if (remoteProtected) remote?.takeIf { it == lastPublished } else confirmedLocal
-        return if (rejected || point == null || point.durationMs <= 0L) 0.0
-        else point.positionMs.toDouble() / point.durationMs * 100.0
+        return if (rejected || point == null || point.durationMs <= 0L) TrackerPosition(0, 0)
+        else TrackerPosition(point.positionMs, point.durationMs)
     }
     fun close() { closed = true; localResumeTicket = null }
 }

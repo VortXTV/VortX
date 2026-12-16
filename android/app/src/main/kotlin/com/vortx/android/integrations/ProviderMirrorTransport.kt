@@ -218,6 +218,50 @@ internal object ProviderMirrorTransport {
         } finally { permit.close() }
     }
 
+    /** A one-shot tracker request. A null body is reserved for explicit check-in replacement.
+     * A playback callback may outlive its screen, but can never acquire a successor credential. */
+    suspend fun postPlayback(
+        operation: CredentialMutationCoordinator.Operation,
+        current: () -> Boolean,
+        url: String,
+        headers: Map<String, String>,
+        body: String?,
+    ): IntegrationsHttp.Response? = com.vortx.android.security.AccountFileProviderWriters
+        .withEffectfulWriter<IntegrationsHttp.Response?>(null) {
+            val caller = currentCoroutineContext()
+            caller.ensureActive()
+            val bytes = body?.toByteArray()
+            lateinit var call: Call
+            val ticket = ProviderCallTicket { call.cancel() }
+            try {
+                val gate = FirstIo {
+                    try {
+                        operation.claimOutbound(ticket) {
+                            caller[Job]?.isActive != false && current() && ticket.claim()
+                        }
+                    } catch (_: Exception) { false }
+                }
+                val content = bytes?.let(::JsonBody)
+                call = if (content != null) preparedCall(url, headers, content, gate)
+                else client.newCall(Request.Builder().url(url).tag(FirstIo::class.java, gate)
+                    .apply { headers.forEach { (name, value) -> header(name, value) } }.delete(null).build())
+                if (!operation.attachOutbound(ticket)) return@withEffectfulWriter null
+                awaitDrained<IntegrationsHttp.Response?>(call, null) { response ->
+                    if (!ticket.isClaimedAndCurrent() || content?.wasSubmitted() == false || response.priorResponse != null ||
+                        response.networkResponse == null || response.cacheResponse != null ||
+                        response.request.url != call.request().url || response.request.method != call.request().method ||
+                        response.request.body !== content) return@awaitDrained null
+                    val reply = response.peekBody(MAX_RECEIPT_RESPONSE_BYTES + 1L).bytes()
+                    if (reply.size > MAX_RECEIPT_RESPONSE_BYTES) null
+                    else IntegrationsHttp.Response(response.code, reply.toString(Charsets.UTF_8))
+                }
+            } finally {
+                operation.closeOutbound(ticket)
+                ticket.close()
+                bytes?.fill(0)
+            }
+        }
+
     /** Only personal Trakt operations use this route. Never follow a redirect or retry a rating.
      *  Recheck the explicit action on OkHttp's lane immediately before the first I/O. */
     suspend fun personalTrakt(

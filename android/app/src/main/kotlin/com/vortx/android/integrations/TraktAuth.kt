@@ -186,6 +186,32 @@ object TraktAuth {
         })
     }
 
+    internal fun playbackPost(account: SessionOwnerSnapshot.Account, checkInEpoch: Long? = null): PlaybackPost? {
+        if (!isConfigured) return null
+        val persistence = tokenStore ?: return null
+        val snapshot = tokenMutations.snapshotForOwner(account) {
+            if (checkInEpoch == null || currentSessionEpoch() == checkInEpoch) persistence.loadStored() else null
+        } ?: return null
+        val original = snapshot.value ?: return null
+        return post@ { action, body, current ->
+            val manual = action == TrackerCall.CHECK_IN || action == TrackerCall.DELETE
+            if (action == TrackerCall.HISTORY || manual != (checkInEpoch != null) || !current()) return@post null
+            if (original.token.isExpired) {
+                // A rotation can help the next playback, but never authorises a pending title or delete.
+                refreshAfterSerialization(snapshot.operation, persistence) { spent ->
+                    if (!current() || spent.lineage != original.lineage) throw TraktAuthException.SessionChanged
+                    performRefresh(snapshot.operation, spent, mirror = null, playback = current)
+                }
+                return@post null
+            }
+            ProviderMirrorTransport.postPlayback(snapshot.operation, {
+                current() && (checkInEpoch == null || currentSessionEpoch() == checkInEpoch) &&
+                    !original.token.isExpired && currentStoredToken()?.lineage == original.lineage
+            }, API_BASE + action.path, TraktSyncSupport.headers(original.token.accessToken),
+                if (action == TrackerCall.DELETE) null else body)?.status
+        }
+    }
+
     /** A one-shot user action cannot inherit another account or even a refreshed credential.
      *  A successful rotation requires another explicit press under the new owner. */
     internal suspend fun personalAction(
@@ -389,6 +415,7 @@ object TraktAuth {
         operation: CredentialMutationCoordinator.Operation,
         spentToken: TokenPersistence.StoredToken,
         mirror: MirrorRefresh?,
+        playback: (() -> Boolean)? = null,
     ): TraktToken {
         if (!operation.isCurrent()) throw TraktAuthException.NotSignedIn
         ensureConfigured()
@@ -409,7 +436,11 @@ object TraktAuth {
             clearCurrent = ::signOut,
             awaitSiblingRotation = if (mirror == null) ::delay else null,
             request = {
-                if (mirror == null) {
+                if (playback != null) {
+                    ProviderMirrorTransport.postPlayback(operation,
+                        { playback() && currentStoredToken()?.lineage == spentToken.lineage },
+                        "$API_BASE/oauth/token", baseHeaders(), body) ?: throw TraktAuthException.SessionChanged
+                } else if (mirror == null) {
                     IntegrationsHttp.request(
                         method = "POST",
                         urlString = "$API_BASE/oauth/token",

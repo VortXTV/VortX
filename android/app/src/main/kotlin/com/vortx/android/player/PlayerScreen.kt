@@ -3087,7 +3087,7 @@ fun PlayerScreen(
         onDispose { progressTimeline.exit(engine.state.value, currentPlayable) }
     }
 
-    PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline,
+    PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, trackViewer,
         awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)
 
     // TV re-reveal path: when the chrome hides, its focusable buttons leave composition and D-pad input
@@ -4820,48 +4820,32 @@ private fun PlaybackScrobbleEffect(
     currentPlayable: Playable,
     playerState: PlayerState,
     progressTimeline: PlayerProgressTimeline,
+    viewer: com.vortx.android.sources.TrackViewer?,
     rejected: Boolean,
 ) {
-    val context = LocalContext.current
+    val app = LocalContext.current.applicationContext as? VortXApplication
     val latestState by key(playbackSessionKey) { rememberUpdatedState(playerState) }
     val latestRejected by key(playbackSessionKey) { rememberUpdatedState(rejected) }
-    // External progress sync (Trakt / SIMKL). Drives scrobble at the play / pause / stop transitions off
-    // the engine's live [PlayerState], through [ScrobbleService] which fans out to every connected
-    // provider (Trakt live scrobble; SIMKL watched-on-finish). A [Playable] with no [Playable.mediaRef]
-    // (the offline preview, an unmappable id) never scrobbles. [ScrobbleService]'s ops are fire-and-forget
-    // on its own scope, so nothing here blocks playback and the stop still completes after this leaves
-    // composition. See com.vortx.android.integrations.ScrobbleService.
-    val scrobbleRef = currentPlayable.mediaRef
-    // Latch the started/paused transitions so a play sends exactly one `start`, a resume sends one `start`,
-    // and a pause sends one `pause`, rather than a scrobble on every recomposition.
-    var scrobbleStarted by remember(playbackSessionKey) { mutableStateOf(false) }
-    var scrobblePauseSent by remember(playbackSessionKey) { mutableStateOf(false) }
+    // A missing credential is also a decision. A later pause, relink or disposal must never
+    // open a new account for a play which started without that permission.
+    val tracker = remember(playbackSessionKey) {
+        lazy(LazyThreadSafetyMode.NONE) {
+            val ref = currentPlayable.mediaRef
+            if (app == null || viewer == null || ref == null || currentPlayable.isTrailer || currentPlayable.isLive) null
+            else ScrobbleService.playback(app, viewer, ref, currentPlayable.playbackContext)
+        }
+    }
     LaunchedEffect(playbackSessionKey, rejected, playerState.isPaused, playerState.durationMs > 0L, playerState.hasEnded) {
-        val ref = scrobbleRef ?: return@LaunchedEffect
-        // Never start scrobbling a condemned junk file (the mismatch verdict lands with the duration
-        // report, before or alongside the first possible start here).
         if (rejected) return@LaunchedEffect
-        ScrobbleService.init(context.applicationContext)
         val s = latestState
         if (s.durationMs <= 0L || s.hasEnded || isJunkDuration(s.durationMs, currentPlayable)) return@LaunchedEffect
-        val progress = s.positionMs.toDouble() / s.durationMs.toDouble() * 100.0
-        if (!s.isPaused) {
-            // First play, or a resume: Trakt uses `start` for both.
-            ScrobbleService.start(ref, progress)
-            scrobbleStarted = true
-            scrobblePauseSent = false
-        } else if (scrobbleStarted && !scrobblePauseSent) {
-            ScrobbleService.pause(ref, progress)
-            scrobblePauseSent = true
-        }
+        val point = com.vortx.android.integrations.TrackerPosition(s.positionMs, s.durationMs)
+        if (!s.isPaused) tracker.value?.start(point)
+        else if (tracker.isInitialized()) tracker.value?.pause(point)
     }
     DisposableEffect(playbackSessionKey) {
         onDispose {
-            val ref = scrobbleRef
-            if (ref != null && scrobbleStarted) {
-                // Use the same proof as history even if disposal reads a different engine snapshot.
-                progressTimeline.scrobbleStopProgress(latestRejected)?.let { ScrobbleService.stop(ref, it) }
-            }
+            if (tracker.isInitialized()) tracker.value?.stop(progressTimeline.scrobbleStopPoint(latestRejected))
         }
     }
 }

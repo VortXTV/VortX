@@ -4,24 +4,27 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.vortx.android.account.AccountSyncGate
 import com.vortx.android.integrations.ScrobbleService
+import com.vortx.android.integrations.TrackerRoute
 import com.vortx.android.integrations.TraktAuth
+import com.vortx.android.integrations.TraktCheckIn
+import com.vortx.android.integrations.TraktPersonal
 import com.vortx.android.integrations.TraktManualCheckInPolicy
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.tv.TvFilterChip
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -37,24 +40,19 @@ internal fun TraktManualCheckInAction(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     remember(context) { ScrobbleService.init(context.applicationContext); Unit }
+    val settings by ScrobbleService.toggleChanges.collectAsStateWithLifecycle()
+    val permission = remember(settings) { ScrobbleService.manualCheckInPermission() } ?: return
+    val viewer = personalViewer(ratings = false) ?: return
     val profile by ProfileStore.shared.activeProfile.collectAsStateWithLifecycle()
-    val profileId = profile?.id ?: ProfileStore.shared.activeProfileId
-    val sessionBoundary by TraktAuth.sessionBoundary.collectAsStateWithLifecycle()
-    val epoch = TraktAuth.currentSessionEpoch
-    val target = TraktManualCheckInPolicy.target(detail, primaryEpisode)
-    val owner = target?.let { TraktManualCheckInPolicy.Owner(epoch ?: -1L, profileId, detail.id, it) }
-    val currentOwner by rememberUpdatedState(owner)
-    val offered = TraktManualCheckInPolicy.canOffer(
-        configured = TraktAuth.isConfigured,
-        optedIn = ScrobbleService.isToggleOn(ScrobbleService.KEY_TRAKT_CHECKIN, false),
-        ownerProfile = AccountSyncGate.activeProfileSyncsAccount(),
-        connected = TraktAuth.isSignedIn && epoch != null,
-        target = target,
-    )
-    var state by remember(owner, sessionBoundary) { mutableStateOf(TraktManualCheckInPolicy.RequestState.IDLE) }
-    var message by remember(owner, sessionBoundary) { mutableStateOf<String?>(null) }
-    if (!offered || owner == null) return
-
+    val profileId = profile?.id ?: return
+    val target = TraktManualCheckInPolicy.target(detail, primaryEpisode) ?: return
+    val owner = TraktManualCheckInPolicy.Owner(viewer.epoch, profileId, detail.id, target)
+    val gate = remember(viewer, owner, permission, resolving) {
+        TraktPersonal.Gate { !resolving && permission() && viewer.current() }
+    }
+    DisposableEffect(gate) { onDispose { gate.retire() } }
+    var state by remember(gate) { mutableStateOf(TraktManualCheckInPolicy.RequestState.IDLE) }
+    var message by remember(gate) { mutableStateOf<String?>(null) }
     val pending = state == TraktManualCheckInPolicy.RequestState.IN_FLIGHT || resolving
     val label = when (state) {
         TraktManualCheckInPolicy.RequestState.SUCCESS -> "Checked in"
@@ -63,47 +61,37 @@ internal fun TraktManualCheckInAction(
         else -> "I'm watching this"
     }
     val submit: (Boolean) -> Unit = { replaceActive ->
-        if (currentOwner == owner && AccountSyncGate.activeProfileSyncsAccount() && !resolving) {
+        if (gate.current() && (!replaceActive || state == TraktManualCheckInPolicy.RequestState.CONFLICT)) {
             val next = TraktManualCheckInPolicy.begin(state, owner)
             if (next != null) {
                 state = next
                 message = null
-                val requestOwner = owner
-                scope.launch {
-                    val (method, body) = payload(requestOwner.target)
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
                     val response = try {
-                        if (replaceActive) {
-                            val cleared = TraktAuth.sessionBoundRequest(
-                                "DELETE", "/checkin", requestOwner.accountEpoch,
-                            )
-                            if ((cleared?.isSuccess == true || cleared?.status == 404) && currentOwner == requestOwner &&
-                                AccountSyncGate.activeProfileSyncsAccount()) {
-                                TraktAuth.sessionBoundRequest(method, "/checkin", requestOwner.accountEpoch, body)
-                            } else cleared
-                        } else {
-                            TraktAuth.sessionBoundRequest(method, "/checkin", requestOwner.accountEpoch, body)
-                        }
+                        val post = TraktAuth.playbackPost(viewer.account, checkInEpoch = owner.accountEpoch)
+                        if (post == null) null else TraktCheckIn.submit(
+                            TrackerRoute(gate::current, post), payload(owner.target), replaceActive,
+                        )
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
                         null
                     } finally {
-                        TraktManualCheckInPolicy.finish(requestOwner)
+                        TraktManualCheckInPolicy.finish(owner)
                     }
                     val result = when {
-                        currentOwner != requestOwner -> null
+                        !gate.current() || !viewer.admitted() -> null
                         response == null -> TraktManualCheckInPolicy.RequestState.FAILURE
-                        response.status in 200..299 -> TraktManualCheckInPolicy.RequestState.SUCCESS
-                        response.status == 409 -> TraktManualCheckInPolicy.RequestState.CONFLICT
+                        response in 200..299 -> TraktManualCheckInPolicy.RequestState.SUCCESS
+                        response == 409 -> TraktManualCheckInPolicy.RequestState.CONFLICT
                         else -> TraktManualCheckInPolicy.RequestState.FAILURE
                     }
-                    if (result != null && currentOwner == requestOwner) {
-                        state = TraktManualCheckInPolicy.completion(currentOwner!!, requestOwner, result)
-                            ?: TraktManualCheckInPolicy.RequestState.IDLE
+                    if (result != null && gate.current()) {
+                        state = result
                         message = when (result) {
                             TraktManualCheckInPolicy.RequestState.SUCCESS -> "Trakt accepted the check-in."
                             TraktManualCheckInPolicy.RequestState.CONFLICT -> "Trakt already has another active check-in. Nothing was replaced."
-                            else -> response?.let { "Trakt could not check in (HTTP ${it.status})." }
+                            else -> response?.let { "Trakt could not check in (HTTP $it)." }
                                 ?: "Trakt session changed or could not be refreshed. Reconnect or try again."
                         }
                     }
@@ -148,11 +136,11 @@ internal fun TraktManualCheckInAction(
     }
 }
 
-private fun payload(target: TraktManualCheckInPolicy.Target): Pair<String, String> = when (target) {
-    is TraktManualCheckInPolicy.Target.Movie -> "POST" to JSONObject().put(
+private fun payload(target: TraktManualCheckInPolicy.Target): String = when (target) {
+    is TraktManualCheckInPolicy.Target.Movie -> JSONObject().put(
         "movie", JSONObject().put("ids", ids(target.id)),
     ).toString()
-    is TraktManualCheckInPolicy.Target.EpisodeTarget -> "POST" to JSONObject()
+    is TraktManualCheckInPolicy.Target.EpisodeTarget -> JSONObject()
         .put("show", JSONObject().put("ids", ids(target.id)))
         .put("episode", JSONObject().put("season", target.season).put("number", target.episode))
         .toString()

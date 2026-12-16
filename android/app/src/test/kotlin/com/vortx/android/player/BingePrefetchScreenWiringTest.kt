@@ -88,7 +88,7 @@ class BingePrefetchScreenWiringTest {
             .substringBefore("progressTimeline.acknowledgeLocalResume(")
         assertTrue(handback.contains("sample.isRejectedPlayerEnd(currentPlayable)"))
         assertTrue(screen.contains("PlayerProgressTimeline(castOwner, originalPlaybackOwner,"))
-        assertTrue(screen.contains("progressTimeline.scrobbleStopProgress(latestRejected)?.let { ScrobbleService.stop(ref, it) }"))
+        assertTrue(screen.contains("if (tracker.isInitialized()) tracker.value?.stop(progressTimeline.scrobbleStopPoint(latestRejected))"))
     }
 
     @Test fun `a rejected end cannot send its discarded position to the phone or TV retry ladder`() {
@@ -111,7 +111,7 @@ class BingePrefetchScreenWiringTest {
             "if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && " +
                 "!s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs))"))
         assertTrue("the current timeline must also suppress pending audio or picture scrobbles", compact.contains(
-            "PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, " +
+            "PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, trackViewer, " +
                 "awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)"))
     }
 
