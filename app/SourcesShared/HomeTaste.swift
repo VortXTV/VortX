@@ -20,7 +20,12 @@ import Foundation
         let profiles = ProfileStore.shared
         observe(profiles.$activeID.removeDuplicates())
         observe(profiles.$pickedThisLaunch)
-        observe(profiles.$profiles.map { $0.filter(\.isKids).map(\.id) }.removeDuplicates())
+        // A second adult can open the cold-launch picker without changing the selected ID.
+        struct Member: Equatable {
+            let id: UUID
+            let isKids: Bool
+        }
+        observe(profiles.$profiles.map { $0.map { Member(id: $0.id, isKids: $0.isKids) } }.removeDuplicates())
         observe(HomeRailPreferences.shared.$hidden.map {
             $0.intersection([HomeRail.topPicks.rawValue, HomeRail.becauseYouWatched.rawValue])
         }.removeDuplicates())

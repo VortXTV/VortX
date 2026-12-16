@@ -42,9 +42,10 @@ enum PlaybackMutationTarget: Equatable {
             profiles = active.map { [$0] } ?? []
         }
     }
+    private var manualPicker = false
     var needsPicker: Bool {
-        get { !pickedThisLaunch }
-        set { pickedThisLaunch = !newValue }
+        get { !pickedThisLaunch && (manualPicker || profiles.count > 1) }
+        set { manualPicker = newValue; pickedThisLaunch = !newValue }
     }
     static func activeIsKids() -> Bool { shared.active?.isKids == true }
 }
@@ -168,6 +169,13 @@ enum SourcePolicy {
         rejectRetired("key") { ApiKeys.shared.tmdb = ""; ApiKeys.shared.tmdb = "fixture" }
         rejectRetired("picker") { profiles.needsPicker = true; profiles.needsPicker = false }
         rejectRetired("kids") { profiles.active?.isKids = true; profiles.active = profile }
+        profiles.pickedThisLaunch = false
+        rejectRetired("cold-launch roster") {
+            profiles.profiles = [profile, ProfileStore.Profile()]
+            precondition(taste.viewer == nil)
+            profiles.profiles = [profile]
+        }
+        profiles.pickedThisLaunch = true
         let earlier = CoreCWItem(id: "tt5555555", name: "Wrong")
         watched.refresh(profileID: profile.id, cw: [earlier, source], library: [], ownerKey: "a", usesEngineHistory: false)
         await wait { watched.rail != nil }
