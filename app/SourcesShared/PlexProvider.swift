@@ -57,13 +57,18 @@ actor PlexProvider: MediaServerProviding {
 
     private struct Container: Decodable { let mediaContainer: MC?
         enum CodingKeys: String, CodingKey { case mediaContainer = "MediaContainer" } }
-    private struct MC: Decodable { let metadata: [Metadatum]?
-        enum CodingKeys: String, CodingKey { case metadata = "Metadata" } }
+    private struct MC: Decodable {
+        var metadata: [Metadatum]?
+        let offset, size, totalSize: Int?
+        enum CodingKeys: String, CodingKey { case metadata = "Metadata", offset, size, totalSize }
+    }
     private struct Metadatum: Decodable {
+        var base: String?
         let ratingKey: String?
         let title: String?
         let type: String?           // "movie", "episode", "show", "season"
         let year: Int?
+        let indexEnd: Int?
         let index: Int?             // episode number for an episode
         let parentIndex: Int?       // season number for an episode
         let grandparentRatingKey: String?
@@ -73,7 +78,7 @@ actor PlexProvider: MediaServerProviding {
         let media: [MediaDeclaration]?
         let canDownload: ServerDownloadPermission?
         enum CodingKeys: String, CodingKey {
-            case ratingKey, title, type, year, index, parentIndex, editionTitle
+            case ratingKey, title, type, year, index, indexEnd, parentIndex, editionTitle
             case canDownload
             case grandparentRatingKey, scalarGUID = "guid", guid = "Guid", media = "Media"
         }
@@ -181,39 +186,53 @@ actor PlexProvider: MediaServerProviding {
 
     func findByImdb(_ id: String, season: Int?, episode: Int?) async throws -> MediaServerMatches {
         guard let guid = Self.plexGuid(for: id) else { return .init() }
-        let items = try await libraryAll(guid: guid)
-        let matches = items.filter { $0.matches(guid, allowMissing: false) }
-        return try await resolve(matches, season: season, episode: episode)
+        let page = try await getMetadata(path: "/library/all", query: [
+            URLQueryItem(name: "includeGuids", value: "1"),
+            URLQueryItem(name: "guid", value: guid),
+        ], limit: 50)
+        let matches = page.rows.filter { $0.matches(guid, allowMissing: false) }
+        var result = try await resolve(matches, season: season, episode: episode)
+        if !page.complete { result.partial = true }
+        return result
     }
 
     func findByTitle(_ title: String, year: Int?, season: Int?, episode: Int?,
                      expectedID: String?) async throws -> MediaServerMatches {
         let term = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return .init() }
-        let results = try await search(query: term)
+        let page = try await getMetadata(path: "/search", query: [
+            URLQueryItem(name: "includeGuids", value: "1"),
+            URLQueryItem(name: "query", value: term),
+        ], limit: 20)
+        guard page.complete else { return .init(partial: true) }
         let guid = expectedID.flatMap(Self.plexGuid)
-        let matches = results.filter { entry in
+        let matches = page.rows.filter { entry in
             guard entry.type == (season == nil ? "movie" : "show"),
                   entry.title?.caseInsensitiveCompare(term) == .orderedSame,
                   year == nil || entry.year == year else { return false }
             guard let guid else { return true }
             return entry.matches(guid, allowMissing: true)
         }
-        guard matches.count <= 1 else { return .init(omitted: true) }
-        return try await resolve(matches, season: season, episode: episode)
+        guard matches.count <= 1 else { return .init(ambiguous: true) }
+        let result = try await resolve(matches, season: season, episode: episode)
+        return result.partial ? .init(partial: true) : result
     }
 
     private func resolve(_ items: [Metadatum], season: Int?, episode: Int?) async throws -> MediaServerMatches {
         guard let season, let episode else { return hits(for: items.filter { $0.type == "movie" }) }
         let shows = items.filter { $0.type == "show" }
-        guard shows.count == 1, let id = shows.first?.ratingKey,
+        guard shows.count <= 1 else { return .init(ambiguous: true) }
+        guard let id = shows.first?.ratingKey,
               MediaServerResolve.validID(id), !id.contains(token) else { return .init(omitted: !shows.isEmpty) }
-        let leaves = try await allLeaves(showRatingKey: id)
-        var result = hits(for: leaves.filter {
-            $0.type == "episode" && $0.parentIndex == season && $0.index == episode
-                && ($0.grandparentRatingKey == nil || $0.grandparentRatingKey == id)
+        let leaves = try await getMetadata(path: "/library/metadata/\(id)/allLeaves", query: [], limit: 200)
+        var result = hits(for: leaves.rows.filter { item in
+            guard item.type == "episode", item.parentIndex == season,
+                  item.grandparentRatingKey == nil || item.grandparentRatingKey == id,
+                  let first = item.index, first > 0 else { return false }
+            return first <= episode && episode <= (item.indexEnd ?? first)
         })
         result.matchedSeries = true
+        result.partial = !leaves.complete
         return result
     }
 
@@ -245,7 +264,7 @@ actor PlexProvider: MediaServerProviding {
                       media.partCount == nil || media.partCount == parts.count,
                       version.parts.count == parts.count, version.parts.allSatisfy({ claims[$0] == 1 })
                 else { matches.omitted = true; continue }
-                matches.include(hit(item, id: id, media: media))
+                matches.include(hit(item, id: id, media: media)?.withSpan(item.index, item.indexEnd))
             }
         }
         matches.rejectAmbiguous()
@@ -256,7 +275,7 @@ actor PlexProvider: MediaServerProviding {
         if let parts = media.part, parts.count > 1 {
             return joinedHit(item, id: id, media: media, parts: parts)
         }
-        guard let base = workingBase, !media.id.raw.contains(token),
+        guard let base = item.base, !media.id.raw.contains(token),
               let parts = media.part, parts.count == 1, let part = parts.first,
               part.accessible != false, part.exists != false, (part.size ?? 1) > 0,
               (media.duration ?? 0) >= 0, (part.duration ?? 0) >= 0, (media.bitrate ?? 0) >= 0,
@@ -298,7 +317,7 @@ actor PlexProvider: MediaServerProviding {
     }
 
     private func joinedHit(_ item: Metadatum, id: String, media: Media, parts: [Part]) -> MediaServerHit? {
-        guard let base = workingBase, (2...32).contains(parts.count), !token.isEmpty, !media.id.raw.contains(token),
+        guard let base = item.base, (2...32).contains(parts.count), !token.isEmpty, !media.id.raw.contains(token),
               let duration = media.duration, duration > 0, duration <= 9_007_199_254_740_991,
               (media.bitrate ?? 0) >= 0, MediaServerResolve.usableContainer(media.container),
               let itemNumber = Int64(id), itemNumber > 0, String(itemNumber) == id else { return nil }
@@ -359,28 +378,26 @@ actor PlexProvider: MediaServerProviding {
 
     // MARK: HTTP
 
-    private func libraryAll(guid: String) async throws -> [Metadatum] {
-        try await getMetadata(path: "/library/all", query: [
-            URLQueryItem(name: "includeGuids", value: "1"),
-            URLQueryItem(name: "guid", value: guid),
-        ])
+    private func getMetadata(path: String, query: [URLQueryItem], limit: Int) async throws -> MediaServerPages<Metadatum> {
+        var pages = MediaServerPages<Metadatum>()
+        do {
+            while true {
+                let page = try await fetchPage(path: path, query: query, start: pages.rows.count, limit: limit)
+                let rows = page.metadata ?? []
+                guard page.size == nil || page.size == rows.count else {
+                    throw MediaServerError.providerError("invalid response")
+                }
+                if !pages.append(rows, offset: page.offset, total: page.totalSize, limit: limit,
+                                 id: { $0.ratingKey }) { break }
+            }
+        } catch { try pages.checkInterruption(error) }
+        return pages
     }
 
-    private func search(query: String) async throws -> [Metadatum] {
-        try await getMetadata(path: "/search", query: [
-            URLQueryItem(name: "includeGuids", value: "1"),
-            URLQueryItem(name: "query", value: query),
-        ])
-    }
-
-    private func allLeaves(showRatingKey: String) async throws -> [Metadatum] {
-        try await getMetadata(path: "/library/metadata/\(showRatingKey)/allLeaves", query: [])
-    }
-
-    /// Run a Plex GET across the ordered URLs (first success wins, remembered as `workingBase`) and decode the
-    /// `MediaContainer.Metadata` array. Auth via `X-Plex-Token`, JSON via `Accept`.
-    private func getMetadata(path: String, query: [URLQueryItem]) async throws -> [Metadatum] {
-        let ordered = workingBase.map { wb in [wb] + urls.filter { $0 != wb } } ?? urls
+    /// A cursor and a resolved show belong to the connection that returned them.
+    private func fetchPage(path: String, query: [URLQueryItem], start: Int, limit: Int) async throws -> MC {
+        let preferred = workingBase.map { wb in [wb] + urls.filter { $0 != wb } } ?? urls
+        let ordered = await MediaServerCoordinator.plexBase.map { [$0] } ?? preferred
         var lastError: MediaServerError = .notFound
         for base in ordered {
             guard var comps = URLComponents(string: "\(base)\(path)") else { continue }
@@ -392,16 +409,32 @@ actor PlexProvider: MediaServerProviding {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.setValue("VortX", forHTTPHeaderField: "X-Plex-Product")
             req.setValue(MediaServerStore.plexClientIdentifier, forHTTPHeaderField: "X-Plex-Client-Identifier")
-            guard !Task.isCancelled, await MediaServerCoordinator.requestAllowed() else { throw CancellationError() }
-            guard let (data, response) = try? await session.data(for: req),
-                  let code = (response as? HTTPURLResponse)?.statusCode else { lastError = .providerError("network"); continue }
+            req.setValue(String(start), forHTTPHeaderField: "X-Plex-Container-Start")
+            req.setValue(String(limit), forHTTPHeaderField: "X-Plex-Container-Size")
+            try await MediaServerCoordinator.reservePage()
+            let (data, response): (Data, URLResponse)
+            do { (data, response) = try await session.data(for: req) }
+            catch {
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
+                lastError = .providerError("network")
+                continue
+            }
+            guard await MediaServerCoordinator.requestAllowed() else { throw CancellationError() }
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             if code == 401 { throw MediaServerError.authFailed }
             if code == 403 { throw MediaServerError.accessDenied }
             guard (200...299).contains(code) else { lastError = .providerError("HTTP \(code)"); continue }
-            workingBase = base
             guard let decoded = try? JSONDecoder().decode(Container.self, from: data),
-                  let container = decoded.mediaContainer else { throw MediaServerError.providerError("invalid response") }
-            return container.metadata ?? []
+                  var container = decoded.mediaContainer else { throw MediaServerError.providerError("invalid response") }
+            try await MediaServerCoordinator.acceptPlexBase(base)
+            workingBase = base
+            if var rows = container.metadata {
+                for index in rows.indices { rows[index].base = base }
+                container.metadata = rows
+            }
+            return container
         }
         throw lastError
     }
