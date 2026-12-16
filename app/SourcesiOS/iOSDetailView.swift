@@ -2442,7 +2442,6 @@ struct iOSDetailView: View {
     private var localWatchedSet: Set<String> {
         guard let m = meta else { return [] }
         if core.usesNativeProfileState {
-            guard core.metaDetails?.meta?.id == m.id else { return [] }
             return Set(core.metaDetails?.watchedVideoIds ?? [])
         }
         return profiles.activeUsesEngineHistory
@@ -4609,7 +4608,7 @@ struct iOSDetailView: View {
     private var episodeRailHistoryReady: Bool {
         guard meta?.id == metaRequestID else { return false }
         if core.usesNativeProfileState {
-            return core.metaDetails?.meta?.id == metaRequestID && core.metaDetails?.watchedVideoIds != nil
+            return core.metaDetails?.watchedVideoIds != nil
                 && core.nativePlaybackTargetIsCurrent(.capture(core: core))
         }
         return true
@@ -5144,9 +5143,9 @@ struct iOSDetailView: View {
                     let expected = detailTarget
                     let profileID = profiles.activeID
                     let isCurrent = {
-                        profiles.activeID == profileID && target.stillOwnsCurrentContext(core: core)
-                            && core.metaDetails?.meta?.id == expected.id
-                            && core.metaDetails?.meta?.type == expected.type
+                        guard profiles.activeID == profileID, target.stillOwnsCurrentContext(core: core),
+                              let current = self.meta else { return false }
+                        return current.id == expected.id && current.type == expected.type
                     }
                     manualWatchedAction.start(operation: {
                         guard isCurrent() else { return false }
