@@ -1350,6 +1350,30 @@ for (const kind of ["episode", "movie", "indexed movie"]) {
   });
 }
 
+test("a sample joined to episode digits or resolution never becomes a playable edition", async () => {
+  const f = await setup();
+  const signal = new AbortController().signal;
+  const video = {id:"tt9:1:2",season:1,episode:2}, movie = {type:"movie",id:"tt5"};
+  const file = name => { f.manifest = () => Response.json(filmFiles("Cover.jpg", name)); };
+  const admitted = [];
+  for (const name of ["Show.S01E02Sample.mkv", "Show.S01E02.1080pSample.mkv",
+    "Show.WEB.1080pSample.S01E02.mkv", "Show.S01E02.Cut2Sample.mkv"]) {
+    file(name);
+    if (await desktop.checkEpisodeFile(torrent,video,signal)) admitted.push(name);
+  }
+  for (const name of ["Movie.Cut2Sample.mkv", "Movie.1080pSample.mkv"]) {
+    file(name);
+    for (const source of [torrent,unindexed]) {
+      if ((await desktop.checkMovieFiles(source,movie,signal)).length) admitted.push(name);
+    }
+  }
+  assert.deepEqual(admitted,[]);
+  file("Show.1080pSampler.resampled.S01E02.mkv");
+  assert.equal((await desktop.checkEpisodeFile(torrent,video,signal))?.needsChoice,false);
+  file("Movie.Cut2Sampler.resampled.mkv");
+  assert.equal((await desktop.checkMovieFiles(torrent,movie,signal))[0]?.needsChoice,false);
+});
+
 test("an indexed film checks the precise slot before changing playback, never substituting a sibling", async () => {
   const {f,row,files} = await filmSource("Other.mkv","Feature.mkv");
   row.fileIdx = 1;

@@ -246,7 +246,7 @@ async function checkedFiles(owner: Server, intent: TorrentIntent, signal: AbortS
 
 function sampleMedia(path: string): boolean {
   const leaf = path.slice(path.lastIndexOf("/") + 1).normalize("NFKC");
-  return /(?:^|[^\p{L}\p{N}])\p{Nd}*samples?(?:clip)?(?:\p{Nd}+[pi]?|nn)?(?![\p{L}\p{N}])/iu.test(leaf);
+  return /(?:^|[^\p{L}\p{N}]|\p{Nd}[pi]?)samples?(?:clip)?(?:\p{Nd}+[pi]?|nn)?(?![\p{L}\p{N}])/iu.test(leaf);
 }
 
 function mediaLabel(title?: string): string | undefined {
