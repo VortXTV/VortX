@@ -848,7 +848,7 @@ class MpvPlayer private constructor(
             subtitleMounts = MpvSubtitleMounts(newMountLedger())
             timingGate.reset()
             referenceRetention.load(generation)
-            startupSampleBudget = StartupSampleBudget(SystemClock.elapsedRealtime())
+            startupSampleBudget = StartupSampleBudget()
             startupSample = null
             sessionAudioPreset.loading()
             audioPresetReconciledRead = null
@@ -2319,8 +2319,10 @@ class MpvPlayer private constructor(
 
     /** Bounded and callback-triggered. Configured output plus advancing clock is not a pixel receipt. */
     private fun sampleStartupPresentation() = synchronized(subtitleGenerationGate) {
-        if (released.get() || _state.value.startupEvidence != PlaybackStartupEvidence.AWAITING ||
-            !startupSampleBudget.take(SystemClock.elapsedRealtime())) return@synchronized
+        val state = _state.value
+        if (released.get() || state.startupEvidence != PlaybackStartupEvidence.AWAITING ||
+            !startupSampleBudget.take(SystemClock.elapsedRealtime(), playing = !state.isPaused && !state.isBuffering))
+            return@synchronized
         val generation = subtitleLoadGeneration.get()
         val read = metadataLoadIdentity.capture(generation, currentPlayingEntryID())
         val sample = withAdmittedStartupRead(read,

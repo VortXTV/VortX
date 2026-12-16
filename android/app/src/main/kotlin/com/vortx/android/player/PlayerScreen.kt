@@ -1559,7 +1559,11 @@ fun PlayerScreen(
                     sourceSwitchState.sessionKey, engineHolder.get() === engine, engine.state.value.startupEvidence) },
             valid = { pos, dur -> !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
                 canReportPlayerProgress(currentPlayable, pos, dur) },
-            emit = { currentOnProgress(it) })
+            emit = { currentOnProgress(it) },
+            mountedState = {
+                if (playbackSessionKey.ownsPlaybackReceipt(sourceSwitchState.sessionKey, engineHolder.get() === engine))
+                    engine.state.value else null
+            })
     }
     var castChooserOpen by remember(playbackSessionKey) { mutableStateOf(false) }
     val streamCastable = CastEligibility.isCastable(currentPlayable)
@@ -5141,13 +5145,9 @@ private fun PlaybackScrobbleEffect(
             else ScrobbleService.playback(app, viewer, ref, currentPlayable.playbackContext)
         }
     }
-    LaunchedEffect(playbackSessionKey, rejected, playerState.isPaused, playerState.durationMs > 0L, playerState.hasEnded) {
-        if (rejected) return@LaunchedEffect
-        val s = latestState
-        if (s.durationMs <= 0L || s.hasEnded || isJunkDuration(s.durationMs, currentPlayable)) return@LaunchedEffect
-        val point = com.vortx.android.integrations.TrackerPosition(s.positionMs, s.durationMs)
-        if (!s.isPaused) tracker.value?.start(point)
-        else if (tracker.isInitialized()) tracker.value?.pause(point)
+    LaunchedEffect(playbackSessionKey, rejected, playerState.isPaused, playerState.hasPlaybackReceipt(),
+        playerState.durationMs > 0L && !isJunkDuration(playerState.durationMs, currentPlayable)) {
+        if (!rejected) progressTimeline.updateTracker(latestState, tracker)
     }
     DisposableEffect(playbackSessionKey) {
         onDispose {
@@ -5175,8 +5175,7 @@ internal object ServerSwitchHistory {
     fun admits(expected: PlayerPlaybackSessionKey, current: PlayerPlaybackSessionKey, engineMatches: Boolean,
                evidence: PlaybackStartupEvidence): Boolean {
         if (expected.playable.playbackLease !is MediaServerPlayback) return current.playable.playbackLease !is MediaServerPlayback
-        if (expected.outerSessionId != current.outerSessionId || expected.revision != current.revision ||
-            expected.playable !== current.playable || !engineMatches) return false
+        if (!expected.ownsPlaybackReceipt(current, engineMatches)) return false
         return evidence == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME ||
             evidence == PlaybackStartupEvidence.SAME_MEDIA_REMOUNT || evidence == PlaybackStartupEvidence.AUDIO_ONLY
     }

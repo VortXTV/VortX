@@ -57,6 +57,17 @@ class PlaybackStartupPresentationTest {
         assertFalse(budget.take(12_200))
         assertFalse(budget.take(0))
     }
+    @Test fun slowLoadOrInitialPartyPauseDoesNotUseUpThePlaybackReceiptWindow() {
+        val budget = StartupSampleBudget()
+        assertFalse(budget.take(0L, playing = false))
+        assertFalse(budget.take(23_999L, playing = false))
+        assertTrue(budget.take(24_000L, playing = true))
+        assertFalse(budget.take(24_199L, playing = true))
+        assertTrue(budget.take(24_200L, playing = true))
+        assertFalse(budget.take(25_000L, playing = false))
+        assertFalse(budget.take(36_000L, playing = true))
+        assertFalse(budget.take(60_000L, playing = true))
+    }
     @Test fun nativeSampleBudgetCannotBecomePermanentPolling() {
         val budget = StartupSampleBudget(0)
         assertEquals(60, (0..1000).count { budget.take(it * 200L) })

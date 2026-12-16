@@ -24,12 +24,15 @@ internal class StartupCoverWindow(private val startedAtMs: Long) {
     companion object { const val TIMEOUT_MS = 12_000L }
 }
 
-/** Callback-triggered reads are finite even if the UI has already failed open. No active polling job. */
-internal class StartupSampleBudget(private val startedAtMs: Long) {
-    private var nextAtMs = startedAtMs
+/** Start the bounded read window on the first playing callback. Slow loads and initial pauses
+ * can outlast the independent UI deadline. Once started, this budget never restarts on a seek. */
+internal class StartupSampleBudget(private var startedAtMs: Long? = null) {
+    private var nextAtMs = startedAtMs ?: 0L
     private var remaining = 64
-    fun take(nowMs: Long): Boolean {
-        if (nowMs < startedAtMs || nowMs - startedAtMs >= StartupCoverWindow.TIMEOUT_MS) remaining = 0
+    fun take(nowMs: Long, playing: Boolean = true): Boolean {
+        if (!playing) return false
+        val start = startedAtMs ?: nowMs.also { startedAtMs = it }
+        if (nowMs < start || nowMs - start >= StartupCoverWindow.TIMEOUT_MS) remaining = 0
         if (remaining == 0 || nowMs < nextAtMs) return false
         remaining -= 1
         nextAtMs = nowMs + 200L

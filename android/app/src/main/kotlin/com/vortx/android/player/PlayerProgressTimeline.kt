@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import com.vortx.android.cast.CastConfirmedProgress
+import com.vortx.android.integrations.PlaybackScrobbler
 import com.vortx.android.integrations.TrackerPosition
 import com.vortx.android.model.Playable
 import com.vortx.android.model.cwItemIsFinished
@@ -34,6 +35,19 @@ internal class PlaybackProgressCache(
     }
 }
 
+/** A resume position and playWhenReady can both arrive before the renderer. */
+internal fun PlayerState.hasPlaybackReceipt(): Boolean {
+    if (isBuffering || hasError || hasEnded || engineFallbackReason != null) return false
+    return when (startupEvidence) {
+        PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME, PlaybackStartupEvidence.SAME_MEDIA_REMOUNT,
+        PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK, PlaybackStartupEvidence.AUDIO_ONLY -> true
+        PlaybackStartupEvidence.AWAITING, PlaybackStartupEvidence.UNAVAILABLE -> false
+    }
+}
+
+internal fun PlayerPlaybackSessionKey.ownsPlaybackReceipt(current: PlayerPlaybackSessionKey, engineMatches: Boolean) =
+    engineMatches && outerSessionId == current.outerSessionId && revision == current.revision && playable === current.playable
+
 /** Shared by the production Cast callback, local tick and final-dispose/intentional-exit paths. */
 internal class PlayerProgressTimeline(
     private val owner: String,
@@ -41,6 +55,7 @@ internal class PlayerProgressTimeline(
     private val admitted: () -> Boolean,
     private val valid: (Long, Long) -> Boolean,
     private val emit: (PlayerProgressSnapshot) -> Unit,
+    private val mountedState: (PlayerState) -> PlayerState? = { it },
 ) {
     private var remote: PlayerProgressSnapshot? = null
     private var remoteActive = false
@@ -119,14 +134,24 @@ internal class PlayerProgressTimeline(
         if (remoteProtected) flushRemote() else publish(PlayerProgressSnapshot(owner, positionMs, durationMs), confirmed = true)
     }
     fun exit(state: PlayerState, playable: Playable, viewerExit: Boolean = false) {
-        when {
-            remoteProtected -> flushRemote()
-            confirmedLocal != null || state.isRejectedPlayerEnd(playable) -> return
-            viewerExit && !state.hasError && !state.hasEnded && state.engineFallbackReason == null ->
-                finish(state.positionMs, state.durationMs)
-            else -> local(state.positionMs, state.durationMs)
-        }
+        if (remoteProtected) return flushRemote()
+        if (confirmedLocal != null || state.isRejectedPlayerEnd(playable)) return
+        val current = if (viewerExit) mountedState(state) ?: return else state
+        if (current.isRejectedPlayerEnd(playable)) return
+        if (viewerExit && current.hasPlaybackReceipt()) finish(current.positionMs, current.durationMs)
+        else local(current.positionMs, current.durationMs)
     }
+
+    /** Re-read the mounted engine before opening either tracker. A delayed UI event is only a trigger. */
+    fun updateTracker(observed: PlayerState, tracker: Lazy<PlaybackScrobbler?>) {
+        if (closed || originalPlaybackOwner?.isActive != true || !admitted()) return
+        val state = mountedState(observed) ?: return
+        if (!state.hasPlaybackReceipt() || !valid(state.positionMs, state.durationMs)) return
+        val point = TrackerPosition(state.positionMs, state.durationMs)
+        if (!state.isPaused) tracker.value?.start(point)
+        else if (tracker.isInitialized()) tracker.value?.pause(point)
+    }
+
     fun retryPositionMs(state: PlayerState, playable: Playable, admittedPositionMs: Long? = null): Long {
         val current = (admittedPositionMs ?: state.positionMs).coerceAtLeast(0L)
         if (!state.isRejectedPlayerEnd(playable)) return current

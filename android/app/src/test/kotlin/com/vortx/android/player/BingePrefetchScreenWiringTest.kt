@@ -91,6 +91,19 @@ class BingePrefetchScreenWiringTest {
         assertTrue(screen.contains("if (tracker.isInitialized()) tracker.value?.stop(progressTimeline.scrobbleStopPoint(latestRejected))"))
     }
 
+    @Test fun `a first receipt alone wakes the tracker and reads the currently mounted engine`() {
+        val effect = screen.substringAfter("private fun PlaybackScrobbleEffect(").substringBefore("\n}")
+        val trigger = effect.substringAfter("LaunchedEffect(").substringBefore(") {")
+        assertTrue(trigger.contains("playerState.hasPlaybackReceipt()"))
+        assertTrue(effect.contains("if (!rejected) progressTimeline.updateTracker(latestState, tracker)"))
+        val mounted = screen.substringAfter("PlayerProgressTimeline(castOwner,").substringBefore("var castChooserOpen")
+        assertTrue(mounted.contains("playbackSessionKey.ownsPlaybackReceipt(sourceSwitchState.sessionKey, engineHolder.get() === engine)"))
+        assertTrue(mounted.contains("engine.state.value else null"))
+        val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
+        assertTrue(mpv.substringAfter("override fun load(playable: Playable)").contains("startupSampleBudget = StartupSampleBudget()"))
+        assertTrue(mpv.contains("playing = !state.isPaused && !state.isBuffering"))
+    }
+
     @Test fun `a rejected end cannot send its discarded position to the phone or TV retry ladder`() {
         val retry = screen.substringAfter("val dispatch = currentOnSourceFailed ?: return@LaunchedEffect")
             .substringBefore("// The auto-hide countdown")
