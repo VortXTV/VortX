@@ -66,8 +66,12 @@ const settlement=between(controller,'        if commandResult >= 0 {\n          
 const transfersLease=settlement.includes('UsenetNodeClient.OperationLease.nativeAdmission');
 const leaseFields=transfersLease ? between(controller, '    weak var nativePlaybackLease:',
     '\n    private func admitsNativeLoad(') : '';
+const leaseClient=transfersLease ? read('app/SourcesShared/UsenetNodeClient.swift') : '';
 const leaseSupport=transfersLease ? [
-  read('app/SourcesShared/NativeTransportPolicy.swift'), read('app/SourcesShared/UsenetNodeClient.swift')
+  read('app/SourcesShared/NativeTransportPolicy.swift'),
+  leaseClient.includes('OwnerHistoryExactJSON.')
+    ? read('app/SourcesShared/OwnerHistoryExactJSON.swift') : '',
+  leaseClient
 ].join('\n') : '';
 function continuation(s) {
   return between(s,'            let mounted = await awaitReplacementMPVMount(for: handoff)','            if followedDeadInput');

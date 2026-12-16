@@ -68,9 +68,19 @@ enum AppleNativeDownloadLeaseTests {
         let classifier = try read("app/SourcesShared/DownloadFailureClassifier.swift")
         var source = "import Foundation\nimport Combine\n"
         source += "let fixtureRoot = URL(fileURLWithPath: \(String(reflecting: output.path)))\n"
-        source += dependencies
+        source += dependencies + "\n"
+        let lease = try function(client, "final class OperationLease:")
+        if lease.contains("NativeTransportPolicy.") {
+            source += try read("app/SourcesShared/NativeTransportPolicy.swift", productionRoot: producer) + "\n"
+        }
+        if lease.contains("SegmentHealth") {
+            source += try read("app/SourcesShared/OwnerHistoryExactJSON.swift", productionRoot: producer) + "\n"
+        }
         source += "\nenum UsenetNodeClient { final class NoRedirects {}\n"
-        source += try function(client, "final class OperationLease:") + "\n}\n"
+        if lease.contains("SegmentHealth") {
+            source += try function(client, "struct SegmentHealth:") + "\n"
+        }
+        source += lease + "\n}\n"
         source += try function(resolver, "struct DebridPlaybackRef:") + "\n"
         source += models + "\n" + classifier + "\n"
         if baseline.isEmpty {
