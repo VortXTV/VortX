@@ -41,7 +41,10 @@ class DebridKeysScreenContractTest {
         assertTrue("An enabled restriction must warn even when a primary is present",
             list.contains("savedServerRestrictionNote(renderedServers, canRequestLimits)"))
         assertTrue(list.contains("VortxServer.protectedTrial") && list.contains("VortxServer.protectedRuntime != null") &&
-            list.contains("RemoteConfig.isFeatureOn(\"protectedUsenetControl\", false)"))
+            list.contains("RemoteConfig.isFeatureOn(\"protectedUsenetControl\", true)"))
+        assertTrue(list.contains("features and limits.requiredFlags == limits.requiredFlags") &&
+            list.contains("RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer)") &&
+            list.contains("store.isCurrent(renderedOwner, renderedRead.revision)"))
         assertTrue(editor.contains("automaticUse != UsenetAutomaticUse.UNMETERED") &&
             editor.contains("R.string.usenet_usage_restricted_hint"))
     }
