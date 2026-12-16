@@ -607,13 +607,19 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 deadlineExpired: signature.settlementDeadlineExpired) { pending, deadline in
                 SourceDecisions.settlement(current: !Task.isCancelled, pending: pending, deadline: deadline)
             }
+            let orderRows: (([Int], [Int]) -> [Int]?)?
+            if SourceDecisions.orderingEnabled {
+                orderRows = { SourceDecisions.order(scores: $0, groupLengths: $1) }
+            } else {
+                orderRows = nil
+            }
             var comparison: SourceOrderComparison.Input?
             let (ranked, rankedBest, rankedTiers, rankedResOpts) =
                 StreamRanking.capturedPresentation(assembled, preferences: workerPreferences,
                     continuity: ctx.continuity, pin: ctx.pin, sticky: sticky,
                     providerPenalty: providerPenalty, debridCachedHashes: cachedHashes,
                     titleMatch: ctx.titleMatch, titleMatchThreshold: ctx.titleMatchThreshold,
-                    orderRows: SourceDecisions.orderingEnabled ? SourceDecisions.order : nil,
+                    orderRows: orderRows,
                     observeOrder: comparisonOwner != nil ? { admitted, eligible in
                         comparison = SourceOrderComparison.Input(groups: admitted, ranked: eligible,
                             cachedHashes: cachedHashes, episode: ctx.streamId != nil)
