@@ -30,9 +30,7 @@ private struct MacSettingsTypography: ViewModifier {
 private struct DiagnosticLogTransfer: Transferable {
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .plainText) { _ in
-            let destination = FileManager.default.temporaryDirectory
-                .appendingPathComponent("vortx-diag.log")
-            try VXDiagExport.exportBody().write(to: destination, options: .atomic)
+            let destination = try DiagnosticExportFiles.stage(VXDiagExport.exportBody(), in: FileManager.default.temporaryDirectory)
             return SentTransferredFile(destination)
         }
     }

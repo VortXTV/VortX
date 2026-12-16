@@ -81,6 +81,9 @@ struct VortXiOSApp: App {
         // The owner cannot easily pull .ips reports off a sideloaded device, so the app writes its own: a
         // crash records a marker, the next launch folds it into the exportable log. See VortXCrashReporter.
         VortXCrashReporter.install()
+        DispatchQueue.global(qos: .utility).async {
+            DiagnosticExportFiles.expire(in: FileManager.default.temporaryDirectory)
+        }
         #if os(iOS)
         GoogleCastManager.configure()
         #endif
