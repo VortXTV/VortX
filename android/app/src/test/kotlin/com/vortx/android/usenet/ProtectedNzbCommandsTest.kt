@@ -32,9 +32,16 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.*
 import org.junit.Test
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Every command goes to a local fake. No library, HTTP listener, provider or app state is needed. */
@@ -115,6 +122,7 @@ class ProtectedNzbCommandsTest {
         val servers = listOf("nntps://user:password@news.invalid:563/4")
         @Volatile var enabled = true
         @Volatile var known = true
+        @Volatile var confirmed = true
         @Volatile var limitsAllowed = true
         @Volatile var revision = 0L
         @Volatile var free = 10_000L
@@ -126,7 +134,7 @@ class ProtectedNzbCommandsTest {
             val version = revision
             if (!known) return null
             return ProtectedNzbRuntime.Authority(epoch, account, version, { known && revision == version },
-                { servers }, { UsenetDiskAllowance.bytes(-1L, free) to free })
+                { servers }, { UsenetDiskAllowance.bytes(-1L, free) to free }, confirmed = { confirmed })
         }
 
         fun runtime(factory: () -> ProtectedNzbCommands) = ProtectedNzbRuntime(
@@ -134,6 +142,118 @@ class ProtectedNzbCommandsTest {
             healthEnabled = { health }, logHealth = { diagnostics += it },
             capture = ::capture, factory = factory, permitsLimits = { _, _ -> limitsAllowed },
         )
+    }
+
+    @Test fun torrentProgressUsesTheSelectedFileOnTheSameVerifiedListenerOnly() = runBlocking {
+        val trial = Trial()
+        val fake = Fake()
+        val runtime = trial.runtime { fake.adapter() }
+        val hash = "8".repeat(40)
+        val requests = mutableListOf<String>()
+        var reply = """{"infoHash":"$hash","transferVersion":2,"downloaded":400,
+            "fileIdx":0,"fileLength":99,"fileDownloaded":17,"contiguous":12}"""
+        var duringRead: () -> Unit = {}
+        val fixture = OkHttpClient.Builder().dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String) = error("No network")
+        }).addInterceptor { chain ->
+            val request = chain.request()
+            requests.add(request.url.encodedQuery!!)
+            assertEquals("GET", request.method)
+            assertEquals("/$hash/stats.json", request.url.encodedPath)
+            assertEquals(setOf("Accept-Encoding"), request.headers.names())
+            duringRead()
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("synthetic")
+                .code(200).body(reply.toResponseBody()).build()
+        }.build()
+        try {
+            val session = checkNotNull(runtime.await())
+            val url = "${session.origin}/$hash/0"
+            var mounted = true
+            fun grant(sourceIndex: Int?) = session.transferObservation(hash, 0, sourceIndex) { mounted }
+            val file = checkNotNull(grant(0))
+            assertTrue(file.permitsPreparedRead(url, session.origin))
+            assertFalse(file.admitsFile(url, hash, 0, session.authority.epoch))
+            assertNull(file.sample(url, { false }, fixture))
+            assertNull(file.sample("${session.origin}/$hash/1", { true }, fixture))
+            trial.confirmed = false
+            assertNull(file.sample(url, { true }, fixture))
+            assertTrue(requests.isEmpty())
+            trial.confirmed = true
+            val sample = checkNotNull(file.sample(url, { true }, fixture))
+            assertEquals(17L, sample.selectedFile?.downloaded)
+            assertEquals(12L, sample.selectedFile?.contiguous)
+            assertEquals(listOf("view=transfer&fileIdx=0"), requests)
+            reply = """{"infoHash":"$hash","transferVersion":1,"downloaded":400}"""
+            val older = checkNotNull(file.sample(url, { true }, fixture))
+            assertNull(older.selectedFile)
+            assertEquals(400L, older.residentBytes)
+            for (unverified in listOf(null, 1)) {
+                assertEquals(older, checkNotNull(grant(unverified)).sample(url, { true }, fixture))
+                assertEquals("view=transfer", requests.last())
+            }
+            assertEquals(4, requests.size)
+            duringRead = { trial.confirmed = false }
+            assertNull(file.sample(url, { true }, fixture))
+            trial.confirmed = true
+            duringRead = { mounted = false }
+            assertNull(file.sample(url, { true }, fixture))
+            assertNull(file.sample(url, { true }, fixture))
+            assertEquals(6, requests.size)
+            assertEquals(listOf("start", "attach"), fake.ops)
+        } finally {
+            runtime.stop()
+            runtime.settle()
+            trial.scope.cancel()
+        }
+    }
+
+    @Test fun stoppingUnpublishesBeforeDrainingAnInFlightTorrentReadAndReusingThePort() = runBlocking {
+        val trial = Trial()
+        val fake = Fake()
+        val runtime = trial.runtime { fake.adapter() }
+        val hash = "9".repeat(40)
+        val started = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        var requests = 0
+        val fixture = OkHttpClient.Builder().dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String) = error("No network")
+        }).addInterceptor { chain ->
+            requests++
+            started.complete(Unit)
+            check(release.await(5, TimeUnit.SECONDS))
+            val reply = """{"infoHash":"$hash","transferVersion":1,"downloaded":17}"""
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).message("synthetic")
+                .code(200).body(reply.toResponseBody()).build()
+        }.build()
+        try {
+            val original = checkNotNull(runtime.await())
+            val url = "${original.origin}/$hash/2"
+            val grant = checkNotNull(original.transferObservation(hash, 2, 2) { true })
+            val pending = async { grant.sample(url, { true }, fixture) }
+            withTimeout(2_000) { started.await() }
+            runtime.stop()
+            assertFalse(grant.admits(url))
+            assertNull(runtime.current())
+            assertNull(withTimeoutOrNull(100) { runtime.settle() })
+            assertFalse("stop" in fake.ops)
+            release.countDown()
+            assertNull(pending.await())
+            withTimeout(2_000) { runtime.settle() }
+            assertEquals(1, fake.ops.count { it == "stop" })
+            val next = checkNotNull(runtime.await())
+            assertEquals(original.origin, next.origin)
+            assertNull(grant.sample(url, { true }, fixture))
+            val current = checkNotNull(next.transferObservation(hash, 2, 2) { true })
+            assertEquals(17L, current.sample(url, { true }, fixture)?.residentBytes)
+            PlaybackOwnerEpoch.invalidate()
+            assertNull(current.sample(url, { true }, fixture))
+            assertEquals(2, requests)
+        } finally {
+            release.countDown()
+            runtime.stop()
+            runtime.settle()
+            trial.scope.cancel()
+        }
     }
 
     @Test fun sessionOptInChecksOnlyTheIsolatedRecoveryCapabilityAndStopsIt() = runBlocking {

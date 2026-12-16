@@ -140,6 +140,12 @@ class TransferFactsTest {
             delivery = { enabled(false) }
             assertNull(sample(warm))
             assertNull(live.fresh(21L))
+            val guarded = checkNotNull(LocalTorrentObservation.bind(base, hash, 1, owner, Mutex(), 1,
+                protectedRead = { fail("An inactive listener must not recheck the account"); false }) { true })
+            delivery = { fail("A disabled protected route must not request stats") }
+            assertTrue(guarded.permitsPreparedRead(media, base))
+            assertFalse(guarded.admits(media))
+            assertNull(guarded.sample(media, { true }, fixture))
             delivery = {}
             expected = stats
             assertNull(sample(warm))
@@ -334,8 +340,10 @@ class TransferFactsTest {
         for (guard in listOf("protectedTrial", "protectedRuntime == null", "generation == lifecycleGeneration",
             "baseUrlOrNull() == origin")) assertTrue(guard, server.contains(guard))
         assertFalse(server.contains("awaitStartIfNeeded"))
-        assertTrue(read("engine/NativePlaybackResolver").contains(
-            "VortxServer.transferObservation(base, hash, fallbackFileIdx, epoch, target.fileIdx)"))
+        val resolver = read("engine/NativePlaybackResolver")
+        assertTrue(resolver.contains("VortxServer.transferObservation(base, hash, fallbackFileIdx, epoch, target.fileIdx)"))
+        assertTrue("Protected playback must carry the selected source index",
+            resolver.contains("transferObservation(hash, fallbackFileIdx, target.fileIdx)"))
         assertTrue(server.contains("LocalTorrentObservation.bind(origin, hash, file, owner, legacy, sourceIndex)"))
         assertFalse(read("engine/StreamingServerSelection").contains("transferObservation("))
         for (path in listOf("downloads/DownloadStore", "downloads/DownloadManager", "model/DownloadModels")) {

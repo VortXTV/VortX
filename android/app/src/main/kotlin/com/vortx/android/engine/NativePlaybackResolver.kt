@@ -226,10 +226,12 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                     } else {
                         if (guarded != null && (epoch == null || !PlaybackOwnerEpoch.isCurrent(epoch)))
                             throw CancellationException("Playback owner changed")
+                        val enabled = VortxServer.streamingEnabled(context)
+                        val session = if (enabled) guarded?.await()?.takeIf { it.authority.epoch === epoch } else null
                         val base = when {
-                            !VortxServer.streamingEnabled(context) -> null
+                            !enabled -> null
                             guarded == null -> VortxServer.awaitStartIfNeeded(context)
-                            else -> guarded.await()?.takeIf { it.authority.epoch === epoch }?.let {
+                            else -> session?.let {
                                 localAdmission = it::mediaCurrent
                                 it.origin
                             }
@@ -239,11 +241,8 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                                 !isCurrent() || !playbackIsCurrent())) throw CancellationException("Playback owner changed")
                         val hash = target.infoHash.lowercase()
                         val grant = if (guarded == null) VortxServer.transferObservation(base, hash, fallbackFileIdx, epoch, target.fileIdx)
-                        else {
-                            val retained = checkNotNull(localAdmission)
-                            LocalTorrentObservation.bind(base, hash, fallbackFileIdx, epoch, lifecycle = null) {
-                                VortxServer.protectedRuntime === guarded && retained()
-                            }
+                        else checkNotNull(session).transferObservation(hash, fallbackFileIdx, target.fileIdx) {
+                            VortxServer.protectedRuntime === guarded
                         }
                         Playable("$base/$hash/$fallbackFileIdx", source.title, viaStreamingServer = true, isTorrent = true,
                             torrentObservation = grant)

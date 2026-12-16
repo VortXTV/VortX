@@ -3,6 +3,7 @@ package com.vortx.android.usenet
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.debrid.DebridOwnerScope
 import com.vortx.android.debrid.DebridOwnerToken
+import com.vortx.android.engine.LocalTorrentObservation
 import com.vortx.android.engine.VortxServerStartup
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
@@ -175,6 +176,11 @@ internal class ProtectedNzbRuntime(
         fun admitted() = valid() && runCatching(authority.confirmed).getOrDefault(false) && valid()
         fun mediaCurrent() = published === this && valid()
         fun readable() = !quarantined && forgetting == null && mediaCurrent()
+
+        // Share the listener's drain lock. Only a published session can lend a stats read.
+        fun transferObservation(hash: String, index: Int, sourceIndex: Int?, current: () -> Boolean) =
+            LocalTorrentObservation.bind(origin, hash, index, authority.epoch, serial, sourceIndex,
+                protectedRead = { readable() && admitted() && readable() }) { current() && mediaCurrent() }
 
         fun observe() {
             scope.launch {

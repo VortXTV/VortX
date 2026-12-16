@@ -81,19 +81,21 @@ class LocalTorrentObservation private constructor(
     private val file: Int,
     private val confirmedFile: Boolean,
     private val owner: PlaybackOwnerToken,
-    // Protected media grants only authorize the selected read. Stats and audio evidence
-    // still require the embedded server's observation lock.
+    // A missing lifecycle lock permits only a prepared media read. A protected listener
+    // additionally confirms its account on the worker and never grants audio evidence.
     private val lifecycle: Mutex?,
+    private val protectedRead: (() -> Boolean)?,
     private val current: () -> Boolean,
 ) {
     internal fun permitsPreparedRead(url: String, origin: String?) =
         base == origin && url == "$base/$hash/$file" && owner.isActive && current()
 
-    internal fun admits(url: String) = lifecycle != null && permitsPreparedRead(url, base)
+    internal fun admits(url: String) = lifecycle != null && (protectedRead == null || TorrentTransferFacts.selectedEnabled()) &&
+        permitsPreparedRead(url, base)
 
     /** Compare to the resolver's actual file. A missing source index cannot borrow the movie fallback. */
     internal fun admitsFile(url: String, infoHash: String?, index: Int?, viewer: PlaybackOwnerToken): Boolean =
-        owner === viewer && file == index && hash == infoHash?.lowercase() && admits(url)
+        protectedRead == null && owner === viewer && file == index && hash == infoHash?.lowercase() && admits(url)
 
     // Serialised by lifecycle. A missing file sample gets one aggregate poll, never a second GET per tick.
     private var aggregateNext = false
@@ -110,15 +112,17 @@ class LocalTorrentObservation private constructor(
             val selected = confirmedFile && !aggregateNext && TorrentTransferFacts.selectedEnabled()
             fun admitted(): Boolean {
                 context.ensureActive()
-                return admits(url) && visible() && (!selected || TorrentTransferFacts.selectedEnabled())
+                return visible() && admits(url) && (!selected || TorrentTransferFacts.selectedEnabled())
             }
+            // The protected account check can read local storage. Recheck visibility and ownership afterwards.
+            fun confirmed() = admitted() && (protectedRead == null || protectedRead() && admitted())
             if (!admitted()) return@withLock null
             try {
                 val query = if (selected) "&fileIdx=$file" else ""
                 val request = Request.Builder().url("$base/$hash/stats.json?view=transfer$query")
                     .header("Accept-Encoding", "identity").build()
                 val call = calls.newCall(request)
-                if (!admitted()) return@withLock null
+                if (!confirmed()) return@withLock null
                 aggregateNext = false
                 call.execute().use { response ->
                     if (response.request.url != request.url || !admitted()) return@use null
@@ -131,7 +135,7 @@ class LocalTorrentObservation private constructor(
                         body.source().request(TorrentTransferFacts.LIMIT + 1L)) return@use null
                     val bytes = body.bytes()
                     aggregateNext = selected && (bytes.isEmpty() || bytes.contentEquals(OHJson.literal("null")))
-                    TorrentTransferFacts.decode(bytes, hash, if (selected) file else null)?.takeIf { admitted() }
+                    TorrentTransferFacts.decode(bytes, hash, if (selected) file else null)?.takeIf { confirmed() }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -155,11 +159,11 @@ class LocalTorrentObservation private constructor(
         }
 
         fun bind(base: String, hash: String, index: Int, owner: PlaybackOwnerToken?, lifecycle: Mutex?,
-                 sourceIndex: Int? = null, current: () -> Boolean): LocalTorrentObservation? {
+                 sourceIndex: Int? = null, protectedRead: (() -> Boolean)? = null, current: () -> Boolean): LocalTorrentObservation? {
             val port = base.removePrefix("http://127.0.0.1:").toIntOrNull() ?: return null
             if (base != "http://127.0.0.1:$port" || port !in 1..65535 || index < 0 ||
                 !hash.matches(Regex("[a-f0-9]{40}")) || owner?.isActive != true || !current()) return null
-            return LocalTorrentObservation(base, hash, index, sourceIndex == index, owner, lifecycle, current)
+            return LocalTorrentObservation(base, hash, index, sourceIndex == index, owner, lifecycle, protectedRead, current)
         }
     }
 }
