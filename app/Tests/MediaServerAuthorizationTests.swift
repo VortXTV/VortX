@@ -141,6 +141,8 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         var expireAfterPreview: UUID?
         var held: ServerFixture?
         var revokeOnChunk = false
+        var partEntity = "edition-1"
+        var wrongTotal = false
         var approved: Bool?
         var networkError = false
     }
@@ -159,6 +161,15 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
                        onBody: @escaping @Sendable (Data) async throws -> Void) async throws {
         let snap = edit { $0.wire.append(String(decoding: wire, as: UTF8.self)); return $0 }
         let seek = req.headers["Range"] == "bytes=2-4"
+        if req.url.path.contains("/library/parts/") {
+            var headers = ["content-type": "video/mp4", "etag": snap.partEntity, "set-cookie": token,
+                           "content-length": seek ? "3" : "17"]
+            if seek { headers["content-range"] = snap.wrongTotal ? "bytes 2-4/18" : "bytes 2-4/17" }
+            try await onHead(.init(statusCode: snap.status == 200 && seek ? 206 : snap.status, headers: headers))
+            if snap.revokeOnChunk { await MainActor.run { CoreBridge.shared.generation = UUID() } }
+            try await onBody(Data(repeating: 88, count: seek ? 3 : 17))
+            return
+        }
         let status = snap.status == 200 && seek ? 206 : snap.status
         var headers = ["content-type": "video/mp4", "location": "https://other.fixture.invalid/",
                        "set-cookie": token, "etag": token, "content-length": seek ? "3" : "6"]
@@ -684,6 +695,78 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         let leaf = await MediaServerCoordinator.shared.find(imdb: "tt1234567", season: 1, episode: 1, title: "Show", year: nil)
         check(leaf.map(\.itemId) == ["102"] && ServerFixture.edit { $0.requests.count == 2 },
               "canonical scalar Plex GUID resolves only the matching parent")
+        let stack = #"{"id":50,"duration":12000,"container":"mp4","Part":[{"id":51,"index":0,"key":"/library/parts/51/1/file.mp4","size":17,"duration":3000},{"id":56,"index":1,"key":"/library/parts/56/2/file.mp4","size":17,"duration":5000},{"id":54,"index":2,"key":"/library/parts/54/1/file.mp4","size":17,"duration":4000}]}"#
+        let sibling = #"{"id":77,"Part":[{"id":78,"key":"/library/parts/78/1/file.mkv"}]}"#
+        let (joined, dropped) = await load(plex([sibling, stack]))
+        check(!dropped && joined.map(\.editionID) == ["50","77"] && joined.first?.durationMS == 12000 &&
+              joined.first?.sizeBytes == 51 && joined.first?.originalPart == nil &&
+              joined.first?.editionDigest != nil && joined.first?.streamURL.absoluteString.contains(token) == false,
+              "Plex offers one ordered three-file edition alongside a separate valid version")
+        check(joined.first?.playbackRoute?.scheme == "vortx-plex" && ServerFixture.edit { $0.wire.isEmpty },
+              "multipart discovery mints one bound logical route without opening any part")
+        func fetch(_ lease: PlexMultipartGrant.Lease, _ output: Output) async throws {
+            guard let local = lease.url, let reader = gateway.bufferedFileForFixture(local) else { throw URLError(.badURL) }
+            try await reader.stream({ true })(.init(url: local, headers: ["Range": "bytes=2-4"]),
+                { await output.accept($0) }, { await output.append($0) })
+        }
+        guard let route = joined.first?.playbackRoute, let grant = PlexMultipartGrant.resolve(route),
+              let middle = grant.open(1), let firstURL = middle.url else { throw URLError(.badURL) }
+        #if PLEX_MULTIPART_FIXTURES
+        PlexMultipartPlaybackTests.run(route)
+        #endif
+        let bytes = Output()
+        try await fetch(middle, bytes)
+        let served = await bytes.head
+        check(await bytes.data.count == 3 && served?.headers["etag"] == nil && served?.headers["set-cookie"] == nil &&
+              ServerFixture.edit { $0.wire.count == 1 && $0.wire[0].contains("/library/parts/56/2/file.mp4 HTTP/1.1") &&
+                  $0.wire[0].contains("X-Plex-Token: " + token) && $0.wire[0].contains("Range: bytes=2-4") },
+              "one exact credential-free player URL forwards only the authorized middle range")
+        middle.close()
+        check(gateway.bufferedFileForFixture(firstURL) == nil && !middle.current, "the previous part URL dies on close")
+        guard let second = grant.open(1) else { throw URLError(.badURL) }
+        ServerFixture.edit { $0.partEntity = "replacement" }
+        do { try await fetch(second, Output()); check(false, "accepted a different part entity") }
+        catch { check(grant.open(2) == nil, "a changed part validator retires the complete edition") }
+        for failure in [302, 403, 416, -1, -2] {
+            let copy = await load(plex([stack])).0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+            guard let copy, let lease = copy.open(0) else { throw URLError(.badURL) }
+            ServerFixture.edit {
+                if failure > 0 { $0.status = failure }
+                $0.wrongTotal = failure == -1
+                $0.revokeOnChunk = failure == -2
+            }
+            let blocked = Output()
+            do { try await fetch(lease, blocked); check(false, "unverified part served") }
+            catch {
+                check(await blocked.data.isEmpty && copy.open(1) == nil && ServerFixture.edit { $0.wire.count == 1 },
+                      "a rejected, inconsistent or revoked part cannot yield bytes or continue")
+            }
+        }
+        let previous = await load(plex([stack])).0.first?.playbackRoute
+        let changed = await load(plex([stack.replacingOccurrences(of: "/56/2/", with: "/56/8/")]))
+        check(changed.0.first?.editionDigest != joined.first?.editionDigest &&
+              previous.flatMap { PlexMultipartGrant.resolve($0) } == nil,
+              "a replacement middle file revokes the whole saved position")
+        for broken in [stack.replacingOccurrences(of: "\"index\":1", with: "\"index\":2"),
+                       stack.replacingOccurrences(of: "\"index\":1,", with: ""),
+                       stack.replacingOccurrences(of: "/56/2/", with: "/56//"),
+                       stack.replacingOccurrences(of: "/56/2/", with: "/51/2/"),
+                       stack.replacingOccurrences(of: "12000", with: "11000"),
+                       stack.replacingOccurrences(of: "\"id\":56", with: "\"id\":56,\"accessible\":false"),
+                       stack.replacingOccurrences(of: "\"size\":17", with: "\"size\":9223372036854775807"),
+                       stack.replacingOccurrences(of: "\"duration\":5000", with: "\"duration\":0"),
+                       stack.replacingOccurrences(of: "/54/1/file.mp4", with: "/54/1/playlist.m3u8")] {
+            let (remaining, missing) = await load(plex([broken, sibling]))
+            check(missing && remaining.map(\.editionID) == ["77"], "an invalid split cannot hide a valid sibling")
+        }
+        check((await load(plex([one, stack, sibling]))).0.map(\.editionID) == ["77"],
+              "a complete split and a different edition cannot claim the same part")
+        let truncated = one.replacingOccurrences(of: #""Part""#, with: #""partCount":2,"Part""#)
+        let padded = #"{"id":99,"Part":[{"id":"051"}]}"#
+        let aliases = await load(plex([padded, one, sibling]))
+        let incomplete = await load(plex([truncated, sibling]))
+        check(aliases.0.map(\.editionID) == ["77"] && incomplete.0.map(\.editionID) == ["77"],
+              "padded claims and an explicit incomplete part count withdraw only the affected originals")
         let corruptMedia = #"{"id":"11","Part":[{"size":9223372036854775808}]}"#
         check((await load(plex([corruptMedia, one, two]))).0.map(\.editionID) == ["12"],
               "Plex numeric and string ids still collide after a malformed body")

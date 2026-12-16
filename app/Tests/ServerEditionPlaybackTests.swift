@@ -37,6 +37,12 @@ struct PlaybackMeta {
     var usesSeriesLifecycle: Bool { false }
 }
 
+enum PlexMultipartGrant {
+    @MainActor static func admits(_ route: URL, server: UUID, digest: String?) -> Bool {
+        CommunityStreamGateway.shared.isCurrentJellyfinRoute(route)
+    }
+}
+
 struct CommunityStreamGateway {
     static let shared = Self()
     func isCurrentJellyfinRoute(_ url: URL) -> Bool { url.path != "/revoked" }

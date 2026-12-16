@@ -64,7 +64,7 @@ final class MediaServerSource: ObservableObject {
 
     func unavailableMessage(for target: SourceIndexIdentity.MediaServerTarget?) -> String? {
         guard let target, publishedTarget == target, let shownKey, omitted.contains(shownKey) else { return nil }
-        return String(localized: "Some server versions are unavailable. Choose a single playable file. Multi-part and disc copies are unsupported.")
+        return String(localized: "Some server versions are unavailable. Choose a complete playable version.")
     }
 
     /// A stable edition id is for focus and deduplication only. Authorise
@@ -77,13 +77,13 @@ final class MediaServerSource: ObservableObject {
               let provider = stream.vortxProvider, let id = UUID(uuidString: provider), owner?.allows(id) == true,
               url == nil || route.absoluteString == url?.absoluteString,
               groups.contains(where: { $0.streams.contains(stream) }) else { return false }
-        return stream.mediaServerLinkedFile != true || CommunityStreamGateway.shared.isCurrentJellyfinRoute(route)
+        return stream.mediaServerLinkedFile != true || PlexMultipartGrant.admits(route, server: id, digest: stream.mediaServerEditionDigest)
     }
 
     /// Resolve only the still-published tap. A display label or a cached URL cannot select a download.
     func originalHit(_ stream: CoreStream, for target: SourceIndexIdentity.MediaServerTarget?) -> MediaServerHit? {
         guard admits(stream, for: target), let key = shownKey, let digest = stream.mediaServerEditionDigest,
-              let rows = hitsByPage[key], let route = stream.mediaServerPlaybackURL else { return nil }
+              let rows = hitsByPage[key], let route = stream.mediaServerPlaybackURL, route.scheme != "vortx-plex" else { return nil }
         let matches = rows.filter {
             $0.editionDigest == digest && $0.serverId.uuidString == stream.vortxProvider &&
                 ($0.playbackRoute ?? $0.streamURL) == route

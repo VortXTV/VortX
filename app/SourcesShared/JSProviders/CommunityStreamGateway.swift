@@ -193,12 +193,16 @@ final class CommunityStreamGateway: @unchecked Sendable {
         }
     }
 
-    func registerJellyfin(_ file: LinkedFile) async throws -> URL {
+    func prepareLinkedFile() async throws {
         #if MEDIA_SERVER_FIXTURES
         lock.withLock { port = 18765 }
         #else
         try await start()
         #endif
+    }
+
+    func registerJellyfin(_ file: LinkedFile) async throws -> URL {
+        try await prepareLinkedFile()
         guard await file.current(), !Task.isCancelled else { throw Failure.expired }
         return try register(upstream: file.file.url, headers: [:], providerID: nil, scope: .jellyfin, linkedFile: file)
     }
@@ -215,6 +219,7 @@ final class CommunityStreamGateway: @unchecked Sendable {
     }
 
     #if MEDIA_SERVER_FIXTURES
+    func bufferedFileForFixture(_ url: URL) -> BufferedFile? { route(for: url.lastPathComponent)?.bufferedFile }
     func linkedFileForFixture(_ url: URL) -> LinkedFile? { route(for: url.lastPathComponent)?.linkedFile }
     #endif
 

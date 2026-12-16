@@ -97,12 +97,13 @@ struct MediaServerHit: Sendable, Equatable {
     var originalCount: Int?
     var originalTicks: Int64?
     var originalDownloadAllowed: Bool?
+    var multipart: PlexMultipart?
 
-    /// Both providers have already rejected split and ambiguous parts. The credential binds the
+    /// Only a verified single file can use this binding. The credential binds the
     /// remaining file to this particular grant, including servers without a separate user id.
     func boundEdition(token: String, user: String, part: String, version: String?,
                       count: Int? = nil, ticks: Int64? = nil, canDownload: Bool? = nil) -> Self {
-        guard !token.isEmpty, !part.isEmpty, !itemId.isEmpty, !editionID.isEmpty,
+        guard multipart == nil, !token.isEmpty, !part.isEmpty, !itemId.isEmpty, !editionID.isEmpty,
               kind == .plex || !user.isEmpty, let sizeBytes, sizeBytes > 0,
               let durationMS, durationMS > 0,
               var location = URLComponents(url: streamURL, resolvingAgainstBaseURL: false) else { return self }
@@ -761,7 +762,12 @@ final class MediaServerCoordinator {
         for var hit in candidates {
             guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
             guard owner.allows(hit.serverId) else { continue }
-            if hit.kind == .jellyfin {
+            if hit.multipart != nil {
+                guard let config = installedConfiguration.first(where: { $0.id == hit.serverId && $0.kind == .plex }),
+                      let route = await PlexMultipartGrant.register(hit, config: config, owner: owner),
+                      owner.allows(hit.serverId), !Task.isCancelled else { onOmission?(); continue }
+                hit.playbackRoute = route
+            } else if hit.kind == .jellyfin {
                 let id = hit.serverId
                 guard let config = installedConfiguration.first(where: { $0.id == id && $0.kind == .jellyfin }),
                       let root = MediaServerResolve.normalizedBase(config.baseURL),

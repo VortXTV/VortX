@@ -25,6 +25,12 @@ struct CoreStream: Codable, Equatable, Sendable {
     var mediaServerGrantRevision: UUID?
 }
 
+enum PlexMultipartGrant {
+    @MainActor static func admits(_ route: URL, server: UUID, digest: String?) -> Bool {
+        CommunityStreamGateway.shared.isCurrentJellyfinRoute(route)
+    }
+}
+
 struct CommunityStreamGateway: Sendable {
     static let shared = Self()
     func isCurrentJellyfinRoute(_ url: URL) -> Bool { url.lastPathComponent != "retired" }

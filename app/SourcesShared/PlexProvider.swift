@@ -1,4 +1,20 @@
 import Foundation
+import CryptoKit
+
+/// Ordered originals for one Plex media ID. Only the opaque edition route reaches the player.
+struct PlexMultipart: Sendable, Equatable {
+    struct Segment: Equatable, Sendable {
+        let id: String
+        let key: String
+        let bytes: Int64
+        let duration: Int64
+        let start: Int64
+    }
+    let base: String
+    let segments: [Segment]
+    let duration: Int64
+    let digest: String
+}
 
 /// Plex Media Server native resolver: turn a VortX detail id (imdb `tt...` or tmdb `tmdb:123`) into a direct
 /// file URL from the user's own PMS. Conforms to `MediaServerProviding` alongside the Jellyfin-family core.
@@ -112,6 +128,9 @@ actor PlexProvider: MediaServerProviding {
                 var claims = Set<String>()
                 if let fields = try? decoder.container(keyedBy: Key.self) {
                     if let id = try? fields.decode(Identifier.self, forKey: .id) { claims.insert(id.raw) }
+                    else if let raw = try? fields.decode(String.self, forKey: .id), let number = Int64(raw), number > 0 {
+                        claims.insert(String(number))
+                    }
                     if let path = try? fields.decode(String.self, forKey: .key), path.hasPrefix("/library/parts/"),
                        let segment = path.dropFirst("/library/parts/".count).split(separator: "/").first,
                        let id = Int64(segment), id > 0 { claims.insert(String(id)) }
@@ -133,9 +152,10 @@ actor PlexProvider: MediaServerProviding {
         let width, height: Int?
         let duration, bitrate: Int64?
         let part: [Part]?
+        let partCount: Int?
         let canDownload: ServerDownloadPermission?
         enum CodingKeys: String, CodingKey {
-            case id, videoResolution, container, width, height, duration, bitrate, part = "Part"
+            case id, videoResolution, container, width, height, duration, bitrate, partCount, part = "Part"
             case canDownload
         }
     }
@@ -144,10 +164,11 @@ actor PlexProvider: MediaServerProviding {
         let key, file, container: String?
         let size, duration: Int64?
         let accessible, exists: Bool?
+        let index: Int?
         let stream: [Track]?
         let canDownload: ServerDownloadPermission?
         enum CodingKeys: String, CodingKey {
-            case id, key, file, container, size, duration, accessible, exists, stream = "Stream"
+            case id, key, file, container, size, duration, accessible, exists, index, stream = "Stream"
             case canDownload
         }
     }
@@ -211,8 +232,10 @@ actor PlexProvider: MediaServerProviding {
                   let versions = item.media, !versions.isEmpty else { matches.omitted = true; continue }
             matches.record(versions.map(\.entry), itemID: id)
             for version in versions {
-                guard let media = version.entry.value, version.parts.count == 1,
-                      let partID = version.parts.first, claims[partID] == 1 else { matches.omitted = true; continue }
+                guard let media = version.entry.value, let parts = media.part, !parts.isEmpty,
+                      media.partCount == nil || media.partCount == parts.count,
+                      version.parts.count == parts.count, version.parts.allSatisfy({ claims[$0] == 1 })
+                else { matches.omitted = true; continue }
                 matches.include(hit(item, id: id, media: media))
             }
         }
@@ -221,8 +244,9 @@ actor PlexProvider: MediaServerProviding {
     }
 
     private func hit(_ item: Metadatum, id: String, media: Media) -> MediaServerHit? {
-        // Parts are consecutive pieces of ONE edition. The current player
-        // cannot guarantee a continuous timeline or resume across their joins.
+        if let parts = media.part, parts.count > 1 {
+            return joinedHit(item, id: id, media: media, parts: parts)
+        }
         guard let base = workingBase, !media.id.raw.contains(token),
               let parts = media.part, parts.count == 1, let part = parts.first,
               part.accessible != false, part.exists != false, (part.size ?? 1) > 0,
@@ -262,6 +286,52 @@ actor PlexProvider: MediaServerProviding {
                 range: range, profile: profile, bitrate: bps?.partialValue, subtitles: subtitles, token: token))
             .boundEdition(token: token, user: userId, part: String(partNumber), version: nil,
                           count: item.media?.count, canDownload: denied ? false : nil)
+    }
+
+    private func joinedHit(_ item: Metadatum, id: String, media: Media, parts: [Part]) -> MediaServerHit? {
+        guard let base = workingBase, (2...32).contains(parts.count), !token.isEmpty, !media.id.raw.contains(token),
+              let duration = media.duration, duration > 0, duration <= 9_007_199_254_740_991,
+              (media.bitrate ?? 0) >= 0, MediaServerResolve.usableContainer(media.container),
+              let itemNumber = Int64(id), itemNumber > 0, String(itemNumber) == id else { return nil }
+        let initial = parts[0].index
+        guard initial == nil || initial == 0 || initial == 1 else { return nil }
+        var segments: [PlexMultipart.Segment] = []
+        var elapsed: Int64 = 0, total: Int64 = 0
+        var fields = ["plex-multipart-v1", serverId.uuidString, base, userId, item.type ?? "", id, media.id.raw]
+        var containers = Set<String>()
+        for (n, part) in parts.enumerated() {
+            guard part.index == initial.map({ $0 + n }), part.accessible != false, part.exists != false,
+                  let bytes = part.size, bytes > 0, bytes <= Int64.max - total,
+                  let length = part.duration, length > 0, length <= duration - elapsed,
+                  let partID = part.id?.raw, let key = part.key, !key.contains(token),
+                  MediaServerResolve.usableContainer(part.container),
+                  MediaServerResolve.usableContainer(part.file.map { ($0 as NSString).pathExtension }),
+                  key.range(of: #"\A/library/parts/[1-9][0-9]*/[1-9][0-9]*/[A-Za-z0-9_-]+\.[A-Za-z0-9]+\z"#,
+                            options: .regularExpression) != nil,
+                  streamURL(base: base, partKey: key) != nil else { return nil }
+            let path = key.split(separator: "/")
+            let ext = (key as NSString).pathExtension.lowercased()
+            guard path[2] == partID, Int64(path[3]) != nil,
+                  ["mkv","mp4","m4v","mov","avi","webm","mpg","mpeg","ts","m2ts"].contains(ext) else { return nil }
+            containers.insert(ext)
+            segments.append(.init(id: partID, key: key, bytes: bytes, duration: length, start: elapsed))
+            fields += [partID, key, String(bytes), String(length)]
+            elapsed += length
+            total += bytes
+        }
+        guard elapsed == duration, let manifest = try? JSONEncoder().encode(fields) else { return nil }
+        let signature = HMAC<SHA256>.authenticationCode(for: manifest, using: SymmetricKey(data: Data(token.utf8)))
+            .map { String(format: "%02x", $0) }.joined()
+        let container = containers.count == 1 ? containers.first : nil
+        guard let route = URL(string: "vortx-plex://\(UUID().uuidString)/original.\(container ?? "video")") else { return nil }
+        return MediaServerHit(kind: kind, itemId: id, name: MediaServerResolve.label(item.title, token: token) ?? "Plex",
+            type: item.type == "episode" ? "episode" : "movie", container: container,
+            resolution: MediaServerResolve.resolution(media.width, media.height) ?? Self.plexHeight(media.videoResolution),
+            streamURL: route, serverId: serverId, serverName: serverName, sizeBytes: total, fileName: nil,
+            editionID: media.id.raw, editionName: MediaServerResolve.label(item.editionTitle, token: token),
+            durationMS: duration, externalSubtitleCount: 0, formatDetails: [String(localized: "\(parts.count) parts")],
+            editionDigest: signature, originalDownloadAllowed: false,
+            multipart: .init(base: base, segments: segments, duration: duration, digest: signature))
     }
 
     private func streamURL(base: String, partKey: String) -> URL? {

@@ -87,7 +87,7 @@ final class ServerEditionPlayback {
               owner.revision == next.mediaServerGrantRevision, next.mediaServerSelectionID != nil,
               let provider = next.vortxProvider, let server = UUID(uuidString: provider), owner.allows(server),
               route == next.mediaServerPlaybackURL,
-              next.mediaServerLinkedFile != true || CommunityStreamGateway.shared.isCurrentJellyfinRoute(route)
+              next.mediaServerLinkedFile != true || PlexMultipartGrant.admits(route, server: server, digest: next.mediaServerEditionDigest)
         else { return .refuse }
         if let file = next.mediaServerEditionDigest, current?.mediaServerEditionDigest == file { return .carry }
         return explicit ? .restart : .refuse
@@ -97,7 +97,7 @@ final class ServerEditionPlayback {
         guard available, let owner = MediaServerOwner.current, owner.revision == stream.mediaServerGrantRevision,
               let key = viewer(owner), let provider = stream.vortxProvider, let server = UUID(uuidString: provider),
               owner.allows(server), stream.mediaServerSelectionID != nil, let route = stream.mediaServerPlaybackURL,
-              stream.mediaServerLinkedFile != true || CommunityStreamGateway.shared.isCurrentJellyfinRoute(route),
+              stream.mediaServerLinkedFile != true || PlexMultipartGrant.admits(route, server: server, digest: stream.mediaServerEditionDigest),
               let file = stream.mediaServerEditionDigest, !meta.libraryId.isEmpty, !meta.videoId.isEmpty,
               let ticket = history?.ticket(viewer: key, video: video(meta), file: file) else { return nil }
         return Selection(id: UUID(), owner: owner, server: server, ticket: ticket)
