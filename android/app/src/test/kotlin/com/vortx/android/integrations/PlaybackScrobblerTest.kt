@@ -254,6 +254,49 @@ class PlaybackScrobblerTest {
         assertTrue(receipts.contains(TrackerCall.STOP to 503))
     }
 
+    @Test fun historyOnlyRouteIgnoresUnwatchedStopsAndOneSharedIntentCannotGrantDelivery() {
+        val live = Recorder()
+        val watched = Recorder()
+        val events = mutableListOf<String>()
+        runBlocking {
+            val intent: (JSONObject) -> com.vortx.android.engine.OHJson.Obj? = { input ->
+                events += input.getString("event")
+                null
+            }
+            val historyOnly = PlaybackScrobbler(this, movie, null, watched.route, trial = intent)
+            historyOnly.start(at(5.0))
+            historyOnly.stop(at(79.999))
+            yield()
+            assertTrue(events.isEmpty())
+            val both = PlaybackScrobbler(this, episode, live.route, watched.route, trial = intent)
+            both.start(at(10.0))
+            yield()
+            both.stop(at(80.0))
+        }
+        assertEquals(listOf("start", "stop"), events)
+        assertEquals(listOf(TrackerCall.START, TrackerCall.STOP), live.actions)
+        assertEquals(listOf(TrackerCall.HISTORY), watched.actions)
+    }
+
+    @Test fun revocationDuringDecisionSuppressesBothProviderWrites() {
+        val original = Recorder()
+        val watched = Recorder()
+        runBlocking {
+            val play = PlaybackScrobbler(this, movie, original.route, watched.route, trial = { input ->
+                if (input.getString("event") == "stop") {
+                    original.current = false
+                    watched.current = false
+                }
+                null
+            })
+            play.start(at(0.0))
+            yield()
+            play.stop(at(94.0))
+        }
+        assertEquals(listOf(TrackerCall.START), original.actions)
+        assertTrue(watched.actions.isEmpty())
+    }
+
     @Test fun disabledOrRetiredRoutesNeverRunTheTrialAndDriftCannotAddHistory() {
         val retired = Recorder().apply { current = false }
         val admitted = Recorder()

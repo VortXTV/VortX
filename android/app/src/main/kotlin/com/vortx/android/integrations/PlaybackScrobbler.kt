@@ -93,7 +93,7 @@ internal class PlaybackScrobbler(
             receipt(action, trakt.send(decision.action, body))
         }
         // Only a confirmed final position counts. Crossing 80% then seeking back is not a watch.
-        if (action == TrackerCall.STOP && simkl != null) scope.launch {
+        if (action == TrackerCall.STOP && point.watched && simkl != null) scope.launch {
             if (!simkl.admitted() || !decision.watched) return@launch
             val title = JSONObject().put("ids", ref.trackerIds())
             if (ref.isSeries) {

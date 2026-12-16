@@ -39,8 +39,8 @@ enum TrackerTitle {
     }
 }
 
-/// Read-only comparison after playback admission. The confirmation threshold is the Apple
-/// policy. Neither this result nor any transport status is authority to update local history.
+/// Exact playback intent after admission. A matching decision can route a provider operation,
+/// but neither a decision nor an HTTP status is authority to update local history.
 struct TrackerSample: Sendable {
     enum Event: String, Sendable { case start, pause, stop }
     struct Decision: Sendable {
@@ -48,6 +48,7 @@ struct TrackerSample: Sendable {
         let progress: Double
         let fromTrial: Bool
     }
+    private static let watchedAtPermille = 900
     let event: Event
     let position: Double
     let duration: Double
@@ -62,7 +63,7 @@ struct TrackerSample: Sendable {
         guard position.isFinite, duration.isFinite, duration > 0 else { return 0 }
         return min(max(position / duration * 100, 0), 100)
     }
-    var watched: Bool { event == .stop && progress >= 90 }
+    var watched: Bool { event == .stop && progress >= Double(Self.watchedAtPermille) / 10 }
 
     func decision(resolve: ([String: Any]) -> Data?) -> Decision {
         let host = Decision(watched: watched, progress: progress, fromTrial: false)
@@ -71,13 +72,18 @@ struct TrackerSample: Sendable {
                   let ms = UInt64(exactly: (seconds * 1_000).rounded(.down)), ms <= UInt64.max / 1_000 else { return nil }
             return ms
         }
-        guard let positionMs = milliseconds(position), let durationMs = milliseconds(duration), durationMs > 0,
+        guard let positionMs = milliseconds(position), let durationMs = milliseconds(duration), durationMs > 0 else {
+            return host
+        }
+        let permille = min(positionMs * 1_000 / durationMs, 1_000)
+        // Never let clock rounding change whether a watch was completed.
+        guard event != .stop || watched == (permille >= Self.watchedAtPermille),
               let data = resolve(["event": event.rawValue, "positionMs": positionMs, "durationMs": durationMs,
-                                  "watchedAtPermille": 900]),
+                                  "watchedAtPermille": Self.watchedAtPermille]),
               let reply = try? OwnerHistoryExactJSON.Object(data),
               reply.fields.count == (event == .stop ? 3 : 2),
               (try? reply.text("action")) == event.rawValue,
-              reply["progressPermille"] == Data(String(min(positionMs * 1_000 / durationMs, 1_000)).utf8)
+              reply["progressPermille"] == Data(String(permille).utf8)
         else { return host }
         if event == .stop, reply["watched"] != Data(String(watched).utf8) { return host }
         // Keep the exact percentage for the wire. Rounding a seek to a permille can change its meaning.

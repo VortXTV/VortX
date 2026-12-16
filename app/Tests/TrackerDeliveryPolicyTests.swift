@@ -41,6 +41,16 @@ import Foundation
             let rejected = stop.decision { _ in Data(bad.utf8) }
             precondition(!rejected.fromTrial && !rejected.watched && rejected.progress == stop.progress)
         }
+        // A fractional clock can round across the boundary. A contradictory engine pair
+        // must fall back to the exact host percentage, even if its watched flag agrees.
+        let near = TrackerSample(.stop, position: 90.0002, duration: 100.0009)
+        precondition(!near.watched)
+        for watched in [true, false] {
+            let result = near.decision { _ in
+                Data(#"{"action":"stop","progressPermille":900,"watched":\#(watched)}"#.utf8)
+            }
+            precondition(!result.fromTrial && !result.watched && result.progress == near.progress)
+        }
         let exact = TrackerSample(.stop, position: 90, duration: 100)
         precondition(exact.watched && exact.decision { _ in nil }.watched)
         precondition(exact.decision { _ in Data(#"{"action":"stop","progressPermille":900,"watched":true}"#.utf8) }.fromTrial)

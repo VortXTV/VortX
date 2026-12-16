@@ -187,13 +187,15 @@ object ScrobbleService {
         val trakt = if (live != null) runCatching { TraktAuth.playbackPost(account) }.getOrNull() else null
         val simkl = if (history != null) runCatching { SIMKLAuth.playbackPost(account) }.getOrNull() else null
         if (!current()) return null
+        if (trakt == null && simkl == null) return null
         return PlaybackScrobbler(scope, ref,
             if (live != null && trakt != null) TrackerRoute(live, trakt) else null,
             if (history != null && simkl != null) TrackerRoute(history, simkl) else null,
             queue = lifecycle,
             trial = { input ->
-                if (!RemoteConfig.isFeatureOn("trackerReceipts", false)) null
+                if (!RemoteConfig.isFeatureOn("trackerReceipts", true)) null
                 else SourcePolicy.resolve(action = "scrobble", input = input)?.obj("result")
+                    ?.takeIf { RemoteConfig.isFeatureOn("trackerReceipts", true) }
             },
             receipt = { action, status ->
                 if (status == null || status !in 200..299) Log.d(TAG, "tracker $action unconfirmed ($status)")

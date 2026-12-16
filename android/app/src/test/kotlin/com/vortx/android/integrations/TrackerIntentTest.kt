@@ -39,6 +39,18 @@ class TrackerIntentTest {
         }
     }
 
+    @Test fun inconsistentIntegerReceiptFallsBackEvenWhenTheHostClockRoundsAcrossTheThreshold() {
+        val point = TrackerPosition(7_199_999_999_999_199L, 8_999_999_999_999_000L)
+        val host = trackerIntent(TrackerCall.STOP, point)
+        assertEquals(80.0, point.percent, 0.0)
+        for (watched in listOf(false, true)) {
+            val answer = trackerIntent(TrackerCall.STOP, point) {
+                result("""{"action":"stop","progressPermille":799,"watched":$watched}""")
+            }
+            assertEquals(host, answer)
+        }
+    }
+
     @Test fun absentTrialFailureOrInvalidDurationNeverChangesProviderPolicy() {
         val threshold = TrackerPosition(80, 100)
         assertTrue(trackerIntent(TrackerCall.STOP, threshold).watched)

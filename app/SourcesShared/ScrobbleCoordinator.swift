@@ -328,13 +328,8 @@ final class ScrobbleCoordinator: Sendable {
         let context = dispatchContext(meta, providerSessions: providerSessions)
         lifecycleQueue.enqueue {
             guard await viewer.isCurrent() else { return }
-            var submitted = progress
-            if let sample, RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: false) {
-                let decision = sample.decision { SourcePolicy.resolve(action: "scrobble", input: $0)?["result"] }
-                submitted = decision.watched ? 100 : decision.progress
-            }
             await TrackerViewer.$origin.withValue(viewer) {
-                await Self.performDispatch(context, progress: submitted, playbackViewers: playbackViewers, op)
+                await Self.performDispatch(context, progress: progress, playbackViewers: playbackViewers, sample: sample, op)
             }
         }
     }
@@ -343,6 +338,7 @@ final class ScrobbleCoordinator: Sendable {
         _ context: DispatchContext,
         progress: Double,
         playbackViewers: [String: TrackerViewer]? = nil,
+        sample: TrackerSample? = nil,
         _ op: @escaping @Sendable (
             ExternalMediaRef,
             ExternalScrobbleProvider,
@@ -354,7 +350,12 @@ final class ScrobbleCoordinator: Sendable {
         // catalog play. Collect the connected providers here so `op` runs against exactly those.
         var connected: [(ExternalScrobbleProvider, ExternalProviderSession)] = []
         for provider in ExternalScrobbleRegistry.providers {
-            if let playbackViewers, await playbackViewers[provider.id]?.isCurrent() != true { continue }
+            if let playbackViewers {
+                // An explicit completion has no clock sample. A history-only provider
+                // cannot receive a start, pause or sub-threshold stop.
+                guard (sample?.watched ?? true) ? provider.capabilities.history : provider.capabilities.liveScrobble,
+                      provider.scrobbleEnabled, await playbackViewers[provider.id]?.isCurrent() == true else { continue }
+            }
             if provider.id == "trakt" {
                 guard let captured = context.traktSessionID,
                       TraktAuth.storedSessionID == captured else { continue }
@@ -382,12 +383,40 @@ final class ScrobbleCoordinator: Sendable {
             progress: progress
         ) else { return }
         if let viewer = TrackerViewer.origin, !(await viewer.isCurrent()) { return }
+        // ID resolution can suspend. Only a still-connected route with the original
+        // permission can submit a sample. Both providers share the same validated decision.
+        var resolved = ref
+        var completion = sample?.watched ?? true
+        if let sample, let playbackViewers, RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true) {
+            var eligible = false
+            for (provider, session) in connected {
+                guard await playbackViewers[provider.id]?.isCurrent() == true, provider.scrobbleEnabled else { continue }
+                switch session {
+                case .trakt(let original): eligible = TraktAuth.storedSessionID == original
+                case .simkl(let original): eligible = SIMKLAuth.storedSessionID == original
+                }
+                if eligible { break }
+            }
+            guard eligible else { return }
+            let intent = sample.decision { input in
+                guard RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true) else { return nil }
+                return SourcePolicy.resolve(action: "scrobble", input: input)?["result"]
+            }
+            if intent.fromTrial, RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true) {
+                completion = intent.watched
+                resolved.progress = intent.watched ? 100 : intent.progress
+            }
+        }
+        let delivery = resolved
+        let history = completion
         await withTaskGroup(of: Void.self) { group in
             for (provider, session) in connected {
                 group.addTask {
                     guard let playbackViewers else { return await op(ref, provider, session) }
-                    guard let viewer = playbackViewers[provider.id], await viewer.isCurrent() else { return }
-                    await TrackerViewer.$origin.withValue(viewer) { await op(ref, provider, session) }
+                    guard history ? provider.capabilities.history : provider.capabilities.liveScrobble,
+                          let viewer = playbackViewers[provider.id], await viewer.isCurrent(),
+                          provider.scrobbleEnabled else { return }
+                    await TrackerViewer.$origin.withValue(viewer) { await op(delivery, provider, session) }
                 }
             }
         }
