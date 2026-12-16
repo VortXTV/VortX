@@ -47,12 +47,16 @@ enum SkipTimestampService {
         UserDefaults.standard.string(forKey: providerKey) ?? "both"
     }
 
-    /// Never ask the network or a different provider for an editing suggestion.
-    static func cachedIntroEstimate(for key: String?) async -> Int? {
+    /// Only a recorded opening for this cut can inform the editor. The season median is not a timestamp.
+    static func cachedIntroEnd<Load>(for owner: SkipLookupRequestOwner<Load>) async -> Int? {
         let selected = provider
-        guard selected == "skipdb" || selected == "both" else { return nil }
-        let estimate = await SkipTimestampStore.shared.introEstimate(for: key)
-        return provider == selected ? estimate : nil
+        guard selected == "skipdb" || selected == "both", let key = owner.skipDBHintCacheKey,
+              let entry = await SkipTimestampStore.shared.entry(for: key), provider == selected else { return nil }
+        let openings = entry.spans.filter { $0.kind == "intro" }
+        guard openings.count == 1, let start = openings[0].startMs, let end = openings[0].endMs,
+              start >= 0, end > start, end <= owner.durationMilliseconds, (5_000...300_000).contains(end - start)
+        else { return nil }
+        return end
     }
 
     /// A qualifier corroborates the mounted coordinates. It must never supply missing metadata.

@@ -2709,7 +2709,7 @@ struct PlayerScreen: View {
     @State private var skipDBPreviewWasPaused = false
     @State private var skipDBPreviewOwner: PlayerLoadToken?
     @State private var skipDBShowEndTime = true
-    @State private var skipDBIntroEstimateMs: Int? = nil
+    @State private var skipDBIntroEndMs: Int? = nil
     @ObservedObject private var apiKeys = ApiKeys.shared
     #endif
     @State private var externalLinkDead = false      // pre-flight probe found the stream URL dead before handoff
@@ -12337,20 +12337,21 @@ struct PlayerScreen: View {
         )
     }
 
-    private func applyIntroEstimate(_ estimate: Int, to draft: SkipEditPolicy.Submission,
-                                    editor: SkipDBClient.Editor, owner: SkipLookupRequestOwner<PlayerLoadToken>) {
+    private func applyRecordedIntroEnd(_ timestamp: Int, to draft: SkipEditPolicy.Submission,
+                                       editor: SkipDBClient.Editor, owner: SkipLookupRequestOwner<PlayerLoadToken>) {
+        guard let attempt = skipFetchAttempt else { return }
         Task { @MainActor in
             @MainActor func current() -> Bool {
                 !skipDBSubmitting && skipDBReceipt == nil && skipDBCurrent(editor) &&
-                    skipFetchOwner == owner && currentSkipLookupOwner == owner &&
-                    skipDBIntroEstimateMs == estimate && skipSubmission(editor.meta) == draft
+                    skipFetchAttempt == attempt && skipFetchOwner == owner && currentSkipLookupOwner == owner &&
+                    skipDBIntroEndMs == timestamp && skipSubmission(editor.meta) == draft
             }
             guard current() else { return }
-            let latest = await SkipTimestampService.cachedIntroEstimate(for: owner.skipDBHintCacheKey)
+            let latest = await SkipTimestampService.cachedIntroEnd(for: owner)
             guard current() else { return }
             // An expired offer disappears. A replacement needs its own explicit tap.
-            skipDBIntroEstimateMs = latest
-            if latest == estimate, let end = draft.suggestedIntroEnd(estimateMs: latest) {
+            skipDBIntroEndMs = latest
+            if latest == timestamp, let end = draft.suggestedIntroEnd(timestampMs: latest) {
                 skipDBEditEnd = end
             }
         }
@@ -12401,12 +12402,13 @@ struct PlayerScreen: View {
                         .skipDBTooltip("Use stream end instead")
                     }
 
-                    if skipDBEditType == .intro, skipDBReceipt == nil, let estimateMs = skipDBIntroEstimateMs,
-                       let editor = skipDBEditor, let owner = skipFetchOwner {
+                    if skipDBEditType == .intro, skipDBReceipt == nil, let recordedEnd = skipDBIntroEndMs,
+                       let editor = skipDBEditor, let owner = skipFetchOwner, currentSkipLookupOwner == owner,
+                       skipDBCurrent(editor) {
                         let draft = skipSubmission(editor.meta)
-                        if let suggestedEnd = draft.suggestedIntroEnd(estimateMs: estimateMs) {
+                        if let suggestedEnd = draft.suggestedIntroEnd(timestampMs: recordedEnd) {
                             Button {
-                                applyIntroEstimate(estimateMs, to: draft, editor: editor, owner: owner)
+                                applyRecordedIntroEnd(recordedEnd, to: draft, editor: editor, owner: owner)
                             } label: {
                                 HStack(spacing: 3) {
                                     Image(systemName: "wand.and.stars").font(.caption2)
@@ -12417,7 +12419,7 @@ struct PlayerScreen: View {
                                 .background(.yellow.opacity(0.15), in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .skipDBTooltip("Typical intro end for this series (+\(Int(Double(estimateMs) / 1000))s from start)")
+                            .skipDBTooltip("Use the recorded intro end for this video")
                         }
                     }
                 }
@@ -12895,7 +12897,7 @@ struct PlayerScreen: View {
         skipFetchAttempt = nil
         apiSkipCandidates = []
         #if !os(tvOS)
-        skipDBIntroEstimateMs = nil
+        skipDBIntroEndMs = nil
         #endif
         refreshSkipSegments()
     }
@@ -12935,10 +12937,10 @@ struct PlayerScreen: View {
             apiSkipCandidates = found
             refreshSkipSegments()
             #if !os(tvOS)
-            let estimate = await SkipTimestampService.cachedIntroEstimate(for: owner.skipDBHintCacheKey)
+            let recordedEnd = await SkipTimestampService.cachedIntroEnd(for: owner)
             guard skipFetchAttempt == attempt, skipFetchOwner == owner,
                   owner.canPublish(current: currentSkipLookupOwner, isCancelled: Task.isCancelled) else { return }
-            skipDBIntroEstimateMs = estimate
+            skipDBIntroEndMs = recordedEnd
             #endif
             completed = true
         }

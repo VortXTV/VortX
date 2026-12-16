@@ -135,7 +135,7 @@ struct PlayerScreen {
     @ProbeValue var skipDBPreviewOwner: UUID? = nil
     var skipDBSubmitting = false
     var skipDBSubmittedKeys: Set<String> = []
-    var skipDBIntroEstimateMs: Int? = 60_000
+    var skipDBIntroEndMs: Int? = 60_000
     func timeString(_ time: Double) -> String { "\(Int(time))" }
     func speedLabel(_ speed: Double) -> String { "\(speed)x" }
     func issueSeek(to time: Double, reason: String) { effects.seek(to: time); effects.events.append(reason) }

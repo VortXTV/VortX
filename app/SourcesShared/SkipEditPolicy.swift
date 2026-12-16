@@ -105,14 +105,13 @@ enum SkipEditPolicy {
             return nil
         }
 
-        /// A provider's estimate is an optional editing aid. It never creates a playback skip.
-        func suggestedIntroEnd(estimateMs: Int?) -> Double? {
-            guard kind == "intro", issue == nil, let startMs, let durationMs,
-                  let estimateMs, (5_000...300_000).contains(estimateMs) else { return nil }
-            let suggestedMs = ((startMs + estimateMs + 50) / 100) * 100
-            guard suggestedMs <= durationMs, (5_000...300_000).contains(suggestedMs - startMs) else { return nil }
-            let seconds = Double(suggestedMs) / 1000
-            return abs(seconds - endSeconds) > 3 ? seconds : nil
+        /// A recap or a changed start must never move this episode’s recorded end.
+        func suggestedIntroEnd(timestampMs: Int?) -> Double? {
+            guard kind == "intro", issue == nil, let startMs, let endMs, let durationMs,
+                  let timestampMs, timestampMs > startMs, timestampMs <= durationMs,
+                  (5_000...300_000).contains(timestampMs - startMs), abs(timestampMs - endMs) > 3_000
+            else { return nil }
+            return Double(timestampMs) / 1_000
         }
 
         /// Compatible mirrors have per-kind limits. They must not narrow the primary worker's contract.

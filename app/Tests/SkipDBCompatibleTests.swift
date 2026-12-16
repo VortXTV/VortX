@@ -327,6 +327,13 @@ enum SkipDBCompatibleTests {
             expect(await read("", 3600, requests: 0) == expected, "disk replay after restart")
             expect(await read("", 3600, custom: "https://mirror.example", requests: 0) == expected,
                    "custom disk replay after restart")
+            UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+            UserDefaults.standard.setVolatileDomain([SkipTimestampService.providerKey: "skipdb"],
+                                                    forName: UserDefaults.argumentDomain)
+            let restart = SkipLookupRequestOwner(metaId: "tt1234567", season: 1, episode: 2,
+                                                 durationSeconds: 3600, sourceGeneration: 1, loadToken: 1)!
+            expect(await SkipTimestampService.cachedIntroEnd(for: restart) == 11_000,
+                   "the editor reopens with this episode’s recorded end after restart")
             try await damagedCache()
             print("Apple direct SkipDB restart \(checks - failures)/\(checks) passed")
             if failures > 0 { exit(1) }
@@ -358,11 +365,31 @@ enum SkipDBCompatibleTests {
             UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
             UserDefaults.standard.setVolatileDomain([SkipTimestampService.providerKey: provider],
                                                     forName: UserDefaults.argumentDomain)
-            let hint = await SkipTimestampService.cachedIntroEstimate(for: owner.skipDBHintCacheKey)
-            expect(hint == (["both", "skipdb"].contains(provider) ? 10000 : nil),
-                   "ignore an estimate from a provider no longer chosen")
+            let hint = await SkipTimestampService.cachedIntroEnd(for: owner)
+            expect(hint == (["both", "skipdb"].contains(provider) ? 11000 : nil),
+                   "only read the recorded end from the selected provider")
         }
-        expect(await URLSession.shared.directRequests == reads, "checking an estimate never requests markers")
+        let unique = SkipLookupRequestOwner(metaId: "tt1234567", season: 1, episode: 3,
+                                            durationSeconds: 120.5, sourceGeneration: 1, loadToken: 1)!
+        let dataKey = unique.skipDBHintCacheKey!
+        let start = StoredSpan(kind: "intro", startMs: 24_000, endMs: 80_350)
+        let recap = StoredSpan(kind: "recap", startMs: 0, endMs: 24_000)
+        for spans: [StoredSpan] in [[], [recap], [start, start],
+            [.init(kind: "intro", startMs: -1, endMs: 6000)],
+            [.init(kind: "intro", startMs: 0, endMs: 120_501)],
+            [.init(kind: "intro", startMs: 3000, endMs: nil)],
+            [.init(kind: "intro", startMs: 5500, endMs: 8000)]] {
+            await SkipTimestampStore.shared.store(.init(fetchedAt: Date(), spans: spans, introEstimateMs: 61_000), for: dataKey)
+            expect(await SkipTimestampService.cachedIntroEnd(for: unique) == nil,
+                   "a season median cannot fill a missing or invalid opening")
+        }
+        await SkipTimestampStore.shared.store(.init(fetchedAt: Date(), spans: [recap, start], introEstimateMs: 61_000), for: dataKey)
+        expect(await SkipTimestampService.cachedIntroEnd(for: unique) == 80_350,
+               "current opening keeps its absolute end after the recap")
+        await SkipTimestampStore.shared.invalidate(for: dataKey)
+        expect(await SkipTimestampService.cachedIntroEnd(for: unique) == nil,
+               "a submitted timing removes the cached editor offer")
+        expect(await URLSession.shared.directRequests == reads, "checking the recorded end never requests markers")
         let expired = SkipTimestampStore.Entry(fetchedAt: Date(timeIntervalSince1970: 0),
                                                spans: [], introEstimateMs: 12000)
         await SkipTimestampStore.shared.store(expired, for: "expired")

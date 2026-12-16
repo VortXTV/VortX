@@ -665,6 +665,7 @@ struct TVPlayerView: View {
     @State private var skipEditEnd: Double = 30        // segment end, seconds
     @State private var skipEditSubmitting = false
     @State private var skipEditor: SkipDBClient.Editor?
+    @State private var skipEditorIntroEndMs: Int?
     @State private var skipEditReport: SkipDBClient.Report?
     @State private var skipEditSubmittedKeys: Set<String> = []   // imdb:S:E:type already submitted this session
     // Time-row adjust acceleration, mirroring the scrubber's press-repeat ramp (10s → 75s on a hold).
@@ -3865,7 +3866,11 @@ struct TVPlayerView: View {
         skipEditReport = nil
         skipEditSubmitting = false
         skipEditStep = 10
+        skipEditorIntroEndMs = nil
         openPanel(.skipEditor)
+        if let editor = skipEditor, let owner = skipFetchOwner {
+            refreshRecordedIntroEnd(for: editor, owner: owner)
+        }
     }
 
     /// The loaded source currently on screen (its playable URL matches what mpv is playing), used to
@@ -4741,6 +4746,12 @@ struct TVPlayerView: View {
         })
         rows.append(OptionRow(label: "Length", detail: String(format: "%.1fs", segLen), isHeader: true))
 
+        if !skipEditSubmitting, skipEditReport == nil, let owner = skipFetchOwner, owner == currentSkipLookupOwner,
+           let timestamp = skipEditorIntroEndMs, let end = edit.suggestedIntroEnd(timestampMs: timestamp) {
+            rows.append(OptionRow(accessibilityID: "skip.useRecordedEnd", label: "Use recorded intro end", detail: timeString(end)) {
+                refreshRecordedIntroEnd(for: editor, owner: owner, applying: (edit, timestamp))
+            })
+        }
         if let report = skipEditReport {
             for receipt in report.receipts {
                 rows.append(OptionRow(label: receipt.line, isHeader: true, isStatus: true))
@@ -4793,6 +4804,34 @@ struct TVPlayerView: View {
         currentTime = target
         if showOptions { refreshPanelRowsPreservingAccessibilityFocus() }   // refresh the time readout in place
         scheduleHide()
+    }
+
+    /// The optional hint is read again on Select. A changed timestamp needs another explicit selection.
+    private func refreshRecordedIntroEnd(for editor: SkipDBClient.Editor, owner: SkipLookupRequestOwner<PlayerLoadToken>,
+                                         applying offer: (draft: SkipEditPolicy.Submission, timestampMs: Int)? = nil) {
+        guard let attempt = skipFetchAttempt else { return }
+        Task { @MainActor in
+            @MainActor func current() -> Bool {
+                guard showOptions, panelKind == .skipEditor, !skipEditSubmitting, skipEditReport == nil,
+                      ownsSkipEditor(editor), skipFetchAttempt == attempt, skipFetchOwner == owner,
+                      currentSkipLookupOwner == owner else { return false }
+                guard let offer else { return true }
+                return skipEditorIntroEndMs == offer.timestampMs && skipSubmission(editor.meta) == offer.draft
+            }
+            guard current() else { return }
+            let latest = await SkipTimestampService.cachedIntroEnd(for: owner)
+            guard current() else { return }
+            skipEditorIntroEndMs = latest
+            if let offer, latest == offer.timestampMs, let end = offer.draft.suggestedIntroEnd(timestampMs: latest) {
+                skipEditEnd = end
+            }
+            let focusedOffer = panelRows.indices.contains(optionRow) && panelRows[optionRow].explicitAccessibilityID == "skip.useRecordedEnd"
+            refreshPanelRowsPreservingAccessibilityFocus()
+            if focusedOffer, !panelRows.contains(where: { $0.explicitAccessibilityID == "skip.useRecordedEnd" }),
+               let end = panelRows.firstIndex(where: { $0.skipField == .end }) {
+                optionRow = end
+            }
+        }
     }
 
     private func ownsSkipEditor(_ editor: SkipDBClient.Editor) -> Bool {
@@ -11421,6 +11460,8 @@ struct TVPlayerView: View {
         skipFetchTask = nil
         skipFetchOwner = nil
         skipFetchAttempt = nil
+        skipEditorIntroEndMs = nil
+        if showOptions, panelKind == .skipEditor { refreshPanelRowsPreservingAccessibilityFocus() }
         // This flag records a temporary request-data gap, not a candidate usable for display/seek.
         skipLookupRefreshing = skipPillDismissedSegment != nil
         apiSkipCandidates = []
@@ -11466,6 +11507,9 @@ struct TVPlayerView: View {
             apiSkipCandidates = found
             skipLookupRefreshing = false
             refreshSkipSegments()
+            if showOptions, panelKind == .skipEditor, let editor = skipEditor {
+                refreshRecordedIntroEnd(for: editor, owner: owner)
+            }
             completed = true
         }
     }
