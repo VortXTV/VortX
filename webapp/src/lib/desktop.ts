@@ -419,30 +419,48 @@ export interface NativeProgress {
   durationMs: number;
 }
 
-/** Subscribe to native playback progress; resolves to an unsubscribe function. */
-export async function onNativeProgress(handler: (progress: NativeProgress) => void): Promise<() => void> {
+/** A bridge can be replaced without replacing the visible overlay. */
+export function captureNativePlayback(): () => boolean {
   const generation = activeGeneration;
-  const listen = tauriGlobal()?.event?.listen;
-  if (!nativePlaybackActive() || typeof listen !== "function") return () => undefined;
+  const owner = activeServer;
+  const id = activeSession;
+  return () => generation === activeGeneration && owner === activeServer && id === activeSession && nativePlaybackActive();
+}
+
+/** Legacy shells can drive the time label but cannot prove which file reported the position. */
+export async function onNativeProgress(handler: (progress: NativeProgress, sessionBound: boolean) => void): Promise<() => void> {
+  const current = captureNativePlayback();
+  const id = activeSession;
+  let listening = true;
   try {
-    return await listen<NativeProgress & { sessionId?: string }>("vortx://player-progress", ({ payload }) => {
-      if (generation !== activeGeneration || !nativePlaybackActive() ||
-          (activeServer?.versioned && payload?.sessionId !== activeSession) ||
+    const listen = tauriGlobal()?.event?.listen;
+    if (!current() || typeof listen !== "function") return () => undefined;
+    const off = await listen<NativeProgress & { sessionId?: string }>("vortx://player-progress", (event) => {
+      const payload = event?.payload;
+      if (!listening || !current() || (id !== undefined && payload?.sessionId !== id) ||
           !Number.isSafeInteger(payload?.positionMs) || payload.positionMs < 0 ||
           !Number.isSafeInteger(payload.durationMs) || payload.durationMs <= 0 ||
           payload.positionMs > payload.durationMs) return;
-      handler(payload);
+      handler(payload, id !== undefined);
     });
-  } catch { return () => undefined; }
+    return () => {
+      if (!listening) return;
+      listening = false;
+      try { void Promise.resolve(off()).catch(() => undefined); } catch { /* bridge already gone */ }
+    };
+  } catch {
+    listening = false;
+    return () => undefined;
+  }
 }
 
-/** The shell's view of mpv, for the overlay's state line. */
-export async function nativeStatus(): Promise<MpvStatus> {
-  const generation = activeGeneration;
-  if (nativePlaybackActive() && activeServer) {
-    const status = await activeServer.invoke<MpvStatus>("mpv_status");
-    if (generation === activeGeneration && nativePlaybackActive() &&
-        (status?.state === "playing" || status?.state === "idle" || status?.state === "failed")) return status;
-  }
-  return { state: "failed" };
+/** Missing proof is a missed poll. Only the shell can report a playback failure. */
+export async function nativeStatus(): Promise<MpvStatus | null> {
+  const current = captureNativePlayback();
+  if (!current() || !activeServer) return null;
+  const status = await activeServer.invoke<MpvStatus & { sessionId?: string }>("mpv_status");
+  if (!current() || !(status?.state === "playing" || status?.state === "idle" || status?.state === "failed")) return null;
+  if ((status.reason === "eof" || "sessionId" in status) &&
+      (activeSession === undefined || status.sessionId !== activeSession)) return null;
+  return status;
 }

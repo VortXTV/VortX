@@ -15,6 +15,7 @@ const mocks = {
   "./desktop": `const s = globalThis.__nativeTime;
     export const torrentFile = stream => stream;
     export const nativePlaybackActive = () => true;
+    export const captureNativePlayback = () => () => true;
     export const playTorrent = async () => true;
     export const stopTorrent = async () => {};
     export const seekNative = async value => { s.seeks.push(value); };

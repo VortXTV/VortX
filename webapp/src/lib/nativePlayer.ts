@@ -1,6 +1,7 @@
 import { el, escapeHtml } from "./dom";
 import { captureProgressAdmission, cwPosition, recordProgress } from "./store";
 import {
+  captureNativePlayback,
   nativePlaybackActive,
   nativeStatus,
   onNativeProgress,
@@ -10,7 +11,6 @@ import {
   stopTorrent,
   torrentFile,
   type EpisodeFile,
-  type NativeProgress,
 } from "./desktop";
 import type { ControllerInputEvent } from "./gamepad";
 import type { Stream } from "./types";
@@ -52,7 +52,9 @@ export interface NativePlayOptions {
 
 const SEEK_STEP_SECONDS = 10;
 const STATUS_POLL_MS = 2000;
-/** Passing this fraction counts as finished, matching the in-page player's Continue Watching rule. */
+/** Allow three intervals of the native five-second progress reporter, including one missed sample. */
+const MAX_PROGRESS_AGE_MS = 15_000;
+/** Require this much progress as well as a matching native end-of-file receipt. */
 const FINISHED_FRACTION = 0.95;
 const HIDE_AFTER_MS = 3000;
 /** The Ends at time and the clock move with the wall clock, so they are redrawn this often while shown. */
@@ -180,12 +182,16 @@ function removeKeyHandler(): void {
   keyHandler = null;
 }
 
-function teardown(): void {
-  gamepadHandler = null;
+function stopMonitoring(): void {
   unlisten?.();
   unlisten = null;
   if (statusTimer !== null) clearInterval(statusTimer);
   statusTimer = null;
+}
+
+function teardown(): void {
+  gamepadHandler = null;
+  stopMonitoring();
   removeKeyHandler();
   if (clockTimer !== null) clearInterval(clockTimer);
   clockTimer = null;
@@ -443,43 +449,87 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     return true;
   };
 
-  let last: NativeProgress | null = null;
-  const stopListening = await onNativeProgress((progress) => {
-    if (mine !== session || progress.durationMs <= 0) return;
-    last = progress;
+  const playbackCurrent = captureNativePlayback();
+  const statusNode = host.querySelector("[data-native-status]");
+  let retired = false;
+  const ownsMonitor = () => {
+    if (retired) return false;
+    if (mine === session && wiredHost === host && el("player") === host && host.isConnected &&
+        !host.classList.contains("hidden") && statusNode && host.querySelector("[data-native-status]") === statusNode &&
+        playbackCurrent() && current() && (requestedNext || options.canControl?.() !== false)) return true;
+    retired = true;
+    if (mine === session) stopMonitoring();
+    return false;
+  };
+  let nearEnd: { at: number; duration: number } | null = null;
+  // Event registration can hang independently of the command bridge. Start polling immediately.
+  void onNativeProgress((progress, sessionBound) => {
+    if (!ownsMonitor() || progress.durationMs <= 0) return;
     position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
     renderTime(host);
-    if (item) recordProgress(item, progress.positionMs / 1000, progress.durationMs / 1000, admitted);
+    if (!sessionBound || requestedNext) return;
+    // The store removes a nearly finished item. Wait for confirmed EOF before making that change.
+    if (progress.positionMs / progress.durationMs >= FINISHED_FRACTION) {
+      nearEnd = { at: performance.now(), duration: position.duration };
+    } else {
+      nearEnd = null;
+      if (item) recordProgress(item, position.seconds, position.duration, admitted);
+    }
+  }).then(off => {
+    if (ownsMonitor()) unlisten = off;
+    else off();
   });
-  if (mine !== session) {
-    stopListening();
-    return;
-  }
-  unlisten = stopListening;
 
-  statusTimer = setInterval(() => {
-    void nativeStatus()
-      .then((status) => {
-        if (mine !== session || status.state === "playing") return;
-        const progress = last as NativeProgress | null;
-        const finished =
-          !!progress && progress.durationMs > 0 && progress.positionMs / progress.durationMs >= FINISHED_FRACTION;
-        if (status.state === "failed") {
-          ++session; // Retire any other poll or control reply already in flight.
-          setStatus(host, "Playback stopped unexpectedly.");
-          teardown(); // also shows the overlay again
-          wireBackOnly(host); // so Back is in reach and still closes the player
-          return;
-        }
-        if (item && finished && progress) {
-          recordProgress(item, progress.durationMs / 1000, progress.durationMs / 1000, admitted);
-        }
-        const stopped = closeNative();
-        // A manual Next may still be fetching. Only this session's own idle
-        // transition carries that request over. An explicit close still revokes it.
-        nextGeneration = session;
-        if (finished && !requestedNext) void stopped.then(advance);
-      })
-      .catch(() => undefined);
+  let pending: { expired: boolean } | null = null;
+  let misses = 0;
+  const missed = () => {
+    if (++misses === 2) {
+      setStatus(host, "Playback status unavailable. You can still use the controls or go back.");
+      revealChrome(host);
+    }
+  };
+  statusTimer = setInterval(async () => {
+    if (!ownsMonitor()) return;
+    // An invoke cannot be cancelled. Discard its late reply without piling more calls behind it.
+    if (pending) {
+      pending.expired = true;
+      missed();
+      return;
+    }
+    const poll = { expired: false };
+    pending = poll;
+    const requestedAt = performance.now();
+    const status = await nativeStatus().catch(() => null);
+    pending = null;
+    if (!ownsMonitor() || poll.expired) return;
+    if (!status || performance.now() - requestedAt >= STATUS_POLL_MS) {
+      missed();
+      return;
+    }
+    if (status.state === "playing") {
+      if (misses >= 2) {
+        setStatus(host, "");
+        revealChrome(host);
+      }
+      misses = 0;
+      return;
+    }
+    if (status.state === "failed") {
+      ++session;
+      setStatus(host, "Playback stopped unexpectedly.");
+      teardown();
+      wireBackOnly(host);
+      return;
+    }
+    // A stop, initial idle or legacy state without an explicit end only dismisses the overlay.
+    const finished = status.reason === "eof" && nearEnd && performance.now() - nearEnd.at < MAX_PROGRESS_AGE_MS;
+    if (item && finished && nearEnd && !requestedNext) {
+      recordProgress(item, nearEnd.duration, nearEnd.duration, admitted);
+    }
+    const stopped = closeNative();
+    // A manual Next may still be fetching. Only this session's own idle
+    // transition carries that request over. An explicit close still revokes it.
+    nextGeneration = session;
+    if (finished && !requestedNext) void stopped.then(advance);
   }, STATUS_POLL_MS);
 }

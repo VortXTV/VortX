@@ -78,11 +78,11 @@ async function open(hash="#/watch/series/tt9?s=1&e=1") {
   await openDetail(fixture.detail,[],series?"series":"movie",series?"tt9":"tt5");
   await flush();
 }
-async function setup(hash) {
+async function setup(hash, legacy = false) {
   const f=fixture;
   Object.assign(f,{player:element(),detail:element(),profile:{id:"A",nativeBinding:"a"},account:1,token:0,
     metadata:null,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
-    progress:null,status:"playing",delayed:null,failed:false,stopped:false,pause:null,manifest:null});
+    progress:null,status:"playing",readStatus:null,delayed:null,failed:false,stopped:false,pause:null,manifest:null});
   f.player.id = "player";
   f.player.classList.add("hidden");
   f.closePlayer = () => {
@@ -111,9 +111,10 @@ async function setup(hash) {
     f.commands.push(command);
     if(command==="mpv_seek_relative")f.seek=args.seconds;
     if(command==="mpv_play")f.urls.push(args.url);
-    if(command==="server_base_url")return "http://127.0.0.1:49152";
-    if(command==="mpv_play"){f.starts.push(args.start);if(f.failed)throw new Error("fixture");}
-    if(command==="mpv_status")return {state:f.status};
+    if(command==="server_base_url")return legacy ? "http://127.0.0.1:49152" :
+      {base:"http://127.0.0.1:49152",contract:1,methods:["mpv_play","mpv_stop","mpv_seek_relative","mpv_set_paused","mpv_status"]};
+    if(command==="mpv_play"){f.starts.push(args.start);if(f.failed)throw new Error("fixture");return legacy ? undefined : String(f.starts.length);}
+    if(command==="mpv_status")return f.readStatus ? f.readStatus() : {state:f.status};
     if(command==="mpv_set_paused" && f.pause)await f.pause.promise;
     if(command==="mpv_stop"&&f.delayed){f.stopped=true;await f.delayed.promise;}
   }},event:{listen:async(_name,fn)=>{f.progress=fn;return()=>{if(f.progress===fn)f.progress=null;};}}};
@@ -127,18 +128,24 @@ async function press(selector='[data-action="play-best"]') {
   await handleDetailClick(button);
   await flush();
 }
-async function finish() {
-  const f=fixture;
-  f.progress({payload:{positionMs:98000,durationMs:100000}});
-  f.delayed=later();
-  f.status="idle";
+async function pollStatus() {
   const poll=[...timers.entries()].find(([,delay])=>delay===2000);
   assert.ok(poll);
   poll[0]();
   await flush();
+}
+function eof(sessionId = String(fixture.starts.length)) {
+  return { state: "idle", reason: "eof", sessionId };
+}
+async function finish() {
+  const f=fixture;
+  f.progress({payload:{sessionId:String(f.starts.length),positionMs:98000,durationMs:100000}});
+  f.delayed=later();
+  f.readStatus = () => eof();
+  await pollStatus();
   assert.ok(f.stopped);
   assert.equal(desktop.nativePlaybackOwned(),false);
-  f.status="playing";
+  f.readStatus = null;
 }
 async function complete() {
   fixture.delayed.release();
@@ -157,6 +164,192 @@ afterEach(async()=>{
 
 const unindexed = { infoHash: torrent.infoHash, name: torrent.name };
 const episodeLink = "#/watch/series/tt9?s=1&e=1&t=94";
+
+test("a pending listener cannot hold the status monitor or survive its own idle transition", async () => {
+  const f = await setup();
+  const registration = later();
+  let off = 0, done = false, report;
+  globalThis.__TAURI__.event.listen = async (_, callback) => {
+    report = callback;
+    await registration.promise;
+    return () => { off++; };
+  };
+  const opening = press().then(() => { done = true; });
+  try {
+    await flush();
+    await flush();
+    assert.ok(report);
+    assert.ok(done, "starting a file must not await the event subscription");
+    f.readStatus = () => eof();
+    await pollStatus();
+    assert.equal(desktop.nativePlaybackOwned(), false);
+    assert.equal(f.player.classList.contains("hidden"), true);
+  } finally {
+    registration.release();
+    await opening;
+    await flush();
+  }
+  assert.equal(off, 1);
+  report({ payload: { sessionId: "1", positionMs: 99000, durationMs: 100000 } });
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("a hung status call stays single flight and its late idle cannot finish a playing episode", async () => {
+  const f = await setup();
+  await press();
+  const delayed = later();
+  const notice = f.player.querySelector("[data-native-status]");
+  f.progress({ payload: { sessionId: "1", positionMs: 97000, durationMs: 100000 } });
+  f.readStatus = () => delayed.promise;
+  await pollStatus();
+  await pollStatus();
+  await pollStatus();
+  assert.equal(f.commands.filter(command => command === "mpv_status").length, 1);
+  assert.match(notice.textContent, /status/i);
+  assert.equal(f.player.classList.contains("hidden"), false);
+  delayed.release(eof());
+  await flush();
+  assert.ok(desktop.nativePlaybackActive());
+  f.readStatus = null;
+  await pollStatus();
+  assert.equal(notice.textContent, "");
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("repeated rejected or malformed status replies show a recoverable warning without claiming completion", async () => {
+  const f = await setup();
+  await press();
+  const notice = f.player.querySelector("[data-native-status]");
+  f.progress({ payload: { sessionId: "1", positionMs: 97000, durationMs: 100000 } });
+  f.readStatus = async () => { throw new Error("fixture"); };
+  await pollStatus();
+  assert.equal(notice.textContent, "");
+  await pollStatus();
+  assert.match(notice.textContent, /status/i);
+  f.readStatus = () => ({ state: "unknown" });
+  await pollStatus();
+  assert.match(notice.textContent, /status/i);
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="pause"]') });
+  assert.equal(f.commands.at(-1), "mpv_set_paused");
+  f.readStatus = null;
+  await pollStatus();
+  assert.equal(notice.textContent, "");
+  f.status = "failed";
+  await pollStatus();
+  assert.match(notice.textContent, /stopped unexpectedly/);
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("the shell must confirm this file before a near-end report can finish it", async () => {
+  const f = await setup();
+  await press();
+  f.progress({ payload: { sessionId: "1", positionMs: 96000, durationMs: 100000 } });
+  assert.deepEqual(f.recorded, []);
+  for (const invalid of [eof("2"), eof(1), { state: "idle", reason: "eof" }]) {
+    f.readStatus = () => invalid;
+    await pollStatus();
+    assert.ok(desktop.nativePlaybackActive(), "an unverified end cannot close this file");
+    assert.deepEqual(f.recorded, []);
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+  }
+  f.readStatus = () => eof();
+  await pollStatus();
+  assert.deepEqual(f.recorded, ["tt9:1:1"]);
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+});
+
+for (const reason of ["stopped", "not started", "unknown", undefined]) {
+  test("explicit shell idle " + reason + " cannot convert near-end progress to a completed episode", async () => {
+    const f = await setup();
+    await press();
+    f.progress({ payload: { sessionId: "1", positionMs: 99000, durationMs: 100000 } });
+    f.readStatus = () => ({ state: "idle", reason });
+    await pollStatus();
+    assert.deepEqual(f.recorded, []);
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+    assert.equal(f.player.classList.contains("hidden"), true);
+  });
+}
+
+test("a denied event API leaves status and Back operational", async () => {
+  const f = await setup();
+  Object.defineProperty(globalThis.__TAURI__, "event", { get() { throw new Error("denied"); } });
+  await press();
+  await pollStatus();
+  assert.equal(f.commands.at(-1), "mpv_status");
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="close"]') });
+  await flush();
+  assert.equal(desktop.nativePlaybackOwned(), false);
+  assert.equal(f.player.classList.contains("hidden"), true);
+});
+
+test("a corrected position replaces near-end evidence before the stop", async () => {
+  const f = await setup();
+  await press();
+  f.progress({ payload: { sessionId: "1", positionMs: 99000, durationMs: 100000 } });
+  f.progress({ payload: { sessionId: "1", positionMs: 31000, durationMs: 100000 } });
+  f.readStatus = () => eof();
+  await pollStatus();
+  assert.deepEqual(f.recorded, ["tt9:1:1"]);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("an old position is insufficient when shell progress stalls but a fresh end arrives", async t => {
+  const f = await setup();
+  await press();
+  let now = 500;
+  t.mock.method(performance, "now", () => now);
+  f.progress({ payload: { sessionId: "1", positionMs: 99000, durationMs: 100000 } });
+  now += 30000;
+  f.readStatus = () => eof();
+  await pollStatus();
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  assert.equal(f.player.classList.contains("hidden"), true);
+});
+
+test("legacy controls and time remain available without inferring completion from unbound progress", async () => {
+  const f = await setup(undefined, true);
+  await press();
+  f.progress({ payload: { positionMs: 99000, durationMs: 100000 } });
+  assert.equal(f.player.querySelector("[data-native-position]").textContent, "1:39");
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="pause"]') });
+  assert.equal(f.commands.at(-1), "mpv_set_paused");
+  f.status = "idle";
+  await pollStatus();
+  assert.deepEqual(f.recorded, []);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  assert.equal(f.player.classList.contains("hidden"), true);
+});
+
+for (const retired of ["account", "profile", "overlay", "hidden", "other file"]) {
+  test("an outstanding idle and progress cannot change a replacement " + retired, async () => {
+    const f = await setup();
+    await press();
+    const report = f.progress, delayed = later();
+    f.readStatus = () => delayed.promise;
+    await pollStatus();
+    if (retired === "account") f.account++;
+    if (retired === "profile") f.profile = { ...f.profile, nativeBinding: "changed" };
+    if (retired === "overlay") f.player.innerHTML = "<b>Replacement content</b>";
+    if (retired === "hidden") f.player.classList.add("hidden");
+    if (retired === "other file") await native.playNative(torrent, "Other file");
+    const before = f.player.innerHTML;
+    report({ payload: { sessionId: "1", positionMs: 97000, durationMs: 100000 } });
+    delayed.release(eof("1"));
+    await flush();
+    assert.deepEqual(f.recorded, []);
+    assert.equal(f.player.innerHTML, before);
+    assert.ok(desktop.nativePlaybackActive());
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+  });
+}
+
 for (const action of ["play-best", "play-stream", "play-variant"]) {
   test(action + " refuses a missing episode index without spending the link or touching playback", async () => {
     const f = await setup();
@@ -398,7 +591,7 @@ test("the native overlay rejects ambiguous files without changing current progre
   assert.equal(f.player.onclick, next);
   assert.deepEqual(f.commands, commands);
   assert.equal(f.creates.length, 1);
-  progress({ payload: { positionMs: 10000, durationMs: 100000 } });
+  progress({ payload: { sessionId: "1", positionMs: 10000, durationMs: 100000 } });
   assert.deepEqual(f.recorded, ["tt9:1:1"]);
   next({ target: f.player.querySelector('[data-native-action="next"]') });
   await flush();
@@ -423,7 +616,7 @@ for (const active of ["native", "web"]) {
     assert.equal(f.player.innerHTML, old);
     if (active === "web") f.web[0].options.onNextEpisode();
     else {
-      progress({ payload: { positionMs: 10000, durationMs: 100000 } });
+      progress({ payload: { sessionId: "1", positionMs: 10000, durationMs: 100000 } });
       assert.deepEqual(f.recorded, ["tt9:1:1"]);
       f.player.onclick({ target: f.player.querySelector('[data-native-action="next"]') });
     }
