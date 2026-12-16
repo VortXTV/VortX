@@ -142,6 +142,14 @@ object TraktAuth {
         }?.value
     }
 
+    /** A previously displayed pause cannot be used after its admitted token expires. */
+    internal fun resumePermission(expected: SessionOwnerSnapshot.Account, epoch: Long): Boolean =
+        isConfigured && runCatching {
+            tokenMutations.snapshotForOwner(expected) {
+                currentSessionEpoch() == epoch && currentStoredToken()?.token?.isExpired == false
+            }?.value == true
+        }.getOrDefault(false)
+
     internal fun captureDurableWatchlistCredential(
         expected: SessionOwnerSnapshot.Account,
         persistedOwnerEpoch: Long,
@@ -777,7 +785,7 @@ data class TraktToken(
         get() = traktTokenExpired(expiresAtSeconds, expiresIn, System.currentTimeMillis() / 1000L)
 }
 
-private fun traktTokenExpired(expiresAt: Long, lifetime: Long, now: Long): Boolean {
+internal fun traktTokenExpired(expiresAt: Long, lifetime: Long, now: Long): Boolean {
     val leeway = minOf(1800L, lifetime / 2) // 30 minutes, matching the Apple defaultLeeway.
     return expiresAt - now <= leeway
 }

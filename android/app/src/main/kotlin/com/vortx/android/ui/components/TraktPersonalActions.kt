@@ -56,6 +56,7 @@ internal class PersonalViewer(
     // Check secure storage outside the transport's first-I/O lock, including on the main thread
     // after the response crosses dispatchers. An unavailable credential cannot publish a result.
     fun admitted() = current() && TraktAuth.watchlistEpoch(account) == epoch && current()
+    fun resumeAdmitted() = current() && TraktAuth.resumePermission(account, epoch) && current()
 }
 
 @Composable

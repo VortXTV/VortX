@@ -75,12 +75,41 @@ class ResumeDecisionTest {
     @Test fun anExpiredOrIncompleteConnectionCannotSaveOrSuggestAnything() {
         val first = checkNotNull(resolve())
         assertNull(vault.resumeDecision(SessionOwnerSnapshot.Account(UUID.randomUUID().toString(), 8), record, checkNotNull(pair()), null) { true })
+        val now = System.currentTimeMillis() / 1000L
+        record.edit(tuple + ("traktExpiry" to (now + 30).toString()), mapOf("traktCreated" to (now - 900).toString()))
+        vault.commit(owner, record)
+        assertNull(resolve())
         record.edit(tuple + ("traktExpiry" to "1000000000"))
         vault.commit(owner, record)
         assertNull(resolve())
         assertNull(resolve(change = ResumeDecision.Change(first, ResumeDecision.Source.TRAKT)))
         val other = SessionOwnerSnapshot.Account(UUID.randomUUID().toString(), 8)
         assertNull(vault.resumeDecision(other, vault.load(other), checkNotNull(pair()), null) { true })
+    }
+
+    @Test fun aTokenThatExpiresDuringTheStoreReadCannotPublishOrWrite() {
+        val first = checkNotNull(resolve())
+        val ask = ResumeDecision.Change(first, ResumeDecision.Source.TRAKT)
+        val before = store.snapshotCalls
+        fun time() = if (store.snapshotCalls > before) 3000000000L else 2999999999L
+        assertNull(vault.resumeDecision(owner, record, checkNotNull(pair()), ask, ::time) { true })
+        assertNull(resolve()!!.choice)
+        val saved = checkNotNull(resolve(change = ask))
+        val reads = store.snapshotCalls
+        assertNull(vault.resumeDecision(owner, record, checkNotNull(pair()), null,
+            { if (store.snapshotCalls > reads) 3000000000L else 2999999999L }) { true })
+        assertEquals(saved.choice, resolve()?.choice)
+    }
+
+    @Test fun duplicateTraktRecordIDsAcrossTitlesCanOnlyGiveAOneTimeEstimate() {
+        val read = checkNotNull(TraktPersonal.title(com.vortx.android.model.MediaType.MOVIE, context.contentId))
+        val request = checkNotNull(read.playback(null, null, 7_200_000L))
+        val row = """{"id":841,"type":"movie","movie":{"ids":{"imdb":"tt1234567"}},"progress":20,"paused_at":"2024-01-01T00:00:00Z"}"""
+        val other = row.replace("tt1234567", "tt7654321")
+        val result = request.read(200, "[$row,$other]") as TraktPersonal.Pause
+        assertEquals(1_440_000L, result.positionMs)
+        assertNull(result.playbackId)
+        assertNull(pair(remote = result))
     }
 
     @Test fun incompleteOrCorruptEvidenceNeverPicksAWinner() {

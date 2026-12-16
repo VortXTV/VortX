@@ -126,14 +126,22 @@ internal class NativeProviderVault(private val secure: CredentialStoreAccess, pr
     }
 
     fun resumeDecision(owner: SessionOwnerSnapshot.Account, value: NativeProviderCredentials, pair: ResumeDecision,
-                       change: ResumeDecision.Change?, current: () -> Boolean): ResumeDecision.Review? {
+                       change: ResumeDecision.Change?, nowSeconds: () -> Long = { System.currentTimeMillis() / 1000L },
+                       current: () -> Boolean): ResumeDecision.Review? {
         if (value.scope != scope(owner) || !current()) return null
         val keys = NativeProviderCredentials.GROUPS.first()
-        if (keys.any { value.value(it).isNullOrBlank() } ||
-            (value.value("traktExpiry")?.toLongOrNull() ?: 0L) <= System.currentTimeMillis() / 1000L) return null
+        if (keys.any { value.value(it).isNullOrBlank() }) return null
+        val expires = value.value("traktExpiry")?.toLongOrNull() ?: return null
+        val created = value.auxiliary("traktCreated")?.toLongOrNull()?.takeIf { it < expires }
+        // Only the captured timing and volatile permission witnesses run under the storage guard.
+        fun valid(): Boolean {
+            if (!current()) return false
+            val now = nowSeconds()
+            return !traktTokenExpired(expires, expires - (created ?: now), now)
+        }
         // Event identities survive a process restart. A relink, including the same values, retires them.
         val events = keys.sorted().joinToString("|") { value.submissionNamespace(it) }
-        return pair.resolve(secure, value.scope, events, change, current)
+        return pair.resolve(secure, value.scope, events, change, ::valid)
     }
 
     fun revision(owner: SessionOwnerSnapshot.Account, value: NativeProviderCredentials): Long {
@@ -435,7 +443,7 @@ internal object NativeProviderAccess {
             runCatching {
                 access(owner) { selected, captured, value ->
                     if (captured != owner || selected.vault.revision(captured, value) != expectedRevision) null
-                    else selected.vault.resumeDecision(captured, value, pair, change, current)
+                    else selected.vault.resumeDecision(captured, value, pair, change, current = current)
                 }
             }.getOrNull()
         }

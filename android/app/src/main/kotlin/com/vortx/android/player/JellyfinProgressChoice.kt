@@ -151,6 +151,7 @@ internal class JellyfinProgressChoice(
 
     fun compare(scope: CoroutineScope, preview: JellyfinProgress, viewerCurrent: () -> Boolean,
                 authorized: () -> Boolean, decisions: ResumeDecision.Access? = null,
+                resumeAllowed: () -> Boolean = authorized,
                 read: suspend (TraktPersonal.Request, () -> Boolean) -> TraktPersonal.Result) {
         val check = pending.get() ?: return
         if (comparisonState != Comparison.OFFER || importState != Import.OFFER || this.preview() !== preview ||
@@ -159,7 +160,7 @@ internal class JellyfinProgressChoice(
         // First I/O holds the account guard. Only compare revocable witnesses inside it.
         val gate = TraktPersonal.Gate { pending.get() === check && check.current() && viewerCurrent() }
         comparisonGate = gate
-        admitted = authorized
+        admitted = resumeAllowed
         fun fetch(scope: CoroutineScope, change: ResumeDecision.Change?) {
             comparisonState = Comparison.CHECKING
             review = null
@@ -173,11 +174,11 @@ internal class JellyfinProgressChoice(
                     if (result is TraktPersonal.Pause && result.playbackId != null && decisions != null &&
                         context != null && context.owner.usesEngineHistory && !preview.watched && preview.lastPlayed != null &&
                         preview.positionMs > 0 && result.positionMs != preview.positionMs &&
-                        lease.watchServerId != null && live() && authorized()) {
+                        lease.watchServerId != null && live() && resumeAllowed()) {
                         val identity = lease.resumeIdentity(context, check.durationMs, preview, live)
                         staleServer = identity == null
                         val pair = identity?.let { ResumeDecision.match(context, it, check.durationMs, preview, result) }
-                        if (pair != null && live() && authorized()) {
+                        if (pair != null && live() && resumeAllowed()) {
                             verified = withContext(Dispatchers.IO) {
                                 decisions.resolve(pair, change) {
                                     live() && lease.watchServerId != null && lease.canCheckProgress(check.durationMs)
@@ -187,7 +188,7 @@ internal class JellyfinProgressChoice(
                     }
                     result
                 }) { result ->
-                    if (current(check) && authorized()) {
+                    if (current(check) && resumeAllowed()) {
                         review = verified
                         if (!staleServer && (change == null || verified != null)) pause = result as? TraktPersonal.Pause
                     }

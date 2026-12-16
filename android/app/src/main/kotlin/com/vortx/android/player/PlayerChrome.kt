@@ -2026,7 +2026,8 @@ private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Lo
                             detail = "Read pauses from your linked Trakt account and recheck this Jellyfin file.",
                             dismissOnPick = false, onPick = {
                                 choice.compare(scope, preview, viewer.current, viewer::admitted,
-                                    NativeProviderAccess.resumeDecisions(viewer.account, viewer.epoch, viewer.profileId)) { request, current ->
+                                    NativeProviderAccess.resumeDecisions(viewer.account, viewer.epoch, viewer.profileId),
+                                    viewer::resumeAdmitted) { request, current ->
                                     TraktAuth.personalAction(viewer.account, viewer.epoch, request, current)
                                 }
                             }))

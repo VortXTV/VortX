@@ -172,12 +172,12 @@ internal class JellyfinProgressTarget private constructor(
             !row.singleServerPart() || row.has("UserId") && row.opt("UserId") != userId ||
             row.has("SupportsDirectPlay") && row.opt("SupportsDirectPlay") != true ||
             row.has("MediaSourceCount") && row.integer("MediaSourceCount") != 1L ||
-            row.has("RunTimeTicks") && row.integer("RunTimeTicks")?.div(10000L) != item.durationMs ||
             row.opt("PlayAccess") != "Full") return null
         val source = row.getJSONArray("MediaSources").takeIf { it.length() == 1 }?.getJSONObject(0) ?: return null
         if (source.opt("Id") != item.mediaSourceId || !source.singleServerPart() ||
             source.integer("Size") != item.sizeBytes || source.integer("RunTimeTicks")?.div(10000L) != item.durationMs ||
             item.durationTicks != null && source.integer("RunTimeTicks") != item.durationTicks ||
+            row.has("RunTimeTicks") && row.integer("RunTimeTicks") != source.integer("RunTimeTicks") ||
             source.has("SupportsDirectPlay") && source.opt("SupportsDirectPlay") != true ||
             source.has("RequiresOpening") && source.opt("RequiresOpening") != false ||
             item.container != null && source.opt("Container") != item.container ||

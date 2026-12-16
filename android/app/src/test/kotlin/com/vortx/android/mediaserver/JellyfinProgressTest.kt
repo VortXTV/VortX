@@ -247,6 +247,7 @@ class JellyfinProgressTest {
         val storage = FakeCredentialStore()
         var reads = 0
         var live = true
+        var permission = true
         var playbackId = 942L
         var progress = "16.66667"
         suspend fun open(backing: FakeCredentialStore, use: suspend (JellyfinProgressChoice) -> Unit) {
@@ -258,7 +259,7 @@ class JellyfinProgressTest {
                     menu.compare(this, checkNotNull(menu.preview()), { live }, { live },
                         ResumeDecision.Access { pair, change, current ->
                             pair.resolve(backing, "account", "grant", change, current)
-                        }) { request, current ->
+                        }, { live && permission }) { request, current ->
                             reads++
                             assertTrue(current())
                             assertNull(request.body)
@@ -333,6 +334,14 @@ class JellyfinProgressTest {
             val preview = checkNotNull(menu.preview())
             val pause = checkNotNull(menu.traktPreview())
             assertTrue(seeks.isEmpty())
+            permission = false
+            val prior = reads
+            menu.chooseSaved(memory, preview, pause, 600000L)
+            menu.chooseTrakt(pause, 600000L)
+            coroutineScope { menu.resolve(this, memory, ResumeDecision.Source.JELLYFIN) }
+            assertEquals(prior, reads)
+            assertTrue(seeks.isEmpty())
+            permission = true
             repeat(2) { menu.chooseSaved(memory, preview, pause, 600000L) }
             assertEquals(listOf(1200000L), seeks)
         }
@@ -552,6 +561,7 @@ class JellyfinProgressTest {
             page { item, _, _ -> item.put("PlayAccess", "full") },
             page { item, _, _ -> item.put("MediaSourceCount", 2) },
             page { item, _, _ -> item.put("RunTimeTicks", 10000L) },
+            page { item, _, _ -> item.put("RunTimeTicks", duration * 10000L + 1) },
             page { item, _, _ -> item.put("SupportsDirectPlay", false) },
             page { item, _, _ -> item.put("UserId", other) },
             page { item, source, _ -> item.getJSONArray("MediaSources").put(source) },

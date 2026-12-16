@@ -88,7 +88,8 @@ internal object TraktPersonal {
             if (!series && (season != null || episode != null)) return null
             return Request(if (series) EPISODE_PLAYBACK else MOVIE_PLAYBACK) { status, bytes ->
                 require(status == 200)
-                val match = OHJson.array(bytes).map(::playbackRow).singleOrNull { row ->
+                val rows = OHJson.array(bytes).map(::playbackRow)
+                val match = rows.singleOrNull { row ->
                     val ids = row.obj(if (series) "show" else "movie").obj("ids")
                     val sameTitle = if (imdb != null) ids["imdb"]?.let { OHJson.utf8(it) != "null" && OHJson.text(it) == imdb } == true
                     else ids["tmdb"]?.let { OHJson.utf8(it) != "null" && OHJson.integer(it) == tmdb?.toLong() } == true
@@ -106,7 +107,8 @@ internal object TraktPersonal {
                 val pausedAt = match.text("paused_at")
                 require(pausedAt.length in 20..40)
                 // Older responses still offer a one-time seek, but cannot be recognised as the same pause later.
-                val playbackId = match["id"]?.let { runCatching { OHJson.integer(it) }.getOrNull() }?.takeIf { it > 0 }
+                fun pauseId(row: OHJson.Obj) = row["id"]?.let { runCatching { OHJson.integer(it) }.getOrNull() }
+                val playbackId = pauseId(match)?.takeIf { id -> id > 0 && rows.count { pauseId(it) == id } == 1 }
                 val instant = java.time.Instant.parse(pausedAt).also { it.toEpochMilli() }
                 Pause(position, instant, playbackId, percent.stripTrailingZeros().toPlainString())
             }
