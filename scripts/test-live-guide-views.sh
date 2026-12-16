@@ -121,8 +121,15 @@ check(grid.includes('ForEach(shown, id: \\.key)') && grid.includes('.id(channel)
 const preview = slice(grid, 'private func programmeDetails(', '\n    }');
 check(preview.includes('LiveGuidePolicy.nowAndNext') && !preview.includes('onOpen(') && !preview.includes('.request('),
       'the preview uses the loaded station schedule without opening the stream');
-check(controls.includes('Button(action: onPreview)') && controls.includes('Text("Programme details")'),
+check(controls.split('if access.accepts(channel) { onPreview() }').length === 3 && controls.includes('Text("Programme details")'),
       'programme details are reachable by menu and accessibility action');
+
+check(controls.split('if access.accepts(channel) { live.toggleFavourite(').length === 3 &&
+      controls.split('if access.accepts(channel) { toggleReminder(').length === 3,
+      'old channel menus cannot edit the current profile or an ambiguous legacy entry');
+check(!tv.includes('.onAppear { LiveTVPreferences.shared.recordOpened(') &&
+      tv.includes('Button(action: onOpen)') && tv.includes('access.accepts(item.channel)'),
+      'returning to a TV channel cannot file an old visit');
 
 const catalogue = JSON.parse(read('app/Resources/Localizable.xcstrings')).strings;
 function localised(source, label) {

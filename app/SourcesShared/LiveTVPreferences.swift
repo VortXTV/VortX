@@ -244,6 +244,7 @@ final class LiveTVPreferences: ObservableObject {
     /// Each list is saved under `<key>.<profile id>`; the account boundary forgets every profile's by these.
     static let profileKeyPrefixes = [favouritesKey, recentsKey, remindersKey].map { $0 + "." }
 
+    private(set) var binding = UUID()
     @Published private(set) var profileID: String
     @Published private(set) var favourites: [String] = []
     @Published private(set) var recents: [String] = []
@@ -333,6 +334,7 @@ final class LiveTVPreferences: ObservableObject {
     private func key(_ base: String) -> String { "\(base).\(profileID)" }
 
     private func load(now: Date) {
+        binding = UUID()
         favourites = strings(under: Self.favouritesKey)
         recents = Array(strings(under: Self.recentsKey).prefix(LiveTVLibraryPolicy.recentLimit))
         let stored = LiveReminderPolicy.decode(storage.data(forKey: key(Self.remindersKey)))

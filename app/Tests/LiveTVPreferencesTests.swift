@@ -185,6 +185,13 @@ enum LiveTVPreferencesTests {
         let storage = MemoryStorage()
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let prefs = LiveTVPreferences(storage: storage, profileID: "A", now: now)
+        let original = prefs.binding
+        prefs.bind(profileID: "B")
+        prefs.bind(profileID: "A")
+        check("a previous profile menu cannot regain authority", prefs.binding != original)
+        let owner = prefs.binding
+        prefs.reload(now: now)
+        check("an account memory purge also retires menus", prefs.binding != owner)
         prefs.toggleFavourite("tv|1")
         prefs.recordOpened("tv|1")
         prefs.recordOpened("tv|2")

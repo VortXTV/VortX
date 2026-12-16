@@ -92,6 +92,7 @@ struct iOSLiveView: View {
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
                 if let key = live.previousKey, let previous = board.byKey[key] {
+                    let handleTap = self.handleTap
                     Button { handleTap(previous) } label: {
                         Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
                     }
@@ -110,10 +111,13 @@ struct iOSLiveView: View {
     /// Open the channel's detail page (which engages the Live branch via its `type`). Unlike the
     /// poster surfaces there is no featured hero to pin to, so a tap always pushes detail. The channel
     /// joins the profile's recent channels.
-    private func handleTap(_ item: LiveStationBoard.Listing) {
-        guard let fresh = channelsByKey[item.id] else { return }
-        live.recordOpened(fresh.channel)
-        path.append(Destination(item: .from(meta: fresh.meta), stationKey: fresh.id))
+    private var handleTap: (LiveStationBoard.Listing) -> Void {
+        let access = LiveStationAccess()
+        return { item in
+            guard access.accepts(item.channel) else { return }
+            live.recordOpened(item.channel)
+            path.append(Destination(item: .from(meta: item.meta), stationKey: item.id))
+        }
     }
 
     private func watch(_ reminder: LiveReminder) {

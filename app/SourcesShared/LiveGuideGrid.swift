@@ -12,7 +12,8 @@ extension LiveGuideChannel {
     }
     static func base(of row: CoreBoardRow) -> String {
         let parts = row.id.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false)
-        guard parts.count == 3, parts[0].hasSuffix("/manifest.json"), !parts[1].isEmpty, !parts[2].isEmpty else { return "" }
+        guard parts.count == 3, !parts[0].isEmpty, parts[0] != "/manifest.json",
+              !parts[1].isEmpty, !parts[2].isEmpty else { return "" }
         return String(parts[0])
     }
 }
@@ -218,9 +219,13 @@ struct LiveGuideGrid: View {
 
     /// Opening a channel from the guide, by programme, number or the previous-channel chip, also files it in
     /// the profile's recent channels.
-    private func open(_ channel: LiveGuideChannel) {
-        live.recordOpened(channel)
-        onOpen(channel)
+    private var open: (LiveGuideChannel) -> Void {
+        let access = LiveStationAccess()
+        return { channel in
+            guard access.accepts(channel) else { return }
+            live.recordOpened(channel)
+            onOpen(channel)
+        }
     }
 
     private var previous: LiveGuideChannel? {
@@ -251,6 +256,7 @@ struct LiveGuideGrid: View {
                 .accessibilityAddTraits(favouritesOnly ? .isSelected : [])
             }
             if let previous {
+                let open = self.open
                 Button { open(previous) } label: {
                     Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
                 }

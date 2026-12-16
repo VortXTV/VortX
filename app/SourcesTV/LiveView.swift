@@ -39,10 +39,10 @@ struct LiveView: View {
                                 .padding(.horizontal, Theme.Space.screenEdge)
                             chips(board)
                             ForEach(memoryRows(board)) { row in
-                                CoreChannelRowView(row: row, focusModel: focusModel)
+                                CoreChannelRowView(row: row, focusModel: focusModel, onOpen: open)
                             }
                             ForEach(board.rows) { row in
-                                CoreChannelRowView(row: row, focusModel: focusModel)
+                                CoreChannelRowView(row: row, focusModel: focusModel, onOpen: open)
                             }
                         } else if account.isSignedIn || vortxSync.isSignedIn {
                             emptyState
@@ -83,6 +83,7 @@ struct LiveView: View {
             // A button that pushes the channel by value: the recents change as it opens, and a link built from the
             // previous channel would follow them to the other one.
             if let key = live.previousKey, let previous = board.byKey[key] {
+                let open = self.open
                 Button { open(previous) } label: {
                     Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
                 }
@@ -118,10 +119,13 @@ struct LiveView: View {
 
     /// Files the channel in the recent channels, then pushes its live page through `opened`, a value that does not
     /// change when the recents do.
-    private func open(_ item: LiveStationBoard.Listing) {
-        guard let fresh = channelsByKey[item.id] else { return }
-        live.recordOpened(fresh.channel)
-        opened = fresh.channel
+    private var open: (LiveStationBoard.Listing) -> Void {
+        let access = LiveStationAccess()
+        return { item in
+            guard access.accepts(item.channel) else { return }
+            live.recordOpened(item.channel)
+            opened = item.channel
+        }
     }
 
     /// First render shows the first channel's art, so the hero is never an empty canvas.
@@ -146,6 +150,7 @@ struct LiveView: View {
 struct CoreChannelRowView: View {
     let row: LiveStationBoard.Rail
     var focusModel: FocusedItemModel? = nil
+    let onOpen: (LiveStationBoard.Listing) -> Void
     @EnvironmentObject private var theme: ThemeManager
 
     var body: some View {
@@ -154,7 +159,7 @@ struct CoreChannelRowView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(row.items) { item in
-                        ChannelTile(meta: item.meta, channel: item.channel,
+                        ChannelTile(meta: item.meta, channel: item.channel, onOpen: { onOpen(item) },
                                     onFocus: focusModel.map { model in
                                         { model.focus(item.meta.focusedHero) }
                                     })
@@ -177,6 +182,7 @@ struct CoreChannelRowView: View {
 struct ChannelTile: View {
     let meta: CoreMeta
     let channel: LiveGuideChannel
+    let onOpen: () -> Void
     var onFocus: (() -> Void)? = nil
 
     private let side: CGFloat = kPosterWidth   // square, matching the poster column width
@@ -185,10 +191,7 @@ struct ChannelTile: View {
     private var artURL: URL? { URL(string: meta.logo ?? meta.poster ?? "") }
 
     var body: some View {
-        NavigationLink {
-            LiveChannelPage(id: meta.id, type: meta.type, stationKey: channel.key)
-                .onAppear { LiveTVPreferences.shared.recordOpened(channel) }
-        } label: { tileLabel }
+        Button(action: onOpen) { tileLabel }
             .buttonStyle(CardFocusStyle())
             .liveChannelMenu(channel)
     }

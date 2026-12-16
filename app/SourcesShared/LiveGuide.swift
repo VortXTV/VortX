@@ -148,6 +148,7 @@ enum LiveGuidePolicy {
     /// `<add-on>/meta/<type>/<id>.json` for a channel, or nil when the add-on address is not a manifest URL.
     static func metaURL(for channel: LiveGuideChannel) -> URL? {
         guard channel.addonBase.hasSuffix("/manifest.json"),
+              !channel.addonBase.contains("?"), !channel.addonBase.contains("#"),
               let type = channel.type.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])),
               let id = channel.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])) else { return nil }
         let base = String(channel.addonBase.dropLast("manifest.json".count))
