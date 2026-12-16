@@ -67,6 +67,7 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
     <button class="board-unhide" id="catalog-reset" type="button" hidden>Reset order and names</button>
     <span id="catalog-status" role="status"></span>
     <button class="board-unhide" id="featured-auto" type="button" hidden>Automatic spotlight</button>
+    <button class="board-unhide" id="home-taste" type="button" hidden>Use my history and Library for Top Picks</button>
     <button class="board-unhide" id="home-restore-picks" type="button" hidden>Restore dismissed picks</button>
     <button id="rail-unhide" class="board-unhide" data-action="show-hidden"${hidden ? "" : " hidden"}>Show ${hidden} hidden row${hidden === 1 ? "" : "s"}</button></div>`;
   host.innerHTML = `<div class="board">${tools}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? continueWatchingRail() : ""}${topPicksPlaceholder()}${rails}</div>`;

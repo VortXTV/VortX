@@ -360,7 +360,10 @@ test("opening a Home seed transfers the pending provider read to Detail without 
   assert.equal(store.toggleLibrary({id:"tt123",type:"movie",name:"Seed"}),true);
   wait("alpha");
   try {
-    const board = loadBoard(base,renderBoardShell(host,base));
+    const permitted = [make("Alpha"),B,C];
+    permitted[0].manifest.catalogs[0].extraSupported.push("genre");
+    const board = loadBoard(permitted,renderBoardShell(host,permitted));
+    if (find("#home-taste").getAttribute("aria-pressed") === "false") find("#home-taste").click();
     await tick();
     const metadata = () => requests.filter(([,path])=>path.includes("/meta/")).map(([name])=>name);
     assert.deepEqual(metadata(),["alpha"]);
@@ -379,7 +382,10 @@ test("Home metadata skips a revoked installation and stops before a late fallbac
   missingMeta="bravo";
   allow([B,C]);wait("bravo");
   try {
-    renderBoardShell(host,base);const loading=loadBoard(base);
+    const permitted = [A,make("Bravo"),C];
+    permitted[1].manifest.catalogs[0].extraSupported.push("genre");
+    renderBoardShell(host,permitted);const loading=loadBoard(permitted);
+    if (find("#home-taste").getAttribute("aria-pressed") === "false") find("#home-taste").click();
     await tick();
     const metaHosts=()=>requests.filter(([,p])=>p.includes("/meta/")).map(([id])=>id);
     const first = metaHosts();
@@ -1009,4 +1015,36 @@ test("Search will not issue a partial request to a catalogue that also requires 
   delete catalogue.extraRequired;
   catalogue.extra = [{ name: "genre", isRequired: true }];
   assert.deepEqual(searchableRefs([primary, fallback], ["movie"]).map(ref => ref.addon), [fallback]);
+});
+
+test("Detail recommendations require the installed genre catalogue, and retire with its grant", async () => {
+  const authorised = make("Alpha");
+  authorised.manifest.catalogs[0].extra = [{ name: "genre", options: ["Drama"] }];
+  customMeta = { id: "tt123", type: "movie", name: "Film", genres: ["Drama"] };
+  await openDetail(host, base, "movie", "tt123", null);
+  await tick();
+  assert.ok(!requests.some(([,path]) => path.includes("genre=")), "no undeclared catalogue fallback");
+  await openDetail(host, [authorised,B,C], "movie", "tt123", null);
+  await tick();
+  assert.deepEqual(requests.filter(([,path]) => path.includes("genre=")), [
+    ["alpha", "/secret-Alpha/catalog/movie/Alpha/genre=Drama.json"],
+  ]);
+  assert.ok(find("#rail-more"));
+  window.dispatchEvent(new Event("vortx:addons-changed"));
+  assert.equal(find("#rail-more"), null, "even a same-address replacement invalidates old recommendations");
+});
+
+test("Detail never publishes genre results held across a profile switch", async () => {
+  const genre = make("Bravo");
+  genre.manifest.catalogs[0].extraRequired = ["genre"];
+  genre.manifest.catalogs[0].extraSupported = ["genre"];
+  customMeta = { id: "tt123", type: "movie", name: "Film", genres: ["Drama"] };
+  wait("bravo");
+  try {
+    await openDetail(host, [A,genre,C], "movie", "tt123", null);
+    assert.ok(requests.some(([id,path]) => id === "bravo" && path.includes("genre=")));
+    saved.set(selected, "two");
+    await finish("bravo");
+    assert.equal(find("#rail-more"), null);
+  } finally { await finish("bravo"); }
 });

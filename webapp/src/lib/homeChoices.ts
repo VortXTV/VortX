@@ -7,6 +7,7 @@ import { canDisplaySavedPosters, sessionOwner } from "./vault";
 export interface HomeChoices {
   featured: string[];
   dismissed: string[];
+  tasteEnabled?: boolean;
 }
 
 // A manifest id alone cannot distinguish two installations of the same add-on.
@@ -51,6 +52,7 @@ export function openHomeChoices() {
       raw = localStorage.getItem(key);
       const value = raw === null ? { featured: [], dismissed: [] } : JSON.parse(raw);
       if (!validList(value.featured, 3) || !validList(value.dismissed, 100)) return false;
+      if (value.tasteEnabled !== undefined && typeof value.tasteEnabled !== "boolean") return false;
       choices = value;
       return true;
     } catch {
@@ -60,6 +62,10 @@ export function openHomeChoices() {
   if (!reload()) return null;
   return {
     key, current, reload, get choices() { return choices; },
+    allowsTaste(): boolean {
+      try { return choices.tasteEnabled === true && !!current() && localStorage.getItem(key) === raw; }
+      catch { return false; }
+    },
     save(next: HomeChoices): boolean {
       try {
         if (!current() || localStorage.getItem(key) !== raw) return false;

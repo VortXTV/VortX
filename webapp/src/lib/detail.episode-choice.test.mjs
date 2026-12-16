@@ -531,7 +531,7 @@ test("a primary episode for a different named series cannot spend the link", asy
 test("complete series, movies and background recommendations need no additional metadata step", async () => {
   const f = setup();
   await fetchTopPicks(providers, [title], new Set());
-  assert.deepEqual(f.requests, ["first/meta/series/tt9.json"]);
+  assert.deepEqual(f.requests, [], "background requests require a viewer and an installed genre source");
   f.answers.first = donor;
   await f.open();
   assert.equal(choice(), null);

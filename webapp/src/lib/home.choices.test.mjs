@@ -10,7 +10,7 @@ const item = (id, name = id) => ({ id, type: "movie", name, poster: "https://art
 const source = (id) => ({
   transportUrl: "https://test.invalid/private-" + id + "/manifest.json",
   manifest: { id: "same", name: id, resources: ["catalog", "meta"], types: ["movie"],
-    catalogs: [{ type: "movie", id: "row", name: id }] },
+    catalogs: [{ type: "movie", id: "row", name: id, extraSupported: ["genre"] }] },
 });
 const response = (data) => new Response(JSON.stringify(data));
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -36,10 +36,11 @@ async function setup(names = ["one", "two", "three", "four"]) {
   local.values.set("vortx.web.addons.v1", JSON.stringify(addons.map(addon => addon.transportUrl)));
   const requests = [];
   const replies = new Map(names.map(id => [id, { metas: [item(id)] }]));
-  globalThis.fetch = async (url) => {
+  const reads = [];
+  globalThis.fetch = async (url, options) => {
+    reads.push(options);
     requests.push(url);
-    const match = /private-([^/]+)\/catalog/.exec(url)?.[1] ?? /\/meta\/movie\/(.+)\.json/.exec(url)?.[1]
-      ?? /genre=(.+)\.json/.exec(url)?.[1];
+    const match = /genre=(.+)\.json/.exec(url)?.[1] ?? /private-([^/]+)\/catalog/.exec(url)?.[1] ?? /\/meta\/movie\/(.+)\.json/.exec(url)?.[1];
     const data = await replies.get(match);
     return data ? response(data) : new Response("", { status: 404 });
   };
@@ -53,7 +54,8 @@ async function setup(names = ["one", "two", "three", "four"]) {
   const pin = i => el("rail-" + i).closest(".rail-section").querySelector("[data-feature]");
   const advance = () => { assert.equal(timers.size, 1); [...timers.values()][0](); return hero(); };
   const picks = () => el("top-picks-body")?.querySelectorAll(".poster-name").map(node => node.textContent) ?? [];
-  return { local, board, store, el, pin, hero, advance, load, picks, replies, requests, addons, timers };
+  const enable = () => { const button = el("home-taste"); if (button?.getAttribute("aria-pressed") === "false") button.click(); };
+  return { local, board, store, el, pin, hero, advance, load, picks, replies, requests, reads, addons, timers, enable };
 }
 
 test("Automatic is first usable artwork. Three explicit choices rotate in click order, not response order", async () => {
@@ -111,7 +113,7 @@ test("explain the actual seed, stream past a slow seed, never mark a save as lik
   f.replies.set("first", slow.promise);
   f.replies.set("saved", { meta: { ...item("saved"), genres: ["Comedy"] } });
   f.replies.set("Comedy", { metas: [item("first"), item("saved"), item("good"), item("more")] });
-  await f.load();
+  await f.load(); f.enable();
   await flush();
   assert.deepEqual(f.picks(), ["good", "more"]);
   const row = f.el("top-picks-body");
@@ -126,7 +128,8 @@ test("explain the actual seed, stream past a slow seed, never mark a save as lik
   await flush();
   assert.deepEqual(f.picks(), ["fast", "more"]);
   assert.match(row.textContent, /Slow.*Continue Watching/);
-  assert.deepEqual([...f.local.values].filter(([k]) => stored.some(([old]) => k === old)), stored);
+  const unrelated = ([key]) => !key.startsWith("vortx.web.home.");
+  assert.deepEqual([...f.local.values].filter(unrelated), stored.filter(unrelated));
   await f.load(); await flush();
   assert.deepEqual(f.picks(), ["fast", "more"]);
   const requests = f.requests.length;
@@ -147,7 +150,7 @@ test("cold, mismatched and failed seeds stay silent, a successful neighbour stil
   f.replies.set("wrong", { meta: { ...item("someone"), genres: ["Wrong"] } });
   f.replies.set("valid", { meta: { ...item("valid"), genres: ["Right"] } });
   f.replies.set("Right", { metas: [item("valid"), item("only")] });
-  await f.load(); await flush();
+  await f.load(); f.enable(); await flush();
   assert.deepEqual(f.picks(), ["only"]);
   assert.match(f.el("top-picks-body").textContent, /valid.*Library/);
   assert.ok(!f.requests.some(url => url.includes("genre=Wrong")));
@@ -158,7 +161,7 @@ test("profile or account retirement clears mounted controls and fences held genr
   const pending = deferred();
   f.store.toggleLibrary(item("seed"));
   f.replies.set("seed", pending.promise);
-  await f.load();
+  await f.load(); f.enable();
   f.pin(1).click();
   const retired = f.pin(0);
   f.local.values.set(active, "other");
@@ -262,7 +265,7 @@ test("removing a seed retires the reason and blocks the pending follow-up reques
   f.replies.set("saved", late.promise);
   f.replies.set("cw", { meta: { ...item("cw"), genres: ["Comedy"] } });
   f.replies.set("Comedy", { metas: [item("suggestion")] });
-  await f.load(); await flush();
+  await f.load(); f.enable(); await flush();
   assert.deepEqual(f.picks(), ["suggestion"]);
   f.store.clearProgress("cw");
   assert.deepEqual(f.picks(), []);
@@ -377,7 +380,7 @@ test("the player's approved overlay play never falls back to the owner on a late
   assert.deepEqual(f.store.continueWatching(), []);
   f.local.values.set(active, "other");
   f.store.recordProgress(item("private"), 28, 120, admitted);
-  await f.load();
+  await f.load(); f.enable();
   assert.equal(f.store.continueWatching()[0]?.position, 28);
   assert.ok(f.requests.some(url => url.includes("/meta/movie/private")));
 });
@@ -448,7 +451,7 @@ test("finishing a seed removes its recommendation from the active board", async 
   f.store.recordProgress(item("cw"), 30, 120);
   f.replies.set("cw", { meta: { ...item("cw"), genres: ["Drama"] } });
   f.replies.set("Drama", { metas: [item("suggestion")] });
-  await f.load(); await flush();
+  await f.load(); f.enable(); await flush();
   assert.deepEqual(f.picks(), ["suggestion"]);
   f.store.recordProgress(item("cw"), 120, 120);
   assert.deepEqual(f.picks(), []);
@@ -617,4 +620,68 @@ test("an unavailable first rail stays retryable and a replaced owner cannot appe
   assert.doesNotMatch(body.textContent, /late/);
   more.click();
   assert.equal(f.requests.length, 3);
+});
+
+test("Top Picks requires opt-in, stays on the installed provider and retires in-flight work on opt-out", async () => {
+  const f = await setup(["one"]);
+  f.store.toggleLibrary(item("seed"));
+  f.replies.set("seed", { meta: { ...item("seed"), genres: ["Comedy"] } });
+  const held = deferred();
+  f.replies.set("Comedy", held.promise);
+  await f.load(); await flush();
+  assert.equal(f.requests.length, 1, "no history or Library requests by default");
+  const button = f.el("home-taste");
+  assert.equal(button.getAttribute("aria-pressed"), "false");
+  button.click(); await flush();
+  assert.equal(button.getAttribute("aria-pressed"), "true");
+  assert.equal(f.requests.at(-1), "https://test.invalid/private-one/catalog/movie/row/genre=Comedy.json");
+  for (const read of f.reads.slice(-2)) {
+    assert.equal(read.redirect, "error", "neither a title nor its genre follows an undeclared redirect");
+    assert.equal(read.credentials, "omit");
+    assert.equal(read.referrerPolicy, "no-referrer");
+  }
+  const pending = f.reads.at(-1).signal;
+  button.click();
+  assert.equal(pending.aborted, true);
+  held.resolve({ metas: [item("late")] }); await flush();
+  assert.deepEqual(f.picks(), []);
+  f.requests.length = 0;
+  await f.load(); await flush();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.el("home-taste").getAttribute("aria-pressed"), "false");
+  f.enable(); await flush();
+  assert.deepEqual(f.picks(), ["late"]);
+  f.local.values.set(active, "other");
+  await f.load(); await flush();
+  assert.equal(f.el("home-taste").getAttribute("aria-pressed"), "false");
+  assert.deepEqual(f.picks(), []);
+});
+
+test("a cross-tab revocation before its storage event forbids a late genre read", async () => {
+  const f = await setup(["one"]);
+  f.store.toggleLibrary(item("seed"));
+  const held = deferred();
+  f.replies.set("seed", held.promise);
+  await f.load(); f.enable();
+  const key = [...f.local.values.keys()].find(k => k.startsWith("vortx.web.home."));
+  assert.ok(key);
+  f.local.values.delete(key);
+  held.resolve({ meta: { ...item("seed"), genres: ["Drama"] } }); await flush();
+  assert.ok(!f.requests.some(url => url.includes("genre=")));
+  window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+  assert.equal(f.el("home-taste").getAttribute("aria-pressed"), "false");
+});
+
+test("unsupported genre, required second extras and unsupported resource type cannot trigger background reads", async () => {
+  for (const unsupported of ["genre", "extra", "type"]) {
+    const f = await setup(["one"]);
+    f.store.toggleLibrary(item("seed"));
+    const manifest = f.addons[0].manifest;
+    if (unsupported === "genre") delete manifest.catalogs[0].extraSupported;
+    if (unsupported === "extra") manifest.catalogs[0].extraRequired = ["search"];
+    if (unsupported === "type") manifest.resources[0] = { name: "catalog", types: ["series"] };
+    f.replies.set("seed", { meta: { ...item("seed"), genres: ["Action"] } });
+    await f.load(); f.enable(); await flush();
+    assert.ok(!f.requests.some(url => url.includes("/meta/") || url.includes("genre=")), unsupported);
+  }
 });

@@ -1,5 +1,5 @@
 import type { Addon, MetaItem } from "../lib/types";
-import { fetchTopPicks, type CatalogRef, type TopPick } from "../lib/addon";
+import { fetchTopPicks, recommendationKey, type CatalogRef, type TopPick } from "../lib/addon";
 import { captureMetadataScope } from "../lib/addonOrder";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { catalogKey, featuredPool, openHomeChoices, pickKey, type HomeChoices } from "../lib/homeChoices";
@@ -14,7 +14,7 @@ function sources(profile: Profile): Map<string, { item: MetaItem; origin: string
   for (const [origin, rows] of [["Continue Watching", profile.history()], ["Library", profile.saves()]] as const) {
     for (const item of rows) {
       if ((item.type === "movie" || item.type === "series") && libraryText(item.id) && libraryText(item.name)
-          && !result.has(item.id)) result.set(item.id, { item, origin });
+          && !result.has(recommendationKey(item))) result.set(recommendationKey(item), { item, origin });
     }
   }
   return result;
@@ -26,7 +26,8 @@ export function personaliseBoard(
   poster: (item: MetaItem) => string, feature: (pool: MetaItem[]) => void, retire: () => void,
 ) {
   const viewer = openHomeChoices();
-  const metadata = new AbortController();
+  let metadata = new AbortController();
+  const taste = document.getElementById("home-taste");
   const current = () => currentBoard() && viewer?.current();
   const section = document.getElementById("top-picks");
   const picks = document.getElementById("top-picks-body");
@@ -59,7 +60,11 @@ export function personaliseBoard(
     status.textContent = featured.length ? `${featured.length} of 3 selected` : "Choose up to 3 rows for this profile on this device";
     auto.hidden = false;
     auto.setAttribute("aria-pressed", String(!featured.length));
-    restore.hidden = !dismissed.length;
+    if (taste) {
+      taste.hidden = !addons.length;
+      taste.setAttribute("aria-pressed", String(viewer.choices.tasteEnabled === true));
+    }
+    restore.hidden = !viewer.choices.tasteEnabled || !dismissed.length;
     pins.forEach((pin, i) => {
       if (!pin) return;
       const index = featured.indexOf(catalogs[i]);
@@ -83,6 +88,11 @@ export function personaliseBoard(
   function paintPicks(clicked?: HTMLButtonElement): void {
     const profile = current();
     if (!profile || !section || !picks || !viewer) return;
+    if (!viewer.allowsTaste()) {
+      picks.innerHTML = "";
+      section.hidden = true;
+      return;
+    }
     const live = sources(profile);
     const focused = clicked ?? document.activeElement;
     const links = Array.from(picks.querySelectorAll<HTMLElement>("a, button"));
@@ -90,8 +100,8 @@ export function personaliseBoard(
     const same = index >= 0 && !clicked ? focused?.getAttribute("href") ?? focused?.getAttribute("data-dismiss-pick") : null;
     const cards: string[] = [];
     for (const { item, seed } of results) {
-      const source = live.get(seed.id);
-      if (!source || source.item.type !== seed.type || !libraryText(item.id) || live.has(item.id)) continue;
+      const source = live.get(recommendationKey(seed));
+      if (!source || source.item.type !== seed.type || !libraryText(item.id) || live.has(recommendationKey(item))) continue;
       const key = pickKey(item);
       if (viewer.choices.dismissed.includes(key)) continue;
       cards.push(`<div class="card-wrap home-pick">${poster(item)}
@@ -108,7 +118,29 @@ export function personaliseBoard(
     }
   }
 
+  function refreshPicks(): void {
+    metadata.abort();
+    metadata = new AbortController();
+    results = [];
+    paintPicks();
+    const profile = current();
+    if (!profile || !picks || !viewer?.allowsTaste()) return;
+    const owner = captureMetadataScope();
+    if (!owner || !owner()) return;
+    const { signal } = metadata;
+    const seeds = sources(profile);
+    void fetchTopPicks(addons, [...seeds.values()].map(row => row.item), new Set(seeds.keys()),
+      seed => {
+        const active = current();
+        return !!active && !signal.aborted && owner() && viewer.allowsTaste() &&
+          sources(active).has(recommendationKey(seed));
+      }, batch => { results = batch; paintPicks(); }, { owner, signal });
+  }
+
   if (viewer) {
+    taste?.addEventListener("click", () => {
+      if (save({ ...viewer.choices, tasteEnabled: !viewer.choices.tasteEnabled })) refreshPicks();
+    });
     auto?.addEventListener("click", () => {
       if (save({ ...viewer.choices, featured: [] })) paintFeatured();
     });
@@ -129,15 +161,7 @@ export function personaliseBoard(
       if (featured.length <= 3 && save({ ...viewer.choices, featured })) paintFeatured();
     }));
     controls();
-    const profile = current();
-    if (profile && picks) {
-      const seeds = sources(profile);
-      void fetchTopPicks(addons, [...seeds.values()].map(row => row.item), new Set(seeds.keys()),
-        seed => {
-          const active = current();
-          return !!active && sources(active).get(seed.id)?.item.type === seed.type;
-        }, batch => { results = batch; paintPicks(); }, { owner: captureMetadataScope(), signal: metadata.signal });
-    }
+    refreshPicks();
   }
 
   function omit(i: number): void {
@@ -155,10 +179,12 @@ export function personaliseBoard(
     if (!key || (!viewer && (key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1"))) {
       retire();
     } else if (viewer && key === viewer.key) {
+      const enabled = viewer.choices.tasteEnabled;
       if (!current() || !viewer.reload()) { retire(); return; }
       controls();
       paintFeatured();
-      paintPicks();
+      if (enabled !== viewer.choices.tasteEnabled) refreshPicks();
+      else paintPicks();
     } else if (key.startsWith("vortx.web.")) check();
   };
   const off = onSessionAuthority(retire);

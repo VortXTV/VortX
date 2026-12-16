@@ -43,10 +43,11 @@ function addonBaseDir(transportUrl: string): string {
 
 /** A bounded fetch + JSON parse. Throws on non-2xx or timeout so callers can fall back per add-on. */
 async function fetchJson<T>(url: string, controller = new AbortController(),
-  read: (response: Response) => Promise<T> = response => response.json()): Promise<T> {
+  read: (response: Response) => Promise<T> = response => response.json(),
+  options?: Pick<RequestInit, "redirect" | "credentials" | "referrerPolicy">): Promise<T> {
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const res = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
+    const res = await fetch(url, { ...options, signal: controller.signal, headers: { Accept: "application/json" } });
     if (!res.ok) {
       throw new Error(`Add-on request failed (${res.status}) for ${url}`);
     }
@@ -101,7 +102,7 @@ function communityTransport(raw: unknown): URL | null {
   } catch { return null; }
 }
 
-async function communityJson(url: string, maxBytes: number, signal: AbortSignal): Promise<unknown> {
+async function boundedJson(url: string, maxBytes: number, signal: AbortSignal): Promise<unknown> {
   const request = new AbortController();
   const abort = () => request.abort();
   if (signal.aborted) throw new Error("Cancelled");
@@ -123,7 +124,7 @@ async function communityJson(url: string, maxBytes: number, signal: AbortSignal)
 }
 
 export async function communityListings(signal: AbortSignal): Promise<CommunityListing[]> {
-  const data = await communityJson(COMMUNITY_COLLECTION, 2 * 1024 * 1024, signal);
+  const data = await boundedJson(COMMUNITY_COLLECTION, 2 * 1024 * 1024, signal);
   if (!Array.isArray(data)) return [];
   const seen = new Set<string>();
   const rows: CommunityListing[] = [];
@@ -146,7 +147,7 @@ export async function loadAddon(transportUrl: string, review?: CommunityReview):
   const url = normalizeAddonUrl(transportUrl);
   if (review && communityTransport(transportUrl)?.href !== url) throw new Error("Unavailable");
   const manifest = review
-    ? await communityJson(url, 512 * 1024, review.signal) as AddonManifest
+    ? await boundedJson(url, 512 * 1024, review.signal) as AddonManifest
     : await fetchJson<AddonManifest>(url);
   // Validate every known shape consumed by catalog/resource UI before installation. Public
   // manifests may omit version; supply that default only to the native shape validator, while
@@ -294,22 +295,56 @@ export async function fetchCatalog(ref: CatalogRef, skip = 0): Promise<MetaItem[
   }
 }
 
-/** "More Like This": Cinemeta's public `top` catalog filtered by the title's first genre. Keyless and
- *  account-free (works for everyone), so it is a reliable similar-titles source for the detail page.
- *  Returns [] for unsupported types or on any error (fail-soft, like ratings). */
-export async function fetchSimilar(meta: MetaItem): Promise<MetaItem[]> {
-  const genre = meta.genres?.[0];
-  if (!genre || (meta.type !== "movie" && meta.type !== "series")) return [];
-  const base = CINEMETA_URL.replace(/\/manifest\.json$/, "");
+/** Only an enabled catalogue explicitly declaring genre may receive a recommendation request. */
+function genreSource(addons: Addon[], type: string, owner: (transport: string) => boolean, genre?: string) {
+  if (type !== "movie" && type !== "series") return;
+  for (const addon of addons) {
+    if (!supportsResource(addon, "catalog", type) || !owner(addon.transportUrl)) continue;
+    for (const def of addon.manifest.catalogs ?? []) {
+      if (def.type !== type || !def.id || def.id === "." || def.id === "..") continue;
+      const extra = def.extra?.find(e => e.name === "genre");
+      if (!extra && !def.extraSupported?.includes("genre")) continue;
+      if (genre && extra?.options?.length && !extra.options.includes(genre)) continue;
+      if (def.extra?.some(e => e.isRequired && e.name !== "genre") ||
+          def.extraRequired?.some(name => name !== "genre")) continue;
+      return { addon, def };
+    }
+  }
+}
+
+export type RecommendationRead = Required<MetadataRead> & { current(): boolean };
+
+export async function fetchSimilar(meta: MetaItem, addons: Addon[], request: RecommendationRead): Promise<MetaItem[]> {
+  const genre = meta.genres?.[0]?.trim();
+  if (!genre || genre.length > 128 || request.signal.aborted || !request.current()) return [];
   try {
-    const url = `${base}/catalog/${meta.type}/top/genre=${encodeURIComponent(genre)}.json`;
-    const data = await fetchJson<CatalogResponse>(url);
-    return validMetas(data.metas)
-      .filter((m) => m.id !== meta.id)
-      .slice(0, 18);
+    const ref = genreSource(addons, meta.type, request.owner, genre);
+    if (!ref) return [];
+    const transport = ref.addon.transportUrl;
+    const url = catalogUrl(ref, { genre });
+    const current = () => !request.signal.aborted && request.current() && request.owner(transport) &&
+      ref.addon.transportUrl === transport && catalogUrl(ref, { genre }) === url &&
+      genreSource([ref.addon], meta.type, request.owner, genre)?.def === ref.def;
+    if (!current()) return [];
+    const data = await boundedJson(url, 2 * 1024 * 1024, request.signal) as CatalogResponse;
+    if (!current()) return [];
+    const seen = new Set([meta.id]);
+    const results: MetaItem[] = [];
+    for (const row of validMetas(data.metas)) {
+      const item = detailMeta(row, meta.type, row.id);
+      if (!item || !item.id.trim() || seen.has(item.id)) continue;
+      seen.add(item.id);
+      results.push(item);
+      if (results.length === 18) break;
+    }
+    return results;
   } catch {
     return [];
   }
+}
+
+export function recommendationKey(item: MetaItem): string {
+  return JSON.stringify([item.type, item.id]);
 }
 
 /** Keep the seed attached to the exact genre result that supplied a card.
@@ -320,31 +355,36 @@ export async function fetchTopPicks(
   addons: Addon[],
   seeds: MetaItem[],
   excludeIds: Set<string>,
-  current: (seed: MetaItem) => boolean = () => true,
-  publish?: (picks: TopPick[]) => void,
-  request?: MetadataRead,
+  current: (seed: MetaItem) => boolean,
+  publish: (picks: TopPick[]) => void,
+  request: Required<MetadataRead>,
 ): Promise<MetaItem[]> {
-  const top = seeds.slice(0, 3);
+  if (!request?.owner || !request.signal || request.signal.aborted) return [];
+  const available = new Set(["movie", "series"].filter(type => genreSource(addons, type, request.owner)));
+  const top = seeds.filter(seed => available.has(seed.type)).slice(0, 4);
   const lists: MetaItem[][] = top.map(() => []);
   let picks: TopPick[] = [];
   await Promise.all(top.map(async (seed, index) => {
-    const owns = () => current(seed);
+    const owns = () => !request.signal.aborted && current(seed);
     const meta = await fetchMeta(addons, seed.type, seed.id, { ...request, current: owns });
     if (!meta || !owns()) return;
-    const matches = await fetchSimilar(meta);
+    const matches = await fetchSimilar(meta, addons, { ...request, current: owns });
     if (!owns()) return;
-    lists[index] = matches.map(item => detailMeta(item, seed.type, item.id)).filter(item => item !== null);
+    lists[index] = matches;
+    const live = top.map(current);
     const seen = new Set(excludeIds);
     picks = [];
     for (let rank = 0; rank < 18; rank++) {
       for (const [slot, list] of lists.entries()) {
         const item = list[rank];
-        if (!item || !item.id || seen.has(item.id)) continue;
-        seen.add(item.id);
+        if (!item || !live[slot]) continue;
+        const key = recommendationKey(item);
+        if (seen.has(key)) continue;
+        seen.add(key);
         picks.push({ item, seed: top[slot] });
       }
     }
-    publish?.(picks);
+    publish(picks);
   }));
   return picks.slice(0, 18).map(pick => pick.item);
 }
@@ -418,7 +458,9 @@ function startMetadata(key: string, url: string, owner: MetadataRead["owner"]): 
   };
   // Retire waiters even when a transport ignores abort. Their grant decides whether to fall back.
   controller.signal.addEventListener("abort", () => finish(null), { once: true });
-  void fetchJson(url, controller, response => response.text()).then(finish, () => finish(null));
+  void fetchJson(url, controller, response => response.text(), {
+    redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
+  }).then(finish, () => finish(null));
   return flight;
 }
 

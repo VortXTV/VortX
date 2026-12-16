@@ -2,7 +2,7 @@ import type { LiveChannelLookup } from "../lib/liveGuide";
 import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
-import { fetchMeta, fetchSimilar, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
+import { fetchMeta, fetchSimilar, type RecommendationRead, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
 import { posterCard } from "./board";
 import {
   applyStreamFilters,
@@ -113,6 +113,7 @@ interface DetailState {
   presentations: WeakMap<Stream, { language: string; row: SourceRowFacts }>;
   renderedVariants?: Stream[];
   sourcesCurrent?: () => boolean;
+  similarCurrent?: () => boolean;
   // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
   // hide are listed too. All three are for this title or episode only and never saved.
   quickFilters: SourceQuickFilters;
@@ -263,7 +264,12 @@ export async function openDetail(
     void loadStreams(type, id);
   }
   void loadRatings(meta); // IMDb/RT/TMDB, only when an MDBList key is set; repaints when it lands
-  void loadSimilar(meta); // "More Like This" rail; keyless, repaints when it lands
+  if (!kids && grant) {
+    state.similarCurrent = metadataCurrent;
+    void loadSimilar(meta, installed, {
+      current: metadataCurrent, owner: grant, signal: openedState.metadata.signal,
+    });
+  }
   void loadTrailer(meta); // full trailer via trailer.vortx.tv; repaints when it resolves (fail-soft)
   render();
 }
@@ -406,11 +412,11 @@ async function loadTrailer(meta: MetaItem): Promise<void> {
   render();
 }
 
-/** Fetch keyless "More Like This" titles (Cinemeta genre catalog). Fail-soft; repaints on arrival. */
-async function loadSimilar(meta: MetaItem): Promise<void> {
+async function loadSimilar(meta: MetaItem, providers: Addon[], request: RecommendationRead): Promise<void> {
   const owner = state;
-  const similar = await fetchSimilar(meta);
-  if (!state || state !== owner || state.meta?.id !== meta.id) return;
+  const similar = await fetchSimilar(meta, providers, request);
+  if (!state || state !== owner || state.meta?.id !== meta.id || state.meta.type !== meta.type ||
+      request.signal.aborted || !request.current()) return;
   if (!similar.length) return;
   state.similar = similar;
   render();
@@ -614,6 +620,12 @@ export function closeDetail(): void {
 /** A profile or add-on change can leave this overlay mounted while its replacement loads. */
 function sourcesCurrent(owner: DetailState): boolean {
   if (state !== owner) return false;
+  if (owner.similarCurrent && !owner.similarCurrent()) {
+    owner.similarCurrent = undefined;
+    owner.similar = [];
+    owner.metadata.abort();
+    hostEl?.querySelector("#rail-more")?.closest(".rail-section")?.remove();
+  }
   if (owner.sourcesCurrent?.()) return true;
   dismissBadges?.();
   dismissBadges = null;
@@ -1020,7 +1032,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
 
 /** The "More Like This" rail: keyless genre-similar posters, reusing the board's poster card + rail. */
 function moreLikeThis(): string {
-  if (!state || !state.similar.length) return "";
+  if (!state?.similar.length || !state.similarCurrent?.()) return "";
   const cards = state.similar.map((m) => posterCard(m)).join("");
   return `
     <section class="rail-section detail-rail" aria-labelledby="rail-more">
