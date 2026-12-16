@@ -443,6 +443,54 @@ struct WatchPartyPhoneTests {
         }
     }
 
+    private static func resumedRead() throws {
+        for state in ["queued", "onWire", "unavailable", "stale", "refresh", "pick", "gap", "repeat", "tampered"] {
+            let f = Fixture(television: true)
+            f.mount()
+            f.linked()
+            f.hold = true
+            var menu = ""
+            if state == "unavailable" {
+                f.snapshot = nil
+                f.command("tvStatus", 1)
+                f.mount()
+            } else {
+                menu = try f.read(1)["menu"] as! String
+            }
+            if state == "stale" {
+                f.model.forgetTV()
+                let stale = f.frames.last!
+                check(!f.model.maySend(stale))
+                f.model.sendFailed(stale)
+            }
+            let old = f.frames.last!
+            if state == "onWire" { check(f.model.maySend(old)) }
+
+            // On resume the relay drops an outstanding read but retains its sequence number.
+            f.now += 750
+            let verb = state == "refresh" ? "tvStatus" : state == "pick" ? "pick:\(menu):a01" : "play"
+            f.command(verb, state == "gap" ? 3 : state == "repeat" ? 1 : 2, alter: state == "tampered")
+            if ["gap", "repeat", "tampered"].contains(state) {
+                check(f.view == nil && f.commands.isEmpty && f.kind == "chat.phone.cancel")
+                continue
+            }
+            check(f.view?.state == .linked && f.kind == "chat.phone.result" && f.outbound["seq"] as? Int == 2)
+            guard f.view?.state == .linked else { continue }
+            check(f.commands == (verb == "play" ? [.play] : []) && f.selections.isEmpty)
+            check(f.outbound["ok"] as? Bool == (state != "pick"))
+            let current = f.frames.last!
+            check(!f.model.maySend(old))
+            f.model.sendFailed(old)
+            f.model.sent(old)
+            check(f.view?.state == .linked && f.model.maySend(current) && !f.model.maySend(current))
+            f.model.sent(current)
+            f.hold = false
+            f.now += 750
+            f.command("pause", 3)
+            check(f.commands.last == .pause && f.view?.state == .linked)
+        }
+    }
+
     static func main() throws {
         try consent()
         lifecycle()
@@ -450,6 +498,7 @@ struct WatchPartyPhoneTests {
         writeOrder()
         controls()
         try tvTracks()
+        try resumedRead()
         let unavailable = Fixture()
         unavailable.linked()
         unavailable.command("tvStatus", 1)

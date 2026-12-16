@@ -156,7 +156,7 @@ final class WatchPartyPhone {
     private var sequence: Int64 = 0
     private var lastCommand: Double?
     private var advertisement: UUID?
-    private var writing: UUID?
+    private var writing: (id: UUID, read: Bool)?
     private var dispatched = false
 
     init?(roomID: String, roomGeneration: String, roomKey: Data, now: @escaping () -> Double,
@@ -256,13 +256,13 @@ final class WatchPartyPhone {
         show(view)
     }
 
-    private func emit(_ fields: [String: Any], cancellation: Bool = false, status: Bool = false,
+    private func emit(_ fields: [String: Any], cancellation: Bool = false, read: Bool = false,
                       advertise: Bool = false) {
         guard let bytes = try? JSONSerialization.data(withJSONObject: fields) else { return }
-        let frame = Outbound(data: bytes, cancellation: cancellation, status: status)
+        let frame = Outbound(data: bytes, cancellation: cancellation, status: read && fields["box"] != nil)
         // The browser can send Play as soon as approval arrives, before this optional notice is sent.
         if advertise { advertisement = frame.id }
-        else if !cancellation { writing = frame.id; dispatched = false }
+        else if !cancellation { writing = (frame.id, read); dispatched = false }
         send(frame)
     }
 
@@ -274,7 +274,7 @@ final class WatchPartyPhone {
             advertisement = nil
             return view?.state == .linked && view?.remote == true && valid()
         }
-        guard frame.id == writing, !dispatched, valid() else { return false }
+        guard frame.id == writing?.id, !dispatched, valid() else { return false }
         if frame.status {
             guard let menu, let fresh = tv?(), valid(), menu.current(fresh, now: lastTime) else { return false }
         }
@@ -283,17 +283,17 @@ final class WatchPartyPhone {
     }
 
     func sent(_ frame: Outbound) {
-        if writing == frame.id { writing = nil }
+        if writing?.id == frame.id { writing = nil }
     }
 
     func sendFailed(_ frame: Outbound) {
-        guard writing == frame.id else { return }
+        guard writing?.id == frame.id else { return }
         // A queued status can go stale behind a chat write. Refuse that read only.
         // Once a frame reached the socket, its delivery is uncertain and we must revoke.
         guard frame.status, !dispatched, valid(), view?.state == .linked, view?.remote == true,
               let pair, let member else { cancel(); return }
         forgetTV()
-        emit(["kind": "chat.phone.result", "pair": pair, "phone": member, "seq": sequence, "ok": false])
+        emit(["kind": "chat.phone.result", "pair": pair, "phone": member, "seq": sequence, "ok": false], read: true)
     }
 
     func receive(_ data: Data) {
@@ -339,9 +339,16 @@ final class WatchPartyPhone {
         case "chat.phone.control":
             guard view?.state == .linked, view?.remote == true, owner?.host == true,
                   let member, fields.count == 5, fields["phone"] as? String == member,
-                  writing == nil, let next = Self.integer(fields["seq"]), sequence < 9_007_199_254_740_991,
+                  writing == nil || writing?.read == true,
+                  let next = Self.integer(fields["seq"]), sequence < 9_007_199_254_740_991,
                   next == sequence + 1, let box = fields["box"] as? String,
                   let command = open(box, phone: member, sequence: next), valid() else { cancel(); return }
+            // A resumed phone can retire a pending status read while its reply is queued.
+            // Drop an unsent menu and ignore late callbacks. Playback writes must still finish.
+            if writing != nil {
+                if !dispatched { forgetTV() }
+                writing = nil
+            }
             sequence = next
             let timely = lastCommand.map { lastTime - $0 >= 750 } ?? true
             lastCommand = lastTime
@@ -361,7 +368,7 @@ final class WatchPartyPhone {
                 } else { result["ok"] = false }
             } else { cancel(); return }
             guard self.pair == pair, valid() else { return }
-            emit(result, status: result["box"] != nil)
+            emit(result, read: command == "tvStatus")
         case "chat.phone.off":
             if fields.count == 2 { clear(revoke: false) }
         default: return
