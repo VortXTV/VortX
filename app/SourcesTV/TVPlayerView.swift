@@ -639,7 +639,7 @@ struct TVPlayerView: View {
     /// Session audio-language filter for the IN-PLAYER source panel (iOS parity, #204); nil = Auto, which
     /// falls back to the persisted profile preference.
     @State private var sessionAudioLanguages: [String]? = nil
-    @State private var audioDelay: Double = 0          // manual audio sync, seconds
+    @State private var audioDelayRevision: UInt64 = 0
     @State private var subtitleLookRevision = 0
     @AppStorage(SubtitleStyle.Key.font) private var subFont = SubtitleStyle.defaultFont
     @AppStorage(SubtitleStyle.Key.size) private var subSize = SubtitleStyle.defaultSize
@@ -4361,11 +4361,17 @@ struct TVPlayerView: View {
             if isAVPlayerActive {
                 return [OptionRow(label: String(localized: "Audio sync isn't available on AVPlayer"), isHeader: true)] + audioPresetRows
             }
-            let now = String(format: "%+.1fs", audioDelay)
-            var rows = [OptionRow(label: String(localized: "Sync"), isHeader: true),
-                        OptionRow(label: String(localized: "Earlier  −0.1s"), detail: now) { adjustAudioDelay(-0.1) },
-                        OptionRow(label: String(localized: "Later  +0.1s"), detail: now) { adjustAudioDelay(0.1) }]
-            if audioDelay != 0 { rows.append(OptionRow(label: String(localized: "Reset")) { adjustAudioDelay(-audioDelay) }) }
+            var rows: [OptionRow] = []
+            if let edit = PlayerAudioDelayControl(player: coordinator.player, viewer: playbackMutationTarget,
+                                                  revision: audioDelayRevision) {
+                let now = String(format: "%+.1fs", edit.seconds)
+                rows.append(OptionRow(label: String(localized: "Sync"), isHeader: true))
+                rows.append(OptionRow(label: String(localized: "Earlier  −0.1s"), detail: now) { adjustAudioDelay(edit, .earlier) })
+                rows.append(OptionRow(label: String(localized: "Later  +0.1s"), detail: now) { adjustAudioDelay(edit, .later) })
+                if edit.seconds != 0 {
+                    rows.append(OptionRow(label: String(localized: "Reset")) { adjustAudioDelay(edit, .reset) })
+                }
+            }
             // Output mode, mirrored from Settings so it is reachable mid-playback (iOS parity: the iOS
             // player ships the same section). Applies live; mpv re-opens the audio output on the change.
             if coordinator.player is MPVMetalViewController {
@@ -6280,9 +6286,11 @@ struct TVPlayerView: View {
         VXProbe.log("subs", "subtitle timing step=\(String(format: "%+.1f", delta))s")
     }
 
-    private func adjustAudioDelay(_ delta: Double) {
-        audioDelay = ((audioDelay + delta) * 10).rounded() / 10
-        coordinator.player?.setAudioDelay(audioDelay)
+    private func adjustAudioDelay(_ edit: PlayerAudioDelayControl, _ step: PlayerAudioDelayControl.Step) {
+        guard !leftPlayback, acceptsPlayerCommand(withPanel: true),
+              edit.issue(step, player: coordinator.player, viewer: playbackMutationTarget,
+                         core: core, revision: audioDelayRevision) else { return }
+        audioDelayRevision &+= 1
     }
     /// Apply the persisted "Default volume" (D5) to the live engine at playback start. The launch mount begins
     /// at the engine's default (100%), so this restores the user's chosen level; re-armed on source switch /

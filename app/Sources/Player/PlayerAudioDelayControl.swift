@@ -1,0 +1,51 @@
+import Foundation
+
+/// A sync row belongs to the sound the viewer heard when the row was drawn.
+@MainActor
+struct PlayerAudioDelayControl {
+    enum Step { case earlier, later, reset }
+
+    private weak var original: (any PlayerEngine)?
+    private let viewer: PlaybackMutationTarget
+    private let load: PlayerLoadToken
+    private let revision: UInt64
+    private let reading: (entry: Int64, track: Int, seconds: Double)
+    var seconds: Double { reading.seconds }
+
+    init?(player: (any PlayerEngine)?, viewer: PlaybackMutationTarget, revision: UInt64) {
+        guard let player, let load = player.activeLoadToken, let reading = Self.read(player, load),
+              reading.seconds.isFinite else { return nil }
+        self.original = player
+        self.viewer = viewer
+        self.load = load
+        self.revision = revision
+        self.reading = reading
+    }
+
+    /// True means the command was issued. The next menu reads the engine again.
+    func issue(_ step: Step, player: (any PlayerEngine)?, viewer: PlaybackMutationTarget,
+               core: CoreBridge, revision: UInt64) -> Bool {
+        guard let player, original === player, self.revision == revision,
+              self.viewer == viewer, viewer.stillOwnsCurrentContext(core: core),
+              player.activeLoadToken == load, let current = Self.read(player, load),
+              current == reading else { return false }
+        let next: Double
+        switch step {
+        case .earlier: next = ((seconds - 0.1) * 10).rounded() / 10
+        case .later: next = ((seconds + 0.1) * 10).rounded() / 10
+        case .reset: next = 0
+        }
+        guard next.isFinite, next != seconds else { return false }
+        player.setAudioDelay(next)
+        return true
+    }
+
+    private static func read(_ player: any PlayerEngine, _ load: PlayerLoadToken)
+        -> (entry: Int64, track: Int, seconds: Double)? {
+        if let native = player as? MPVMetalViewController { return native.audioDelayReading(for: load) }
+        #if VORTX_AETHER_ENGINE
+        if let bridge = player as? AetherEngineController { return bridge.audioDelayReading(for: load) }
+        #endif
+        return nil
+    }
+}

@@ -2936,7 +2936,7 @@ struct PlayerScreen: View {
     }
 
     // Subtitle / audio sync + style (parity with tvOS), persisted per-profile like the tvOS player.
-    @State private var audioDelay = 0.0
+    @State private var audioDelayRevision: UInt64 = 0
     @State private var subtitleLookRevision = 0
     @AppStorage(SubtitleStyle.Key.font) private var subFont = SubtitleStyle.defaultFont
     @AppStorage(SubtitleStyle.Key.size) private var subSize = SubtitleStyle.defaultSize
@@ -14927,11 +14927,17 @@ struct PlayerScreen: View {
             if isAVPlayerActive {
                 return [Row(label: String(localized: "Audio sync isn't available on AVPlayer"), isHeader: true)] + audioPresetRows
             }
-            let now = String(format: "%+.1fs", audioDelay)
-            var rs = [Row(label: String(localized: "Sync"), isHeader: true),
-                      Row(label: String(localized: "Earlier  −0.1s"), detail: now) { adjustAudioDelay(-0.1) },
-                      Row(label: String(localized: "Later  +0.1s"), detail: now) { adjustAudioDelay(0.1) }]
-            if audioDelay != 0 { rs.append(Row(label: String(localized: "Reset sync")) { adjustAudioDelay(-audioDelay) }) }
+            var rs: [Row] = []
+            if let edit = PlayerAudioDelayControl(player: coordinator.player, viewer: playbackMutationTarget,
+                                                  revision: audioDelayRevision) {
+                let now = String(format: "%+.1fs", edit.seconds)
+                rs.append(Row(label: String(localized: "Sync"), isHeader: true))
+                rs.append(Row(label: String(localized: "Earlier  −0.1s"), detail: now) { adjustAudioDelay(edit, .earlier) })
+                rs.append(Row(label: String(localized: "Later  +0.1s"), detail: now) { adjustAudioDelay(edit, .later) })
+                if edit.seconds != 0 {
+                    rs.append(Row(label: String(localized: "Reset sync")) { adjustAudioDelay(edit, .reset) })
+                }
+            }
             // Output mode, mirrored from Settings so it's reachable mid-playback (the "no passthrough
             // in the player" report). Applies live; mpv re-opens the audio output on the change.
             if coordinator.player is MPVMetalViewController {
@@ -15450,9 +15456,11 @@ struct PlayerScreen: View {
         subtitleTiming.nudge(delta)
         VXProbe.log("subs", "subtitle timing step=\(String(format: "%+.1f", delta))s")
     }
-    private func adjustAudioDelay(_ delta: Double) {
-        audioDelay = ((audioDelay + delta) * 10).rounded() / 10
-        coordinator.player?.setAudioDelay(audioDelay)
+    private func adjustAudioDelay(_ edit: PlayerAudioDelayControl, _ step: PlayerAudioDelayControl.Step) {
+        guard !playbackExited, !castOwnsPlayback, acceptsPlayerCommand(withPanel: true),
+              edit.issue(step, player: coordinator.player, viewer: playbackMutationTarget,
+                         core: core, revision: audioDelayRevision) else { return }
+        audioDelayRevision &+= 1
     }
     // In-player style tweaks also stick to the active profile (Settings does the same). The profile
     // capture is DEBOUNCED: pressing Bigger five times fast must not encode + persist the whole roster

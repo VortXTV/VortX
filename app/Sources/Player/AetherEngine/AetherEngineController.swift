@@ -690,7 +690,21 @@ final class AetherEngineController: NSObject, PlayerEngine {
         subtitleDelay = seconds
         player?.setSubtitleDelay(seconds)
     }
-    func setAudioDelay(_ seconds: Double) { player?.setAudioDelay(seconds) }
+    /// The bridge exposes a setter only. Keep the last request local to this logical load.
+    private var issuedAudioDelay: (load: PlayerLoadToken, seconds: Double)?
+
+    func audioDelayReading(for load: PlayerLoadToken) -> (entry: Int64, track: Int, seconds: Double)? {
+        guard activeLoadToken == load, hasFirstFrame, !awaitingSeekCompletion, nativeMediaAdmission?() != false,
+              let track = player?.activeAudioTrackID?.intValue, track >= 0 else { return nil }
+        // The revision changes on every physical load, including a retry with the same token.
+        return (Int64(seekRevision), track, issuedAudioDelay.flatMap { $0.load == load ? $0.seconds : nil } ?? 0)
+    }
+
+    func setAudioDelay(_ seconds: Double) {
+        guard let player, let activeLoadToken, seconds.isFinite else { return }
+        player.setAudioDelay(seconds)
+        issuedAudioDelay = (activeLoadToken, seconds)
+    }
     func applySubtitleStyle() { subtitleOverlay.applyStyle() }
     func currentSubDelaySeconds() -> Double { subtitleDelay }
 

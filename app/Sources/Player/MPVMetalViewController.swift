@@ -6543,6 +6543,14 @@ final class MPVMetalViewController: PlatformViewController {
         return tracks.filter { $0.type != "sub" || !preparedSubtitleTrackIDs.contains($0.id) }
     }
 
+    func audioDelayReading(for load: PlayerLoadToken) -> (entry: Int64, track: Int, seconds: Double)? {
+        let origin = loadProvenance
+        guard origin.callbackToken(requiresLoadedFile: true) == load, let entry = origin.activeEntryID,
+              let track = diagnosticInt(MPVProperty.aid), track > 0, let seconds = diagnosticDouble("audio-delay"),
+              callbackLoadToken(requiresLoadedFile: true) == load, loadProvenance.activeEntryID == entry else { return nil }
+        return (entry, track, seconds)
+    }
+
     /// Manual audio sync, in seconds. Maps to mpv `audio-delay`.
     func setAudioDelay(_ seconds: Double) { setString("audio-delay", String(format: "%.2f", seconds)) }
 

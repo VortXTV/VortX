@@ -104,7 +104,8 @@ enum SubtitleFileFetcher {
     func setRate(_ rate: Double) { rates.append(rate) }
     var sizeModes: [String] = []
     func setVideoSize(_ mode: String) { sizeModes.append(mode) }
-    func setAudioDelay(_ seconds: Double) {}
+    var requestedAudioDelays = [Double]()
+    func setAudioDelay(_ seconds: Double) { requestedAudioDelays.append(seconds) }
     var volume = 1.0
     var currentTime = 0.0
     var duration = 600.0
@@ -560,6 +561,35 @@ enum SubtitleFileFetcher {
             check(controller.playbackMetadataFacts().pills.isEmpty, "retired metadata cannot describe a successor surface")
             check(controller.chapters().isEmpty && controller.mediaSummary().width == 0 && !controller.hdrAvailable,
                   "retired chapters, summary and HDR capabilities fail closed")
+        }
+        do {
+            let (controller, fake) = fresh()
+            let load = controller.activeLoadToken!
+            fake.activeAudioTrackID = 0
+            check(controller.audioDelayReading(for: load) == nil, "audio sync waits for a presented frame")
+            fake.onFirstFrame?()
+            let first = controller.audioDelayReading(for: load)
+            check(first?.track == 0 && first?.seconds == 0, "the first audio track can use a zero-based index")
+            controller.setAudioDelay(0.4)
+            controller.setAudioDelay(.nan)
+            check(fake.requestedAudioDelays == [0.4] && controller.audioDelayReading(for: load)?.seconds == 0.4,
+                  "the menu uses the last finite request for this load")
+            fake.activeAudioTrackID = nil
+            check(controller.audioDelayReading(for: load) == nil, "no selected audio has no sync controls")
+            fake.activeAudioTrackID = 1
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: load)
+            fake.onFirstFrame?()
+            let retry = controller.audioDelayReading(for: load)
+            check(retry?.entry != first?.entry && retry?.seconds == 0.4 && retry?.track == 1,
+                  "a retry keeps the request and retires the old control")
+            let next = controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            fake.onFirstFrame?()
+            check(controller.audioDelayReading(for: load) == nil && controller.audioDelayReading(for: next)?.seconds == 0,
+                  "another load does not display the previous request")
+            controller.invalidateLoadToken()
+            controller.setAudioDelay(0.9)
+            check(controller.audioDelayReading(for: next) == nil && fake.requestedAudioDelays == [0.4],
+                  "a retired player cannot accept delay changes")
         }
         do {
             let (controller, fake) = fresh()
