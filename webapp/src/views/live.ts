@@ -1,7 +1,7 @@
 import { addonOrder } from "../lib/addonOrder";
 import "../styles/live.css";
 import type { Addon, MetaItem } from "../lib/types";
-import { catalogRefs, fetchCatalog } from "../lib/addon";
+import { catalogRefs, catalogPages } from "../lib/addon";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { activeProfileId, onProfilesChange } from "../lib/profiles";
@@ -37,7 +37,14 @@ const schedules = new WeakMap<LiveGuideChannel, Schedule>();
 const pending = new WeakSet<LiveGuideChannel>();
 const visibleRows = new Set<LiveGuideChannel>();
 let rowObserver: IntersectionObserver | undefined;
-let guideCurrent: { bound: boolean; current(): boolean } | undefined;
+interface LivePage {
+  bound: boolean;
+  current(): boolean;
+  sources: { addonBase: string; cursor: ReturnType<typeof catalogPages> }[];
+  reading: boolean;
+}
+let guideCurrent: LivePage | undefined;
+let visit = 0;
 function guideVisible(): boolean {
   return parseRoute().name === "live" && !!guideCurrent?.current();
 }
@@ -75,6 +82,7 @@ function deviceStorage(): LiveStorage {
 // Sign-out, another account adopting the browser, or a deleted profile: the memory this page read is gone, so it
 // reads it again (and repaints when open) rather than show or save the old lists.
 onLiveMemoryPurged(() => {
+  visit += 1;
   guideCurrent = undefined;
   forgetRows();
   visitOnly?.clear();
@@ -84,6 +92,8 @@ onLiveMemoryPurged(() => {
 /** Render the Live shell: a heading and either the channels (filled by loadLive) or, with no live add-on, an empty state. */
 export function renderLive(host: HTMLElement, addons: Addon[]): void {
   teardown?.();
+  visit += 1;
+  channels = [];
   guideCurrent = undefined;
   forgetRows();
   bannerShown = "";
@@ -108,6 +118,7 @@ export function renderLive(host: HTMLElement, addons: Addon[]): void {
       <div id="live-banner" role="status" aria-live="polite"></div>
       <div class="live-bar" id="live-bar"></div>
       <div id="live-body"><div class="grid" role="list">${skeleton()}</div></div>
+      <div class="live-bar" id="live-more-wrap"></div>
       <div id="live-number" class="live-number" role="status" aria-live="assertive" hidden></div>
     </div>`;
 }
@@ -118,19 +129,27 @@ export async function loadLive(addons: Addon[]): Promise<void> {
   const refs = liveRefs(order.addons);
   const root = document.getElementById("live-root");
   if (!refs.length || !root) return;
-  const pages = await Promise.all(refs.map(ref => fetchCatalog(ref, 0, () => root.isConnected && order.current())));
-  if (!root.isConnected || !order.current()) return;
-  channels = channelsFrom(refs.map((ref, i) => ({ addonBase: ref.addon.transportUrl, items: pages[i] })));
+  const issued = ++visit;
+  const current = () => visit === issued && root.isConnected && order.current();
+  const sources = refs.map(({ addon, def }) => ({
+    addonBase: addon.transportUrl, cursor: catalogPages({ addon: { ...addon }, def: { ...def } }),
+  }));
+  const pages = await Promise.all(sources.map(source => source.cursor.read(current)));
+  if (!current()) return;
+  teardown?.();
+  channels = channelsFrom(sources.map(({ addonBase }, i) => ({ addonBase, items: pages[i] ?? [] })));
   memory().bind(activeProfileId());
-  guideCurrent = { bound: order.bound, current: () => root.isConnected && order.current() };
+  guideCurrent = { bound: order.bound, current, sources, reading: false };
   wire(root);
   paint();
+  paintMore(guideCurrent);
 }
 
 /** The current Live page stays underneath its Detail overlay. Only that page may offer neighbours. */
 export function liveChannelLookup(type: string, id: string): LiveChannelLookup | undefined {
   const admitted = guideCurrent;
   if (!isLiveType(type) || !admitted || !admitted.bound || !admitted.current()) return;
+  const lineup = channels;
   const visible = channels.filter(c => typeof c.type === "string" && isLiveType(c.type) && typeof c.id === "string" && c.id.trim() &&
     (view !== "guide" || !favouritesOnly || memory().isFavourite(favouriteKey(c))));
   const route = parseRoute();
@@ -143,7 +162,7 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
   const current = () => {
     const route = parseRoute();
     if (route.name !== "detail" || route.type !== type || route.id !== id || route.station !== selectedKey ||
-        guideCurrent !== admitted || !admitted.current()) retired = true;
+        guideCurrent !== admitted || channels !== lineup || !admitted.current()) retired = true;
     return !retired;
   };
   if (!current()) return;
@@ -238,6 +257,70 @@ function paintBar(): void {
     ${tab("channels", "Channels")}${tab("guide", "TV guide")}
     ${previous ? `<a class="chip" href="${escapeHtml(detailHref(previous))}" data-action="live-open" data-key="${escapeHtml(keyOf(previous))}"
         aria-label="Previous channel, ${escapeHtml(previous.name)}">${icon("back")}Previous: ${escapeHtml(previous.name)}</a>` : ""}`;
+}
+
+/** Each control advances only its own catalogue. Never put a configured address in the DOM. */
+function paintMore(page: LivePage): void {
+  const wrap = document.getElementById("live-more-wrap");
+  if (!wrap) return;
+  wrap.innerHTML = page.sources.map(({ cursor }, index) => {
+    if (cursor.done) return "";
+    const label = cursor.failed ? "Retry channels" : "Load more channels";
+    const source = page.sources.length > 1 ? " · Source " + (index + 1) : "";
+    return '<button type="button" class="chip" data-action="live-more" data-provider="' +
+      index + '">' + label + source + '</button>';
+  }).join("");
+  wrap.hidden = !wrap.querySelector("button");
+}
+
+async function moreChannels(action: HTMLElement): Promise<void> {
+  const page = guideCurrent, wrap = document.getElementById("live-more-wrap");
+  if (!page || page.reading || !wrap?.contains(action) || !guideVisible()) return;
+  const source = page.sources[Number(action.dataset.provider)];
+  if (!source || source.cursor.done) return;
+  const current = () => guideCurrent === page && wrap.isConnected && guideVisible();
+  page.reading = true;
+  wrap.setAttribute("aria-busy", "true");
+  const original = action.textContent;
+  action.textContent = "Loading channels…";
+  const controls = wrap.querySelectorAll("button");
+  controls.forEach(control => control.setAttribute("aria-disabled", "true"));
+  try {
+    const items = await source.cursor.read(current);
+    if (!items || !current()) return;
+    const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const count = channels.length;
+    if (items.length) {
+      // Append in selection order so channel numbers stay put. Recompute legacy aliases
+      // across providers and keep each existing station's own schedule and pending read.
+      const next = channelsFrom([...channels.map(channel => ({ addonBase: channel.addonBase, items: [channel] })),
+        { addonBase: source.addonBase, items }]);
+      if (next.length > count) {
+        channels = next.map((station, index) => {
+          const existing = channels[index];
+          if (!existing || existing.stationKey !== station.stationKey) return station;
+          existing.legacyKey = station.legacyKey;
+          return existing;
+        });
+        clearNumber();
+        paint();
+      }
+    }
+    paintMore(page);
+    if (!focused || focused.isConnected) return;
+    const body = document.getElementById("live-body");
+    const first = channels[count];
+    const added = first && focused === action
+      ? body?.querySelector<HTMLElement>('[data-action="live-open"][data-key="' + first.stationKey + '"]') : null;
+    const same = [...document.querySelectorAll<HTMLElement>("#live-root [data-action]")].find(control =>
+      ["action", "provider", "key", "start", "view", "step"].every(key => control.dataset[key] === focused.dataset[key]));
+    (added ?? same ?? wrap.querySelector("button") ?? body?.querySelector<HTMLElement>('[data-action="live-open"]'))?.focus();
+  } finally {
+    page.reading = false;
+    wrap.removeAttribute("aria-busy");
+    if (action.isConnected) action.textContent = original;
+    controls.forEach(control => control.removeAttribute("aria-disabled"));
+  }
 }
 
 // ---- Channels: Favourites, Recent channels, then every channel ------------------------------------------------------
@@ -596,6 +679,9 @@ function handleClick(event: MouseEvent): void {
   if (!node) return;
   const live = memory();
   switch (node.dataset.action) {
+    case "live-more":
+      void moreChannels(node);
+      return;
     case "live-open": {
       // The link itself navigates. Filing the channel in the recents repaints the page, and a link taken out of
       // the page mid-click does not navigate, so the recents wait for the next tick.

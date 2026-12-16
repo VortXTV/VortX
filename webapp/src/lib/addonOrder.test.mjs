@@ -1858,3 +1858,144 @@ test("Live guide only polls intersecting rows and preserves keyboard focus throu
   assert.equal(document.activeElement === find(".live-track").querySelector("a"), true);
   assert.doesNotMatch(host.innerHTML, /secret-Charlie/);
 });
+
+async function livePaging(t, providers, reply) {
+  const api = await import("../views/live.ts");
+  const initial = { fetch: globalThis.fetch, hash: location.hash, timer: window.setTimeout };
+  const reads = [];
+  window.setTimeout = () => 1;
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    if (pathname.includes("/catalog/")) reads.push([hostname, pathname]);
+    return reply(hostname, pathname);
+  };
+  t.after(() => {
+    api.renderLive(host, []);
+    location.hash = initial.hash;
+    globalThis.fetch = initial.fetch;
+    window.setTimeout = initial.timer;
+  });
+  const open = async () => {
+    allow(providers);
+    location.hash = "#/live";
+    api.renderLive(host, providers);
+    await api.loadLive(providers);
+    click('[data-action="live-view"][data-view="channels"]');
+    await tick();
+  };
+  await open();
+  return { open, reads, lookup: api.liveChannelLookup, buttons: () => find("#live-more-wrap")?.querySelectorAll("button") ?? [],
+    cards: () => find("#live-all")?.closest("section")?.querySelectorAll("a") ?? [] };
+}
+
+test("Live paging uses raw offsets once per chosen catalogue without moving stations or borrowing metadata", async t => {
+  const first = make("West", "tv"), second = make("East", "tv");
+  const held = Promise.withResolvers();
+  t.after(async () => { held.resolve(); await tick(); });
+  const page = await livePaging(t, [first, second], async (host, path) => {
+    const west = host === "west.invalid";
+    if (path.includes("/meta/")) return Response.json({ meta: {
+      type: "tv", id: path.includes("other") ? "other" : "same", videos: [
+        { id: "one", title: west ? "West show" : "East show", released: new Date(Math.floor(Date.now()/1000)*1000).toISOString() },
+      ],
+    } });
+    if (path.endsWith("/skip=1.json")) {
+      await held.promise;
+      return Response.json({ metas: [{ type: "tv", id: "same", name: "East duplicate" }] });
+    }
+    if (path.includes("skip=")) return Response.json({ metas: [{ type: "tv", id: "same", name: "Repeat" }] });
+    return Response.json({ metas: west ? [
+      { type: "tv", id: "same", name: "West one" },
+      { type: "tv", id: "same", name: "Ignored" },
+      { type: "tv", name: "No ID" },
+    ] : [{ type: "tv", id: "other", name: "East one" }] });
+  });
+  assert.equal(page.reads.length, 2, "page zero only until a deliberate request");
+  assert.equal(page.buttons().length, 2);
+  location.hash = "#/detail/tv/same";
+  const earlier = page.lookup("tv", "same");
+  assert.equal(earlier.allowsSharedSources, true);
+  location.hash = "#/live";
+  const action = page.buttons()[1];
+  action.focus();
+  action.click(); action.click();
+  page.buttons()[0].click();
+  assert.match(action.textContent, /Loading/);
+  assert.ok(page.buttons().every(button => button.getAttribute("aria-disabled") === "true"));
+  assert.deepEqual(page.reads.slice(2), [["east.invalid", "/secret-East/catalog/tv/East/skip=1.json"]]);
+  held.resolve();
+  await tick();
+  assert.deepEqual(page.cards().map(link => link.getAttribute("title")), ["West one", "East one", "East duplicate"]);
+  assert.equal(document.activeElement === page.cards()[2], true, "focus advances to the new channel");
+  location.hash = "#/detail/tv/same";
+  assert.equal(earlier(1), undefined, "the old shared metadata grant was retired by a changed line-up");
+  assert.equal(page.lookup("tv", "same"), undefined, "two installations make the old bare alias ambiguous");
+  location.hash = "#/live";
+  page.buttons()[0].click();
+  await tick();
+  assert.deepEqual(page.reads.at(-1), ["west.invalid", "/secret-West/catalog/tv/West/skip=3.json"]);
+  assert.equal(page.buttons().length, 1, "a repeated page ends only its own source");
+  click('[data-action="live-view"][data-view="guide"]');
+  await tick();
+  const tracks = host.querySelectorAll(".live-track");
+  assert.match(tracks[0].textContent, /West show/);
+  assert.match(tracks[2].textContent, /East show/);
+  assert.doesNotMatch(host.innerHTML, /secret-(West|East)/);
+});
+
+test("Live paging retries a failed first page, hides unsupported offsets and leaves working rows intact", async t => {
+  const sources = [make("First", "tv"), make("Plain", "tv")];
+  sources[1].manifest.catalogs[0].extraSupported = [];
+  let attempt = 0;
+  const page = await livePaging(t, sources, async (host, path) => {
+    if (path.includes("/meta/")) return Response.json({});
+    if (host === "first.invalid" && ++attempt % 2 === 1) return new Response("", {status:503});
+    return Response.json({metas: [{type:"tv",id:path.includes("skip=") ? "extra" : host,name:host}]});
+  });
+  assert.equal(page.cards().length, 1);
+  assert.equal(page.buttons().length, 1);
+  assert.match(page.buttons()[0].textContent, /Retry/i);
+  page.buttons()[0].click();
+  await tick();
+  assert.equal(page.cards().length, 2);
+  page.buttons()[0].click();
+  await tick();
+  assert.equal(page.cards().length, 2);
+  assert.match(page.buttons()[0].textContent, /Retry/i);
+  page.buttons()[0].click();
+  await tick();
+  assert.equal(page.cards().length, 3);
+  assert.equal(page.reads.filter(([host]) => host === "plain.invalid").length, 1);
+  assert.deepEqual(page.reads.filter(([host]) => host === "first.invalid").map(([, path]) => path),
+    ["/secret-First/catalog/tv/First.json", "/secret-First/catalog/tv/First.json",
+      "/secret-First/catalog/tv/First/skip=1.json", "/secret-First/catalog/tv/First/skip=1.json"]);
+});
+
+test("Live paging rejects old actions, hidden detail results, owner turnover and replacement roots", async t => {
+  let block = Promise.withResolvers();
+  t.after(async () => { block.resolve(); await tick(); });
+  const page = await livePaging(t, [C], async (_, path) => {
+    if (path.includes("/meta/")) return Response.json({});
+    const later = path.includes("skip=");
+    if (later) await block.promise;
+    const name = later ? "Retired" : "Kept";
+    return Response.json({metas: [{type:"tv", id:name, name}]});
+  });
+  for (const kind of ["detail", "viewer", "root"]) {
+    const action = page.buttons()[0];
+    assert.ok(action);
+    action.click();
+    if (kind === "detail") location.hash = "#/detail/tv/Kept";
+    if (kind === "viewer") window.dispatchEvent(new Event("vortx:profile-changed"));
+    if (kind === "root") await page.open();
+    block.resolve();
+    await tick();
+    const count = page.reads.length;
+    action.click();
+    await tick();
+    assert.equal(page.reads.length, count);
+    assert.doesNotMatch(host.innerHTML, /Retired/);
+    block = Promise.withResolvers();
+    await page.open();
+  }
+});
