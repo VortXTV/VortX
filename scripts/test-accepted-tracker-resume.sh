@@ -19,6 +19,10 @@ assert "if stream.mediaServerPlaybackURL != nil, !fromStart, trackerResume == ni
 assert server.count("serverStart =") == 1
 assert "serverStart = await ServerEditionPlayback.shared.offset(stream, meta: meta)" in server
 assert "guard !Task.isCancelled, editionIsCurrent()" in server
+assert server.index("partyLaunchIsCurrent") < server.index("guard serverStart != nil else") < server.index("sourcePlaybackMessage = ServerEditionPlayback.retryMessage")
+assert touch.count("retryServerSelection: retryServerSelection") == 2
+assert "lhs.retryServerSelection == rhs.retryServerSelection" in touch
+assert ".onValueChange(of: retryServerSelection)" in touch
 assert touch.count("resume: admittedResume.seconds ?? 0, meta: pm, trackerResume: resumeSuggestion") == 3
 assert "trackerResume: req.trackerResume" in Path("app/SourcesTV/RootTabView.swift").read_text()
 assert "trackerResume: launch.trackerResume" in touch

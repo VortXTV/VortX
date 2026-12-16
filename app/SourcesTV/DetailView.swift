@@ -5234,7 +5234,7 @@ struct CoreStreamList: View {
         if stream.mediaServerPlaybackURL != nil, !fromStart, trackerResume == nil,
            startProposal.seconds == nil || !ServerEditionPlayback.permitsInitialOffset(for: stream, explicitLink: initialResumeFromLink) {
             serverStart = await ServerEditionPlayback.shared.offset(stream, meta: meta)
-            guard !Task.isCancelled, editionIsCurrent(),
+            guard !Task.isCancelled, editionIsCurrent(), partyLaunchIsCurrent,
                   targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt),
                   mediaServers.admits(stream, for: mediaServerTarget, url: url),
                   sourceOrigin == nil || admittedSourceOrigin(for: stream, clicked: sourceOrigin) != nil else { return }

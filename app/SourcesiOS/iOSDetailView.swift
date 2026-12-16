@@ -4052,8 +4052,10 @@ struct iOSDetailView: View {
         }
         guard trackerChoiceIsCurrent() else { return }
         let prime = ref == nil
-        if prime { primePlayback(stream) } else { core.loadEnginePlayer(for: stream) }
-        if prime { attemptPrime = torrentPrime }
+        if stream.mediaServerPlaybackURL == nil {
+            if prime { primePlayback(stream) } else { core.loadEnginePlayer(for: stream) }
+            if prime { attemptPrime = torrentPrime }
+        }
         let pm = moviePlaybackMeta
         // fromStart: hand the player resume 0 so it starts at the beginning. The stored resume point is NOT
         // cleared here - it stays until normal playback progress overwrites it (D10: play-from-start, not reset).
@@ -4083,6 +4085,7 @@ struct iOSDetailView: View {
             currentSessionID: TraktAuth.storedSessionID
         ) else { return }
         guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }
+        if stream.mediaServerPlaybackURL != nil { primePlayback(stream) }
         didTransferPlayback = true
         presentation = .player(PlayerLaunch(url: url, title: pm.name, headers: stream.requestHeaders,
                                             resume: admittedResume.seconds ?? 0, meta: pm, trackerResume: resumeSuggestion,
@@ -4209,9 +4212,11 @@ struct iOSDetailView: View {
             return
         }
         let currentOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
-        if prime { torrentPrime?.cancel(); torrentPrime = prepareTorrentStream(stream); attemptPrime = torrentPrime }
+        if prime, stream.mediaServerPlaybackURL == nil {
+            torrentPrime?.cancel(); torrentPrime = prepareTorrentStream(stream); attemptPrime = torrentPrime
+        }
         // A wait can finish over another player. Bind it only once it owns the launch and its progress.
-        if partyLaunch == nil {
+        if partyLaunch == nil, stream.mediaServerPlaybackURL == nil {
             if torBoxWait == nil, let currentOrigin { core.loadEnginePlayer(for: stream, sourceGroupID: currentOrigin.id) }
         }
         let editionIsCurrent = ServerEditionPlayback.shared.launchAdmission(stream, meta: pm)
@@ -4226,7 +4231,7 @@ struct iOSDetailView: View {
         if let partyLaunch {
             guard partyLaunch.isCurrent, presentation == nil, playbackQueueToken == nil,
                   let chosen = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) else { return }
-            core.loadEnginePlayer(for: stream, sourceGroupID: chosen.id)
+            if stream.mediaServerPlaybackURL == nil { core.loadEnginePlayer(for: stream, sourceGroupID: chosen.id) }
             guard partyLaunch.isCurrent else { return }
         }
         guard !Task.isCancelled else { return }
@@ -4247,6 +4252,7 @@ struct iOSDetailView: View {
         let launchOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
         guard sourceOrigin == nil || launchOrigin != nil,
               admitQueuedSource(pm, ref: ref) else { return }
+        if stream.mediaServerPlaybackURL != nil { primePlayback(stream, origin: launchOrigin) }
         if torBoxWait != nil, let launchOrigin { core.loadEnginePlayer(for: stream, sourceGroupID: launchOrigin.id) }
         torBoxWait?.played()
         didTransferPlayback = true
@@ -5718,8 +5724,14 @@ struct iOSDetailView: View {
     /// does. Wires the engine Player (so progress records against the right library item) and, for
     /// torrents, asks the embedded server to start fetching peers. Without this, iOS/Mac launched the
     /// player against a torrent the server had never been told to create, so the stream never played.
-    private func primePlayback(_ stream: CoreStream) {
-        core.loadEnginePlayer(for: stream)
+    private func primePlayback(_ stream: CoreStream, origin: SourceOrigin? = nil) {
+        if stream.mediaServerPlaybackURL != nil {
+            // A synthetic server row must never fall back to an unrelated ready add-on.
+            guard let current = SourceOrigin.current(for: stream, clicked: origin, groups: sourceList.groups) else { return }
+            core.loadEnginePlayer(for: stream, sourceGroupID: current.id)
+        } else {
+            core.loadEnginePlayer(for: stream)
+        }
         // Cancel any prior torrent prime before storing the new one, so a re-pick can't leave a stale
         // backoff loop running; the stored Task is also cancelled on view disappear.
         torrentPrime?.cancel()
@@ -9071,6 +9083,7 @@ extension iOSSourceList: @MainActor Equatable {
             && lhs.sourcesSettled == rhs.sourcesSettled
             && lhs.showsPrimaryControls == rhs.showsPrimaryControls
             && lhs.showsPrimaryPlayButton == rhs.showsPrimaryPlayButton
+            && lhs.retryServerSelection == rhs.retryServerSelection
             && lhs.allowsExternalHandoff == rhs.allowsExternalHandoff
             && lhs.progress == rhs.progress
             && lhs.continuity == rhs.continuity

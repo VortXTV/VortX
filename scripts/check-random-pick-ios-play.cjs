@@ -25,6 +25,7 @@ const movieHandoff = [
   'let launchOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)',
   'guard sourceOrigin == nil || launchOrigin != nil,',
   '      admitQueuedSource(pm, ref: ref) else { return }',
+  'if stream.mediaServerPlaybackURL != nil { primePlayback(stream, origin: launchOrigin) }',
   'if torBoxWait != nil, let launchOrigin { core.loadEnginePlayer(for: stream, sourceGroupID: launchOrigin.id) }',
   'torBoxWait?.played()',
   'didTransferPlayback = true',
@@ -104,10 +105,22 @@ function contract(text) {
   }
   need((playMovie.match(/guard admitRandomPickPlayback\(quickWatchScope: quickWatchScope, ref: /g) || []).length === 3,
     'movie fast resume, race and fallback all admit');
-  need((playMovie.match(/guard admitRandomPickPlayback\([^\n]+else \{ return \}\n(?:\s+didTransferPlayback = true\n)?\s+presentation = \.player/g) || []).length === 3,
+  need(playMovie.includes('if stream.mediaServerPlaybackURL == nil {\n            if prime { primePlayback(stream) } else { core.loadEnginePlayer(for: stream) }'),
+    'a server movie cannot bind the player before position admission');
+  need(playMovie.includes('guard let resumeProposal else {') &&
+    playMovie.includes('guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }\n        if stream.mediaServerPlaybackURL != nil { primePlayback(stream) }'),
+    'only an accepted server movie may bind the player');
+  need((playMovie.match(/guard admitRandomPickPlayback\([^\n]+else \{ return \}\n(?:\s+if stream\.mediaServerPlaybackURL != nil \{ primePlayback\(stream\) \}\n)?(?:\s+didTransferPlayback = true\n)?\s+presentation = \.player/g) || []).length === 3,
     'all three movie admissions immediately precede publication');
   before(method(movie, 'playStream'), 'cancelPendingQuickWatch()', 'if stream.isYouTubeTrailer', 'manual source cancels before content/trailer resolution');
   const manualMovie = method(movie, 'playStream');
+  need(manualMovie.includes('if partyLaunch == nil, stream.mediaServerPlaybackURL == nil {') &&
+    manualMovie.includes('if stream.mediaServerPlaybackURL == nil { core.loadEnginePlayer(for: stream, sourceGroupID: chosen.id) }'),
+    'a server row cannot take progress from a manual or party launch that is still checking');
+  const prime = method(movie, 'primePlayback');
+  need(prime.includes('guard let current = SourceOrigin.current(for: stream, clicked: origin, groups: sourceList.groups)') &&
+    prime.includes('core.loadEnginePlayer(for: stream, sourceGroupID: current.id)'),
+    'a server copy never borrows a different ready add-on');
   const early = manualMovie.slice(0, manualMovie.indexOf('let resumeProposal = await proposedResume'));
   need((early.match(/core\.loadEnginePlayer/g) || []).length === 1 &&
     early.includes('if torBoxWait == nil, let currentOrigin { core.loadEnginePlayer(for: stream, sourceGroupID: currentOrigin.id) }'),
@@ -158,7 +171,11 @@ const mutations = [
   ['if torBoxWait != nil, let launchOrigin { core.loadEnginePlayer', 'if false, let launchOrigin { core.loadEnginePlayer', 'waiting movie never binds progress'],
   ['guard torBoxWait == nil || presentation == nil else { return }', '', 'waiting movie overwrites another presentation'],
   ['guard torBoxWaits.permitsPlayback(torBoxWait) else { return }\n        // A wait', '// A wait', 'movie ignores Back during resume lookup'],
-  ['await proposedResume(pm)\n        guard torBoxWaits.permitsPlayback(torBoxWait) else { return }', 'await proposedResume(pm)', 'episode ignores Back during resume lookup'],
+  ['await proposedResume(pm, source: stream)\n        guard torBoxWaits.permitsPlayback(torBoxWait) else { return }', 'await proposedResume(pm, source: stream)', 'episode ignores Back during resume lookup'],
+  ['if partyLaunch == nil, stream.mediaServerPlaybackURL == nil {', 'if partyLaunch == nil {', 'unverified explicit server movie takes progress'],
+  ['if stream.mediaServerPlaybackURL == nil { core.loadEnginePlayer(for: stream, sourceGroupID: chosen.id) }', 'core.loadEnginePlayer(for: stream, sourceGroupID: chosen.id)', 'unverified party server movie takes progress'],
+  ['if stream.mediaServerPlaybackURL != nil { primePlayback(stream) }', '', 'verified server movie never primes'],
+  ['core.loadEnginePlayer(for: stream, sourceGroupID: current.id)', 'core.loadEnginePlayer(for: stream)', 'synthetic server movie borrows an add-on'],
   ['torBoxWait?.played()\n        didTransferPlayback = true\n        presentation = .player(iOSDetailView.PlayerLaunch', 'torBoxWait?.played()\n        await Task.yield()\n        didTransferPlayback = true\n        presentation = .player(iOSDetailView.PlayerLaunch', 'episode suspends after final admission'],
   ['playbackQueueToken: playbackQueueToken', 'playbackQueueToken: nil', 'accepted source loses original queue token'],
   ['playbackQueueToken?.routingToken(\n                                    contentID: m.id, videoID: v.id, type: "series")', 'playbackQueueToken', 'unrelated manual episode inherits exact-episode queue capability'],
