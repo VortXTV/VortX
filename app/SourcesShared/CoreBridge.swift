@@ -417,7 +417,8 @@ final class CoreBridge: ObservableObject {
         let id = meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId
         guard let reader = captureNativeWatchlistTarget(),
               let value = reader.facade.cachedResumeSeconds(id: id, expected: reader.binding),
-              nativeWatchlistTargetIsCurrent(reader) else { return nil }
+              nativeWatchlistTargetIsCurrent(reader),
+              nativePlaybackBinding(.native(reader.owner))?.0 === reader.facade else { return nil }
         return value
     }
     @MainActor

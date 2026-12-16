@@ -71,9 +71,10 @@ check(bridge.components(separatedBy: "if usesNativeProfileState { return cachedN
       && !bridge.contains("nativeFacade?.cachedResumeSeconds(")
       && cachedResume.contains("let reader = captureNativeWatchlistTarget()")
       && cachedResume.contains("reader.facade.cachedResumeSeconds(id: id, expected: reader.binding)")
-      && cachedResume.contains("nativeWatchlistTargetIsCurrent(reader)")
+      && appearsBefore("nativeWatchlistTargetIsCurrent(reader)",
+                       "nativePlaybackBinding(.native(reader.owner))?.0 === reader.facade", in: cachedResume)
       && resolvedResume.contains("nativePlaybackBinding(target)?.0 === reader.facade")
-      && resolvedResume.contains("reader.facade.resumeSeconds(id: id, expected: reader.binding)")
+      && resolvedResume.contains("reader.facade.resumeSeconds(id: id, expected: reader.binding, edition: edition)")
       && resolvedResume.contains("nativeWatchlistTargetIsCurrent(reader)"),
       "both native resume previews and the player stay bound to one account, installation and profile generation")
 
@@ -213,7 +214,8 @@ check(nativeTarget.contains("core.captureNativePlaybackTarget()")
                 && nativeBinding.contains("sessionGeneration: nativeInstallGeneration")
                 && nativeBinding.contains("PlaybackMutationOwnershipPolicy.allowsNative(target, binding: binding)")
                 && nativeBinding.contains("nativePlaybackBinding(target)?.0 === facade")
-                && nativeBinding.contains("facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch)")
+                && member(bridge, "func reportNativeProgress(").contains("facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch, edition: edition)")
+                && member(bridge, "private func nativeWatchedIntent(").contains("facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch)")
                 && appearsBefore("reportNativeProgress", "if let profileID = target.overlayProfileID", in: nativeSave)
                 && appearsBefore("nativeResumeSeconds", "ProfileStore.shared.resumeOffset", in: nativeResume),
               "native player callbacks carry account capture and bypass legacy overlay/network resume/progress")
