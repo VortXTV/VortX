@@ -752,10 +752,16 @@ struct AddonsView: View {
             Text("Add-ons").screenTitleStyle()
             if let read, let notice = websiteNotice, notice.read == read,
                core.nativeAcceptedNavigationTargetIsCurrent(notice.owner) {
-                switch notice.status {
+                switch notice.status.outcome {
                 case .applied: hint(String(localized: "Website add-on change · Applied"))
                 case .keptDevice: hint(String(localized: "Website add-on change · Kept the newer device change"))
                 case .waiting: hint(String(localized: "Website add-on change · Waiting to sync"))
+                case nil: EmptyView()
+                }
+                if notice.status.hasRejected {
+                    hint(notice.status.outcome == nil
+                        ? String(localized: "A website add-on change couldn’t be applied.")
+                        : String(localized: "A different website add-on change couldn’t be applied."))
                 }
             }
         }

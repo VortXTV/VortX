@@ -57,7 +57,11 @@ enum VortxNativeWebsiteAddonEdits {
         }
     }
 
-    enum Status: Equatable, Sendable { case applied, keptDevice, waiting }
+    struct Status: Equatable, Sendable {
+        enum Outcome: Equatable, Sendable { case applied, keptDevice, waiting }
+        let outcome: Outcome?
+        let hasRejected: Bool
+    }
 
     /// Read the committed journal for one viewer only. Historical errors are not a pending
     /// queue. A receipt from another device is insufficient without its local fingerprint.
@@ -74,9 +78,25 @@ enum VortxNativeWebsiteAddonEdits {
             value["scope"] == .string(scope.account) && value["ownerProfileId"] == .string(scope.ownerProfileID)
                 && value["profileId"] == .string(profileID) && value["expectedBinding"] == binding
         }
-        if local.websiteAddonPending?.contains(where: belongs) == true { return .waiting }
+        let current = Set((local.websiteAddonPending ?? []).compactMap { event -> String? in
+            guard belongs(event) else { return nil }
+            if case .string(let id) = event["eventId"] { return id }
+            return "invalid-event"
+        })
+        // A quarantined ID is no longer waiting for ordinary sync. Only link failures
+        // to work still retained for this binding, never to the historical count.
+        let rejected = Set((local.websiteAddonConflicts ?? []).compactMap { row -> String? in
+            guard current.contains(row.eventId),
+                  row.code == "conflicting_addon_event_id" || row.code == "unsupported_or_invalid_addon_event" else { return nil }
+            return row.eventId
+        })
+        func result(_ outcome: Status.Outcome?) -> Status? {
+            guard outcome != nil || !rejected.isEmpty else { return nil }
+            return Status(outcome: outcome, hasRejected: !rejected.isEmpty)
+        }
+        if current != rejected { return result(.waiting) }
         guard let committed = state["nativeSync"]?["websiteAddonReceipts"],
-              let receipts = local.websiteAddonReceipts else { return nil }
+              let receipts = local.websiteAddonReceipts else { return result(nil) }
         var latest: (id: String, counter: UInt64)?
         var ambiguous = false
         for (id, fingerprint) in receipts {
@@ -92,11 +112,11 @@ enum VortxNativeWebsiteAddonEdits {
             latest = (id, counter)
             ambiguous = false
         }
-        guard let latest, !ambiguous else { return nil }
+        guard let latest, !ambiguous, !rejected.contains(latest.id) else { return result(nil) }
         let lost = local.websiteAddonConflicts?.contains {
             $0.eventId == latest.id && $0.code == "native_addon_state_changed"
         } == true
-        return lost ? .keptDevice : .applied
+        return result(lost ? .keptDevice : .applied)
     }
 
     static func request(event: VortxJSON, scope: VortxAccountScope) -> VortxJSON {
