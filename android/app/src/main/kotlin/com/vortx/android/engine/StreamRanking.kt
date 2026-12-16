@@ -304,18 +304,36 @@ object StreamRanking {
     /// carries between episodes). Mirrors Apple `signature`.
     fun signature(s: StreamSource): String = qualityText(s)
 
-    // Reuse the ranker's source ladder when a broad bingeGroup covers several editions.
-    private fun sourceGrade(text: String): Int? = when {
-        text.contains("remux") -> 230
-        text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, """b[dr][ .\-_]?rip""") -> 150
-        boundedMatch(text, """web[ .\-_]?dl""") -> 75
-        boundedMatch(text, """web[ .\-_]?rip""") -> 50
-        boundedMatch(text, "web") -> 75
-        text.contains("hdtv") -> -150
-        boundedMatch(text, """dvd[ .\-_]?rip""") -> -200
-        text.contains("tvrip") || text.contains("satrip") || boundedMatch(text, "pdtv") -> -300
+    // A single source ladder for the score, row, picker and comparison. A title word like
+    // "Web" cannot overrule an explicit HDTV tag. A qualified WEB-DL or WebRip can.
+    private enum class ReleaseClass(val score: Int, val tag: String? = null, val comparison: String? = tag) {
+        REMUX(230, "Remux"), BLURAY(150, "BluRay"), WEB(75, "WEB", "WEB-DL"), RIP(50, "WEB", "WebRip"),
+        HDTV(-150, comparison = "HDTV"), DVD(-200), TV(-300),
+    }
+
+    private fun releaseClass(text: String): ReleaseClass? = when {
+        "remux" in text && boundedMatch(text, "remux") -> ReleaseClass.REMUX
+        ("blu" in text || "rip" in text) && boundedMatch(text, "blu[ ._-]?ray|b[dr][ ._-]?rip") -> ReleaseClass.BLURAY
+        "web" in text && boundedMatch(text, "web[ ._-]?(?:dl|hd|cap)") -> ReleaseClass.WEB
+        "web" in text && boundedMatch(text, "web[ ._-]?rip") -> ReleaseClass.RIP
+        "hdtv" in text && boundedMatch(text, "hdtv") -> ReleaseClass.HDTV
+        "dvd" in text && boundedMatch(text, "dvd[ ._-]?rip") -> ReleaseClass.DVD
+        text.contains("tvrip") || text.contains("satrip") || "pdtv" in text && boundedMatch(text, "pdtv") -> ReleaseClass.TV
+        "web" in text && bareWebTag(text) -> ReleaseClass.WEB
         else -> null
     }
+
+    private fun bareWebTag(text: String): Boolean {
+        val label = text.trim()
+        if (label == "web" || boundedMatch(label, "amzn[ ._-]web")) return true
+        if (!label.endsWith("web")) return false
+        val preceding = label.dropLast(3)
+        val prefix = preceding.trimEnd { it.isWhitespace() || it in "._-" }
+        if (prefix.length == preceding.length) return false
+        return knownResolution(prefix.takeLastWhile { it.isLetterOrDigit() || it == '×' }) != null
+    }
+
+    private fun sourceGrade(text: String): Int? = releaseClass(text)?.score
 
     internal data class EpisodeFile(val height: Int?, val grade: Int?, val team: String?) {
         fun accepts(next: EpisodeFile, floor: Int, multiple: Boolean = false): Boolean =
@@ -330,7 +348,7 @@ object StreamRanking {
     internal fun episodeFile(stream: StreamSource): EpisodeFile {
         val base = stream.filename.orEmpty().substringAfterLast('/').substringAfterLast('\\')
         val name = stripTemplateBlobs(base.lowercase())
-        val sizes = re("""(?<![a-z0-9])(?:[0-9]{3,5}x|(?=[0-9]{3,4}p))(2160|1440|1080|720|576|540|480|360|240)p?(?![a-z0-9])""")
+        val sizes = re("""(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*|(?=[0-9]{3,4}p))(2160|1440|1080|720|576|540|480|360|240)p?(?![a-z0-9])""")
         val height = sizes.findAll(name).minOfOrNull { it.groupValues[1].toInt() }
             ?: if (boundedMatch(name, "4k|uhd")) 2160 else null
         val grade = sourceGrade(name) ?: sourceGrade(technicalTags(signature(stream)))
@@ -356,10 +374,13 @@ object StreamRanking {
         var previous = 0
         forEachHeight(hint) { if (it == 2160 || it == 1080 || it == 720) previous = maxOf(previous, it) }
         if (previous != 0) forEachHeight(text) { if (it == previous) bonus = 800 }
-        if (hint.contains("remux") && text.contains("remux")) {
-            bonus += 500
-        } else if (hint.contains("web") && text.contains("web")) {
-            bonus += 300
+        // Title words are not release continuity. Use the same precedence as the picker.
+        if ("remux" in hint || "web" in hint) {
+            val previousTag = releaseClass(hint)?.tag
+            if (previousTag != null && previousTag == releaseClass(text)?.tag) {
+                if (previousTag == "Remux") bonus += 500
+                else if (previousTag == "WEB") bonus += 300
+            }
         }
         val hdrTokens = listOf("hdr", "dovi", "dolby vision", "dolbyvision")
         if (hdrTokens.any { hint.contains(it) } && hdrTokens.any { text.contains(it) }) bonus += 300
@@ -432,13 +453,7 @@ object StreamRanking {
 
     /// Coarse release flavor for a pin's human label only: Remux > BluRay > WEB, "" when none is tagged.
     /// Mirrors Apple `releaseFlavor`.
-    fun releaseFlavor(s: StreamSource): String {
-        val text = qualityText(s)
-        if (text.contains("remux")) return "Remux"
-        if (text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, """b[dr][ .\-_]?rip""")) return "BluRay"
-        if (boundedMatch(text, "web")) return "WEB"
-        return ""
-    }
+    fun releaseFlavor(s: StreamSource): String = releaseClass(qualityText(s))?.tag.orEmpty()
 
     /// Whether a streams-loading wait should stop now and hand the result to [best]. For a RESUME
     /// ([rememberedQuality] set), it holds out until a stream MATCHING that quality has loaded, and (unless
@@ -550,15 +565,10 @@ object StreamRanking {
     private fun releaseSignature(text: String?): ReleaseSignature? {
         val t = text?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
         val resolution = knownResolution(t) ?: return null
-        val flavor = when {
-            t.contains("remux") -> "remux"
-            t.contains("bluray") || t.contains("blu-ray") || boundedMatch(t, """b[dr][ .\-_]?rip""") -> "bluray"
-            boundedMatch(t, WEB_CLASS) -> "web"
-            else -> ""
-        }
+        val flavor = releaseClass(t)?.tag.orEmpty()
         val range = when {
             isDolbyVisionDisplayText(t) -> "dv"
-            t.contains("hdr") -> "hdr"
+            hdrTag(t) != null -> "hdr"
             else -> "sdr"
         }
         return ReleaseSignature(resolution, flavor, codecTag(t), range)
@@ -593,14 +603,9 @@ object StreamRanking {
 
     private fun flavorTags(source: StreamSource, t: String): List<String> {
         val tags = mutableListOf<String>()
-        if (t.contains("remux")) tags += "Remux"
-        else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
-        else if (boundedMatch(t, WEB_CLASS)) tags += "WEB"
-        // The display test, not the router's wide one: a bare "p5" or "p8" is not a Dolby Vision pill.
+        releaseClass(t)?.tag?.let { tags += it }
         if (isDolbyVisionDisplayText(t)) tags += "DV"
-        if (t.contains("hdr10+") || t.contains("hdr10plus") || boundedMatch(t, "hdr10p")) tags += "HDR10+"
-        else if (t.contains("hdr10")) tags += "HDR10"
-        else if (t.contains("hdr")) tags += "HDR"
+        hdrTag(t)?.let { tags += it }
         audioFormatTag(t)?.let { tags += it }
         channelTag(t)?.let { tags += it }
         codecTag(t)?.let { tags += it }
@@ -718,10 +723,8 @@ object StreamRanking {
         val t = qualityText(source)
         val tags = mutableListOf(qualityLabel(source))
         if (isDolbyVisionDisplayText(t)) tags += "DV"
-        else if (t.contains("hdr")) tags += "HDR"
-        if (t.contains("remux")) tags += "Remux"
-        else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
-        else if (boundedMatch(t, WEB_CLASS)) tags += "WEB"
+        else if (hdrTag(t) != null) tags += "HDR"
+        releaseClass(t)?.tag?.let { tags += it }
         return tags.joinToString(" · ")
     }
 
@@ -915,16 +918,7 @@ object StreamRanking {
             .filter { it.isFeatureCandidate && tier(it) == wantedTier }
         val best = HashMap<String, Pair<Int, StreamSource>>()
         for (s in playable) {
-            val t = qualityText(s)
-            val tags = mutableListOf<String>()
-            if (isDolbyVisionText(t)) tags += "Dolby Vision"
-            else if (t.contains("hdr")) tags += "HDR"
-            if (t.contains("remux")) tags += "Remux"
-            else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
-            else if (t.contains("web")) tags += "WEB"
-            if (t.contains("atmos")) tags += "Atmos"
-            else if (t.contains("truehd")) tags += "TrueHD"
-            else if (t.contains("dts-hd") || t.contains("dts hd")) tags += "DTS-HD"
+            val tags = pickerTags(qualityText(s))
             val label = if (tags.isEmpty()) "Standard" else tags.joinToString(" · ")
             val sc = score(s)
             val current = best[label]
@@ -943,16 +937,18 @@ object StreamRanking {
     /// tag-building in those builders).
     private fun pickerLabel(s: StreamSource): String {
         val t = qualityText(s)
-        val tags = mutableListOf(qualityLabel(s))
-        if (isDolbyVisionText(t)) tags += "Dolby Vision"
-        else if (t.contains("hdr")) tags += "HDR"
-        if (t.contains("remux")) tags += "Remux"
-        else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
-        else if (t.contains("web")) tags += "WEB"
+        return (listOf(qualityLabel(t)) + pickerTags(t)).joinToString(" · ")
+    }
+
+    private fun pickerTags(t: String): List<String> {
+        val tags = mutableListOf<String>()
+        if (isDolbyVisionDisplayText(t)) tags += "Dolby Vision"
+        else if (hdrTag(t) != null) tags += "HDR"
+        releaseClass(t)?.tag?.let { tags += it }
         if (t.contains("atmos")) tags += "Atmos"
         else if (t.contains("truehd")) tags += "TrueHD"
         else if (t.contains("dts-hd") || t.contains("dts hd")) tags += "DTS-HD"
-        return tags.joinToString(" · ")
+        return tags
     }
 
     private fun tier(s: StreamSource): String = when (qualityLabel(s)) {
@@ -973,15 +969,27 @@ object StreamRanking {
     /// Mirrors Apple `isCachedSource`.
     fun isCachedSource(s: StreamSource): Boolean = isCached(s, qualityText(s))
 
-    /** Read this exact occurrence without consulting or populating the host's text cache. */
-    internal fun comparisonTokens(source: StreamSource): Pair<String, Boolean> {
+    /** Project this exact occurrence with a closed vocabulary, without consulting the host text cache. */
+    internal fun comparisonTokens(source: StreamSource, grades: Boolean = false): Pair<String, Boolean> {
         val text = cleanedText(listOf(source.title, source.description, source.quality, source.filename))
-        val grade = qualityLabel(text)
-        val tags = flavorTags(source, text)
-        val allowed = listOf("Remux", "BluRay", "WEB", "DV", "HDR10+", "HDR10", "HDR", "Atmos", "HEVC", "AV1", "H.264")
-        val tokens = mutableListOf(if (grade == "4K") "2160p" else grade)
-        for (tag in allowed) if (tag in tags) tokens += if (tag == "WEB") "WEB-DL" else tag
-        return tokens.joinToString(" ") to isCached(source, text)
+        val quality = qualityLabel(text)
+        val tokens = mutableListOf(if (quality == "4K") "2160p" else quality)
+        val release = releaseClass(text)
+        if (grades) release?.comparison?.let { tokens += it }
+        else release?.tag?.let { tokens += if (it == "WEB") "WEB-DL" else it }
+        if (isDolbyVisionDisplayText(text)) tokens += "DV"
+        hdrTag(text)?.let { tokens += it }
+        if (boundedMatch(text, "atmos")) tokens += "Atmos"
+        when {
+            boundedMatch(text, """hevc|[xh]\.?265""") -> tokens += "HEVC"
+            boundedMatch(text, "av1") -> tokens += "AV1"
+            boundedMatch(text, """[xh]\.?264|avc""") -> tokens += "H.264"
+        }
+        // A proposed grade observes only direct rows. Cache markers and unverified revisions do not count.
+        val instant = if (!grades) isCached(source, text) else !source.url.isNullOrBlank() && source.infoHash == null &&
+            !boundedMatch(text, """(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|ready|available)|cached[\s:=._()\[\]-]+false""") &&
+            !matches(text, """❌|⏳|⬇|🎟|\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
+        return tokens.joinToString(" ") to instant
     }
 
     /// A raw torrent that would play peer to peer: no add-on link, and not marked cached by the viewer's debrid
@@ -1089,10 +1097,7 @@ object StreamRanking {
             if (seeders == 0) return false // explicitly-dead swarm
         }
         if (prefs.excludeAV1 && boundedMatch(text, "av1")) return false // no Apple AV1 hw decode
-        if (prefs.hdrOnly && !(text.contains("hdr") || text.contains("dolby vision") ||
-                text.contains("dolbyvision") || text.contains("dovi"))) {
-            return false
-        }
+        if (prefs.hdrOnly && !isDolbyVisionDisplayText(text) && hdrTag(text) == null) return false
         if (prefs.maxResolution > 0 && resolution(text) > prefs.maxResolution) return false // cap known res
         if (prefs.minResolution > 0) {
             val res = knownResolution(text)
@@ -1364,7 +1369,7 @@ object StreamRanking {
         else if (text.contains("ac3") || boundedMatch(text, "dd") || text.contains("dolby digital")) score += 4
         // AV1: many Android TV boxes still software-decode 4K AV1; nudge toward HEVC/H.264 peers.
         if (boundedMatch(text, "av1")) {
-            score -= if (advertises2160(text, height) || text.contains("4k") || text.contains("uhd")) 1500 else 150
+            score -= if (height == 4000) 1500 else 150
         }
         // 3D releases render as a split frame on a flat panel.
         if (boundedMatch(text, "3d") || boundedMatch(text, """hsbs|half[ .\-_]?sbs|sbs[ .\-_]?3d""")) score -= 2000
@@ -1488,6 +1493,7 @@ object StreamRanking {
     // one another, e.g. a description ending in "Seeders:" and a file named "2160.mkv".
     private val countTail = Regex("""(?:👤|(?<![a-z0-9])(?:seed(?:er)?s?|peers?|leechers?))[:\s\p{Zs}]*\z""")
     private val unitHead = Regex("""^[\s\p{Zs}]*(?:[gm]i?b|seed(?:er)?s|peers?|leechers?)(?![a-z0-9])""")
+    private val explicitUncached = Regex("""\{\s*uncached\s*\}""")
     private val containerExtension = Regex("""\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])""")
 
     private fun couldJoinMeasurement(left: String, right: String): Boolean {
@@ -1503,7 +1509,11 @@ object StreamRanking {
         var previous: String? = null
         for (raw in fields) {
             if (raw == null) continue
-            val text = stripTemplateBlobs(raw.lowercase().replace("\uFE0F", ""))
+            val lower = raw.lowercase().replace("\uFE0F", "")
+            // An explicit {uncached} warning overrides a direct-looking link. Other template
+            // content, including {cached} or suggested quality, still grants nothing.
+            val text = stripTemplateBlobs(if ('{' in lower && "uncached" in lower)
+                explicitUncached.replace(lower, " uncached ") else lower)
             val field = if ('.' in text) containerExtension.replace(text, "") else text
             if (previous != null) append(if (couldJoinMeasurement(previous, field)) " | " else " ")
             append(field)
@@ -1554,9 +1564,17 @@ object StreamRanking {
         return name.substring(nameStart) + " " + rest.substring(restStart)
     }
 
-    private val heightToken = Regex("""(?<![a-z0-9])(2160|1440|1080|720|576|540|480)p?(?![a-z0-9])""").toPattern()
+    // Consume width and height together so even a recognised width (720 × 576) is never
+    // treated as a second height. Token boundaries still exclude embedded ids like x1080p.
+    private val heightToken = Regex(
+        """(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*)?(2160|1440|1080|720|576|540|480)[pi]?(?![a-z0-9])""",
+    ).toPattern()
     private val measurementSuffix = Regex(
         """(?:\.[0-9]+)?[\p{Zs}\s]*[gm]i?b(?![a-z0-9])""" +
+            // An unsupported height still makes the first number a width. Keep '720 x264' intact.
+            """|[\p{Zs}\s]*(?:×[\p{Zs}\s]*|x[\p{Zs}\s]+)[0-9]{3,5}""" +
+            // A count followed by a size ("540 seeds 576 MB") contains no video height.
+            """|[\p{Zs}\s]+(?:seed(?:er)?s|peers?|leechers?)[\p{Zs}\s]+[0-9]+(?:\.[0-9]+)?[\p{Zs}\s]*[gm]i?b(?![a-z0-9])""" +
             // Counts can precede both names ("2160 seeders 7 peers") or follow them
             // ("1080 Seeds 2160 | Peers 7" still starts with a bare height).
             """|[\p{Zs}\s]+seed(?:er)?s[\p{Zs}\s]+[0-9]+[\p{Zs}\s]+(?:peers?|leechers?)(?![a-z0-9]|[\p{Zs}\s]*[:0-9])""" +
@@ -1583,7 +1601,8 @@ object StreamRanking {
     private inline fun forEachHeight(text: String, visit: (Int) -> Unit) {
         val matcher = heightToken.matcher(text)
         while (matcher.find()) {
-            if (matcher.end(1) == matcher.end() && measuredNumber(text, matcher.start(), matcher.end())) continue
+            if (matcher.start(1) == matcher.start() && matcher.end(1) == matcher.end() &&
+                measuredNumber(text, matcher.start(), matcher.end())) continue
             visit(matcher.group(1)!!.toInt())
         }
     }
@@ -1601,24 +1620,25 @@ object StreamRanking {
 
     private fun resolution(t: String): Int = knownResolution(t) ?: 100
 
-    // A dimension such as 3840x2160 is not a bare height, but still warrants the 4K guards.
-    private fun advertises2160(text: String, height: Int): Boolean =
-        height == 4000 || text.contains("2160") && boundedMatch(text, """[0-9]{3,5}[x×]2160[pi]?|2160i""")
+    private fun hdrTag(text: String): String? = when {
+        "hdr10" in text && boundedMatch(text, """hdr10(?:\+|p|plus)""") -> "HDR10+"
+        "hdr10" in text && boundedMatch(text, "hdr10") -> "HDR10"
+        ("hdr" in text || "hlg" in text) && boundedMatch(text, "(?:dv|dovi)?hdr|hlg") -> "HDR"
+        else -> null
+    }
 
-    /// True when the text advertises Dolby Vision, via the SAME wide predicate the Apple router trusts.
-    /// Mirrors Apple `isDolbyVision`.
-    private fun isDolbyVisionText(text: String): Boolean =
-        matches(text, """(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bp(?:rofile[ ._-]?)?[578](?:\.[0-9])?\b|\bdv[ ._-]?p?[578]\b)""")
-
-    /// The display Dolby Vision test on lowercase text (see [isDolbyVisionDisplay]).
-    private fun isDolbyVisionDisplayText(text: String): Boolean = matches(text, DISPLAY_DOLBY_VISION)
-
-    /// Bounded release-class "WEB" token (WEB, WEB-DL, WEBRip, WEBHD, WEBCap), the same form [watchLabel]
-    /// reads. Bounded, so a title word such as "Webster" is not the WEB class (Apple still reads any "web").
-    private const val WEB_CLASS = """web[ .\-_]?(dl|rip|hd|cap)?"""
-
+    // Release tags may use underscores. A bare profile number is routing evidence only.
     private const val DISPLAY_DOLBY_VISION =
-        """(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bdv[ ._-]?p?[578]\b|\bp(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)\b)"""
+        """dolby[ ._-]?vision|dovi(?:hdr)?|dv(?:hdr|[ ._-]?p?[578])?|bl\+?rpu|p(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)"""
+    private val deniedVision = Regex("""(?<![a-z0-9])(?:no|not|non|without)[ ._-]+(?:$DISPLAY_DOLBY_VISION)(?![a-z0-9])""")
+
+    private fun visionText(text: String): String =
+        if ("no" in text || "without" in text) deniedVision.replace(text, " ") else text
+
+    private fun isDolbyVisionText(text: String): Boolean =
+        boundedMatch(visionText(text), """$DISPLAY_DOLBY_VISION|p(?:rofile[ ._-]?)?[578](?:\.[0-9])?""")
+
+    private fun isDolbyVisionDisplayText(text: String): Boolean = boundedMatch(visionText(text), DISPLAY_DOLBY_VISION)
 
     private const val DISPLAY_SEEDERS =
         """(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))"""
@@ -1659,7 +1679,7 @@ object StreamRanking {
         if (mb <= 0) return false
         val isEpisode = firstMatch(text, """s\d{1,2}[ ._-]?e\d{1,2}""") != null ||
             text.contains("season") || text.contains("episode")
-        if (advertises2160(text, height) || boundedMatch(text, "4k") || boundedMatch(text, "uhd")) {
+        if (height == 4000) {
             return mb < (if (isEpisode) 700 else 1800)
         }
         if (height == 1080) {

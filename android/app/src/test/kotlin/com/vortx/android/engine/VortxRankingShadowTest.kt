@@ -180,6 +180,11 @@ class VortxRankingShadowTest {
     @Test fun gradeSendsOnlyClosedTokensAndConservativeInstantEvidence() = runBlocking {
         val examples = listOf(
             "720p 2160 seeds The Web HDTV" to "720p HDTV",
+            "720p 1080 seeds {2160p} AMZN.WEB" to "720p WEB-DL",
+            "Film.1080.BluRay 720 MiB" to "1080p BluRay",
+            "UHD 720 × 576" to "576p",
+            "540p 7 seeders 2160 peers" to "540p",
+            "AMZN.WEB.2560x1440_DV" to "1440p WEB-DL DV",
             "The Web 1440p Blu-Ray DV HDR10+ Atmos HEVC" to "1440p BluRay DV HDR10+ Atmos HEVC",
             "UHD 720×576 WebRip AV1" to "576p WebRip AV1",
             "960x540 web.dl h264" to "540p WEB-DL H.264",
@@ -195,7 +200,7 @@ class VortxRankingShadowTest {
             "1080p" to "1080p",
         )
         val sources = examples.mapIndexed { index, (title, _) ->
-            (if (index < 8) first else instant).copy(title = title, addon = "unshared", description = "private",
+            (if (index < 13) first else instant).copy(title = title, addon = "unshared", description = "private",
                 requestHeaders = mapOf("unused" to "private"), accountConfirmedCacheRevision = 123L)
         }
         val fake = Fake { """{"kind":"compare_streams","version":1,"order":[${sources.indices.joinToString()}]}""" }
@@ -211,7 +216,7 @@ class VortxRankingShadowTest {
         })
         val cached = request.getJSONArray("cached")
         assertEquals(sources.indices.map { it == sources.lastIndex }, (0 until cached.length()).map { cached.get(it) })
-        assertTrue(reports.single().startsWith("source_grade compared=14 agreeing=14 rejected=0 "))
+        assertTrue(reports.single().startsWith("source_grade compared=19 agreeing=19 rejected=0 "))
     }
 
     @Test fun gradeRejectsMalformedOrUnsupportedRepliesWithoutRetryOrDataInProbe() = runBlocking {
