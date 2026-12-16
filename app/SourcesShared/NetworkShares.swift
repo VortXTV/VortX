@@ -74,7 +74,16 @@ struct NetworkShareDirectory: Sendable {
         guard allowed, let scan else { return rows }
         guard let root = NetworkSharePolicy.folderComponents(scan.folder.root) else { return rows }
         let expected = root + scan.folder.components
-        var episodes: [Data: [String: Int]] = [:]
+        struct SeriesKey: Hashable {
+            let anchor: NetworkShareFolder
+            let series: Data
+
+            init(_ episode: NetworkShareEpisode) {
+                anchor = episode.anchor
+                series = episode.series
+            }
+        }
+        var episodes: [SeriesKey: [String: Int]] = [:]
         for i in rows.indices where rows[i].isVideo {
             let url = rows[i].url
             guard NetworkSharePolicy.isInside(url, root: scan.folder.root),
@@ -85,14 +94,15 @@ struct NetworkShareDirectory: Sendable {
             }
             rows[i].matching = scan
             guard let episode = NetworkSharePolicy.episode(url, scan: scan) else { continue }
-            episodes[episode.series, default: [:]][episode.code, default: 0] += 1
+            episodes[SeriesKey(episode), default: [:]][episode.code, default: 0] += 1
             rows[i].episode = episode
         }
         let counts = episodes.mapValues { $0.values.filter { $0 == 1 }.count }
         for i in rows.indices {
             guard let episode = rows[i].episode else { continue }
-            if episodes[episode.series]?[episode.code] == 1 {
-                rows[i].episode?.count = counts[episode.series] ?? 1
+            let key = SeriesKey(episode)
+            if episodes[key]?[episode.code] == 1 {
+                rows[i].episode?.count = counts[key] ?? 1
             } else {
                 rows[i].episode = nil
             }
@@ -148,6 +158,7 @@ struct NetworkShareScan: Hashable, Sendable {
     let id = UUID()
     var shareID: UUID { folder.share }
     var isRoot: Bool { folder.components.isEmpty }
+    var isSeasonFolder: Bool { folder.seasonFolder != nil }
 }
 
 /// Stable identity is separate from the live owner epoch. Only a fresh, verified

@@ -408,6 +408,9 @@ struct NetworkShareMatchingControls: View {
                     Button("Remove exclusion") { update(.off, scan) }
                 case .off, .enabled:
                     Text("Match series and subtitles in this folder. Corrections and exclusions are saved for this profile on this device. Your files stay unchanged.")
+                    if mode == .enabled && scan.isSeasonFolder {
+                        Text("Stopping also clears series corrections shared with other seasons.")
+                    }
                     Button(mode == .enabled ? "Stop matching and clear corrections" : "Match this folder") {
                         update(mode == .enabled ? .off : .enabled, scan)
                     }

@@ -100,6 +100,12 @@ enum NetworkSharesTests {
         matches.rename(two, to: "Newer", in: second, viewer: "a")
         matches.undo(one, in: first, viewer: "a")
         check("undo crosses seasons without joining unrelated directories", matches.name(two, in: second, viewer: "a") == "Corrected")
+        let mixedSeasons = ["Bird.S01E08.mp4", "Bird.S02E03.mkv"].map {
+            NetworkShareEntry(name: $0, url: a.appendingPathComponent($0), isFolder: false, size: nil)
+        }
+        let preview = NetworkShareDirectory(mixedSeasons).rows(matching: first)
+        check("a misplaced season cannot inflate the count of episodes covered by a correction",
+              preview.compactMap { $0.episode?.count } == [1, 1])
         let encodes = ["Bird.S01E01.mp4", "Bird.S01E01.mkv"].map {
             NetworkShareEntry(name: $0, url: a.appendingPathComponent($0), isFolder: false, size: nil)
         }
