@@ -1001,7 +1001,7 @@ do {
         check(false, "open the signed-route fixture bundles")
     }
 
-    func signedBundles(_ name: String, groups: [String]) throws -> (host: Bundle, provider: Bundle)? {
+    func signedBundles(_ name: String, groups: [String], hostGroups: [String]? = nil) throws -> (host: Bundle, provider: Bundle)? {
         let groupsXML = try PropertyListSerialization.data(fromPropertyList: [
             "com.apple.security.application-groups": groups
         ], format: .xml, options: 0)
@@ -1011,7 +1011,21 @@ do {
         let executables = signedProvider.appendingPathComponent("Contents/MacOS", isDirectory: true)
         try FileManager.default.createDirectory(at: executables, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: executable, to: executables.appendingPathComponent("Provider"))
-        try hostInfo.write(to: signedHost.appendingPathComponent("Contents/Info.plist"))
+        let hostPlist = signedHost.appendingPathComponent("Contents/Info.plist")
+        if let hostGroups {
+            let hostXML = try PropertyListSerialization.data(fromPropertyList: [
+                "com.apple.security.application-groups": hostGroups
+            ], format: .xml, options: 0)
+            let main = try signedFixture([(UInt32(5), entitlement(0xfade7171, hostXML)), der])
+            let appBin = signedHost.appendingPathComponent("Contents/MacOS", isDirectory: true)
+            try FileManager.default.createDirectory(at: appBin, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: main, to: appBin.appendingPathComponent("Host"))
+            let props = ["CFBundleIdentifier": "test.vortx.signing-host", "CFBundlePackageType": "APPL",
+                         "CFBundleExecutable": "Host"]
+            try PropertyListSerialization.data(fromPropertyList: props, format: .xml, options: 0).write(to: hostPlist)
+        } else {
+            try hostInfo.write(to: hostPlist)
+        }
         try providerInfo.write(to: signedProvider.appendingPathComponent("Contents/Info.plist"))
         guard let hostBundle = Bundle(url: signedHost), let providerBundle = Bundle(url: signedProvider) else { return nil }
         return (hostBundle, providerBundle)
@@ -1031,6 +1045,31 @@ do {
               "a denied pick still reports how many groups were offered")
     } else {
         check(false, "open the pool fixture bundles")
+    }
+    if let pair = try signedBundles("Shared", groups: signerPoolDeviceOrder,
+                                    hostGroups: [signerPool[3], signerPool[2], unrelatedGroup]) {
+        for bundle in [pair.host, pair.provider] {
+            var checked = [String]()
+            let selected = TopShelfSnapshot.resolveAppGroupID(bundle: bundle) {
+                checked.append($0)
+                return [signerPool[3], signerPool[2]].contains($0)
+            }
+            check(selected == signerPool[2] && checked == [signerPool[2]],
+                  "both processes check only the first shared grant when their signed pools differ")
+            check(TopShelfSnapshot.resolveAppGroupCandidateCount(bundle: bundle) { _ in true } == 2,
+                  "diagnostics count only candidates common to both signed components")
+            check(TopShelfSnapshot.resolveAppGroupID(bundle: bundle) { $0 == signerPool[3] } == nil,
+                  "a denied shared pick never moves just one process to another group")
+        }
+    } else { check(false, "the partly overlapping fixture must load") }
+    for (variant, grants) in [("Disjoint", [unrelatedGroup]), ("EmptyHost", [])] {
+        if let pair = try signedBundles(variant, groups: [signerGroup], hostGroups: grants) {
+            for bundle in [pair.host, pair.provider] {
+                var probed = false
+                let selected = TopShelfSnapshot.resolveAppGroupID(bundle: bundle) { _ in probed = true; return true }
+                check(selected == nil && !probed, "no container probes when the signed app cannot share the provider grant")
+            }
+        } else { check(false, "the non-sharing fixture must load") }
     }
     if let (hostBundle, providerBundle) = try signedBundles("Ten", groups: (1...10).reversed().map { poolPrefix + "\($0)" }) {
         check(TopShelfSnapshot.resolveAppGroupCandidateCount(bundle: hostBundle) { _ in true } == 9
@@ -1065,6 +1104,38 @@ do {
         if provider { info["NSExtension"] = ["NSExtensionPointIdentifier": "com.apple.tv-top-shelf"] }
         let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         try plist.write(to: contents.appendingPathComponent("Info.plist"))
+    }
+    // A signer may leave the extension's profile out but keep the shared grant on the app.
+    func profilePair(_ name: String, app: [String], nested: [String]) throws -> [Bundle] {
+        let home = fixture.appendingPathComponent(name + "/Player.app", isDirectory: true)
+        let shelf = home.appendingPathComponent("Contents/PlugIns/VortXTopShelf.appex", isDirectory: true)
+        try writeBundle(home, id: "test." + name, groups: [], provider: false)
+        try writeBundle(shelf, id: "test." + name + ".topshelf", groups: [], provider: true)
+        for (component, groups) in [(home, app), (shelf, nested)] where !groups.isEmpty {
+            let resources = component.appendingPathComponent("Contents/Resources", isDirectory: true)
+            try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+            let profile = ["Entitlements": ["com.apple.security.application-groups": groups]]
+            let bytes = try PropertyListSerialization.data(fromPropertyList: profile, format: .xml, options: 0)
+            try bytes.write(to: resources.appendingPathComponent("embedded.mobileprovision"))
+        }
+        return try [home, shelf].map {
+            guard let bundle = Bundle(url: $0) else { throw CocoaError(.fileReadCorruptFile) }
+            return bundle
+        }
+    }
+    for side in try profilePair("OneProfile", app: [signerGroup], nested: []) {
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { $0 == signerGroup } == signerGroup,
+              "a missing provider hint can use the containing app's group after a local access check")
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in false } == nil,
+              "a profile never substitutes for the system container check")
+    }
+    for side in try profilePair("SharedProfile", app: [signerPool[1]], nested: signerPool) {
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in true } == signerPool[1],
+              "profile pools with unique common membership agree in both processes")
+    }
+    for side in try profilePair("DifferentProfile", app: [unrelatedGroup], nested: [signerGroup]) {
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in true } == nil,
+              "disjoint profiles cannot fall back to either private group")
     }
     try writeBundle(host, id: "test.vortx.host", groups: [unrelatedGroup, signerGroup], provider: false)
     try writeBundle(provider, id: "test.vortx.host.topshelf", groups: [signerGroup], provider: true)

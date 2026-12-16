@@ -35,8 +35,8 @@ enum TopShelfSnapshot {
     /// A sideload signer re-signs under its own team, which cannot hold `canonicalAppGroupID`, so it grants
     /// the app and the extension a group of its own instead (a FlareStore log shows `group.<hex>.1`). Asking
     /// only for the canonical ID then found no container in either process, so the shelf stayed the static
-    /// image under re-signing. Both processes choose from the same extension bundle metadata, then
-    /// each verifies access to that one container. Profile hints alone do not establish access.
+    /// image under re-signing. Both processes intersect known grants from the app and extension, then
+    /// each verifies access to the same container. Profile hints alone do not establish access.
     ///
     /// A signer's group can be shared by every app that service signs for the viewer, so it is used only by
     /// a bundle that ships or is the Top Shelf extension; Lite never writes there. What it carries is the
@@ -128,6 +128,48 @@ enum TopShelfSnapshot {
         resolveAppGroup(bundle: bundle, hasContainer: hasContainer).candidateCount
     }
 
+    /// The containing app and its one known provider must both choose the same group.
+    /// tvOS uses App.app/PlugIns, while the Mac test fixture uses App.app/Contents/PlugIns.
+    private static func containingApp(of provider: Bundle) -> Bundle? {
+        let plugins = provider.bundleURL.deletingLastPathComponent()
+        guard plugins.lastPathComponent == "PlugIns" else { return nil }
+        var root = plugins.deletingLastPathComponent()
+        if root.lastPathComponent == "Contents" { root.deleteLastPathComponent() }
+        guard root.pathExtension == "app", let app = Bundle(url: root),
+              app.builtInPlugInsURL?.standardizedFileURL == plugins.standardizedFileURL else { return nil }
+        return app
+    }
+
+    private struct Grant {
+        let source: AppGroupResolutionSource
+        let recorded: [String]
+        let teams: [String]
+        // nil means this bundle has no group hints. An explicit empty set rules out sharing.
+        let candidates: Set<String>?
+    }
+
+    private static func grant(for bundle: Bundle) -> Grant {
+        let signed: [String]?
+        let source: AppGroupResolutionSource
+        switch signedAppGroups(executable: bundle.executableURL) {
+        case let .xml(groups): signed = groups; source = .signedXML
+        case .absent: signed = nil; source = .metadata
+        case .derUnsupported: signed = nil; source = .metadataDERUnsupported
+        case .layoutUnsupported: signed = nil; source = .metadataLayoutUnsupported
+        case .emptyXML: return Grant(source: .signedEmpty, recorded: [], teams: [], candidates: [])
+        case .malformed: return Grant(source: .signedMalformed, recorded: [], teams: [], candidates: [])
+        }
+        let profile = bundle.url(forResource: "embedded", withExtension: "mobileprovision")
+            .flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
+        let recorded = bundle.infoDictionary?["ALTAppGroups"] as? [String] ?? []
+        let provisioned = profile.map(provisionedAppGroups) ?? []
+        let teams = profile.map(provisionedTeamIdentifiers) ?? []
+        let unknown = signed == nil && recorded.isEmpty && provisioned.isEmpty
+        let candidates = unknown ? nil : appGroupCandidates(recordedGroups: recorded, profileGroups: provisioned,
+                                                              signedGroups: signed)
+        return Grant(source: source, recorded: recorded, teams: teams, candidates: candidates)
+    }
+
     private static func resolveAppGroup(
         bundle: Bundle,
         hasContainer: (String) -> Bool = {
@@ -137,30 +179,26 @@ enum TopShelfSnapshot {
         guard let provider = topShelfBundle(for: bundle) else {
             return .init(id: nil, source: .missingProvider, decision: .noCandidate)
         }
-        let signed: [String]?
-        let source: AppGroupResolutionSource
-        switch signedAppGroups(executable: provider.executableURL) {
-        case let .xml(groups): signed = groups; source = .signedXML
-        case .absent: signed = nil; source = .metadata
-        case .derUnsupported: signed = nil; source = .metadataDERUnsupported
-        case .layoutUnsupported: signed = nil; source = .metadataLayoutUnsupported
-        case .emptyXML: return .init(id: nil, source: .signedEmpty, decision: .noCandidate)
-        case .malformed: return .init(id: nil, source: .signedMalformed, decision: .noCandidate)
+        let nested = grant(for: provider)
+        let host = containingApp(of: provider).map(grant(for:))
+        // A signer can include different pools or leave only one component's profile.
+        // Never guess between disjoint grants or revive a missing signed entitlement.
+        let shared: Set<String>
+        switch (nested.candidates, host?.candidates) {
+        case let (a?, b?): shared = a.intersection(b)
+        case let (a?, nil): shared = a
+        case let (nil, b?): shared = b
+        case (nil, nil): shared = [canonicalAppGroupID]
         }
-        let profile = provider.url(forResource: "embedded", withExtension: "mobileprovision")
-            .flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
-        let recorded = provider.infoDictionary?["ALTAppGroups"] as? [String] ?? []
-        let provisioned = profile.map(provisionedAppGroups) ?? []
-        let teams = profile.map(provisionedTeamIdentifiers) ?? []
+        let source = host?.candidates?.isEmpty == true ? (host?.source ?? nested.source) : nested.source
         var checkedContainer = false
-        let id = selectAppGroup(recordedGroups: recorded, profileGroups: provisioned,
-                                signedGroups: signed, teamIdentifiers: teams) { candidate in
+        let id = selectAppGroup(candidates: shared, recordedGroups: nested.recorded,
+                                teamIdentifiers: nested.teams) { candidate in
             checkedContainer = true
             return hasContainer(candidate)
         }
         let decision: AppGroupResolutionDecision = id != nil ? .selected : (checkedContainer ? .containerDenied : .noCandidate)
-        let candidateCount = min(appGroupCandidates(recordedGroups: recorded, profileGroups: provisioned, signedGroups: signed).count,
-                                 maxReportedAppGroupCandidates)
+        let candidateCount = min(shared.count, maxReportedAppGroupCandidates)
         return .init(id: id, source: source, decision: decision, candidateCount: candidateCount)
     }
 
@@ -188,6 +226,14 @@ enum TopShelfSnapshot {
     ) -> String? {
         let candidates = appGroupCandidates(recordedGroups: recordedGroups, profileGroups: profileGroups,
                                             signedGroups: signedGroups)
+        return selectAppGroup(candidates: candidates, recordedGroups: recordedGroups,
+                              teamIdentifiers: teamIdentifiers, hasContainer: hasContainer)
+    }
+
+    private static func selectAppGroup(
+        candidates: Set<String>, recordedGroups: [String], teamIdentifiers: [String],
+        hasContainer: (String) -> Bool
+    ) -> String? {
         let candidate: String
         if candidates.contains(canonicalAppGroupID) {
             candidate = canonicalAppGroupID
@@ -349,8 +395,7 @@ enum TopShelfSnapshot {
         return teams
     }
 
-    /// Use the same signed provider bundle from both processes. The app can read its own nested
-    /// bundle, and the provider can use its own metadata without opening its containing app.
+    /// Only the bundled provider may participate. Other extensions must never supply group choices.
     static func topShelfBundle(for bundle: Bundle) -> Bundle? {
         let extensionName = "VortXTopShelf.appex"
         if bundle.bundleURL.lastPathComponent == extensionName {
