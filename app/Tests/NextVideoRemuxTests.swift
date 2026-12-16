@@ -1,4 +1,5 @@
 import Foundation
+import CoreMedia
 
 // Supply routing state to the production AVPlayer eligibility methods.
 struct CoreStream { var dv = false }
@@ -18,7 +19,21 @@ enum StreamRanking {
 }
 @MainActor enum DirectMovieOutput { static var airPlayActive = false }
 @MainActor final class Controller {
-    struct Player { var isExternalPlaybackActive = false }
+    struct Player {
+        var isExternalPlaybackActive = false
+        var seeks: [(Bool) -> Void] = []
+        mutating func seek(to: CMTime, completion: @escaping (Bool) -> Void) { seeks.append(completion) }
+    }
+    struct Clock {
+        func beginSeek(generation: UInt64, requestID: UInt64) {}
+        func finishSeek(generation: UInt64, requestID: UInt64) {}
+    }
+    let nativeStartupClock = Clock()
+    let activeLoadToken: Int? = 7
+    var seekDestination = AVPlayerRecoverySettlementPolicy.SeekDestination()
+    var itemGeneration: UInt64 = 1, playbackMountIdentity: UInt64 = 1, seekRequestGeneration: UInt64 = 0
+    var pendingSeek: Double?, pendingPlaybackIntent: AVPlayerRecoverySettlementPolicy.SeekDestination?
+    var playbackPositionSeconds = 0.0, resumedAt: Double?
     var player = Player()
     struct Picture { var isActive = false; var isTransitioning = false; var isPictureInPictureActive = false }
     var pipState = Picture()
@@ -46,11 +61,17 @@ enum StreamRanking {
                   reusing token: PlayerLoadToken) -> PlayerLoadToken {
         precondition(token == 7 && headers == nil && !live && audioSidecar == nil)
         remounts.append(original)
+        resumedAt = pendingRequestedSourcePositionSeconds ?? playbackPositionSeconds
         mountedNextVideo = nil
         return token
     }
     func route(_ token: Int = 7, stale: Bool = false) {
         reconcileMovieOutput(stale ? AVPlayerItem() : item, loadToken: token)
+    }
+    func startSeek(_ seconds: Double) {
+        seekRequestGeneration += 1
+        seekDestination.clear()
+        seekBeforeStart(playerSeconds: seconds, item: item, loadToken: 7)
     }
     /* ROUTING */
 }
@@ -101,7 +122,7 @@ final class RetryHost {
 }
 
 @main enum NextVideoRemuxTests {
-    @MainActor static func main() {
+    @MainActor static func main() async {
         for player in [AVPlayerEngineController(), AetherEngineController(), MPVMetalViewController()] as [TestPlayer] {
             RetryHost().run(terminalEventFirst: true, mounted: player)
             RetryHost().run(terminalEventFirst: false, mounted: player)
@@ -173,10 +194,30 @@ final class RetryHost {
         DirectMovieOutput.airPlayActive = false
         av.route()
         precondition(av.remounts.isEmpty)
+        av.startSeek(153)
+        precondition(av.playbackPositionSeconds == 0)
         DirectMovieOutput.airPlayActive = true
         av.route()
         av.route()
         precondition(av.remounts == [movie], "one same-token handoff solely to the admitted remote movie")
+        precondition(av.resumedAt == 153, "AirPlay while loading lost the pending resume seek")
+        av.mountedNextVideo = .init(movie: movie, transport: local)
+        av.startSeek(247)
+        av.player.seeks[0](true)
+        await Task.yield()
+        precondition(av.pendingRequestedSourcePositionSeconds == 247, "stale landing erased a newer seek")
+        av.player.seeks[1](true)
+        for _ in 0..<10 where av.pendingRequestedSourcePositionSeconds != nil { await Task.yield() }
+        precondition(av.pendingRequestedSourcePositionSeconds == nil, "a settled seek cannot override playback")
+        av.playbackPositionSeconds = 260
+        av.route()
+        precondition(av.resumedAt == 260, "AirPlay must use the clock after the seek lands")
+        av.startSeek(12)
+        precondition(av.pendingRequestedSourcePositionSeconds == nil, "other direct assets stay unchanged")
+        av.mountedNextVideo = .init(movie: movie, transport: local)
+        av.isRemuxMounted = true
+        av.startSeek(3)
+        precondition(av.pendingRequestedSourcePositionSeconds == nil, "preroll is not a source-time seek")
         DirectMovieOutput.airPlayActive = false
         precondition(!av.acceptsBufferedVideo(URL(string: "http://addon.example/movie.mp4")!, stream: ordinary))
         precondition(av.acceptsBufferedVideo(movie, stream: ordinary))

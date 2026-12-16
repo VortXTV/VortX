@@ -3390,6 +3390,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private func seekBeforeStart(playerSeconds: Double, item: AVPlayerItem, loadToken: PlayerLoadToken) {
         let generation = itemGeneration
         let requestID = seekRequestGeneration
+        // An AirPlay change can replace this movie before the native clock
+        // reaches its resume point. Remux preroll uses a different timeline.
+        let directMovie = mountedNextVideo != nil && !isRemuxMounted
+        if directMovie {
+            seekDestination.record(sourceSeconds: playerSeconds, ownership: seekDestinationOwnership)
+        }
         nativeStartupClock.beginSeek(generation: generation, requestID: requestID)
         player.seek(to: CMTime(seconds: max(playerSeconds, 0), preferredTimescale: 600)) { [weak self] finished in
             Task { @MainActor in
@@ -3397,6 +3403,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                       self.itemGeneration == generation,
                       self.seekRequestGeneration == requestID,
                       self.owns(item, loadToken: loadToken) else { return }
+                if directMovie { self.seekDestination.finish(ownership: self.seekDestinationOwnership) }
                 self.nativeStartupClock.finishSeek(generation: generation, requestID: requestID)
             }
         }
