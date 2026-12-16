@@ -12,6 +12,20 @@ struct PlayerAudioDelayControl {
     private let reading: (entry: Int64, track: Int, seconds: Double)
     var seconds: Double { reading.seconds }
 
+    var title: String {
+        #if VORTX_AETHER_ENGINE
+        if original is AetherEngineController { return String(localized: "Requested audio delay") }
+        #endif
+        return String(localized: "Sync")
+    }
+
+    var canReset: Bool {
+        #if VORTX_AETHER_ENGINE
+        if let bridge = original as? AetherEngineController, bridge.player?.requestedAudioDelaySeconds == nil { return true }
+        #endif
+        return seconds != 0
+    }
+
     init?(player: (any PlayerEngine)?, viewer: PlaybackMutationTarget, revision: UInt64) {
         guard let player, let load = player.activeLoadToken, let reading = Self.read(player, load),
               reading.seconds.isFinite else { return nil }
@@ -35,7 +49,12 @@ struct PlayerAudioDelayControl {
         case .later: next = ((seconds + 0.1) * 10).rounded() / 10
         case .reset: next = 0
         }
-        guard next.isFinite, next != seconds else { return false }
+        guard next.isFinite, next != seconds || (step == .reset && canReset) else { return false }
+        #if VORTX_AETHER_ENGINE
+        if let bridge = player as? AetherEngineController {
+            return bridge.requestAudioDelay(next, whileCurrent: { viewer.stillOwnsCurrentContext(core: core) })
+        }
+        #endif
         player.setAudioDelay(next)
         return true
     }

@@ -21,7 +21,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
     /// Styled primary text cues. AetherKit owns authored bitmap and independent secondary presentation.
     let subtitleOverlay = SubtitleOverlayView()
 
-    private(set) var activeLoadToken: PlayerLoadToken?
+    private(set) var activeLoadToken: PlayerLoadToken? {
+        didSet { if activeLoadToken == nil { issuedAudioDelay = nil } }
+    }
     private var resumeOriginSeconds = 0.0
     private var loadedResumeOriginSeconds: Double?
     private var settledProgressPosition: Double?
@@ -191,6 +193,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         setPictureZoom(1)
         #endif
         let token = loadToken ?? PlayerLoadToken()
+        let retryDelay = activeLoadToken == token ? issuedAudioDelay : nil
         // Configuration belongs to this issue, including an issue that cannot start.
         let start = !live && resumeOriginSeconds > 0 ? NSNumber(value: resumeOriginSeconds) : nil
         resumeOriginSeconds = 0
@@ -245,6 +248,15 @@ final class AetherEngineController: NSObject, PlayerEngine {
                 return token
             }
             authorise(admission)
+        }
+        // A fresh load resets the options. Supply the offset at opening so a retry needs no extra seek.
+        if let request = retryDelay, let current = request.current, current(),
+           let prepare = player.prepareAudioDelayForNextLoad {
+            issuedAudioDelay = request
+            prepare { [weak self] in
+                guard self?.activeLoadToken == token, current() else { return 0 }
+                return request.seconds
+            }
         }
         player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay) { [weak self] (error: NSError?) in
             guard let self, ownsMount(generation) else { return }
@@ -716,20 +728,26 @@ final class AetherEngineController: NSObject, PlayerEngine {
         subtitleDelay = seconds
         player?.setSubtitleDelay(seconds)
     }
-    /// The bridge exposes a setter only. Keep the last request local to this logical load.
-    private var issuedAudioDelay: (load: PlayerLoadToken, seconds: Double)?
+    private var issuedAudioDelay: (seconds: Double, current: (() -> Bool)?)?
 
     func audioDelayReading(for load: PlayerLoadToken) -> (entry: Int64, track: Int, seconds: Double)? {
         guard activeLoadToken == load, hasFirstFrame, !awaitingSeekCompletion, nativeMediaAdmission?() != false,
               let track = player?.activeAudioTrackID?.intValue, track >= 0 else { return nil }
         // The revision changes on every physical load, including a retry with the same token.
-        return (Int64(seekRevision), track, issuedAudioDelay.flatMap { $0.load == load ? $0.seconds : nil } ?? 0)
+        return (Int64(seekRevision), track, player?.requestedAudioDelaySeconds ?? issuedAudioDelay?.seconds ?? 0)
     }
 
     func setAudioDelay(_ seconds: Double) {
-        guard let player, let activeLoadToken, seconds.isFinite else { return }
-        player.setAudioDelay(seconds)
-        issuedAudioDelay = (activeLoadToken, seconds)
+        _ = requestAudioDelay(seconds, whileCurrent: nil)
+    }
+
+    func requestAudioDelay(_ seconds: Double, whileCurrent current: (() -> Bool)?) -> Bool {
+        guard let player, let activeLoadToken, seconds.isFinite, current?() != false,
+              audioDelayReading(for: activeLoadToken) != nil else { return false }
+        let requested = min(2, max(-2, seconds))
+        issuedAudioDelay = requested == 0 ? nil : (requested, current)
+        player.setAudioDelay(requested)
+        return true
     }
     func applySubtitleStyle() { subtitleOverlay.applyStyle() }
     func currentSubDelaySeconds() -> Double { subtitleDelay }

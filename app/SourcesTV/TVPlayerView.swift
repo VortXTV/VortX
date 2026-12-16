@@ -4384,10 +4384,10 @@ struct TVPlayerView: View {
             if let edit = PlayerAudioDelayControl(player: coordinator.player, viewer: playbackMutationTarget,
                                                   revision: audioDelayRevision) {
                 let now = String(format: "%+.1fs", edit.seconds)
-                rows.append(OptionRow(label: String(localized: "Sync"), isHeader: true))
+                rows.append(OptionRow(label: edit.title, isHeader: true))
                 rows.append(OptionRow(label: String(localized: "Earlier  −0.1s"), detail: now) { adjustAudioDelay(edit, .earlier) })
                 rows.append(OptionRow(label: String(localized: "Later  +0.1s"), detail: now) { adjustAudioDelay(edit, .later) })
-                if edit.seconds != 0 {
+                if edit.canReset {
                     rows.append(OptionRow(label: String(localized: "Reset")) { adjustAudioDelay(edit, .reset) })
                 }
             }

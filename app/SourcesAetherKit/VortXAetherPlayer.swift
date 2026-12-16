@@ -186,7 +186,8 @@ public final class VortXAetherPlayer {
     // MARK: Loading and transport
 
     /// `autoplay` false holds the new session paused at mount; `play()` starts it later.
-    public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool = true) async throws {
+    public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool = true,
+                     audioDelaySeconds: Double = 0) async throws {
         observationGeneration &+= 1
         #if os(iOS)
         retirePictureInPicture()
@@ -199,6 +200,7 @@ public final class VortXAetherPlayer {
         options.httpHeaders = headers ?? [:]
         options.autoplay = autoplay
         options.isLive = live
+        if audioDelaySeconds.isFinite { options.audioDelaySeconds = min(2, max(-2, audioDelaySeconds)) }
         _ = try await engine.load(url: url, startPosition: startPosition, options: options)
     }
 
@@ -232,6 +234,7 @@ public final class VortXAetherPlayer {
     }
     /// Seconds; positive presents audio later than video. The engine clamps to +/-2 s.
     public func setAudioDelay(_ seconds: Double) { engine.setAudioDelay(seconds) }
+    public var requestedAudioDelaySeconds: Double { engine.audioDelaySeconds }
     /// 0...1.
     public var volume: Double {
         get { Double(engine.volume) }

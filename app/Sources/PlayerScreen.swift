@@ -14989,10 +14989,10 @@ struct PlayerScreen: View {
             if let edit = PlayerAudioDelayControl(player: coordinator.player, viewer: playbackMutationTarget,
                                                   revision: audioDelayRevision) {
                 let now = String(format: "%+.1fs", edit.seconds)
-                rs.append(Row(label: String(localized: "Sync"), isHeader: true))
+                rs.append(Row(label: edit.title, isHeader: true))
                 rs.append(Row(label: String(localized: "Earlier  −0.1s"), detail: now) { adjustAudioDelay(edit, .earlier) })
                 rs.append(Row(label: String(localized: "Later  +0.1s"), detail: now) { adjustAudioDelay(edit, .later) })
-                if edit.seconds != 0 {
+                if edit.canReset {
                     rs.append(Row(label: String(localized: "Reset sync")) { adjustAudioDelay(edit, .reset) })
                 }
             }

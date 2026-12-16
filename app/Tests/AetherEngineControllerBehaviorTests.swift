@@ -81,13 +81,15 @@ enum SubtitleFileFetcher {
     var rates: [Double] = []
     func load(url: URL, headers: [String: String]?, live: Bool, startPosition: NSNumber?, autoplay: Bool,
               completion: @escaping (NSError?) -> Void) {
+        requestedAudioDelaySeconds = nextDelay?() ?? 0
+        nextDelay = nil
         loads.append(Load(start: startPosition?.doubleValue, autoplay: autoplay, live: live,
                           keepsPlayingInBackground: keepsPlayingInBackground))
         isPaused = !autoplay
         loadCompletions.append(completion)
         completion(nil)
     }
-    func cancelLoad() {}
+    func cancelLoad() { nextDelay = nil }
     func play() { plays += 1; isPaused = false }
     func pause() { isPaused = true }
     func stop() {
@@ -105,7 +107,13 @@ enum SubtitleFileFetcher {
     var sizeModes: [String] = []
     func setVideoSize(_ mode: String) { sizeModes.append(mode) }
     var requestedAudioDelays = [Double]()
-    func setAudioDelay(_ seconds: Double) { requestedAudioDelays.append(seconds) }
+    var requestedAudioDelaySeconds = 0.0
+    private var nextDelay: (() -> Double)?
+    func prepareAudioDelayForNextLoad(_ read: @escaping () -> Double) { nextDelay = read }
+    func setAudioDelay(_ seconds: Double) {
+        requestedAudioDelays.append(seconds)
+        requestedAudioDelaySeconds = min(2, max(-2, seconds))
+    }
     var volume = 1.0
     var currentTime = 0.0
     var duration = 600.0
@@ -570,7 +578,7 @@ enum SubtitleFileFetcher {
             fake.onFirstFrame?()
             let first = controller.audioDelayReading(for: load)
             check(first?.track == 0 && first?.seconds == 0, "the first audio track can use a zero-based index")
-            controller.setAudioDelay(0.4)
+            check(controller.requestAudioDelay(0.4, whileCurrent: { true }), "current viewer can adjust audio")
             controller.setAudioDelay(.nan)
             check(fake.requestedAudioDelays == [0.4] && controller.audioDelayReading(for: load)?.seconds == 0.4,
                   "the menu uses the last finite request for this load")
@@ -582,6 +590,8 @@ enum SubtitleFileFetcher {
             let retry = controller.audioDelayReading(for: load)
             check(retry?.entry != first?.entry && retry?.seconds == 0.4 && retry?.track == 1,
                   "a retry keeps the request and retires the old control")
+            check(fake.requestedAudioDelaySeconds == 0.4 && fake.requestedAudioDelays == [0.4],
+                  "the retry opens with the requested delay without a second live adjustment")
             let next = controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
             fake.onFirstFrame?()
             check(controller.audioDelayReading(for: load) == nil && controller.audioDelayReading(for: next)?.seconds == 0,
@@ -590,6 +600,32 @@ enum SubtitleFileFetcher {
             controller.setAudioDelay(0.9)
             check(controller.audioDelayReading(for: next) == nil && fake.requestedAudioDelays == [0.4],
                   "a retired player cannot accept delay changes")
+        }
+        do {
+            let (controller, fake) = fresh()
+            let load = controller.activeLoadToken!
+            final class Owner { var current = true }
+            let owner = Owner()
+            fake.activeAudioTrackID = 1
+            fake.onFirstFrame?()
+            check(controller.requestAudioDelay(-2.1, whileCurrent: { owner.current }) &&
+                  fake.requestedAudioDelays == [-2], "live requests respect the engine limit")
+            fake.requestedAudioDelaySeconds = -1.5
+            check(controller.audioDelayReading(for: load)?.seconds == -1.5,
+                  "the reported session option takes precedence over the previously issued request")
+            owner.current = false
+            check(!controller.requestAudioDelay(1, whileCurrent: { owner.current }),
+                  "a retired viewer cannot issue a live change")
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: load)
+            fake.onFirstFrame?()
+            check(fake.requestedAudioDelaySeconds == 0 && fake.requestedAudioDelays == [-2],
+                  "a retired viewer cannot carry audio delay into a retry")
+            _ = controller.requestAudioDelay(0.7, whileCurrent: { true })
+            _ = controller.requestAudioDelay(0, whileCurrent: { true })
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: load)
+            fake.onFirstFrame?()
+            check(fake.requestedAudioDelaySeconds == 0 && fake.requestedAudioDelays == [-2, 0.7, 0],
+                  "reset discards the pending offset without an extra seek on retry")
         }
         do {
             let (controller, fake) = fresh()

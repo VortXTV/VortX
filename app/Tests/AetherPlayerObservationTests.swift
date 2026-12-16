@@ -152,8 +152,13 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             // There are no I/O jobs or engine timers in this test-only module.
             try await Task.sleep(for: .milliseconds(10))
             check(retired.result == nil, "queued predecessor clock and inventory do not publish after synchronous stop")
+            let source = URL(string: "https://example.invalid/retry")!
+            try await player.load(url: source, headers: nil, live: false, startPosition: nil, audioDelaySeconds: -0.4)
+            check(engine.audioDelaySeconds == -0.4 && player.requestedAudioDelaySeconds == -0.4,
+                  "a retry carries the requested offset into the opening options")
             try await player.load(url: URL(string: "https://example.invalid/new")!, headers: nil,
                                   live: false, startPosition: nil)
+            check(player.requestedAudioDelaySeconds == 0, "the next load starts with fresh audio timing")
             let time = watching(player)
             let tracks = Receipt<[String]>()
             player.onTracksChanged = { tracks.record(player.audioTracks.map(\.title)) }

@@ -82,6 +82,10 @@ public protocol VortXAetherBridging: NSObjectProtocol {
 
     /// Recheck the caller's authority when the next queued load actually enters the engine.
     @objc optional func authoriseNextLoad(_ current: @escaping () -> Bool)
+    /// One admitted retry can carry the viewer's requested offset into the opening options.
+    @objc optional func prepareAudioDelayForNextLoad(_ read: @escaping () -> Double)
+    /// The delay in the session's options. Some output routes cannot apply it immediately.
+    @objc optional var requestedAudioDelaySeconds: Double { get }
 
     /// Opens a source. `startPosition` nil starts at the beginning; `autoplay` false holds the session paused
     /// until `play()`. The completion runs once, with nil on success, or an error in

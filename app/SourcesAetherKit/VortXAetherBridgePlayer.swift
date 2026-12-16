@@ -124,6 +124,11 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     // MARK: Loading and transport
 
     private var nextLoadAdmission: (() -> Bool)?
+    private var nextAudioDelay: (() -> Double)?
+
+    public func prepareAudioDelayForNextLoad(_ read: @escaping () -> Double) {
+        nextAudioDelay = read
+    }
 
     public func authoriseNextLoad(_ current: @escaping () -> Bool) {
         nextLoadAdmission = current
@@ -132,6 +137,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: NSNumber?, autoplay: Bool,
                      completion: @escaping (NSError?) -> Void) {
         let admission = nextLoadAdmission
+        let delay = nextAudioDelay
         cancelLoad()
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -148,7 +154,8 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
                 if generation == loadGeneration, admission?() == false { cancelLoad() }
             }
             do {
-                try await player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay)
+                try await player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay,
+                                      audioDelaySeconds: delay?() ?? 0)
                 completion(Task.isCancelled || generation != loadGeneration || admission?() == false ? Self.error(.cancelled) : nil)
             } catch is CancellationError {
                 completion(Self.error(.cancelled))
@@ -163,6 +170,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     /// completed. No callback may cross the gap before a replacement load enters.
     public func cancelLoad() {
         nextLoadAdmission = nil
+        nextAudioDelay = nil
         cancelSubtitlePreparation()
         loadGeneration &+= 1
         player.onSeekEvent = nil
@@ -230,7 +238,11 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     }
     public func setRate(_ rate: Double) { player.setRate(rate) }
     public func setVideoSize(_ mode: String) { player.setVideoSize(mode) }
-    public func setAudioDelay(_ seconds: Double) { player.setAudioDelay(seconds) }
+    public var requestedAudioDelaySeconds: Double { acceptsCallbacks ? player.requestedAudioDelaySeconds : 0 }
+    public func setAudioDelay(_ seconds: Double) {
+        guard seconds.isFinite, acceptsCallbacks else { return }
+        player.setAudioDelay(seconds)
+    }
     public var volume: Double {
         get { player.volume }
         set { player.volume = newValue }
