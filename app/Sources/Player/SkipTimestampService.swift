@@ -135,7 +135,7 @@ enum SkipTimestampService {
         guard let url = components.url else { return [] }
 
         let revision = await SkipTimestampStore.shared.revision(for: key)
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.timeoutInterval = 5
         VortXEdgeAuth.sign(&request)   // gated host (skip.vortx.tv /skip read): stamp X-VX-Ts / X-VX-Sig
         do {
@@ -227,7 +227,7 @@ enum SkipTimestampService {
         components.queryItems = lookup.queryItems
         guard let url = components.url else { return [] }
 
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.timeoutInterval = 5
         if let apiKey {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")

@@ -39,6 +39,7 @@ enum VortXEdgeAuth {
 actor URLSession {
     static let shared = URLSession()
     var directRequests: [URL] = []
+    var freshReads = Set<String>()
     var reads: [URL] = []
     var mappings: String?
     func prepareAnime(_ value: String?) {
@@ -66,6 +67,9 @@ actor URLSession {
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         let url = request.url!
         reads.append(url)
+        if request.cachePolicy == .reloadIgnoringLocalCacheData, let host = url.host {
+            freshReads.insert(host)
+        }
         let payload: String
         let code: Int
         if url.path.hasSuffix("/api/segments") {
@@ -475,6 +479,10 @@ enum SkipDBCompatibleTests {
         await catalogueRequests()
         await mountedAnime()
         await lookupPrivacy()
+        let fresh = await URLSession.shared.freshReads
+        for provider in ["skip.vortx.tv", "api.skipdb.tv", "private-lookup.example"] {
+            expect(fresh.contains(provider), "app cache misses bypass stale URLCache data for \(provider)")
+        }
         print("Apple direct SkipDB \(checks - failures)/\(checks) passed")
         if failures > 0 { exit(1) }
     }
