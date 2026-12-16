@@ -63,6 +63,7 @@ struct iOSSettingsView: View {
     @ObservedObject private var pinStore = SourcePinStore.shared
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @State private var serverOnline: Bool?
+    @State private var serverStatusOwner = StreamingServerConnectionPolicy.StatusOwner()
     /// Settings search query. Empty shows the full settings tree; a non-empty query filters the sections
     /// below to those whose title or any of their row keywords contain it (case-insensitive substring).
     @State private var settingsQuery = ""
@@ -452,12 +453,11 @@ struct iOSSettingsView: View {
                         try? await Task.sleep(for: .seconds(12))
                         continue
                     }
-                    let online = await StremioServer.isOnline()
+                    let online = await refreshServerStatus()
                     guard !Task.isCancelled else { return }
                     #if os(macOS)
                     refreshMacRestartFailure()
                     #endif
-                    serverOnline = effectiveDirectLinksOnly ? nil : online
                     try? await Task.sleep(for: .seconds(online ? 12 : 3))
                 }
             }
@@ -1526,7 +1526,7 @@ struct iOSSettingsView: View {
                     .font(.system(.footnote, design: .monospaced))
                     .foregroundStyle(.secondary)
                 PushLink {
-                    ServerConfigView { Task { serverOnline = await StremioServer.isOnline() } }
+                    ServerConfigView { Task { await refreshServerStatus() } }
                 } label: {
                     Label("Configure server", systemImage: "server.rack")
                 }
@@ -1954,14 +1954,18 @@ struct iOSSettingsView: View {
             guard !Task.isCancelled else { return }
             refreshMacRestartFailure()
             guard !effectiveDirectLinksOnly, !StremioServer.isCustom else { return }
-            let online = await StremioServer.isOnline()
+            await refreshServerStatus(embeddedOnly: true)
             guard !Task.isCancelled else { return }
             refreshMacRestartFailure()
-            guard !effectiveDirectLinksOnly, !StremioServer.isCustom else { return }
-            serverOnline = online
         }
     }
     #endif
+
+    @MainActor @discardableResult private func refreshServerStatus(embeddedOnly: Bool = false) async -> Bool {
+        await StremioServer.refreshStatus(serverStatusOwner, enabled: {
+            !effectiveDirectLinksOnly && (!embeddedOnly || !StremioServer.isCustom)
+        }) { serverOnline = $0 }
+    }
 
     private var serverColor: Color {
         if effectiveDirectLinksOnly { return Theme.Palette.textTertiary }

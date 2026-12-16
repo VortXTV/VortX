@@ -19,6 +19,7 @@ struct SettingsView: View {
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @EnvironmentObject private var profiles: ProfileStore
     @State private var serverOnline: Bool?
+    @State private var serverStatusOwner = StreamingServerConnectionPolicy.StatusOwner()
     /// Empty shows the category landing page. A query searches every section, across all categories.
     @State private var settingsQuery = ""
     @AppStorage("stremiox.hdrToneMapMode") private var hdrToneMapMode = "auto"   // auto / on / off
@@ -227,14 +228,17 @@ struct SettingsView: View {
                     try? await Task.sleep(for: .seconds(12))
                     continue
                 }
-                let online = await StremioServer.isOnline()
-                serverOnline = online
+                let online = await refreshServerStatus()
                 try? await Task.sleep(for: .seconds(online ? 12 : 3))
             }
         }
     }
 
     // MARK: Category navigation
+
+    @MainActor @discardableResult private func refreshServerStatus() async -> Bool {
+        await StremioServer.refreshStatus(serverStatusOwner, enabled: { !effectiveDirectLinksOnly }) { serverOnline = $0 }
+    }
 
     private var settingsLanding: some View {
         ScrollView {
@@ -958,7 +962,7 @@ struct SettingsView: View {
                     Text("The app quits immediately. Open it again from the Home Screen; the streaming server restarts with it.")
                 }
                 NavigationLink {
-                    ServerConfigView { Task { serverOnline = await StremioServer.isOnline() } }
+                    ServerConfigView { Task { await refreshServerStatus() } }
                 } label: {
                     Label("Configure server", systemImage: "server.rack")
                 }

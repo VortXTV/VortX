@@ -137,6 +137,17 @@ enum StremioServer {
         }
     }
 
+    /// A stale negative result is just as misleading as a stale successful response.
+    @MainActor @discardableResult
+    static func refreshStatus(_ owner: StreamingServerConnectionPolicy.StatusOwner,
+                              enabled: () -> Bool, publish: (Bool) -> Void) async -> Bool {
+        let custom = isCustom
+        let endpoint = custom ? base : nativeTransportBase
+        return await owner.refresh(current: {
+            enabled() && isCustom == custom && (custom ? base : nativeTransportBase) == endpoint
+        }, check: { await isOnline() }, publish: publish)
+    }
+
     /// True only when `urlString` answers /settings with HTTP 200 AND a settings body (a top-level
     /// `values` object). The body check keeps an unrelated local listener from being mistaken for our
     /// embedded server.

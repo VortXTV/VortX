@@ -62,6 +62,30 @@ private final class SettingsFixture: URLProtocol, @unchecked Sendable {
             checks.withLock { count in count += 1; return count == 1 }
         }
         precondition(!stale && checks.withLock { $0 } == 2, "the listener changed during the request")
+        let owner = P.StatusOwner()
+        var published: [Bool] = []
+        // A refresh after Save wins even if the older monitor returns a real failure later.
+        await owner.refresh(current: { true }, check: {
+            await owner.refresh(current: { true }, check: {
+                await P.probe(request, session: session)
+            }, publish: { published.append($0) })
+            return false
+        }, publish: { published.append($0) })
+        var active = true
+        await owner.refresh(current: { active }, check: {
+            active = false
+            return await P.probe(request, session: session, current: { false })
+        }, publish: { published.append($0) })
+        precondition(published == [true], "a retired result must not replace the newer server's status")
+        let cancelled = await Task { @MainActor in
+            await owner.refresh(current: { true }, check: {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return true
+            }, publish: { _ in preconditionFailure("a cancelled probe changed the badge") })
+        }.value
+        precondition(!cancelled)
+        await owner.refresh(current: { true }, check: { false }, publish: { published.append($0) })
+        precondition(published == [true, false], "the current listener may report offline")
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let server = try! String(contentsOf: app.appendingPathComponent("SourcesShared/StremioServer.swift"), encoding: .utf8)
         let view = try! String(contentsOf: app.appendingPathComponent("SourcesShared/ServerConfigView.swift"), encoding: .utf8)
@@ -69,11 +93,16 @@ private final class SettingsFixture: URLProtocol, @unchecked Sendable {
         precondition(server.contains("req.timeoutInterval = StreamingServerConnectionPolicy.timeoutSeconds"))
         precondition(server.contains("return await StreamingServerConnectionPolicy.probe(req, current: current)"))
         precondition(server.contains("isCustom == custom") && server.contains("nativeTransportBase) == endpoint"))
+        for path in ["SourcesTV/SettingsView.swift", "SourcesiOS/iOSSettingsView.swift"] {
+            let settings = try! String(contentsOf: app.appendingPathComponent(path), encoding: .utf8)
+            precondition(settings.contains("StremioServer.refreshStatus(serverStatusOwner"))
+            precondition(!settings.contains("await StremioServer.isOnline()"))
+        }
         precondition(view.contains("probe(saveIfReachable: true)") && view.contains("probe(saveIfReachable: false)"))
         precondition(view.contains("guard trimmed == entered else { return }"))
         precondition(view.contains("guard probeGeneration == generation else { return }"))
         precondition(view.contains(".onDisappear { probeGeneration &+= 1 }"))
         precondition(!view.contains("trimmed.isEmpty ? StremioServer.base : trimmed"), "blank remote test must not validate embedded server")
-        print("PASS streaming server: shared Test/Save/status contract, consistent timeout, URL validation and stale-input guard")
+        print("PASS streaming server: shared Test/Save/status contract, bounded exact endpoint, redirects, stale inputs, overlapping and cancelled status updates")
     }
 }

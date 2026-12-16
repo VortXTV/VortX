@@ -5,6 +5,22 @@ enum StreamingServerConnectionPolicy {
     static let timeoutSeconds: TimeInterval = 6
     private static let settingsLimit = 64 * 1024
 
+    /// The monitor, a saved address and a server restart can all refresh one Settings badge.
+    final class StatusOwner {
+        @MainActor private var generation: UInt64 = 0
+
+        @MainActor @discardableResult
+        func refresh(current: () -> Bool, check: @MainActor () async -> Bool, publish: (Bool) -> Void) async -> Bool {
+            guard !Task.isCancelled, current() else { return false }
+            generation &+= 1
+            let ticket = generation
+            let online = await check()
+            guard !Task.isCancelled, ticket == generation, current() else { return false }
+            publish(online)
+            return online
+        }
+    }
+
     private final class NoRedirect: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
