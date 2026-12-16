@@ -239,13 +239,8 @@ struct SkipDBSubmitView: View {
         guard let destinations, current(), !submitting, submitResult == nil, draft.issue == nil else { return }
         submitting = true
         Task { @MainActor in
-            let report = await SkipDBClient.submit(draft, to: destinations, current: current)
+            let report = await SkipDBClient.submit(draft, to: destinations, current: current, lookupDuration: durationSec)
             guard current() else { return }
-            if report.stored {
-                await SkipDBClient.invalidateCache(imdbId: imdbId, season: season,
-                                                   episode: episode, durationSeconds: durationSec)
-                guard current() else { return }
-            }
             submitting = false
             submitResult = .report(report)
             if report.stored { onSubmitted() }

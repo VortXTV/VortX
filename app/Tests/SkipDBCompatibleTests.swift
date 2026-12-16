@@ -60,13 +60,20 @@ actor URLSession {
         let description = "private-transport-marker"
     }
 
-    func data(for request: URLRequest) throws -> (Data, URLResponse) {
+    private var pendingEdit: String?
+    func editDuringRead(_ key: String) { pendingEdit = key }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         let url = request.url!
         reads.append(url)
         let payload: String
         let code: Int
         if url.path.hasSuffix("/api/segments") {
             directRequests.append(url)
+            if let pendingEdit {
+                self.pendingEdit = nil
+                await SkipTimestampStore.shared.invalidate(for: pendingEdit)
+            }
             payload = body
             code = status
         } else if url.host == "api.theintrodb.org", let mappings {
@@ -440,6 +447,20 @@ enum SkipDBCompatibleTests {
         expect(proxy.count == 1 && proxy.first?.confidence == 0.95, "proxy retains independent contract")
         expect(await SkipTimestampStore().entry(for: "vortx:tt1234567:1:2:4900")?.spans.count == 1,
                "proxy key and disk row unchanged")
+        // A delayed GET from before an edit cannot repopulate that cut or its editing hint.
+        let edited = "skipdb:v2:tt1234567:1:2:5512"
+        let sibling = "skipdb:v2:tt1234567:1:3:5512"
+        await SkipTimestampStore.shared.store(old, for: sibling)
+        await URLSession.shared.editDuringRead(edited)
+        expect(await read(mixed, 5512).isEmpty, "late response after edit is ignored")
+        expect(await SkipTimestampStore().introEstimate(for: edited) == nil, "edit survives a restart")
+        expect(await SkipTimestampStore().introEstimate(for: sibling) == 9000, "edit retains neighboring episode")
+        await URLSession.shared.editDuringRead(sibling)
+        expect(await read(mixed, 5513).count == 3, "neighbor edit cannot cancel current read")
+        let future = SkipTimestampStore.Entry(fetchedAt: Date().addingTimeInterval(86_400), spans: [], introEstimateMs: 11000)
+        await SkipTimestampStore.shared.store(future, for: "skipdb:v2:future")
+        expect(await SkipTimestampStore.shared.introEstimate(for: "skipdb:v2:future") == nil, "future hint rejected in memory")
+        expect(await SkipTimestampStore().introEstimate(for: "skipdb:v2:future") == nil, "future hint rejected on disk")
         mountedOwners()
         await catalogueRequests()
         await mountedAnime()

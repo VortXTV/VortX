@@ -132,10 +132,6 @@ fun SkipSubmitEditor(
         scope.launch {
             val result = SkipDBClient.submit(edit, destinations, current)
             if (!current()) return@launch
-            if (result.stored) {
-                SkipDBClient.invalidateCache(imdbId, season, episode, durationMs / 1000.0)
-                if (!current()) return@launch
-            }
             report = result
             submitting = false
         }

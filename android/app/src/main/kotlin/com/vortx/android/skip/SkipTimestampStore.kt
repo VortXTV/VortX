@@ -34,6 +34,16 @@ class SkipTimestampStore(private val file: File) {
 
     private val mutex = Mutex()
     private var entries: MutableMap<String, Entry>? = null
+    // Keep a revision only for explicitly edited cuts. A late GET must not undo a submission.
+    private val edits = mutableMapOf<String, Long>()
+
+    internal suspend fun revision(key: String): Long = mutex.withLock { edits[key] ?: 0L }
+
+    internal suspend fun store(entry: Entry, key: String, revision: Long): Boolean = mutex.withLock {
+        if ((edits[key] ?: 0L) != revision) return@withLock false
+        put(entry, key)
+        true
+    }
 
     suspend fun entry(key: String): Entry? = mutex.withLock {
         loadIfNeeded()
@@ -42,7 +52,9 @@ class SkipTimestampStore(private val file: File) {
         e
     }
 
-    suspend fun store(entry: Entry, key: String) = mutex.withLock {
+    suspend fun store(entry: Entry, key: String) = mutex.withLock { put(entry, key) }
+
+    private suspend fun put(entry: Entry, key: String) {
         loadIfNeeded()
         entries?.put(key, entry)
         persist()
@@ -52,6 +64,7 @@ class SkipTimestampStore(private val file: File) {
 
     suspend fun invalidate(key: String) = mutex.withLock {
         loadIfNeeded()
+        edits[key] = (edits[key] ?: 0L) + 1L
         entries?.remove(key)
         persist()
     }

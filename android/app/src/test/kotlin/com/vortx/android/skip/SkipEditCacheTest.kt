@@ -1,0 +1,82 @@
+package com.vortx.android.skip
+
+import com.vortx.android.player.extras.SkipEditPolicy.Submission
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class SkipEditCacheTest {
+    @get:Rule val directory = TemporaryFolder()
+    private val edit = Submission(true, "tt1234567", 0, 3, "intro", 1_000, 22_000, 3_604_987)
+    private val providers = SkipDBClient.Destinations("fixture", "https://MIRROR.example:443", null)
+    private val digest = "7cc0415210b60de6525a77b98f125543e08b38e6513a1bcd0ba866b275cb4f3d"
+    private val worker = "vortx:tt1234567:0:3:3600"
+    private val community = "skipdb:v2:tt1234567:0:3:3604"
+    private val custom = "customskip:v2:$digest:tt1234567:0:3:3604"
+    private val old = SkipTimestampStore.Entry(System.currentTimeMillis(),
+        listOf(StoredSpan("intro", 500, 16000, 0.9)), 15500)
+
+    @Test fun retireOnlyAcceptedDestinationsForTheEditedCutEvenAfterRestart() = runBlocking {
+        val edited = listOf(worker, community, custom)
+        val unrelated = listOf("vortx:tt1234567:0:4:3600", "skipdb:v2:tt1234567:0:3:3605",
+            "skipdb:v2:tt1234567:1:3:3604", "skipdb:v2:tt1234567:none:none:3604",
+            "customskip:v2:elsewhere:tt1234567:0:3:3604")
+        for (mask in 0..<8) {
+            val file = directory.newFile()
+            val cache = SkipTimestampStore(file)
+            for (key in edited + unrelated) cache.store(old, key)
+            val result = SkipDBClient.submit(edit, providers, { true }, { providers }, cache = cache) { url, _, _, _ ->
+                val bit = when {
+                    url.startsWith("https://skip.vortx.tv/") -> 1
+                    url.startsWith("https://api.skipdb.tv/") -> 2
+                    else -> 4
+                }
+                if (mask and bit != 0) SkipHttp.Result(201, """{"status":"approved"}""")
+                else SkipHttp.Result(429, "")
+            }
+            assertEquals(mask and 1 != 0, result.stored)
+            val reopened = SkipTimestampStore(file)
+            for ((index, key) in edited.withIndex()) {
+                val expected = old.takeIf { mask and (1 shl index) == 0 }
+                assertEquals(expected, cache.entry(key))
+                assertEquals(expected?.introEstimateMs, reopened.introEstimate(key))
+            }
+            for (key in unrelated) assertEquals(old.introEstimateMs, reopened.introEstimate(key))
+        }
+    }
+
+    @Test fun oneSubmissionCanHaveTwoReadKeysAtTheSamePublicEndpoint() = runBlocking {
+        val file = directory.newFile()
+        val cache = SkipTimestampStore(file)
+        val alias = SkipDBClient.Destinations("fixture", "https://api.skipdb.tv", null)
+        val otherKey = requireNotNull(SkipTimestampService.directCacheKey("tt1234567", 0, 3, 3604.987, alias.customBase))
+        for (key in listOf(worker, community, otherKey)) cache.store(old, key)
+        val result = SkipDBClient.submit(edit, alias, { true }, { alias }, cache = cache) { url, _, _, _ ->
+            if (url.startsWith("https://skip.vortx.tv/")) SkipHttp.Result(429, "")
+            else SkipHttp.Result(409, """{"status":"already_approved"}""")
+        }
+        assertEquals(listOf(SkipDBClient.Outcome.LIMITED, SkipDBClient.Outcome.DUPLICATE), result.receipts.map { it.outcome })
+        val reopened = SkipTimestampStore(file)
+        assertNull(reopened.entry(community))
+        assertNull(reopened.entry(otherKey))
+        assertEquals(old.introEstimateMs, reopened.introEstimate(worker))
+    }
+
+    @Test fun olderResponseCannotResurrectAnEditOrDiscardANeighbor() = runBlocking {
+        val file = directory.newFile()
+        val cache = SkipTimestampStore(file)
+        val before = cache.revision(community)
+        val neighbor = cache.revision(custom)
+        cache.invalidate(community)
+        assertFalse(cache.store(old, community, before))
+        assertTrue(cache.store(old, custom, neighbor))
+        assertNull(SkipTimestampStore(file).entry(community))
+        assertEquals(old, SkipTimestampStore(file).entry(custom))
+        assertTrue(cache.store(old, community, cache.revision(community)))
+    }
+}

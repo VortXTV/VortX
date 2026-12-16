@@ -116,6 +116,28 @@ class SkipTimestampServiceCompositionTest {
 
     private val mirrorHash = "7cc0415210b60de6525a77b98f125543e08b38e6513a1bcd0ba866b275cb4f3d"
 
+    @Test fun submissionWhileReadingCannotRestoreAnOldHitOrMiss() = runBlocking {
+        for (status in listOf(200, 404)) {
+            reset()
+            SkipConfig.provider = "skipdb"
+            CustomSkipProvider.base = "https://mirror.example"
+            val keys = mapOf(
+                vortx to "vortx:tt1234567:1:2:3600",
+                community to "skipdb:v2:tt1234567:1:2:3601",
+                custom to "customskip:v2:$mirrorHash:tt1234567:1:2:3601",
+            )
+            val body = """{"segments":{"intro":{"start_ms":0,"end_ms":12000}},"intro_length_estimate_ms":12000}"""
+            for (address in keys.keys) SkipHttp.reply(address, status, body)
+            SkipHttp.onRequest = { url -> cache.invalidate(keys.entries.single { url.startsWith(it.key) }.value) }
+            assertTrue(SkipTimestampService.candidates("tt1234567", 1, 2, 3601.7).isEmpty())
+            assertTrue(cache.writes.isEmpty())
+            SkipHttp.onRequest = null
+            val next = SkipTimestampService.candidates("tt1234567", 1, 2, 3601.7)
+            assertEquals(if (status == 200) 3 else 0, next.size)
+            assertTrue(keys.keys.all { count(it) == 2 })
+        }
+    }
+
     @Test fun exactCommunityHintNeverFetchesOrSubstitutesAnotherCutOrMirror() = runBlocking {
         SkipConfig.provider = "skipdb"
         CustomSkipProvider.base = "https://mirror.example"

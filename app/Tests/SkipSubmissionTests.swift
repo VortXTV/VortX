@@ -25,7 +25,12 @@ enum SkipTimestampService {
 }
 actor SkipTimestampStore {
     static let shared = SkipTimestampStore()
-    func invalidate(for key: String) {}
+    private var retired = Set<String>()
+    func invalidate(for key: String) { retired.insert(key) }
+    func drained() -> Set<String> {
+        defer { retired.removeAll() }
+        return retired
+    }
 }
 
 @main struct SkipSubmissionTests {
@@ -66,6 +71,15 @@ actor SkipTimestampStore {
             return (201, Data(#"{"status":"approved"}"#.utf8))
         }
         precondition(optional.receipts.map(\.outcome) == [.limited, .approved] && !optional.stored)
+        let approvedMirror = SkipDBLookup(imdbId: episode.imdbId, season: 0, episode: 1,
+            durationSeconds: 20, customBase: keyless.customBase)!.cacheKey
+        guard await SkipTimestampStore.shared.drained() == [approvedMirror] else {
+            print("FAIL approved mirror retained its stale episode despite the primary being rate limited")
+            exit(1)
+        }
+        let publicFilm = SkipDBLookup(imdbId: film.imdbId, season: nil, episode: nil, durationSeconds: 0)!.cacheKey
+        let customFilm = SkipDBLookup(imdbId: film.imdbId, season: nil, episode: nil,
+            durationSeconds: 0, customBase: all.customBase)!.cacheKey
         for mask in 0..<8 {
             var sent: [String: Int] = [:]
             let result = await Client.submit(film, to: all, current: { true }, configured: { all }) { request in
@@ -81,12 +95,28 @@ actor SkipTimestampStore {
                 return mask & (1 << index) != 0 ? (201, Data(#"{"ok":true}"#.utf8)) : (403, Data(#"{"error":"test-private"}"#.utf8))
             }
             precondition(sent.count == 3 && sent.values.allSatisfy { $0 == 1 })
+            let expected = ["test", publicFilm, customFilm].enumerated().compactMap { (i, key) in
+                mask & (1 << i) != 0 ? key : nil
+            }
+            let retired = await SkipTimestampStore.shared.drained()
+            precondition(retired == Set(expected))
             precondition(result.stored == (mask & 1 != 0) && result.receipts.count == 3)
             for (i, receipt) in result.receipts.enumerated() {
                 precondition(receipt.outcome == (mask & (1 << i) != 0 ? .submitted : .rejected))
             }
             precondition(!result.message.contains("test-") && !result.message.contains("tt1234567"))
         }
+        // A configured public mirror has a distinct read key, even though the POST is deduplicated.
+        let rounded = await Client.submit(episode, to: duplicate, current: { true }, lookupDuration: 19.9996,
+                                          configured: { duplicate }) { request in
+            if request.url!.host == "skip.vortx.tv" { return (429, Data()) }
+            return (409, Data(#"{"status":"already_approved"}"#.utf8))
+        }
+        precondition(rounded.receipts.map(\.outcome) == [.limited, .duplicate])
+        let alias = SkipDBLookup(imdbId: episode.imdbId, season: 0, episode: 1, durationSeconds: 19.9996,
+                                 customBase: duplicate.customBase)!.cacheKey
+        let aliasKeys = await SkipTimestampStore.shared.drained()
+        precondition(aliasKeys == ["skipdb:v2:tt1234567:0:1:19", alias])
         let testCases: [(Int, String, Client.Outcome)] = [
             (201, #"{"status":"pending"}"#, .pending), (200, #"{"status":"approved"}"#, .approved),
             (409, #"{"status":"already_approved"}"#, .duplicate), (409, #"{"error":"hidden","conflicting_segment_id":17}"#, .conflict),

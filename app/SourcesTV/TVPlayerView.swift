@@ -4788,12 +4788,9 @@ struct TVPlayerView: View {
         skipEditSubmitting = true
         refreshPanelRowsPreservingAccessibilityFocus()
         Task { @MainActor in
-            let report = await SkipDBClient.submit(edit, to: editor.destinations, current: current)
+            let report = await SkipDBClient.submit(edit, to: editor.destinations, current: current, lookupDuration: cut)
             guard current() else { return }
             if report.stored {
-                await SkipDBClient.invalidateCache(imdbId: meta.libraryId, season: meta.season,
-                                                   episode: meta.episode, durationSeconds: cut)
-                guard current() else { return }
                 skipEditSubmittedKeys.insert(key)
                 invalidateSkipLookup()
                 fetchSkipTimestamps()

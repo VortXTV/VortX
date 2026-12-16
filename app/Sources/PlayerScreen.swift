@@ -12511,12 +12511,9 @@ struct PlayerScreen: View {
         let cut = duration
         skipDBSubmitting = true
         Task { @MainActor in
-            let report = await SkipDBClient.submit(request, to: editor.destinations, current: { skipDBCurrent(editor) })
+            let report = await SkipDBClient.submit(request, to: editor.destinations, current: { skipDBCurrent(editor) }, lookupDuration: cut)
             guard skipDBCurrent(editor) else { return }
             if report.stored {
-                await SkipDBClient.invalidateCache(imdbId: meta.libraryId, season: meta.season,
-                                                   episode: meta.episode, durationSeconds: cut)
-                guard skipDBCurrent(editor) else { return }
                 skipDBSubmittedKeys.insert("\(meta.libraryId):\(meta.season ?? 0):\(meta.episode ?? 0):\(request.kind)")
                 invalidateSkipLookup()
                 fetchSkipTimestamps()

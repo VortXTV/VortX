@@ -112,6 +112,8 @@ object SkipTimestampService {
             return candidatesFrom(cached.spans, durationSeconds, confidence = 0.95)
         }
 
+        val cache = store
+        val revision = cache?.revision(key) ?: 0L
         val lookup = if (season != null && episode != null) "imdb:$imdbId:$season:$episode" else "imdb:$imdbId"
         // skip.vortx.tv is a gated host, so SkipHttp signs it. The `key` query is not part of the signed
         // message (VortXEdgeAuth signs METHOD + path + ts only), so its values need no special encoding.
@@ -124,7 +126,8 @@ object SkipTimestampService {
         val spans = parseVortXSkip(res.body) ?: return emptyList()
         Log.i(TAG, "${spans.size} spans from VortX")
         // A miss returns {"segments": {}} 200; store it so a missing title costs one ask per day.
-        store?.store(SkipTimestampStore.Entry(System.currentTimeMillis(), spans, null), key)
+        val entry = SkipTimestampStore.Entry(System.currentTimeMillis(), spans, null)
+        if (cache?.store(entry, key, revision) == false) return emptyList()
         return candidatesFrom(spans, durationSeconds, confidence = 0.95)
     }
 
@@ -205,7 +208,22 @@ object SkipTimestampService {
     /// parameterized by base URL + key. Partition mirrors by endpoint without storing the URL.
     private suspend fun customSkip(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double): List<SegmentCandidate> {
         val base = CustomSkipProvider.baseURL() ?: return emptyList()
-        val endpoint = runCatching { URL(base) }.getOrNull() ?: return emptyList()
+        return skipDBCompatible(
+            base = base, apiKey = SkipConfig.customSkipKey(),
+            cachePrefix = customPrefix(base) ?: return emptyList(),
+            imdbId = imdbId, season = season, episode = episode, durationSeconds = durationSeconds,
+        )
+    }
+
+    internal fun directCacheKey(
+        imdbId: String, season: Int?, episode: Int?, durationSeconds: Double, customBase: String?,
+    ): String? {
+        val prefix = if (customBase == null) COMMUNITY_CACHE else customPrefix(customBase) ?: return null
+        return directLookup(prefix, imdbId, season, episode, durationSeconds)?.key
+    }
+
+    private fun customPrefix(base: String): String? {
+        val endpoint = runCatching { URL(base) }.getOrNull() ?: return null
         val normalized = buildString {
             append(endpoint.protocol.lowercase()).append("://")
             endpoint.userInfo?.let { append(it).append('@') }
@@ -216,11 +234,7 @@ object SkipTimestampService {
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(normalized.toByteArray())
             .joinToString("") { "%02x".format(it) }
-        return skipDBCompatible(
-            base = base, apiKey = SkipConfig.customSkipKey(),
-            cachePrefix = "customskip:v2:$digest",
-            imdbId = imdbId, season = season, episode = episode, durationSeconds = durationSeconds,
-        )
+        return "customskip:v2:$digest"
     }
 
     /// Shared read path for any SkipDB-compatible `<base>/api/segments` endpoint. Keyed by IMDB id only.
@@ -234,17 +248,20 @@ object SkipTimestampService {
             return candidatesFrom(cached.spans, durationSeconds)
         }
 
+        val cache = store
+        val revision = cache?.revision(key) ?: 0L
         val headers = if (apiKey != null) mapOf("Authorization" to "Bearer $apiKey") else emptyMap()
         // No VortX signing here: skipdb.tv and the custom mirror are third-party hosts (SkipHttp's sign() is
         // a no-op for them anyway).
         val res = SkipHttp.request("GET", "$base/api/segments?$query", headers = headers)
         if (res.status == 404) {
-            store?.store(SkipTimestampStore.Entry.miss(), key)
+            cache?.store(SkipTimestampStore.Entry.miss(), key, revision)
             return emptyList()
         }
         if (res.status != 200) return emptyList()
         val parsed = parseSkipDB(res.body) ?: return emptyList()
-        store?.store(SkipTimestampStore.Entry(System.currentTimeMillis(), parsed.first, parsed.second), key)
+        val entry = SkipTimestampStore.Entry(System.currentTimeMillis(), parsed.first, parsed.second)
+        if (cache?.store(entry, key, revision) == false) return emptyList()
         return candidatesFrom(parsed.first, durationSeconds)
     }
 

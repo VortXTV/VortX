@@ -126,6 +126,7 @@ enum SkipTimestampService {
         components.queryItems = [URLQueryItem(name: "key", value: lookup)]
         guard let url = components.url else { return [] }
 
+        let revision = await SkipTimestampStore.shared.revision(for: key)
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
         VortXEdgeAuth.sign(&request)   // gated host (skip.vortx.tv /skip read): stamp X-VX-Ts / X-VX-Sig
@@ -139,7 +140,7 @@ enum SkipTimestampService {
             log.info("\(media.spans.count, privacy: .public) spans from VortX")
             // A miss returns {"segments": {}} 200; store it so a missing title costs one ask per day.
             let entry = SkipTimestampStore.Entry(fetchedAt: Date(), spans: media.spans, introEstimateMs: nil)
-            await SkipTimestampStore.shared.store(entry, for: key)
+            guard await SkipTimestampStore.shared.store(entry, for: key, ifUnchanged: revision) else { return [] }
             return candidates(from: media.spans, duration: durationSeconds, confidence: 0.95)
         } catch {
             log.info("VortX skip transport or response failure")
@@ -212,6 +213,7 @@ enum SkipTimestampService {
         if let cached = await SkipTimestampStore.shared.entry(for: key) {
             return candidates(from: cached.spans, duration: durationSeconds)
         }
+        let revision = await SkipTimestampStore.shared.revision(for: key)
         let base = customBase ?? "https://api.skipdb.tv"
         guard var components = URLComponents(string: base + "/api/segments") else { return [] }
         components.queryItems = lookup.queryItems
@@ -227,7 +229,7 @@ enum SkipTimestampService {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else { return [] }
             if http.statusCode == 404 {
-                await SkipTimestampStore.shared.store(.miss(), for: key)
+                _ = await SkipTimestampStore.shared.store(.miss(), for: key, ifUnchanged: revision)
                 return []
             }
             guard http.statusCode == 200 else { return [] }
@@ -235,7 +237,7 @@ enum SkipTimestampService {
             if media.cacheable {
                 let entry = SkipTimestampStore.Entry(fetchedAt: Date(), spans: media.spans,
                                                      introEstimateMs: media.introEstimateMs)
-                await SkipTimestampStore.shared.store(entry, for: key)
+                guard await SkipTimestampStore.shared.store(entry, for: key, ifUnchanged: revision) else { return [] }
             }
             return candidates(from: media.spans, duration: durationSeconds)
         } catch {
@@ -391,6 +393,16 @@ actor SkipTimestampStore {
     }
 
     private var entries: [String: Entry]?
+    // Only explicit edits need a revision. A late lookup must not undo an accepted submission.
+    private var edits: [String: UUID] = [:]
+
+    func revision(for key: String) -> UUID? { edits[key] }
+
+    func store(_ entry: Entry, for key: String, ifUnchanged revision: UUID?) -> Bool {
+        guard edits[key] == revision else { return false }
+        store(entry, for: key)
+        return true
+    }
 
     private var fileURL: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -400,7 +412,7 @@ actor SkipTimestampStore {
     func entry(for key: String) -> Entry? {
         loadIfNeeded()
         guard let entry = entries?[key] else { return nil }
-        guard Date().timeIntervalSince(entry.fetchedAt) < Self.ttl(for: entry) else { return nil }
+        guard Self.fresh(entry, at: Date()) else { return nil }
         return entry
     }
 
@@ -408,6 +420,11 @@ actor SkipTimestampStore {
     /// worth re-asking tomorrow but not every play.
     private static func ttl(for entry: Entry) -> TimeInterval {
         entry.spans.isEmpty ? 86_400 : 14 * 86_400
+    }
+
+    private static func fresh(_ entry: Entry, at now: Date) -> Bool {
+        let age = now.timeIntervalSince(entry.fetchedAt)
+        return age >= 0 && age < ttl(for: entry)
     }
 
     func store(_ entry: Entry, for key: String) {
@@ -425,6 +442,7 @@ actor SkipTimestampStore {
 
     func invalidate(for key: String) {
         loadIfNeeded()
+        edits[key] = UUID()
         entries?[key] = nil
         if let data = try? JSONEncoder().encode(entries) {
             try? data.write(to: fileURL, options: .atomic)
@@ -480,7 +498,7 @@ actor SkipTimestampStore {
         // re-encode in store(), stops carrying expired entries forever.
         let now = Date()
         entries = decoded.compactMapValues(\.entry).filter {
-            now.timeIntervalSince($0.value.fetchedAt) < Self.ttl(for: $0.value)
+            Self.fresh($0.value, at: now)
         }
     }
 }
