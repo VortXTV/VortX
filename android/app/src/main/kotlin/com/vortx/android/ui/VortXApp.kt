@@ -1610,7 +1610,7 @@ fun VortXApp(
                                 // choice: mark it userForcedSource so the player lets it play
                                 // instead of condemning it again (the never-poison gates stay on).
                                 playing = if (manualSourcePick) {
-                                    pb.playable.atSourceSwitchPosition(retryResumePositionMs, playable).copy(userForcedSource = true)
+                                    pb.playable.atSourceSwitchPosition(retryResumePositionMs, historyIdentity.playable).copy(userForcedSource = true)
                                 } else {
                                     pb.playable
                                 }

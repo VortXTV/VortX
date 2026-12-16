@@ -775,7 +775,7 @@ fun TvApp(
                         playerVm.clearPlayback()
                         retryingSource = false
                         playing = if (manualSourcePick) {
-                            state.playable.atSourceSwitchPosition(retryResumePositionMs, playable).copy(userForcedSource = true)
+                            state.playable.atSourceSwitchPosition(retryResumePositionMs, historyIdentity.playable).copy(userForcedSource = true)
                         } else state.playable
                         manualSourcePick = false
                     }

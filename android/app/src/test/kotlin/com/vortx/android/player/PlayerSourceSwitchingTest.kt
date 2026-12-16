@@ -59,6 +59,9 @@ class PlayerSourceSwitchingTest {
         assertSame(state.playable, history.playable)
         assertEquals(0L, history.playable.startPositionMs)
         val first = history
+        // Manual recovery compares to failed B, even though the outer player was initially opened with A.
+        assertEquals(0L, initial.atSourceSwitchPosition(42000L, history.playable).startPositionMs)
+        assertEquals(42000L, first.playable.atSourceSwitchPosition(42000L, history.playable).startPositionMs)
         switch(serverFile("b"))
         assertSame(state.playable, history.playable)
         assertEquals(42000L, history.playable.startPositionMs)
@@ -68,6 +71,8 @@ class PlayerSourceSwitchingTest {
         switch(Playable("https://fixture.invalid/one", "Other source"))
         assertSame(state.playable, history.playable)
         val ordinary = history
+        assertEquals(0L, initial.atSourceSwitchPosition(42000L, ordinary.playable).startPositionMs)
+        assertEquals(42000L, ordinary.playable.atSourceSwitchPosition(42000L, ordinary.playable).startPositionMs)
         switch(Playable("https://fixture.invalid/two", "Another source"))
         assertSame(ordinary, history)
         switch(serverFile("a"))
