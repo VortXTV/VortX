@@ -264,6 +264,55 @@ struct MediaServerIdentityBoundaryTests {
         expect(MediaServerCoordinator.shared.lastLookupID == "tmdb:94997" && !tmdb.groups.isEmpty,
                "the selected TMDB episode identifies its series even under a different catalogue namespace")
         let count = MediaServerCoordinator.shared.calls
+        // The shared index intentionally reduces the selected video's ID to a title.
+        // Only the media server must verify it still refers to this exact episode.
+        let special = target("tt0903747", season: 0, episode: 3)
+        let otherSeason = SourceIndexIdentity.mediaServerTarget(
+            preferring: special, metaID: "tt0903747", videoID: "tt0903747:1:3")
+        tmdb.refresh(imdb: "tt0903747", season: 0, episode: 3, title: "Example", publicationTarget: otherSeason)
+        await Task.yield()
+        expect(MediaServerCoordinator.shared.calls == count && tmdb.groups.isEmpty &&
+               !tmdb.ownerStateForTesting.hasTask,
+               "a conflicting canonical episode ID cannot select a season-zero file")
+        func episodePage(_ meta: String, _ video: String, _ season: Int?, _ episode: Int?,
+                         defaultVideo: String? = nil) -> SourceIndexIdentity.MediaServerTarget? {
+            let selected = SourceIndexIdentity.Roles(catalogID: meta, defaultVideoID: defaultVideo,
+                                                      currentVideoID: video, kind: .series)
+            let page = SourceIndexIdentity.publicationTarget(selected, season: season ?? 0, episode: episode)
+            return SourceIndexIdentity.mediaServerTarget(preferring: page, metaID: meta, videoID: video,
+                                                         season: season, episode: episode)
+        }
+        for meta in ["tt0903747", "tmdb:94997", "local:71"] {
+            expect(episodePage(meta, meta + ":0:3", nil, nil) == nil &&
+                   episodePage(meta, meta + ":0:3", nil, 3) == nil &&
+                   episodePage(meta, meta + ":0:3", 0, nil) == nil,
+                   "a default season or an episode ID cannot fill absent selected coordinates")
+            expect(episodePage(meta, meta + ":1:3", 0, 3) == nil &&
+                   episodePage(meta, meta + ":0:4", 0, 3) == nil &&
+                   episodePage(meta, meta + ":00:3", 0, 3) == nil &&
+                   episodePage(meta, meta + ":0:0", 0, 0) == nil,
+                   "wrong or noncanonical episode identifiers remain unavailable")
+            let exact = episodePage(meta, meta + ":0:3", 0, 3)
+            let imdb = meta.hasPrefix("tt") ? meta : nil
+            expect(exact?.lookup(imdb: imdb, season: 0, episode: 3) != nil &&
+                   exact?.lookup(imdb: imdb, season: 1, episode: 3) == nil &&
+                   exact?.lookup(imdb: imdb, season: nil, episode: nil) == nil,
+                   "a proved special cannot be rebound to a different season or a movie")
+        }
+        let opaqueA = episodePage("local:71", "v8", 1, 8)
+        let opaqueB = episodePage("local:71", "v8", 2, 8)
+        expect(opaqueA != nil && opaqueB != nil &&
+               SourceIndexIdentity.mediaServerMergeAuthorization(published: opaqueA, page: opaqueB) == nil,
+               "a reused opaque video ID cannot merge a stale server episode")
+        expect(episodePage("tmdb:94997", "tt0903747:0:3", 0, 3, defaultVideo: "tt0903747:1:1")?.token ==
+               "tt0903747:0:3" &&
+               episodePage("kitsu:123", "tmdb:94997:0:3", 0, 3)?
+                .lookup(imdb: nil, season: 0, episode: 3)?.providerID == "tmdb:94997",
+               "a selected episode may provide the only external title ID independently of the default video")
+        expect(episodePage("tmdb:movie:94997", "tt0903747:0:3", 0, 3) == nil &&
+               episodePage("tt0903747:1:3", "tt0903747:0:3", 0, 3) == nil &&
+               episodePage("tt0903747", "tmdb:94997:1:3", 0, 3) == nil,
+               "an IMDb role cannot override another role's contradictory episode or title kind")
         for (meta, video) in [("tmdb:94997", "tmdb:777:1:2"), ("tmdb:94997", "tmdb:94997:1:3"),
                               ("tmdb:movie:94997", "tmdb:94997:1:2"), ("tmdb:0", "unknown"),
                               ("kitsu:123", "tmdb:94997:1:3"), ("kitsu:123", "tmdb:movie:94997"),

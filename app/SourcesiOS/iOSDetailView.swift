@@ -181,7 +181,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
             && (requiredChoice == nil || SeriesSourceSticky.admits(requiredChoice))
     }
     guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: seriesId, videoID: v.id,
-        season: v.season ?? defaultSeason, episode: v.episode, title: seriesName,
+        season: v.season, episode: v.episode, title: seriesName, indexSeasonFallback: defaultSeason,
         providers: sourceOwner.providers(seriesID: seriesId, videoID: v.id), wantedAddon: wantedAddon,
         deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
         isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return nil }
@@ -6166,7 +6166,7 @@ struct iOSEpisodeStreams: View {
                 target: episodeTarget, torBox: torboxSearch, sourceIndex: sourceIndex,
                 isSignedIn: VortXSyncManager.shared.isSignedIn
             )
-            mediaServers.refresh(imdb: showIdentity.titleID, season: auxiliarySeason, episode: auxiliaryEpisode,
+            mediaServers.refresh(imdb: showIdentity.titleID, season: shownVideo.season, episode: shownVideo.episode,
                                  title: meta.name, year: SourceTitleMatch.year(from: meta.releaseInfo), publicationTarget: mediaServerTarget)
             refreshSourceIndex()
         }
@@ -6175,7 +6175,7 @@ struct iOSEpisodeStreams: View {
                 target: episodeTarget, torBox: torboxSearch, sourceIndex: sourceIndex,
                 isSignedIn: VortXSyncManager.shared.isSignedIn
             )
-            mediaServers.refresh(imdb: showIdentity.titleID, season: auxiliarySeason, episode: auxiliaryEpisode,
+            mediaServers.refresh(imdb: showIdentity.titleID, season: shownVideo.season, episode: shownVideo.episode,
                                  title: meta.name, year: SourceTitleMatch.year(from: meta.releaseInfo), publicationTarget: mediaServerTarget)
             refreshSourceIndex()
             scheduleSourceRefresh()
@@ -7308,7 +7308,8 @@ struct iOSEpisodeStreams: View {
     }
     private var mediaServerTarget: SourceIndexIdentity.MediaServerTarget? {
         SourceIndexIdentity.mediaServerTarget(
-            preferring: episodeTarget, metaID: meta.id, videoID: shownVideo.id
+            preferring: episodeTarget, metaID: meta.id, videoID: shownVideo.id,
+            season: shownVideo.season, episode: shownVideo.episode
         )
     }
 
@@ -7400,7 +7401,7 @@ struct iOSEpisodeStreams: View {
             sourceOwner.isCurrent && SeriesSourceSticky.admits(choice)
         }
         guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: meta.id, videoID: v.id,
-            season: v.season ?? season, episode: v.episode, title: meta.name,
+            season: v.season, episode: v.episode, title: meta.name, indexSeasonFallback: season,
             defaultVideoID: meta.behaviorHints?.defaultVideoId,
             providers: sourceOwner.providers(seriesID: meta.id, videoID: v.id), wantedAddon: wantedAddon,
             deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
@@ -7529,7 +7530,7 @@ struct iOSEpisodeStreams: View {
             episode: targetEpisode
         )
         let mediaTarget = SourceIndexIdentity.mediaServerTarget(
-            preferring: target, metaID: meta.id, videoID: v.id
+            preferring: target, metaID: meta.id, videoID: v.id, season: v.season, episode: v.episode
         )
         AuxiliarySourcePipeline.refresh(
             target: target, torBox: preloadTorboxSearch, sourceIndex: preloadSourceIndex,
@@ -7537,7 +7538,7 @@ struct iOSEpisodeStreams: View {
         )
         preloadMediaServers.refresh(
             imdb: titleID,
-            season: targetSeason,
+            season: v.season,
             episode: targetEpisode,
             title: meta.name,
             publicationTarget: mediaTarget

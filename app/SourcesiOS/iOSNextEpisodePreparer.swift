@@ -241,10 +241,10 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let titleID = SourceIndexIdentity.resolve(roles).titleID
         let target = SourceIndexIdentity.publicationTarget(roles, season: targetSeason, episode: targetEpisode)
         let mediaTarget = SourceIndexIdentity.mediaServerTarget(preferring: target, metaID: context.seriesID,
-                                                                 videoID: video.id)
+            videoID: video.id, season: video.season, episode: video.episode)
         AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex,
                                         isSignedIn: context.signedInToVortX)
-        mediaServers.refresh(imdb: titleID, season: targetSeason, episode: targetEpisode,
+        mediaServers.refresh(imdb: titleID, season: video.season, episode: targetEpisode,
                              title: context.seriesName, publicationTarget: mediaTarget)
         let auxiliary = await awaitAuxiliarySettlement(torbox: torbox, sourceIndex: sourceIndex,
                                                        mediaServers: mediaServers,

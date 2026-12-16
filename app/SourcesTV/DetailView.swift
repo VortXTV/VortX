@@ -4340,7 +4340,7 @@ struct CoreStreamList: View {
                                  title: meta?.name, year: titleMatchTarget?.year, publicationTarget: mediaServerTarget)
             refreshSourceIndex()
         }
-        .onChange(of: mediaServerTarget, initial: false) { _, _ in
+        .onChange(of: SourceRefreshKey(publication: auxiliaryTarget, server: mediaServerTarget), initial: false) { _, _ in
             sourcesOwner = NativeDownloadOwner()
             AuxiliarySourcePipeline.refresh(
                 target: auxiliaryTarget, torBox: torboxSearch, sourceIndex: sourceIndex,
@@ -4607,12 +4607,24 @@ struct CoreStreamList: View {
         )
     }
 
+    // A rejected server target must not hide an episode change from the other contributors.
+    private struct SourceRefreshKey: Equatable {
+        let publication: SourceIndexIdentity.TargetResolution
+        let server: SourceIndexIdentity.MediaServerTarget?
+    }
+
     private var mediaServerTarget: SourceIndexIdentity.MediaServerTarget? {
         guard !isLive else { return nil }
+        if let episodeStreamId {
+            return SourceIndexIdentity.mediaServerTarget(
+                preferring: auxiliaryTarget, metaID: meta?.libraryId ?? titleIdentity.titleID,
+                videoID: episodeStreamId, season: meta?.season, episode: meta?.episode
+            )
+        }
         return SourceIndexIdentity.mediaServerTarget(
             preferring: auxiliaryTarget,
             metaID: meta?.libraryId ?? titleIdentity.titleID,
-            videoID: episodeStreamId ?? meta?.videoId
+            videoID: meta?.videoId
         )
     }
 

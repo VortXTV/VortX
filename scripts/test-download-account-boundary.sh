@@ -445,7 +445,7 @@ check(count(tv, '@State private var sourcesOwner = NativeDownloadOwner()') === 1
 check(ordered(tv, ['downloadChip(ready: watchReady) {', 'let owner = sourcesOwner', 'guard owner.ownsDevice else { return }', 'requestDownload { Task { await downloadBest(best, owner: owner) } }']),
   'Apple TV Download best refuses once the owner its list was requested for left');
 check(tv.includes('        .onAppear {\n            sourcesOwner = NativeDownloadOwner()\n            sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,')
-  && tv.includes('        .onChange(of: mediaServerTarget, initial: false) { _, _ in\n            sourcesOwner = NativeDownloadOwner()\n')
+  && tv.includes('        .onChange(of: SourceRefreshKey(publication: auxiliaryTarget, server: mediaServerTarget), initial: false) { _, _ in\n            sourcesOwner = NativeDownloadOwner()\n')
   && ordered(slice(tv, '    private func refindSources() {', '\n    }\n'), ['sourcesOwner = NativeDownloadOwner()', 'performRefindLoad?()']),
   'the Apple TV source list captures the owner as it requests its sources');
 

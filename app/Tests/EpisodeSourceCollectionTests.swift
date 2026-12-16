@@ -73,6 +73,9 @@ struct AddonDescriptor: Decodable { let transportUrl: String; let manifest: Addo
 @MainActor final class MediaServerSource {
     var publishedTarget: SourceIndexIdentity.MediaServerTarget?
     var groups: [CoreStreamSourceGroup] = []
+    var settledGroups: [CoreStreamSourceGroup] {
+        publishedTarget == nil || FixtureAuxiliary.neverSettles ? [] : groups
+    }
     func settlementState(for: SourceIndexIdentity.MediaServerTarget?) -> SourceContributorSettlement { FixtureAuxiliary.neverSettles ? .pending : .terminal }
     func clearResults() { FixtureAuxiliary.clearCount += 1; publishedTarget = nil; groups = [] }
     func refresh(imdb: String?, season: Int?, episode: Int?, title: String?, publicationTarget: SourceIndexIdentity.MediaServerTarget?) {
@@ -240,6 +243,23 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         try? await Task.sleep(for: .milliseconds(10)); cancelled.cancel()
         check(await cancelled.value == nil, "parent cancellation rejects partial output")
         check(FixtureAuxiliary.clearCount == 18, "each isolated auxiliary owner cleaned exactly once")
+        func rows(_ videoID: String, season: Int?, episode: Int?, fallback: Int? = nil) async -> [String]? {
+            await EpisodeSourceCollection.collect(seriesID: seriesID, videoID: videoID,
+                season: season, episode: episode, title: "Fixture", indexSeasonFallback: fallback,
+                providers: [], wantedAddon: nil,
+                deadline: ProcessInfo.processInfo.systemUptime + 1, isSignedIn: false, fetch: fetch,
+                isCurrent: { true })?.map(\.addon)
+        }
+        check(await rows("E3", season: nil, episode: nil) == ["aux", "aux"],
+              "missing episode coordinates retain shared contributors but never request a server movie")
+        check(await rows("\(seriesID):1:3", season: 0, episode: 3) == ["aux", "aux"],
+              "contradictory episode leaves the non-server collection unchanged")
+        check(await rows("\(seriesID):0:3", season: 0, episode: 3) == ["aux", "aux", "media"],
+              "explicit season-zero special still merges eligible server files")
+        check(await rows("\(seriesID):0:3", season: nil, episode: 3, fallback: 0) == ["aux", "aux"],
+              "the index keeps its display season without granting a server special")
+        check(await rows("E3", season: nil, episode: 3, fallback: 2) == ["aux", "aux"],
+              "a regular display season does not authorize an opaque episode")
         account.streamSources = []
         check(newOwner.isCurrent && newOwner.sources(for: "E8") == sources, "native-only inventory works without Stremio token or legacy sources")
         account.streamSources = Array(sources.reversed())

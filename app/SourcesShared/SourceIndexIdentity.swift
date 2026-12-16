@@ -173,14 +173,17 @@ enum SourceIndexIdentity {
             let token: String
             let metaID: String?
             let videoID: String?
+            let season: Int?
+            let episode: Int?
         }
 
         private let storage: Storage
 
         var token: String { storage.token }
 
-        fileprivate init(token: String, metaID: String? = nil, videoID: String? = nil) {
-            storage = Storage(token: token, metaID: metaID, videoID: videoID)
+        fileprivate init(token: String, metaID: String? = nil, videoID: String? = nil,
+                         season: Int? = nil, episode: Int? = nil) {
+            storage = Storage(token: token, metaID: metaID, videoID: videoID, season: season, episode: episode)
         }
 
         /// A missing provider id permits the usual title search. Conflicting
@@ -189,6 +192,7 @@ enum SourceIndexIdentity {
         func lookup(imdb: String?, season: Int?, episode: Int?) -> Lookup? {
             guard (season == nil) == (episode == nil),
                   (0...9999).contains(season ?? 0), (0...9999).contains(episode ?? 0) else { return nil }
+            if storage.season != nil, season != storage.season || episode != storage.episode { return nil }
             guard let meta = storage.metaID else {
                 guard let imdb, SourceIndexIdentity.imdbTitleID(imdb) == imdb,
                       SourceIndexIdentity.contentKey(titleID: imdb, season: season, episode: episode) == token
@@ -253,13 +257,57 @@ enum SourceIndexIdentity {
         videoID: String? = nil
     ) -> MediaServerTarget? {
         switch page {
-        case .target:
+        case let .target(target):
+            if let season = target.season, let episode = target.episode, let videoID,
+               !matchesServerVideo(videoID, metaID: metaID, imdb: target.titleID,
+                                   season: season, episode: episode) { return nil }
             return mediaServerTarget(page: page)
         case .absent:
             return mediaServerTarget(metaID: metaID, videoID: videoID)
         case .mismatch:
             return nil
         }
+    }
+
+    /// Episode pages must supply the selected video's own coordinates. A display season, a
+    /// default video or an absent pair cannot authorize a special or a title-wide lookup.
+    static func mediaServerTarget(
+        preferring page: TargetResolution, metaID: String?, videoID: String,
+        season: Int?, episode: Int?
+    ) -> MediaServerTarget? {
+        guard let season, let episode, (0...9999).contains(season), (1...9999).contains(episode),
+              let target = mediaServerTarget(preferring: page, metaID: metaID, videoID: videoID),
+              target.lookup(imdb: page.target?.titleID, season: season, episode: episode) != nil else { return nil }
+        if page.target != nil { return target }
+        guard matchesServerVideo(videoID, metaID: metaID, imdb: nil, season: season, episode: episode)
+        else { return nil }
+        // An opaque catalogue can reuse a video key after a metadata correction.
+        // Keep the proved coordinates in both the publication and the lookup.
+        return MediaServerTarget(token: "episode:\(season):\(episode)|\(target.token)",
+                                 metaID: metaID, videoID: videoID, season: season, episode: episode)
+    }
+
+    private static func matchesServerVideo(_ raw: String, metaID: String?, imdb: String?,
+                                           season: Int, episode: Int) -> Bool {
+        guard let video = mediaServerFallbackPart(raw), video != metaID,
+              metaID == nil || mediaServerFallbackPart(metaID) != nil else { return false }
+        let suffix = ":\(season):\(episode)"
+        for case let role? in [metaID, video] {
+            if role.lowercased().hasPrefix("tt"), role.dropFirst(2).first?.isNumber == true {
+                guard let imdb, role == imdb + suffix || (role == metaID && role == imdb) else { return false }
+            }
+        }
+        if video.lowercased().hasPrefix("tmdb:") || metaID?.lowercased().hasPrefix("tmdb:") == true {
+            guard let rawTarget = mediaServerTarget(metaID: metaID, videoID: video),
+                  rawTarget.lookup(imdb: nil, season: season, episode: episode) != nil else { return false }
+        }
+        // Other catalogues may use opaque keys, including absolute episode numbers.
+        // Only interpret a pair explicitly attached to this catalogue's title ID.
+        if let meta = metaID, video.hasPrefix(meta + ":"),
+           video.dropFirst(meta.count + 1).contains(":") {
+            return video == meta + suffix
+        }
+        return true
     }
 
     /// A media-server merge capability bound to one sealed published token.

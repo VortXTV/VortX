@@ -13538,7 +13538,7 @@ struct TVPlayerView: View {
         let mediaTarget = SourceIndexIdentity.mediaServerTarget(
             preferring: target,
             metaID: currentMeta?.libraryId ?? titleID,
-            videoID: next.id
+            videoID: next.id, season: next.season, episode: next.episode
         )
         AuxiliarySourcePipeline.refresh(
             target: target, torBox: preloadTorboxSearch, sourceIndex: preloadSourceIndex,

@@ -257,7 +257,8 @@ enum EpisodeSourceCollection {
 
     @MainActor
     static func collect(seriesID: String, videoID: String, season: Int?, episode: Int?, title: String?,
-                        defaultVideoID: String? = nil, providers: [EpisodeSourceProvider], wantedAddon: String?,
+                        indexSeasonFallback: Int? = nil, defaultVideoID: String? = nil,
+                        providers: [EpisodeSourceProvider], wantedAddon: String?,
                         deadline: TimeInterval, isSignedIn: Bool,
                         fetch: @escaping Fetch = { await fetchStreams($0, episodeID: $1, timeout: $2) },
                         fetchMetadata: @escaping MetadataFetch = { await fetchMetadataStreams($0, titleID: $1, episodeID: $2, timeout: $3) },
@@ -268,8 +269,9 @@ enum EpisodeSourceCollection {
         let roles = SourceIndexIdentity.Roles(catalogID: seriesID, defaultVideoID: defaultVideoID,
                                                currentVideoID: videoID, kind: .series)
         let titleID = SourceIndexIdentity.resolve(roles).titleID
-        let target = SourceIndexIdentity.publicationTarget(roles, season: season, episode: episode)
-        let mediaTarget = SourceIndexIdentity.mediaServerTarget(preferring: target, metaID: seriesID, videoID: videoID)
+        let target = SourceIndexIdentity.publicationTarget(roles, season: season ?? indexSeasonFallback, episode: episode)
+        let mediaTarget = SourceIndexIdentity.mediaServerTarget(preferring: target, metaID: seriesID, videoID: videoID,
+                                                               season: season, episode: episode)
         // A snapshot is usable only for the title whose owner admitted this request.
         let exactProviders = providers.map {
             EpisodeSourceProvider(source: $0.source, videoID: $0.videoID, streamID: $0.streamID,
