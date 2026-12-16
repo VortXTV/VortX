@@ -2749,7 +2749,7 @@ class DetailViewModel(
                     }
                 },
                 // A stopped or still preparing TorBox wait is already said on its source row.
-                onFailure = { if (it is TorBoxWaitShownOnRow) Playback.Idle else Playback.Failed(it.message ?: "Could not start this source.") },
+                onFailure = { if (it is TorBoxWaitShownOnRow) Playback.Idle else Playback.Failed(it) },
             )
             if (!publishPlaybackResolve(resolveLease, nextPlayback, chosen)) return@launch
             // Persistence follows successful publication. A failed resolve, blank URL, superseded target, or
@@ -3418,7 +3418,7 @@ class DetailViewModel(
                         ),
                     )
                 },
-                onFailure = { Playback.Failed(it.message ?: "Could not start this source.") },
+                onFailure = { Playback.Failed(it) },
             )
             if (!publishPlaybackResolve(resolveLease, nextPlayback, best)) return@launch
             if (nextPlayback is Playback.Ready &&
@@ -4708,7 +4708,10 @@ sealed interface Playback {
     data class Ready(val playable: Playable, val admission: () -> Boolean = { true }) : Playback {
         fun isAdmitted(): Boolean = playable.providerIsCurrent() && runCatching(admission).getOrDefault(false)
     }
-    data class Failed(val message: String) : Playback
+    data class Failed(val message: String, val retryServerVersion: Boolean = false) : Playback {
+        internal constructor(cause: Throwable) : this(cause.message ?: "Could not start this source.",
+            cause is com.vortx.android.engine.ServerPositionUnavailable)
+    }
 }
 
 private fun <T> Result<T>.toUiState(): UiState<T> = fold(

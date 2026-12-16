@@ -2993,10 +2993,11 @@ internal class NativeCatalogRepository(
                 if (binding?.server != null) return@owned synchronized(this) {
                     requireCurrent()
                     val captured = binding.context.copy()
-                    val offset = editionResume.selected(read.owner, captured, binding.server, automatic) { session.resolve(it, read.owner) }
+                    val checkedPosition = editionResume.selected(read.owner, captured, binding.server, automatic) { session.resolve(it, read.owner) }
                     requireCurrent()
                     check(playable.providerIsCurrent()) { "Server source changed" }
                     check(automatic?.current() != false) { "Choose a server version to play." }
+                    val offset = checkedPosition ?: throw ServerPositionUnavailable()
                     (playable.playbackLease as? MediaServerPlayback)?.bindProgress(captured)
                     val resolved = playable.copy(playbackContext = captured, startPositionMs = offset)
                     if (automatic == null) resolved else resolved.copy(providerAdmission = {

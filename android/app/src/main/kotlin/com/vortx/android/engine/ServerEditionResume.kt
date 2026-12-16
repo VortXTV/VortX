@@ -12,6 +12,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 
+internal class ServerPositionUnavailable : IllegalStateException(
+    "Couldn’t check your saved position. Select this version again in Sources to retry."
+)
+
 /** Local consent only. Every change retires the identity held by selections, receipts and pending clicks. */
 internal class ServerEditionTrial {
     class Choice(val available: Boolean, val permits: ((String?) -> Boolean)? = null)
@@ -115,40 +119,45 @@ internal class ServerEditionResume(
         return if (candidates.size == 1 && !candidates.first().requiresEditionResume) Automatic(0) else null
     }
 
-    /** The foreground resolver mints a distinct context even for a repeat selection of the same row. */
+    /** Zero means no matching position. Null means a known position could not be verified.
+     * A failed or cancelled lookup must leave the receipt available for a fresh tap. */
     fun selected(owner: VortxNativeOwner, context: PlaybackContext, server: MediaServerSelection,
                  automatic: Automatic? = null,
-                 resolve: (JSONObject) -> JSONObject): Long {
-        val local = receipt
-        forgetReceipt()
+                 resolve: (JSONObject) -> JSONObject): Long? {
+        fun noPosition(): Long { forgetReceipt(); return 0L }
         pending.removeAll { it.context.get().let { captured -> captured == null || captured === context } }
         if (!enabled() || context.nativeSessionRevision != owner.revision ||
-            context.owner != PlaybackContext.Owner(owner.profileID, true) || context.videoId.isBlank()) return 0
-        val viewer = PlaybackOwnerEpoch.capture() ?: return 0
-        val access = currentAccess(owner) ?: return 0
-        val file = server.editionDigest ?: return 0
+            context.owner != PlaybackContext.Owner(owner.profileID, true) || context.videoId.isBlank()) return noPosition()
+        val viewer = PlaybackOwnerEpoch.capture() ?: return noPosition()
+        val access = currentAccess(owner) ?: return noPosition()
+        val file = server.editionDigest ?: return noPosition()
         val generation = MediaServerRepository.configurationBoundary.value
         val video = ServerEditionHistory.video(owner, context)
         val device = access as? ServerEditionHistory.Grant
         val digest = if (device == null) ServerEditionHistory.digest("resume-v1", video, owner.revision, generation, file)
             else ServerEditionHistory.proof(device, video, file)
         val next = Selection(context, server, digest, viewer, access, generation, owner, video, automatic)
-        if (!next.current(currentAccess(owner))) return 0
-        pending.add(next)
+        if (!next.current(currentAccess(owner))) return noPosition()
+        val local = receipt
         val previous = if (device != null) history()?.saved(device, video)
             else local?.takeIf { it.viewer === viewer && it.access === access }?.point
-        if (previous == null || previous.digest != digest) return 0
+        if (previous == null || previous.digest != digest) {
+            pending.add(next)
+            return noPosition()
+        }
         val request = JSONObject().put("kind", "edition_resume").put("version", 1)
             .put("profileId", owner.profileID).put("id", context.videoId)
             .put("selectedEdition", digest).put("recordedEdition", previous.digest)
             .put("offsetMs", previous.offset).put("durationMs", previous.duration).put("updatedAt", previous.updatedAt)
         // Older engines reject this query. Title-only history cannot establish an edition.
-        val reply = query(resolve, request) ?: return 0
+        val reply = query(resolve, request) ?: return null
+        val offset = reply.integer("offsetMs") ?: return null
         if (reply.length() != 3 || reply.opt("kind") != "edition_resume" || reply.integer("version") != 1L ||
-            reply.integer("offsetMs") != previous.offset || !enabled() || !next.current(currentAccess(owner)) ||
-            (device != null && history()?.saved(device, video) !== previous)) return 0
-        if (device == null) receipt = local
-        return previous.offset
+            (offset != 0L && offset != previous.offset) || !enabled() || !next.current(currentAccess(owner)) ||
+            (if (device != null) history()?.saved(device, video) !== previous else receipt !== local)) return null
+        pending.add(next)
+        if (offset == 0L || device != null) forgetReceipt()
+        return offset
     }
 
     fun begin(context: PlaybackContext) {

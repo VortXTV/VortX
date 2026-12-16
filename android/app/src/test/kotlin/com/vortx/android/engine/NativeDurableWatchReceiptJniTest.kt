@@ -400,9 +400,14 @@ class NativeDurableWatchReceiptJniTest {
                 assertNull(repo.preferredServerCopy(alternative, null, listOf(alternative)))
                 assertNull(repo.preferredServerCopy(selected, null, listOf(selected, selected)))
                 assertTrue(repo.resolve(alternative, null).isFailure)
-                val again = repo.resolve(selected, null).getOrThrow()
+                val resolution = repo.resolve(selected, null)
+                if (!expected) {
+                    assertTrue("An unsupported engine cannot verify a saved position", resolution.isFailure)
+                    return@use
+                }
+                val again = resolution.getOrThrow()
                 try {
-                    assertEquals(if (expected) 20001L else 0L, again.startPositionMs)
+                    assertEquals(20001L, again.startPositionMs)
                     val owner = repo.continueWatchingOwner()
                     val old = repo.beginPlaybackSession(again.playbackContext, owner).getOrThrow()
                     val switch = repo.resolveExplicitPick(alternative, null).getOrThrow()
@@ -415,7 +420,7 @@ class NativeDurableWatchReceiptJniTest {
                         repo.endPlaybackSession(next, 21234, 100000).getOrThrow()
                         assertEquals(alternative, repo.preferredServerCopy(selected, null, rows))
                         val reopened = repo.resolve(alternative, null).getOrThrow()
-                        try { assertEquals(if (expected) 21234L else 0L, reopened.startPositionMs) }
+                        try { assertEquals(21234L, reopened.startPositionMs) }
                         finally { reopened.playbackLease?.close() }
                     } finally { switch.playbackLease?.close() }
                 } finally { again.playbackLease?.close() }
@@ -427,6 +432,12 @@ class NativeDurableWatchReceiptJniTest {
 
     @Test fun automaticEditionCannotOutliveConsentDuringTheNativeLookup() = runBlocking {
         checkEditionLaunch(revokeDuringLookup = true)
+        checkEditionLaunch(revokeDuringLookup = true, explicit = true)
+    }
+
+    @Test fun failedEditionCheckReleasesTheAttemptAndRetriesTheExactVisibleRow() = runBlocking {
+        checkEditionLaunch(failFirst = true)
+        checkEditionLaunch(failFirst = true, explicit = true)
     }
 
     @Test fun automaticEditionIsStillCheckedWhileReadyAwaitsHandoff() = runBlocking {
@@ -446,7 +457,7 @@ class NativeDurableWatchReceiptJniTest {
         checkEditionLaunch(overlap = true)
     }
 
-    private suspend fun checkEditionLaunch(revokeDuringLookup: Boolean = false,
+    private suspend fun checkEditionLaunch(revokeDuringLookup: Boolean = false, failFirst: Boolean = false,
                                            explicit: Boolean = false, start: Boolean = false, overlap: Boolean = false) {
         val native = bindings()
         val directory = Files.createTempDirectory(File("build").toPath(), "edition-launch-").toFile()
@@ -463,6 +474,7 @@ class NativeDurableWatchReceiptJniTest {
                 if (JSONObject(request).optString("kind") == "edition_resume") {
                     lookups++
                     if (revokeDuringLookup) revoke()
+                    if (failFirst && lookups == 1) return """{"kind":"error","code":"checkpoint_uncertain"}"""
                 }
                 return native.resolve(handle, request)
             }
@@ -482,13 +494,23 @@ class NativeDurableWatchReceiptJniTest {
                 }.collect { update -> rows = update.groups.flatMap { it.streams }.filter { it.isMediaServer } }
                 val row = rows.single()
                 assertEquals(row, repo.preferredServerCopy(row, null, rows))
+                if (failFirst) {
+                    val failed = if (explicit) repo.resolveExplicitPick(row, null) else repo.resolve(row, null)
+                    try {
+                        assertTrue("Uncertain position must never launch", failed.isFailure)
+                        assertTrue(failed.exceptionOrNull() is ServerPositionUnavailable)
+                        assertTrue(failed.exceptionOrNull()?.message?.contains("retry") == true)
+                        assertEquals(row, repo.preferredServerCopy(row, null, rows))
+                    } finally { failed.getOrNull()?.playbackLease?.close() }
+                }
                 val result = if (explicit) repo.resolveExplicitPick(row, null) else repo.resolve(row, null)
                 try {
-                    assertEquals(1, lookups)
+                    assertEquals(if (failFirst) 2 else 1, lookups)
                     if (revokeDuringLookup) {
-                        assertTrue("A stale automatic pick must not launch at zero", result.isFailure)
+                        assertTrue("A stale position check must not launch at zero", result.isFailure)
                     } else {
                         val ready = result.getOrThrow()
+                        if (failFirst) assertEquals(20001L, ready.startPositionMs)
                         assertTrue(ready.providerIsCurrent())
                         if (overlap) repo.resolveExplicitPick(row, null).getOrThrow().playbackLease?.close()
                         if (start) {
@@ -585,10 +607,11 @@ class NativeDurableWatchReceiptJniTest {
             assertEquals(20001L, resume.getLong("offsetMs"))
             assertEquals(100000L, resume.getLong("durationMs"))
             assertTrue(resume.getLong("updatedAt") > 0L)
-            val again = fixture.play(repo)
+            val again = runCatching { fixture.play(repo) }
             try {
-                assertEquals(if (expected == "1") 20001L else 0L, again.startPositionMs)
-            } finally { again.playbackLease?.close() }
+                if (expected == "1") assertEquals(20001L, again.getOrThrow().startPositionMs)
+                else assertTrue("An unsupported engine cannot verify a saved position", again.isFailure)
+            } finally { again.getOrNull()?.playbackLease?.close() }
             val query = queries.single()
             assertEquals(20001L, query.getLong("offsetMs"))
             assertEquals(resume.getLong("updatedAt"), query.getLong("updatedAt"))

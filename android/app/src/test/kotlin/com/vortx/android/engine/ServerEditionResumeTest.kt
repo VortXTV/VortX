@@ -142,27 +142,57 @@ class ServerEditionResumeTest {
         assertEquals(0L, gate.selected(owner, context, replacement) { fail("Picker retired the old receipt"); reply() })
         record(replacement)
         assertEquals(20001L, gate.selected(owner, context, fixture.selection()) { reply() })
-        assertEquals(0L, gate.selected(owner, context, fixture.selection()) { fixture.access = Any(); reply() })
+        assertNull(gate.selected(owner, context, fixture.selection()) { fixture.access = Any(); reply() })
     }
 
     @Test fun oldOrUnexpectedResponseNeverSuppliesATitlePosition() {
         val invalid = listOf(reply().put("kind", "resume_point"), reply().put("version", 2),
             reply().put("version", 1.0), reply().put("version", "1"), reply().put("extra", 0),
             reply().put("offsetMs", JSONObject.NULL), reply().put("offsetMs", 20000),
-            reply().put("offsetMs", 0), reply().put("offsetMs", "20001"), reply().put("offsetMs", 20001.0),
+            reply().put("offsetMs", 0.0), reply().put("offsetMs", "20001"), reply().put("offsetMs", 20001.0),
             reply().put("offsetMs", true))
         for (response in invalid) {
             record()
-            assertEquals(0L, gate.selected(owner, context, selected) { response })
+            assertNull(gate.selected(owner, context, selected) { response })
+            assertEquals(20001L, gate.selected(owner, context.copy(), fixture.selection()) { reply() })
         }
         record()
-        assertEquals(0L, gate.selected(owner, context, selected) { error("Unsupported") })
+        assertNull(gate.selected(owner, context, selected) { error("Unsupported") })
         record()
-        assertEquals(0L, gate.selected(owner, context, selected) { enabled = false; reply() })
+        assertNull(gate.selected(owner, context, selected) { enabled = false; reply() })
         assertEquals(0L, gate.selected(owner, context, selected) { fail("Disabled"); reply() })
         enabled = true
         record()
-        assertEquals(0L, gate.selected(owner, context, selected) { fixture.current = false; reply() })
+        assertNull(gate.selected(owner, context, selected) { fixture.current = false; reply() })
+    }
+
+    @Test fun uncertainCheckpointKeepsThePositionForRetryWithoutMintingAPendingLaunch() {
+        record()
+        val failed = context.copy()
+        val result = gate.selected(owner, failed, selected) { error("checkpoint unavailable") }
+        assertEquals(20001L, gate.selected(owner, context.copy(), fixture.selection()) { reply() })
+        assertNull(result)
+        gate.begin(failed)
+        assertNull(gate.beforeReport(failed) { fail("Failed lookup cannot write progress"); point })
+    }
+
+    @Test fun cancellationIsTerminalAndASeparateTapCanVerifyTheSamePosition() {
+        record()
+        val cancelled = kotlinx.coroutines.CancellationException("viewer left")
+        val error = runCatching { gate.selected(owner, context.copy(), selected) { throw cancelled } }.exceptionOrNull()
+        assertSame(cancelled, error)
+        assertEquals(20001L, gate.selected(owner, context.copy(), selected) { reply() })
+    }
+
+    @Test fun verifiedZeroRetiresTheSessionPointAndAnUnrelatedCutNeverUsesIt() {
+        record()
+        assertEquals(0L, gate.selected(owner, context, selected) { reply().put("offsetMs", 0) })
+        assertEquals(0L, gate.selected(owner, context.copy(), selected) { fail("Cleared point"); reply() })
+        record()
+        assertNull(gate.selected(owner, context, selected) { error("checkpoint unavailable") })
+        val other = fixture.selection(hit = fixture.hit.copy(itemVersion = "new-cut"))
+        assertEquals(0L, gate.selected(owner, context.copy(), other) { fail("New cut"); reply() })
+        assertEquals(0L, gate.selected(owner, context.copy(), selected) { fail("Retired point"); reply() })
     }
 
     @Test fun refusedUnchangedMalformedOrUnprovedProgressCannotMintAReceipt() {
@@ -267,7 +297,7 @@ class ServerEditionResumeTest {
         on()
         noReceipt()
         record()
-        assertEquals(0L, gate.selected(owner, context, selected) { off(); on(); reply() })
+        assertNull(gate.selected(owner, context, selected) { off(); on(); reply() })
         noReceipt()
         gate.begin(context)
         val prior = gate.beforeReport(context) { JSONObject().put("kind", "resume_point").put("resume", JSONObject.NULL) }
@@ -318,7 +348,7 @@ class ServerEditionResumeTest {
                 fail("Wrong episode"); reply()
             })
             val grant = requireNotNull(history.grant(account, profile))
-            assertEquals(0L, gate.selected(again, reopened, fixture.selection()) {
+            assertNull(gate.selected(again, reopened, fixture.selection()) {
                 assertTrue(history.change(account, profile, grant, false))
                 assertTrue(history.change(account, profile, null, true))
                 assertFalse(history.change(account, profile, grant, false))

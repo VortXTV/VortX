@@ -669,6 +669,13 @@ fun DetailScreen(
         if (currentDetail != null && viewModel.choosingDownloadSource && sourcesOpen && viewModel.isRouteAdmissionCurrent())
             detailListState.requestScrollToItem(2 + detailFacts)
     }
+    LaunchedEffect(viewModel, playback) {
+        if ((playback as? Playback.Failed)?.retryServerVersion == true &&
+            viewModel.playback.value === playback && viewModel.isRouteAdmissionCurrent()) {
+            sourcesOpen = true
+            detailListState.requestScrollToItem(2 + detailFacts)
+        }
+    }
     LaunchedEffect(episodeBrowseAnchor, currentDetail?.id, railItemIndex) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
         if (currentDetail?.videos?.any { it.id == anchor.videoId } != true) return@LaunchedEffect

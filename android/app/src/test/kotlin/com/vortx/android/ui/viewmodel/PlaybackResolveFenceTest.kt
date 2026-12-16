@@ -15,6 +15,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackResolveFenceTest {
+    @Test fun serverPositionFailureRevealsThePickerOnlyForTheCurrentPlaybackAttempt() {
+        val unavailable = Playback.Failed(com.vortx.android.engine.ServerPositionUnavailable())
+        assertTrue(unavailable.retryServerVersion)
+        assertFalse(Playback.Failed(IllegalStateException(unavailable.message)).retryServerVersion)
+        val source = detailViewModelSource()
+        assertEquals(2, source.split("Playback.Failed(it)").size - 1)
+        val path = "src/main/kotlin/com/vortx/android/ui/screens/DetailScreen.kt"
+        val screen = listOf(File(path), File("app/$path"), File("android/app/$path")).first(File::isFile).readText()
+        val recovery = screen.substringAfter("if ((playback as? Playback.Failed)?.retryServerVersion == true", "")
+            .substringBefore("LaunchedEffect(episodeBrowseAnchor")
+        assertTrue("viewModel.playback.value === playback" in recovery)
+        assertTrue("viewModel.isRouteAdmissionCurrent()" in recovery)
+        assertTrue("sourcesOpen = true" in recovery)
+        assertTrue("detailListState.requestScrollToItem(" in recovery)
+        assertFalse("playBest(" in recovery || "resolveExplicitPick(" in recovery)
+    }
+
     @Test fun aTransferredPlayerSurvivesVmClearAndAnUncollectedPlayerClosesOnce() {
         var closed = 0
         val ready = Playback.Ready(Playable("https://example.invalid/video", "Episode",
