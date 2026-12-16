@@ -166,7 +166,7 @@ object PlexClient {
 /// resolve the show, then `/library/metadata/{ratingKey}/allLeaves` scored on parentIndex/index. A title+year
 /// `/search` is the fallback. Direct play: `{serverUrl}{Media.Part.key}?X-Plex-Token=<token>` (original file).
 /// URLs are tried in discovered order; the first that answers is remembered for the actor's lifetime.
-class PlexProvider internal constructor(config: MediaServerConfig, private val clientId: String,
+class PlexProvider internal constructor(private val config: MediaServerConfig, private val clientId: String,
     private val http: MediaServerHttp) : MediaServerProvider {
     constructor(config: MediaServerConfig, clientId: String) : this(config, clientId, MediaServerHttp())
 
@@ -210,30 +210,50 @@ class PlexProvider internal constructor(config: MediaServerConfig, private val c
     }
 
     private fun editions(items: List<Metadatum>): List<MediaServerHit> {
+        // Count even unusable declarations. A fragment of a rejected stack is never a standalone film.
+        val claims = mutableMapOf<String, Int>()
+        for (item in items) for (version in item.media) {
+            val parts = version.optJSONArray("Part") ?: continue
+            for (index in 0 until parts.length()) {
+                val part = parts.optJSONObject(index) ?: continue
+                val id = part.serverId("id")
+                // A corrupt declaration can still identify a file by its key.
+                val pathId = (part.opt("key") as? String)?.takeIf { it.startsWith("/library/parts/") }
+                    ?.removePrefix("/library/parts/")?.substringBefore('/')
+                for (claimed in setOfNotNull(id, pathId)) claims[claimed] = (claims[claimed] ?: 0) + 1
+            }
+        }
         val uniqueItems = items.groupBy { it.ratingKey }.values.mapNotNull { it.singleOrNull() }
         val hits = uniqueItems.flatMap { item ->
             item.media.groupBy { it.serverId("id") }.values.mapNotNull { versions ->
-                versions.singleOrNull()?.let { hit(item, it) }
+                val version = versions.singleOrNull() ?: return@mapNotNull null
+                val parts = version.optJSONArray("Part") ?: return@mapNotNull null
+                if ((0 until parts.length()).any { claims[parts.optJSONObject(it)?.serverId("id")] != 1 }) null
+                else hit(item, version)
             }
         }
-        // The same part advertised for several different encodes cannot identify the requested file.
-        return orderedEditions(hits.groupBy { it.partId }.values.mapNotNull { it.singleOrNull() }, items.size > 1)
+        return orderedEditions(hits, items.size > 1)
     }
 
     private fun hit(m: Metadatum, media: JSONObject): MediaServerHit? {
         val editionId = media.serverId("id") ?: return null
-        if (!media.isNull("partCount") && media.serverAmount("partCount") != 1L) return null
-        val parts = media.optJSONArray("Part")?.takeIf { it.length() == 1 } ?: return null
+        val parts = media.optJSONArray("Part") ?: return null
+        val stack = if (parts.length() > 1) {
+            PlexStack.parse(config, m.base, m.ratingKey ?: return null, editionId, media) ?: return null
+        } else {
+            if (!media.isNull("partCount") && media.serverAmount("partCount") != 1L) return null
+            null
+        }
         val part = parts.optJSONObject(0) ?: return null
         val partId = part.serverId("id") ?: return null
         val key = (part.opt("key") as? String)?.takeIf { validPlexPart(it, partId) } ?: return null
         if (listOf("accessible", "exists").any {
                 !part.isNull(it) && part.opt(it) != true && part.opt(it)?.toString() != "1"
             }) return null
-        val url = m.base + key + "?X-Plex-Token=" + enc(token)
+        val url = if (stack == null) m.base + key + "?X-Plex-Token=" + enc(token) else ""
         val width = media.serverDimension("width")
         val height = media.serverDimension("height")
-        val streams = part.optJSONArray("Stream")
+        val streams = if (stack == null) part.optJSONArray("Stream") else null
         val video = (0 until (streams?.length() ?: 0)).mapNotNull { streams?.optJSONObject(it) }
             .singleOrNull { it.optIntOrNull("streamType") == 1 }
         return MediaServerHit(
@@ -247,15 +267,17 @@ class PlexProvider internal constructor(config: MediaServerConfig, private val c
             streamUrl = url,
             serverId = serverId,
             serverName = serverName.serverText(token) ?: "My Server",
-            sizeBytes = part.serverAmount("size"),
-            fileName = serverFileLabel(part.opt("file") as? String).serverText(token),
+            sizeBytes = stack?.sizeBytes ?: part.serverAmount("size"),
+            fileName = if (stack == null) serverFileLabel(part.opt("file") as? String).serverText(token) else null,
             editionId = editionId,
-            partId = partId,
+            partId = partId.takeIf { stack == null },
+            partCount = stack?.count ?: 1,
+            plexStack = stack,
             mediaSourceCount = m.mediaCount,
             // A denial is binding. An affirmative metadata hint alone never grants a download.
             canDownload = if (m.downloadDenied || media.plexDownloadDenied() || part.plexDownloadDenied()) false else null,
             editionLabel = m.editionTitle,
-            hasAlternateCuts = m.editionTitle != null,
+            hasAlternateCuts = stack != null || m.editionTitle != null,
             width = width,
             height = height,
             videoRange = (video?.opt("videoRange") as? String).serverText(token)
@@ -263,7 +285,7 @@ class PlexProvider internal constructor(config: MediaServerConfig, private val c
             videoProfile = (video?.opt("profile") as? String).serverText(token)
                 ?: (media.opt("videoProfile") as? String).serverText(token),
             bitrate = media.serverAmount("bitrate")?.takeIf { it <= Long.MAX_VALUE / 1000 }?.times(1000),
-            durationMs = part.serverAmount("duration") ?: media.serverAmount("duration"),
+            durationMs = stack?.durationMs ?: part.serverAmount("duration") ?: media.serverAmount("duration"),
         )
     }
 

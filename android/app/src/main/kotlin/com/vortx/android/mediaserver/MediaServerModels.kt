@@ -82,6 +82,7 @@ data class MediaServerHit(
     internal val progressSeason: Int? = null,
     internal val progressEpisode: Int? = null,
     internal val decoderMatch: Boolean = false,
+    internal val plexStack: PlexStack? = null,
 ) {
     override fun toString() = "MediaServerHit($kind)"
 }

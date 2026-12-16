@@ -37,6 +37,7 @@ internal class MediaServerSelection(
 
     /** Row identity alone cannot prove an unchanged timeline after a file replacement or user change. */
     internal val editionDigest: String? by lazy {
+        hit.plexStack?.let { return@lazy if (it.matches(config, hit)) it.digest else null }
         if (config.id != hit.serverId || config.kind != hit.kind || config.baseUrl.isBlank() || config.apiKey.isBlank() ||
             (hit.kind != MediaServerKind.PLEX && config.userId.isBlank()) ||
             hit.itemId.isBlank() || hit.editionId.isNullOrBlank() || hit.partId.isNullOrBlank() ||
@@ -57,7 +58,8 @@ internal class MediaServerSelection(
 
     internal fun accepts(source: StreamSource, mounted: () -> Boolean): Boolean =
         !source.nativePlaybackToken.isNullOrBlank() && source == row.copy(nativePlaybackToken = source.nativePlaybackToken) &&
-            config.id == hit.serverId && config.kind == hit.kind && hit.partCount == 1 && current() && mounted()
+            config.id == hit.serverId && config.kind == hit.kind &&
+            (hit.plexStack?.matches(config, hit) ?: (hit.partCount == 1)) && current() && mounted()
 
     fun originalDownload(source: StreamSource, mounted: () -> Boolean): MediaServerOriginal? {
         if (!accepts(source, mounted) || (hit.sizeBytes ?: 0) <= 0 || !validServerField(config.apiKey)) return null
@@ -81,7 +83,8 @@ internal class MediaServerSelection(
     fun resolve(source: StreamSource, mounted: () -> Boolean): Playable {
         check(accepts(source, mounted)) { "Server source changed. Reload sources." }
         val active = { current() && mounted() }
-        val target = when (config.kind) {
+        val stack = hit.plexStack?.mount().orEmpty()
+        val target = if (stack.isNotEmpty()) "" else when (config.kind) {
             MediaServerKind.JELLYFIN, MediaServerKind.EMBY -> {
                 check(hit.editionId == hit.mediaSourceId && hit.partId == hit.mediaSourceId) {
                     "Server version changed. Reload sources."
@@ -107,7 +110,7 @@ internal class MediaServerSelection(
         check(target != null && target == hit.streamUrl) { "Server file changed. Reload sources." }
         val auth = if (config.kind == MediaServerKind.JELLYFIN) config.accessHeaders().getValue("Authorization") else null
         val lease = MediaServerPlayback("vortx-server://media/${UUID.randomUUID()}", target, auth, active, refusal, calls,
-            kind = config.kind, editionHandle = editionDigest,
+            kind = config.kind, editionHandle = editionDigest, periods = stack,
             segmentReader = ServerSegmentReader.forSelection(config, hit, calls),
             progressTarget = JellyfinProgressTarget.forSelection(config, hit),
             plexPartId = hit.partId.takeIf { config.kind == MediaServerKind.PLEX && hit.editionId != null },

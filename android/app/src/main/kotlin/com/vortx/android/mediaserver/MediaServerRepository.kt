@@ -553,6 +553,7 @@ object MediaServerRepository {
     internal fun synthetic(hit: MediaServerHit): StreamSource {
         val descParts = buildList {
             add("Direct Play")
+            hit.plexStack?.let { add(it.count.toString() + " parts") }
             add("Media3 only · private server login")
             hit.container?.takeIf { it.isNotEmpty() }?.let { add(it) }
             hit.sizeBytes?.takeIf { it > 0 }?.let { add(byteSize(it)) }
@@ -567,7 +568,7 @@ object MediaServerRepository {
         val legacyId = "${hit.serverId}\u0000${hit.itemId}\u0000${hit.mediaSourceId.orEmpty()}"
         // Jellyfin and Emby already included the media-source id. Plex needs both Media and Part.
         val identity = if (hit.kind == MediaServerKind.PLEX && hit.editionId != null)
-            "$legacyId\u0000${hit.editionId}\u0000${hit.partId}" else legacyId
+            "$legacyId\u0000${hit.editionId}\u0000${hit.plexStack?.rowKey ?: hit.partId}" else legacyId
         val quality = hit.resolution?.let { "${it}p" }
         val rowId = "server-${hit.kind.wire}-" + UUID.nameUUIDFromBytes(identity.toByteArray())
         val source = StreamSource(

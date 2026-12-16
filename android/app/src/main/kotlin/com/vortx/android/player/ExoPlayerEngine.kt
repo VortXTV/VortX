@@ -44,6 +44,7 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import com.vortx.android.player.warm.NextVideoPlayback
 import com.vortx.android.player.audio.AudioRoute
+import androidx.media3.exoplayer.source.ConcatenatingMediaSource2
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -262,9 +263,29 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         return _state.value.sessionAudioPreset.selected == preset
     }
 
+    private fun validServerTimeline(ended: Boolean): Boolean {
+        val lease = lastPlayable?.playbackLease as? MediaServerPlayback ?: return true
+        if (lease.periods.isEmpty()) return true
+        if (player.currentMediaItem?.localConfiguration?.tag !== embeddedReferenceLoad) return !ended
+        val timeline = player.currentTimeline
+        val pending = timeline.isEmpty || timeline.getWindow(0, Timeline.Window()).isPlaceholder
+        if (pending && !ended) return true
+        val period = Timeline.Period()
+        if (!pending && timeline.windowCount == 1 &&
+            lease.validTimeline(timeline.periodCount, player.currentPeriodIndex, player.currentPosition, ended) { i ->
+                timeline.getPeriod(i, period).durationMs.takeUnless { it == C.TIME_UNSET || period.isPlaceholder }
+            }) return true
+        interruptServerPlayback(lease)
+        return false
+    }
+
     private val listener = object : Player.Listener {
+        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+            if (!serverInterrupted) validServerTimeline(false)
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
-            if (serverInterrupted) return
+            if (serverInterrupted || !validServerTimeline(playbackState == Player.STATE_ENDED)) return
             _state.value = _state.value.withPlaybackStatus(
                 buffering = playbackState == Player.STATE_BUFFERING,
                 ended = playbackState == Player.STATE_ENDED,
@@ -309,6 +330,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         // In-stream ID3 chapter frames (`CHAP`), accumulated so [chapters] can offer a chapter picker on
         // this engine too. See [chapters] for what this can and cannot surface.
         override fun onMetadata(metadata: Metadata) {
+            // Each file starts its embedded chapter clock at zero.
+            if ((lastPlayable?.playbackLease as? MediaServerPlayback)?.periods?.isNotEmpty() == true) return
             for (i in 0 until metadata.length()) {
                 val frame = metadata.get(i) as? ChapterFrame ?: continue
                 val startMs = frame.startTimeMs.toLong().coerceAtLeast(0L)
@@ -572,6 +595,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
 
     /** Media3 only. The active item must still be the exact reader installed for this load. */
     private fun holdsServerFile(lease: com.vortx.android.mediaserver.MediaServerPlayback): Boolean {
+        if (lease.periods.isNotEmpty()) return false
         if (subtitleReleased || originalPlaybackOwner?.isActive != true || metadataInputs.isReleased ||
             Looper.myLooper() !== player.applicationLooper || player.isPlayingAd) return false
         val item = player.currentMediaItem?.localConfiguration ?: return false
@@ -834,14 +858,26 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                 server.awaitRetirement()
                 interruptServerPlayback(server)
             }
-            val reader = Media3ReferenceDataSourceFactory(DataSource.Factory {
-                com.vortx.android.mediaserver.MediaServerDataSource(server)
-            }, reference)
-            val source = ProgressiveMediaSource.Factory(reader, Media3ReferenceExtractorsFactory(reference))
-                .setLoadErrorHandlingPolicy(com.vortx.android.mediaserver.ServerReadPolicy(server))
-                .createMediaSource(MediaItem.Builder().setUri(playable.url).setTag(metadataLoad).build())
-            player.setMediaSource(mergeMediaSources(source,
-                createExternalSubtitleSources(subtitleConfigs, playable.communityJsTransport)))
+            val reader = DataSource.Factory { com.vortx.android.mediaserver.MediaServerDataSource(server) }
+            val item = MediaItem.Builder().setUri(playable.url).setTag(metadataLoad).build()
+            val policy = com.vortx.android.mediaserver.ServerReadPolicy(server)
+            if (server.periods.isEmpty()) {
+                val source = ProgressiveMediaSource.Factory(Media3ReferenceDataSourceFactory(reader, reference),
+                    Media3ReferenceExtractorsFactory(reference)).setLoadErrorHandlingPolicy(policy).createMediaSource(item)
+                player.setMediaSource(mergeMediaSources(source,
+                    createExternalSubtitleSources(subtitleConfigs, playable.communityJsTransport)))
+            } else {
+                // A single window keeps all player seeks, progress, remounts and terminal events on one clock.
+                // Per-file timing references and single-period external media sources cannot span this window.
+                reference.fail()
+                val stack = ConcatenatingMediaSource2.Builder().setMediaItem(item)
+                val factory = ProgressiveMediaSource.Factory(reader).setLoadErrorHandlingPolicy(policy)
+                for (part in server.periods) {
+                    val child = item.buildUpon().setUri(part.handle).build()
+                    stack.add(factory.createMediaSource(child), part.durationMs)
+                }
+                player.setMediaSource(stack.build())
+            }
             player.playWhenReady = playWhenReady
             (remountPositionMs ?: admittedResumePosition(playable.startPositionMs))?.let(player::seekTo)
             player.prepare()
@@ -1393,6 +1429,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     }
 
     override fun addExternalSubtitle(url: String, request: PlayerSubtitleSelection): Boolean {
+        if ((lastPlayable?.playbackLease as? MediaServerPlayback)?.periods?.isNotEmpty() == true) return false
         // Player commands and listeners share the application looper. Do not publish a pending
         // selection from another thread or adopt anything after retirement.
         if (!isSubtitleSelectionCurrent(request)) return false
