@@ -249,7 +249,8 @@ private let aioDirect = stream(#"{"url":"https://cdn.invalid/aio.mkv","name":"AI
 /// The aggregator group carrying ONLY a bare trailer: present in the list, but not a real arrival.
 private let bareTrailer = stream(#"{"ytId":"abc123XYZ","name":"Trailer"}"#)
 /// A 1080p WEB raw torrent (movie file idx 0), for the torrent-order branch of the no-wanted path.
-private let cometTorrent1080 = stream(#"{"infoHash":"deadbeefdeadbeef","name":"Comet 1080p WEB"}"#)
+private let cometTorrent1080 = stream(#"{"infoHash":"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef","fileIdx":0,"name":"Comet 1080p WEB"}"#)
+private let unselectedTorrent1080 = stream(#"{"infoHash":"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef","name":"Comet 1080p WEB"}"#)
 /// A 720p direct stream: playable, but does NOT match the 1080p remembered quality.
 private let direct720 = stream(#"{"url":"https://cdn.invalid/x-720p.mkv","name":"Provider 720p WEB"}"#)
 
@@ -362,7 +363,11 @@ enum BingeSourceMemoryRaceContractTests {
                "fixture: the rival is a playable non-torrent, non-trailer stream")
         expect(cometDirect1080.isTorrent == false && cometTorrent1080.isTorrent,
                "fixture: the torrent variant classifies as a torrent, the direct one does not")
-        expect(cometTorrent1080.playableURL != nil, "fixture: a movie torrent resolves a playable (file-0) URL")
+        expect(cometTorrent1080.fileIdx == 0 && cometTorrent1080.playableURL?.lastPathComponent == "0",
+               "fixture: an explicit movie file index zero resolves that exact file")
+        expect(unselectedTorrent1080.isTorrent && unselectedTorrent1080.needsMovieFile &&
+               unselectedTorrent1080.fileIdx == nil && unselectedTorrent1080.playableURL == nil,
+               "fixture: a movie without a selected member cannot silently play file zero")
         expect(bareTrailer.isYouTubeTrailer && bareTrailer.playableURL != nil,
                "fixture: the bare trailer is playable BUT flagged a YouTube trailer (must not count as arrival)")
         expect(StreamRanking.continuityBonus(cometDirect1080, hint: hint1080) > 0,
