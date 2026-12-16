@@ -201,7 +201,7 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
         val type = if (season == null || episode == null) "movie" else "show"
         val expected = requestedId?.let(::plexGuid)
         val matches = getMetadata(search, "/search", listOf("includeGuids" to "1", "query" to term), 20).filter {
-            (expected == null || it.matches(expected, allowAbsent = true)) &&
+            it.matches(expected, allowAbsent = true) &&
                 it.type == type && it.title?.trim().equals(term, true) && (year == null || it.year == year)
         }
         if (search.incomplete || matches.isEmpty()) return emptyList()
@@ -357,9 +357,8 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
         val downloadDenied: Boolean,
         val media: List<JSONObject>,
     ) {
-        fun matches(guid: String, allowAbsent: Boolean): Boolean {
-            val namespace = guid.substringBefore("://")
-            var found = false
+        fun matches(guid: String?, allowAbsent: Boolean): Boolean {
+            val declared = mutableMapOf<String, String>()
             for (raw in guids) {
                 val value = raw.trim()
                 val key = when (val scheme = value.substringBefore(':').lowercase()) {
@@ -367,11 +366,13 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
                     "com.plexapp.agents.themoviedb" -> "tmdb"
                     else -> scheme
                 }
-                if (key != namespace) continue
-                if (key + value.dropWhile { it != ':' } != guid) return false
-                found = true
+                if (key != "imdb" && key != "tmdb") continue
+                val canonical = key + value.dropWhile { it != ':' }
+                val previous = declared.put(key, canonical)
+                if (previous != null && previous != canonical) return false
             }
-            return found || allowAbsent
+            if (guid == null) return allowAbsent
+            return declared[guid.substringBefore("://")]?.let { it == guid } ?: allowAbsent
         }
     }
 

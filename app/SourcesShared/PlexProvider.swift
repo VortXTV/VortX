@@ -83,10 +83,9 @@ actor PlexProvider: MediaServerProviding {
             case grandparentRatingKey, scalarGUID = "guid", guid = "Guid", media = "Media"
         }
         /// The scalar legacy guid and newer Guid array may coexist. Every
-        /// declaration in the requested namespace must agree, even on search.
-        func matches(_ expected: String, allowMissing: Bool) -> Bool {
-            let target = String(expected.prefix { $0 != ":" })
-            var found = false
+        /// declaration in either supported namespace must agree, even on search.
+        func matches(_ expected: String?, allowMissing: Bool) -> Bool {
+            var declared = [String: String]()
             var values = (guid ?? []).compactMap { $0.id }
             if let scalarGUID { values.append(scalarGUID) }
             for value in values {
@@ -98,11 +97,13 @@ actor PlexProvider: MediaServerProviding {
                 case "com.plexapp.agents.themoviedb": namespace = "tmdb"
                 default: namespace = scheme.lowercased()
                 }
-                guard namespace == target else { continue }
-                guard namespace + String(text.dropFirst(scheme.count)) == expected else { return false }
-                found = true
+                guard namespace == "imdb" || namespace == "tmdb" else { continue }
+                let canonical = namespace + String(text.dropFirst(scheme.count))
+                if let previous = declared[namespace], previous != canonical { return false }
+                declared[namespace] = canonical
             }
-            return found || allowMissing
+            guard let expected, let value = declared[String(expected.prefix { $0 != ":" })] else { return allowMissing }
+            return value == expected
         }
     }
     private struct GuidEntry: Decodable { let id: String? }
@@ -210,7 +211,6 @@ actor PlexProvider: MediaServerProviding {
             guard entry.type == (season == nil ? "movie" : "show"),
                   entry.title?.caseInsensitiveCompare(term) == .orderedSame,
                   year == nil || entry.year == year else { return false }
-            guard let guid else { return true }
             return entry.matches(guid, allowMissing: true)
         }
         guard matches.count <= 1 else { return .init(ambiguous: true) }

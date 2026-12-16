@@ -130,6 +130,20 @@ class MediaServerPagingTest {
         }
     }
 
+    @Test fun contradictorySecondaryAliasesCannotBecomeAnExactHitOrANameFallback() = runBlocking {
+        for (kind in MediaServerKind.entries) {
+            val lib = Library(kind)
+            val candidate = lib.item(12, "Movie")
+            if (lib.plex) candidate.put("Guid", JSONArray()
+                .put(JSONObject().put("id", "tmdb://12"))
+                .put(JSONObject().put("id", "com.plexapp.agents.themoviedb://13")))
+            else candidate.getJSONObject("ProviderIds").put("Tmdb", "12").put("TMDB", "13")
+            lib.response = { _, _ -> lib.page(0, 1, candidate) }
+            assertTrue("$kind", lib.collect().rows.isEmpty())
+            assertTrue(lib.source.editionsByTitle("Fixture", 2024, null, null).isEmpty())
+        }
+    }
+
     @Test fun titleNeverPicksTheFirstRemakeAndNeverIgnoresAConflictingIdentifier() = runBlocking {
         for (kind in MediaServerKind.entries) for (year in listOf(null, 2024)) {
             val lib = Library(kind)

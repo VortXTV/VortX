@@ -431,7 +431,12 @@ actor JellyfinProvider: MediaServerProviding {
             let values = Set(ids.filter { $0.key.lowercased() == key.lowercased() }.values)
             return values.count == 1 ? values.first : nil
         }
-        var imdbId: String? { providerId("imdb") }
+        var consistentIDs: Bool {
+            guard let providerIds else { return true }
+            return ["imdb", "tmdb"].allSatisfy { key in
+                Set(providerIds.filter { $0.key.lowercased() == key }.values).count <= 1
+            }
+        }
     }
 
     /// Parse a VortX detail id into a Jellyfin `AnyProviderIdEquals` value + a client-side verifier. Supports
@@ -508,7 +513,7 @@ actor JellyfinProvider: MediaServerProviding {
             URLQueryItem(name: "Fields", value: series ? "ProviderIds" : fileFields),
             URLQueryItem(name: "AnyProviderIdEquals", value: q.equals),
         ], limit: 50)
-        let matches = page.rows.filter { $0.type == (series ? "Series" : "Movie") && q.verify($0) }
+        let matches = page.rows.filter { $0.type == (series ? "Series" : "Movie") && $0.consistentIDs && q.verify($0) }
         var result: MediaServerMatches
         if let season, let episode {
             guard matches.count == 1, let show = matches.first else {
@@ -539,7 +544,7 @@ actor JellyfinProvider: MediaServerProviding {
         let page = try await queryItems(query, limit: 20)
         guard page.complete else { return .init(partial: true) }
         let matches = page.rows.filter { item in
-            guard item.type == type, item.name?.caseInsensitiveCompare(term) == .orderedSame,
+            guard item.type == type, item.consistentIDs, item.name?.caseInsensitiveCompare(term) == .orderedSame,
                   year == nil || item.year == year else { return false }
             guard let expectedID, let expected = Self.providerQuery(for: expectedID),
                   let namespace = expected.equals.split(separator: ".").first else { return true }

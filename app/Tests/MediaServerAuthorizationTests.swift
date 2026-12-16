@@ -653,6 +653,15 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
                 check(result.offsets == [0, 1] && Set(result.rows.map(\.itemId)) == ["13", String(15 + seed)],
                       "\(kind) typed result with both editions on a later page \(seed)")
             }
+            let conflict = plex
+                ? item(12, "Movie", extra: #","Guid":[{"id":"tmdb://12"},{"id":"com.plexapp.agents.themoviedb://13"}]"#)
+                : item(12, "Movie").replacingOccurrences(of: #""Imdb":"tt123""#,
+                    with: #""Imdb":"tt123","Tmdb":"12","TMDB":"13""#)
+            let contradictory = page(0, 1, [conflict])
+            let conflictedID = await load([contradictory, contradictory])
+            let conflictedTitle = await load([contradictory], id: nil)
+            check(conflictedID.rows.isEmpty && conflictedTitle.rows.isEmpty,
+                  "\(kind) conflicting secondary aliases exclude both discovery paths")
             let remakes = [page(0, 2, [item(12, "Movie", year: 1999)]), page(1, 2, [item(13, "Movie")])]
             let known = await load(remakes, id: nil)
             let unknown = await load(remakes, id: nil, year: nil)

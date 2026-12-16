@@ -224,7 +224,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             "IncludeItemTypes" to if (series) "Series" else "Movie",
             "Fields" to if (series) "ProviderIds" else fileFields,
             "AnyProviderIdEquals" to q.equals,
-        ).filter { q.matches(it, allowAbsent = false) }
+        ).filter { it.consistentIds && q.matches(it, allowAbsent = false) }
         if (matches.isEmpty()) return search.miss(onMiss)
         val exact = matches.singleOrNull()?.takeIf {
             it.progressIds?.hasProgressProvider(providerId) == true
@@ -255,7 +255,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         if (year != null) params += "Years" to year.toString()
         val expected = requestedId?.let(::providerQuery)
         val matches = queryItems(search, 20, *params.toTypedArray()).filter {
-            expected?.matches(it, allowAbsent = true) != false &&
+            it.consistentIds && expected?.matches(it, allowAbsent = true) != false &&
                 it.name?.trim().equals(term, true) && it.type.equals(type, true) && (year == null || it.year == year)
         }
         if (search.incomplete || matches.isEmpty()) return emptyList()
@@ -411,7 +411,13 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         val verified: Boolean,
         val seriesId: String?,
         val end: Int?,
-    )
+    ) {
+        // If a library sends differently cased keys for either supported
+        // namespace, the secondary identifier must agree with itself too.
+        val consistentIds get() = listOf("imdb", "tmdb").all { namespace ->
+            providerIds.filterKeys { it.equals(namespace, true) }.values.distinct().size <= 1
+        }
+    }
 
     private fun parseItem(o: JSONObject, strict: Boolean): Item? {
         val id = (o.opt("Id") as? String)?.takeIf { it == o.serverId("Id") } ?: return null
