@@ -184,6 +184,15 @@ private enum UsenetReleaseMemoryTests {
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
+        for features: UInt32 in [0, 1, 2, 3, 4, 5, 7, 9] {
+            let local = UsenetReleaseMemory(defaults: defaults, nativeFeatures: features)
+            let supported = [1, 3, 5, 7].contains(features)
+            check(local.releaseOutcomes == supported, "a compatible embedded package enables file-scoped memory at startup")
+            local.setReleaseOutcomes(false)
+            check(!local.releaseOutcomes, "an off switch always wins")
+            local.setReleaseOutcomes(true)
+            check(local.releaseOutcomes == supported, "an on switch cannot upgrade an old or unknown package")
+        }
         let memory = UsenetReleaseMemory(defaults: defaults)
         let a = "https://one.example/one.nzb", b = "https://two.example/two.nzb"
         let t = Date(timeIntervalSince1970: 1_800_000_000)

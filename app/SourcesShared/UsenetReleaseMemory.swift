@@ -18,7 +18,16 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         case dead, played, opened
     }
 
-    static let shared = UsenetReleaseMemory(defaults: .standard)
+    static let shared: UsenetReleaseMemory = {
+        #if canImport(VortxEngine) && !VORTX_NO_EMBEDDED_SERVER && (VORTX_ENGINE_SERVER || os(macOS))
+        // The package marker establishes local support. Each create still negotiates its own wire format.
+        let features = ProtectedNzbControl.linked() == nil ? 0 : ProtectedNzbControl.protectedFeatures
+        return UsenetReleaseMemory(defaults: .standard, nativeFeatures: features,
+                                   enabled: RemoteConfig.snapshot.isFeatureOn("releaseOutcomes", default: true))
+        #else
+        return UsenetReleaseMemory(defaults: .standard, nativeFeatures: 0)
+        #endif
+    }()
     static let storeKey = "vortx.usenetReleaseMemory.v1"
     /// The engine forget owed since the last account boundary: that boundary's token, saved before the engine is
     /// asked. Owed while it differs from `engineForgetPaidKey`. Neither key is ever purged with the memory.
@@ -142,7 +151,8 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// Entries live until the request finishes, the link is opened, or a reset.
     private var pending: [String: UUID] = [:]
     private var changes = 0
-    private var scoped = false
+    private let canScope: Bool
+    private var scoped: Bool
     // A short-lived admission binds an actual indexed native create to the player's exact mount.
     // Keep the digest only. An automatic or relaxed selector cannot prove the original file index.
     private struct FrameAdmission {
@@ -153,7 +163,8 @@ final class UsenetReleaseMemory: @unchecked Sendable {
 
     var releaseOutcomes: Bool { lock.withLock { scoped } }
 
-    func setReleaseOutcomes(_ enabled: Bool) {
+    func setReleaseOutcomes(_ requested: Bool) {
+        let enabled = requested && canScope
         let changed = lock.withLock {
             guard scoped != enabled else { return false }
             scoped = enabled
@@ -173,7 +184,10 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// The revision the last save wrote. Read and written only on `saver`.
     private var savedRevision = 0
 
-    init(defaults: UserDefaults) {
+    init(defaults: UserDefaults, nativeFeatures: UInt32? = nil, enabled: Bool = true) {
+        // Standalone memories have no installed package. They opt into the stricter policy explicitly.
+        canScope = nativeFeatures.map { $0 <= 7 && $0 & 1 == 1 } ?? true
+        scoped = nativeFeatures != nil && canScope && enabled
         self.defaults = defaults
         state = Self.load(defaults)
         engine = Engine(forgetOwed: Self.loadForgetOwed(defaults))

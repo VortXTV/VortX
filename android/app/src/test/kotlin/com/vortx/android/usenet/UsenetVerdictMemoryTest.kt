@@ -39,6 +39,19 @@ class UsenetVerdictMemoryTest {
     private fun memory(saved: Saved = Saved(), now: () -> Long = { start }) = UsenetReleaseMemory(saved, now = now)
 
     @Test
+    fun scopedPlaybackNeedsACapableLocalEngineAndAnEnabledSwitch() {
+        for (features in listOf(0, 1, 2, 3, 4, 5, 7, 9)) {
+            val memory = UsenetReleaseMemory(Saved(), nativeFeatures = features)
+            val supported = features in listOf(1, 3, 5, 7)
+            assertEquals(supported, memory.releaseOutcomes)
+            memory.setReleaseOutcomes(false)
+            assertFalse(memory.releaseOutcomes)
+            memory.setReleaseOutcomes(true)
+            assertEquals(supported, memory.releaseOutcomes)
+        }
+    }
+
+    @Test
     fun sameSecondGapRetiresPersistedFrameAndProofContainsNoUrls() {
         val saved = Saved()
         val memory = memory(saved, now = { start + 120 })

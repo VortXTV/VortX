@@ -1,6 +1,8 @@
 package com.vortx.android.usenet
 
 import android.content.SharedPreferences
+import com.vortx.android.config.RemoteConfig
+import com.vortx.android.engine.VortxServer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,6 +38,7 @@ class UsenetReleaseMemory(
     private val storage: Storage,
     /** Who reads and writes the memory, as [ownerOf] names it. The session manager sets it in the app. */
     private val owner: () -> String = { activeOwner() },
+    nativeFeatures: Int? = if (storage is PreferencesStorage) VortxServer.protectedFeatures else null,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     enum class Verdict(val wire: String) { DEAD("dead"), PLAYED("played"), OPENED("opened") }
@@ -175,7 +178,9 @@ class UsenetReleaseMemory(
     private var bookOwner: String? = runCatching { storage.readBookOwner() }.getOrNull()
     private var changes = 0L
     private var captured: Snapshot? = null
-    private var scoped = false
+    // Standalone memories opt in explicitly. Production also negotiates the response format on each create.
+    private val canScope = nativeFeatures == null || (nativeFeatures in 0..7 && nativeFeatures and 1 == 1)
+    private var scoped = nativeFeatures != null && canScope && RemoteConfig.isFeatureOn("releaseOutcomes", true)
     // The digest binds an indexed native create to the exact mount. Never store the playback URL.
     private data class FrameAdmission(
         val key: String, val owner: String?, val generation: Long, val bindings: Map<String, String>,
@@ -184,7 +189,8 @@ class UsenetReleaseMemory(
     private val pending = mutableMapOf<String, UUID>()
     val releaseOutcomes: Boolean get() = synchronized(lock) { scoped }
 
-    fun setReleaseOutcomes(enabled: Boolean) = changeEngine { engine ->
+    fun setReleaseOutcomes(requested: Boolean) = changeEngine { engine ->
+        val enabled = requested && canScope
         if (scoped == enabled) return@changeEngine engine
         scoped = enabled
         engine.copy(answers = emptyMap(), stale = emptySet(), generation = engine.generation + 1)
