@@ -234,6 +234,8 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
             self.assertTrue_in("onResolve: finishTimingComparison", text)
             finish = declaration(text, "    private func finishTimingComparison(")
             self.assertTrue_in("apply && acceptsPlayerCommand(withPanel: true)", finish)
+            self.assertTrue_in("playbackMutationTarget.stillOwnsCurrentContext(core: core)", finish)
+            self.assertTrue_in("!leftPlayback" if text == self.tv else "!castOwnsPlayback", finish)
             self.assertTrue_in("subtitleTiming.finishComparison(id, apply: allowed)", finish)
         self.assertTrue_in("openEarTool(form: .remote)", self.tv, "Apple TV opens the remote form")
         self.assertFalse_in("openEarTool(form: .touch)", self.tv)

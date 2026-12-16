@@ -13637,6 +13637,7 @@ struct PlayerScreen: View {
 
     private func finishTimingComparison(_ id: UUID, _ apply: Bool) {
         let allowed = apply && acceptsPlayerCommand(withPanel: true) && !castOwnsPlayback &&
+            playbackMutationTarget.stillOwnsCurrentContext(core: core) &&
             (engineSurfaceTransfer != nil ? playbackDeadlineClock.isPaused : isPaused)
         if subtitleTiming.finishComparison(id, apply: allowed) { viewerToggleFromWatchPartyInput() }
     }

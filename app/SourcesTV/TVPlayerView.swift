@@ -10419,7 +10419,8 @@ struct TVPlayerView: View {
     }
 
     private func finishTimingComparison(_ id: UUID, _ apply: Bool) {
-        let allowed = apply && acceptsPlayerCommand(withPanel: true) && playbackDeadlineClock.isPaused
+        let allowed = apply && acceptsPlayerCommand(withPanel: true) && !leftPlayback &&
+            playbackMutationTarget.stillOwnsCurrentContext(core: core) && playbackDeadlineClock.isPaused
         if subtitleTiming.finishComparison(id, apply: allowed) { viewerToggle() }
     }
 
