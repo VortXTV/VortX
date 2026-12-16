@@ -126,7 +126,7 @@ internal fun media3TrackDisposition(type: Int, roles: Int, selection: Int) = Tra
 /// negotiates Atmos/E-AC3-JOC/TrueHD passthrough against the device's AudioCapabilities. That is exactly
 /// why the router sends DV/Atmos here.
 @UnstableApi
-class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer {
+class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer {
 
     private val appContext = context.applicationContext
 
@@ -1290,7 +1290,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         // The presentation is already bounded and parsed. There is no Media3 URL datasource, video
         // remount, installed-origin permission expansion, or second file request at this boundary.
         return mountOverlay(request, snapshot.presentation, snapshot.cues, snapshot.alignmentSrtBytes(), language,
-            streamDisplay = source.streamDisplay, permitsUse = snapshot::isCurrent)
+            streamDisplay = source.streamDisplay?.let { it::retainsDisplay }, permitsUse = snapshot::isCurrent)
     }
 
     /**
@@ -1304,19 +1304,31 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         request: PlayerSubtitleSelection,
         subtitleKey: String,
         base: SubtitleMountBase,
+    ): PlayerSubtitleMountResult =
+        mountPreparedStreamSubtitle(srt, language, request, subtitleKey, base, { true }, { true })
+
+    override suspend fun mountPreparedStreamSubtitle(
+        srt: ByteArray,
+        language: String,
+        request: PlayerSubtitleSelection,
+        subtitleKey: String,
+        base: SubtitleMountBase,
+        permitsUse: () -> Boolean,
+        retainsDisplay: () -> Boolean,
     ): PlayerSubtitleMountResult {
-        if (!isSubtitleSelectionCurrent(request)) return PlayerSubtitleMountResult.SUPERSEDED
+        if (!isSubtitleSelectionCurrent(request) || !permitsUse()) return PlayerSubtitleMountResult.SUPERSEDED
         val originalOwner = originalPlaybackOwner ?: return PlayerSubtitleMountResult.SUPERSEDED
         val job = currentCoroutineContext()[Job]
         val parsed = withContext(Dispatchers.Default) {
             Media3AddonSubtitleParser.parse(srt, Media3AddonSubtitleParser.Format.SRT,
-                permitsUse = { originalOwner.isActive && subtitleSelections.isCurrent(request) },
+                permitsUse = { originalOwner.isActive && subtitleSelections.isCurrent(request) && permitsUse() },
                 isCancelled = { job?.isActive == false })
         }
         currentCoroutineContext().ensureActive()
-        if (!isSubtitleSelectionCurrent(request)) return PlayerSubtitleMountResult.SUPERSEDED
+        if (!isSubtitleSelectionCurrent(request) || !permitsUse()) return PlayerSubtitleMountResult.SUPERSEDED
         if (parsed == null) return PlayerSubtitleMountResult.FAILED
-        return when (mountOverlay(request, parsed.presentation, parsed.cues, alignmentBytes = null, language, attempt = false) { true }) {
+        return when (mountOverlay(request, parsed.presentation, parsed.cues, alignmentBytes = null, language,
+            attempt = false, streamDisplay = retainsDisplay, permitsUse = permitsUse)) {
             PlayerExternalSubtitleSelectionResult.SUPERSEDED, PlayerExternalSubtitleSelectionResult.NEEDS_STOP ->
                 PlayerSubtitleMountResult.SUPERSEDED
             PlayerExternalSubtitleSelectionResult.FAILED, PlayerExternalSubtitleSelectionResult.LIMIT -> PlayerSubtitleMountResult.FAILED
@@ -1337,7 +1349,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         language: String,
         /** False for a prepared timing file: it is the result of an attempt and starts none. */
         attempt: Boolean = true,
-        streamDisplay: StreamSubtitleChoices.Selection? = null,
+        streamDisplay: (() -> Boolean)? = null,
         permitsUse: () -> Boolean,
     ): PlayerExternalSubtitleSelectionResult {
         if (!isSubtitleSelectionCurrent(request) || !permitsUse()) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
@@ -1348,7 +1360,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         retireOwnedSubtitle()
         pendingSidecar = null
         val owned = OwnedSubtitle(request, capture, sourceLoad, presentation, cues,
-            streamDisplay?.let { it::retainsDisplay } ?: permitsUse)
+            streamDisplay ?: permitsUse)
         owned.delayWritten = overlayDelayMs != 0L
         ownedSubtitle = owned
         playerView?.subtitleView?.visibility = View.INVISIBLE

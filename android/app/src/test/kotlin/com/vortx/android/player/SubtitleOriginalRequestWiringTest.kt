@@ -18,6 +18,26 @@ class SubtitleOriginalRequestWiringTest {
         ))
     }
 
+    @Test fun preparedStreamFilesCarryTheSameChoiceIntoParsingAndDisplay() {
+        val screen = source("main", "PlayerScreen.kt").substringAfter("override suspend fun mountPrepared(key:")
+            .substringBefore("override fun reselect(key:")
+        val claim = screen.indexOf("engine.beginSubtitleSelection()")
+        assertTrue(screen.indexOf("file.permitsUse as? StreamSubtitleChoices.Selection") in 0 until claim)
+        assertTrue(screen.indexOf("engine as? StreamSubtitleRenderer") in 0 until claim)
+        assertTrue(screen.indexOf("if (!selection()) return") in 0 until claim)
+        assertTrue(screen.contains("selection, selection::retainsDisplay"))
+        val exo = source("main", "ExoPlayerEngine.kt")
+        val variant = exo.substringAfter("override suspend fun mountPreparedStreamSubtitle(")
+            .substringBefore("private fun mountOverlay(")
+        val parse = variant.indexOf("Media3AddonSubtitleParser.parse(")
+        assertTrue(variant.indexOf("!permitsUse()") in 0 until parse)
+        assertTrue(variant.lastIndexOf("!permitsUse()") in (parse + 1) until variant.indexOf("mountOverlay("))
+        assertTrue(variant.contains("streamDisplay = retainsDisplay, permitsUse = permitsUse"))
+        val mount = exo.substringAfter("private fun mountOverlay(").substringBefore("private fun startOverlayAttempt(")
+        assertTrue(mount.indexOf("!permitsUse()") in 0 until mount.indexOf("retireOwnedSubtitle()"))
+        assertTrue(mount.contains("streamDisplay ?: permitsUse"))
+    }
+
     @Test fun poolOriginalRequestIsCreatedBeforeIoAndCannotBeRecapturedAtCompletion() {
         val screen = source("main", "PlayerScreen.kt")
         val pool = screen.substringAfter("fun selectPooledSubtitle(")

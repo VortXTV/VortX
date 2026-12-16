@@ -2524,7 +2524,16 @@ fun PlayerScreen(
             override suspend fun mountPrepared(key: String, base: SubtitleMountBase, srt: ByteArray?): PlayerSubtitleMountResult {
                 val bytes = srt ?: return PlayerSubtitleMountResult.FAILED
                 val file = subtitleTimingFiles[key] ?: return PlayerSubtitleMountResult.FAILED
-                if (!admits() || (file.sub.streamAttachment != null && !file.permitsUse())) return PlayerSubtitleMountResult.SUPERSEDED
+                if (!admits()) return PlayerSubtitleMountResult.SUPERSEDED
+                if (file.sub.streamAttachment != null) {
+                    val selection = file.permitsUse as? StreamSubtitleChoices.Selection
+                        ?: return PlayerSubtitleMountResult.SUPERSEDED
+                    val renderer = engine as? StreamSubtitleRenderer ?: return PlayerSubtitleMountResult.FAILED
+                    if (!selection()) return PlayerSubtitleMountResult.SUPERSEDED
+                    val request = engine.beginSubtitleSelection() ?: return PlayerSubtitleMountResult.SUPERSEDED
+                    return renderer.mountPreparedStreamSubtitle(bytes, file.sub.lang, request, key, base,
+                        selection, selection::retainsDisplay)
+                }
                 val request = engine.beginSubtitleSelection() ?: return PlayerSubtitleMountResult.SUPERSEDED
                 return engine.mountPreparedSubtitle(bytes, file.sub.lang, request, key, base)
             }

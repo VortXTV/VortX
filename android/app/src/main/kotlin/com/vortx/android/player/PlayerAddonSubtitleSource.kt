@@ -3,6 +3,7 @@ package com.vortx.android.player
 import androidx.media3.common.util.UnstableApi
 import com.vortx.android.player.subtitles.Media3AddonSubtitleParser
 import com.vortx.android.player.subtitles.SubtitleCuePresentation
+import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.TimedCue
 import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -13,6 +14,19 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+
+/** A timing variant inherits the original attachment's owner throughout preparation and display. */
+internal interface StreamSubtitleRenderer {
+    suspend fun mountPreparedStreamSubtitle(
+        srt: ByteArray,
+        language: String,
+        request: PlayerSubtitleSelection,
+        subtitleKey: String,
+        base: SubtitleMountBase,
+        permitsUse: () -> Boolean,
+        retainsDisplay: () -> Boolean,
+    ): PlayerSubtitleMountResult
+}
 
 /** Guarded, immutable subtitle bytes and parsed presentation owned by one installed add-on row. */
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])

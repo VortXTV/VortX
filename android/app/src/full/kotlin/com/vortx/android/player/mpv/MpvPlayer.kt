@@ -47,6 +47,7 @@ import com.vortx.android.player.PerformanceMode
 import com.vortx.android.player.PlayerChapter
 import com.vortx.android.player.PlayerEngine
 import com.vortx.android.player.DownloadCaptionRenderer
+import com.vortx.android.player.StreamSubtitleRenderer
 import com.vortx.android.player.PlayerState
 import com.vortx.android.player.PlayerTrack
 import com.vortx.android.player.PlaybackStartupEvidence
@@ -151,7 +152,7 @@ class MpvPlayer private constructor(
     private val mpv: MPVLib,
     private val appContext: Context,
     caBundlePath: String,
-) : PlayerEngine, DownloadCaptionRenderer {
+) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer {
 
     private val sessionAudioPreset = SessionAudioPresetSession()
     private val _state = MutableStateFlow(PlayerState(sessionAudioPreset = sessionAudioPreset.state))
@@ -1487,16 +1488,31 @@ class MpvPlayer private constructor(
         request: PlayerSubtitleSelection,
         subtitleKey: String,
         base: SubtitleMountBase,
+    ): PlayerSubtitleMountResult =
+        mountPreparedStreamSubtitle(srt, language, request, subtitleKey, base, { true }, { true })
+
+    override suspend fun mountPreparedStreamSubtitle(
+        srt: ByteArray,
+        language: String,
+        request: PlayerSubtitleSelection,
+        subtitleKey: String,
+        base: SubtitleMountBase,
+        permitsUse: () -> Boolean,
+        retainsDisplay: () -> Boolean,
     ): PlayerSubtitleMountResult {
         synchronized(subtitleGenerationGate) {
-            if (!isSubtitleSelectionCurrentLocked(request)) return PlayerSubtitleMountResult.SUPERSEDED
+            if (!isSubtitleSelectionCurrentLocked(request) || !permitsUse()) return PlayerSubtitleMountResult.SUPERSEDED
             if (subtitleMounts.reselect(subtitlePort, subtitleKey, base) != null) return PlayerSubtitleMountResult.RESELECTED
         }
-        val file = withContext(Dispatchers.IO) { writeCanonicalAddonSubtitle(srt) } ?: return PlayerSubtitleMountResult.FAILED
+        val file = withContext(Dispatchers.IO) {
+            if (permitsUse()) writeCanonicalAddonSubtitle(srt) else null
+        } ?: return if (permitsUse()) PlayerSubtitleMountResult.FAILED else PlayerSubtitleMountResult.SUPERSEDED
         var retained = false
         try {
             return synchronized(subtitleGenerationGate) {
-                if (!isSubtitleSelectionCurrentLocked(request)) return@synchronized PlayerSubtitleMountResult.SUPERSEDED
+                if (!isSubtitleSelectionCurrentLocked(request) || !permitsUse() || !retainsDisplay()) {
+                    return@synchronized PlayerSubtitleMountResult.SUPERSEDED
+                }
                 val byteCount = srt.size.toLong()
                 when (subtitleMounts.mount(subtitlePort, subtitleKey, base, file.absolutePath, byteCount) {
                     retainAlignmentFileLocked(file, byteCount).also { retained = it }
