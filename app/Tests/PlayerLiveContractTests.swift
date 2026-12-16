@@ -4217,7 +4217,17 @@ enum PlayerLiveContractTests {
         }
         check("wiring: every in-place surface load configures origin before loadFile",
               configuresBeforeAllLoads(playerScreenLoad, expectedLoads: 1)
-                  && configuresBeforeAllLoads(tvPlayerLoad, expectedLoads: 4))
+                  && configuresBeforeAllLoads(tvPlayerLoad, expectedLoads: 5))
+        let bufferedAetherLoad = sourceSection(
+            tvPlayerLoad,
+            from: "if let local = bufferedInput?.takeForAether(",
+            to: "} else if let finalTransport,")
+        check("wiring: tvOS passes the buffered Aether input and the requested load token",
+              sourceContainsInOrder(bufferedAetherLoad, [
+                  "candidateToken = player.loadFile(",
+                  "local, headers: nil, live: live, audioSidecar: sidecar,",
+                  "reusing: loadToken",
+              ]))
         check("wiring: tvOS preserves explicit subtitles across every automatic stall replacement",
               sourceContainsInOrder(tvStallReload, [
                   "let recoveryToken = coordinator.player is AVPlayerEngineController",
