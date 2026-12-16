@@ -1512,6 +1512,35 @@ test("a dedicated sample directory alone cannot launch an unindexed movie", asyn
   assert.ok(f.urls[0].endsWith("/0"));
 });
 
+test("display counts do not make an indexed film change resolution", async()=>{
+  const {f,row}=await filmSource("Cover.jpg","Film.1080p.mp4");
+  row.fileIdx=1;
+  const check = async fields => {
+    const source = {...row,...fields};
+    const [choice] = await desktop.checkMovieFiles(source,{type:"movie",id:"tt5"},new AbortController().signal);
+    assert.equal(choice?.index,1);
+    return choice.needsChoice;
+  };
+  for (const name of ["Film 1080p 👤 2160", "Film 1080p Seeds: 2160", "Seeders 2160",
+    "Film 1080p Peers: 1440", "Film 1080p Leechers 720", "Film 1080p Seeds\n2160"]) {
+    assert.equal(await check({name}),false,name);
+  }
+  for (const fields of [
+    {name:"Film 720p Seeders 1080"}, {name:"Film 2160p 👤 1080"},
+    {name:"Film 1080p Seeds: 2160p"}, {name:"Film 1080p 👤 2160x720"},
+    {name:"Film 1080p Seeds:",title:"2160"}, {title:"Film 1080p Seeds 123",description:"720p"},
+    {name:"Film 1080p Seeds: 2160",behaviorHints:{filename:"720p/Film.1080p.mp4"}},
+  ]) {
+    assert.equal(await check(fields),true,JSON.stringify(fields));
+  }
+  row.name="Film 1080p 👤 2160";
+  const before=f.creates.length;
+  await press();
+  assert.deepEqual(f.starts,[6]);
+  assert.equal(f.creates.length,before+1);
+  assert.equal(f.detail.querySelector(filmChoice),null);
+});
+
 test("an apparent quality change needs a choice even for a single movie file", async()=>{
   const {f}=await filmSource("Title.720p.mkv");
   await press();

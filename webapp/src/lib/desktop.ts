@@ -367,7 +367,10 @@ export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal
   const files = await checkedFiles(owner, intent, signal);
   if (!files || signal.aborted || owner !== currentServer()) return [];
   const options: CheckedTorrentFile[] = [];
-  const heights = [...new Set(movieHeight(movieTags([declared, stream.name, stream.title, stream.description].join("\n"))))];
+  // A bare peer count can look like a height. Keep field boundaries, dimensions and explicit tiers intact.
+  const labels = movieTags([stream.name, stream.title, stream.description].join("\0"))
+    .replace(/(?:👤[:\s]*|(?<![a-z0-9])(?:(?:seeds|seeders?|peers?|leechers?)[:\s]+|seed\s*:\s*))\d+(?![a-z0-9]|\s*[x×]\s*\d)/gu, " ");
+  const heights = [...new Set(movieHeight(movieTags(declared ?? "") + "\0" + labels))];
   for (const [index, row] of files.entries()) {
     if (exact && index !== exact.fileIdx) continue;
     const name = row.name, path = row.path ?? name;
