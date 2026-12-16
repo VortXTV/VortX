@@ -236,6 +236,23 @@ class LiveTVPreferencesTest {
             .put("released", start.toString())), station).single()
     }
 
+    @Test fun queryBearingManifestsKeepTheirOwnStationWithoutCreatingNewGuideRequests() {
+        fun row(host: String) = Catalog("https://$host.invalid/manifest.json?cfg=private|tv|row", host,
+            listOf(MetaItem("same", MediaType.TV, host)))
+        val board = LiveStationBoard(listOf(row("a"), row("b"), row("b")))
+        assertEquals(2, board.channels.size)
+        assertNull(board.byKey["tv|same"])
+        assertTrue(board.channels.all { LiveGuidePolicy.metaUrl(it) == null })
+        assertEquals("b", board.byKey[board.channels.last().key]?.item?.name)
+    }
+
+    @Test fun staleTilesCannotWriteARecentForTheReplacementViewer() {
+        for (name in listOf("screens/LiveScreen", "tv/TvLiveScreen")) {
+            val screen = read("src/main/kotlin/com/vortx/android/ui/$name.kt")
+            assertTrue("live.recordOpened(openedFor, listing.channel.key, listing.channel.legacyKey)" in screen)
+        }
+    }
+
     @Test fun savedStationsOnlyUseUnambiguousAliases() {
         val a = Catalog("https://a/private/manifest.json|tv|x", "A", listOf(MetaItem("same", MediaType.TV, "First")))
         val b = Catalog("https://b/private/manifest.json|tv|x", "B", listOf(MetaItem("same", MediaType.TV, "Second")))

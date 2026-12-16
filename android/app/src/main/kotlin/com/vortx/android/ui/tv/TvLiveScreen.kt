@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,6 +62,7 @@ import com.vortx.android.iptv.legacyKey
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.LiveChannelMenu
+import com.vortx.android.ui.components.LocalLiveBoardCurrent
 import com.vortx.android.ui.components.LiveNumberOverlay
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.liveChannelActions
@@ -97,32 +99,34 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier:
             } else {
                 val live = rememberLiveTVPreferences()
                 val board = remember(s.data) { LiveStationBoard(s.data) }
+                val openedFor = live.state.collectAsStateWithLifecycle().value
+                val current = { viewModel.state.value === s }
                 // Every way of opening a channel (tile, guide, number, previous, reminder) files it in the recents.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
-                    if (viewModel.state.value === s) {
-                        live.recordOpened(listing.channel.key, listing.channel.legacyKey)
-                        onItem(listing.item)
-                    }
+                    if (current() && live.recordOpened(openedFor, listing.channel.key, listing.channel.legacyKey) &&
+                        current()) onItem(listing.item)
                 }
                 var showGuide by remember { mutableStateOf(false) }
                 // Channel numbers are positions in the guide's list, so the wall and the guide agree.
                 val channels = board.channels
-                if (showGuide) {
-                    TvLiveGuideScreen(
-                        channels = channels,
-                        onOpen = { channel -> board.byKey[channel.key]?.let(open) },
-                        onBack = { showGuide = false },
-                    )
-                } else {
-                    val numberInput = rememberLiveNumberInput(channels) { channel -> board.byKey[channel.key]?.let(open) }
-                    BackHandler(enabled = numberInput.isShowing) { numberInput.cancel() }
-                    Box(
-                        modifier = modifier
-                            .fillMaxSize()
-                            .onPreviewKeyEvent { event -> event.type == KeyEventType.KeyDown && numberInput.onKey(event.nativeKeyEvent.keyCode) },
-                    ) {
-                        TvLiveContent(board, live, open, Modifier, onGuide = { showGuide = true })
-                        LiveNumberOverlay(numberInput, Modifier.align(Alignment.TopEnd).padding(TvDimens.edge))
+                CompositionLocalProvider(LocalLiveBoardCurrent provides current) {
+                    if (showGuide) {
+                        TvLiveGuideScreen(
+                            channels = channels,
+                            onOpen = { channel -> board.byKey[channel.key]?.let(open) },
+                            onBack = { showGuide = false },
+                        )
+                    } else {
+                        val numberInput = rememberLiveNumberInput(channels) { channel -> board.byKey[channel.key]?.let(open) }
+                        BackHandler(enabled = numberInput.isShowing) { numberInput.cancel() }
+                        Box(
+                            modifier = modifier
+                                .fillMaxSize()
+                                .onPreviewKeyEvent { event -> event.type == KeyEventType.KeyDown && numberInput.onKey(event.nativeKeyEvent.keyCode) },
+                        ) {
+                            TvLiveContent(board, live, open, Modifier, onGuide = { showGuide = true })
+                            LiveNumberOverlay(numberInput, Modifier.align(Alignment.TopEnd).padding(TvDimens.edge))
+                        }
                     }
                 }
             }
@@ -141,6 +145,7 @@ private fun TvLiveContent(
     onGuide: () -> Unit,
 ) {
     val colors = VortXTheme.colors
+    val current = LocalLiveBoardCurrent.current
     val rows = board.rows
     val byKey = board.byKey
     val state by live.state.collectAsStateWithLifecycle()
@@ -177,7 +182,7 @@ private fun TvLiveContent(
                     LiveReminderBanner(reminder, now, Modifier.padding(horizontal = TvDimens.edge).fillMaxWidth(), available = available) {
                         if (available) {
                             TvFilterChip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
-                                live.watchReminder(reminder) { target }?.let(onItem)
+                                live.watchReminder(reminder) { target?.takeIf { current() } }?.let(onItem)
                             })
                         }
                         TvFilterChip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })

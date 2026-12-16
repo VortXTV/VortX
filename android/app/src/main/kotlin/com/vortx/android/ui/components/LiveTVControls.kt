@@ -15,6 +15,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
@@ -68,6 +69,9 @@ import kotlinx.coroutines.delay
 // Live TV controls shared by the phone and Android TV list and guide screens: the profile's Live TV memory as
 // Compose state, the typed channel number, the reminder banner's body, and the channel menu with the same choices
 // as TalkBack actions. The rules live in iptv/LiveTVPreferences.kt.
+
+/** A control captured before the Live board was replaced must not act on its replacement. */
+internal val LocalLiveBoardCurrent = compositionLocalOf<() -> Boolean> { { false } }
 
 /** The app's Live TV memory, which follows the active profile. */
 @Composable
@@ -292,6 +296,7 @@ fun LiveChannelMenu(
     preview: Pair<LiveGuideProgramme?, LiveGuideProgramme?>? = null,
     onWatch: (() -> Unit)? = null,
 ) {
+    val current = LocalLiveBoardCurrent.current
     val favouriteKey = state.favouriteKey(channel)
     val key = programme?.let { state.reminderKey(channel, it) } ?: channel.key
     val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) && state.canToggle(key, it) }
@@ -311,17 +316,17 @@ fun LiveChannelMenu(
             }
         }
         onWatch?.let { watch ->
-            DropdownMenuItem(text = { Text(stringResource(R.string.live_watch_now)) }, onClick = { onDismiss(); watch() })
+            DropdownMenuItem(text = { Text(stringResource(R.string.live_watch_now)) }, onClick = { onDismiss(); if (current() && live.isCurrent(state)) watch() })
         }
         if (remindable != null) {
             DropdownMenuItem(
                 text = { Text(stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)) },
-                onClick = { onDismiss(); toggleReminder(live, state, key, channel.name, remindable) },
+                onClick = { onDismiss(); if (current()) toggleReminder(live, state, key, channel.name, remindable) },
             )
         }
         DropdownMenuItem(
             text = { Text(stringResource(if (favourite) R.string.live_remove_favourite else R.string.live_add_favourite)) },
-            onClick = { onDismiss(); if (live.isCurrent(state)) live.toggleFavourite(channel.key, channel.legacyKey) },
+            onClick = { onDismiss(); if (current() && live.isCurrent(state)) live.toggleFavourite(channel.key, channel.legacyKey) },
         )
     }
 }
@@ -335,6 +340,7 @@ fun liveChannelActions(
     programme: LiveGuideProgramme? = null,
     nowMs: Long = System.currentTimeMillis(),
 ): List<CustomAccessibilityAction> {
+    val current = LocalLiveBoardCurrent.current
     val favouriteKey = state.favouriteKey(channel)
     val key = programme?.let { state.reminderKey(channel, it) } ?: channel.key
     val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) && state.canToggle(key, it) }
@@ -342,8 +348,8 @@ fun liveChannelActions(
     val reminderLabel = stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)
     val favouriteLabel = stringResource(if (favouriteKey in state.favourites) R.string.live_remove_favourite else R.string.live_add_favourite)
     return buildList {
-        if (remindable != null) add(CustomAccessibilityAction(reminderLabel) { toggleReminder(live, state, key, channel.name, remindable); true })
-        add(CustomAccessibilityAction(favouriteLabel) { if (live.isCurrent(state)) live.toggleFavourite(channel.key, channel.legacyKey); true })
+        if (remindable != null) add(CustomAccessibilityAction(reminderLabel) { if (current()) toggleReminder(live, state, key, channel.name, remindable); true })
+        add(CustomAccessibilityAction(favouriteLabel) { if (current() && live.isCurrent(state)) live.toggleFavourite(channel.key, channel.legacyKey); true })
     }
 }
 

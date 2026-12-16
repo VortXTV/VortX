@@ -207,24 +207,28 @@ object LiveGuidePolicy {
 
     /** `<add-on>/meta/<type>/<id>.json` beside the manifest, or null when the add-on address is not a manifest URL. */
     fun metaUrl(channel: LiveGuideChannel): String? {
-        if (!channel.addonBase.endsWith("/manifest.json")) return null
+        if (!channel.addonBase.endsWith("/manifest.json") || '?' in channel.addonBase || '#' in channel.addonBase) return null
         val base = channel.addonBase.removeSuffix("manifest.json")
         return "${base}meta/${pathSegment(channel.type)}/${pathSegment(channel.id)}.json"
     }
 
     /** Neither provider nor catalogue IDs may be guessed when a configured value contains a separator. */
-    internal fun manifest(catalog: Catalog): String? {
+    internal fun listingBase(catalog: Catalog): String? {
         val parts = catalog.id.split('|', limit = 4)
         if (parts.size != 3 || parts.any { it.isBlank() } || parts[0] == "/manifest.json" ||
-            !parts[0].endsWith("/manifest.json") || catalog.type?.let { it != parts[1] } == true) return null
+            catalog.type?.let { it != parts[1] } == true) return null
         return parts[0]
     }
+
+    // A configured manifest can identify a station without authorizing a derived guide URL.
+    internal fun manifest(catalog: Catalog): String? =
+        listingBase(catalog)?.takeIf { it.endsWith("/manifest.json") && '?' !in it && '#' !in it }
 
     /** Unique channels from the live catalog rows (id `<add-on manifest URL>|<type>|<catalog>`), in row order. */
     fun channels(catalogs: List<Catalog>): List<LiveGuideChannel> {
         val seen = HashSet<Triple<String, String, String>>()
         val distinct = catalogs.flatMap { catalog ->
-            val base = manifest(catalog).orEmpty()
+            val base = listingBase(catalog).orEmpty()
             catalog.items.mapNotNull { item ->
                 if (!seen.add(Triple(base, item.type.id, item.id))) return@mapNotNull null
                 LiveGuideChannel(item.id, item.type.id, item.name, item.logo ?: item.poster, base)

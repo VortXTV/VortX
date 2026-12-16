@@ -41,7 +41,7 @@ class LiveStationBoard(catalogs: List<Catalog>) {
         val byStation = channels.associateBy { Triple(it.addonBase, it.type, it.id) }
         val index = mutableMapOf<String, Listing>()
         rows = catalogs.map { catalog ->
-            val base = LiveGuidePolicy.manifest(catalog).orEmpty()
+            val base = LiveGuidePolicy.listingBase(catalog).orEmpty()
             val items = catalog.items.map { item ->
                 val channel = byStation.getValue(Triple(base, item.type.id, item.id))
                 val listing = Listing(channel, item)

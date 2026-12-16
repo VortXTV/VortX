@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +52,7 @@ import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.ErrorState
 import com.vortx.android.ui.components.LiveChannelMenu
+import com.vortx.android.ui.components.LocalLiveBoardCurrent
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.LoadingRail
 import com.vortx.android.ui.components.RailHeader
@@ -87,23 +89,25 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier: M
             } else {
                 val live = rememberLiveTVPreferences()
                 val board = remember(s.data) { LiveStationBoard(s.data) }
+                val openedFor = live.state.collectAsStateWithLifecycle().value
+                val current = { viewModel.state.value === s }
                 // Every way of opening a channel (tile, guide, previous, reminder) files it in the recents.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
-                    if (viewModel.state.value === s) {
-                        live.recordOpened(listing.channel.key, listing.channel.legacyKey)
-                        onItem(listing.item)
-                    }
+                    if (current() && live.recordOpened(openedFor, listing.channel.key, listing.channel.legacyKey) &&
+                        current()) onItem(listing.item)
                 }
                 var showGuide by rememberSaveable { mutableStateOf(false) }
-                if (showGuide) {
-                    val channels = board.channels
-                    LiveGuideScreen(
-                        channels = channels,
-                        onOpen = { channel -> board.byKey[channel.key]?.let(open) },
-                        onBack = { showGuide = false },
-                    )
-                } else {
-                    LiveContent(board, live, open, modifier, onGuide = { showGuide = true })
+                CompositionLocalProvider(LocalLiveBoardCurrent provides current) {
+                    if (showGuide) {
+                        val channels = board.channels
+                        LiveGuideScreen(
+                            channels = channels,
+                            onOpen = { channel -> board.byKey[channel.key]?.let(open) },
+                            onBack = { showGuide = false },
+                        )
+                    } else {
+                        LiveContent(board, live, open, modifier, onGuide = { showGuide = true })
+                    }
                 }
             }
     }
@@ -117,6 +121,7 @@ private fun LiveContent(
     modifier: Modifier,
     onGuide: () -> Unit,
 ) {
+    val current = LocalLiveBoardCurrent.current
     val rows = board.rows
     val byKey = board.byKey
     val state by live.state.collectAsStateWithLifecycle()
@@ -137,7 +142,7 @@ private fun LiveContent(
                 LiveReminderBanner(reminder, now, Modifier.padding(horizontal = VortXTheme.spacing.edge).fillMaxWidth(), available = available) {
                     if (available) {
                         Chip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
-                            live.watchReminder(reminder) { target }?.let(open)
+                            live.watchReminder(reminder) { target?.takeIf { current() } }?.let(open)
                         })
                     }
                     Chip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })

@@ -62,6 +62,7 @@ import com.vortx.android.iptv.key
 import com.vortx.android.iptv.legacyKey
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.LiveChannelMenu
+import com.vortx.android.ui.components.LocalLiveBoardCurrent
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.liveChannelActions
 import com.vortx.android.ui.components.rememberDueReminder
@@ -93,6 +94,7 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(60_000); now = System.currentTimeMillis() } }
     val timeFormat = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
+    val current = LocalLiveBoardCurrent.current
     val live = rememberLiveTVPreferences()
     val state by live.state.collectAsStateWithLifecycle()
     val loader = rememberLiveGuideLoader(channels, live, state)
@@ -131,7 +133,7 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
                 available = available) {
                 if (available) {
                     Chip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
-                        live.watchReminder(reminder) { channels.singleOrNull { reminder.matches(it) } }?.let(onOpen)
+                        live.watchReminder(reminder) { channels.singleOrNull { reminder.matches(it) }?.takeIf { current() } }?.let(onOpen)
                     })
                 }
                 Chip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })
