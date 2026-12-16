@@ -3246,7 +3246,9 @@ struct PlayerScreen: View {
     @State private var localNNTPStallRecovery = LocalNNTPStallRecovery<PlayerLoadToken>()
 
     // Skip intro / outro (chapter-derived + crowd-sourced timings), shown as a pill while controls hide.
-    @State private var skipSegments: [SkipSegment] = []
+    @State private var skipTimeline = SkipTimeline(segments: [], protectedUntil: 0)
+    @State private var skipTimingPending = false
+    private var skipSegments: [SkipSegment] { skipTimeline.segments }
     @State private var chapterFractions: [Double] = []   // chapter boundary positions (0...1) for scrubber ticks
     @State private var chapterInventoryOwner: PlayerChapterInventoryOwner?
     @State private var chapterInventoryCount = 0
@@ -6361,6 +6363,7 @@ struct PlayerScreen: View {
         if issuedToken != nil { RecentPlayback.shared.record(.load, screen: playbackGateToken) }
         if issuedToken == nil { avSurfaceResumeOrigin = priorSurfaceResumeOrigin }
         if let issuedToken {
+            invalidateSkipLookup(retiringSource: true)
             opensFinalTransport = opensFinalTransport || bufferedInput?.adopted == true
             nextVideo.didLoad(opensFinalTransport ? finalTransport : nil)
             // Only the load that opened a final URL may fall back to the add-on link, once.
@@ -6440,7 +6443,8 @@ struct PlayerScreen: View {
     }
 
     private func updateWatchedDwell(with event: PlayerTimePositionEvent) {
-        guard !markedWatched, let m = curMeta,
+        guard !markedWatched, let m = curMeta, !skipTimingPending,
+              !skipTimeline.holdsAdvance(at: event.seconds),
               event.loadToken == coordinator.player?.activeLoadToken,
               committedLoadToken == event.loadToken,
               pendingAdvance == nil, supersededAdvance == nil,
@@ -10081,14 +10085,15 @@ struct PlayerScreen: View {
     /// sit through the credits. nil hides the band. The EOF handler does the actual advance at 0.
     private var upNextRemaining: Int? {
         guard hasStartedPlaying, !loadFailed, !upNextSuppressed, !skipEditActive,
-              let upNextRemainingSeconds, canNextEpisode else { return nil }
+              currentSkip?.manualOnly != true, let upNextRemainingSeconds, canNextEpisode else { return nil }
         return upNextRemainingSeconds
     }
 
     /// Body renders the Up Next countdown from this whole-second state, never from the raw clock, so a
     /// playback tick re-renders the player only when the visible second changes (the last 20 s).
     private func refreshUpNextRemaining() {
-        let stretch = PlayerTickPresentation.upNextRemainingSeconds(duration: duration, position: timePosClock.position)
+        let stretch = skipTimingPending || skipTimeline.holdsAdvance(at: timePosClock.position)
+            ? nil : PlayerTickPresentation.upNextRemainingSeconds(duration: duration, position: timePosClock.position)
         if upNextRemainingSeconds != stretch { upNextRemainingSeconds = stretch }
     }
     /// The label of the episode that plays next, for the Up Next band.
@@ -12744,6 +12749,7 @@ struct PlayerScreen: View {
     }
 
     private func autoSkipRemaining(for segment: SkipSegment) -> Double? {
+        guard !segment.manualOnly, !skipTimingPending || (segment.kind != .credits && segment.kind != .preview) else { return nil }
         guard watchPartyPanelModel?.isFollowing != true, autoSkipDelaySeconds > 0,
               !autoSkipCountdownShown.isSuppressed(for: segment),
               autoSkipCountdownShown.activeSegment == AutoSkipSegmentKey(segment: segment) else { return nil }
@@ -12862,6 +12868,7 @@ struct PlayerScreen: View {
 
     private func updateCurrentSkip(at time: Double) {
         let skip = hasStartedPlaying ? skipSegments.first { $0.contains(time) } : nil
+        let awaitingSceneBoundary = skipTimingPending && (skip?.kind == .credits || skip?.kind == .preview)
         let promptAvailable = !controlsVisible && !isLocked && panel == nil && !skipEditActive
             && !stillWatchingPrompt && !loadFailed
             && (skip?.kind == .credits || upNextRemaining == nil)
@@ -12873,7 +12880,7 @@ struct PlayerScreen: View {
             duration: duration,
             playbackActive: hasStartedPlaying && !isPaused && !buffering && promptAvailable
                 && (skip?.kind != .credits || !upNextSuppressed),
-            delaySeconds: autoSkipDelaySeconds
+            delaySeconds: awaitingSceneBoundary ? 0 : autoSkipDelaySeconds
         )
         if case .skip(_, let target, _) = decision, let skip {
             DiagnosticsLog.log(
@@ -12900,7 +12907,9 @@ struct PlayerScreen: View {
         chapterInventoryOwner = currentChapterInventoryOwner
         chapterInventoryCount = chapters.count
         let chapterCandidates = SkipSegments.chapterCandidates(chapters: chapters, duration: duration)
-        skipSegments = SegmentResolver.resolve(chapterCandidates + apiSkipCandidates, duration: duration)
+        let remote = skipFetchOwner == currentSkipLookupOwner ? apiSkipCandidates : []
+        skipTimeline = SegmentResolver.timeline(chapterCandidates + remote, duration: duration)
+        refreshUpNextRemaining()
         chapterFractions = ChapterMarks.fractions(chapters: chapters, duration: duration)
         updateCurrentSkip(at: currentTime)
     }
@@ -12915,7 +12924,8 @@ struct PlayerScreen: View {
                                       loadToken: loadToken)
     }
 
-    private func invalidateSkipLookup() {
+    private func invalidateSkipLookup(awaitingTiming: Bool = false, retiringSource: Bool = false) {
+        skipTimingPending = awaitingTiming
         skipFetchTask?.cancel()
         skipFetchTask = nil
         skipFetchOwner = nil
@@ -12924,6 +12934,11 @@ struct PlayerScreen: View {
         #if !os(tvOS)
         skipDBIntroEndMs = nil
         #endif
+        if retiringSource {
+            // The outgoing decoder's chapter list can still be visible during an accepted rebind.
+            skipTimeline = SkipTimeline(segments: [], protectedUntil: 0)
+            return
+        }
         refreshSkipSegments()
     }
 
@@ -12943,7 +12958,7 @@ struct PlayerScreen: View {
         }
         guard owner.shouldStart(replacing: skipFetchOwner,
                                 previousTaskIsCancelled: skipFetchTask?.isCancelled ?? true) else { return }
-        invalidateSkipLookup()
+        invalidateSkipLookup(awaitingTiming: true)
         let attempt = UUID()
         skipFetchOwner = owner
         skipFetchAttempt = attempt
@@ -12960,6 +12975,7 @@ struct PlayerScreen: View {
             guard skipFetchAttempt == attempt, skipFetchOwner == owner,
                   owner.canPublish(current: currentSkipLookupOwner, isCancelled: Task.isCancelled) else { return }
             apiSkipCandidates = found
+            skipTimingPending = false
             refreshSkipSegments()
             #if !os(tvOS)
             if showSkipDBEdit, let editor = skipDBEditor {
@@ -15827,7 +15843,8 @@ struct PlayerScreen: View {
         // once-latched inside the coordinator; a no-op with empty creds. Near the end this records the watch
         // (deduped against the 90%/EOF record); mid-title it saves a resume/pause point (live scrobble only).
         if !persistenceBlockedForExit, assetSanityAccepted, let historyDuration,
-           !effectivelyLive, let m = curMeta, let exitStopPosition {
+           !effectivelyLive, let m = curMeta, let exitStopPosition,
+           skipTimeline.permitsHistory(at: exitStopPosition, duration: historyDuration, pending: skipTimingPending) {
             ScrobbleCoordinator.shared.playbackStopped(
                 m, position: exitStopPosition, duration: historyDuration, sessionToken: playbackSessionID
             )
@@ -16073,7 +16090,8 @@ struct PlayerScreen: View {
         guard assetSanityAttempt.isAccepted(owner: integrityOwner),
               let historyDuration = automaticHistoryDuration(
                 owner: integrityOwner, castDurationSeconds: castDurationSeconds) else { return }
-        guard let position = (castDurationSeconds != nil ? Optional(position) : admittedProgressPosition(position, owner: integrityOwner)) else { return }
+        guard let position = (castDurationSeconds != nil ? Optional(position) : admittedProgressPosition(position, owner: integrityOwner)),
+              skipTimeline.permitsHistory(at: position, duration: historyDuration, pending: skipTimingPending) else { return }
         guard !hasUncommittedIssuedMedia, !persistenceBlockedForExit else { return }
         if let floor = suppressedResumeFloor {
             if position < floor { return }
@@ -16098,7 +16116,8 @@ struct PlayerScreen: View {
         guard assetSanityAttempt.isAccepted(owner: owner),
               let historyDuration = automaticHistoryDuration(owner: owner) else { return }
         guard !hasUncommittedIssuedMedia, !persistenceBlockedForExit else { return }
-        guard historyDuration > 0 else { return }
+        guard historyDuration > 0,
+              skipTimeline.permitsHistory(at: target, duration: historyDuration, pending: skipTimingPending) else { return }
         if isAetherEngineActive {
             pendingAetherSeekProgressOwner = coordinator.player?.activeLoadToken
             return // the settled callback forces a save even for a backward seek
@@ -16141,7 +16160,8 @@ struct PlayerScreen: View {
         guard assetSanityAttempt.isAccepted(owner: integrityOwner),
               let historyDuration = automaticHistoryDuration(
                 owner: integrityOwner, castDurationSeconds: castDurationSeconds) else { return }
-        guard let position = (castDurationSeconds != nil ? Optional(position) : admittedProgressPosition(position, owner: integrityOwner)) else { return }
+        guard let position = (castDurationSeconds != nil ? Optional(position) : admittedProgressPosition(position, owner: integrityOwner)),
+              skipTimeline.permitsHistory(at: position, duration: historyDuration, pending: skipTimingPending) else { return }
         guard !hasUncommittedIssuedMedia, !persistenceBlockedForExit else { return }
         guard let m = curMeta else { return }
         let edition = ServerEditionPlayback.shared.progress(curSourceStream, route: curURL ?? url, meta: m,

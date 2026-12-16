@@ -67,6 +67,20 @@ internal class PlayerProgressTimeline(
     private var lastPublished: PlayerProgressSnapshot? = null
     private var confirmedLocal: PlayerProgressSnapshot? = null
     private var presented: PlayerState? = null
+    private var storyDurationMs = 0L
+    private var storyEndSeconds = 0.0
+
+    // Scoped to this source revision. A different cut cannot inherit the current release's story.
+    fun protectStory(durationMs: Long, until: Double) {
+        storyDurationMs = durationMs
+        storyEndSeconds = until
+    }
+    private fun beforeStoryEnd(positionMs: Long, durationMs: Long) =
+        durationMs > 0 && durationMs == storyDurationMs && positionMs / 1000.0 < storyEndSeconds
+
+    private fun wouldFinishStory(positionMs: Long, durationMs: Long) =
+        beforeStoryEnd(positionMs, durationMs) && TrackerPosition(positionMs, durationMs).watched
+
     private var receiverReceipt: CastConfirmedProgress? = null
     var tracker: Lazy<PlaybackScrobbler?>? = null
     private var resumeGeneration = 0L
@@ -91,7 +105,9 @@ internal class PlayerProgressTimeline(
             return
         }
         if (active && !remoteActive && point == null) remote = null
-        if (point != null) remote = PlayerProgressSnapshot(owner, point.positionMs, point.durationMs)
+        if (point != null) remote = PlayerProgressSnapshot(owner, point.positionMs, point.durationMs,
+            resumeOnly = beforeStoryEnd(point.positionMs, point.durationMs) &&
+                cwItemIsFinished("series", point.positionMs.toFloat() / point.durationMs, 0, 0))
         remoteActive = active
         if (active) {
             presented = null
@@ -159,7 +175,8 @@ internal class PlayerProgressTimeline(
         if (confirmedLocal != null || state.isRejectedPlayerEnd(playable)) return
         val current = if (viewerExit && mountedState != null) mountedState() ?: return else state
         if (current.isRejectedPlayerEnd(playable)) return
-        if (viewerExit && (current.hasPlaybackReceipt() || sameRebuffer(current)))
+        if (viewerExit && !wouldFinishStory(current.positionMs, current.durationMs) &&
+            (current.hasPlaybackReceipt() || sameRebuffer(current)))
             finish(current.positionMs, current.durationMs)
         else local(current.positionMs, current.durationMs)
     }
@@ -206,7 +223,8 @@ internal class PlayerProgressTimeline(
         // A real Back closes timeline admission before disposal. Only an owner change revokes this token.
         if (originalPlaybackOwner?.isActive != true) return null
         val point = if (remoteProtected) remote?.takeIf { it == lastPublished } else confirmedLocal
-        return if (rejected || point == null || point.durationMs <= 0L) TrackerPosition(0, 0)
+        return if (rejected || point == null || point.durationMs <= 0L ||
+            (remoteProtected && (point.resumeOnly || wouldFinishStory(point.positionMs, point.durationMs)))) TrackerPosition(0, 0)
         else TrackerPosition(point.positionMs, point.durationMs)
     }
     fun close() { closed = true; localResumeTicket = null }

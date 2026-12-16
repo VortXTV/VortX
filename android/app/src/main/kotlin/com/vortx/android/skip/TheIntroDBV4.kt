@@ -59,7 +59,7 @@ internal object TheIntroDBV4 {
             require(integer(root.get("tvdb_id"), 100_000_000) >= 1)
             val type = root.get("type")
             require(type == "movie" || type == "tv")
-            val kinds = listOf("intro", "recap", "credits", "preview")
+            val kinds = listOf("intro", "recap", "credits", "preview", "post_credit")
             val episodes = root.has("episodes")
             val versions = root.has("versions")
             if (episodes || versions) {

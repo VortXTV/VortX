@@ -223,7 +223,7 @@ enum SkipTimestampService {
                                         durationSeconds: durationSeconds, customBase: customBase) else { return [] }
         let key = lookup.cacheKey
         if let cached = await SkipTimestampStore.shared.entry(for: key) {
-            return candidates(from: cached.spans, duration: durationSeconds)
+            return candidates(from: cached.spans, duration: durationSeconds, direct: true)
         }
         let revision = await SkipTimestampStore.shared.revision(for: key)
         let base = customBase ?? "https://api.skipdb.tv"
@@ -254,7 +254,7 @@ enum SkipTimestampService {
                                                      introEstimateMs: media.introEstimateMs)
                 guard await SkipTimestampStore.shared.store(entry, for: key, ifUnchanged: revision) else { return [] }
             }
-            return candidates(from: media.spans, duration: durationSeconds)
+            return candidates(from: media.spans, duration: durationSeconds, direct: true)
         } catch {
             log.info("Direct skip provider transport or response failure")
             return []
@@ -266,13 +266,19 @@ enum SkipTimestampService {
     }
 
     private static func candidates(from spans: [StoredSpan], duration: Double,
-                                   confidence: Double = 0.9) -> [SegmentCandidate] {
+                                   confidence: Double = 0.9, direct: Bool = false) -> [SegmentCandidate] {
         spans.compactMap { span in
+            if span.kind == "post_credit" {
+                guard let start = span.startMs, start >= 0 else { return nil }
+                return .story(start: Double(start) / 1000, end: span.endMs.map { Double($0) / 1000 }, source: .crowdAPI)
+            }
             guard let kind = SkipSegment.Kind(rawValue: span.kind) else { return nil }
             let start = span.startMs.map { Double($0) / 1000 } ?? 0          // null intro start = from 0
             let end = span.endMs.map { Double($0) / 1000 } ?? duration       // null credits end = to end of file
             return SegmentCandidate(kind: kind, start: start, end: end, source: .crowdAPI,
-                                    confidence: min(span.confidence ?? confidence, confidence))
+                                    confidence: min(span.confidence ?? confidence, confidence),
+                                    releaseMatched: direct && span.releaseMatched == true && duration > 0 &&
+                                        start >= 0 && end <= duration && span.endMs != nil)
         }
     }
 
@@ -280,7 +286,7 @@ enum SkipTimestampService {
     private struct SkipDBResponse: Decodable {
         private enum Key: String, CodingKey {
             case imdb_id, season, episode, segments, intro_length_estimate_ms
-            case intro, recap, outro, preview, start_ms, end_ms, match, confidence
+            case intro, recap, outro, preview, post_credit, start_ms, end_ms, match, confidence
         }
         let imdbId: String?
         let coordinates: (season: Int?, episode: Int?)?
@@ -299,7 +305,7 @@ enum SkipTimestampService {
             let segments = try root.nestedContainer(keyedBy: Key.self, forKey: .segments)
             var malformed = false
             var accepted: [StoredSpan] = []
-            for key in [Key.intro, .recap, .outro, .preview] where segments.contains(key) {
+            for key in [Key.intro, .recap, .outro, .preview, .post_credit] where segments.contains(key) {
                 do {
                     if try segments.decodeNil(forKey: key) { continue }
                     let span = try segments.nestedContainer(keyedBy: Key.self, forKey: key)
@@ -315,7 +321,7 @@ enum SkipTimestampService {
                     guard match != "out-of-range" else { continue }
                     let kind = key == .outro ? "credits" : key.rawValue
                     accepted.append(StoredSpan(kind: kind, startMs: Int(start), endMs: end.map(Int.init),
-                                               confidence: score))
+                                               confidence: score, releaseMatched: match == "exact"))
                 } catch {
                     malformed = true
                 }
@@ -337,7 +343,7 @@ enum SkipTimestampService {
     /// skip.vortx.tv `/skip` shape: `{ "segments": { "<type>": { "start_ms", "end_ms", "votes",
     /// "source" }, ... } }`. A type may be absent and a miss returns `{ "segments": {} }`. Types are
     /// intro / recap / outro / preview / post_credit; `outro` maps to the `"credits"` kind and
-    /// `post_credit` is dropped (no matching SkipSegment.Kind).
+    /// `post_credit` only protects playback.
     private struct VortXSkipResponse: Decodable {
         struct Span: Decodable {
             let start_ms: Int?
@@ -348,7 +354,7 @@ enum SkipTimestampService {
             let recap:       Span?
             let outro:       Span?   // mapped to kind "credits"
             let preview:     Span?
-            let post_credit: Span?   // no SkipSegment.Kind, dropped on read
+            let post_credit: Span?
         }
         let segments: Segments
 
@@ -362,6 +368,7 @@ enum SkipTimestampService {
                 stored(segments.recap,   kind: "recap"),
                 stored(segments.outro,   kind: "credits"),
                 stored(segments.preview, kind: "preview"),
+                stored(segments.post_credit, kind: "post_credit"),
             ].compactMap { $0 }
         }
     }
@@ -402,6 +409,7 @@ struct StoredSpan: Codable, Equatable {
     let startMs: Int?
     let endMs: Int?
     var confidence: Double? = nil
+    var releaseMatched: Bool? = nil   // Absent in older rows. Never upgrade an estimate on replay.
 }
 
 /// Tiny disk cache for crowd skip timestamps: hits live 14 days, misses 1 day (the database grows,
@@ -475,7 +483,7 @@ actor SkipTimestampStore {
 
     /// Isolate damaged cache rows. A direct cache hit must still carry the evidence we accepted on the wire.
     private struct DiskRow: Decodable {
-        private enum Key: String, CodingKey { case fetchedAt, spans, introEstimateMs, kind, startMs, endMs, confidence }
+        private enum Key: String, CodingKey { case fetchedAt, spans, introEstimateMs, kind, startMs, endMs, confidence, releaseMatched }
         let entry: Entry?
 
         init(from decoder: Decoder) {
@@ -494,12 +502,13 @@ actor SkipTimestampStore {
                     let item = try items.superDecoder()
                     do {
                         let row = try item.container(keyedBy: Key.self)
-                        let kind = try row.decode(SkipSegment.Kind.self, forKey: .kind)
+                        let kind = try row.decode(String.self, forKey: .kind)
+                        guard kind == "post_credit" || SkipSegment.Kind(rawValue: kind) != nil else { continue }
                         let start = try row.decode(Int32.self, forKey: .startMs)
                         let end = try row.decodeIfPresent(Int32.self, forKey: .endMs)
                         let confidence = try row.skipDBConfidence(forKey: .confidence)
-                        spans.append(StoredSpan(kind: kind.rawValue, startMs: Int(start),
-                                                endMs: end.map(Int.init), confidence: confidence))
+                        spans.append(StoredSpan(kind: kind, startMs: Int(start), endMs: end.map(Int.init),
+                                                confidence: confidence, releaseMatched: try? row.decode(Bool.self, forKey: .releaseMatched)))
                     } catch { continue }
                 }
                 guard items.currentIndex == 0 || !spans.isEmpty else { entry = nil; return }

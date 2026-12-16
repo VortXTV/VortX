@@ -239,7 +239,7 @@ class SkipTimestampServiceCompositionTest {
         // Proxy responses use a different contract, even with similarly named fields.
         SkipHttp.reply(vortx, 200, """{"segments":{"intro":{"start_ms":0,"end_ms":20000,"match":"out-of-range","confidence":0}}}""")
         val expected = listOf(candidate(SkipSegment.Kind.INTRO, 0.0, 20.0, 0.95),
-            candidate(SkipSegment.Kind.INTRO, 1.0, 21.0), candidate(SkipSegment.Kind.RECAP, -2.0, 16.0, 0.42),
+            candidate(SkipSegment.Kind.INTRO, 1.0, 21.0).copy(releaseMatched = true), candidate(SkipSegment.Kind.RECAP, -2.0, 16.0, 0.42),
             candidate(SkipSegment.Kind.CREDITS, 3000.0, 3600.0, 0.0), candidate(SkipSegment.Kind.RECAP, 2.0, 39.0, 0.22),
             candidate(SkipSegment.Kind.PREVIEW, 3300.0, 3350.0))
         repeat(2) { assertEquals(expected, SkipTimestampService.candidates("tt1234567", 1, 2, 3600.0)) }
@@ -265,7 +265,7 @@ class SkipTimestampServiceCompositionTest {
             assertTrue(evidence, cache.snapshot().isEmpty())
             SkipHttp.reply(community, 200, """{"segments":{"intro":$bad,"recap":{"start_ms":0,"end_ms":8000,"match":"exact"}}}""")
             repeat(2) {
-                assertEquals(evidence, listOf(candidate(SkipSegment.Kind.RECAP, 0.0, 8.0)),
+                assertEquals(evidence, listOf(candidate(SkipSegment.Kind.RECAP, 0.0, 8.0).copy(releaseMatched = true)),
                     SkipTimestampService.candidates("tt1234567", null, null, 3600.0))
             }
             assertEquals(2, count(community))
@@ -454,5 +454,18 @@ class SkipTimestampServiceCompositionTest {
         assertEquals(2, SkipTimestampService.candidates("tvdb:101", null, null, 3600.0).size)
         assertEquals(1, count(intro))
         assertEquals(0, count(community))
+    }
+
+    @Test fun workerAndV4ProtectEveryStoryAcrossWarmReads() = runBlocking {
+        SkipHttp.reply(vortx, 200, """{"segments":{"outro":{"start_ms":71000,"end_ms":100000},
+            "post_credit":{"start_ms":92125,"end_ms":null}}}""")
+        SkipHttp.reply(intro, 200, """{"tvdb_id":101,"type":"tv",
+            "post_credit":[{"start_ms":80001,"end_ms":88000}],"credits":[{"start_ms":88000,"end_ms":100000}]}""")
+        repeat(2) {
+            val rows = SkipTimestampService.candidates("tt1234567", 1, 1, 100.0)
+            assertEquals(listOf(80.001, 92.125), SegmentResolver.resolve(rows, 100.0).map { it.end })
+        }
+        assertEquals(1, count(vortx))
+        assertEquals(1, count(intro))
     }
 }

@@ -99,6 +99,15 @@ enum AutoSkipCountdownWiringContractTests {
         check(tvCancel.contains("guard skipPillSegment == segment"),
               "tvOS cancellation requires the current visible and remote segment")
         for (name, text) in [("iOS", player), ("tvOS", tv)] {
+            check(text.contains("skipTimeline = SegmentResolver.timeline(") &&
+                  text.contains("!skipTimeline.holdsAdvance(at: event.seconds)") &&
+                  text.contains("skipTimeline.permitsHistory(at:") &&
+                  text.contains("!skipTimingPending") &&
+                  text.contains("!segment.manualOnly"),
+                  "\(name) late scenes hold progress, watched and automatic actions")
+            check(text.contains(name == "iOS" ? "skipTimeline.holdsAdvance(at: timePosClock.position)" :
+                                "!skipTimeline.holdsAdvance(at: currentTime)"),
+                  "\(name) upcoming scenes keep the next episode out of the skip position")
             let pill = section(text, from: "private func skipPill(", to: "\n    ///")
             check(pill.contains("let interactionMediaID = autoSkipMediaIdentity") &&
                   pill.contains("autoSkipMediaIdentity == interactionMediaID") &&

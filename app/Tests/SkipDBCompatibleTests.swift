@@ -197,7 +197,7 @@ enum SkipDBCompatibleTests {
             let reads = await URLSession.shared.reads
             expect(reads.map(\.absoluteString) == ["https://api.theintrodb.org/v4/media?" + expected],
                    "non-IMDb title stays with the chosen v4 provider")
-            expect(segments.count == 1 && segments.first?.end == (season == nil ? 12 : 1380),
+            expect(segments.count == (season == nil ? 1 : 2) && segments.first?.end == (season == nil ? 12 : 1380),
                    "the post-credit scene stays outside the supplied credits boundary")
         }
         UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
@@ -309,6 +309,10 @@ enum SkipDBCompatibleTests {
     }
 
     static func main() async throws {
+        let storyPayload = #"{"segments":{"outro":{"start_ms":75000,"end_ms":100000},"post_credit":{"start_ms":90001,"end_ms":null}}}"#
+        let story = await read(#"{"segments":{}}"#, 100, proxy: storyPayload, requests: CommandLine.arguments.last == "reload" ? 0 : 1)
+        expect(SegmentResolver.resolve(story, duration: 100).map(\.end) == [90.001],
+               "worker post-credit scene clips the active credits action")
         let mixed = #"""
         {"segments":{
           "intro":{"start_ms":1000,"end_ms":11000,"match":"exact","confidence":0.95},
@@ -318,10 +322,11 @@ enum SkipDBCompatibleTests {
         },"intro_length_estimate_ms":10000}
         """#
         let expected = [
-            SegmentCandidate(kind: .intro, start: 1, end: 11, source: .crowdAPI, confidence: 0.9),
+            SegmentCandidate(kind: .intro, start: 1, end: 11, source: .crowdAPI, confidence: 0.9, releaseMatched: true),
             SegmentCandidate(kind: .recap, start: 12, end: 22, source: .crowdAPI, confidence: 0.42),
             SegmentCandidate(kind: .credits, start: 3000, end: 3600, source: .crowdAPI, confidence: 0)
         ]
+        let legacyIntro = SegmentCandidate(kind: .intro, start: 1, end: 11, source: .crowdAPI, confidence: 0.9)
         let legacy = #"{"segments":{"intro":{"start_ms":1000,"end_ms":11000}}}"#
         if CommandLine.arguments.last == "reload" {
             expect(await read("", 3600, requests: 0) == expected, "disk replay after restart")
@@ -349,6 +354,9 @@ enum SkipDBCompatibleTests {
         let direct = await read(mixed, 3600)
         expect(direct == expected, "public mixed cold, bypass legacy cache")
         let chapter = SegmentCandidate(kind: .recap, start: 13, end: 24, source: .chapter, confidence: 0.8)
+        let offered = SegmentResolver.resolve(direct, duration: 3600)
+        expect(offered.map(\.manualOnly) == [false, true, true],
+               "only exact observed timings on this release receive a countdown")
         let resolved = SegmentResolver.resolve(direct + [chapter], duration: 3600)
         expect(resolved.map(\.start) == [1, 13, 3000], "weak crowd evidence yields to chapter")
         expect(await read("", 3600, requests: 0) == expected, "public mixed warm")
@@ -410,7 +418,7 @@ enum SkipDBCompatibleTests {
         expect(await read(legacy, 5500.001, proxy: legacy).map(\.end) == [11, 11], "worker first cut")
         expect(await read(alternate, 5500.002, proxy: alternate).map(\.end) == [27, 27], "worker second cut")
         expect(await read("", 5500.001, requests: 0).map(\.end) == [11, 11], "worker first cut warm")
-        expect(await read(legacy, 3601.2) == [expected[0]], "adjacent second has its own entry")
+        expect(await read(legacy, 3601.2) == [legacyIntro], "adjacent second has its own entry")
         let mirror = "https://mirror.example"
         expect(await read(mixed, 3600, custom: mirror) == expected, "custom mixed cold")
         expect(await read(alternate, 3600.001, custom: mirror).map(\.end) == [27], "custom mirror second cut")
@@ -419,10 +427,10 @@ enum SkipDBCompatibleTests {
         let digest = "7cc0415210b60de6525a77b98f125543e08b38e6513a1bcd0ba866b275cb4f3d"
         let customKey = "customskip:v3:\(digest):tt1234567:1:2:3600:3600000"
         expect(await SkipTimestampStore().entry(for: customKey)?.spans.count == 3, "opaque endpoint key on disk")
-        expect(await read(legacy, 3600, custom: mirror + "/one") == [expected[0]], "mirror path")
+        expect(await read(legacy, 3600, custom: mirror + "/one") == [legacyIntro], "mirror path")
         expect(await read(mixed, 3600, custom: mirror + "/two") == expected, "mirror path switch")
-        expect(await read(legacy, 3600, custom: mirror + ":8443/two") == [expected[0]], "mirror port")
-        expect(await read(legacy, 3600, custom: "http://mirror.example") == [expected[0]], "mirror scheme")
+        expect(await read(legacy, 3600, custom: mirror + ":8443/two") == [legacyIntro], "mirror port")
+        expect(await read(legacy, 3600, custom: "http://mirror.example") == [legacyIntro], "mirror scheme")
 
         let mismatched = [
             #""imdb_id":"tt7654321","season":1,"episode":2"#,
@@ -435,11 +443,11 @@ enum SkipDBCompatibleTests {
             let rejected = "{\(echo)," + legacy.dropFirst()
             expect(await read(rejected, seconds, custom: base).isEmpty, "wrong episode echo \(index) is rejected")
             let corrected = #"{"imdb_id":"tt1234567","season":1,"episode":2,"# + legacy.dropFirst()
-            expect(await read(corrected, seconds, custom: base) == [expected[0]],
+            expect(await read(corrected, seconds, custom: base) == [legacyIntro],
                    "a mismatched response never caches a hit or miss \(index)")
         }
         let film = #"{"imdb_id":"tt1234567","season":null,"episode":null,"# + legacy.dropFirst()
-        expect(await read(film, 6211, season: nil, episode: nil) == [expected[0]], "film with null coordinates")
+        expect(await read(film, 6211, season: nil, episode: nil) == [legacyIntro], "film with null coordinates")
         let invalid = [
             #""match":null"#, #""match":true"#, #""match":1"#, #""match":[]"#, #""match":{}"#,
             #""match":"unknown""#, #""match":"EXACT""#, #""match":" exact""#,
@@ -469,10 +477,10 @@ enum SkipDBCompatibleTests {
         for (i, body) in malformed.enumerated() {
             let seconds = 4500 + Double(i) * 10
             expect(await read(body, seconds).isEmpty, "bad payload \(i)")
-            expect(await read(legacy, seconds) == [expected[0]], "bad payload retry \(i)")
+            expect(await read(legacy, seconds) == [legacyIntro], "bad payload retry \(i)")
         }
         let wideHint = #"{"segments":{"intro":{"start_ms":1000,"end_ms":11000}},"intro_length_estimate_ms":9223372036854775807}"#
-        expect(await read(wideHint, 4990) == [expected[0]], "invalid estimate preserves good span")
+        expect(await read(wideHint, 4990) == [legacyIntro], "invalid estimate preserves good span")
         expect(await SkipTimestampStore.shared.introEstimate(for: "skipdb:v3:tt1234567:1:2:4990:4990000") == nil,
                "unsafe estimate never reaches editor")
         let badNeighbor = #"{"segments":{"intro":42,"preview":{"start_ms":false},"recap":{"start_ms":12000,"end_ms":22000,"confidence":0.42}},"intro_length_estimate_ms":[]}"#
@@ -489,11 +497,11 @@ enum SkipDBCompatibleTests {
         expect(await read("", 4800, status: 404).isEmpty, "404")
         expect(await read("", 4800, requests: 0).isEmpty, "404 cached")
         expect(await read("", 4810, status: 503).isEmpty, "503")
-        expect(await read(legacy, 4810) == [expected[0]], "503 retried")
-        expect(await read(legacy, 0, season: nil, episode: nil) == [expected[0]], "duration omitted")
-        expect(await read("", -1, season: nil, episode: nil, requests: 0) == [expected[0]], "negative omitted")
+        expect(await read(legacy, 4810) == [legacyIntro], "503 retried")
+        expect(await read(legacy, 0, season: nil, episode: nil) == [legacyIntro], "duration omitted")
+        expect(await read("", -1, season: nil, episode: nil, requests: 0) == [legacyIntro], "negative omitted")
         expect(await read(otherCut, 0.5, season: nil, episode: nil).isEmpty, "duration supplied zero")
-        expect(await read(legacy, 0.5, season: 0, episode: 0) == [expected[0]], "special vs movie")
+        expect(await read(legacy, 0.5, season: 0, episode: 0) == [legacyIntro], "special vs movie")
         let movie = SkipTimestampStore()
         for suffix in ["none:none:none:none", "none:none:0:500", "0:0:0:500"] {
             expect(await movie.entry(for: "skipdb:v3:tt1234567:\(suffix)") != nil, "distinct key \(suffix)")

@@ -293,4 +293,60 @@ class PlayerTrackerTimingTest {
         timeline.close()
         assertEquals(44.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
     }
+
+    @Test fun exitingDuringAStoryKeepsTheRealResumePointUntilConfirmedEnd() {
+        val samples = mutableListOf<PlayerProgressSnapshot>()
+        val ready = resume.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            positionMs = 960_000L, isBuffering = false)
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+            { samples.add(it) }, mountedState = { ready })
+        timeline.protectStory(1_000_000L, Double.POSITIVE_INFINITY)
+        timeline.exit(ready, movie, viewerExit = true)
+        assertTrue(samples.last().resumeOnly)
+        assertEquals(960_000L, samples.last().positionMs)
+        assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+        timeline.finish(ready.positionMs, ready.durationMs)
+        assertFalse(samples.last().resumeOnly)
+        assertEquals(96.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+    }
+
+    @Test fun storyProtectionCannotOutliveItsCutOrTheFinalStory() {
+        for ((duration, until, held) in listOf(Triple(1_000_000L, 965.0, true),
+                Triple(1_000_000L, 960.0, false), Triple(995_000L, 965.0, false))) {
+            val samples = mutableListOf<PlayerProgressSnapshot>()
+            val ready = resume.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+                positionMs = 960_000L, isBuffering = false)
+            val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+                { samples.add(it) }, mountedState = { ready })
+            timeline.protectStory(duration, until)
+            timeline.exit(ready, movie, viewerExit = true)
+            assertEquals(held, samples.last().resumeOnly)
+        }
+    }
+
+    @Test fun castingBeforeTheLastSceneOnlyRecordsAResumePoint() {
+        val samples = mutableListOf<PlayerProgressSnapshot>()
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+            { samples.add(it) })
+        timeline.protectStory(1_000_000L, 970.0)
+        timeline.remote(CastConfirmedProgress("mount", 960_000L, 1_000_000L), true, null)
+        assertTrue(samples.last().resumeOnly)
+        assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+        timeline.remote(CastConfirmedProgress("mount", 980_000L, 1_000_000L), true, null)
+        assertFalse(samples.last().resumeOnly)
+        assertEquals(98.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+    }
+
+    @Test fun storyAtTheEndDoesNotDiscardEarlyTrackerResumePoints() {
+        for (cast in listOf(true, false)) {
+            val ready = resume.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+                positionMs = 600_000L, isBuffering = false)
+            val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {},
+                mountedState = { ready })
+            timeline.protectStory(1_000_000L, 970.0)
+            if (cast) timeline.remote(CastConfirmedProgress("mount", 600_000L, 1_000_000L), true, null)
+            else timeline.exit(ready, movie, viewerExit = true)
+            assertEquals(60.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+        }
+    }
 }

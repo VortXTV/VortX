@@ -42,7 +42,7 @@ class PlayerChapterSkipTest {
         val otherCut = across.copy(start = 180.0, end = 260.0)
         assertEquals(1, SegmentResolver.resolve(split + otherCut, 1400.0).count { it.kind == Kind.INTRO })
         assertEquals(125.0,
-            SegmentResolver.resolve(split + across.copy(start = 40.0, end = 125.0), 1400.0)[1].end, 0.0)
+            SegmentResolver.resolve(split + across.copy(start = 40.0, end = 125.0, releaseMatched = true), 1400.0)[1].end, 0.0)
     }
 
     @Test fun chapterNamesDoNotTurnOrdinaryScenesIntoSkipButtons() {
@@ -61,5 +61,23 @@ class PlayerChapterSkipTest {
         assertNull(SkipSegments.manualTarget(active, 25500, Kind.RECAP))
         assertNull(SkipSegments.manualTarget(active, 118300, Kind.INTRO))
         assertNull(SkipSegments.manualTarget(emptyList(), 40000, Kind.INTRO))
+    }
+
+    @Test fun chainedOverlapsKeepObservedBoundariesInEveryOrder() {
+        val chain = listOf(10.0, 18.0, 26.0).map { SegmentCandidate(Kind.INTRO, it, it + 10, Source.CHAPTER, 0.8) }
+        for (order in listOf("012", "021", "102", "120", "201", "210")) {
+            assertEquals(order, listOf(10.0, 26.0),
+                SegmentResolver.resolve(order.map { chain[it.digitToInt()] }, 100.0).map { it.start })
+        }
+    }
+
+    @Test fun clipsAtStoriesWithoutInventingAnotherSkippableTail() {
+        val credits = SegmentCandidate(Kind.CREDITS, 68.0, 100.0, Source.CROWD_API, 0.95)
+        val file = listOf(MpvChapter("Post-credits scene", 78.125), MpvChapter("Crédits", 83.0),
+            MpvChapter("Mid Credits Scene", 94.0), MpvChapter("Ending a friendship", 96.0))
+        val segments = SegmentResolver.resolve(listOf(credits), 100.0, file)
+        assertEquals(listOf(SkipSegment(Kind.CREDITS, 68.0, 78.125, manualOnly = true), SkipSegment(Kind.CREDITS, 83.0, 94.0)), segments)
+        assertEquals(78.125, SkipSegments.manualTarget(segments, 69000, Kind.CREDITS)!!.end, 0.0)
+        assertNull(SkipSegments.manualTarget(segments, 78125, Kind.CREDITS))
     }
 }

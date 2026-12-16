@@ -80,7 +80,7 @@ enum TheIntroDBV4 {
     }
 
     private struct Payload: Decodable {
-        enum CodingKeys: String, CodingKey { case tvdb_id, type, intro, recap, credits, preview, episodes, versions }
+        enum CodingKeys: String, CodingKey { case tvdb_id, type, intro, recap, credits, preview, post_credit, episodes, versions }
         enum MediaType: String, Decodable { case movie, tv }
         let result: ReadResult
 
@@ -91,7 +91,7 @@ enum TheIntroDBV4 {
                 throw DecodingError.dataCorruptedError(forKey: .tvdb_id, in: container, debugDescription: "Invalid TVDB identity")
             }
             _ = try container.decode(MediaType.self, forKey: .type)
-            let segments: [(CodingKeys, String)] = [(.intro, "intro"), (.recap, "recap"), (.credits, "credits"), (.preview, "preview")]
+            let segments: [(CodingKeys, String)] = [(.intro, "intro"), (.recap, "recap"), (.credits, "credits"), (.preview, "preview"), (.post_credit, "post_credit")]
             let episodes = container.contains(.episodes)
             let versions = container.contains(.versions)
             if episodes || versions {

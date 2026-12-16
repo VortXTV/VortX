@@ -89,4 +89,14 @@ class SkipTimestampStoreTest {
         assertEquals(listOf("credits"), reopened.entry(custom)?.spans?.map { it.kind })
         assertEquals(emptyList<StoredSpan>(), reopened.entry(missing)?.spans)
     }
+
+    @Test fun promptOnlyLegacyEntriesAndProtectedScenesSurviveDiskReplay() = runBlocking {
+        val file = directory.newFile()
+        val key = "skipdb:v3:tt1234567:1:2:100:100000"
+        val rows = listOf(StoredSpan("intro", 0, 15000, 0.75, releaseMatched = true),
+            StoredSpan("credits", 75000, 100000, 0.9),
+            StoredSpan("post_credit", 88521, null, 0.6))
+        SkipTimestampStore(file).store(SkipTimestampStore.Entry(System.currentTimeMillis(), rows), key)
+        assertEquals(rows, SkipTimestampStore(file).entry(key)?.spans)
+    }
 }

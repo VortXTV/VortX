@@ -5,7 +5,8 @@ import java.io.File
 import org.json.JSONObject
 
 // Synthetic collaborator boundary only. No network, filesystem, credentials, TTL, or Android services.
-data class StoredSpan(val kind: String, val startMs: Int?, val endMs: Int?, val confidence: Double? = null)
+data class StoredSpan(val kind: String, val startMs: Int?, val endMs: Int?, val confidence: Double? = null,
+                      val releaseMatched: Boolean = false)
 
 class SkipTimestampStore(val file: File) {
     data class Entry(val fetchedAt: Long, val spans: List<StoredSpan>, val introEstimateMs: Int? = null) {

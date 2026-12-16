@@ -256,7 +256,7 @@ object SkipTimestampService {
     ): List<SegmentCandidate> {
         val (key, query) = directLookup(cachePrefix, imdbId, season, episode, durationSeconds) ?: return emptyList()
         store?.entry(key)?.let { cached ->
-            return candidatesFrom(cached.spans, durationSeconds)
+            return candidatesFrom(cached.spans, durationSeconds, direct = true)
         }
 
         val cache = store
@@ -273,17 +273,24 @@ object SkipTimestampService {
         val parsed = parseSkipDB(res.body, imdbId, season, episode) ?: return emptyList()
         val entry = SkipTimestampStore.Entry(System.currentTimeMillis(), parsed.first, parsed.second)
         if (cache?.store(entry, key, revision) == false) return emptyList()
-        return candidatesFrom(parsed.first, durationSeconds)
+        return candidatesFrom(parsed.first, durationSeconds, direct = true)
     }
 
     /// null intro start = from 0; null credits end = to end of file. Mirrors Apple `candidates(from:...)`.
-    private fun candidatesFrom(spans: List<StoredSpan>, duration: Double, confidence: Double = 0.9): List<SegmentCandidate> =
+    private fun candidatesFrom(spans: List<StoredSpan>, duration: Double, confidence: Double = 0.9,
+                               direct: Boolean = false): List<SegmentCandidate> =
         spans.mapNotNull { span ->
+            if (span.kind == "post_credit") {
+                val start = span.startMs?.takeIf { it >= 0 } ?: return@mapNotNull null
+                return@mapNotNull SegmentCandidate.story(start / 1000.0, span.endMs?.let { it / 1000.0 },
+                    SegmentCandidate.Source.CROWD_API)
+            }
             val kind = SkipSegment.Kind.fromRaw(span.kind) ?: return@mapNotNull null
             val start = span.startMs?.let { it / 1000.0 } ?: 0.0
             val end = span.endMs?.let { it / 1000.0 } ?: duration
             SegmentCandidate(kind, start, end, SegmentCandidate.Source.CROWD_API,
-                span.confidence?.coerceAtMost(confidence) ?: confidence)
+                span.confidence?.coerceAtMost(confidence) ?: confidence,
+                releaseMatched = direct && span.releaseMatched && duration > 0 && start >= 0 && end <= duration && span.endMs != null)
         }
 
     // MARK: - Response parsing (org.json equivalents of the Apple Decodable structs)
@@ -305,7 +312,7 @@ object SkipTimestampService {
         val out = mutableListOf<StoredSpan>()
         val estimate = root.exactInt("intro_length_estimate_ms")?.takeIf { it >= 0 }
         var malformed = !root.isNull("intro_length_estimate_ms") && estimate == null
-        for (wire in listOf("intro", "recap", "outro", "preview")) {
+        for (wire in listOf("intro", "recap", "outro", "preview", "post_credit")) {
             if (segments.isNull(wire)) continue
             val span = runCatching { segments.obj(wire) }.getOrNull()
             val start = span?.exactInt("start_ms")
@@ -326,7 +333,7 @@ object SkipTimestampService {
             }
             if (match == "out-of-range") continue
             val kind = if (wire == "outro") "credits" else wire
-            out.add(StoredSpan(kind, start, end, confidence.coerceAtMost(0.9)))
+            out.add(StoredSpan(kind, start, end, confidence.coerceAtMost(0.9), releaseMatched = match == "exact"))
         }
         if (out.isEmpty() && malformed) return null
         return Pair(out, estimate)
@@ -341,7 +348,7 @@ object SkipTimestampService {
     private fun OHJson.Obj.exactInt(field: String) = runCatching { number(field)?.intValueExact() }.getOrNull()
 
     /// skip.vortx.tv `/skip`: `{ "segments": { "<type>": { "start_ms", "end_ms", ... }, ... } }`. Types are
-    /// intro / recap / outro / preview / post_credit; `outro` maps to "credits" and `post_credit` is dropped.
+    /// intro / recap / outro / preview / post_credit; `outro` maps to "credits" and `post_credit` only protects playback.
     private fun parseVortXSkip(body: String): List<StoredSpan>? {
         val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
         // A genuine miss returns `{"segments": {}}` (present, empty -> optJSONObject is a non-null empty
@@ -353,7 +360,7 @@ object SkipTimestampService {
         addSpan(out, segments, wire = "recap", kind = "recap")
         addSpan(out, segments, wire = "outro", kind = "credits")
         addSpan(out, segments, wire = "preview", kind = "preview")
-        // post_credit intentionally dropped (no matching SkipSegment.Kind), matching Apple.
+        addSpan(out, segments, wire = "post_credit", kind = "post_credit")
         return out
     }
 
@@ -361,8 +368,13 @@ object SkipTimestampService {
     /// `guard let s = span, s.start_ms != nil`).
     private fun addSpan(out: MutableList<StoredSpan>, segments: JSONObject, wire: String, kind: String) {
         val span = segments.optJSONObject(wire) ?: return
-        val startMs = span.optIntOrNull("start_ms") ?: return
-        out.add(StoredSpan(kind, startMs, span.optIntOrNull("end_ms")))
+        fun milliseconds(field: String): Int? = (span.opt(field) as? Number)?.let {
+            runCatching { it.toString().toBigDecimal().intValueExact() }.getOrNull()
+        }
+        val startMs = milliseconds("start_ms") ?: return
+        val endMs = milliseconds("end_ms")
+        if (endMs == null && !span.isNull("end_ms")) return
+        out.add(StoredSpan(kind, startMs, endMs))
     }
 
     private val IMDB_REGEX = Regex("^tt\\d{7,8}$")

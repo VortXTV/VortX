@@ -976,7 +976,9 @@ struct TVPlayerView: View {
     // gives up after maxRecoverySeconds regardless of which budget is live.
     @State private var recoveryDeadline: Task<Void, Never>?
     private let maxRecoverySeconds: Double = 150
-    @State private var skipSegments: [SkipSegment] = []   // resolved skip spans (chapters + crowd timestamps)
+    @State private var skipTimeline = SkipTimeline(segments: [], protectedUntil: 0)
+    @State private var skipTimingPending = false
+    private var skipSegments: [SkipSegment] { skipTimeline.segments }
     @State private var chapterFractions: [Double] = []    // chapter boundary positions (0...1) for scrubber ticks
     @State private var upNextSuppressed = false           // user chose Watch Credits: hide band + don't auto-advance this episode
     @State private var upNextWantsCredits = false         // which band button is focused (false = Play Now, true = Watch Credits)
@@ -3036,6 +3038,7 @@ struct TVPlayerView: View {
                 // Live: no progress is persisted (saveProgress no-ops) and nothing is reported
                 // to the engine - a live stream has no meaningful watch position.
                 if assetSanityAccepted, !isCurrentLiveStream, let historyDuration,
+                   skipTimeline.permitsHistory(at: d, duration: historyDuration, pending: skipTimingPending),
                    (lastSaved < 0 || abs(d - lastSaved) >= 20 || pendingAetherSeekProgressOwner == event.loadToken) {   // persist ~every 20s
                     pendingAetherSeekProgressOwner = nil
                     lastSaved = d
@@ -5815,6 +5818,7 @@ struct TVPlayerView: View {
             "source attempt route=\(route) headers=\(safeHeaderReceipt(headers)) issued=\(issuedToken != nil) hop=\(sourceHops)"
         )
         if let issuedToken {
+            invalidateSkipLookup(retiringSource: true)
             let opensFinalTransport = route == "libmpv-final" || bufferedInput?.adopted == true
             nextVideo.didLoad(opensFinalTransport ? finalTransport : nil)
             // Only the load that opened a final URL may fall back to the add-on link, once.
@@ -7877,7 +7881,8 @@ struct TVPlayerView: View {
     }
 
     private func updateWatchedDwell(with event: PlayerTimePositionEvent) {
-        guard !markedWatched, let m = curMeta,
+        guard !markedWatched, let m = curMeta, !skipTimingPending,
+              !skipTimeline.holdsAdvance(at: event.seconds),
               event.loadToken == coordinator.player?.activeLoadToken,
               committedLoadToken == event.loadToken,
               let historyDuration = automaticHistoryDuration(owner: event.loadToken),
@@ -11669,6 +11674,7 @@ struct TVPlayerView: View {
     }
 
     private func autoSkipRemaining(for segment: SkipSegment) -> Double? {
+        guard !segment.manualOnly, !skipTimingPending || (segment.kind != .credits && segment.kind != .preview) else { return nil }
         guard watchPartyModel?.isFollowing != true, autoSkipDelaySeconds > 0,
               !autoSkipCountdown.isSuppressed(for: segment),
               autoSkipCountdown.activeSegment == AutoSkipSegmentKey(segment: segment) else { return nil }
@@ -11698,6 +11704,7 @@ struct TVPlayerView: View {
     /// so the player body re-renders when the pill appears/disappears, not per tick.
     private func updateCurrentSkip(at time: Double) {
         let skip = hasStartedPlaying ? skipSegments.first { $0.contains(time) } : nil
+        let awaitingSceneBoundary = skipTimingPending && (skip?.kind == .credits || skip?.kind == .preview)
         let promptAvailable = controlsHidden && !showOptions && !stillWatching && !loadFailed
             && (skip?.kind == .credits || upNextRemaining == nil)
         let decision = AutoSkipCountdownPolicy.advance(
@@ -11708,7 +11715,7 @@ struct TVPlayerView: View {
             duration: duration,
             playbackActive: hasStartedPlaying && !isPaused && !buffering && promptAvailable
                 && (skip?.kind != .credits || !upNextSuppressed),
-            delaySeconds: autoSkipDelaySeconds
+            delaySeconds: awaitingSceneBoundary ? 0 : autoSkipDelaySeconds
         )
         if case .skip(_, let target, _) = decision, let skip {
             DiagnosticsLog.log(
@@ -11748,7 +11755,8 @@ struct TVPlayerView: View {
         let chapters = coordinator.player?.editionChapters() ?? []
         chapterCount = chapters.count   // the Chapters button reads this instead of re-fetching per body pass
         let chapterCandidates = SkipSegments.chapterCandidates(chapters: chapters, duration: duration)
-        skipSegments = SegmentResolver.resolve(chapterCandidates + apiSkipCandidates, duration: duration)
+        let remote = skipFetchOwner == currentSkipLookupOwner ? apiSkipCandidates : []
+        skipTimeline = SegmentResolver.timeline(chapterCandidates + remote, duration: duration)
         chapterFractions = ChapterMarks.fractions(chapters: chapters, duration: duration)
         updateCurrentSkip(at: currentTime)
     }
@@ -11766,7 +11774,8 @@ struct TVPlayerView: View {
                                       loadToken: loadToken)
     }
 
-    private func invalidateSkipLookup() {
+    private func invalidateSkipLookup(awaitingTiming: Bool = false, retiringSource: Bool = false) {
+        skipTimingPending = awaitingTiming
         skipFetchTask?.cancel()
         skipFetchTask = nil
         skipFetchOwner = nil
@@ -11776,6 +11785,11 @@ struct TVPlayerView: View {
         // This flag records a temporary request-data gap, not a candidate usable for display/seek.
         skipLookupRefreshing = skipPillDismissedSegment != nil
         apiSkipCandidates = []
+        if retiringSource {
+            // The outgoing decoder's chapter list can still be visible during an accepted rebind.
+            skipTimeline = SkipTimeline(segments: [], protectedUntil: 0)
+            return
+        }
         refreshSkipSegments()
     }
 
@@ -11800,7 +11814,7 @@ struct TVPlayerView: View {
         }
         guard owner.shouldStart(replacing: skipFetchOwner,
                                 previousTaskIsCancelled: skipFetchTask?.isCancelled ?? true) else { return }
-        invalidateSkipLookup()
+        invalidateSkipLookup(awaitingTiming: true)
         let attempt = UUID()
         skipFetchOwner = owner
         skipFetchAttempt = attempt
@@ -11816,6 +11830,7 @@ struct TVPlayerView: View {
             guard skipFetchAttempt == attempt, skipFetchOwner == owner,
                   owner.canPublish(current: currentSkipLookupOwner, isCancelled: Task.isCancelled) else { return }
             apiSkipCandidates = found
+            skipTimingPending = false
             skipLookupRefreshing = false
             refreshSkipSegments()
             if showOptions, panelKind == .skipEditor, let editor = skipEditor {
@@ -12469,6 +12484,7 @@ struct TVPlayerView: View {
     /// a real runtime, the play head in the final stretch, and the user hasn't chosen to watch the credits.
     private var upNextRemaining: Int? {
         guard hasStartedPlaying, !loadFailed, !upNextSuppressed,
+              !skipTimingPending, !skipTimeline.holdsAdvance(at: currentTime), currentSkip?.manualOnly != true,
               duration > 60, currentTime > 0 else { return nil }
         let remaining = duration - currentTime
         guard remaining > 0, remaining <= 20 else { return nil }
@@ -12481,7 +12497,8 @@ struct TVPlayerView: View {
     /// only appear in the last 20s, surfacing "after the credits were gone"). The last episode (no
     /// next) keeps its plain Skip pill. Its countdown line still appears only inside the last-20s window.
     private var isCreditsUpNext: Bool {
-        hasStartedPlaying && !loadFailed && currentSkip?.kind == .credits
+        hasStartedPlaying && !loadFailed && currentSkip?.kind == .credits && currentSkip?.manualOnly != true
+            && !skipTimingPending && !skipTimeline.holdsAdvance(at: currentTime)
             && !upNextSuppressed && duration > 60 && hasNextEpisode
     }
     /// Label of the episode that plays next, for the Up Next band.
@@ -14625,7 +14642,8 @@ struct TVPlayerView: View {
         // empty creds. Near the end this records the watch (deduped against the 90%/EOF record); mid-title it
         // saves a resume/pause point (live scrobble only).
         if !persistenceBlockedForExit, assetSanityAccepted,
-           !isCurrentLiveStream, let m = curMeta, let exitStopPosition, let exitHistoryDuration {
+           !isCurrentLiveStream, let m = curMeta, let exitStopPosition, let exitHistoryDuration,
+           skipTimeline.permitsHistory(at: exitStopPosition, duration: exitHistoryDuration, pending: skipTimingPending) {
             ScrobbleCoordinator.shared.playbackStopped(
                 m, position: exitStopPosition, duration: exitHistoryDuration, sessionToken: playbackSessionID
             )
@@ -14847,6 +14865,7 @@ struct TVPlayerView: View {
     }
 
     private func admittedProgressPosition(_ requested: Double, owner: PlayerLoadToken?) -> Double? {
+        guard skipTimeline.permitsHistory(at: requested, duration: duration, pending: skipTimingPending) else { return nil }
         guard isAetherEngineActive || (owner != nil && owner == aetherProgressOwner) else { return requested }
         guard isAetherEngineActive else { return nil }
         return coordinator.player?.admittedProgressPosition(requested, owner: owner)
@@ -15022,6 +15041,7 @@ struct TVPlayerView: View {
         } else if assetSanityAttempt.isAccepted(owner: coordinator.player?.activeLoadToken),
            let historyDuration = automaticHistoryDuration(owner: coordinator.player?.activeLoadToken),
            !isCurrentLiveStream, historyDuration > 0, enginePlayerVideoId == curMeta?.videoId,
+           skipTimeline.permitsHistory(at: scrubTarget, duration: historyDuration, pending: skipTimingPending),
            suppressedResumeFloor == nil || scrubTarget >= (suppressedResumeFloor ?? 0) {
             core.reportProgress(timeSeconds: scrubTarget, durationSeconds: historyDuration,
                                 target: playbackMutationTarget)

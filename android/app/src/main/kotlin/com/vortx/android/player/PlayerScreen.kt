@@ -2925,11 +2925,17 @@ fun PlayerScreen(
             markerChoice = if (mounted()) result else ServerSegmentReader.Choice()
         }
     }
-    val skipSegments = remember(titleMarkers, markerChoice.markers, playerState.durationMs, chapters) {
+    val skipTimeline = remember(playbackSessionKey, titleMarkers, markerChoice.markers, playerState.durationMs, chapters) {
         val markers = if (currentPlayable.isLive || currentPlayable.isTrailer) emptyList() else {
             chapters.map { MpvChapter(it.title, it.startMs / 1000.0) }
         }
-        SegmentResolver.resolve(titleMarkers + markerChoice.markers.orEmpty(), playerState.durationMs / 1000.0, markers)
+        SegmentResolver.timeline(titleMarkers + markerChoice.markers.orEmpty(), playerState.durationMs / 1000.0, markers)
+    }
+    val skipSegments = skipTimeline.segments
+    val waitingForMarkers = (mayReadTitle && skipTitle != null && !skipLookupComplete) || markerChoice.checking
+    SideEffect {
+        progressTimeline.protectStory(markerDuration,
+            if (waitingForMarkers) Double.POSITIVE_INFINITY else skipTimeline.protectedUntil)
     }
     val latestSkipSegments by rememberUpdatedState(skipSegments)
 
@@ -2975,6 +2981,7 @@ fun PlayerScreen(
         autoSkipIdentity,
         autoSkipDelaySeconds,
         followingPartyHost,
+        waitingForMarkers,
         skipSegments,
         playerState.positionMs,
         playerState.isPaused,
@@ -2995,6 +3002,8 @@ fun PlayerScreen(
             skipWasFollowing = suppressAutomaticSkip
         }
         val activeSegment = activeSkipSegment(skipSegments, positionMs)
+        val awaitingSceneBoundary = waitingForMarkers &&
+            (activeSegment?.kind == SkipSegment.Kind.CREDITS || activeSegment?.kind == SkipSegment.Kind.PREVIEW)
         val engineMounted = builtEngine === engine && engineHolder.get() === engine
         val playbackActive = engineMounted && !suppressAutomaticSkip &&
             playbackIntent.snapshot().shouldPlay &&
@@ -3020,7 +3029,7 @@ fun PlayerScreen(
             positionMs = positionMs,
             durationMs = latestState.durationMs.takeIf { it > 0L },
             playbackActive = playbackActive,
-            delaySeconds = if (suppressAutomaticSkip) 0.0 else activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds) ?: 0.0,
+            delaySeconds = if (suppressAutomaticSkip || awaitingSceneBoundary) 0.0 else activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds) ?: 0.0,
         )
         autoSkipCountdown = nextCountdown
         autoSkipDecision = decision
@@ -3031,6 +3040,7 @@ fun PlayerScreen(
             val currentEngineState = expectedEngine.state.value
             val currentPositionSec = currentEngineState.positionMs.coerceAtLeast(0L) / 1000.0
             val stillCurrent = autoSkipCountdown.mediaId == expectedMedia &&
+                !activeSegment.manualOnly && activeSkipSegment(latestSkipSegments, currentEngineState.positionMs) == activeSegment &&
                 partySession?.state?.value?.followingHost != true &&
                 AutoSkipCountdownPolicy.isCurrent(
                     state = autoSkipCountdown,
