@@ -844,6 +844,18 @@ class SourceTreeContracts(unittest.TestCase):
                 self.assertEqual(packages is VERIFIER.AETHER_7_82, ref in BETA2_782)
                 self.assertEqual(packages == VERIFIER.AETHER_7_82, ref in BETA2_782)
 
+    def test_clean_resolution_constrains_required_packages_without_linking_them(self):
+        project = (ROOT / "app/project.yml").read_text()
+        for key in ("ffmpegbuild", "libdovi", "smbclient"):
+            name, location, version, _ = VERIFIER.CURRENT_PACKAGES[key]
+            with self.subTest(package=name):
+                requirements = re.findall(
+                    rf'^  {name}:\n    url: (\S+)\n    exactVersion: "([^"]+)"$', project, re.M
+                )
+                self.assertEqual(requirements, [(location, version)])
+                self.assertNotRegex(project, rf"(?m)^\s*(?:- )?package:\s*{name}\b")
+        self.assertNotRegex(project, r"(?m)^  LibTrueHD:")
+
     def test_bundled_licence_notes_follow_the_current_map(self):
         notes = (ROOT / "app/Resources/licenses/aether-engine/README.txt").read_text()
         for key in ("aetherengine", "ffmpegbuild", "libdovi", "smbclient"):

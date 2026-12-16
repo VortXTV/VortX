@@ -293,7 +293,26 @@ class LocalApps(unittest.TestCase):
         ruby = 'require "yaml"; require "json"; print JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0))))'
         config = json.loads(subprocess.check_output(["/usr/bin/ruby", "--disable-gems", "-e", ruby, tool.APP / "project.yml"]))
         kit = self.work / "kit"
-        result = tool.make_spec(config, self.work, kit, self.work / "MPVKit-DVFEL", "f" * 40)
+        pins = {
+            key.lower(): {"location": spec["url"], "state": {"version": spec["exactVersion"]}}
+            for key, spec in config["packages"].items() if key in ("FFmpegBuild", "LibDovi", "SMBClient")
+        }
+
+        def make(packages):
+            return tool.make_spec({**config, "packages": packages}, self.work, kit,
+                                  self.work / "MPVKit-DVFEL", "f" * 40, pins)
+
+        packages = config["packages"]
+        for bad in (
+            {**packages, "Other": {"path": "other"}},
+            {name: package for name, package in packages.items() if name != "LibDovi"},
+            {**packages, "FFmpegBuild": {**packages["FFmpegBuild"], "exactVersion": "9.0.0"}},
+            {**packages, "SMBClient": {**packages["SMBClient"], "url": "https://example.org/SMBClient"}},
+        ):
+            with self.assertRaisesRegex(ValueError, "local build refused"):
+                make(bad)
+        result = make(packages)
+        self.assertEqual(set(result["packages"]), {"MPVKit", "AetherEngine", "GoogleCast"})
         self.assertEqual(set(result["targets"]), set(tool.TARGETS) | set(tool.EXTRAS))
         self.assertEqual(set(result["schemes"]), set(tool.TARGETS))
         for dependency in result["packages"].values():
