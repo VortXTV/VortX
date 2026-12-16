@@ -23,7 +23,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         // The package marker establishes local support. Each create still negotiates its own wire format.
         let features = ProtectedNzbControl.linked() == nil ? 0 : ProtectedNzbControl.protectedFeatures
         return UsenetReleaseMemory(defaults: .standard, nativeFeatures: features,
-                                   enabled: RemoteConfig.snapshot.isFeatureOn("releaseOutcomes", default: true))
+                                   enabled: RemoteConfig.serverSnapshot.isFeatureOn("releaseOutcomes", default: true))
         #else
         return UsenetReleaseMemory(defaults: .standard, nativeFeatures: 0)
         #endif

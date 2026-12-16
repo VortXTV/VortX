@@ -19,11 +19,13 @@ enum RemoteConfig {
             #if VORTX_PROTECTED_CONTROL_TEST
             if key == "protectedUsenetControl" { return MobileProbe.enabled.withLock { $0 } }
             #endif
+            if key == "releaseOutcomes" { return fallback }
             precondition(key == "usenetSegmentHealth" && fallback)
             return RemoteConfig.segment.withLock { $0 }
         }
     }
     static let snapshot = Snapshot()
+    static let serverSnapshot = Snapshot()
 }
 enum DiagnosticsLog {
     static let warnings = OSAllocatedUnfairLock(initialState: [String]())
