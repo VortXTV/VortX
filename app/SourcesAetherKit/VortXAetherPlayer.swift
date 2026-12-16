@@ -45,6 +45,7 @@ public final class VortXAetherPlayer {
     public var onBufferedPosition: ((Double) -> Void)?
     public var onTracksChanged: (() -> Void)?
     public var onFirstFrame: (() -> Void)?
+    var onSeekEvent: ((UInt64, VortXAetherSeekPhase, Double, Double) -> Void)?
     /// The text of the active subtitle cue at the displayed frame, or nil when none is showing.
     public var onSubtitleText: ((String?) -> Void)?
 
@@ -313,30 +314,36 @@ public final class VortXAetherPlayer {
 
     private func observeSeek(_ event: SeekEvent) {
         guard !isStopping else { return }
+        let phase: VortXAetherSeekPhase
         switch event.outcome {
         case .began:
+            phase = .began
             deferredSupersessionRevision = nil
             latestSeekID = event.id
             seekNeedsLanding = true
             landedPosition = nil
         case .landed(let renderedTime):
+            phase = .landed
             // A late landing from a superseded seek cannot settle a newer target.
             guard latestSeekID == event.id, renderedTime.isFinite else { return }
             deferredSupersessionRevision = nil
             seekNeedsLanding = false
             landedPosition = renderedTime
         case .stalled:
+            phase = .stalled
             guard latestSeekID == event.id else { return }
             deferredSupersessionRevision = nil
             seekNeedsLanding = true
             landedPosition = nil
         case .superseded:
+            phase = .superseded
             guard latestSeekID == event.id else { return }
             latestSeekID = nil
             seekNeedsLanding = true
             landedPosition = nil
             deferredSupersessionRevision = event.origin == .deferred ? clockPublicationRevision : nil
         case .rejected(let reason):
+            phase = .rejected
             // AetherEngine 7.53.0 and later restore a refused forward-only deferred seek's clock from
             // nativeHost.currentTime/sourceTime AFTER superseding its ticket and
             // BEFORE this rejection. Require that exact sequence; a generic
@@ -350,6 +357,7 @@ public final class VortXAetherPlayer {
             deferredSupersessionRevision = nil
         }
         scheduleTimePublication()
+        onSeekEvent?(event.id, phase, event.target, phase == .landed ? landedPosition ?? .nan : .nan)
     }
 
     private func scheduleTimePublication() {

@@ -1,9 +1,16 @@
 import Foundation
+
 #if os(macOS)
 import AppKit
 #else
 import UIKit
 #endif
+
+// Aether emits began or rejected from the initiating task. An asynchronous landing
+// belongs to the resulting SDK ticket, never to the nearest target on the clock.
+private enum AetherSeekScope {
+    @TaskLocal static var issue: UInt64?
+}
 
 /// `VortXAetherPlayer` behind the runtime boundary the apps load (VortXAetherBridging.swift). The apps find
 /// this class by its Objective-C name, so keep `VortXAetherBridgePlayer` stable.
@@ -139,6 +146,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
         nextLoadAdmission = nil
         cancelSubtitlePreparation()
         loadGeneration &+= 1
+        player.onSeekEvent = nil
         let hadEnteredSession = enteredSession
         enteredSession = false
         loadAdmission = nil
@@ -151,12 +159,48 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     public func pause() { player.pause() }
     public func stop() { cancelLoad() }
     public func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?) {
+        issueSeek(seconds, exact: exact, outcome: nil, completion: completion)
+    }
+
+    public func seekReporting(to seconds: Double, exact: Bool,
+        outcome: @escaping (VortXAetherSeekPhase, Double, Double) -> Void, completion: (() -> Void)?) {
+        issueSeek(seconds, exact: exact, outcome: outcome, completion: completion)
+    }
+
+    private func issueSeek(_ seconds: Double, exact: Bool,
+        outcome: ((VortXAetherSeekPhase, Double, Double) -> Void)?, completion: (() -> Void)?) {
         // Keep the last unissued seek in a burst. Do not interrupt a running SDK seek.
         seekRevision &+= 1
         let revision = seekRevision, generation = loadGeneration
+        player.onSeekEvent = nil
         Task { [weak self] in
             guard let self, generation == loadGeneration, revision == seekRevision, acceptsCallbacks else { return }
-            await player.seek(to: seconds, exact: exact)
+            if let outcome {
+                var ticket: UInt64?
+                var finished = false
+                player.onSeekEvent = { [weak self] id, phase, target, rendered in
+                    guard let self, !finished, generation == loadGeneration, revision == seekRevision,
+                          acceptsCallbacks else { return }
+                    switch phase {
+                    case .began, .rejected:
+                        guard ticket == nil, AetherSeekScope.issue == revision else { return }
+                        ticket = id
+                    case .stalled, .superseded, .landed:
+                        guard ticket == id else { return }
+                    }
+                    // A stall can still be followed by the same ticket's rendered landing.
+                    if phase != .began && phase != .stalled {
+                        finished = true
+                        player.onSeekEvent = nil
+                    }
+                    outcome(phase, target, rendered)
+                }
+                await AetherSeekScope.$issue.withValue(revision) {
+                    await player.seek(to: seconds, exact: exact)
+                }
+            } else {
+                await player.seek(to: seconds, exact: exact)
+            }
             guard generation == loadGeneration, revision == seekRevision, acceptsCallbacks else { return }
             completion?()
         }

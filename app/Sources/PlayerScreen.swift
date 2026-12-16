@@ -11969,6 +11969,9 @@ struct PlayerScreen: View {
     /// A9: single logged choke point for a seek so the exportable trail shows every jump (reason, from, to,
     /// duration). maybeResume / nudgeResume and the automatic-skip path log their own dedicated lines.
     private func issueSeek(to target: Double, reason: String) {
+        #if VORTX_AETHER_ENGINE
+        let handlerStart = DispatchTime.now().uptimeNanoseconds
+        #endif
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         if googleCast.state.owned { googleCast.seek(to: target); return }
         #endif
@@ -11995,6 +11998,9 @@ struct PlayerScreen: View {
             String(format: "seek reason=%@ from=%.3f to=%.3f duration=%.3f", reason, currentTime, target, duration)
         )
         // Skip and chapter jumps land on their boundary; a scrub keeps the fast keyframe seek.
+        #if VORTX_AETHER_ENGINE
+        (coordinator.player as? AetherEngineController)?.noteSeekInput(reason, since: handlerStart)
+        #endif
         if PlayerSeekPrecision.landsExactly(reason: reason) {
             coordinator.player?.seekExactly(to: target)
         } else {

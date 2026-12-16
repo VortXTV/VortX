@@ -14477,6 +14477,9 @@ struct TVPlayerView: View {
     /// (an absolute `seek(to:)` arms the cache hold and empties the forward buffer, which a small hop must
     /// not), but they emit the same line for a complete trail. maybeResume logs its own resume line.
     private func issueSeek(to target: Double, reason: String) {
+        #if VORTX_AETHER_ENGINE
+        let handlerStart = DispatchTime.now().uptimeNanoseconds
+        #endif
         // Retire any countdown accumulated against the old playhead before issuing a user or automatic seek;
         // cancellation/completion memory remains keyed to this media identity in the policy state.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
@@ -14494,6 +14497,9 @@ struct TVPlayerView: View {
             String(format: "seek reason=%@ from=%.3f to=%.3f duration=%.3f", reason, currentTime, target, duration)
         )
         // Skip and chapter jumps land on their boundary; a scrub keeps the fast keyframe seek.
+        #if VORTX_AETHER_ENGINE
+        (coordinator.player as? AetherEngineController)?.noteSeekInput(reason, since: handlerStart)
+        #endif
         if PlayerSeekPrecision.landsExactly(reason: reason) {
             coordinator.player?.seekExactly(to: target)
         } else {

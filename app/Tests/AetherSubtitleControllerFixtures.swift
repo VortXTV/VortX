@@ -1,6 +1,14 @@
 import Foundation
 import os
 
+@MainActor enum VXProbe {
+    static var enabled = false
+    static var records: [String] = []
+    static func log(_ category: StaticString, _ value: @autoclosure () -> String) {
+        if enabled { records.append(value()) }
+    }
+}
+
 // Synthetic chrome/account collaborators for the complete maintained Aether controller harness.
 // Real guarded source parsing, outbox and native decode remain separate app/integration gates.
 enum SubtitlePoolClient {

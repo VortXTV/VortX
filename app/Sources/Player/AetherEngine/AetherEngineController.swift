@@ -23,7 +23,13 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private var settledProgressPosition: Double?
     // A logical playback token may survive a retry. Callbacks belong to one physical load.
     private var mount: UInt64 = 0
-    private var seekRevision = 0
+    private var seekRevision: UInt64 = 0
+    private var trace: AetherPlaybackTrace?
+    private var pendingInput: AetherPlaybackTrace.Input?
+
+    func noteSeekInput(_ reason: String, since start: UInt64) {
+        pendingInput = .init(start: start, reason: reason)
+    }
     private var awaitingSeekCompletion = false
     private var speed = 1.0
     private var subtitleDelay = 0.0
@@ -85,14 +91,16 @@ final class AetherEngineController: NSObject, PlayerEngine {
             switch state {
             case .playing: emitPause(false)
             case .paused: emitPause(true)
-            case .ended: emit(MPVProperty.endFileEof, nil)
-            case .failed: emit(MPVProperty.endFileError, message ?? "AetherEngine stopped")
-            case .idle, .loading, .seeking: break
+            case .ended: trace?.retire("ended"); emit(MPVProperty.endFileEof, nil)
+            case .failed: trace?.retire("failed"); emit(MPVProperty.endFileError, message ?? "AetherEngine stopped")
+            case .loading: trace?.retire("reload")
+            case .idle, .seeking: break
             }
         }
         player.onFirstFrame = { [weak self] in
             guard let self, ownsMount(generation) else { return }
             hasFirstFrame = true
+            trace?.firstFrame(route: self.player?.videoRoute ?? "")
         }
         player.onTime = { [weak self] (seconds: Double) in
             guard let self, ownsMount(generation) else { return }
@@ -105,6 +113,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         }
         player.onBuffering = { [weak self] (buffering: Bool) in
             guard let self, ownsMount(generation) else { return }
+            trace?.buffering(buffering)
             emit(MPVProperty.pausedForCache, buffering)
         }
         player.onBufferedPosition = { [weak self] (seconds: Double) in
@@ -127,7 +136,10 @@ final class AetherEngineController: NSObject, PlayerEngine {
         emitSeekability()
         guard generation == mount else { return }
         let settled = hasFirstFrame && !awaitingSeekCompletion && player?.positionIsSettled == true
-        if settled { settledProgressPosition = seconds }
+        if settled {
+            settledProgressPosition = seconds
+            if lastPaused == false { trace?.advancing(seconds) }
+        }
         playDelegate?.propertyChange(propertyName: MPVProperty.timePos,
             data: PlayerTimePositionEvent(seconds: seconds, loadToken: token, positionSettled: settled),
             loadToken: token)
@@ -168,6 +180,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         let autoplay = !holdsNextLoadPaused
         holdsNextLoadPaused = false
         mount &+= 1
+        trace?.retire("retired"); trace = nil; pendingInput = nil
         let generation = mount
         // A retry may retain its logical token, but never an older subtitle request.
         retireAllSubtitlePublications()
@@ -202,6 +215,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
             emit(MPVProperty.endFileError, String(localized: "AetherEngine can't play a source with separate audio. Choose VortX Player for this source."))
             return token
         }
+        if VXProbe.enabled { trace = AetherPlaybackTrace(atLoad: true) }
         wire(generation: generation)
         loadedResumeOriginSeconds = start?.doubleValue ?? 0
         player.keepsPlayingInBackground = Self.keepsPlayingInBackground
@@ -241,6 +255,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
 
     func invalidateLoadToken() {
         mount &+= 1
+        trace?.retire("retired"); trace = nil; pendingInput = nil
         retireAllSubtitlePublications()
         contributionLoad?.retire(); contributionLoad = nil
         localSubtitleTask?.cancel(); localSubtitleTask = nil
@@ -278,6 +293,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
     /// software route, where an ordinary seek lands on a nearby keyframe.
     func seekExactly(to seconds: Double) { seek(to: seconds, exact: true) }
     private func seek(to seconds: Double, exact: Bool) {
+        let input = pendingInput
+        pendingInput = nil
         let admission = nativeMediaAdmission
         guard seconds.isFinite, let player, let token = activeLoadToken, admission?() != false else { return }
         // Fence immediately, before the bridge's queued seek enters the engine. A preceding
@@ -286,7 +303,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         seekRevision &+= 1
         let revision = seekRevision
         awaitingSeekCompletion = true
-        player.seek(to: max(0, seconds), exact: exact) { [weak self] in
+        let complete: () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
                 // The wrapper settles its @Published mutation on the next actor turn.
                 await Task.yield()
@@ -301,8 +318,24 @@ final class AetherEngineController: NSObject, PlayerEngine {
                 publishTime(landing)
             }
         }
+        let target = max(0, seconds)
+        if VXProbe.enabled, let report = player.seekReporting {
+            let generation = mount
+            if trace == nil { trace = AetherPlaybackTrace(atLoad: false) }
+            trace?.issue(revision, input: input, exact: exact, target: target, frontier: player.bufferedPosition)
+            report(target, exact, { [weak self] phase, sought, rendered in
+                guard let self, ownsMount(generation), seekRevision == revision else { return }
+                trace?.observe(phase, target: sought, rendered: rendered)
+            }, complete)
+        } else {
+            trace?.retire("unobserved")
+            player.seek(to: target, exact: exact, completion: complete)
+        }
     }
-    func seek(by seconds: Double) { seek(to: (player?.currentTime ?? 0) + seconds) }
+    func seek(by seconds: Double) {
+        noteSeekInput("relative", since: DispatchTime.now().uptimeNanoseconds)
+        seek(to: (player?.currentTime ?? 0) + seconds)
+    }
     func setSpeed(_ speed: Double) {
         self.speed = speed
         player?.setRate(speed)
@@ -310,6 +343,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     }
     func stop() {
         mount &+= 1
+        trace?.retire("retired"); trace = nil; pendingInput = nil
         retireAllSubtitlePublications()
         contributionLoad?.retire(); contributionLoad = nil
         localSubtitleTask?.cancel(); localSubtitleTask = nil

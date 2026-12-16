@@ -18,6 +18,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var onBufferedPosition: ((Double) -> Void)?
     var onTracksChanged: (() -> Void)?
     var onFirstFrame: (() -> Void)?
+    var onSeekEvent: ((UInt64, VortXAetherSeekPhase, Double, Double) -> Void)?
     var onSubtitleText: ((String?) -> Void)?
     var loads: [URL] = [], seeks: [Double] = [], exactSeeks: [Bool] = []
     var suspendsLoads = false
@@ -148,6 +149,31 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
             bridge.seek(to: 35, exact: true) { final.record(true) }
             check(await final.value() && fake.seeks == [20, 92.5, 35] && fake.exactSeeks.last == true
                     && obsolete.results.isEmpty, "a burst forwards only the latest queued intent and precision")
+        }
+        do {
+            let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
+            _ = await issue(bridge, sourceA).value()
+            guard let seek = bridge.seekReporting else { print("FAIL missing seek evidence"); exit(1) }
+            var phases: [VortXAetherSeekPhase] = []
+            let done = Receipt<Bool>()
+            fake.onSeek = { fake.onSeekEvent?(11, .began, 10, 0) }
+            seek(10, true, { phase, _, _ in phases.append(phase) }, { done.record(true) })
+            fake.onSeekEvent?(10, .began, 10, 0)
+            fake.onSeekEvent?(10, .landed, 10, 10)
+            check(await done.value() && phases == [.began], "an unrelated same-target event cannot bind a queued command")
+            fake.onSeekEvent?(10, .landed, 10, 10)
+            fake.onSeekEvent?(11, .stalled, 10, 0)
+            fake.onSeekEvent?(11, .landed, 10, 10)
+            fake.onSeekEvent?(11, .landed, 10, 10)
+            check(phases == [.began, .stalled, .landed], "stalled seek admits a single late landing for its own SDK ticket")
+            let stale = fake.onSeekEvent
+            let again = Receipt<Bool>()
+            seek(10, false, { phase, _, _ in phases.append(phase) }, { again.record(true) })
+            _ = await again.value()
+            _ = await issue(bridge, sourceB).value()
+            stale?(11, .landed, 10, 10)
+            check(phases.last == .began, "captured seek outcome cannot cross replacement")
+            bridge.stop()
         }
         do {
             let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!

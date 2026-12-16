@@ -156,6 +156,14 @@ enum SubtitleFileFetcher {
 @MainActor final class AdmittedBridge: FakeAetherBridge {
     @objc func authoriseNextLoad(_ current: @escaping () -> Bool) { precondition(current()) }
 }
+@MainActor final class ReportingBridge: FakeAetherBridge {
+    var observations: [(VortXAetherSeekPhase, Double, Double) -> Void] = []
+    @objc func seekReporting(to seconds: Double, exact: Bool,
+        outcome: @escaping (VortXAetherSeekPhase, Double, Double) -> Void, completion: (() -> Void)?) {
+        observations.append(outcome)
+        seek(to: seconds, exact: exact, completion: completion)
+    }
+}
 @MainActor final class Delegate: MPVPlayerDelegate {
     var properties: [String] = []
     var positions: [PlayerTimePositionEvent] = []
@@ -194,6 +202,81 @@ enum SubtitleFileFetcher {
         return completion
     }
     static func main() async {
+        do {
+            VXProbe.enabled = true
+            var ms: UInt64 = 0
+            let trace = AetherPlaybackTrace(atLoad: true, now: { ms * 1_000_000 })
+            ms = 10
+            trace.firstFrame(route: "software")
+            ms = 64
+            trace.issue(1, input: .init(start: 60_000_000, reason: "skip-intro"), exact: true, target: 20, frontier: 16)
+            ms = 76
+            trace.observe(.began, target: 20, rendered: .nan)
+            ms = 109
+            trace.observe(.landed, target: 20, rendered: 19.75)
+            trace.advancing(19.75)
+            ms = 110
+            trace.advancing(19.8); trace.advancing(20)
+            ms = 117
+            trace.buffering(true)
+            ms = 119
+            trace.buffering(false)
+            let lines = VXProbe.records
+            check(lines.count == 7 && lines[0].contains("mount_ms=10")
+                && lines[1].contains("kind=skip exact=true frontier=beyond handler_ms=4")
+                && lines[2].contains("queue_ms=12") && lines[3].contains("elapsed_ms=49 engine_ms=33 offset_ms=-250")
+                && lines[4].contains("after_land_ms=1") && lines[5].contains("after_land_ms=8")
+                && lines[6].contains("stage=post-land-buffer-end buffer_ms=2"),
+                  "monotonic skip splits handler, queue, rendered, moving clock and later buffering")
+            trace.issue(2, input: .init(start: 1, reason: "private-format"), exact: false, target: 35, frontier: .nan)
+            trace.observe(.began, target: 35, rendered: .nan)
+            trace.observe(.landed, target: 35, rendered: .infinity)
+            trace.observe(.landed, target: 35, rendered: 35)
+            ms += 20_001
+            trace.buffering(true)
+            check(VXProbe.records.last?.contains("stage=rendered") == true
+                && VXProbe.records.filter { $0.contains("stage=rendered") }.count == 2
+                && !VXProbe.records.contains(where: { $0.contains("private-format") }),
+                  "invalid observations, late stalls and untrusted reasons never contaminate a skip trace")
+            VXProbe.enabled = false; VXProbe.records.removeAll()
+        }
+        do {
+            let fake = ReportingBridge(); AetherEngineLoader.next = fake
+            let controller = AetherEngineController()
+            let token = controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            controller.seekExactly(to: 10)
+            check(fake.observations.isEmpty && VXProbe.records.isEmpty, "disabled diagnostics do not install seek observers")
+            VXProbe.enabled = true
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: token)
+            fake.onBuffering?(true); fake.onBuffering?(false); fake.onFirstFrame?(); fake.onFirstFrame?()
+            check(VXProbe.records.filter { $0.contains("stage=first-frame ") }.count == 1
+                && !VXProbe.records.contains { $0.contains("stage=post-land") },
+                "startup gets one first frame and cannot be counted as a post-landing stall")
+            controller.seek(to: 25); controller.seekExactly(to: 25)
+            check(fake.observations.count == 2, "enabled diagnostics request real outcomes")
+            fake.observations[0](.began, 25, .nan); fake.observations[0](.landed, 25, 25)
+            fake.observations[1](.began, 25, .nan)
+            fake.onBuffering?(true); fake.onBuffering?(false)
+            fake.observations[1](.stalled, 25, .nan)
+            for _ in 0..<5 { await Task.yield() }
+            check(!VXProbe.records.contains { $0.contains("stage=rendered") || $0.contains("stage=post-land") },
+                  "completion, predecessor receipt and seek buffering do not imply landing or later stall")
+            fake.observations[1](.landed, 25, 25.125)
+            fake.onBuffering?(true); fake.onBuffering?(true); fake.onBuffering?(false)
+            for stage in ["stage=seek-stalled ", "stage=rendered ", "stage=post-land-buffer ", "stage=post-land-buffer-end "] {
+                check(VXProbe.records.filter { $0.contains(stage) }.count == 1, "independent bounded recording of \(stage)")
+            }
+            check(VXProbe.records.contains { $0.contains("offset_ms=125") }
+                && VXProbe.records.allSatisfy { !$0.contains("example.invalid") && !$0.contains("synthetic") },
+                "rendered offset measured without source data or untrusted route text")
+            controller.seek(to: 11)
+            let late = fake.observations.last
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: token)
+            let count = VXProbe.records.count
+            late?(.began, 11, .nan); late?(.landed, 11, 11)
+            check(VXProbe.records.count == count, "delayed outcome after same-token replacement emits no timing")
+            VXProbe.enabled = false; VXProbe.records.removeAll()
+        }
         do {
             let (controller, fake) = fresh(), delegate = Delegate()
             controller.playDelegate = delegate

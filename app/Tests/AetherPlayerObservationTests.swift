@@ -29,6 +29,8 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
     }
     static func main() async throws {
         let player = try VortXAetherPlayer(); let engine = AetherEngine.latest!
+        var observed: [(UInt64, VortXAetherSeekPhase, Double, Double)] = []
+        player.onSeekEvent = { observed.append(($0, $1, $2, $3)) }
         do {
             // The app decides whether playback continues in the background; the wrapper hands that choice
             // to the engine unchanged and leaves the engine default alone until told.
@@ -95,6 +97,9 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             engine.isSeeking = false; send(engine, 3, .landed(renderedTime: 302))
             let sample = await read.value()
             check(sample.time == 302 && sample.settled, "current seek's own landing restores settlement")
+            check(observed.last?.0 == 3 && observed.last?.1 == .landed && observed.last?.3 == 302
+                && !observed.contains(where: { $0.0 == 2 && $0.1 == .landed }),
+                "observations use rendered time with a matching SDK receipt")
         }
         do {
             let read = watching(player)

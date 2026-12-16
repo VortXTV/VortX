@@ -18,6 +18,12 @@ public enum VortXAetherBridgeState: Int {
     case idle, loading, playing, paused, seeking, ended, failed
 }
 
+/// SDK evidence, independent of completion of the async seek call.
+@objc(VortXAetherSeekPhase)
+public enum VortXAetherSeekPhase: Int {
+    case began, landed, stalled, superseded, rejected
+}
+
 /// Error codes the framework reports in `VortXAetherBridgeErrorDomain`.
 @objc(VortXAetherBridgeErrorCode)
 public enum VortXAetherBridgeErrorCode: Int {
@@ -83,6 +89,10 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     /// `exact` true lands on `seconds` even on the route that otherwise lands on a nearby keyframe (AV1
     /// decoded in software); use it for a skip past an intro or credits and a chapter jump, not a scrub.
     func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?)
+    /// Optional for older runtime kits. The callback contains the SDK target and, only for
+    /// .landed, rendered position. Both are seconds. Completion is never a landing receipt.
+    @objc optional func seekReporting(to seconds: Double, exact: Bool,
+        outcome: @escaping (VortXAetherSeekPhase, Double, Double) -> Void, completion: (() -> Void)?)
     func setRate(_ rate: Double)
     func setVideoSize(_ mode: String)
     /// Seconds; positive presents audio later than video. The engine clamps to +/-2 s.

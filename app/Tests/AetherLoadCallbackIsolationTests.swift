@@ -70,6 +70,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var onBufferedPosition: ((Double) -> Void)?
     var onTracksChanged: (() -> Void)?
     var onFirstFrame: (() -> Void)?
+    var onSeekEvent: ((UInt64, VortXAetherSeekPhase, Double, Double) -> Void)?
     var onSubtitleText: ((String?) -> Void)?
     var keepsPlayingInBackground = true
     var loads: [URL] = [], seeks: [Double] = []
