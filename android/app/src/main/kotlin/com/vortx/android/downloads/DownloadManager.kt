@@ -557,11 +557,11 @@ object DownloadManager {
         }
     }
 
-    private fun stopPeerLocked(row: DownloadRecord, generation: String) {
+    private fun stopPeerLocked(row: DownloadRecord, generation: String, notice: String? = null) {
         if (!ownsTransferLocked(row, generation)) return
         releaseActive(row.id, generation)
         DownloadStore.updateIf(row.id, predicate = { it.transferGeneration == generation }) {
-            PeerDownload.interrupted(it)
+            PeerDownload.interrupted(it).copy(errorText = notice ?: PeerDownload.RESELECT)
         }
         afterSlotFreed()
     }
@@ -1178,6 +1178,15 @@ object DownloadManager {
         }
     }
 
+    internal fun interruptionNotice(error: Throwable, peer: Boolean): String {
+        val next = if (peer) PeerDownload.RESELECT else ServerDownloads.RESELECT
+        return when {
+            isOutOfSpace(error) -> "Free up space on this device. $next"
+            peer -> next
+            else -> "Couldn’t verify access or finish the file. $next"
+        }
+    }
+
     /**
      * The worker was STOPPED rather than failing: WorkManager reclaimed it (constraint lost, system pressure, the
      * user swiped the app away) or [pause]/[cancel] cancelled it. Park the record resumable -- never delete it, the
@@ -1186,11 +1195,11 @@ object DownloadManager {
      *
      * A record the caller already moved out of DOWNLOADING (pause/cancel got there first) is left alone.
      */
-    fun handleTransferStopped(id: String, generation: String, serverNotice: String? = null) {
+    fun handleTransferStopped(id: String, generation: String, notice: String? = null) {
         synchronized(lock) {
             val current = DownloadStore.record(id) ?: return
             // Revocation must not probe the expired viewer again. stopPeerLocked checks generation ownership.
-            if (current.remoteURL == PeerDownload.MARKER) return stopPeerLocked(current, generation)
+            if (current.remoteURL == PeerDownload.MARKER) return stopPeerLocked(current, generation, notice)
             if (checkTransferAccessLocked(current, generation) != DownloadTransferAdmission.AUTHORIZED) return
             releaseActive(id, generation)
             DownloadStore.updateIf(
@@ -1200,7 +1209,7 @@ object DownloadManager {
                         it.transferGeneration == generation
                 },
             ) { it.copy(state = DownloadState.PAUSED, transferGeneration = null,
-                errorText = if (it.serverOriginal != null) serverNotice ?: ServerDownloads.RESELECT else it.errorText) }
+                errorText = if (it.serverOriginal != null) notice ?: ServerDownloads.RESELECT else it.errorText) }
             afterSlotFreed()
         }
     }

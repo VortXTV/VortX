@@ -80,7 +80,7 @@ object DownloadTransferPolicy {
      * Parse and validate the Content-Range contract for a 206 response. A resumed body is safe to append only when
      * the server starts at the exact byte requested; accepting an earlier or later start corrupts the partial file.
      */
-    fun contentRangeForResume(value: String?, requestedOffset: Long): ContentRange? {
+    fun contentRangeForResume(value: String?, requestedOffset: Long, knownTotal: Long = 0): ContentRange? {
         if (value == null || requestedOffset < 0) return null
         val match = contentRangePattern.matchEntire(value) ?: return null
         val start = match.groupValues[1].toLongOrNull() ?: return null
@@ -89,6 +89,8 @@ object DownloadTransferPolicy {
         val totalBytes = if (totalToken == "*") null else totalToken.toLongOrNull() ?: return null
         if (start != requestedOffset || endInclusive < start) return null
         if (totalBytes != null && (totalBytes <= 0 || endInclusive >= totalBytes)) return null
+        // A wildcard total cannot enlarge a representation for which a prefix was already admitted.
+        if (knownTotal > 0 && endInclusive >= knownTotal) return null
         if (endInclusive - start == Long.MAX_VALUE) return null
         return ContentRange(start, endInclusive, totalBytes)
     }

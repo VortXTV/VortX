@@ -13,6 +13,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DownloadTransferPolicyTest {
+    @Test fun `an unknown range total cannot overrun the reserved representation`() {
+        val known = 100L * 1_048_576
+        val start = 40L * 1_048_576
+        fun accepted(end: Long, expected: Long) =
+            DownloadTransferPolicy.contentRangeForResume("bytes $start-$end/*", start, expected) != null
+        assertTrue(accepted(known - 1, known))
+        assertFalse(accepted(known, known))
+        assertFalse(accepted(2 * known - 1, known))
+        assertTrue(accepted(2 * known - 1, 0)) // Reconciliation still requires proof before writing.
+    }
+
+    @Test fun `storage failures retain private source retirement and give the right next step`() {
+        val failed = DownloadWriteException("private path", DownloadOutOfSpaceException("private link"))
+        val peer = DownloadManager.interruptionNotice(failed, peer = true)
+        val server = DownloadManager.interruptionNotice(java.io.IOException("ENOSPC private link"), peer = false)
+        assertTrue(peer.contains("Free up space") && peer.endsWith(PeerDownload.RESELECT))
+        assertTrue(server.contains("Free up space") && server.endsWith(ServerDownloads.RESELECT))
+        assertFalse(peer.contains("private") || server.contains("private"))
+        assertEquals(PeerDownload.RESELECT, DownloadManager.interruptionNotice(java.io.IOException("private link"), peer = true))
+    }
+
 
     @Test
     fun `download actions describe restart without promising byte reuse`() {

@@ -189,14 +189,10 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             DownloadManager.handleTransferStopped(id, generation)
             throw cancellation
         } catch (error: Throwable) {
-            if (peer != null) {
-                DownloadManager.handleTransferStopped(id, generation)
-                return@withContext Result.success()
-            }
-            if (server) {
-                // Never log a server exception or feed it to the automatic retry ladder.
+            if (peer != null || server) {
+                // A one-shot source still needs reselection after the viewer frees space.
                 DownloadManager.handleTransferStopped(id, generation,
-                    "Couldn’t verify access or finish the file. " + ServerDownloads.RESELECT)
+                    DownloadManager.interruptionNotice(error, peer = peer != null))
                 return@withContext Result.success()
             }
             if (isStopped) {
@@ -359,7 +355,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
             val responseRange = if (status == HttpURLConnection.HTTP_PARTIAL) {
                 val rawRange = activeConnection.getHeaderField("Content-Range")
-                DownloadTransferPolicy.contentRangeForResume(rawRange, requestedOffset = requestedOffset)
+                DownloadTransferPolicy.contentRangeForResume(rawRange, requestedOffset, knownTotal)
                     ?: throw ProtocolException(
                         "Resume response did not start at the requested byte $requestedOffset",
                     )
@@ -615,6 +611,9 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         }
                         val read = input.read(buffer)
                         if (read < 0) break
+                        if (declaredTotal > 0 && read.toLong() > declaredTotal - written) {
+                            throw ProtocolException("Response exceeded its declared file length")
+                        }
                         if (
                             expectedResponseBytes != null &&
                             read.toLong() > expectedResponseBytes - responseBytes
