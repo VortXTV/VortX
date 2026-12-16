@@ -1180,20 +1180,17 @@ class MpvPlayer private constructor(
         fun current() = downloadClock === clock && isSubtitleSelectionCurrentLocked(request) && snapshot.isCurrent()
         fun ownsEntry() = current() &&
             clock.owns(metadataLoadIdentity.capture(subtitleLoadGeneration.get(), currentPlayingEntryID()))
-        fun retained() = synchronized(subtitleGenerationGate) {
-            ownsEntry() && mpv.getPropertyString(PROP_SECONDARY_SID) == "no" &&
-                mpv.getPropertyString(PROP_SUB_VISIBILITY) == "no"
-        }
+        fun available() = ownsEntry() && mpv.getPropertyString(PROP_SECONDARY_SID) == "no"
+        fun hidden() = mpv.getPropertyString(PROP_SUB_VISIBILITY) == "no"
+        fun retained() = synchronized(subtitleGenerationGate) { available() && hidden() }
         fun frame(): MpvDownloadCaptionClock.Frame? = synchronized(subtitleGenerationGate) {
             if (!retained()) null else clock.sample(::current, mpv::getPropertyDouble)?.takeIf { ownsEntry() }
         }
         if (!ownsEntry()) return@synchronized PlayerExternalSubtitleSelectionResult.SUPERSEDED
-        if (mpv.getPropertyString(PROP_SECONDARY_SID) != "no" ||
-            clock.sample(::current, mpv::getPropertyDouble) == null || !ownsEntry()) {
+        if (!clock.activate(::available, mpv::getPropertyDouble,
+                { mpv.setPropertyString(PROP_SUB_VISIBILITY, "no") }, ::hidden)) {
             return@synchronized PlayerExternalSubtitleSelectionResult.FAILED
         }
-        mpv.setPropertyString(PROP_SUB_VISIBILITY, "no")
-        if (frame() == null) return@synchronized PlayerExternalSubtitleSelectionResult.FAILED
         downloadedCaptions.mount(snapshot.presentation, ::retained, ::frame)
         PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
     }

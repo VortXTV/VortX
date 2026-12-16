@@ -40,4 +40,37 @@ class MpvDownloadCaptionClockTest {
         }
         assertNull(clock.sample({ true }) { if (it == "time-pos") 2.0 else Double.NaN })
     }
+
+    @Test fun hidingTheHeldTrackDoesNotDependOnASecondPositionSample() {
+        var hidden = false
+        var seeks = 0
+        fun seconds(name: String): Double? = when {
+            name == "sub-delay" -> 0.0
+            ++seeks == 2 -> null
+            else -> 5.0
+        }
+        assertTrue(clock.activate({ true }, ::seconds, { hidden = true }, { hidden }))
+        assertEquals(1, seeks)
+        assertNull(clock.sample({ true }, ::seconds))
+        assertEquals(5_000L, clock.sample({ true }, ::seconds)?.positionMs)
+    }
+
+    @Test fun changingTheEntryOrChoosingOffCannotWriteToTheNewSelection() {
+        var read = entry
+        var writes = 0
+        fun allowed() = clock.owns(read)
+        assertFalse(clock.activate(::allowed, {
+            if (it == "sub-delay") read = entry.copy(entryID = 99)
+            0.0
+        }, { writes++ }, { true }))
+        assertEquals(0, writes)
+
+        read = entry
+        assertFalse(clock.activate(::allowed, { 0.0 }, {
+            writes++
+            read = entry.copy(generation = 10)
+        }, { fail("no visibility read on the next load"); false }))
+        assertEquals(1, writes)
+        assertFalse(clock.activate({ true }, { 0.0 }, {}, { false }))
+    }
 }
