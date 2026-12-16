@@ -932,39 +932,40 @@ internal class DebridCoordinator(
     // Browsable debrid cloud library (aggregate)
     // ------------------------------------------------------------------------------------------------
 
-    /// Every configured provider's cloud library, keyed by service, queried CONCURRENTLY (the resolver legs
-    /// run on [Dispatchers.IO] under a [supervisorScope]). FAIL-SOFT: with no key the map is empty; a provider
-    /// that errors or is empty simply does not appear (its per-provider catch collapses to no entry), so the
-    /// browse UI hides that section rather than erroring. Mirrors the Apple `DebridCoordinator.cloudLibrary`.
+    /// One read per configured provider. Keep failed sections distinct from a confirmed empty reply.
     suspend fun cloudLibrary(
         expectedOwner: DebridOwnerToken? = keys.ownerToken(),
-    ): Map<DebridService, List<DebridResolver.DebridLibraryItem>> {
+    ): Map<DebridService, DebridResolver.CloudPage> {
         val owner = expectedOwner ?: return emptyMap()
-        if (!keys.isCurrent(owner)) return emptyMap()
+        val revision = keys.currentCredentialRevision()
+        if (revision < 0 || !keys.isCurrent(owner)) return emptyMap()
         val services = keys.configuredServices(owner)
-        if (services.isEmpty()) return emptyMap()
-        val collected: Map<DebridService, List<DebridResolver.DebridLibraryItem>> = supervisorScope {
-            val deferreds = services.map { service ->
-                service to async(Dispatchers.IO) {
-                    try {
-                        resolver.listCloudLibrary(service, owner)
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (error: Exception) {
-                        emptyList()
-                    }
+        val pages = supervisorScope {
+            services.map { service ->
+                async(Dispatchers.IO) {
+                    browseCloud(DebridResolver.CloudPage(service, owner, revision), DebridResolver.CloudStep.Start)
                 }
-            }
-            // await() is a suspend call, so collect in a plain loop (the supervisorScope block IS a suspend
-            // context), matching the [cacheCheck] fan-out above; keep only providers that returned items.
-            val out = LinkedHashMap<DebridService, List<DebridResolver.DebridLibraryItem>>()
-            for ((service, deferred) in deferreds) {
-                val items = deferred.await()
-                if (items.isNotEmpty()) out[service] = items
-            }
-            out
+            }.mapNotNull { it.await() }.filter {
+                it.more || it.issue != null || it.items.isNotEmpty() || it.folders.isNotEmpty()
+            }.associateBy { it.service }
         }
-        return collected.takeIf { keys.isCurrent(owner) }.orEmpty()
+        return pages.takeIf { keys.isCurrent(owner) && keys.currentCredentialRevision() == revision }.orEmpty()
+    }
+
+    suspend fun browseCloud(page: DebridResolver.CloudPage, step: DebridResolver.CloudStep): DebridResolver.CloudPage? {
+        fun current() = keys.isCurrent(page.owner) && keys.currentCredentialRevision() == page.revision
+        if (!current()) return null
+        val result = try {
+            resolver.listCloudLibrary(page, step)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: DebridResolver.DebridException.InvalidKey) {
+            page.copy(issue = DebridResolver.CloudIssue.SIGN_IN, retry = null)
+        } catch (_: Exception) {
+            page.copy(issue = DebridResolver.CloudIssue.INTERRUPTED, retry = step)
+        }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        return result.takeIf { current() }
     }
 
     /// Resolve a chosen library item to a direct, streamable URL through its own provider's resolve leg.

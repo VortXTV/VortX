@@ -1,6 +1,7 @@
 package com.vortx.android.debrid
 
 import com.vortx.android.model.SourceInstallation
+import com.vortx.android.ui.screens.landingAfter
 import com.vortx.android.usenet.AddonUsenetRoutes
 import com.vortx.android.usenet.AddonUsenetStore
 import com.vortx.android.usenet.NativeNzbTransport
@@ -1062,7 +1063,12 @@ class DebridPlaybackProvenanceTest {
                 "queued" -> fake.row.put("download_state", "queued")
                 "partial" -> fake.row.put("download_present", false)
             }
-            assertTrue(reason, fake.resolver.listCloudLibrary(DebridService.TOR_BOX).isEmpty())
+            if (reason == "refused") {
+                val result = runCatching { fake.resolver.listCloudLibrary(DebridService.TOR_BOX) }
+                assertEquals(DebridResolver.DebridException.NotReady, result.exceptionOrNull())
+            } else {
+                assertTrue(reason, fake.resolver.listCloudLibrary(DebridService.TOR_BOX).isEmpty())
+            }
             assertEquals(listOf("mylist"), fake.calls)
         }
     }
@@ -1488,6 +1494,163 @@ class DebridPlaybackProvenanceTest {
                 }
             }
         }
+    }
+
+    private class CloudFixture(val service: DebridService) {
+        val account = TorrentFixture()
+        val requests = mutableListOf<String>()
+        var body = "[]"
+        var code = 200
+        var total: Int? = null
+        var afterRead: (() -> Unit)? = null
+        init {
+            check(account.keys.setKey(DebridService.TOR_BOX, ""))
+            check(account.keys.setKey(service, "fixture"))
+        }
+        val resolver = DebridResolver(account.keys, connection = { address ->
+            object : HttpURLConnection(java.net.URI(address).toURL()) {
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun usingProxy() = false
+                override fun getHeaderField(name: String?) = if (name.equals("X-Total-Count", true)) total?.toString() else null
+                override fun getResponseCode(): Int {
+                    assertEquals("GET", requestMethod)
+                    check(url.path == "/rest/1.0/torrents" || url.path == "/api/folder/list")
+                    requests.add(url.query)
+                    return code
+                }
+                override fun getInputStream(): ByteArrayInputStream {
+                    afterRead?.invoke()
+                    return ByteArrayInputStream(body.toByteArray())
+                }
+            }
+        })
+        val coordinator = DebridCoordinator(resolver, account.keys, protectedRuntime = null)
+    }
+
+    @Test fun cloudOffersMoreWhenTheFirstTransfersAreNotFinished() = runBlocking {
+        val fake = CloudFixture(DebridService.REAL_DEBRID)
+        fake.total = 2
+        fake.body = """[{"id":"one","status":"downloading"}]"""
+        val result = fake.coordinator.cloudLibrary()
+        val first = result.getValue(fake.service)
+        assertTrue(first.more && first.items.isEmpty() && first.rawCount == 1)
+        fake.body = """[{"id":"two","status":"downloaded"}]"""
+        val second = fake.coordinator.browseCloud(first, DebridResolver.CloudStep.More)
+        assertEquals("two", second?.items?.single()?.providerId)
+        assertEquals("limit=200&offset=1", fake.requests.last())
+    }
+
+    @Test fun cloudFolderOnlyRootIsBrowsable() = runBlocking {
+        val fake = CloudFixture(DebridService.PREMIUMIZE)
+        fake.body = """{"status":"success","folder_id":"root","content":[{"type":"folder","id":"tv+&","name":"TV"}]}"""
+        assertTrue(fake.coordinator.cloudLibrary().containsKey(fake.service))
+    }
+
+    @Test fun cloudInventoryAdvancesRawOffsetsAndRetainsKnownFilesOnInterruption() = runBlocking {
+        val fake = CloudFixture(DebridService.REAL_DEBRID)
+        fun transfers(ids: IntRange) = ids.joinToString(prefix = "[", postfix = "]") {
+            """{"id":"job$it","filename":"Episode$it.mkv","status":"downloaded"}"""
+        }
+        val more = DebridResolver.CloudStep.More
+        fake.body = transfers(0..199)
+        val first = fake.coordinator.cloudLibrary().getValue(fake.service)
+        assertEquals(200, first.rawCount)
+        assertTrue(first.more)
+        val replay = checkNotNull(fake.coordinator.browseCloud(first, more))
+        assertEquals(DebridResolver.CloudIssue.INCOMPLETE, replay.issue)
+        assertEquals(first.items, replay.items)
+        assertFalse(replay.more)
+        fake.code = 401
+        val expired = checkNotNull(fake.coordinator.browseCloud(first, more))
+        assertEquals(DebridResolver.CloudIssue.SIGN_IN, expired.issue)
+        assertEquals(first.items, expired.items)
+        fake.code = 503
+        val partial = checkNotNull(fake.coordinator.browseCloud(first, more))
+        assertEquals(DebridResolver.CloudIssue.INTERRUPTED, partial.issue)
+        assertEquals(first.rawCount, partial.rawCount)
+        assertEquals(first.items, partial.items)
+        fake.code = 200
+        fake.body = transfers(199..398)
+        fake.total = 402
+        val second = checkNotNull(fake.coordinator.browseCloud(partial, checkNotNull(partial.retry)))
+        assertEquals(400, second.rawCount)
+        assertEquals(399, second.items.size)
+        assertEquals(second.items[200].id to 201, second.landingAfter(partial, more))
+        assertEquals("footer:${fake.service.id}" to 201, partial.landingAfter(first, more))
+        fake.body = transfers(399..400)
+        val last = checkNotNull(fake.coordinator.browseCloud(second, more))
+        assertEquals((0..400).map { "job$it" }, last.items.map { it.providerId })
+        assertEquals(402, last.rawCount)
+        assertTrue(last.items.all { it.listedOwner == first.owner && it.credentialRevision == first.revision })
+        assertFalse(last.more)
+        assertEquals(listOf(0, 200, 200, 200, 200, 400).map { "limit=200&offset=$it" }, fake.requests)
+        fake.code = 204
+        fake.total = null
+        val end = checkNotNull(fake.coordinator.browseCloud(first, more))
+        assertFalse(end.more)
+        assertEquals(null, end.issue)
+        assertEquals(first.items, end.items)
+        fake.code = 200
+        fake.body = transfers(200..400)
+        assertEquals(DebridResolver.CloudIssue.INTERRUPTED, fake.coordinator.browseCloud(first, more)?.issue)
+        fake.body = transfers(200..202)
+        fake.afterRead = { check(fake.account.keys.setKey(fake.service, "new-fixture")) }
+        assertEquals(null, fake.coordinator.browseCloud(first, more))
+        val count = fake.requests.size
+        assertEquals(null, fake.coordinator.browseCloud(first, more))
+        assertEquals(count, fake.requests.size)
+    }
+
+    @Test fun cloudNavigatesOnlyVisibleFoldersAndReturnsThroughAnEmptyChild() = runBlocking {
+        val fake = CloudFixture(DebridService.PREMIUMIZE)
+        fake.body = """{"status":"success","folder_id":"root","content":[{"type":"folder","id":"tv+&","name":"TV"}]}"""
+        val root = fake.coordinator.cloudLibrary().getValue(fake.service)
+        val folder = root.folders.single()
+        val parent = DebridResolver.CloudStep.Parent
+        val enter = DebridResolver.CloudStep.Enter(folder)
+        assertEquals(null, fake.coordinator.browseCloud(root, parent))
+        assertEquals(null, fake.coordinator.browseCloud(root, DebridResolver.CloudStep.Enter(folder.copy(id = "other"))))
+        assertEquals(listOf("apikey=fixture"), fake.requests)
+        fake.body = """{"status":"success","folder_id":"wrong","content":[]}"""
+        val wrong = checkNotNull(fake.coordinator.browseCloud(root, enter))
+        assertEquals(DebridResolver.CloudIssue.INTERRUPTED, wrong.issue)
+        assertEquals(root.folders, wrong.folders)
+        assertEquals("apikey=fixture&id=tv%2B%26", fake.requests.last())
+        val nested = """
+            {"status":"success","folder_id":"tv+&","content":[
+              {"type":"folder","id":"root","name":"Root"},
+              {"type":"folder","id":"tv+&","name":"TV"},
+              {"type":"folder","id":"next","name":"Season 2"},
+              {"type":"file","id":"v","name":"Feature.mkv","link":"https://fixture.invalid/main"},
+              {"type":"file","id":"","name":"Other.mkv","link":"https://fixture.invalid/other"},
+              {"type":"file","id":"","name":"Bonus.mkv","link":"https://fixture.invalid/bonus"},
+              {"type":"file","id":"same","name":"Duplicate.mkv","link":"https://fixture.invalid/a"},
+              {"type":"file","id":"same","name":"Duplicate.mkv","link":"https://fixture.invalid/b"},
+              {"type":"file","id":7,"name":"Numeric.mkv","link":"https://fixture.invalid/n1"},
+              {"type":"file","id":"7","name":"String.mkv","link":"https://fixture.invalid/n2"},
+              {"type":"folder","id":"8","name":"Conflict"},
+              {"type":"file","id":8,"name":"Conflict.mkv","link":"https://fixture.invalid/n3"}
+            ]}
+        """
+        fake.body = nested
+        val child = checkNotNull(fake.coordinator.browseCloud(wrong, checkNotNull(wrong.retry)))
+        assertEquals(listOf("v", "", ""), child.items.map { it.providerId })
+        assertEquals(3, child.items.map { it.id }.toSet().size)
+        assertEquals(listOf(folder), child.path)
+        assertEquals(listOf("next"), child.folders.map { it.id })
+        assertEquals(DebridResolver.CloudIssue.INCOMPLETE, child.issue)
+        fake.body = """{"status":"success","folder_id":"next","content":[]}"""
+        val empty = checkNotNull(fake.coordinator.browseCloud(child, DebridResolver.CloudStep.Enter(child.folders.single())))
+        assertTrue(empty.items.isEmpty() && empty.path.size == 2)
+        assertEquals("parent:${fake.service.id}" to 1,
+            empty.landingAfter(child, DebridResolver.CloudStep.Enter(child.folders.single())))
+        assertEquals("folder:${fake.service.id}:next" to 2, child.landingAfter(empty, parent))
+        fake.body = nested
+        assertEquals(child.items, fake.coordinator.browseCloud(empty, parent)?.items)
+        fake.body = """{"status":"success","folder_id":"root","content":[]}"""
+        assertTrue(fake.coordinator.browseCloud(child, parent)?.path?.isEmpty() == true)
+        assertEquals("apikey=fixture", fake.requests.last())
     }
 
     @Test fun premiumizeCloudRejectsAllCrossFieldAliasesAndRetainsIndependentRows() = runBlocking {

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="debrid_cloud_title">Your cloud</string>
+    <string name="debrid_cloud_back">Back</string>
+    <string name="debrid_cloud_refresh">Refresh library</string>
+    <string name="debrid_cloud_help">Browse finished transfers and stored files from your debrid accounts.</string>
+    <string name="debrid_cloud_no_service">No debrid service connected</string>
+    <string name="debrid_cloud_connect">Add a Real-Debrid, AllDebrid, Premiumize, or TorBox API key in Settings.</string>
+    <string name="debrid_cloud_empty">Nothing here yet</string>
+    <string name="debrid_cloud_empty_help">Finished transfers and stored files will appear here.</string>
+    <string name="debrid_cloud_parent">Back from %1$s</string>
+    <string name="debrid_cloud_interrupted">Couldn\'t load this page. Your other files are still available.</string>
+    <string name="debrid_cloud_sign_in">Check this provider\'s key in Settings to load more files.</string>
+    <string name="debrid_cloud_incomplete">Only part of this library could be shown.</string>
+    <string name="debrid_cloud_retry">Try again</string>
+    <string name="debrid_cloud_more">Load more</string>
+    <string name="debrid_cloud_no_files">No playable files here.</string>
+    <string name="debrid_cloud_loading">Reading your debrid cloud...</string>
+    <string name="debrid_cloud_play_error">Could not start “%1$s”. The file may have expired from your cloud.</string>
+</resources>
