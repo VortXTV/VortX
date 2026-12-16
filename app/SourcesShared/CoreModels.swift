@@ -1676,6 +1676,10 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     var mediaServerEditionDigest: String?
     var mediaServerGrantRevision: UUID?
     var mediaServerResumeID: UUID?
+    /// Direct search observations are never decoded from a remote add-on or exported to playback.
+    var waitingObservedAt: Date?
+    var waitingSeeders: Int?
+    var waitingAgeSeconds: Int?
 
     /// Community JavaScript results must use the guarded routing contract before any direct URL reaches a
     /// player, download, subtitle, or warm path. Other stream classes preserve their established routing.

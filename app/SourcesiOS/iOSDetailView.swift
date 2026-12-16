@@ -8313,6 +8313,8 @@ struct iOSSourceList: View {
                                 }
                                 SourceQuickFilterControls(selection: quickFilters, change: onQuickFiltersChange)
                                 if let meta = playbackMeta, !LiveTypes.contains(meta.type) {
+                                    SourceWaitingFilterControls(groups: visibleGroups, selection: quickFilters,
+                                                                apply: onQuickFiltersChange)
                                     SourceFileComparisonControls(groups: visibleGroups, selection: quickFilters,
                                                                  compare: onQuickFiltersChange)
                                 }

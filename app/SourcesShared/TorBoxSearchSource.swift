@@ -73,9 +73,37 @@ enum TorBoxSearch {
     /// optional and read defensively.
     struct Response: Decodable {
         let data: Payload?
+        private enum Flags: String, CodingKey { case success, ok, error, errors, status }
+        private enum Keys: String, CodingKey { case data, nzbs, torrents }
+        private static func valid(_ decoder: Decoder) throws -> Bool {
+            let flags = try decoder.container(keyedBy: Flags.self)
+            for key in [Flags.success, .ok] where flags.contains(key) {
+                guard (try? flags.decode(Bool.self, forKey: key)) == true else { return false }
+            }
+            if flags.contains(.error), try !flags.decodeNil(forKey: .error),
+               (try? flags.decode(Bool.self, forKey: .error)) != false { return false }
+            if flags.contains(.errors), try !flags.decodeNil(forKey: .errors) { return false }
+            if flags.contains(.status), (try? flags.decode(Int.self, forKey: .status)) != 200 {
+                guard let status = try? flags.decode(String.self, forKey: .status),
+                      status == "success" || status == "ok" else { return false }
+            }
+            return true
+        }
+        let valid: Bool
+        init(from decoder: Decoder) throws {
+            valid = try Self.valid(decoder)
+            data = try decoder.container(keyedBy: Keys.self).decodeIfPresent(Payload.self, forKey: .data)
+        }
         struct Payload: Decodable {
             let nzbs: [Item]?
             let torrents: [Item]?
+            let valid: Bool
+            init(from decoder: Decoder) throws {
+                valid = try Response.valid(decoder)
+                let fields = try decoder.container(keyedBy: Keys.self)
+                nzbs = try fields.decodeIfPresent([Item].self, forKey: .nzbs)
+                torrents = try fields.decodeIfPresent([Item].self, forKey: .torrents)
+            }
         }
         struct Item: Decodable {
             let hash: String?
@@ -90,9 +118,11 @@ enum TorBoxSearch {
             let type: String?
             /// The index's own account cache-check result (`check_cache=true`), when it ran.
             let cached: Bool?
+            let eligible: Bool
 
             enum CodingKeys: String, CodingKey {
                 case hash, magnet, nzb, link, size, age, type, title, cached
+                case url, externalUrl, ytId, nzbUrl, nzbUrls, fileIdx
                 case rawTitle = "raw_title"
                 case lastKnownSeeders = "last_known_seeders"
             }
@@ -122,7 +152,26 @@ enum TorBoxSearch {
                 age = (try? c.decodeIfPresent(String.self, forKey: .age)) ?? nil
                 type = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? nil
                 cached = (try? c.decodeIfPresent(Bool.self, forKey: .cached)) ?? nil
+                let otherRoutes: [CodingKeys] = [.url, .nzb, .link, .externalUrl, .ytId, .nzbUrl, .nzbUrls, .fileIdx]
+                func present(_ key: CodingKeys) -> Bool {
+                    c.contains(key) && (try? c.decodeNil(forKey: key)) != true
+                }
+                eligible = try Response.valid(decoder) && !otherRoutes.contains(where: present)
+                    && (!present(.type) || type == "torrent") && (!present(.magnet) || magnet != nil)
             }
+        }
+    }
+
+    /// URL equality alone cannot distinguish a redirect chain or a cached response.
+    /// Unknown transport history is fine for playback, but never for a waiting filter.
+    private final class SearchDelivery: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var direct = false
+        var fromNetwork: Bool { lock.withLock { direct } }
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            let single = metrics.redirectCount == 0 && metrics.transactionMetrics.count == 1 &&
+                metrics.transactionMetrics.first?.resourceFetchType == .networkLoad
+            lock.withLock { direct = single }
         }
     }
 
@@ -171,8 +220,9 @@ enum TorBoxSearch {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         let data: Data
         let response: URLResponse
+        let delivery = SearchDelivery()
         do {
-            (data, response) = try await session.data(for: req)
+            (data, response) = try await session.data(for: req, delegate: delivery)
         } catch let error as URLError {
             return ([], .network(error.code))
         } catch {
@@ -185,9 +235,61 @@ enum TorBoxSearch {
         // it as a distinct signal instead of an empty "no results" the caller can't tell apart.
         if code == 429 { return ([], .httpStatus(429)) }
         guard (200...299).contains(code) else { return ([], .httpStatus(code)) }
-        guard let decoded = try? JSONDecoder().decode(Response.self, from: data) else { return ([], .decode) }
-        let items = (decoded.data?.nzbs ?? []) + (decoded.data?.torrents ?? [])
-        return (items.compactMap { stream(from: $0, imdbId: imdbId) }, nil)
+        let checked = kind == "torrents" && code == 200 && delivery.fromNetwork && response.url == url &&
+            !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            imdbId.count > 2 && imdbId.utf8.dropFirst(2).allSatisfy { (48...57).contains($0) } &&
+            ((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Age") ?? "0") == "0"
+        guard let rows = decodeStreams(data, imdbId: imdbId, checkedTorrents: checked) else { return ([], .decode) }
+        return (rows, nil)
+    }
+
+    static func decodeStreams(_ data: Data, imdbId: String, checkedTorrents: Bool, now: Date = Date()) -> [CoreStream]? {
+        guard let response = try? JSONDecoder().decode(Response.self, from: data) else { return nil }
+        var rows = (response.data?.nzbs ?? []).compactMap { stream(from: $0, imdbId: imdbId) }
+        let checked = checkedTorrents && response.valid && response.data?.valid == true
+        let clock = ISO8601DateFormatter()
+        for item in response.data?.torrents ?? [] {
+            guard var row = stream(from: item, imdbId: imdbId) else { continue }
+            if checked, item.eligible, item.cached == false, let hash = item.hash,
+               hash.utf8.count == 40, hash.allSatisfy(\.isHexDigit), hash.contains(where: { $0 != "0" }),
+               row.infoHash == hash.lowercased(), consistentMagnet(item.magnet, hash: hash) {
+                if let seeds = item.seeders, seeds <= 1_000_000 { row.waitingSeeders = seeds }
+                row.waitingAgeSeconds = item.age.flatMap { ageSeconds($0, now: now, clock: clock) }
+                if row.waitingSeeders != nil || row.waitingAgeSeconds != nil { row.waitingObservedAt = now }
+            }
+            rows.append(row)
+        }
+        return rows
+    }
+
+    private static func consistentMagnet(_ value: String?, hash: String) -> Bool {
+        guard let value else { return true }
+        guard value.utf8.count <= 8192, value.lowercased().hasPrefix("magnet:?"), !value.contains("#"),
+              let items = URLComponents(string: value)?.queryItems else { return false }
+        let topics = items.filter { $0.name.lowercased() == "xt" }
+        return topics.count == 1 && topics.first?.value?.lowercased() == "urn:btih:" + hash.lowercased()
+    }
+
+    // The index also emits relative labels and numbers with no unit. Neither can prove age.
+    private static let duration = try? NSRegularExpression(
+        pattern: #"^P(?:([0-9]{1,8})D)?(?:T(?:([0-9]{1,8})H)?(?:([0-9]{1,8})M)?(?:([0-9]{1,10})S)?)?$"#)
+    private static func ageSeconds(_ value: String, now: Date, clock: ISO8601DateFormatter) -> Int? {
+        guard !value.isEmpty, value.utf8.count <= 48 else { return nil }
+        if value.hasPrefix("P") {
+            let range = NSRange(value.startIndex..., in: value)
+            guard value != "P", !value.hasSuffix("T"),
+                  let match = duration?.firstMatch(in: value, range: range), match.range == range else { return nil }
+            var seconds = 0
+            for (i, unit) in [86_400, 3_600, 60, 1].enumerated() {
+                if let part = Range(match.range(at: i + 1), in: value), let count = Int(value[part]) {
+                    seconds += count * unit
+                }
+            }
+            return Double(seconds) < now.timeIntervalSince1970 ? seconds : nil
+        }
+        guard let date = clock.date(from: value), clock.string(from: date) == value,
+              date.timeIntervalSince1970 > 0, date <= now else { return nil }
+        return Int(now.timeIntervalSince(date))
     }
 
     /// Build a `CoreStream` from one search item. Usenet vs torrent is discriminated by the index's own

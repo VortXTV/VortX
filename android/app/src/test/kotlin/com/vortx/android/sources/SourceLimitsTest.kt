@@ -95,6 +95,20 @@ class SourceLimitsTest {
         }
     }
 
+    @Test fun invalidSwarmEvidenceCannotExcludeAWaitingRoute() {
+        val minimum = SourceLimits.EMPTY.change(seeds, true, 5)
+        val maximum = SourceLimits.EMPTY.change(seeds, false, 5)
+        assertTrue(minimum.admits(torrent(""" "last_known_seeders":0""", "0".repeat(40))))
+        assertTrue(maximum.admits(torrent(""" "last_known_seeders":1000001""")))
+        assertTrue(minimum.admits(torrent(""" "last_known_seeders":0,"magnet":"magnet:?xt=urn:btih:$hash&%78t=urn:btih:other" """)))
+        val low = torrent(""" "last_known_seeders":0""")
+        val measurement = low.measurement as com.vortx.android.model.SourceMeasurement.Swarm
+        assertTrue(minimum.admits(low.copy(accountConfirmedCacheRevision = 1L)))
+        assertTrue(minimum.admits(low.copy(measurement = measurement.copy(observedMs = -1)), nowMs = 0))
+        assertFalse(minimum.admits(low, nowMs = measurement.observedMs + SourceLimits.SWARM_WINDOW_MS - 1))
+        assertTrue(minimum.admits(low, nowMs = measurement.observedMs + SourceLimits.SWARM_WINDOW_MS))
+    }
+
     @Test fun redirectedOrFailedResultsKeepTheirRowsWithoutGivingThemWaitingAuthority() {
         val request = Request.Builder().url("https://search-api.torbox.app/torrents/imdb_id:tt5698123?check_cache=true")
             .header("Authorization", "Bearer test").build()

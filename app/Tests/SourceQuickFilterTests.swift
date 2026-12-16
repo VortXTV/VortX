@@ -11,6 +11,7 @@ enum SourceQuickFilterTests {
     static func main() {
         sourceResultWindows()
         compareIndexedRoutes()
+        waitingFilters()
         let unlabelled = stream(["url": "https://example.invalid/plain", "name": "Unknown"])
         let advertisedCache = stream(["url": "https://example.invalid/cached", "name": "Cached ⚡"])
         let first = stream(["infoHash": "ABC", "name": "same", "behaviorHints": ["filename": "DV HEVC"]])
@@ -160,6 +161,37 @@ enum SourceQuickFilterTests {
         expect(!TVDetailSourceColumnFocusPolicy.sourceRowOwnsUpEscape(at: 3, groupsCount: 2, hasQuickFilters: true),
                "deeper source rows retain native Up")
         print("Source quick-filter production policy and focus tests PASS")
+    }
+
+    private static func waitingFilters() {
+        let hash = String(repeating: "a1", count: 20)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        var measured = stream(["infoHash": hash])
+        let unmeasured = measured
+        measured.waitingObservedAt = now
+        measured.waitingSeeders = 2
+        measured.waitingAgeSeconds = 7 * 86_400
+        let group = CoreStreamSourceGroup(id: "one", addon: "One", streams: [measured, unmeasured])
+        let index = SourceQuickFilterPolicy.Index(groups: [group]) { _ in [] }
+        var filter = SourceQuickFilterPolicy.Selection()
+        filter.swarm.minSeeds = 5
+        expect(index.nextWaitingExpiry(now: now) == now.addingTimeInterval(120),
+               "a response batch shares an expiry without refreshing the provider")
+        expect(index.nextWaitingExpiry(now: now.addingTimeInterval(120)) == nil,
+               "past measurements cannot keep an expiry timer alive")
+        func visible(_ seconds: TimeInterval, cache: Set<String> = []) -> [CoreStream] {
+            index.project(filter, cachedHashes: cache, cachedUsenetURLs: [], now: now.addingTimeInterval(seconds))
+                .flatMap(\.group.streams)
+        }
+        expect(visible(119) == [unmeasured], "same hash does not lend another row a reading")
+        expect(visible(120) == group.streams && visible(-1) == group.streams, "stale and future readings never exclude")
+        expect(visible(0, cache: [hash]) == group.streams, "an account hit retires the waiting filter")
+        expect(filter.pills == .init(), "age and seed limits are list-only")
+        filter.swarm.minSeeds = 2
+        filter.swarm.maxDays = 7
+        expect(visible(0) == group.streams, "both limits include the exact boundary")
+        filter.swarm.maxDays = 1
+        expect(visible(0) == [unmeasured], "age narrows only measured waiting torrents")
     }
 
     private static func compareIndexedRoutes() {

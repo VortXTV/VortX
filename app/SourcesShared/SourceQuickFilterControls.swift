@@ -84,6 +84,53 @@ struct SourceFileComparisonControls: View {
     }
 }
 
+/// These bounds only apply to fresh reports for torrents the connected account is waiting for.
+struct SourceWaitingFilterControls: View {
+    let groups: [SourceQuickFilterPolicy.Group]
+    let selection: SourceQuickFilterPolicy.Selection
+    let apply: @MainActor (SourceQuickFilterPolicy.Selection) -> Void
+    private typealias Bounds = SourceQuickFilterPolicy.Swarm
+
+    var body: some View {
+        let now = Date()
+        let limits = selection.swarm
+        let available = groups.contains { ($0.latestWaitingExpiry ?? .distantPast) > now }
+        if available || limits.active {
+            Menu {
+                if limits.active {
+                    Button("Clear waiting limits") { var next = selection; next.swarm = .init(); apply(next) }
+                }
+                if available {
+                    let seeds = [0, 1, 5, 10, 25, 50, 100, 500]
+                    let days = [1, 7, 30, 90, 180, 365, 730, 1825]
+                    bound("Minimum seeders", \.minSeeds, options: seeds.filter { $0 <= (limits.maxSeeds ?? .max) })
+                    bound("Maximum seeders", \.maxSeeds, options: seeds.filter { $0 >= (limits.minSeeds ?? 0) })
+                    bound("Minimum age in days", \.minDays, options: days.filter { $0 <= (limits.maxDays ?? .max) })
+                    bound("Maximum age in days", \.maxDays, options: days.filter { $0 >= (limits.minDays ?? 0) })
+                }
+                Text("Only checked TorBox misses in the last two minutes. Unknowns stay visible.")
+            } label: {
+                Label("Waiting torrents", systemImage: "hourglass")
+            }
+            .buttonStyle(ChipButtonStyle(selected: limits.active))
+        }
+    }
+
+    private func bound(_ title: String, _ key: WritableKeyPath<Bounds, Int?>, options: [Int]) -> some View {
+        let selected = selection.swarm[keyPath: key]
+        return Menu(title + (selected.map { " · \($0)" } ?? "")) {
+            Button("No limit") { var next = selection; next.swarm[keyPath: key] = nil; apply(next) }
+            ForEach(options, id: \.self) { value in
+                Button(value == selected ? "✓ \(value)" : "\(value)") {
+                    var next = selection
+                    next.swarm[keyPath: key] = value
+                    apply(next)
+                }
+            }
+        }
+    }
+}
+
 struct SourceQuickFilterHelp: View {
     var body: some View {
         Text("List only; Play and Quality are unchanged. Cache reflects the last successful account check, not guaranteed availability. Range and codec are provider-reported, not verified. Unknown is not SDR or uncached.")

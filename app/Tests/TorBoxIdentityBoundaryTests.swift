@@ -23,6 +23,9 @@ struct Published<Value> {
 protocol ObservableObject: AnyObject {}
 
 struct CoreStream: Codable, Equatable {
+    var waitingObservedAt: Date?
+    var waitingSeeders: Int?
+    var waitingAgeSeconds: Int?
     var name: String?
     var description: String?
     var infoHash: String?
@@ -285,7 +288,38 @@ struct TorBoxIdentityBoundaryTests {
     }
 
     @MainActor
+    static func waitingMeasurements() {
+        let hash = String(repeating: "a1", count: 20)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        func decode(_ extras: String, checked: Bool = true, flags: String = "") -> CoreStream? {
+            let data = Data("""
+            {\(flags)"data":{"torrents":[{"hash":"\(hash)","raw_title":"Film",\(extras)}]}}
+            """.utf8)
+            return TorBoxSearch.decodeStreams(data, imdbId: "tt1", checkedTorrents: checked, now: now)?.first
+        }
+        let row = decode(#""cached":false,"last_known_seeders":0,"age":"P7DT1M""#)
+        expect(row?.waitingSeeders == 0 && row?.waitingAgeSeconds == 604_860 && row?.waitingObservedAt == now,
+               "a checked miss records only the explicit seed count and age")
+        expect(decode(#""cached":false,"age":"2023-11-14T22:12:20Z""#)?.waitingAgeSeconds == 60,
+               "an explicit UTC timestamp proves age")
+        for flags in [#""success":false,"#, #""error":"denied","#, #""ok":"true","#, #""status":"failed","#] {
+            expect(decode(#""cached":false,"last_known_seeders":0"#, flags: flags)?.waitingObservedAt == nil,
+                   "an error envelope cannot attest to waiting status")
+        }
+        for extras in [#""cached":true,"last_known_seeders":0"#, #""cached":"false","last_known_seeders":2"#,
+                       #""cached":false,"last_known_seeders":0.5,"age":"6 days""#,
+                       #""cached":false,"last_known_seeders":-1,"age":"PT""#,
+                       #""cached":false,"last_known_seeders":1,"magnet":"magnet:?xt=urn:btih:bad""#,
+                       #""cached":false,"age":"2040-01-01T00:00:00Z""#] {
+            expect(decode(extras)?.waitingObservedAt == nil, "uncertain data stays visible without measurements")
+        }
+        expect(decode(#""cached":false,"last_known_seeders":0"#, checked: false)?.waitingObservedAt == nil,
+               "an unchecked result cannot supply evidence")
+    }
+
+    @MainActor
     static func main() async {
+        waitingMeasurements()
         let probe = ControlledSearch()
         let source = TorBoxSearchSource(
             fetchStreams: { target, key in await probe.run(target: target, apiKey: key) },

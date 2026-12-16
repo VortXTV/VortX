@@ -61,6 +61,33 @@ struct SourceResultWindow: Equatable {
 enum SourceQuickFilterPolicy {
     enum Range: String, CaseIterable, Sendable { case dv = "DV", hdr10Plus = "HDR10+", hdr10 = "HDR10", hdr = "HDR", unknown = "Unknown" }
     enum Codec: String, CaseIterable, Sendable { case hevc = "HEVC", av1 = "AV1", h264 = "H.264", unknown = "Unknown" }
+    /// Only the direct account search can attach a waiting observation. Missing data,
+    /// recent cache hits and expired observations all leave a route visible.
+    struct Swarm: Equatable, Sendable {
+        static let lifetime: TimeInterval = 120
+        var minSeeds: Int?
+        var maxSeeds: Int?
+        var minDays: Int?
+        var maxDays: Int?
+        var active: Bool { self != .init() }
+
+        func admits(_ stream: CoreStream, confirmed: Bool, now: Date) -> Bool {
+            guard active, !confirmed, let sampled = stream.waitingObservedAt, sampled <= now,
+                  now.timeIntervalSince(sampled) < Self.lifetime, stream.isTorrent, stream.url == nil,
+                  stream.fileIdx == nil, stream.externalUrl == nil, stream.ytId == nil, stream.vortxProvider == nil,
+                  stream.nzbUrl == nil, stream.nzbUrls == nil, stream.servers == nil, stream.fileMustInclude == nil
+            else { return true }
+            if let seeds = stream.waitingSeeders, (0...1_000_000).contains(seeds) {
+                if let minSeeds, seeds < minSeeds { return false }
+                if let maxSeeds, seeds > maxSeeds { return false }
+            }
+            if let age = stream.waitingAgeSeconds, age >= 0 {
+                if let minDays, age < minDays * 86_400 { return false }
+                if let maxDays, age > maxDays * 86_400 { return false }
+            }
+            return true
+        }
+    }
     struct Selection: Equatable, Sendable {
         var confirmedCacheOnly = false
         var range: Range?
@@ -69,7 +96,8 @@ enum SourceQuickFilterPolicy {
         /// remembered: a new title always opens with an empty search.
         var search: SourceSearch.Query = .empty
         var comparison: Comparison?
-        var isActive: Bool { comparison != nil || confirmedCacheOnly || range != nil || codec != nil || search.isActive }
+        var swarm = Swarm()
+        var isActive: Bool { swarm.active || comparison != nil || confirmedCacheOnly || range != nil || codec != nil || search.isActive }
         /// Editing or clearing the field leaves the current chips in place.
         func searching(_ text: String) -> Self {
             var next = self
@@ -94,6 +122,7 @@ enum SourceQuickFilterPolicy {
     struct Group: Identifiable, Equatable, Sendable {
         let group: CoreStreamSourceGroup
         let rows: [Row]
+        let latestWaitingExpiry: Date?
         var id: String { group.id }
     }
     /// A choice holds only the row identities from the current visible list. Replacements
@@ -155,6 +184,9 @@ enum SourceQuickFilterPolicy {
             hasher.combine(stream.name); hasher.combine(stream.description); hasher.combine(stream.nzbUrl)
             hasher.combine(stream.nzbUrls); hasher.combine(stream.servers); hasher.combine(stream.fileMustInclude)
             hasher.combine(stream.vortxProvider)
+            hasher.combine(stream.waitingObservedAt)
+            hasher.combine(stream.waitingAgeSeconds)
+            hasher.combine(stream.waitingSeeders)
             let hints = stream.behaviorHints
             hasher.combine(hints != nil); hasher.combine(hints?.notWebReady); hasher.combine(hints?.bingeGroup)
             hasher.combine(hints?.filename); hasher.combine(hints?.videoHash); hasher.combine(hints?.videoSize)
@@ -167,6 +199,10 @@ enum SourceQuickFilterPolicy {
     struct Index: Sendable {
         let groups: [Group]
         private let searchWords: SearchWords
+        let waitingExpiries: [Date]
+        func nextWaitingExpiry(now: Date) -> Date? {
+            waitingExpiries.first { $0 > now && $0.timeIntervalSince(now) <= Swarm.lifetime }
+        }
         static let empty = Index(groups: [], reportedTags: { _ in [] })
 
         /// Called once in SourceListModel's existing detached rebuild, never from a View body.
@@ -184,8 +220,15 @@ enum SourceQuickFilterPolicy {
                 }
             }
             var used: [RecordKey: Int] = [:]
+            var expiries: Set<Date> = []
             self.groups = groups.map { group in
+                var latest: Date?
                 let rows = group.streams.map { stream in
+                    if let sample = stream.waitingObservedAt {
+                        let expiry = sample.addingTimeInterval(Swarm.lifetime)
+                        expiries.insert(expiry)
+                        latest = max(latest ?? expiry, expiry)
+                    }
                     let key = RecordKey(groupID: group.id, addon: group.addon, stream: stream)
                     let occurrence = used[key, default: 0]
                     used[key] = occurrence + 1
@@ -204,8 +247,9 @@ enum SourceQuickFilterPolicy {
                         cacheHash: stream.isUsenet ? nil : stream.infoHash?.lowercased(),
                         cacheURLs: stream.isUsenet ? stream.usenetURLs : [], tags: reported)
                 }
-                return Group(group: group, rows: rows)
+                return Group(group: group, rows: rows, latestWaitingExpiry: latest)
             }
+            waitingExpiries = expiries.sorted()
             self.searchWords = SearchWords(label: searchLabel, kept: keptWords)
         }
 
@@ -215,7 +259,8 @@ enum SourceQuickFilterPolicy {
             _ = searchWords.documents(for: groups)
         }
 
-        func project(_ selection: Selection, cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) -> [Group] {
+        func project(_ selection: Selection, cachedHashes: Set<String>, cachedUsenetURLs: Set<String>,
+                     now: Date = Date()) -> [Group] {
             guard selection.isActive else { return groups }
             let words = selection.search.isActive ? searchWords.documents(for: groups) : [:]
             return groups.compactMap { group in
@@ -224,13 +269,15 @@ enum SourceQuickFilterPolicy {
                         || row.cacheURLs.contains(where: cachedUsenetURLs.contains)
                     return (selection.comparison?.ids.contains(row.id) ?? true)
                         && (!selection.confirmedCacheOnly || confirmed)
+                        && selection.swarm.admits(row.stream, confirmed: confirmed, now: now)
                         && (selection.range.map(row.ranges.contains) ?? true)
                         && (selection.codec.map(row.codecs.contains) ?? true)
                         && (!selection.search.isActive
                             || words[row.id].map { SourceSearch.matches(selection.search, $0) } == true)
                 }
                 guard !rows.isEmpty else { return nil }
-                return Group(group: .init(id: group.group.id, addon: group.group.addon, streams: rows.map(\.stream)), rows: rows)
+                return Group(group: .init(id: group.group.id, addon: group.group.addon, streams: rows.map(\.stream)), rows: rows,
+                             latestWaitingExpiry: group.latestWaitingExpiry)
             }
         }
     }

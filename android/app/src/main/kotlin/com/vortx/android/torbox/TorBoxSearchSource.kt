@@ -355,19 +355,23 @@ object TorBoxSearch {
     private fun waitingObservation(row: JSONObject, observedMs: Long): SourceMeasurement.Swarm? {
         if (!validEnvelope(row) || row.opt("cached") != false || !row.isNull("type") && row.opt("type") != "torrent") return null
         val hash = row.opt("hash") as? String ?: return null
-        if (!exactHash.matches(hash) || !row.isNull("nzb") || !row.isNull("url") || !row.isNull("link") ||
-            !row.isNull("externalUrl") || !row.isNull("ytId") || !row.isNull("nzbUrl")) return null
+        if (!exactHash.matches(hash) || hash.all { it == '0' } ||
+            !row.isNull("nzb") || !row.isNull("url") || !row.isNull("link") || !row.isNull("fileIdx") ||
+            !row.isNull("externalUrl") || !row.isNull("ytId") || !row.isNull("nzbUrl") || !row.isNull("nzbUrls")) return null
         if (!row.isNull("magnet")) {
             val magnet = row.opt("magnet") as? String ?: return null
             if (magnet.length > 8192 || !magnet.startsWith("magnet:?", ignoreCase = true)) return null
-            val topic = magnet.substringAfter('?').split('&').singleOrNull { it.startsWith("xt=", ignoreCase = true) }
+            val fields = magnet.substringAfter('?').split('&')
+            // Reject ambiguous topic keys, including a second percent-encoded xt.
+            if ('#' in magnet || fields.any { '%' in it.substringBefore('=') }) return null
+            val topic = fields.singleOrNull { it.startsWith("xt=", ignoreCase = true) }
             if (!topic.equals("xt=urn:btih:$hash", ignoreCase = true)) return null
         }
         val seeds = when (val count = row.opt("last_known_seeders")) {
             is Int -> count.toLong()
             is Long -> count
             else -> null
-        }?.takeIf { it >= 0 }
+        }?.takeIf { it in 0L..1_000_000L }
         // Accept only explicit whole-second ISO durations or exact UTC instants. Numeric ages
         // have no unit, and formatted relative labels can be rounded.
         val age = (row.opt("age") as? String)?.takeIf { it.length in 1..48 }?.let { value ->

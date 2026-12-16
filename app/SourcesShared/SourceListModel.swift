@@ -55,6 +55,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     /// Transient list projection only. It never changes ranking, best, settlement or playback receipts.
     @Published private var quickFilterSession = SourceQuickFilterPolicy.Session()
     private var quickFilterIdentity: OutputIdentity?
+    private var waitingExpiryTask: Task<Void, Never>?
     private var quickFilterProfileID: UUID?
     private var quickFilterCacheCapture: CredentialScopeRegistry.Capture?
     var quickFilters: SourceQuickFilterPolicy.Selection { quickFilterSession.selection }
@@ -93,8 +94,28 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // A new title, profile or account scope starts from the remembered chips when Remember filters is
         // on, otherwise from none. The search always starts empty.
         let restoring = reset ? SourceQuickFilterMemory.restored(profile: profileID) : .init()
+        let now = Date()
         quickFilterSession.install(index, resetSelection: reset, restoring: restoring,
             cachedHashes: snapshot?.hashes ?? [], cachedUsenetURLs: snapshot?.usenetURLs ?? [])
+        scheduleWaitingExpiry(after: now)
+    }
+
+    // One wake-up per response batch. Expiry only reprojects this list, even after the
+    // device sleeps. It never schedules a fetch, changes the ranked play choice or writes settings.
+    private func scheduleWaitingExpiry(after now: Date) {
+        waitingExpiryTask?.cancel()
+        waitingExpiryTask = nil
+        guard let expiry = quickFilterSession.index.nextWaitingExpiry(now: now) else { return }
+        waitingExpiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow)))
+            guard !Task.isCancelled, let self, self.quickFilterIdentity == self.publishedIdentity,
+                  self.quickFilterIdentity == self.outputIdentity(for: self.context),
+                  self.quickFilterProfileID == ProfileStore.shared.activeID,
+                  self.quickFilterCacheCapture == self.debridCache?.confirmedCacheSnapshot?.capture else { return }
+            let now = Date()
+            self.projectQuickFilters()
+            self.scheduleWaitingExpiry(after: now)
+        }
     }
 
     var groups: [CoreStreamSourceGroup] {
@@ -720,6 +741,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         publishedSignature = nil
         publishedIdentity = nil
         publishedGroups = []
+        waitingExpiryTask?.cancel()
+        waitingExpiryTask = nil
         quickFilterSession.invalidate()
         quickFilterIdentity = nil
         quickFilterProfileID = nil

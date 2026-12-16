@@ -5286,6 +5286,8 @@ struct CoreStreamList: View {
                 }
                 SourceQuickFilterControls(selection: sourceList.quickFilters, change: sourceList.setQuickFilters)
                 if !isLive {
+                    SourceWaitingFilterControls(groups: sourceList.quickFilterGroups,
+                                                selection: sourceList.quickFilters, apply: sourceList.setQuickFilters)
                     SourceFileComparisonControls(groups: sourceFilter == nil ? sourceList.quickFilterGroups : [],
                                                  selection: sourceList.quickFilters, compare: sourceList.setQuickFilters)
                 }

@@ -33,6 +33,20 @@ struct Published<Value> {
 
 protocol ObservableObject: AnyObject {}
 
+// The client also references the separate subtitle contribution path. This
+// torrent-only fixture must never resume a task or grant an account capability.
+enum LegacyWatchOwnership {
+    enum TaskAdmission { case stale }
+}
+final class CredentialScopeRegistry: Sendable {
+    struct Capture: Sendable {}
+    static let shared = CredentialScopeRegistry()
+    func resumeContributionTask(_ task: URLSessionTask, ifCurrent capture: Capture,
+                                applicationEpoch: UUID) -> LegacyWatchOwnership.TaskAdmission {
+        fatalError("Unexpected subtitle transport in the torrent fixture")
+    }
+}
+
 /// Mirrors the add-on-declared public fields the descriptor path reads. `bingeGroup` and `sources` are
 /// modelled because a DEBRID-mode add-on returns a resolved `url` row with NO `infoHash`, carrying the public
 /// 40-hex only in these fields -- and because `sources` also carries `tracker:` URLs whose private passkeys
@@ -43,6 +57,9 @@ struct CoreStreamBehaviorHints: Codable, Equatable {
 }
 
 struct CoreStream: Codable, Equatable {
+    var waitingObservedAt: Date?
+    var waitingSeeders: Int?
+    var waitingAgeSeconds: Int?
     var name: String?
     var description: String?
     var infoHash: String?
