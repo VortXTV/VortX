@@ -36,8 +36,15 @@ export async function fetchSkipSegments(id: string, season?: number, episode?: n
 }
 
 type Cue = SkipSegment["kind"] | "story";
+const storyTitles = new Set([
+  "post credits", "post credit", "postcredits", "post credit scene", "post credits scene",
+  "mid credit", "mid credits", "mid credit scene", "mid credits scene", "after credits", "after credits scene",
+  "stinger", "scène post générique", "escena post créditos", "エンドカード後", "彩蛋",
+]);
 function kindFor(label: string, chapter = false): Cue | null {
-  switch (label.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()) {
+  const title = label.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  if (chapter && storyTitles.has(title.replace(/ [1-9][0-9]?$/, ""))) return "story";
+  switch (title) {
     case "intro": case "opening": case "op": case "opening credits": case "opening theme":
     case "vorspann": case "générique de début": case "apertura": case "オープニング": case "片头": case "片頭":
       return "intro";
@@ -49,10 +56,6 @@ function kindFor(label: string, chapter = false): Cue | null {
     case "preview": case "next episode": case "next episode preview": case "vorschau": case "avance":
     case "次回予告": return "preview";
     case "post credit": return "story";
-    case "post credits": case "postcredits": case "post credit scene": case "post credits scene":
-    case "mid credits": case "mid credit scene": case "mid credits scene": case "after credits":
-    case "after credits scene": case "stinger": case "scène post générique": case "escena post créditos":
-    case "エンドカード後": case "彩蛋": return chapter ? "story" : null;
     default: return null;
   }
 }
@@ -107,7 +110,8 @@ export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoEleme
     } catch { /* a browser can withdraw a track while rebuilding the source */ }
   }
   const protectedSpans = stories.filter(s => !known || s.start < duration).sort((a, b) => a.start - b.start);
-  const protectedUntil = protectedSpans.reduce((last, s) => Math.max(last, s.end), 0);
+  const protectedUntil = protectedSpans.reduce((last, s) =>
+    Math.max(last, known && Number.isFinite(s.end) ? Math.min(s.end, duration) : s.end), 0);
   const order = { intro: 0, recap: 1, credits: 2, preview: 3 };
   const segments: SkipSegment[] = [];
   candidates.sort((a, b) => Number(!!a.manualOnly) - Number(!!b.manualOnly) ||

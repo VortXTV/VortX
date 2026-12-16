@@ -297,7 +297,7 @@ struct SegmentCandidate: Equatable {
         Self(kind: nil, start: start, end: end ?? .infinity, source: source, confidence: 1)
     }
 
-    var manualOnly: Bool { source == .crowdAPI && !releaseMatched }
+    var manualOnly: Bool { source == .crowdAPI && (!releaseMatched || confidence <= 0) }
 }
 
 struct SkipTimeline: Equatable {
@@ -326,7 +326,9 @@ enum SegmentResolver {
             $0.kind == nil && $0.start.isFinite && $0.start >= 0 && $0.start < duration && $0.end > $0.start
         }.sorted { $0.start < $1.start }
         let incomplete = candidates.contains { $0.source == .incompleteCache }
-        let last = incomplete ? Double.infinity : stories.map(\.end).max() ?? 0
+        let last = stories.reduce(incomplete ? Double.infinity : 0) { boundary, story in
+            max(boundary, story.end.isFinite ? min(story.end, duration) : story.end)
+        }
         var pool = candidates.compactMap { c -> SegmentCandidate? in
             guard let kind = c.kind, c.start.isFinite, c.end.isFinite, c.confidence.isFinite else { return nil }
             let start = ms(max(0, min(c.start, duration)))
@@ -379,6 +381,20 @@ enum SegmentResolver {
 }
 
 enum SkipSegments {
+    private static let storyTitles: Set<String> = [
+        "post credits", "post credit", "postcredits", "post credit scene", "post credits scene",
+        "mid credit", "mid credits", "mid credit scene", "mid credits scene", "after credits", "after credits scene",
+        "stinger", "scène post générique", "escena post créditos", "エンドカード後", "彩蛋",
+    ]
+
+    private static func isStory(_ title: String) -> Bool {
+        if storyTitles.contains(title) { return true }
+        guard let space = title.lastIndex(of: " ") else { return false }
+        let suffix = title[title.index(after: space)...]
+        guard suffix.utf8.count <= 2, let index = Int(suffix), index > 0, String(index) == suffix else { return false }
+        return storyTitles.contains(String(title[..<space]))
+    }
+
     /// Match the whole chapter name. An ordinary title like "Ending a friendship" is not a cue.
     static func chapterCandidates(chapters: [MPVChapter], duration: Double) -> [SegmentCandidate] {
         guard !chapters.isEmpty, duration.isFinite, duration > 0 else { return [] }
@@ -389,13 +405,12 @@ enum SkipSegments {
         for (i, chapter) in sorted.enumerated().reversed() {
             if i + 1 < sorted.count, sorted[i + 1].start > chapter.start { end = sorted[i + 1].start }
             let title = chapter.title.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
-            let kind: SkipSegment.Kind
-            switch title {
-            case "post credits", "post credit", "postcredits", "post credit scene", "post credits scene",
-                 "mid credits", "mid credit scene", "mid credits scene", "after credits", "after credits scene",
-                 "stinger", "scène post générique", "escena post créditos", "エンドカード後", "彩蛋":
+            if isStory(title) {
                 candidates.append(.story(start: chapter.start, end: end, source: .chapter))
                 continue
+            }
+            let kind: SkipSegment.Kind
+            switch title {
             case "opening", "intro", "opening credits", "opening theme", "op", "vorspann", "générique de début",
                  "apertura", "オープニング", "片头", "片頭":
                 kind = .intro

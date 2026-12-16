@@ -71,6 +71,18 @@ class SkipTimestampServiceCompositionTest {
         assertTrue(cache.snapshot().values.all { it.storyAware })
     }
 
+    @Test fun exactZeroEvidenceStaysManualOnEveryWarmRead() = runBlocking {
+        SkipConfig.provider = "skipdb"
+        SkipHttp.reply(community, 200,
+            """{"segments":{"intro":{"start_ms":1000,"end_ms":25000,"match":"exact","confidence":0}}}""")
+        repeat(2) {
+            val records = SkipTimestampService.candidates("tt1234567", 1, 2, 105.0)
+            assertTrue(records.single().releaseMatched)
+            assertTrue(SegmentResolver.resolve(records, 105.0).single().manualOnly)
+        }
+        assertEquals(1, count(community))
+    }
+
     @Test fun invalidWorkerPayloadCannotTurnAnOldSceneGapIntoAConfirmedMiss() = runBlocking {
         SkipConfig.provider = "skipdb"
         val key = "vortx:v2:tt1234567:1:2:102000"

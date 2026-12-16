@@ -136,6 +136,23 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
         let openScene = SegmentCandidate.story(start: 94, end: nil, source: .crowdAPI)
         let open = SegmentResolver.timeline([openScene, credits], duration: 100)
         check(open.holdsAdvance(at: 100), "an unknown scene end waits for real EOF")
+        let longScene = SegmentCandidate.story(start: 94, end: 101, source: .crowdAPI)
+        check(SegmentResolver.timeline([longScene], duration: 100).protectedUntil == 100,
+              "known protection stops at the runtime while missing ends stay open")
+        for score in [-0.1, 0, 0.01] {
+            let cue = SegmentCandidate(kind: .intro, start: 1, end: 25, source: .crowdAPI,
+                                       confidence: score, releaseMatched: true)
+            check(SegmentResolver.resolve([cue], duration: 100).first?.manualOnly == (score <= 0),
+                  "an exact release needs positive evidence for automatic action \(score)")
+        }
+        let stories = ["Mid-Credit", "Mid-Credit 2", "Post-Credits Scene 1", "Stinger 99", "彩蛋 9"]
+        let ordinary = ["Stinger 0", "Stinger 01", "Stinger 100", "Stinger1", "Stinger 4 2",
+                        "Post credits scene of the year", "Ending 2", "Preview 3", "Intro 1", "Main 99"]
+        for label in stories + ordinary {
+            let cues = SkipSegments.chapterCandidates(chapters: [MPVChapter(title: label, start: 85)], duration: 100)
+            check(stories.contains(label) ? (cues.count == 1 && cues[0].kind == nil) : cues.isEmpty,
+                  "recognise only exact numbered story stems \(label)")
+        }
         let refreshed = SegmentResolver.timeline([], duration: 100.001)
         check(refreshed.segments.isEmpty && refreshed.terminalBoundary(pending: true).isInfinite &&
               refreshed.terminalBoundary(pending: false) == 0,

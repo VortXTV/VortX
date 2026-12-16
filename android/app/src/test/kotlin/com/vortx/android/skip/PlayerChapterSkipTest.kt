@@ -11,6 +11,28 @@ class PlayerChapterSkipTest {
         MpvChapter("ED", 1290.0), MpvChapter("Preview", 1385.0),
     )
 
+    @Test fun onlyKnownStoryEndsAreClampedAndExactReleasesNeedPositiveEvidence() {
+        fun boundary(end: Double?) =
+            SegmentResolver.timeline(listOf(SegmentCandidate.story(94.0, end, Source.CROWD_API)), 100.0).protectedUntil
+        assertEquals(100.0, boundary(101.0), 0.0)
+        assertEquals(Double.POSITIVE_INFINITY, boundary(null), 0.0)
+        for (score in listOf(-0.1, 0.0, 0.01)) {
+            val cue = SegmentCandidate(Kind.INTRO, 1.0, 25.0, Source.CROWD_API, score, releaseMatched = true)
+            assertEquals(score <= 0, SegmentResolver.resolve(listOf(cue), 100.0).single().manualOnly)
+        }
+    }
+
+    @Test fun onlyStoryStemsAcceptASingleIndexFromOneThroughNinetyNine() {
+        fun candidates(label: String) = SkipSegments.chapterCandidates(listOf(MpvChapter(label, 85.0)), 100.0)
+        for (label in listOf("Mid-Credit", "Mid-Credit 2", "Post-Credits Scene 1", "Stinger 99", "彩蛋 9")) {
+            assertNull(label, candidates(label).single().kind)
+        }
+        for (label in listOf("Stinger 0", "Stinger 01", "Stinger 100", "Stinger1", "Stinger 4 2",
+            "Post credits scene of the year", "Ending 2", "Preview 3", "Intro 1", "Main 99")) {
+            assertTrue(label, candidates(label).isEmpty())
+        }
+    }
+
     @Test fun timingComesFromTheMountedEpisodeEvenWithoutAnOnlineMatch() {
         for ((intro, scene) in listOf(25.5 to 115.5, 148.0 to 227.0)) {
             val segments = SegmentResolver.resolve(emptyList(), 1400.0, chapters(intro, scene))

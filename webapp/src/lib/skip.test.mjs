@@ -95,3 +95,26 @@ test("split chapter recap and opening veto an intro estimate inside later dialog
     ]);
   }
 });
+
+test("a known scene ends at the mounted runtime and an open one waits for real EOF", async () => {
+  const { normaliseSkipTimeline, mountedSkipTimeline } = await import("./skip.ts");
+  for (const [end_ms, expected] of [[101000, 100], [null, Infinity]]) {
+    const timing = normaliseSkipTimeline({ post_credit: { start_ms: 94000, end_ms } });
+    assert.equal(mountedSkipTimeline(timing, { duration: 100 }).protectedUntil, expected);
+  }
+});
+
+test("only exact mounted story titles accept one index from 1 to 99", async () => {
+  const { normaliseSkipTimeline, mountedSkipTimeline } = await import("./skip.ts");
+  const plan = text => mountedSkipTimeline(normaliseSkipTimeline({}), {
+    duration: 100, textTracks: [{ kind: "chapters", mode: "hidden", cues: [{ text, startTime: 85, endTime: 100 }] }],
+  });
+  for (const label of ["Mid-Credit", "Mid-Credit 2", "Post-Credits Scene 1", "Stinger 99", "彩蛋 9"]) {
+    assert.equal(plan(label).protectedUntil, 100, label);
+    assert.deepEqual(normaliseSkipTimeline([{ type: label, start: 85, end: 100 }]).stories, [], label);
+  }
+  for (const label of ["Stinger 0", "Stinger 01", "Stinger 100", "Stinger1", "Stinger 4 2",
+    "Post credits scene of the year", "Ending 2", "Preview 3", "Intro 1", "Main 99"]) {
+    assert.deepEqual(plan(label), { segments: [], protectedUntil: 0 }, label);
+  }
+});

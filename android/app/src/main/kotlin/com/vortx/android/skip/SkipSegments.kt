@@ -48,7 +48,7 @@ data class SegmentCandidate(
         CHAPTER(0), CROWD_API(1), SERVER(2), MANUAL(3), INCOMPLETE_CACHE(-1),
     }
 
-    val manualOnly: Boolean get() = source == Source.CROWD_API && !releaseMatched
+    val manualOnly: Boolean get() = source == Source.CROWD_API && (!releaseMatched || confidence <= 0.0)
 
     companion object {
         // A pre-scene cache supplies no trustworthy tail boundary and no interval to subtract.
@@ -111,7 +111,9 @@ object SegmentResolver {
             result.add(SkipSegment(kind, span.start, span.end, span.source == SegmentCandidate.Source.SERVER,
                 span.manualOnly || (incomplete && tail)))
         }
-        val boundary = if (incomplete) Double.POSITIVE_INFINITY else stories.maxOfOrNull { it.end } ?: 0.0
+        val boundary = if (incomplete) Double.POSITIVE_INFINITY else stories.maxOfOrNull {
+            if (it.end.isFinite()) minOf(it.end, duration) else it.end
+        } ?: 0.0
         return SkipTimeline(result.sortedBy { it.start }, boundary)
     }
 
@@ -148,6 +150,13 @@ object SkipSegments {
 
     private val punctuation = Regex("[^\\p{L}\\p{N}]+")
 
+    private val storyIndex = Regex(" [1-9][0-9]?$")
+    private val storyTitles = setOf(
+        "post credits", "post credit", "postcredits", "post credit scene", "post credits scene",
+        "mid credit", "mid credits", "mid credit scene", "mid credits scene", "after credits", "after credits scene",
+        "stinger", "scène post générique", "escena post créditos", "エンドカード後", "彩蛋",
+    )
+
     /** Match the whole chapter name so an ordinary title like "Ending a friendship" is not a cue. */
     fun chapterCandidates(chapters: List<MpvChapter>, duration: Double): List<SegmentCandidate> {
         if (chapters.isEmpty() || !duration.isFinite() || duration <= 0) return emptyList()
@@ -157,13 +166,12 @@ object SkipSegments {
         for (i in sorted.indices.reversed()) {
             val chapter = sorted[i]
             if (i + 1 < sorted.size && sorted[i + 1].start > chapter.start) end = sorted[i + 1].start
-            val kind = when (chapter.title.lowercase().replace(punctuation, " ").trim()) {
-                "post credits", "post credit", "postcredits", "post credit scene", "post credits scene",
-                "mid credits", "mid credit scene", "mid credits scene", "after credits", "after credits scene",
-                "stinger", "scène post générique", "escena post créditos", "エンドカード後", "彩蛋" -> {
-                    candidates.add(SegmentCandidate.story(chapter.start, end, SegmentCandidate.Source.CHAPTER))
-                    continue
-                }
+            val title = chapter.title.lowercase().replace(punctuation, " ").trim()
+            if (title.replace(storyIndex, "") in storyTitles) {
+                candidates.add(SegmentCandidate.story(chapter.start, end, SegmentCandidate.Source.CHAPTER))
+                continue
+            }
+            val kind = when (title) {
                 "opening", "intro", "opening credits", "opening theme", "op", "vorspann", "générique de début",
                 "apertura", "オープニング", "片头", "片頭" -> SkipSegment.Kind.INTRO
                 "recap", "previously", "previously on", "récapitulatif", "resumen", "前回まで", "前情提要" -> SkipSegment.Kind.RECAP

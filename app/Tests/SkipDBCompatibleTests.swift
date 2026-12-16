@@ -353,6 +353,11 @@ enum SkipDBCompatibleTests {
 
     static func main() async throws {
         if CommandLine.arguments.last != "reload" { try await upgradeCache() }
+        let zero = #"{"segments":{"intro":{"start_ms":1000,"end_ms":25000,"match":"exact","confidence":0}}}"#
+        let replaying = CommandLine.arguments.last == "reload"
+        let weak = await read(zero, 105, requests: replaying ? 0 : 1)
+        expect(weak.first?.releaseMatched == true && SegmentResolver.resolve(weak, duration: 105).first?.manualOnly == true,
+               "an exact provider result with zero confidence stays manual across restarts")
         let storyPayload = #"{"segments":{"outro":{"start_ms":75000,"end_ms":100000},"post_credit":{"start_ms":90001,"end_ms":null}}}"#
         let story = await read(#"{"segments":{}}"#, 100, proxy: storyPayload, requests: CommandLine.arguments.last == "reload" ? 0 : 1)
         expect(SegmentResolver.resolve(story, duration: 100).map(\.end) == [90.001],
