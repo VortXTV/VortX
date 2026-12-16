@@ -747,6 +747,21 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         check(changed.0.first?.editionDigest != joined.first?.editionDigest &&
               previous.flatMap { PlexMultipartGrant.resolve($0) } == nil,
               "a replacement middle file revokes the whole saved position")
+        let asSingle = one.replacingOccurrences(of: #""id":11"#, with: #""id":50"#)
+        let stale = changed.0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+        let single = await load(plex([asSingle]))
+        check(single.0.map(\.editionID) == ["50"] && stale != nil && stale?.open(1) == nil,
+              "a single original supersedes an old assembly with the same media ID")
+        ServerFixture.reset()
+        ServerFixture.edit { $0.payload = plex([stack]); $0.hold = true }
+        let earlier = Task { await find() }
+        try await wait { ServerFixture.edit { $0.held != nil } }
+        let pending = ServerFixture.edit { state in state.hold = false; return state }
+        let replacement = await load(plex([stack.replacingOccurrences(of: "/56/2/", with: "/56/9/")]))
+        pending.held?.respond(pending)
+        let late = await earlier.value
+        check(late.isEmpty && replacement.0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) } != nil,
+              "a delayed old response cannot revoke a newer edition or mint an obsolete route")
         for broken in [stack.replacingOccurrences(of: "\"index\":1", with: "\"index\":2"),
                        stack.replacingOccurrences(of: "\"index\":1,", with: ""),
                        stack.replacingOccurrences(of: "/56/2/", with: "/56//"),

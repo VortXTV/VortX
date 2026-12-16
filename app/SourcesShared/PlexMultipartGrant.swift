@@ -6,6 +6,48 @@ import CryptoKit
 @MainActor
 final class PlexMultipartGrant {
     private static var routes: [URL: PlexMultipartGrant] = [:]
+    private struct Version: Hashable {
+        let server: UUID
+        let key: String
+        let owner: MediaServerOwner
+    }
+    private static var issued: UInt64 = 0
+    private static var active: Set<UInt64> = []
+    private static var newest: [Version: UInt64] = [:]
+
+    /// Keep ordering receipts only while an earlier metadata or DNS lookup could still return.
+    static func beginLookup() -> UInt64 {
+        issued &+= 1
+        active.insert(issued)
+        return issued
+    }
+
+    static func finishLookup(_ serial: UInt64) {
+        active.remove(serial)
+        if let first = active.min() { newest = newest.filter { $0.value >= first } }
+        else { newest.removeAll() }
+    }
+
+    /// A later single, incomplete or contradictory declaration also supersedes a split.
+    static func observe(_ result: MediaServerMatches, server: UUID, owner: MediaServerOwner, serial: UInt64) {
+        for (item, versions) in result.declarations {
+            for media in versions.keys {
+                let key = "plex|\(item)|\(media)"
+                let version = Version(server: server, key: key, owner: owner)
+                guard (newest[version] ?? 0) <= serial else { continue }
+                newest[version] = serial
+                let digest = result.hits.first { $0.editionKey == key }?.multipart?.digest
+                for old in routes.values where old.server == server && old.owner == owner && old.editionKey == key {
+                    if old.edition.digest != digest { old.retired = true }
+                }
+            }
+        }
+    }
+
+    static func accepts(_ hit: MediaServerHit, owner: MediaServerOwner, serial: UInt64) -> Bool {
+        hit.kind != .plex || newest[Version(server: hit.serverId, key: hit.editionKey, owner: owner)] == serial
+    }
+
     let edition: PlexMultipart
     private let server: UUID
     private let editionKey: String
@@ -26,21 +68,18 @@ final class PlexMultipartGrant {
         self.login = SHA256.hash(data: Data(config.apiKey.utf8))
     }
 
-    static func register(_ hit: MediaServerHit, config: MediaServerConfig, owner: MediaServerOwner) async -> URL? {
-        guard let edition = hit.multipart, hit.kind == .plex, config.kind == .plex, hit.serverId == config.id,
+    static func register(_ hit: MediaServerHit, config: MediaServerConfig, owner: MediaServerOwner, serial: UInt64) async -> URL? {
+        guard accepts(hit, owner: owner, serial: serial), let edition = hit.multipart, hit.kind == .plex, config.kind == .plex, hit.serverId == config.id,
               hit.editionDigest == edition.digest, hit.streamURL.scheme == "vortx-plex", owner.allows(config.id),
               config.urls.compactMap(MediaServerResolve.normalizedBase).contains(edition.base),
               let files = try? await PinnedHTTPClient.plexFiles(base: edition.base, keys: edition.segments.map(\.key)),
               owner.allows(config.id), !Task.isCancelled,
               (try? await CommunityStreamGateway.shared.prepareLinkedFile()) != nil else { return nil }
         let grant = PlexMultipartGrant(edition, key: hit.editionKey, config: config, owner: owner, files: files)
-        guard grant.credential != nil, !Task.isCancelled else { return nil }
-        routes = routes.filter { _, previous in
-            if previous.server == config.id, previous.editionKey == hit.editionKey,
-               previous.edition.digest != edition.digest { previous.retired = true }
-            return !previous.retired && previous.owner == owner && previous.expires > Date()
-        }
+        guard grant.credential != nil, !Task.isCancelled, accepts(hit, owner: owner, serial: serial) else { return nil }
+        routes = routes.filter { !$0.value.retired && $0.value.owner == owner && $0.value.expires > Date() }
         if routes.count >= 128, let oldest = routes.min(by: { $0.value.expires < $1.value.expires }) {
+            oldest.value.retired = true
             routes.removeValue(forKey: oldest.key)
         }
         routes[hit.streamURL] = grant

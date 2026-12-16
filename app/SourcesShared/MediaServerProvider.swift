@@ -729,6 +729,8 @@ final class MediaServerCoordinator {
         if installedConfiguration != configs { reload(configs: configs) }
         guard !providers.isEmpty else { return [] }
         let snapshot = providers
+        let lookup = PlexMultipartGrant.beginLookup()
+        defer { PlexMultipartGrant.finishLookup(lookup) }
         let found = await withTaskGroup(of: (UUID, MediaServerMatches).self) { group in
             for (serverID, provider) in snapshot {
                 group.addTask {
@@ -755,16 +757,21 @@ final class MediaServerCoordinator {
             return results
         }
         guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
+        for config in configs where config.kind == .plex && owner.allows(config.id) {
+            if let result = found[config.id] {
+                PlexMultipartGrant.observe(result, server: config.id, owner: owner, serial: lookup)
+            }
+        }
         let matches = snapshot.compactMap { owner.allows($0.0) ? found[$0.0] : nil }
         if matches.contains(where: { $0.omitted }) { onOmission?() }
         var ready: [MediaServerHit] = []
         let candidates = matches.flatMap(\.hits)
         for var hit in candidates {
             guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
-            guard owner.allows(hit.serverId) else { continue }
+            guard owner.allows(hit.serverId), PlexMultipartGrant.accepts(hit, owner: owner, serial: lookup) else { continue }
             if hit.multipart != nil {
                 guard let config = installedConfiguration.first(where: { $0.id == hit.serverId && $0.kind == .plex }),
-                      let route = await PlexMultipartGrant.register(hit, config: config, owner: owner),
+                      let route = await PlexMultipartGrant.register(hit, config: config, owner: owner, serial: lookup),
                       owner.allows(hit.serverId), !Task.isCancelled else { onOmission?(); continue }
                 hit.playbackRoute = route
             } else if hit.kind == .jellyfin {
@@ -792,6 +799,7 @@ final class MediaServerCoordinator {
             }
             ready.append(hit)
         }
-        return owner == MediaServerOwner.current && !Task.isCancelled ? ready.filter { owner.allows($0.serverId) } : []
+        guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
+        return ready.filter { owner.allows($0.serverId) && PlexMultipartGrant.accepts($0, owner: owner, serial: lookup) }
     }
 }
