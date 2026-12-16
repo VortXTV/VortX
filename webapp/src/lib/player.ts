@@ -336,6 +336,7 @@ async function mountAndLoad(
   const isCurrentSource = () => myToken === playToken && myGen === sourceGen && el(PLAYER_HOST_ID) === host;
   const guard = opts.continuity;
   const ownsPlay = () => isCurrentSource() && sessionProgressAdmission() && (!guard || guard.current());
+  const ownsVideo = () => ownsPlay() && host.querySelector("video") === vid;
   playedHeight = null;
   playedFloor = 0;
   const start = sessionIndex === 0 ? guard?.requiredStart : undefined;
@@ -533,7 +534,7 @@ async function mountAndLoad(
         if (ownsPlay() && episodeAdvance === "ready") episodeAdvance = "stay";
       },
     } : undefined,
-    onTryNextSource: hasNext || guard ? () => { if (ownsPlay()) advanceSource(host, "manual"); } : undefined,
+    onTryNextSource: hasNext || guard ? () => { if (ownsVideo()) advanceSource(host, "manual"); } : undefined,
     autoSkipMemory: sessionAutoSkipMemory,
     speedMemory: sessionSpeed,
     live: opts.live || isLiveType(opts.item?.type),
@@ -613,9 +614,9 @@ async function mountAndLoad(
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid);
-  wireAudioFailure(host, vid, myGen);
+  wireAudioFailure(host, vid, ownsVideo);
   wireNextEpisodePreparation(vid, opts, () => isCurrentSource() && credited());
-  wireStallHop(host, vid, opts, isCurrentSource);
+  wireStallHop(host, vid, opts, ownsVideo);
   // Surface a clear message when the element fails to load or decode (an expired debrid link, a 404, an
   // unsupported codec). Prefer auto-advancing to the next source; only show the terminal message when the
   // chain is exhausted. The hls.js path has its own fatal-error handler.
@@ -623,7 +624,7 @@ async function mountAndLoad(
   // the link could be loaded at all).
   let outcomeReported = false;
   const reportOutcome = (outcome: SourceOutcome) => {
-    if (outcomeReported || !isCurrentSource()) return;
+    if (outcomeReported || !ownsVideo()) return;
     outcomeReported = true;
     try {
       opts.onSourceOutcome?.(url, outcome);
@@ -639,8 +640,8 @@ async function mountAndLoad(
     else firstFrame();
   }, { once: true });
   vid.addEventListener("error", () => {
-    if (myGen !== sourceGen) return; // a newer source already replaced this one; ignore the stale error
     reportOutcome({ kind: "failed", code: vid.error?.code ?? 0 });
+    if (!ownsVideo()) return; // the outcome observer can start another play synchronously
     if (!advanceSource(host, "decode"))
       showError(host, "This source could not be played. It may be offline or an unsupported format. Try another source.");
   });
@@ -774,7 +775,7 @@ async function mountAndLoad(
   if (!isHls(url)) {
     controller.setHls(null);
     vid.src = url;
-    startPlayback(vid, ownsPlay);
+    startPlayback(vid, ownsVideo);
     return;
   }
 
@@ -786,7 +787,7 @@ async function mountAndLoad(
     !!vid.canPlayType("application/vnd.apple.mpegurl");
   if (!preferNative) {
     const mod = await import("hls.js");
-    if (!ownsPlay() || host.querySelector("video") !== vid) return; // closed or replaced during import
+    if (!ownsVideo()) return; // closed or replaced during import
     if ((automaticRetry && opts.badSourceAutoRetry?.() === false) ||
         (guard && requiredHeight !== null && !guard.automatic())) {
       if (guard) guard.choose();
@@ -816,10 +817,10 @@ async function mountAndLoad(
       if (capture) attachedPicture = vid.src;
       controller.setHls(instance); // wire the Quality + Audio-track menus from this source's levels
       instance.on(HlsCtor.Events.MEDIA_ATTACHED, () => {
-        if (ownsPlay() && hls === instance) startPlayback(vid, ownsPlay);
+        if (ownsVideo() && hls === instance) startPlayback(vid, ownsVideo);
       });
       instance.on(HlsCtor.Events.ERROR, (_evt: unknown, data: ErrorData) => {
-        if (!ownsPlay() || hls !== instance || !data.fatal) return;
+        if (!data.fatal || hls !== instance || !ownsVideo()) return;
         if (opts.badSourceAutoRetry?.() === false) {
           if (guard) guard.choose();
           else showError(host, "This stream could not be played. Try another source.");
@@ -848,7 +849,7 @@ async function mountAndLoad(
   // Native HLS (Safari / iOS, or hls.js unsupported): hand the playlist straight to the element.
   controller.setHls(null);
   vid.src = url;
-  startPlayback(vid, ownsPlay);
+  startPlayback(vid, ownsVideo);
 }
 
 /** Start playback, honoring browser autoplay policy. A muted <video> autoplays everywhere; an UNMUTED one
@@ -912,7 +913,7 @@ function wireMobileAudio(vid: HTMLVideoElement): void {
  *  "can't decode this audio" message (D) instead of playing on in silence. The counter is Chromium-only;
  *  where it is absent (Firefox) we feature-detect and degrade gracefully rather than misjudge the source.
  *  This replaces the old `audioTracks.length` gate, which is UNDEFINED in Chrome and so never fired. */
-function wireAudioFailure(host: HTMLElement, vid: HTMLVideoElement, gen: number): void {
+function wireAudioFailure(host: HTMLElement, vid: HTMLVideoElement, ownsVideo: () => boolean): void {
   const AUDIO_PROBE_MS = 3000;
   const decodedBytes = (): number | undefined =>
     (vid as unknown as { webkitAudioDecodedByteCount?: number }).webkitAudioDecodedByteCount;
@@ -925,7 +926,7 @@ function wireAudioFailure(host: HTMLElement, vid: HTMLVideoElement, gen: number)
     window.setTimeout(() => {
       // A newer source may have replaced this one during the probe window; don't judge (or advance past) a
       // source that is no longer playing.
-      if (gen !== sourceGen) return;
+      if (!ownsVideo()) return;
       const advanced = vid.currentTime > startAt + 0.3; // the video clock genuinely moved (really playing)
       // Video is playing but not one audio byte decoded across the window -> the audio track is undecodable.
       if (!vid.paused && advanced && (decodedBytes() ?? 0) === 0) {

@@ -1199,3 +1199,38 @@ test("events queued by the previous video cannot repaint its replacement or a cl
   player.close();
   assert.doesNotThrow(late);
 });
+
+for (const cause of ["error", "silent", "viewer", "video"]) {
+  test("a retired source cannot start a fallback on " + cause, async () => {
+    const v = await playEpisode("A", { fallbacks: ["https://media.test/A.mp4", "https://media.test/B.mp4"] });
+    if (cause === "silent") {
+      v.webkitAudioDecodedByteCount = 0;
+      v.dispatchEvent(new FakeEvent("playing"));
+      v.currentTime += 2;
+    }
+    if (cause === "viewer") state.viewer = "B";
+    else if (cause === "video") v.remove();
+    else state.host = null;
+    try {
+      if (cause === "silent") fire(3000);
+      else v.dispatchEvent(new FakeEvent("error"));
+      assert.equal(video() === (cause === "video" ? null : v), true, "fallback stayed closed");
+    } finally {
+      state.host = host;
+      state.viewer = "A";
+      player.close();
+    }
+  });
+}
+
+test("a failure handler that starts a new play cannot also advance that new source", async () => {
+  let next;
+  await player.play("https://media.test/A.mp4", "A", {
+    onSourceOutcome() {
+      next = playEpisode("C", { fallbacks: ["https://media.test/C.mp4", "https://media.test/D.mp4"] });
+    },
+  });
+  video().dispatchEvent(new FakeEvent("error"));
+  await next;
+  assert.equal(video().src, "https://media.test/C.mp4");
+});
