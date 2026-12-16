@@ -14,10 +14,25 @@ import okhttp3.Call
 import okhttp3.Request
 
 /** Only opaque player-local segment addresses leave this object. One lease owns the whole VOD session. */
-internal class JellyfinVideoRoute(
-    private val playlist: String, private val stop: String, private val authorization: String,
+internal class JellyfinVideoRoute private constructor(
+    private val claim: String, private val playlist: String, private val stop: String, private val authorization: String,
     private val calls: Call.Factory, private val permitted: () -> Boolean, private val mounted: () -> Boolean,
 ) : AutoCloseable {
+    companion object {
+        // A new mount can race its predecessor's detached stop. Reserve the server's exact stop
+        // identity before the first manifest request and keep it through the last cleanup response.
+        private val claimed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        fun claim(base: String, device: String, session: String, playlist: String, authorization: String,
+                  calls: Call.Factory, permitted: () -> Boolean, mounted: () -> Boolean): JellyfinVideoRoute {
+            val identity = "$device/$session".replace("-", "").lowercase()
+            val stop = "$base/Videos/ActiveEncodings?DeviceId=$device&PlaySessionId=$session"
+            val route = JellyfinVideoRoute(identity, playlist, stop, authorization, calls, permitted, mounted)
+            check(claimed.add(identity))
+            return route
+        }
+    }
+
     private val root = "vortx-server://video/" + UUID.randomUUID() + "/"
     val handle = root + "main.m3u8"
     private val pending = mutableSetOf<Call>()
@@ -103,12 +118,16 @@ internal class JellyfinVideoRoute(
         outstanding.forEach { it.cancel() }
         // The player scope can already have ended. Check the server login again on the IO thread.
         kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-            if (!permitted()) return@launch
-            runCatching {
+            try {
+                if (!permitted()) return@launch
                 val request = Request.Builder().url(stop).header("Authorization", authorization).delete().build()
                 val call = calls.newCall(request)
                 call.timeout().timeout(5, TimeUnit.SECONDS)
                 if (permitted()) call.execute().close()
+            } catch (_: IOException) {
+                // Only this device and session may be stopped. No retry after losing the claim.
+            } finally {
+                claimed.remove(claim)
             }
         }
     }

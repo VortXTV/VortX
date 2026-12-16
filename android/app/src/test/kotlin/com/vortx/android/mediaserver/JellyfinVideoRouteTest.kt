@@ -67,6 +67,10 @@ class JellyfinVideoRouteTest {
     private val negotiated = JSONObject(file.toString()).put("SupportsDirectPlay", false)
         .put("SupportsDirectStream", false).put("TranscodingUrl", offer).put("DefaultAudioStreamIndex", 2)
     private val info = JSONObject().put("MediaSources", JSONArray().put(negotiated)).put("PlaySessionId", session)
+    private fun useSession(next: String = UUID.randomUUID().toString()) {
+        info.put("PlaySessionId", next)
+        negotiated.put("TranscodingUrl", offer.replace(session, next))
+    }
     private var editManifest: (String) -> String = { it }
     private fun playlist(query: String) = editManifest(buildString {
         append("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n")
@@ -237,6 +241,7 @@ class JellyfinVideoRouteTest {
             "DeviceId=$device" to "DeviceId=$session", "#EXTINF:" to "#EXT-X-KEY:METHOD=AES-128,URI=bad\n#EXTINF:",
             "#EXT-X-ENDLIST" to "", "#EXT-X-TARGETDURATION:6" to "#EXT-X-TARGETDURATION:2", "#EXTINF:6." to "#EXTINF:4.")
         for ((from, to) in swaps) {
+            useSession()
             editManifest = { it.replace(from, to) }
             lease().use { assertNull(prepare(it)); assertTrue(it.active()) }
         }
@@ -249,6 +254,7 @@ class JellyfinVideoRouteTest {
         lease().use { assertNull(prepare(it)); assertTrue(it.active()) }
         assertTrue(cleaned.await(3, TimeUnit.SECONDS))
         approve = true
+        useSession()
         during = { if (it.url.encodedPath.endsWith("main.m3u8")) row.put("Etag", "changed") }
         lease().use { assertNull(prepare(it)); assertTrue(it.active()) }
         assertTrue(requests.none { it.url.encodedPath.endsWith(".ts") })
@@ -265,6 +271,7 @@ class JellyfinVideoRouteTest {
             assertFalse(route.active())
             assertTrue(original.active())
             assertTrue(cleaned.await(3, TimeUnit.SECONDS))
+            useSession()
             val other = checkNotNull(prepare(original))
             assertThrows(IOException::class.java) { other.bytes(segment) }
             val current = other.bytes(other.handle).decodeToString().lines().first { it.endsWith("0.ts") }
@@ -349,6 +356,7 @@ class JellyfinVideoRouteTest {
         assertTrue(choice.failed)
         choice.dismiss()
         during = {}
+        useSession()
         coroutineScope { choice.confirm(checkNotNull(choice.offer()), this) { error("Ignored mount") } }
         assertEquals(1, mounted)
         assertTrue(choice.failed)
@@ -363,6 +371,7 @@ class JellyfinVideoRouteTest {
                 video.put("Codec", v)
                 audio.put("Codec", a)
                 for (reverse in listOf(false, true)) {
+                    useSession()
                     proof.put(if (reverse) 1 else 0, JSONObject(video.toString()))
                     proof.put(if (reverse) 0 else 1, JSONObject(audio.toString()))
                     lease().use { current ->
@@ -408,5 +417,99 @@ class JellyfinVideoRouteTest {
             assertTrue(original.active())
             assertFalse(route.active())
         }
+    }
+
+    @Test fun refusesOriginalDenialsBeforeAskingForPlaybackInfo() = runBlocking {
+        for ((target, field) in listOf(file to "SupportsTranscoding", row to "SupportsTranscoding", row to "SupportsDirectPlay")) {
+            val value = target.opt(field)
+            for (denial in listOf(false, "true", 1, JSONObject.NULL)) {
+                target.put(field, denial)
+                lease().use { assertNull(prepare(it)); assertTrue(it.active()) }
+                assertTrue(requests.none { it.method == "POST" })
+            }
+            target.put(field, value)
+        }
+    }
+
+    @Test fun rechecksOriginalPermissionsAfterObtainingTheManifest() = runBlocking {
+        during = { if (it.url.encodedPath.endsWith("/main.m3u8")) file.put("SupportsTranscoding", false) }
+        lease().use { assertNull(prepare(it)); assertTrue(it.active()) }
+        assertTrue(cleaned.await(3, TimeUnit.SECONDS))
+        assertEquals(1, requests.count { it.method == "DELETE" })
+        assertEquals(2, requests.count { it.url.encodedPath.endsWith("/Items") })
+        assertTrue(requests.none { it.url.encodedPath.endsWith(".ts") })
+    }
+
+    @Test fun sameFileNameDoesNotProveTheSameFullPath() = runBlocking {
+        negotiated.put("Path", "/other/movie.mkv")
+        lease().use { assertNull(prepare(it)) }
+        assertTrue(requests.none { it.url.encodedPath.endsWith(".m3u8") })
+        negotiated.put("Path", file.getString("Path"))
+        row.put("Path", "/another/movie.mkv")
+        lease().use { assertNull(prepare(it)) }
+        assertEquals(1, requests.count { it.method == "POST" })
+        row.remove("Path")
+        during = { if (it.url.encodedPath.endsWith("/main.m3u8")) file.put("Path", "/new/movie.mkv") }
+        lease().use { assertNull(prepare(it)); assertTrue(it.active()) }
+        assertTrue(cleaned.await(3, TimeUnit.SECONDS))
+    }
+
+    @Test fun refusesToBroadenNegotiatedVideoAudioOrSegmentLimits() = runBlocking {
+        for (url in listOf("$offer&MaxWidth=640", "$offer&MaxHeight=360", "$offer&MaxFramerate=24",
+            "$offer&AudioSampleRate=32000", "$offer&MaxFramerate=no", offer.replace("SegmentLength=6", "SegmentLength=12"))) {
+            negotiated.put("TranscodingUrl", url)
+            lease().use { assertNull(prepare(it)) }
+        }
+        assertTrue(requests.none { it.url.encodedPath.endsWith(".m3u8") })
+        negotiated.put("TranscodingUrl", "$offer&MaxWidth=1920&MaxHeight=1080&MaxFramerate=30&AudioSampleRate=48000")
+        lease().use { assertNotNull(prepare(it)) }
+        val manifest = requests.single { it.url.encodedPath.endsWith(".m3u8") }.url
+        assertEquals("1920", manifest.queryParameter("MaxWidth"))
+        assertEquals("1080", manifest.queryParameter("MaxHeight"))
+    }
+
+    @Test fun aPendingStopCannotCancelAReplacementEvenOnAnotherMount() = runBlocking {
+        val respond = CountDownLatch(1)
+        during = { if (it.method == "DELETE") check(respond.await(5, TimeUnit.SECONDS)) }
+        try {
+            lease().use { original ->
+                checkNotNull(prepare(original)).close()
+                assertTrue(cleaned.await(3, TimeUnit.SECONDS))
+                assertNull(prepare(original))
+                useSession(session.uppercase())
+                lease().use { assertNull(prepare(it)) }
+                assertEquals(1, requests.count { it.url.encodedPath.endsWith(".m3u8") })
+                assertEquals(1, requests.count { it.method == "DELETE" })
+                useSession()
+                assertNotNull(prepare(original))
+            }
+        } finally {
+            respond.countDown()
+        }
+    }
+
+    @Test fun concurrentNegotiationsCanNeverPublishOrDeleteAnOwnersSession() = runBlocking {
+        val opening = CountDownLatch(1)
+        val proceed = CountDownLatch(1)
+        during = { request ->
+            if (request.url.encodedPath.endsWith("/main.m3u8") && opening.count != 0L) {
+                opening.countDown()
+                check(proceed.await(5, TimeUnit.SECONDS))
+            }
+        }
+        lease().use { original ->
+            val first = async(Dispatchers.Default) { prepare(original) }
+            try {
+                assertTrue(opening.await(3, TimeUnit.SECONDS))
+                assertNull(prepare(original))
+                assertEquals(1, requests.count { it.url.encodedPath.endsWith(".m3u8") })
+                assertTrue(requests.none { it.method == "DELETE" })
+            } finally {
+                proceed.countDown()
+            }
+            assertTrue(checkNotNull(first.await()).active())
+        }
+        assertTrue(cleaned.await(3, TimeUnit.SECONDS))
+        assertEquals(1, requests.count { it.method == "DELETE" })
     }
 }

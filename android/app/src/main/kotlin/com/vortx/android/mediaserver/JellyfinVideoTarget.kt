@@ -55,12 +55,16 @@ internal class JellyfinVideoTarget private constructor(
         }
     }
 
-    private data class Tracks(val video: Int, val audio: Int, val frameRate: Double)
+    private data class Tracks(val video: Int, val audio: Int, val frameRate: Double, private val path: String) {
+        override fun toString() = "Tracks(<private>)"
+    }
 
     private fun tracks(row: JSONObject, output: JellyfinOutput, converting: Boolean): Tracks {
         val file = row.getJSONArray("MediaSources").also { check(it.length() == 1) }.getJSONObject(0)
+        val path = requireNotNull(file.opt("Path") as? String)
         check(file.opt("Id") == id && file.singleServerPart() && file.opt("Container") == item.container &&
-            serverFileLabel(file.opt("Path") as? String) == item.fileName && file.opt("Protocol") == "File" &&
+            serverFileLabel(path) == item.fileName && (!row.has("Path") || row.opt("Path") == path) &&
+            file.opt("Protocol") == "File" && file.opt("SupportsTranscoding") == true &&
             file.opt("IsRemote") == false && file.opt("RequiresOpening") == false && file.isNull("OpenToken") &&
             file.isNull("LiveStreamId") && (!file.has("RequiresClosing") || file.opt("RequiresClosing") == false) &&
             (!file.has("IsInfiniteStream") || file.opt("IsInfiniteStream") == false) &&
@@ -81,7 +85,7 @@ internal class JellyfinVideoTarget private constructor(
             (!audio.has("IsCommentary") || audio.opt("IsCommentary") == false))
         val rate = (video.opt("RealFrameRate") as? Number)?.toDouble()
         check(rate != null && rate in 1.0..30.0)
-        return Tracks(video.getInt("Index"), audio.getInt("Index"), rate)
+        return Tracks(video.getInt("Index"), audio.getInt("Index"), rate, path)
     }
 
     private fun request(tracks: Tracks): String {
@@ -103,7 +107,7 @@ internal class JellyfinVideoTarget private constructor(
         check(guid.matches(session) && session.any { it != '0' && it != '-' } && reply.isNull("ErrorCode") &&
             tracks(reply, output, true) == expected)
         val source = reply.getJSONArray("MediaSources").getJSONObject(0)
-        check(source.opt("DefaultAudioStreamIndex") == expected.audio && source.opt("SupportsTranscoding") == true &&
+        check(source.opt("DefaultAudioStreamIndex") == expected.audio &&
             (source.isNull("DefaultSubtitleStreamIndex") || source.opt("DefaultSubtitleStreamIndex") == -1))
         val path = source.opt("TranscodingUrl") as? String ?: error("No compatible video")
         check(path.length <= 4096)
@@ -120,6 +124,11 @@ internal class JellyfinVideoTarget private constructor(
             fields["videocodec"] == "h264" && fields["audiocodec"] == "aac" && fields["segmentcontainer"] == "ts" &&
             fields["audiostreamindex"] == expected.audio.toString() && fields["allowvideostreamcopy"] == "false" &&
             fields["allowaudiostreamcopy"] == "false" &&
+            fields["maxwidth"]?.let { it.toIntOrNull() == output.width } != false &&
+            fields["maxheight"]?.let { it.toIntOrNull() == output.height } != false &&
+            fields["maxframerate"]?.let { it.toDoubleOrNull() == 30.0 } != false &&
+            fields["audiosamplerate"]?.let { it == "48000" } != false &&
+            fields["segmentlength"]?.let { it == "6" } != false &&
             fields["transcodingmaxaudiochannels"]?.let { it == "2" } != false &&
             fields["enablesubtitlesinmanifest"]?.equals("false", ignoreCase = true) != false)
         val video = requireNotNull(fields["videobitrate"]?.toIntOrNull())
@@ -130,11 +139,12 @@ internal class JellyfinVideoTarget private constructor(
             .addQueryParameter("PlaySessionId", session).addQueryParameter("AudioStreamIndex", expected.audio.toString())
             .addQueryParameter("VideoCodec", "h264").addQueryParameter("AudioCodec", "aac")
             .addQueryParameter("VideoBitrate", video.toString()).addQueryParameter("AudioBitrate", audio.toString())
+            .addQueryParameter("MaxWidth", output.width.toString()).addQueryParameter("MaxHeight", output.height.toString())
             .addQueryParameter("AudioSampleRate", "48000").addQueryParameter("MaxFramerate", "30")
             .addQueryParameter("SegmentContainer", "ts").addQueryParameter("SegmentLength", "6")
             .addQueryParameter("TranscodingMaxAudioChannels", "2").addQueryParameter("allowVideoStreamCopy", "false")
             .addQueryParameter("allowAudioStreamCopy", "false").build()
-        return url.toString() to "$base/Videos/ActiveEncodings?DeviceId=$device&PlaySessionId=$session"
+        return url.toString() to session
     }
 
     suspend fun prepare(output: JellyfinOutput, read: JellyfinCaptionRead, calls: Call.Factory,
@@ -171,6 +181,8 @@ internal class JellyfinVideoTarget private constructor(
                     check(row.opt("Id") == id && row.opt("Etag") == item.itemVersion && row.singleServerPart() &&
                         row.opt("Type") == (if (item.type == "movie") "Movie" else "Episode") &&
                         row.opt("PlayAccess") == "Full" && row.serverAmount("RunTimeTicks") == duration &&
+                        (!row.has("SupportsDirectPlay") || row.opt("SupportsDirectPlay") == true) &&
+                        (!row.has("SupportsTranscoding") || row.opt("SupportsTranscoding") == true) &&
                         (!row.has("UserId") || row.opt("UserId") == user) &&
                         (!row.has("MediaSourceCount") || row.opt("MediaSourceCount") == 1))
                     return tracks(row, output, false)
@@ -180,8 +192,8 @@ internal class JellyfinVideoTarget private constructor(
                     android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
                     android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel41, 2, 48000)))
                 val reply = json("$base/Items/$id/PlaybackInfo", request(before))
-                val (url, stop) = playlist(reply, before, output)
-                val route = JellyfinVideoRoute(url, stop, authorization, calls, allowed, live)
+                val (url, session) = playlist(reply, before, output)
+                val route = JellyfinVideoRoute.claim(base, device, session, url, authorization, calls, allowed, live)
                 candidate = route
                 route.bind(fetch(url, accept = "*/*"), duration)
                 check(verify() == before && current())
