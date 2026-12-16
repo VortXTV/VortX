@@ -122,22 +122,36 @@ internal object SourceDecisions {
         val lengths = groupLengths.filter { it > 0 }
         if (lengths.sum() != scores.size || lengths.none { it > 1 }) return null
         if (!Support.order || !orderingEnabled) return null
-        val input = JSONObject().put("scores", JSONArray(scores)).put("groupLengths", JSONArray(lengths))
-        val reply = SourcePolicy.resolve("order", input) ?: return null
-        val values = runCatching { OHJson.array(reply.raw("result")) }.getOrNull() ?: return null
-        if (values.size != scores.size) return null
+        val result = SourcePolicy.order(scores, lengths) ?: return null
+        // Exact JSON was checked at the envelope. Accept only flat unsigned integer
+        // tokens here without allocating a second list of byte slices and strings.
+        if (result.firstOrNull()?.toInt() != '['.code || result.lastOrNull()?.toInt() != ']'.code) return null
         val order = ArrayList<Int>(scores.size)
+        var value = -1
+        for (i in 1 until result.size) {
+            when (val byte = result[i].toInt()) {
+                in 48..57 -> {
+                    value = maxOf(0, value) * 10 + byte - 48
+                    if (value >= scores.size) return null
+                }
+                ','.code, ']'.code -> {
+                    if (value < 0 || order.size >= scores.size) return null
+                    order.add(value)
+                    value = -1
+                }
+                9, 10, 13, 32 -> continue
+                else -> return null
+            }
+        }
+        if (order.size != scores.size) return null
         var start = 0
         for (length in lengths) {
             var previous = -1
             for (position in start until start + length) {
-                val bytes = values[position]
-                if (bytes.size !in 1..4 || bytes.any { it.toInt() !in 48..57 }) return null
-                val index = bytes.decodeToString().toInt()
+                val index = order[position]
                 if (index !in start until start + length) return null
                 if (previous >= 0 && (scores[previous] < scores[index] ||
                         scores[previous] == scores[index] && previous >= index)) return null
-                order.add(index)
                 previous = index
             }
             start += length

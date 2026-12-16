@@ -124,24 +124,36 @@ enum SourceDecisions {
         let lengths = groupLengths.filter { $0 > 0 }
         guard lengths.reduce(0, +) == scores.count, lengths.contains(where: { $0 > 1 }),
               Support.order, orderingEnabled,
-              let result = SourcePolicy.resolve(action: "order", input: [
-                "scores": scores, "groupLengths": lengths
-              ])?["result"], let values = try? OwnerHistoryExactJSON.array(result),
-              values.count == scores.count else { return nil }
+              let result = SourcePolicy.order(scores: scores, groupLengths: lengths),
+              result.first == 91, result.last == 93 else { return nil }
+        // The envelope parser has already validated the JSON. Read only flat unsigned
+        // integer tokens here without a second array of byte slices and strings.
         var order: [Int] = []
         order.reserveCapacity(scores.count)
+        var value = -1
+        for byte in result.dropFirst() {
+            switch byte {
+            case 48...57:
+                value = max(0, value) * 10 + Int(byte - 48)
+                guard value < scores.count else { return nil }
+            case 44, 93:
+                guard value >= 0, order.count < scores.count else { return nil }
+                order.append(value)
+                value = -1
+            case 9, 10, 13, 32: continue
+            default: return nil
+            }
+        }
+        guard order.count == scores.count else { return nil }
         var start = 0
         for length in lengths {
             var previous: Int?
-            for bytes in values[start..<(start + length)] {
-                guard bytes.count <= 4, bytes.allSatisfy({ (48...57).contains($0) }),
-                      let index = Int(String(decoding: bytes, as: UTF8.self)),
-                      (start..<(start + length)).contains(index) else { return nil }
+            for index in order[start..<(start + length)] {
+                guard (start..<(start + length)).contains(index) else { return nil }
                 if let prior = previous {
                     guard scores[prior] > scores[index] ||
                             (scores[prior] == scores[index] && prior < index) else { return nil }
                 }
-                order.append(index)
                 previous = index
             }
             start += length
