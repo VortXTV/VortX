@@ -5078,6 +5078,20 @@ struct TVPlayerView: View {
         OptionRow(accessibilityID: "sources.preparing", label: "Finding sources…", isHeader: true, isStatus: true)
     }
 
+    private func clearSourceOptionCounts() {
+        sourceRanking.retire()
+        setSourceOptionCounts(playable: 0, quality: false)
+    }
+
+    private func setSourceOptionCounts(playable: Int, quality: Bool) {
+        altSourceCount = playable
+        hasQualityOptions = quality
+        guard !quality, selected == .quality || lastButton == .quality else { return }
+        let fallback: Control = canOpenSources ? .sources : .playback
+        if selected == .quality { selected = fallback }
+        if lastButton == .quality { lastButton = fallback }
+    }
+
     /// Keep URL admission and the visible button gates on the player actor. Prepare both
     /// ranked lists once, off the input path, as soon as the first sources arrive.
     private func refreshSourceOptionCounts() {
@@ -5085,9 +5099,7 @@ struct TVPlayerView: View {
         let groups = sourcePanelGroups
         guard !leftPlayback, let target = sourcePanelTarget, !groups.isEmpty,
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else {
-            sourceRanking.retire()
-            altSourceCount = 0
-            hasQualityOptions = false
+            clearSourceOptionCounts()
             return
         }
         let revision = DebridKeys.shared.revision
@@ -5095,13 +5107,13 @@ struct TVPlayerView: View {
         let request = TVPlayerSourceRanking.Request(
             target: target, revision: revision, groups: groups, scoring: sourcePanelScoring()
         ) { playableURL(for: $0, episode: episode) != nil }
-        let accepted = sourceRanking.update(request, owner: EpisodeSourceOwner(core: core, account: account)) {
+        let accepted = sourceRanking.update(request, owner: EpisodeSourceOwner(core: core, account: account)) { ready in
             guard !self.leftPlayback, self.sourcePanelTarget == target else { return }
-            self.refreshSourceOptionCounts()
+            if ready { self.refreshSourceOptionCounts() }
+            else { self.clearSourceOptionCounts() }
             self.refreshOpenSourcePanel()
         }
-        altSourceCount = accepted ? request.playableCount : 0
-        hasQualityOptions = sourceRanking.offersQuality
+        setSourceOptionCounts(playable: accepted ? request.playableCount : 0, quality: sourceRanking.offersQuality)
     }
 
     /// The file carries embedded chapter markers (beyond the implicit whole-file chapter), so the Chapters
@@ -5144,7 +5156,7 @@ struct TVPlayerView: View {
         })
         rows.append(OptionRow(accessibilityID: "sources.heading", label: "Sources", isHeader: true))
         guard let prepared = sourceRanking.prepared(for: groups, target: target, revision: revision) else {
-            rows.append(preparingSourcesRow)
+            if sourceRanking.isPreparing { rows.append(preparingSourcesRow) }
             return rows
         }
         for group in prepared.sources {
@@ -6685,7 +6697,9 @@ struct TVPlayerView: View {
             while showOptions, !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard showOptions, !Task.isCancelled else { return }
-                if panelKind == .sources || panelKind == .episodes {
+                if (panelKind == .sources || panelKind == .quality) && sourceRanking.ownerExpired {
+                    clearSourceOptionCounts()
+                } else if panelKind == .sources || panelKind == .episodes {
                     guard core.revision != seenRevision else { continue }
                     seenRevision = core.revision
                     refreshSourceOptionCounts()   // same gate, same tick: late sources move the button gates too

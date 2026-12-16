@@ -43,7 +43,7 @@ final class TVPlayerSourceRanking {
         let scoring: StreamRanking.PanelScoring
         private let eligible: [[Eligibility]]
         let playableCount: Int
-        let multipleQualities: Bool?
+        let earlyQualityPair: [CoreStream]
 
         @MainActor
         init(target: TVSourcePanelPolicy.Target, revision: UInt64, groups: [CoreStreamSourceGroup],
@@ -55,28 +55,33 @@ final class TVPlayerSourceRanking {
 
             // Most lists advertise more than one resolution in the first few rows. Bound
             // cold label parsing here; the worker answers the long single-label case.
-            var inspected = 0, first: String?, multiple = false, count = 0
+            var inspected = 0, first: (label: String, stream: CoreStream)?, pair: [CoreStream] = [], count = 0
             eligible = groups.map { group in
                 group.streams.map { stream in
                     let source = sourcePlayable(stream)
                     if source { count += 1 }
                     let quality = stream.playableURL != nil && !stream.isYouTubeTrailer
-                    if quality && !multiple {
+                    if quality && pair.isEmpty && inspected < 16 {
                         inspected += 1
-                        if inspected <= 16 {
-                            let label = StreamRanking.qualityLabel(stream)
-                            if let first { multiple = label != first } else { first = label }
-                        }
+                        let label = StreamRanking.qualityLabel(stream)
+                        if let first {
+                            if label != first.label { pair = [first.stream, stream] }
+                        } else { first = (label, stream) }
                     }
                     return Eligibility(source: source, quality: quality)
                 }
             }
             playableCount = count
-            multipleQualities = multiple || inspected <= 16 ? multiple : nil
+            earlyQualityPair = pair
         }
 
-        func sameCandidates(as other: Request) -> Bool {
-            target == other.target && revision == other.revision && groups == other.groups && eligible == other.eligible
+        func admitsQuality(_ stream: CoreStream) -> Bool {
+            for (i, group) in groups.enumerated() {
+                for (j, candidate) in group.streams.enumerated() where eligible[i][j].quality && candidate == stream {
+                    return true
+                }
+            }
+            return false
         }
 
         /// Match the former stable sort and prefix exactly, keeping at most five
@@ -126,8 +131,10 @@ final class TVPlayerSourceRanking {
     private var ticket = UUID()
     private var work: Task<Void, Never>?
 
-    private(set) var offersQuality = false
+    private var qualityPair: [CoreStream] = []
+    var offersQuality: Bool { qualityPair.count == 2 }
     var isPreparing: Bool { work != nil }
+    var ownerExpired: Bool { owner?.isCurrent == false }
 
     deinit { work?.cancel() }
 
@@ -138,7 +145,7 @@ final class TVPlayerSourceRanking {
         input = nil
         result = nil
         owner = nil
-        offersQuality = false
+        qualityPair = []
     }
 
     func prepared(for groups: [CoreStreamSourceGroup], target: TVSourcePanelPolicy.Target?,
@@ -149,18 +156,21 @@ final class TVPlayerSourceRanking {
     }
 
     func update(_ request: Request, owner capture: @autoclosure () -> EpisodeSourceOwner,
-                refresh: @escaping @MainActor @Sendable () -> Void) -> Bool {
-        // Changing only the language or score preferences cannot remove a known
-        // second resolution while the new order is being prepared.
-        let sameCandidates = input?.sameCandidates(as: request) == true && owner?.isCurrent == true
-        if sameCandidates, input?.scoring == request.scoring { return true }
-        let available = request.multipleQualities ?? (sameCandidates && offersQuality)
+                refresh: @escaping @MainActor @Sendable (_ ready: Bool) -> Void) -> Bool {
+        let sameScope = input?.target == request.target && input?.revision == request.revision && owner?.isCurrent == true
+        if sameScope, input == request { return true }
+        // Keep the button through successive late add-ons if two exact rows with
+        // distinct resolutions still qualify. Never reuse the old order or actions.
+        var pair = request.earlyQualityPair
+        if sameScope, pair.isEmpty, offersQuality, qualityPair.allSatisfy(request.admitsQuality) {
+            pair = qualityPair
+        }
         retire()
         let current = capture()
         guard current.isCurrent else { return false }
         input = request
         owner = current
-        offersQuality = available
+        qualityPair = pair
         let id = ticket
         work = Task.detached(priority: .userInitiated) { [weak self] in
             guard let prepared = request.prepare(), !Task.isCancelled else { return }
@@ -169,13 +179,19 @@ final class TVPlayerSourceRanking {
         return true
     }
 
-    private func finish(_ prepared: Prepared, id: UUID, refresh: @MainActor () -> Void) {
+    private func finish(_ prepared: Prepared, id: UUID, refresh: @MainActor (Bool) -> Void) {
         guard id == ticket, !Task.isCancelled else { return }
-        guard owner?.isCurrent == true else { retire(); return }
         work = nil
+        guard owner?.isCurrent == true else {
+            // End an open panel's pending state without requesting this viewer's choices
+            // again under a different owner. Superseded tickets never notify the host.
+            retire()
+            refresh(false)
+            return
+        }
         result = prepared
-        offersQuality = prepared.quality.count > 1
+        qualityPair = prepared.quality.prefix(2).map(\.stream)
         // Re-read the current target, eligibility, score preferences and membership before display.
-        refresh()
+        refresh(true)
     }
 }

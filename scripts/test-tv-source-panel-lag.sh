@@ -27,7 +27,11 @@ sed '/^ *func playableURL(isEpisode: Bool) -> URL? {/a\
 ' app/SourcesShared/CoreModels.swift > "$out/CoreModels.swift"
 {
   sed '/^ *\/\/ PLAYER_METHODS/,$d' app/Tests/TVPlayerSourceRankingTests.swift
-  sed -n '/^    private func playableURL(for stream:/,/^    }/p; /^    private func refreshSourceOptionCounts() {/,/^    }/p; /^    private func sourcePanelScoring() /,/^    }/p' "$tv" |
+  sed -n '/^    private func playableURL(for stream:/,/^    }/p;
+          /^    private func clearSourceOptionCounts() {/,/^    }/p;
+          /^    private func setSourceOptionCounts(/,/^    }/p;
+          /^    private func refreshSourceOptionCounts() {/,/^    }/p;
+          /^    private func sourcePanelScoring() /,/^    }/p' "$tv" |
     sed 's/UsenetReleaseMemory.shared.snapshot()/.empty/g; s/DebridKeys.shared.revision/keyRevision/g'
   sed '1,/^ *\/\/ PLAYER_METHODS/d' app/Tests/TVPlayerSourceRankingTests.swift
 } > "$out/Host.swift"
@@ -35,6 +39,8 @@ sed '/^ *func playableURL(isEpisode: Bool) -> URL? {/a\
 [[ $(grep -c 'PanelProbe.score()' "$out/StreamRanking.swift") == 1 ]]
 [[ $(grep -c 'PanelProbe.eligibility()' "$out/CoreModels.swift") == 1 ]]
 grep -Fq 'if kind == .sources || kind == .quality { refreshSourceOptionCounts() }' "$tv"
+grep -Fq 'if sourceRanking.isPreparing { rows.append(preparingSourcesRow) }' "$tv"
+grep -Fq 'if (panelKind == .sources || panelKind == .quality) && sourceRanking.ownerExpired {' "$tv"
 grep -Fq 'for group in prepared.sources' "$tv"
 grep -Fq 'let opts = prepared?.quality ?? []' "$tv"
 grep -Fq 'let focus = rankingFocus.refresh(' "$tv"

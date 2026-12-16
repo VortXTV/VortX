@@ -36,12 +36,18 @@ enum PanelProbe {
     func stillOwnsCurrentContext(core: Int) -> Bool { current }
     var isEpisodePlaybackContext = true
     var sessionAudioLanguages: [String]?
+    enum Control { case quality, sources, playback, scrub }
+    var selected: Control = .playback
+    var lastButton: Control = .playback
+    var canOpenSources = true
     var altSourceCount = 0
     var hasQualityOptions = false
     let sourceRanking = TVPlayerSourceRanking()
     var deliveries = 0
+    var clearedPanels = 0
     var firstDisplayed: String?
     func refreshOpenSourcePanel() {
+        guard prepared != nil else { clearedPanels += 1; return }
         deliveries += 1
         if firstDisplayed == nil { firstDisplayed = prepared?.sources.first?.id }
     }
@@ -141,9 +147,32 @@ enum PanelProbe {
         check(late.hasQualityOptions, "session language change cannot hide an unchanged Quality button")
         await late.drain()
         compare(late)
+        late.selected = .quality
+        late.lastButton = .quality
+        for id in ["partial-1", "partial-2"] {
+            late.sourcePanelGroups.append(.init(id: id, addon: "Another", streams: late.sourcePanelGroups[0].streams))
+            late.refresh()
+            check(late.hasQualityOptions && late.selected == .quality && late.lastButton == .quality,
+                  "a late provider cannot remove a proven Quality button before \(id) drains")
+        }
+        await late.drain()
+        compare(late)
         late.sourcePanelGroups = [.init(id: "slot-0", addon: "Source", streams: late.sourcePanelGroups[0].streams)]
         late.refresh()
         check(!late.hasQualityOptions, "removing the second label cannot retain a stale Quality button")
+        check(late.selected == .sources && late.lastButton == .sources, "a retired Quality selection falls back to Sources")
+        await late.drain()
+        compare(late)
+        late.sourcePanelGroups = listing(26, late: true)
+        late.refresh()
+        await late.drain()
+        late.selected = .scrub
+        late.lastButton = .quality
+        late.keyRevision += 1
+        late.canOpenSources = false
+        late.refresh()
+        check(!late.hasQualityOptions && late.lastButton == .playback && late.selected == .scrub,
+              "new credentials retire witnesses and repair only the unavailable button")
         await late.drain()
         compare(late)
         let many = PanelHost(listing(12, 18))
@@ -215,11 +244,17 @@ enum PanelProbe {
         EpisodeSourceOwner.generation += 1
         await host.drain()
         check(host.prepared == nil && host.deliveries == 2, "changed profile or account drops delayed results")
+        check(host.clearedPanels == 1 && host.altSourceCount == 0 && !host.hasQualityOptions,
+              "owner loss clears the open panel and both gates without waiting for an engine revision")
+        check(host.sourceRanking.pendingWorker == nil && !host.sourceRanking.isPreparing,
+              "retired completion cannot rebind the old source list to a new viewer")
         host.refresh()
         let cancelled = host.sourceRanking.pendingWorker
+        let clearedBeforeLeave = host.clearedPanels
         host.sourceRanking.retire()
         await cancelled?.value
-        check(host.prepared == nil && host.deliveries == 2, "leave or disappearance cancels the task")
+        check(host.prepared == nil && host.deliveries == 2 && host.clearedPanels == clearedBeforeLeave,
+              "leave or disappearance cancels without a late UI callback")
         host.refresh()
         host.current = false
         await host.drain()
@@ -232,6 +267,9 @@ enum PanelProbe {
         await replaced.drain()
         check(replaced.firstDisplayed == list.last?.id, "intervening group replacement never binds an earlier result")
         compare(replaced)
+        EpisodeSourceOwner.generation += 1
+        check(replaced.sourceRanking.ownerExpired && replaced.prepared == nil,
+              "the open panel can detect an expired completed result without an engine revision")
     }
 
     static func focus() {
