@@ -412,9 +412,11 @@ fun VortXApp(
             }
         }
         val detail = remember(savedDetailId, savedDetailType, savedDetailPreferredEpisode, liveDetailEpisode, liveDetailAdmission) {
-            val restoredType = MediaType.entries.firstOrNull { it.id == savedDetailType }
-            if (restoredType != null && !savedDetailId.isNullOrEmpty()) {
-                VortXDeepLink(restoredType, savedDetailId!!).toMetaItem().copy(
+            val peer = liveDetailAdmission?.peerTarget
+            val restoredType = peer?.type ?: MediaType.entries.firstOrNull { it.id == savedDetailType }
+            val routeId = peer?.id ?: savedDetailId
+            if (restoredType != null && !routeId.isNullOrEmpty()) {
+                VortXDeepLink(restoredType, routeId).toMetaItem().copy(
                     preferredEpisode = liveDetailEpisode ?: savedDetailPreferredEpisode,
                     continueWatchingAdmission = liveDetailAdmission,
                 )
@@ -451,9 +453,12 @@ fun VortXApp(
             pendingQueueAutomatic = false
             showPlaybackQueue = false
             savedPlaylistOwner = null
-            savedDetailId = item?.id
-            savedDetailType = item?.type?.id
             liveDetailAdmission = item?.continueWatchingAdmission
+            // A stopped peer row must be selected again after recreation. A plain restored title
+            // would lose both its viewer check and the exact episode requirement.
+            val persistentItem = item.takeIf { liveDetailAdmission?.peerTarget == null }
+            savedDetailId = persistentItem?.id
+            savedDetailType = persistentItem?.type?.id
             liveDetailEpisode = item?.preferredEpisode.takeIf { liveDetailAdmission != null }
             // Remote hints are session-only. Activity restoration preserves the ordinary title route,
             // but neither its hint nor the capability can be restored without the original authority.
@@ -1736,6 +1741,14 @@ fun VortXApp(
             return@VortXTheme
         }
 
+        fun chooseDownloadSource(target: MetaItem, fromQueue: Boolean) {
+            if (!showDownloads || showDownloadQueue != fromQueue || readyDownloadsViewer != null ||
+                playing != null || target.continueWatchingAdmission?.peerTarget == null || !openDetail(target)) return
+            detailGeneration++
+            showDownloadQueue = false
+            showDownloads = false
+        }
+
         if (showDownloadQueue) {
             // Settings > Downloads > Manage queue: the download QUEUE manager (reorder / pause / retry /
             // concurrency cap / storage), Android port of Apple's `DownloadQueueView`. Checked BEFORE the
@@ -1749,6 +1762,7 @@ fun VortXApp(
             val viewer = access?.takeIf { it.isCurrent() }
             DownloadQueueScreen(
                 onBack = { showDownloadQueue = false },
+                onChooseSource = { chooseDownloadSource(it, fromQueue = true) },
                 onShowReady = if (viewer == null) null else ({
                     if (showDownloads && showDownloadQueue && viewer.isCurrent()) {
                         showDownloadQueue = false
@@ -1780,6 +1794,7 @@ fun VortXApp(
             }
             DownloadsScreen(
                 readyOnly = readyViewer != null,
+                onChooseSource = { chooseDownloadSource(it, fromQueue = false) },
                 readyViewerIsCurrent = { readyDownloadsViewer === readyViewer && readyViewer?.isCurrent() == true },
                 onBack = closeDownloads,
                 // A local download carries no catalog meta here, so the played title has no library

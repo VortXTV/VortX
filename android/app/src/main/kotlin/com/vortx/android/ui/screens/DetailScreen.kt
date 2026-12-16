@@ -638,7 +638,7 @@ fun DetailScreen(
     }
 
     val resolving = playback is Playback.Resolving
-    var sourcesOpen by remember { mutableStateOf(false) }
+    var sourcesOpen by remember(viewModel) { mutableStateOf(viewModel.choosingDownloadSource) }
     val detailListState = rememberLazyListState()
     val scrolledSources by remember(detailListState) {
         androidx.compose.runtime.derivedStateOf {
@@ -661,6 +661,10 @@ fun DetailScreen(
         (if (watchAvail != null && currentDetail != null && !isLiveType(currentDetail.type)) 1 else 0) +
         (if (currentDetail != null && (currentDetail.cast.isNotEmpty() || castMembers.isNotEmpty() || currentDetail.directors.isNotEmpty() || currentDetail.writers.isNotEmpty())) 1 else 0) +
         (if (titleLanguageChips.isNotEmpty()) 1 else 0)
+    LaunchedEffect(viewModel, currentDetail?.id) {
+        if (currentDetail != null && viewModel.choosingDownloadSource && sourcesOpen && viewModel.isRouteAdmissionCurrent())
+            detailListState.requestScrollToItem(2 + detailFacts)
+    }
     LaunchedEffect(episodeBrowseAnchor, currentDetail?.id, railItemIndex) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
         if (currentDetail?.videos?.any { it.id == anchor.videoId } != true) return@LaunchedEffect
@@ -701,7 +705,7 @@ fun DetailScreen(
     }
     Box(modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
         if (onPlayDownloaded != null && downloads.isNotEmpty() && downloadDetail == null &&
-            downloadAvailability.allowsMetadataFallback) {
+            !viewModel.choosingDownloadSource && downloadAvailability.allowsMetadataFallback) {
             DownloadedDetailFallback(
                 title = title,
                 records = downloads,

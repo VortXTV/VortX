@@ -693,6 +693,7 @@ class DetailViewModel(
     /// off the ROUTE id and populate before the engine meta resolves (Apple's `loadSimilarFallback`).
     val routeId: String get() = id
     val routeType: MediaType get() = type
+    internal val choosingDownloadSource: Boolean get() = continueWatchingAdmission?.peerTarget != null
 
     /// The EFFECTIVE meta/source id: the route [id] first, swapped ONCE by [loadMetaWithRecovery] to a
     /// recovered `tt` when a non-`tt` catalog id (`tmdb:`/`tvdb:`/`kitsu:`) has no add-on meta. Only the
@@ -1533,6 +1534,23 @@ class DetailViewModel(
     /// primary episode, a movie to the title level. A terminal "Details unavailable" (a non-`tt` id nothing
     /// could resolve) loads no sources. The one path both the initial load and [retryMeta] run through.
     private suspend fun loadMetaAndSources(initialProfile: String) {
+        val peer = continueWatchingAdmission?.peerTarget
+        if (peer != null) {
+            _meta.value = UiState.Loading
+            val detail = peer.resolve(id, type, initialPreferredEpisode, ::isRouteAdmissionCurrent) {
+                loadMetaOnce(initialProfile)
+            }
+            if (detail == null) {
+                _meta.value = UiState.Error("This download's title or episode is no longer available.")
+                return
+            }
+            publishMeta(detail)
+            pendingAutoPick = false
+            peer.episode?.let { _selectedSeason.value = it.season }
+            _selectedEpisodeId.value = peer.episode?.videoIdentity
+            startSourceLoad(_selectedEpisodeId.value)
+            return
+        }
         val detail = loadMetaWithRecovery(initialProfile) ?: return
         if (sourceSticky.currentProfileId() != initialProfile) return
         if (type == MediaType.SERIES) {
@@ -1694,6 +1712,10 @@ class DetailViewModel(
         cancelPlaybackResolveForSourceTargetInvalidation()
         val profileId = sourceSticky.currentProfileId()
         val shown = (_meta.value as? UiState.Success)?.data
+        if (choosingDownloadSource && !isRouteAdmissionCurrent()) {
+            _meta.value = UiState.Error("Choose this download again in Downloads.")
+            return
+        }
         // Wait for a tap instead of requesting title streams on open, profile reload or refresh.
         if (shown?.hasEpisodeChoices == true && (episodeId == null || episodeId != _selectedEpisodeId.value ||
                 shown.supplementalEpisodes.none { it.id == episodeId } || !isRouteAdmissionCurrent())) {
@@ -1928,6 +1950,10 @@ class DetailViewModel(
         _playback.value = Playback.Idle
         _meta.value = UiState.Loading
         _metaUnavailable.value = false
+        if (choosingDownloadSource) {
+            _meta.value = UiState.Error("Choose this download again in Downloads.")
+            return
+        }
         profileReloadJob = viewModelScope.launch {
             // [metaId] carries any recovery already made for this title; a profile switch keeps it.
             val loaded = repo.meta(type, metaId)
@@ -1962,6 +1988,7 @@ class DetailViewModel(
     private suspend fun loadSources(episodeId: String?, request: SourceRequestFence.Token, forceRefresh: Boolean = false) {
         try {
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
+        if (choosingDownloadSource && !isRouteAdmissionCurrent()) return
         sourceSettlement.value = EpisodeSourceSettlement(request)
         // Reset per-target state so a superseded episode's rows / cache badges can never leak into the new one.
         sourcesReady = false
@@ -2008,10 +2035,14 @@ class DetailViewModel(
         sourceModel.setMediaServerGroups(emptyList())
 
         try {
-            fun currentSelection() = detail?.hasEpisodeChoices != true || (isRouteAdmissionCurrent() &&
-                detail.supplementalEpisodes.any { it.id == episodeId })
+            fun currentSelection() = when {
+                choosingDownloadSource -> isRouteAdmissionCurrent()
+                detail?.hasEpisodeChoices == true -> isRouteAdmissionCurrent() &&
+                    detail.supplementalEpisodes.any { it.id == episodeId }
+                else -> true
+            }
+            check(currentSelection()) { if (choosingDownloadSource) "Source selection expired" else "Episode selection expired" }
             val updates = if (detail?.hasEpisodeChoices == true) {
-                check(currentSelection()) { "Episode selection expired" }
                 val selected = checkNotNull(detail.supplementalEpisodes.singleOrNull { it.id == episodeId })
                 checkNotNull(repo as? NativeCatalogRepository).manualEpisodeStreams(detail, selected)
             } else if (repo is NativeCatalogRepository && detail != null && detail.id == metaId &&
@@ -3405,7 +3436,11 @@ class DetailViewModel(
         )
     }
 
-    fun isRouteAdmissionCurrent(): Boolean = continueWatchingAdmission?.isCurrent() != false
+    fun isRouteAdmissionCurrent(): Boolean {
+        if (continueWatchingAdmission?.isCurrent() == false) return false
+        val peer = continueWatchingAdmission?.peerTarget ?: return true
+        return (_meta.value as? UiState.Success)?.data?.let(peer::accepts) != false
+    }
 
     private fun isActionOwnerCurrent(owner: DebridOwnerToken?): Boolean =
         isRouteAdmissionCurrent() && debridKeys.ownerToken() == owner

@@ -317,7 +317,7 @@ fun TvShell(
                         TvLibraryRoute.LANDING -> Unit
                         TvLibraryRoute.DOWNLOADS -> Column(modifier = Modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
                             TvLibraryRouteHeader("Downloads", onBack = ::closeLibraryRoute)
-                            TvDownloadsScreen(onPlay = onPlayDownloaded, modifier = Modifier.weight(1f))
+                            TvDownloadsScreen(onPlay = onPlayDownloaded, modifier = Modifier.weight(1f), onChooseSource = onItem)
                         }
                         TvLibraryRoute.WATCHLIST -> TvWatchlistScreen(
                             store = WatchlistStore.shared(appContext),
@@ -335,7 +335,7 @@ fun TvShell(
                     }
                 }
                 TvDestination.DOWNLOADS ->
-                    TvDownloadsScreen(onPlay = onPlayDownloaded)
+                    TvDownloadsScreen(onPlay = onPlayDownloaded, onChooseSource = onItem)
                 TvDestination.SEARCH ->
                     TvSearchScreen(
                         viewModel = viewModel<SearchViewModel>(factory = factory),

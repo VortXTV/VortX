@@ -147,6 +147,11 @@ object DownloadStore {
 
     /** Display only. Check the worker's managed partial off the UI thread, never the progress estimate alone. */
     internal fun retryAction(record: DownloadRecord): DownloadRetryAction? {
+        if (record.remoteURL == PeerDownload.MARKER) {
+            return DownloadRetryAction.CHOOSE_SOURCE.takeIf {
+                this.record(record.id) === record && PeerReselection.supports(record)
+            }
+        }
         if (this.record(record.id) != record) return null
         val part = managedFilesFor(record)?.part?.takeIf { it.name == "${record.localFilename}.part" }
         val partialBytes = part?.let { if (it.isFile) it.length() else 0L }

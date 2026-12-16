@@ -293,7 +293,7 @@ fun TvDetailScreen(
     val colors = VortXTheme.colors
     Box(modifier = modifier.fillMaxSize().background(colors.canvas)) {
         if (onPlayDownloaded != null && downloads.isNotEmpty() && downloadDetail == null &&
-            downloadAvailability.allowsMetadataFallback) {
+            !viewModel.choosingDownloadSource && downloadAvailability.allowsMetadataFallback) {
             val localFocus = remember { FocusRequester() }
             DownloadedDetailFallback(
                 title = title,
@@ -1022,7 +1022,13 @@ private fun TvDetailContent(
 
     // While sources settle, Save is the stable enabled target. If that request could not land, Watch
     // gets one retry when it becomes enabled. A successful secondary request is never displaced.
-    LaunchedEffect(detail.id, watchEnabled) {
+    if (viewModel.choosingDownloadSource) {
+        LaunchedEffect(detail.id) {
+            if (viewModel.isRouteAdmissionCurrent()) {
+                initialFocus.record(runCatching { sourcesFocus.requestFocus() }.getOrDefault(false))
+            }
+        }
+    } else LaunchedEffect(detail.id, watchEnabled) {
         delay(140)
         if (focusRestoreEpisodeId != null) return@LaunchedEffect
         val target = initialFocus.next(watchEnabled) ?: return@LaunchedEffect

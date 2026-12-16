@@ -272,6 +272,7 @@ class DownloadHttpStatusException(
 
 /** Describes the worker's next attempt. Only the response can confirm a range request. */
 internal enum class DownloadRetryAction(val label: String, val note: String? = null) {
+    CHOOSE_SOURCE("Choose source", "Choose a source again to download from the beginning."),
     CHECKING("Checking…"),
     CHECK_ACCOUNT("Check account", "Check that the account that started this download is available."),
     START("Start"),
@@ -289,7 +290,7 @@ internal enum class DownloadRetryAction(val label: String, val note: String? = n
         ): DownloadRetryAction? {
             if (observed == null) return null
             if (owner != DownloadDebridOwnerPolicy.Status.CURRENT) return CHECK_ACCOUNT
-            if (observed == tapped && observed != CHECK_ACCOUNT && observed != CHECKING) resume()
+            if (observed == tapped && observed != CHECK_ACCOUNT && observed != CHECKING && observed != CHOOSE_SOURCE) resume()
             return observed
         }
 

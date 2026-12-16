@@ -74,6 +74,7 @@ internal data class ContinueWatchingPermit(
 class ContinueWatchingAdmission internal constructor(
     internal val downloadedResumeOwner: PlaybackOwnerToken? = null,
     internal val renderedDownloadId: String? = null,
+    internal val peerTarget: com.vortx.android.downloads.PeerReselection? = null,
     private val acceptsCapture: () -> Boolean,
 ) {
     fun isCurrent(): Boolean = downloadedResumeOwner?.let(PlaybackOwnerEpoch::isCurrent) != false &&
