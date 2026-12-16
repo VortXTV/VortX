@@ -112,7 +112,7 @@ export async function loadLive(addons: Addon[]): Promise<void> {
   const refs = liveRefs(order.addons);
   const root = document.getElementById("live-root");
   if (!refs.length || !root) return;
-  const pages = await Promise.all(refs.map((ref) => fetchCatalog(ref, 0)));
+  const pages = await Promise.all(refs.map(ref => fetchCatalog(ref, 0, () => root.isConnected && order.current())));
   if (!root.isConnected || !order.current()) return;
   channels = channelsFrom(refs.map((ref, i) => ({ addonBase: ref.addon.transportUrl, items: pages[i] })));
   memory().bind(activeProfileId());

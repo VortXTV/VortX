@@ -12,7 +12,7 @@ import { webReleaseMemory } from "./usenetReleaseMemory";
 export interface BackupSearch {
   current: () => boolean;
   sufficient: () => boolean;
-  load: () => Promise<StreamGroup[]>;
+  load: (latest: StreamGroup[], current: () => boolean) => Promise<StreamGroup[]>;
   busy?: boolean;
   retry?: boolean;
 }
@@ -70,7 +70,9 @@ function enough(groups: StreamGroup[], needed: number, episode: Video | null, wa
 
 function merge(order: Addon[], first: StreamGroup[], extra: StreamGroup[]) {
   const position = new Map(order.map((addon, index) => [addon.transportUrl, index]));
-  return first.concat(extra).sort((a, b) => position.get(a.transportUrl)! - position.get(b.transportUrl)!);
+  const updated = new Map(first.map(group => [group.transportUrl, group]));
+  for (const group of extra) updated.set(group.transportUrl, group);
+  return [...updated.values()].sort((a, b) => position.get(a.transportUrl)! - position.get(b.transportUrl)!);
 }
 
 /** The default path still sends one parallel request per eligible installation. Conditional
@@ -79,7 +81,8 @@ export function streamLookup(order: ReturnType<typeof addonOrder>, read: typeof 
   meta: MetaItem | null, episode: Video | null, live: boolean, current: () => boolean,
   watched?: () => WatchedSource | null): StreamLookup {
   const roles = order.backups;
-  const all = () => ({ current: order.current, promise: read(order.addons, type, id) });
+  const activeOwner = () => current() && order.current();
+  const all = () => ({ current: order.current, promise: read(order.addons, type, id, { current: activeOwner }) });
   if (!roles?.selected.size || !meta || live || isSchedule(meta) ||
       (episode ? type !== "series" || episode.id !== id : type !== "movie" || meta.id !== id || meta.videos?.length)) return all();
   if (!roles.current()) return order.current() ? all() : { current: () => false, promise: Promise.resolve([]) };
@@ -91,10 +94,15 @@ export function streamLookup(order: ReturnType<typeof addonOrder>, read: typeof 
   if (!order.current()) return { current: () => false, promise: Promise.resolve([]) };
   const request: StreamLookup = {
     current: roles.current,
-    promise: read(primary, type, id).then(async groups => {
+    promise: read(primary, type, id, { current: activeOwner }).then(async groups => {
       if (!current() || !order.current()) return [];
       const sufficient = () => checks() && enough(groups, roles.needed, episode, watched) && checks();
-      const load = async () => merge(active, groups, await read(backups, type, id));
+      // Manual retries may have recovered a primary or backup since this wave was deferred.
+      const load = async (latest: StreamGroup[], valid: () => boolean) => {
+        const ready = new Set(latest.filter(group => group.streams.length).map(group => group.transportUrl));
+        const pending = backups.filter(addon => !ready.has(addon.transportUrl));
+        return merge(active, latest, await read(pending, type, id, { current: valid }));
+      };
       if (sufficient() && roles.current()) {
         request.more = { current: roles.current, sufficient, load };
         return groups;
@@ -102,7 +110,7 @@ export function streamLookup(order: ReturnType<typeof addonOrder>, read: typeof 
       if (!current() || !order.current()) return [];
       // A complete search no longer depends on the optional backup preference.
       request.current = order.current;
-      return load();
+      return load(groups, activeOwner);
     }),
   };
   return request;

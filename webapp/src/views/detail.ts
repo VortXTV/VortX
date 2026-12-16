@@ -102,6 +102,7 @@ interface DetailState {
   desktopRefreshAfterTrailer?: boolean;
   backups?: BackupSearch;
   streamsLoading: boolean;
+  retrying?: Set<StreamGroup>;
   // A list opened for a held episode stays free of the chooser through the redraw that starts playback.
   sourceListMode: "viewer" | "held" | null;
   sourceFilter: string | null; // addon transport base, or null for "All"
@@ -507,6 +508,7 @@ function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH)
 /** A new title or episode starts its source list unfiltered: the list filters and Show them last one visit. */
 function resetListSession(s: DetailState): void {
   cancelTorrentCheck(s);
+  s.retrying = undefined;
   s.torrentRejected = false;
   s.backups = undefined;
   s.separate = null;
@@ -549,6 +551,7 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   state.sourcePage = new SourcePage();
   state.groups = [];
   state.backups = undefined;
+  state.retrying = undefined;
   render();
   const episode = owner.openEpisode;
   const active = () => state === owner && token === streamReqToken && owner.openEpisode === episode &&
@@ -566,10 +569,64 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   return accepted;
 }
 
+/** A recovered provider may precede the source that owns focus. Keep the actual file,
+ *  including a focused quality variant, even if its previous index now means another row. */
+function renderProviderUpdate(): void {
+  if (!hostEl) return;
+  const trailer = hostEl.querySelector(".trailer-overlay");
+  if (trailer) {
+    trailer.setAttribute("data-provider-refresh", "");
+    return;
+  }
+  const before = focusedControl(hostEl);
+  const action = before?.data.action;
+  const fileAt = (data: DOMStringMap) => action === "play-variant"
+    ? state?.renderedVariants?.[Number(data.index)]
+    : state?.renderedSources?.visible[Number(data.group)]?.streams[Number(data.index)];
+  const file = before && (action === "play-stream" || action === "play-variant") ? fileAt(before.data) : undefined;
+  render();
+  if (!before || dismissBadges || isPlayerOpen()) return;
+  if (file) {
+    const same = Array.from(hostEl.querySelectorAll<HTMLElement>("[data-action]")).find(button =>
+      button.dataset.action === action && !button.hasAttribute("disabled") && fileAt(button.dataset) === file);
+    if (same) same.focus({ preventScroll: true });
+    else restoreControlFocus(hostEl, null, [{ action: "toggle-sources" }]);
+  } else if (action === "retry-provider" || action === "all-backups") {
+    restoreControlFocus(hostEl, null, [before.data, { action: "toggle-sources" }, { action: "refresh-sources" }]);
+  } else if (!tvFocusOn()) restoreControlFocus(hostEl, before);
+}
+
+async function retryProvider(node: HTMLElement): Promise<boolean> {
+  if (!state || !hostEl?.contains(node) || state.streamsLoading || state.backups?.busy) return true;
+  const owner = state, token = streamReqToken, episode = owner.openEpisode;
+  const addon = addons[Number(node.dataset.provider)];
+  const group = owner.groups.find(g => g.transportUrl === addon?.transportUrl);
+  if (!group?.issue || group.streams.length || owner.retrying?.has(group)) return true;
+  const current = () => state === owner && token === streamReqToken && owner.openEpisode === episode &&
+    owner.groups.includes(group) && !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() &&
+    (!owner.episodeChoice || owner.episodeChoice.current());
+  if (!addon || !current()) return true;
+  (owner.retrying ??= new Set()).add(group);
+  node.setAttribute("aria-disabled", "true");
+  node.textContent = `Checking ${group.addonName}…`;
+  const [result] = await fetchStreams([addon], owner.type, episode?.id ?? owner.id, { current });
+  if (!owner.retrying?.delete(group) || !sourcesCurrent(owner)) return true;
+  if (!current()) {
+    hostEl?.querySelector("[data-provider-issues]")?.remove();
+    return true;
+  }
+  if (result?.transportUrl === group.transportUrl && !isPlayerOpen() && !desktop.nativePlaybackOwned()) {
+    owner.groups = owner.groups.map(g => g === group ? result : g);
+    if (result.streams.length && owner.backups?.retry) owner.backups = undefined;
+  }
+  renderProviderUpdate();
+  return true;
+}
+
 async function showBackups(node: HTMLElement): Promise<boolean> {
   if (!state?.backups || !hostEl?.contains(node)) return true;
   const owner = state, pending = state.backups, token = streamReqToken;
-  if (pending.busy) return true;
+  if (pending.busy || owner.retrying?.size) return true;
   if (!pending.current()) {
     node.textContent = "Add-ons changed. Refresh sources.";
     node.setAttribute("aria-disabled", "true");
@@ -578,31 +635,27 @@ async function showBackups(node: HTMLElement): Promise<boolean> {
   pending.busy = true;
   node.setAttribute("aria-disabled", "true");
   node.textContent = "Checking backups…";
-  const groups = await pending.load();
+  const episode = owner.openEpisode;
+  const current = () => state === owner && token === streamReqToken && owner.backups === pending &&
+    owner.openEpisode === episode && !!owner.sourcesCurrent?.() && (!owner.episodeChoice || owner.episodeChoice.current()) &&
+    pending.current();
+  const groups = await pending.load(owner.groups, current);
   if (state !== owner || token !== streamReqToken || owner.backups !== pending || !hostEl) return true;
   if (!sourcesCurrent(owner)) return true;
-  if (!pending.current()) {
+  if (!current()) {
     owner.backups = undefined;
     owner.groups = [];
     render();
     return true;
   }
-  if (groups.length === owner.groups.length) {
+  if (!groups.some(group => group.streams.length && !owner.groups.includes(group))) {
     pending.busy = false;
     pending.retry = true;
   } else {
     owner.backups = undefined;
-    owner.groups = groups;
   }
-  // Group ordinals can change when a deferred installation comes before a focused source.
-  const focus = focusedControl(hostEl);
-  render();
-  if (focus?.data.action === "play-stream") {
-    const { base, index } = focus.data;
-    restoreControlFocus(hostEl, null, [{ action: "play-stream", base, index }]);
-  } else if (focus?.data.action === "all-backups") {
-    restoreControlFocus(hostEl, null, [{ action: "all-backups" }, { action: "toggle-sources" }, { action: "refresh-sources" }]);
-  }
+  owner.groups = groups;
+  renderProviderUpdate();
   return true;
 }
 
@@ -651,6 +704,8 @@ function sourcesCurrent(owner: DetailState): boolean {
     hostEl?.querySelector(".hero-actions")?.remove();
   }
   owner.renderedSources = undefined;
+  owner.retrying = undefined;
+  hostEl?.querySelector("[data-provider-issues]")?.remove();
   owner.sourceSearch = EMPTY_SOURCE_SEARCH;
   hostEl?.querySelector(".stream-panel")?.remove();
   return false;
@@ -769,6 +824,8 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   }
   ++detailActionToken;
   switch (hit.action) {
+    case "retry-provider":
+      return retryProvider(hit.node);
     case "all-backups":
       return showBackups(hit.node);
     case "refresh-sources":
@@ -820,9 +877,12 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
         render();
       }
       return playTrailer();
-    case "close-trailer":
+    case "close-trailer": {
+      const refresh = hostEl?.querySelector(".trailer-overlay[data-provider-refresh]");
       closeTrailer();
+      if (refresh && state.listingCurrent?.() && (!state.episodeChoice || state.episodeChoice.current())) renderProviderUpdate();
       return true;
+    }
     case "toggle-sources":
       state.sourceListMode = state.sourceListMode ? null : state.bingeHeld ? "held" : "viewer";
       render();
@@ -1031,7 +1091,7 @@ function renderMovie(host: HTMLElement, meta: MetaItem): void {
     "",
     `${titleBlock(meta, logo)}
      ${heroActions(groups, extra)}
-     ${streamStatusNote(groups)}${preview}
+     ${streamStatusNote(groups)}${providerIssues()}${preview}
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
      ${streamPanel(groups)}
      ${creditsRow(meta)}
@@ -1058,7 +1118,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
       `<button class="back" data-action="close-episode">${icon("back")}<span>Episodes</span></button>`,
       `${titleBlock(meta, logo, open)}
        ${heroActions(groups, "")}
-       ${streamStatusNote(groups)}${preview}
+       ${streamStatusNote(groups)}${providerIssues()}${preview}
        ${overview ? `<p class="desc t-body">${escapeHtml(overview)}</p>` : ""}
        ${streamPanel(groups)}`,
     );
@@ -1223,6 +1283,31 @@ function refreshPrimaryWords(): void {
   else button.removeAttribute("aria-label");
 }
 
+function providerIssues(): string {
+  if (!state || state.streamsLoading || state.torrentCheck || !state.groups.some(group => group.issue) ||
+      !state.listingCurrent?.()) return "";
+  const { groups, retrying, backups } = state;
+  // A deferred backup can insert before a focused provider. Use its stable installation
+  // slot, never its sorted position or configured address, as the button identity.
+  const slots = new Map<string, number>(), names = new Map<string, number>();
+  addons.forEach(({ transportUrl, manifest }, index) => {
+    if (slots.has(transportUrl)) return;
+    slots.set(transportUrl, index);
+    names.set(manifest.name, (names.get(manifest.name) ?? 0) + 1);
+  });
+  const issues = groups.map(group => {
+    if (!group.issue) return "";
+    const index = slots.get(group.transportUrl);
+    if (index === undefined) return "";
+    const label = escapeHtml(group.addonName) + ((names.get(group.addonName) ?? 0) > 1 ? ` #${index + 1}` : "");
+    const busy = retrying?.has(group);
+    const text = busy ? `Checking ${label}…` : `${label} · ${escapeHtml(group.issue)} · Retry`;
+    return `<button type="button" class="chip" data-action="retry-provider" data-provider="${index}"
+      aria-disabled="${!!busy || !!backups?.busy}">${text}</button>`;
+  }).join("");
+  return issues ? `<div class="hero-actions" data-provider-issues role="group" aria-label="Source checks">${issues}</div>` : "";
+}
+
 /** A slim status line under the actions: the "no playable web source" explainer, or "still finding more". */
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
@@ -1241,6 +1326,7 @@ function streamStatusNote(groups: RankedGroup[]): string {
     return `<p class="stream-note">${BINGE_HELD_NOTE}</p>`;
   }
   if (!groups.length && !state.streamsLoading) {
+    if (state.groups.length && state.groups.every(group => group.issue)) return "";
     const hidden = countPlayableStreams(state.groups);
     if (hidden > 0) return allHiddenNote(hidden, state.showFiltered);
     const onlyTorrents = hasOnlyUnplayable(filteredGroups());
@@ -2378,7 +2464,8 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
   if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now()) && ready.request.current()) return;
   if (owner.preparing?.episodeId === next.id && owner.preparing.request.current()) return;
   const from = owner.openEpisode;
-  const active = (): boolean => state === owner && owner.preparing?.promise === lookup && current() &&
+  let lookup: Promise<StreamGroup[] | null> | undefined;
+  const active = (): boolean => state === owner && (!lookup || owner.preparing?.promise === lookup) && current() &&
     !!owner.sourcesCurrent?.() && (owner.openEpisode === from || owner.openEpisode === next);
   const request = streamLookup(addonOrder(addons, "stream"), fetchStreams, owner.type, next.id,
     owner.meta, next, owner.liveEpisodes.has(next), active, watched);
@@ -2389,7 +2476,7 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
     if (groups?.some((group) => group.streams.length > 0)) owner.prepared = { episodeId: next.id, groups, at: Date.now(), request };
     return groups;
   };
-  const lookup: Promise<StreamGroup[] | null> = request.promise.then(settle, () => settle(null));
+  lookup = request.promise.then(settle, () => settle(null));
   owner.preparing = { episodeId: next.id, promise: lookup, request };
 }
 
@@ -2405,6 +2492,7 @@ function usePreparedStreams(owner: DetailState, episodeId: string): boolean {
   if (ready.request.more && !ready.request.more.sufficient()) return false;
   owner.prepared = null;
   streamReqToken++; // an older lookup must not replace these
+  owner.retrying = undefined;
   owner.groups = ready.groups;
   owner.listingCurrent = ready.request.current;
   owner.backups = ready.request.more;
@@ -2423,6 +2511,7 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   if (!lookup && owner.prepared?.episodeId !== episodeId) return refresh();
   const token = ++streamReqToken;
   owner.streamsLoading = true;
+  owner.retrying = undefined;
   owner.sourcePage = new SourcePage();
   owner.groups = [];
   render();
@@ -2446,10 +2535,10 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   if (more && !more.sufficient()) {
     if (!active()) return false;
     if (!fresh()) return refresh();
-    groups = await more.load();
+    groups = await more.load(groups, () => active() && fresh());
     if (!active()) return false;
     if (!fresh()) return refresh();
-    more = groups.length === ready.groups.length ? { ...more, retry: true } : undefined;
+    more = groups.some(group => group.streams.length && !ready.groups.includes(group)) ? undefined : { ...more, retry: true };
   }
   owner.groups = groups;
   owner.listingCurrent = ready.request.current;

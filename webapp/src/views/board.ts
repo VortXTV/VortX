@@ -109,7 +109,8 @@ export function updatePageAction(wrap: HTMLElement, html: string, grid: HTMLElem
   wrap.innerHTML = html;
   if (!focused) return;
   const cards = grid.querySelectorAll<HTMLElement>("a.poster");
-  const same = Array.from(wrap.querySelectorAll("button")).find(button => button.dataset.action === focused.dataset.action);
+  const same = Array.from(wrap.querySelectorAll("button")).find(button =>
+    button.dataset.action === focused.dataset.action && button.dataset.provider === focused.dataset.provider);
   const target = appended && (!action || action === focused)
     ? cards[cards.length - appended]
     : same ?? wrap.querySelector("button") ?? cards[cards.length - 1];
@@ -156,6 +157,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         !order.layout?.hidden.has(i) && !isRailHidden(railKey(ref));
       const pending: MetaItem[] = [];
       let painted = false;
+      let failure: HTMLElement | undefined;
       async function advance(pressed?: HTMLButtonElement) {
         if (!mounted() || !body || (pressed && pressed.parentNode !== body)) return;
         if (!pending.length) {
@@ -167,6 +169,8 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         }
         const focused = pressed && document.activeElement === pressed;
         pressed?.remove();
+        failure?.remove();
+        failure = undefined;
         const html = pending.splice(0, 30).map(item => posterCard(item)).join("");
         if (!painted) {
           body.innerHTML = html;
@@ -184,6 +188,13 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
           const button = document.createElement("button");
           button.type = "button";
           button.className = "chip catalog-more";
+          if (pages.failed) {
+            failure = document.createElement("span");
+            failure.setAttribute("role", "status");
+            failure.className = "muted small";
+            failure.textContent = pages.issue;
+            body.appendChild(failure);
+          }
           button.textContent = pages.failed ? "Retry" : "Load more";
           button.addEventListener("click", () => void advance(button));
           body.appendChild(button);

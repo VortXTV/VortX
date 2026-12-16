@@ -36,6 +36,69 @@ export const DEFAULT_STREAM_ADDONS: string[] = [
 
 const REQUEST_TIMEOUT_MS = 12_000;
 
+// Reserve up to 32 MiB of in-flight catalogue and stream bodies across the page. A waiting
+// request keeps its original deadline and must still belong to the view when a slot opens.
+const RESOURCE_BYTES = 8 * 1024 * 1024;
+const readers = new Set<() => void>();
+let availableReaders = 4;
+
+class ProviderError extends Error {}
+
+function providerIssue(error: unknown): string {
+  if (error instanceof ProviderError) return error.message;
+  if (error instanceof Error && error.name === "AbortError") return "Request timed out";
+  return "Could not reach this add-on";
+}
+
+async function resourceJson<T>(url: string, current: () => boolean): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let admitted = false;
+  try {
+    if (availableReaders) availableReaders--;
+    else await new Promise<void>((resolve, reject) => {
+      const start = () => {
+        controller.signal.removeEventListener("abort", expire);
+        resolve();
+      };
+      const expire = () => {
+        readers.delete(start);
+        reject(new ProviderError("Request timed out"));
+      };
+      readers.add(start);
+      controller.signal.addEventListener("abort", expire, { once: true });
+    });
+    admitted = true;
+    if (!current()) throw new ProviderError("Request cancelled");
+    const response = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
+    if (!current()) throw new ProviderError("Request cancelled");
+    if (!response.ok) throw new ProviderError(`HTTP ${response.status}`);
+    if (response.status === 206 || response.headers.has("content-range")) throw new ProviderError("Incomplete response");
+    if (!response.body?.getReader) throw new ProviderError("Invalid response");
+    const bytes = await readCappedBytes(response, RESOURCE_BYTES);
+    if (!bytes) throw new ProviderError("Response too large");
+    if (controller.signal.aborted) throw new ProviderError("Request timed out");
+    if (!current()) throw new ProviderError("Request cancelled");
+    try {
+      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch {
+      throw new ProviderError("Invalid response");
+    }
+  } catch (error) {
+    const expired = controller.signal.aborted;
+    controller.abort();
+    if (expired) throw new ProviderError("Request timed out");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (admitted) {
+      const next = readers.values().next().value;
+      if (next) { readers.delete(next); next(); }
+      else availableReaders++;
+    }
+  }
+}
+
 /** Strip a trailing `/manifest.json` (and any trailing slash) to get the add-on resource directory. */
 function addonBaseDir(transportUrl: string): string {
   return transportUrl.replace(/\/manifest\.json$/i, "").replace(/\/$/, "");
@@ -49,7 +112,7 @@ async function fetchJson<T>(url: string, controller = new AbortController(),
   try {
     const res = await fetch(url, { ...options, signal: controller.signal, headers: { Accept: "application/json" } });
     if (!res.ok) {
-      throw new Error(`Add-on request failed (${res.status}) for ${url}`);
+      throw new Error(`Add-on request failed (${res.status})`);
     }
     return await read(res);
   } finally {
@@ -237,15 +300,24 @@ function validMetas(list: unknown): MetaItem[] {
   );
 }
 
+// Validate before removing duplicates. A broken card cannot reserve a valid sibling's ID.
+function catalogCards(list: unknown): MetaItem[] {
+  return validMetas(list).filter(item => item.id.trim() && typeof item.type === "string" && item.type.trim())
+    .map(item => detailMeta(item, item.type, item.id))
+    .filter(item => item !== null);
+}
+
 /** A provider cursor belongs to one catalogue selection, including its query. The protocol counts
  * raw entries, while end detection counts distinct typed titles, before any local visibility filter. */
 export function catalogPages(ref: CatalogRef, query?: string) {
   const supportsSkip = ref.def.extra?.some(e => e.name === "skip") || ref.def.extraSupported?.includes("skip");
   const seen = new Set<string>();
-  let skip = 0, loading = false, failed = false, done = false;
+  let skip = 0, loading = false, done = false, issue = "";
   return {
     get done() { return done; },
-    get failed() { return failed; },
+    get failed() { return !!issue; },
+    get issue() { return issue; },
+    label: `${ref.addon.manifest.name} · ${ref.def.type}`,
     async read(current: () => boolean): Promise<MetaItem[] | null> {
       if (loading || done || !current()) return null;
       loading = true;
@@ -253,21 +325,20 @@ export function catalogPages(ref: CatalogRef, query?: string) {
       if (query !== undefined) extra.search = query;
       if (skip) extra.skip = skip;
       try {
-        const data = await fetchJson<CatalogResponse>(catalogUrl(ref, Object.keys(extra).length ? extra : undefined));
+        const data = await resourceJson<CatalogResponse>(catalogUrl(ref, Object.keys(extra).length ? extra : undefined), current);
         if (!current()) return null;
-        if (!Array.isArray(data?.metas)) { failed = true; return []; }
-        // A malformed card must not reserve a valid sibling's ID or break the renderer.
-        const cards = validMetas(data.metas).map(item => detailMeta(item, item.type, item.id))
-          .filter(item => item !== null);
+        if (!Array.isArray(data?.metas)) throw new ProviderError("Invalid catalogue");
+        const cards = catalogCards(data.metas);
+        if (data.metas.length && !cards.length) throw new ProviderError("Invalid catalogue");
         const fresh = distinctTitles(cards, seen);
-        failed = false;
+        issue = "";
         skip += data.metas.length;
         done = !supportsSkip || !fresh.length || !Number.isSafeInteger(skip);
         if (done) seen.clear();
         return fresh;
-      } catch {
+      } catch (error) {
         if (!current()) return null;
-        failed = true;
+        issue = providerIssue(error);
         return [];
       } finally { loading = false; }
     },
@@ -285,10 +356,10 @@ export function distinctTitles(items: MetaItem[], seen: Set<string>): MetaItem[]
 }
 
 /** Fetch one catalog page's meta items (empty array on failure so one bad add-on never breaks Home). */
-export async function fetchCatalog(ref: CatalogRef, skip = 0): Promise<MetaItem[]> {
+export async function fetchCatalog(ref: CatalogRef, skip = 0, current = () => true): Promise<MetaItem[]> {
   const url = catalogUrl(ref, skip > 0 ? { skip } : undefined);
   try {
-    const data = await fetchJson<CatalogResponse>(url);
+    const data = await resourceJson<CatalogResponse>(url, current);
     return validMetas(data.metas);
   } catch {
     return [];
@@ -417,12 +488,12 @@ export function searchableRefs(addons: Addon[], types: string[]): CatalogRef[] {
 
 /** Fetch one searchable catalog's page of results for `query`, with an optional `skip` for paging.
  *  Validated + empty on failure, so one bad add-on never breaks the merged results grid. */
-export async function fetchSearchPage(ref: CatalogRef, query: string, skip = 0): Promise<MetaItem[]> {
+export async function fetchSearchPage(ref: CatalogRef, query: string, skip = 0, current = () => true): Promise<MetaItem[]> {
   const extra: Record<string, string | number> = { search: query };
   if (skip > 0) extra.skip = skip;
   try {
-    const data = await fetchJson<CatalogResponse>(catalogUrl(ref, extra));
-    return validMetas(data.metas);
+    const data = await resourceJson<CatalogResponse>(catalogUrl(ref, extra), current);
+    return catalogCards(data.metas);
   } catch {
     return [];
   }
@@ -547,6 +618,8 @@ export interface StreamGroup {
   addonName: string;
   transportUrl: string;
   streams: Stream[];
+  /** A short, safe explanation for an empty group. Raw provider data never goes in this field. */
+  issue?: string;
 }
 
 // Only validate fields consumed by the client. Keep non-URL routes and unknown extension data intact.
@@ -559,25 +632,34 @@ function isStreamRow(row: Stream): boolean {
     hints?.filename, hints?.bingeGroup].every(value => value == null || typeof value === "string");
 }
 
-/** Fetch streams for `id` from every add-on that serves `stream` for `type`, in parallel, grouped.
- *  Each group resolves independently so the Detail page can show progress and partial results. */
-export async function fetchStreams(addons: Addon[], type: string, id: string): Promise<StreamGroup[]> {
-  const candidates = addons.filter((a) => supportsResource(a, "stream", type, id));
+/** Keep the success-only projection for standalone callers. A mounted listing also receives
+ *  empty and failed installations, in the original order, for explicit single-provider retry. */
+export async function fetchStreams(addons: Addon[], type: string, id: string,
+  listing?: { current: () => boolean }): Promise<StreamGroup[]> {
+  const current = listing?.current ?? (() => true);
+  const seen = new Set<string>();
+  const candidates = addons.filter(a => {
+    if (seen.has(a.transportUrl) || !supportsResource(a, "stream", type, id)) return false;
+    seen.add(a.transportUrl);
+    return true;
+  });
   const groups = await Promise.all(
     candidates.map(async (addon): Promise<StreamGroup | null> => {
-      const base = addonBaseDir(addon.transportUrl);
-      const url = `${base}/stream/${encodeURIComponent(type)}/${encodeId(id)}.json`;
+      const { transportUrl, manifest: { name: addonName } } = addon;
+      const active = () => current() && addon.transportUrl === transportUrl && supportsResource(addon, "stream", type, id);
       try {
-        const data = await fetchJson<StreamResponse>(url);
-        if (!Array.isArray(data?.streams)) return null;
+        const url = `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(id)}.json`;
+        const data = await resourceJson<StreamResponse>(url, active);
+        if (!Array.isArray(data?.streams)) throw new ProviderError("Invalid response");
         const streams = data.streams.filter(isStreamRow);
-        if (!streams.length) return null;
-        return { addonName: addon.manifest.name, transportUrl: addon.transportUrl, streams };
-      } catch {
-        return null;
+        if (!streams.length) throw new ProviderError(data.streams.length ? "Invalid sources" : "No sources");
+        return { addonName, transportUrl, streams };
+      } catch (error) {
+        return listing && active() ? { addonName, transportUrl, streams: [], issue: providerIssue(error) } : null;
       }
     }),
   );
+  if (!current()) return [];
   return groups.filter((g): g is StreamGroup => g !== null);
 }
 

@@ -173,7 +173,7 @@ export async function loadMoreDiscover(action?: HTMLElement): Promise<void> {
   } else if (initial) {
     grid.textContent = pages.failed ? "Could not load this catalog." : "No titles in this catalog yet.";
   }
-  if (wrap) updatePageAction(wrap, pages.done ? "" : moreButton(pages.failed), grid, fresh.length);
+  if (wrap) updatePageAction(wrap, pages.done ? "" : moreButton(pages.issue), grid, fresh.length, action);
 }
 
 /** Keep the ordinary poster link and the optional preview as sibling controls. */
@@ -204,8 +204,8 @@ function appendCards(grid: HTMLElement, items: MetaItem[], state: CatState): voi
   }
 }
 
-function moreButton(failed: boolean): string {
-  return `<button class="chip discover-more" data-action="discover-more">${failed ? "Retry" : "Load more"}</button>`;
+function moreButton(issue: string): string {
+  return `<button class="chip discover-more" data-action="discover-more">${issue ? escapeHtml(issue) + " · Retry" : "Load more"}</button>`;
 }
 
 function titleCase(value: string): string {

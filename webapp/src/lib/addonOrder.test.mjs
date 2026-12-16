@@ -1055,3 +1055,373 @@ test("Detail never publishes genre results held across a profile switch", async 
     assert.equal(find("#rail-more"), null);
   } finally { await finish("bravo"); }
 });
+
+test("an all-invalid catalogue page is retryable at the same offset, empty and repeated pages finish", async t => {
+  const { catalogPages } = await import("./addon.ts");
+  const cursor = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
+  const card = id => ({ id, type: "movie", name: id });
+  const pages = [[card("one"), null], [null, { id: "two" }, card(" "), { ...card("two"), type: 4 }],
+    [card("two"), card("one")], [card("one")], []];
+  const calls = [];
+  const fetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = fetch; });
+  globalThis.fetch = async url => {
+    calls.push(new URL(url).pathname.split("/").pop());
+    return Response.json({ metas: pages.shift() });
+  };
+  const read = async () => (await cursor.read(() => true)).map(row => row.id);
+  assert.deepEqual(await read(), ["one"]);
+  assert.deepEqual(await read(), []);
+  assert.equal(cursor.failed, true);
+  assert.equal(cursor.done, false);
+  assert.match(cursor.issue, /invalid/i);
+  assert.deepEqual(await read(), ["two"]);
+  assert.equal(cursor.failed, false);
+  assert.deepEqual(await read(), []);
+  assert.equal(cursor.done, true);
+  assert.deepEqual(calls, ["Alpha.json", "skip=2.json", "skip=2.json", "skip=4.json"]);
+  const empty = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
+  assert.deepEqual(await empty.read(() => true), []);
+  assert.equal(empty.done, true);
+  assert.equal(empty.failed, false);
+});
+
+test("bounded provider reads reject declared and streamed overflow, partial success, bad JSON and timed out bodies", async t => {
+  const { catalogPages } = await import("./addon.ts");
+  const limit = 8 * 1024 * 1024;
+  const fetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = fetch; });
+  const json = JSON.stringify({ metas: [{ id: "one", type: "movie", name: "One" }] });
+  let cancels = 0;
+  const large = declared => new Response(new ReadableStream({
+    start(stream) {
+      stream.enqueue(new TextEncoder().encode(json));
+      if (!declared) stream.enqueue(new Uint8Array(limit).fill(32));
+    },
+    cancel() { cancels++; },
+  }), { headers: { "content-length": String(declared ? limit + 1 : json.length) } });
+  for (const [make, reason] of [
+    [() => Response.json(JSON.parse(json), { headers: { "content-length": String(limit + 1) } }), /too large/i],
+    [() => large(true), /too large/i], [() => large(false), /too large/i],
+    [() => new Response(json, { status: 206 }), /partial|incomplete/i],
+    [() => new Response("{"), /invalid/i],
+    [() => new Response("", { status: 429 }), /429/],
+    [() => { throw new DOMException("private URL", "AbortError"); }, /timed out/i],
+  ]) {
+    const cursor = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
+    globalThis.fetch = async () => make();
+    assert.deepEqual(await cursor.read(() => true), []);
+    assert.match(cursor.issue, reason);
+    assert.equal(cursor.done, false);
+    assert.doesNotMatch(cursor.issue, /invalid\/|secret|private URL/);
+  }
+  assert.equal(cancels, 2);
+  globalThis.fetch = async () => new Response(json.padEnd(limit));
+  const cursor = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
+  assert.equal((await cursor.read(() => true)).length, 1);
+});
+
+test("catalogue and stream readers share four slots and a retired queued owner starts no request", async t => {
+  const { catalogPages, fetchStreams } = await import("./addon.ts");
+  const fetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = fetch; });
+  const gate = Promise.withResolvers();
+  let started = 0, current = true;
+  globalThis.fetch = async () => {
+    started++;
+    await gate.promise;
+    return Response.json({ streams: [direct("one")], metas: [] });
+  };
+  const inFlight = fetchStreams([...base, make("Delta")], "movie", "tt123");
+  const queued = catalogPages({ addon: A, def: A.manifest.catalogs[0] }).read(() => current);
+  const atStart = started;
+  current = false;
+  gate.resolve();
+  assert.equal((await inFlight).length, 4);
+  assert.equal(await queued, null);
+  assert.equal(atStart, 4);
+  assert.equal(started, 4);
+});
+
+const retrySource = index => find(`[data-action="retry-provider"][data-provider="${index}"]`);
+
+test("Detail distinguishes a failed provider from no results and retries only that installation", async () => {
+  globalThis.episodePlays = [];
+  streamReply = id => id === "alpha" ? new Response("", { status: 503 }) :
+    Response.json({ streams: id === "bravo" ? [] : [direct(id)] });
+  await film();
+  assert.match(retrySource(0)?.textContent ?? "", /Alpha.*503.*Retry/i);
+  assert.match(retrySource(1)?.textContent ?? "", /Bravo.*No sources.*Retry/i);
+  assert.equal(retrySource(2), null);
+  assert.doesNotMatch(retrySource(0).outerHTML ?? "", /secret-|https?:/);
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  const prior = find('[data-action="play-stream"]');
+  assert.equal(prior.dataset.base, C.transportUrl);
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  wait("alpha");
+  const stale = retrySource(0);
+  const check = handleDetailClick(stale);
+  await handleDetailClick(stale);
+  prior.focus();
+  await finish("alpha");
+  await check;
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie", "alpha"]);
+  assert.equal(document.activeElement.dataset.base, C.transportUrl);
+  assert.ok(host.contains(document.activeElement));
+  assert.equal(host.querySelectorAll(".stream").length, 2);
+  assert.equal(retrySource(0), null);
+  assert.ok(retrySource(1));
+  await handleDetailClick(stale);
+  assert.equal(streamHosts().length, 4);
+});
+
+test("a retry cannot outlive its profile or dispatch for a removed installation", async () => {
+  globalThis.episodePlays = [];
+  streamReply = id => Response.json({ streams: id === "alpha" ? [null] : [direct(id)] });
+  await film();
+  assert.match(retrySource(0)?.textContent ?? "", /invalid/i);
+  const old = retrySource(0);
+  allow([B, C]);
+  await handleDetailClick(old);
+  assert.equal(streamHosts().length, 3);
+  closeDetail();
+  allow(base);
+  await film();
+  wait("alpha");
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  const check = handleDetailClick(retrySource(0));
+  saved.set(selected, "two");
+  await finish("alpha");
+  await check;
+  assert.equal(streamHosts().length, 7);
+  assert.equal(find(`[data-base="${A.transportUrl}"]`), null);
+  assert.equal(retrySource(0), null);
+});
+
+test("an individual retry survives a later manual backup wave without re-reading the recovered primary", async () => {
+  globalThis.episodePlays = [];
+  useBackups(1);
+  streamReply = id => id === "alpha" ? new Response("", { status: 502 }) : Response.json({ streams: [direct(id)] });
+  await film();
+  assert.ok(retrySource(0));
+  assert.ok(allBackups());
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  await handleDetailClick(retrySource(0));
+  await handleDetailClick(allBackups());
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.deepEqual(streamHosts(), ["alpha", "charlie", "alpha", "bravo"]);
+  assert.equal(host.querySelectorAll(".stream").length, 3);
+  assert.equal(retrySource(0), null);
+});
+
+test("Search retries one unavailable catalogue and keeps the focus on the other selection", async t => {
+  renderSearchShell(host, "sample");
+  const fetch = globalThis.fetch;
+  const calls = [];
+  t.after(() => { globalThis.fetch = fetch; });
+  globalThis.fetch = async url => {
+    const id = new URL(url).hostname.split(".")[0];
+    calls.push(id);
+    return id === "alpha" || calls.length > 3 ? Response.json({ metas: [{ id, type: "movie", name: id }] }) :
+      new Response("", { status: 503 });
+  };
+  await loadSearch(base, "sample", false);
+  const buttons = () => host.querySelectorAll('[data-action="search-retry"]');
+  assert.equal(buttons().length, 2);
+  assert.match(buttons()[0].textContent, /Bravo.*503/i);
+  const [first, second] = buttons();
+  second.focus();
+  await loadMoreSearch(true, first);
+  assert.deepEqual(calls, ["alpha", "bravo", "charlie", "bravo"]);
+  assert.equal(find("#search-grid").querySelectorAll("a").length, 2);
+  assert.equal(document.activeElement, buttons()[0]);
+  assert.match(buttons()[0].textContent, /Charlie/i);
+});
+
+test("a queued Live catalogue cannot start under a replacement profile", async () => {
+  const { renderLive, loadLive } = await import("../views/live.ts");
+  const list = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"].map(name => make(name, "tv"));
+  allow(list);
+  renderLive(host, list);
+  wait("alpha", "bravo", "charlie", "delta");
+  const done = loadLive(list);
+  assert.equal(requests.length, 4);
+  saved.set(selected, "two");
+  await finish("alpha", "bravo", "charlie", "delta");
+  await done;
+  assert.equal(requests.length, 4);
+  assert.equal(find('[data-action="live-open"]'), null);
+});
+
+test("a pending backup wave keeps focus on the same failed provider when ordinals move", async () => {
+  globalThis.episodePlays = [];
+  useBackups(1);
+  streamReply = id => id === "alpha" ? Response.json({ streams: [direct(id)] }) : new Response("", { status: 503 });
+  await film();
+  const retry = () => host.querySelectorAll('[data-action="retry-provider"]').find(button => /Charlie/.test(button.textContent));
+  wait("bravo");
+  const check = handleDetailClick(allBackups());
+  retry().focus();
+  await finish("bravo");
+  await check;
+  assert.ok(host.contains(document.activeElement));
+  assert.match(document.activeElement.textContent, /Charlie/);
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  await handleDetailClick(document.activeElement);
+  assert.deepEqual(streamHosts(), ["alpha", "charlie", "bravo", "charlie"]);
+  assert.equal(retry(), undefined);
+  assert.ok(retrySource(1));
+});
+
+test("a listing redraw retains retry ownership, and a closed episode rejects its late result", async () => {
+  globalThis.episodePlays = [];
+  streamReply = id => id === "alpha" ? new Response("", { status: 503 }) : Response.json({ streams: [direct(id, 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  wait("alpha");
+  const check = handleDetailClick(retrySource(0));
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.match(retrySource(0).textContent, /Checking Alpha/);
+  await handleDetailClick(retrySource(0));
+  assert.equal(streamHosts().length, 4);
+  await handleDetailClick(find('[data-action="close-episode"]'));
+  await finish("alpha");
+  await check;
+  assert.equal(retrySource(0), null);
+  assert.equal(find('[data-action="play-stream"]'), null);
+});
+
+test("per-installation retry is limited to its original grant and keeps raw error details out of the DOM", async () => {
+  globalThis.episodePlays = [];
+  const duplicate = { ...B, manifest: { ...B.manifest, name: "Alpha" } };
+  streamReply = id => {
+    if (id === "charlie") return Response.json({ streams: [direct(id)] });
+    throw new Error("private transport " + A.transportUrl);
+  };
+  await openDetail(host, [A, A, duplicate, C], "movie", "tt123", null);
+  await tick();
+  const failures = find("[data-provider-issues]");
+  assert.ok(failures);
+  assert.equal(failures.querySelectorAll("button").length, 2);
+  assert.doesNotMatch(failures.innerHTML, /secret-|private transport|https?:/i);
+  const [first, second] = failures.querySelectorAll("button");
+  assert.notEqual(first.textContent, second.textContent);
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  await handleDetailClick(second);
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie", "bravo"]);
+});
+
+test("an expired queue slot does not dispatch or consume a second budget", async t => {
+  const { catalogPages, fetchStreams } = await import("./addon.ts");
+  const fetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = fetch; });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  globalThis.fetch = async (_, { signal }) => {
+    calls++;
+    return new Response(new ReadableStream({ start(controller) {
+      signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+    } }));
+  };
+  const active = fetchStreams([...base, make("Delta")], "movie", "tt123", { current: () => true });
+  const cursor = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
+  const queued = cursor.read(() => true);
+  await tick();
+  t.mock.timers.tick(12000);
+  assert.equal((await active).filter(group => /timed out/.test(group.issue)).length, 4);
+  assert.deepEqual(await queued, []);
+  assert.match(cursor.issue, /timed out/i);
+  assert.equal(calls, 4);
+  globalThis.fetch = fetch;
+  assert.equal((await cursor.read(() => true)).length, 2);
+  assert.equal(cursor.failed, false);
+});
+
+test("Home and Discover recover malformed pages without hiding the rail or advancing the skip", async t => {
+  const fetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = fetch; });
+  const calls = [];
+  globalThis.fetch = async url => {
+    calls.push(new URL(url).pathname.split("/").pop());
+    return Response.json({ metas: calls.length % 2 ? [{ id: "one", type: "movie", name: [] }] :
+      [{ id: "one", type: "movie", name: "First" }] });
+  };
+  allow([A]);
+  renderBoardShell(host, [A]);
+  await loadBoard([A]);
+  const rail = find("#rail-body-0");
+  assert.match(rail.textContent, /Invalid.*Retry/);
+  const retry = rail.querySelector("button");
+  retry.focus();
+  retry.click();
+  await tick();
+  assert.ok(rail.querySelector("a.poster"));
+  renderDiscoverShell(host, [A], "movie");
+  await loadDiscover([A], "movie");
+  const action = find('[data-action="discover-more"]');
+  assert.match(action.textContent, /Invalid.*Retry/);
+  await loadMoreDiscover(action);
+  assert.ok(find("#discover-grid").querySelector("a.poster"));
+  assert.deepEqual(calls, Array(4).fill("Alpha.json"));
+});
+
+test("hiding suggestions retires a queued typeahead request, and malformed siblings never hide valid titles", async t => {
+  const { hideSuggestions } = await import("../views/search.ts");
+  const { fetchStreams } = await import("./addon.ts");
+  renderSearchShell(host, "");
+  wait("alpha", "bravo", "charlie", "delta");
+  const first = fetchStreams([...base, make("Delta")], "movie", "tt123");
+  const stale = updateSearchSuggestions(base, "sample");
+  hideSuggestions();
+  await finish("alpha", "bravo", "charlie", "delta");
+  await first;
+  await stale;
+  assert.equal(requests.length, 4);
+  const fetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = fetch; });
+  globalThis.fetch = async () => Response.json({ metas: [
+    { id: "same", type: "movie", name: {} }, { id: "same", type: "movie", name: "Chosen" },
+  ] });
+  await updateSearchSuggestions(base, "new");
+  assert.match(find("#search-suggest").textContent, /Chosen/);
+});
+
+test("separate retries can settle out of order without losing either result or changing the original order", async () => {
+  globalThis.episodePlays = [];
+  streamReply = id => id === "alpha" ? Response.json({ streams: [direct(id)] }) : new Response("", { status: 503 });
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  wait("bravo", "charlie");
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  const first = handleDetailClick(retrySource(1)), second = handleDetailClick(retrySource(2));
+  await finish("charlie");
+  await second;
+  assert.match(retrySource(1).textContent, /Checking/);
+  await finish("bravo");
+  await first;
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie", "bravo", "charlie"]);
+  assert.deepEqual(host.querySelectorAll('[data-action="filter"]').slice(1).map(n => n.dataset.base), base.map(a => a.transportUrl));
+  assert.equal(find("[data-provider-issues]"), null);
+});
+
+test("a retry behind a trailer leaves the trailer open and shows recovered rows on return", async () => {
+  globalThis.episodePlays = [];
+  customMeta = { id: "tt123", type: "movie", name: "Movie", trailerStreams: [{ ytId: "abcde123456" }] };
+  streamReply = id => id === "alpha" ? new Response("", { status: 503 }) : Response.json({ streams: [direct(id)] });
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  wait("alpha");
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  const check = handleDetailClick(retrySource(0));
+  await handleDetailClick(find('[data-action="play-trailer"]'));
+  const frame = find(".trailer-overlay");
+  assert.ok(frame);
+  await finish("alpha");
+  await check;
+  assert.equal(find(".trailer-overlay"), frame);
+  await handleDetailClick(find('[data-action="close-trailer"]'));
+  assert.equal(find(".trailer-overlay"), null);
+  assert.equal(retrySource(0), null);
+  assert.equal(host.querySelectorAll(".stream").length, 3);
+  assert.equal(streamHosts().length, 4);
+});

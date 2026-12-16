@@ -54,8 +54,9 @@ function searchOrder(addons: Addon[]) {
 }
 
 /** Keep healthy cursors independent of an unavailable catalog and its pending offset. */
-async function fetchPage(p: SearchPaging, retry: boolean): Promise<MetaItem[]> {
-  const active = p.refs.filter(page => !page.done && page.failed === retry);
+async function fetchPage(p: SearchPaging, retry: boolean, action?: HTMLElement): Promise<MetaItem[]> {
+  const active = p.refs.filter((page, index) => !page.done && page.failed === retry &&
+    (!retry || !action || action.dataset.provider === String(index)));
   const results = await Promise.all(active.map(page => page.read(p.current)));
   if (!p.current()) return [];
   return distinctTitles(results.flatMap(items => items ?? []), p.seen);
@@ -63,10 +64,10 @@ async function fetchPage(p: SearchPaging, retry: boolean): Promise<MetaItem[]> {
 
 function moreButton(p: SearchPaging): string {
   const more = p.refs.some(page => !page.done && !page.failed);
-  const retry = p.refs.some(page => page.failed);
   return [
     more ? '<button class="chip search-more" data-action="search-more">Load more</button>' : "",
-    retry ? '<button class="chip search-more" data-action="search-retry">Retry</button>' : "",
+    ...p.refs.map((page, index) => page.failed ?
+      `<button class="chip search-more" data-action="search-retry" data-provider="${index}">${escapeHtml(page.label)} · ${escapeHtml(page.issue)} · Retry</button>` : ""),
   ].filter(Boolean).join(" ");
 }
 
@@ -140,7 +141,7 @@ export async function loadMoreSearch(retry = false, action?: HTMLElement): Promi
   if (action && !document.getElementById("search-more-wrap")?.contains(action)) return;
   if (!p || p.loading || p.token !== searchReqToken || document.getElementById("search-grid") !== p.grid || !p.current()) return;
   p.loading = true;
-  const fresh = await fetchPage(p, retry);
+  const fresh = await fetchPage(p, retry, action);
   p.loading = false;
   if (p !== paging || p.token !== searchReqToken || !p.current()) return; // a new query superseded this page
   if (document.getElementById("search-grid") !== p.grid) return;
@@ -163,8 +164,9 @@ let suggestToken = 0;
 
 /** Top title suggestions for `query` from the first one or two searchable catalogs (fast; suggestions do
  *  not need every source). De-duped by id, capped at `limit`. [] on any failure. */
-async function fetchSuggestions(addons: Addon[], query: string, limit = 6): Promise<MetaItem[] | null> {
-  const { refs, current } = searchOrder(addons);
+async function fetchSuggestions(addons: Addon[], query: string, mounted: () => boolean, limit = 6): Promise<MetaItem[] | null> {
+  const { refs, current: owner } = searchOrder(addons);
+  const current = () => mounted() && owner();
   if (!refs.length) return [];
   const seen = new Set<string>();
   const out: MetaItem[] = [];
@@ -172,7 +174,7 @@ async function fetchSuggestions(addons: Addon[], query: string, limit = 6): Prom
     if (!current()) return null;
     let metas: MetaItem[] = [];
     try {
-      metas = await fetchSearchPage(ref, query, 0);
+      metas = await fetchSearchPage(ref, query, 0, current);
     } catch {
       metas = [];
     }
@@ -213,6 +215,7 @@ function paintSuggest(html: string): void {
 
 /** Hide + clear the suggestions panel (on submit, escape, blur, or navigation). */
 export function hideSuggestions(): void {
+  suggestToken++;
   paintSuggest("");
 }
 
@@ -229,7 +232,8 @@ export async function updateSearchSuggestions(addons: Addon[], query: string): P
   paintSuggest(recentHtml); // instant: recents first
   if (!q) return;
   const panel = document.getElementById("search-suggest");
-  const titles = await fetchSuggestions(addons, q);
+  if (!panel) return;
+  const titles = await fetchSuggestions(addons, q, () => token === suggestToken && document.getElementById("search-suggest") === panel);
   if (!titles || token !== suggestToken || document.getElementById("search-suggest") !== panel) return; // a newer keystroke superseded this lookup
   paintSuggest(recentHtml + titles.map(titleRow).join(""));
 }
