@@ -320,10 +320,11 @@ final class MDBListMyListsModel: ObservableObject {
             loadingRows.remove(id)
             guard let failure else { continue }
             let limited = failure == .dailyLimit || failure == .rateLimited
-            guard limited || isShown(id) else { continue }
+            let refused = failure == .invalidKey || failure == .forbidden
+            guard limited || refused || isShown(id) else { continue }
             rowFailure = failure
             quota = Self.spent(quota, failure)
-            if failure == .invalidKey || failure == .forbidden {
+            if refused {
                 revoke(failure)
                 break
             }

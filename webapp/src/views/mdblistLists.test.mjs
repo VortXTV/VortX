@@ -413,3 +413,27 @@ test("a hidden row still accounts for the last allowed request", async () => {
   assert.equal(requests.length, 2);
   assert.ok(section.innerHTML.includes(fixture.copy.dailyLimit));
 });
+
+for (const refusal of [fixture.errors[0], fixture.errors[3]]) {
+  test("a hidden row's " + refusal.expected + " still clears other private rows", async () => {
+    let release;
+    const scope = "opt-out-revoked-" + refusal.expected;
+    const local = scope + ":" + fixture.shownListsKey;
+    store.set(local, "[102]");
+    const { view } = await setup({ scope, answer: async (url) => {
+      const { pathname } = new URL(url);
+      if (pathname === "/lists/user") return myListsResponse();
+      if (pathname === "/lists/101/items") return new Promise(resolve => { release = () => resolve(listReply(refusal)); });
+      return listReply(fixture.items.pages[1]);
+    } });
+    const section = renderLibrary(view, libraryHost());
+    await flush();
+    assert.match(section.innerHTML, /tt7654321/);
+    section.querySelector("[data-mdblist-list]").click();
+    section.querySelector("[data-mdblist-list]").click();
+    release();
+    await flush();
+    assert.doesNotMatch(section.innerHTML, /Weekend films|tt7654321|data-mdblist-list=/);
+    assert.equal(store.get(local), "[]");
+  });
+}

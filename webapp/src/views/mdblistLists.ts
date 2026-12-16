@@ -166,7 +166,7 @@ async function readRow(snapshot: Snapshot, storageKey: string, id: number, key: 
     snapshot.quota = result.value.quota ?? snapshot.quota;
   }
   const failure = !result.ok ? result.failure : snapshot.quota?.remaining === 0 ? "dailyLimit" : result.value.partialFailure;
-  if (!failure || (!selected() && failure !== "dailyLimit" && failure !== "rateLimited")) return false;
+  if (!failure || (!selected() && !STOPS_ALL.has(failure))) return false;
   snapshot.rowFailure = failure;
   if (refused) {
     snapshot.lists = [];

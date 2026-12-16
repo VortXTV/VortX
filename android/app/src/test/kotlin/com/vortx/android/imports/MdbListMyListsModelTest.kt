@@ -244,8 +244,8 @@ class MdbListMyListsModelTest {
         }
     }
 
-    @Test fun `an in-flight response still accounts for exhausted quota after hiding the row`() = runTest {
-        for (error in listOf(null, 1, 7)) {
+    @Test fun `an in-flight response retains account limits and revocation after hiding the row`() = runTest {
+        for (error in listOf(null, 1, 7, 0, 3)) {
             val release = CompletableDeferred<Unit>()
             val harness = Harness(this, shown = listOf(101, 102)) { url ->
                 if (url.contains("/101/items")) {
@@ -262,8 +262,14 @@ class MdbListMyListsModelTest {
             advanceUntilIdle()
             assertEquals(2, harness.requests.size)
             assertTrue(harness.rows.isEmpty())
-            assertEquals(if (error == 7) MdbListFailure.RATE_LIMITED else MdbListFailure.DAILY_LIMIT,
-                harness.model.state.value.rowFailure)
+            val expected = when (error) {
+                7 -> MdbListFailure.RATE_LIMITED
+                0 -> MdbListFailure.INVALID_KEY
+                3 -> MdbListFailure.FORBIDDEN
+                else -> MdbListFailure.DAILY_LIMIT
+            }
+            assertEquals(expected, harness.model.state.value.rowFailure)
+            if (error == 0 || error == 3) assertTrue(harness.model.state.value.shownIds.isEmpty())
         }
     }
 

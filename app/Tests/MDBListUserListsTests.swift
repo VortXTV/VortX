@@ -316,7 +316,8 @@ private enum MDBListUserListsTests {
             expect(ImportedCatalogs.shared.published.count == 1 && model.loadingRows.isEmpty, "other rows still finish")
         }
         for (reply, limit) in [(lastAllowed, MDBListFailure.dailyLimit), (response(errors[1]), .dailyLimit),
-                               (response(errors[7]), .rateLimited)] {
+                               (response(errors[7]), .rateLimited), (response(errors[0]), .invalidKey),
+                               (response(errors[3]), .forbidden)] {
             defaults.set("[101,102]", forKey: MDBListUserLists.shownListsKey)
             let transport = FixtureTransport([response(my), reply, pages[1]])
             let model = MDBListMyListsModel(transport: transport, defaults: defaults)
@@ -325,7 +326,10 @@ private enum MDBListUserListsTests {
             }
             model.refreshNow()
             for _ in 0..<1000 where model.rowFailure == nil && transport.requests.count < 3 { await Task.yield() }
-            expect(transport.requests.count == 2 && model.rowFailure == limit, "a hidden row still accounts for the quota")
+            expect(transport.requests.count == 2 && model.rowFailure == limit, "a hidden row retains account limits and revocation")
+            if limit == .invalidKey || limit == .forbidden {
+                expect(model.lists.isEmpty && model.shownIDs.isEmpty, "a late refusal clears the other list too")
+            }
         }
         let stale = Array(901...910)
         defaults.set(MDBListUserLists.encodeShownLists(stale), forKey: MDBListUserLists.shownListsKey)

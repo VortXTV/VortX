@@ -327,9 +327,10 @@ internal class MdbListMyListsModel(
             _state.update { it.copy(loadingRows = it.loadingRows - id) }
             if (failure == null) continue
             val limited = failure == MdbListFailure.DAILY_LIMIT || failure == MdbListFailure.RATE_LIMITED
-            if (!limited && id !in _state.value.shownIds) continue
+            val refused = failure == MdbListFailure.INVALID_KEY || failure == MdbListFailure.FORBIDDEN
+            if (!limited && !refused && id !in _state.value.shownIds) continue
             _state.update { it.copy(rowFailure = failure, quota = spent(it.quota, failure)) }
-            if (failure == MdbListFailure.INVALID_KEY || failure == MdbListFailure.FORBIDDEN) {
+            if (refused) {
                 revoke(failure)
                 break
             }
