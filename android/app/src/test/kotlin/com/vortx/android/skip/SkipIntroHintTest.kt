@@ -51,7 +51,7 @@ class SkipIntroHintTest {
 
     @Test fun userTapMustRecheckTheFreshCacheEvenIfTheSameEditorIsStillOpen() = runBlocking {
         val file = directory.newFile()
-        val key = "skipdb:v2:tt1234567:0:2:3600"
+        val key = "skipdb:v3:tt1234567:0:2:3600:3600999"
         val store = SkipTimestampStore(file)
         val opening = StoredSpan("intro", 1000, 12450, 0.9)
         val entry = SkipTimestampStore.Entry(System.currentTimeMillis(), listOf(opening), 15400)

@@ -285,14 +285,14 @@ enum SkipDBCompatibleTests {
             #"{"kind":"unknown","startMs":0,"confidence":0.5}"#
         ] + ["null", "true", #""0.2""#, "-1", "1.2"].map { #"{"kind":"intro","startMs":0,"confidence":\#($0)}"# }
         let stamp = Date().timeIntervalSinceReferenceDate
-        let publicKey = "skipdb:v2:tt1234567:1:2:3600"
-        let mirrorKey = "customskip:v2:mirror:tt1234567:1:2:3600"
+        let publicKey = "skipdb:v3:tt1234567:1:2:3600:3600000"
+        let mirrorKey = "customskip:v3:mirror:tt1234567:1:2:3600:3600000"
         for (i, corrupt) in bad.enumerated() {
             let body = #"""
             {
               "\#(publicKey)":{"fetchedAt":\#(stamp),"spans":[\#(corrupt)]},
               "\#(mirrorKey)":{"fetchedAt":\#(stamp),"spans":[\#(corrupt),\#(good)],"introEstimateMs":2147483648},
-              "skipdb:v2:miss":{"fetchedAt":\#(stamp),"spans":[]},
+              "skipdb:v3:miss":{"fetchedAt":\#(stamp),"spans":[]},
               "vortx:legacy":{"fetchedAt":\#(stamp),"spans":[{"kind":"intro","startMs":0}]}
             }
             """#
@@ -303,7 +303,7 @@ enum SkipDBCompatibleTests {
             expect(retained?.spans.count == 1 && retained?.spans.first?.confidence == 0.42,
                    "damaged cache preserves valid sibling \(i)")
             expect(retained?.introEstimateMs == nil, "damaged cache discards unrepresentable hint \(i)")
-            expect(await fresh.entry(for: "skipdb:v2:miss")?.spans.isEmpty == true, "cached miss survives \(i)")
+            expect(await fresh.entry(for: "skipdb:v3:miss")?.spans.isEmpty == true, "cached miss survives \(i)")
             expect(await fresh.entry(for: "vortx:legacy")?.spans.count == 1, "legacy row survives \(i)")
         }
     }
@@ -334,6 +334,9 @@ enum SkipDBCompatibleTests {
                                                  durationSeconds: 3600, sourceGeneration: 1, loadToken: 1)!
             expect(await SkipTimestampService.cachedIntroEnd(for: restart) == 11_000,
                    "the editor reopens with this episode’s recorded end after restart")
+            expect(await read("", 3600.001, requests: 0).map(\.end) == [27], "distinct second cut after restart")
+            expect(await read("", 5500.001, requests: 0).map(\.end) == [11, 11], "worker first cut after restart")
+            expect(await read("", 5500.002, requests: 0).map(\.end) == [27, 27], "worker second cut after restart")
             try await damagedCache()
             print("Apple direct SkipDB restart \(checks - failures)/\(checks) passed")
             if failures > 0 { exit(1) }
@@ -342,6 +345,7 @@ enum SkipDBCompatibleTests {
         let old = SkipTimestampStore.Entry(fetchedAt: Date(), spans: [], introEstimateMs: 9000)
         await SkipTimestampStore.shared.store(old, for: "skipdb:tt1234567:1:2:3600")
         await SkipTimestampStore.shared.store(old, for: "customskip:mirror.example:tt1234567:1:2:3600")
+        await SkipTimestampStore.shared.store(old, for: "skipdb:v2:tt1234567:1:2:3600")
         let direct = await read(mixed, 3600)
         expect(direct == expected, "public mixed cold, bypass legacy cache")
         let chapter = SegmentCandidate(kind: .recap, start: 13, end: 24, source: .chapter, confidence: 0.8)
@@ -349,9 +353,9 @@ enum SkipDBCompatibleTests {
         expect(resolved.map(\.start) == [1, 13, 3000], "weak crowd evidence yields to chapter")
         expect(await read("", 3600, requests: 0) == expected, "public mixed warm")
         let owner = SkipLookupRequestOwner(metaId: "tt1234567", season: 1, episode: 2,
-                                           durationSeconds: 3600.8, sourceGeneration: 1, loadToken: 1)!
-        let key = "skipdb:v2:tt1234567:1:2:3600"
-        expect(owner.skipDBHintCacheKey == key, "player hint uses same whole-second identity")
+                                           durationSeconds: 3600, sourceGeneration: 1, loadToken: 1)!
+        let key = "skipdb:v3:tt1234567:1:2:3600:3600000"
+        expect(owner.skipDBHintCacheKey == key, "player hint uses the exact local runtime")
         expect(await SkipTimestampStore.shared.introEstimate(for: owner.skipDBHintCacheKey) == 10000,
                "player hint from current cache")
         let coldDisk = SkipTimestampStore()
@@ -394,15 +398,26 @@ enum SkipDBCompatibleTests {
                                                spans: [], introEstimateMs: 12000)
         await SkipTimestampStore.shared.store(expired, for: "expired")
         expect(await SkipTimestampStore.shared.introEstimate(for: "expired") == nil, "expired hint in hot store")
-        let warm = await read("", 3600.8, requests: 0)
-        expect(warm.last?.end == 3600.8 && warm.last?.confidence == 0, "same wire second uses current open end")
+        let cut = SkipLookupRequestOwner(metaId: "tt1234567", season: 1, episode: 2,
+                                         durationSeconds: 3600.001, sourceGeneration: 1, loadToken: 1)!
+        expect(await SkipTimestampService.cachedIntroEnd(for: cut) == nil, "one millisecond cannot inherit a recorded end")
+        let alternate = #"{"segments":{"intro":{"start_ms":1000,"end_ms":27000}}}"#
+        expect(await read(alternate, 3600.001).map(\.end) == [27], "a second cut reads its own markers")
+        expect(await SkipTimestampService.cachedIntroEnd(for: cut) == 27000, "the second cut has a separate editor hint")
+        expect(await read("", 3600, requests: 0) == expected, "the first cut stays warm")
+        let warm = await read(mixed, 3600.8)
+        expect(warm.last?.end == 3600.8 && warm.last?.confidence == 0, "each cut uses its own open end")
+        expect(await read(legacy, 5500.001, proxy: legacy).map(\.end) == [11, 11], "worker first cut")
+        expect(await read(alternate, 5500.002, proxy: alternate).map(\.end) == [27, 27], "worker second cut")
+        expect(await read("", 5500.001, requests: 0).map(\.end) == [11, 11], "worker first cut warm")
         expect(await read(legacy, 3601.2) == [expected[0]], "adjacent second has its own entry")
         let mirror = "https://mirror.example"
         expect(await read(mixed, 3600, custom: mirror) == expected, "custom mixed cold")
+        expect(await read(alternate, 3600.001, custom: mirror).map(\.end) == [27], "custom mirror second cut")
         expect(await read("", 3600, custom: "HTTPS://MIRROR.EXAMPLE:443/", requests: 0) == expected,
                "normalized equivalent mirror")
         let digest = "7cc0415210b60de6525a77b98f125543e08b38e6513a1bcd0ba866b275cb4f3d"
-        let customKey = "customskip:v2:\(digest):tt1234567:1:2:3600"
+        let customKey = "customskip:v3:\(digest):tt1234567:1:2:3600:3600000"
         expect(await SkipTimestampStore().entry(for: customKey)?.spans.count == 3, "opaque endpoint key on disk")
         expect(await read(legacy, 3600, custom: mirror + "/one") == [expected[0]], "mirror path")
         expect(await read(mixed, 3600, custom: mirror + "/two") == expected, "mirror path switch")
@@ -442,7 +457,7 @@ enum SkipDBCompatibleTests {
         }
         let wideHint = #"{"segments":{"intro":{"start_ms":1000,"end_ms":11000}},"intro_length_estimate_ms":9223372036854775807}"#
         expect(await read(wideHint, 4990) == [expected[0]], "invalid estimate preserves good span")
-        expect(await SkipTimestampStore.shared.introEstimate(for: "skipdb:v2:tt1234567:1:2:4990") == nil,
+        expect(await SkipTimestampStore.shared.introEstimate(for: "skipdb:v3:tt1234567:1:2:4990:4990000") == nil,
                "unsafe estimate never reaches editor")
         let badNeighbor = #"{"segments":{"intro":42,"preview":{"start_ms":false},"recap":{"start_ms":12000,"end_ms":22000,"confidence":0.42}},"intro_length_estimate_ms":[]}"#
         expect(await read(badNeighbor, 4600) == [expected[1]], "bad timings and estimate preserve sibling")
@@ -464,8 +479,8 @@ enum SkipDBCompatibleTests {
         expect(await read(otherCut, 0.5, season: nil, episode: nil).isEmpty, "duration supplied zero")
         expect(await read(legacy, 0.5, season: 0, episode: 0) == [expected[0]], "special vs movie")
         let movie = SkipTimestampStore()
-        for suffix in ["none:none:none", "none:none:0", "0:0:0"] {
-            expect(await movie.entry(for: "skipdb:v2:tt1234567:\(suffix)") != nil, "distinct key \(suffix)")
+        for suffix in ["none:none:none:none", "none:none:0:500", "0:0:0:500"] {
+            expect(await movie.entry(for: "skipdb:v3:tt1234567:\(suffix)") != nil, "distinct key \(suffix)")
         }
         for duration in [Double.nan, .infinity, -.infinity, .greatestFiniteMagnitude, Double(Int32.max) + 1] {
             expect(SkipDBLookup(imdbId: "tt1234567", season: nil, episode: nil, durationSeconds: duration) == nil,
@@ -486,11 +501,11 @@ enum SkipDBCompatibleTests {
         expect(tooLong.count == 1 && tooLong.first?.confidence == 0.95, "direct limit leaves valid proxy alone")
         let proxy = await read(otherCut, 4900, proxy: otherCut)
         expect(proxy.count == 1 && proxy.first?.confidence == 0.95, "proxy retains independent contract")
-        expect(await SkipTimestampStore().entry(for: "vortx:tt1234567:1:2:4900")?.spans.count == 1,
-               "proxy key and disk row unchanged")
+        expect(await SkipTimestampStore().entry(for: "vortx:v2:tt1234567:1:2:4900000")?.spans.count == 1,
+               "proxy disk row is bound to its own cut")
         // A delayed GET from before an edit cannot repopulate that cut or its editing hint.
-        let edited = "skipdb:v2:tt1234567:1:2:5512"
-        let sibling = "skipdb:v2:tt1234567:1:3:5512"
+        let edited = "skipdb:v3:tt1234567:1:2:5512:5512000"
+        let sibling = "skipdb:v3:tt1234567:1:3:5512:5512000"
         await SkipTimestampStore.shared.store(old, for: sibling)
         await URLSession.shared.editDuringRead(edited)
         expect(await read(mixed, 5512).isEmpty, "late response after edit is ignored")
@@ -499,9 +514,9 @@ enum SkipDBCompatibleTests {
         await URLSession.shared.editDuringRead(sibling)
         expect(await read(mixed, 5513).count == 3, "neighbor edit cannot cancel current read")
         let future = SkipTimestampStore.Entry(fetchedAt: Date().addingTimeInterval(86_400), spans: [], introEstimateMs: 11000)
-        await SkipTimestampStore.shared.store(future, for: "skipdb:v2:future")
-        expect(await SkipTimestampStore.shared.introEstimate(for: "skipdb:v2:future") == nil, "future hint rejected in memory")
-        expect(await SkipTimestampStore().introEstimate(for: "skipdb:v2:future") == nil, "future hint rejected on disk")
+        await SkipTimestampStore.shared.store(future, for: "skipdb:v3:future")
+        expect(await SkipTimestampStore.shared.introEstimate(for: "skipdb:v3:future") == nil, "future hint rejected in memory")
+        expect(await SkipTimestampStore().introEstimate(for: "skipdb:v3:future") == nil, "future hint rejected on disk")
         mountedOwners()
         await catalogueRequests()
         await mountedAnime()

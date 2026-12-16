@@ -142,7 +142,7 @@ actor SkipTimestampStore {
         let alias = SkipDBLookup(imdbId: episode.imdbId, season: 0, episode: 1, durationSeconds: 19.9996,
                                  customBase: duplicate.customBase)!.cacheKey
         let aliasKeys = await SkipTimestampStore.shared.drained()
-        precondition(aliasKeys == ["skipdb:v2:tt1234567:0:1:19", alias])
+        precondition(aliasKeys == ["skipdb:v3:tt1234567:0:1:19:20000", alias])
         let testCases: [(Int, String, Client.Outcome)] = [
             (201, #"{"status":"pending"}"#, .pending), (200, #"{"status":"approved"}"#, .approved),
             (409, #"{"status":"already_approved"}"#, .duplicate), (409, #"{"error":"hidden","conflicting_segment_id":17}"#, .conflict),

@@ -37,7 +37,7 @@ class SkipTimestampStoreTest {
 
     @Test fun compatibleSpansRetainEvidenceAcrossReopenAndLegacyRowsKeepTheirShape() = runBlocking {
         val file = directory.newFile()
-        val direct = "skipdb:v2:tt1234567:1:2:3600"
+        val direct = "skipdb:v3:tt1234567:1:2:3600:3600000"
         val legacy = "vortx:tt1234567:1:2:3600"
         val now = System.currentTimeMillis()
         file.writeText("""{
@@ -63,8 +63,8 @@ class SkipTimestampStoreTest {
 
     @Test fun malformedDirectCacheEvidenceCannotBecomeHighConfidenceOrANegativeEntry() = runBlocking {
         val file = directory.newFile()
-        val direct = "skipdb:v2:tt1234567:1:2:3600"
-        val custom = "customskip:v2:mirrorhash:tt1234567:1:2:3600"
+        val direct = "skipdb:v3:tt1234567:1:2:3600:3600000"
+        val custom = "customskip:v3:mirrorhash:tt1234567:1:2:3600:3600000"
         val missing = "skipdb:v2:tt1234567:1:3:3600"
         val now = System.currentTimeMillis()
         val bad = """{"kind":"intro","startMs":0,"endMs":19000,"confidence":"0.2"},

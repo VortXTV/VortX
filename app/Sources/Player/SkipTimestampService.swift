@@ -109,11 +109,11 @@ enum SkipTimestampService {
         return (await vortx) + crowd + (await custom)
     }
 
-    /// Cache key for the VortX worker, bucketed by runtime like the other providers so a different
-    /// rip of the same title re-derives clamped segments instead of reusing one file's duration.
+    /// The worker accepts a title key only. Never share a local hit or miss between different runtimes.
     static func vortxCacheKey(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double) -> String {
-        let durationBucket = Int(durationSeconds / 10) * 10
-        return "vortx:\(imdbId):\(season ?? 0):\(episode ?? 0):\(durationBucket)"
+        let cut = SkipDBLookup.cutMilliseconds(durationSeconds).map(String.init) ?? "none"
+        let coordinates = season.flatMap { s in episode.map { "\(s):\($0)" } } ?? "none:none"
+        return "vortx:v2:\(imdbId):\(coordinates):\(cut)"
     }
 
     /// Layer 2 (primary): our self-hosted, keyless skip.vortx.tv worker. It aggregates SkipDB plus a
@@ -461,14 +461,15 @@ actor SkipTimestampStore {
         }
     }
 
-    /// Isolate damaged cache rows. A v2 hit must still carry the evidence we accepted on the wire.
+    /// Isolate damaged cache rows. A direct cache hit must still carry the evidence we accepted on the wire.
     private struct DiskRow: Decodable {
         private enum Key: String, CodingKey { case fetchedAt, spans, introEstimateMs, kind, startMs, endMs, confidence }
         let entry: Entry?
 
         init(from decoder: Decoder) {
             let key = decoder.codingPath.last?.stringValue ?? ""
-            guard key.hasPrefix("skipdb:v2:") || key.hasPrefix("customskip:v2:") else {
+            guard key.hasPrefix("skipdb:v3:") || key.hasPrefix("customskip:v3:") ||
+                  key.hasPrefix("skipdb:v2:") || key.hasPrefix("customskip:v2:") else {
                 entry = try? Entry(from: decoder)
                 return
             }

@@ -85,7 +85,8 @@ class SkipTimestampStore(private val file: File) {
                 val map = HashMap<String, Entry>()
                 for (key in root.keys()) {
                     val obj = root.optJSONObject(key) ?: continue
-                    val compatible = key.startsWith("skipdb:v2:") || key.startsWith("customskip:v2:")
+                    val compatible = key.startsWith("skipdb:v3:") || key.startsWith("customskip:v3:") ||
+                        key.startsWith("skipdb:v2:") || key.startsWith("customskip:v2:")
                     obj.toEntry(compatible)?.let { map[key] = it }
                 }
                 map
@@ -153,7 +154,7 @@ class SkipTimestampStore(private val file: File) {
         if (spansArr != null) {
             for (i in 0 until spansArr.length()) {
                 val s = spansArr.optJSONObject(i) ?: continue
-                // Direct v2 always writes the effective confidence, even for legacy wire spans.
+                // The direct path always writes the effective confidence, even for legacy wire spans.
                 // A damaged row must not default back to high confidence or become a known miss.
                 if (compatible) {
                     val kind = SkipSegment.Kind.fromRaw(s.opt("kind") as? String ?: continue) ?: continue

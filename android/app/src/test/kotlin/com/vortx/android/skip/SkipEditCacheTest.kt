@@ -26,17 +26,18 @@ class SkipEditCacheTest {
     private val edit = Submission(true, "tt1234567", 0, 3, "intro", 1_000, 22_000, 3_604_987, videoId = "tt1234567:0:3")
     private val providers = SkipDBClient.Destinations("fixture", "https://MIRROR.example:443", null)
     private val digest = "7cc0415210b60de6525a77b98f125543e08b38e6513a1bcd0ba866b275cb4f3d"
-    private val worker = "vortx:tt1234567:0:3:3600"
-    private val community = "skipdb:v2:tt1234567:0:3:3604"
-    private val custom = "customskip:v2:$digest:tt1234567:0:3:3604"
+    private val worker = "vortx:v2:tt1234567:0:3:3604987"
+    private val community = "skipdb:v3:tt1234567:0:3:3604:3604987"
+    private val custom = "customskip:v3:$digest:tt1234567:0:3:3604:3604987"
     private val old = SkipTimestampStore.Entry(System.currentTimeMillis(),
         listOf(StoredSpan("intro", 500, 16000, 0.9)), 15500)
 
     @Test fun retireOnlyAcceptedDestinationsForTheEditedCutEvenAfterRestart() = runBlocking {
         val edited = listOf(worker, community, custom)
-        val unrelated = listOf("vortx:tt1234567:0:4:3600", "skipdb:v2:tt1234567:0:3:3605",
-            "skipdb:v2:tt1234567:1:3:3604", "skipdb:v2:tt1234567:none:none:3604",
-            "customskip:v2:elsewhere:tt1234567:0:3:3604")
+        val unrelated = listOf("vortx:v2:tt1234567:0:3:3604988", "skipdb:v3:tt1234567:0:3:3604:3604988",
+            "customskip:v3:$digest:tt1234567:0:3:3604:3604988", "vortx:v2:tt1234567:0:4:3604987", "skipdb:v3:tt1234567:0:3:3605:3605000",
+            "skipdb:v3:tt1234567:1:3:3604:3604987", "skipdb:v3:tt1234567:none:none:3604:3604987",
+            "customskip:v3:elsewhere:tt1234567:0:3:3604:3604987")
         for (mask in 0..<8) {
             val file = directory.newFile()
             val cache = SkipTimestampStore(file)

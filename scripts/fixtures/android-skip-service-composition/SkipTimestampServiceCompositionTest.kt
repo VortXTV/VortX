@@ -122,9 +122,9 @@ class SkipTimestampServiceCompositionTest {
             SkipConfig.provider = "skipdb"
             CustomSkipProvider.base = "https://mirror.example"
             val keys = mapOf(
-                vortx to "vortx:tt1234567:1:2:3600",
-                community to "skipdb:v2:tt1234567:1:2:3601",
-                custom to "customskip:v2:$mirrorHash:tt1234567:1:2:3601",
+                vortx to "vortx:v2:tt1234567:1:2:3601700",
+                community to "skipdb:v3:tt1234567:1:2:3601:3601700",
+                custom to "customskip:v3:$mirrorHash:tt1234567:1:2:3601:3601700",
             )
             val body = """{"segments":{"intro":{"start_ms":0,"end_ms":12000}},"intro_length_estimate_ms":12000}"""
             for (address in keys.keys) SkipHttp.reply(address, status, body)
@@ -152,7 +152,7 @@ class SkipTimestampServiceCompositionTest {
         suspend fun hint(season: Int? = 0, episode: Int? = 2, duration: Long = 3600073L) =
             SkipTimestampService.cachedIntroEnd("tt1234567", season, episode, duration)
         assertEquals(27000, hint())
-        assertEquals(listOf("skipdb:v2:tt1234567:0:2:3600"), cache.reads)
+        assertEquals(listOf("skipdb:v3:tt1234567:0:2:3600:3600073"), cache.reads)
         SkipConfig.provider = "theintrodb"
         assertEquals(null, hint())
         SkipConfig.provider = "unknown"
@@ -160,13 +160,13 @@ class SkipTimestampServiceCompositionTest {
         assertEquals(1, cache.reads.size)
         SkipConfig.provider = "both"
         assertEquals(27000, hint())
-        for (duration in listOf(0L, -1L, 3601000L, Int.MAX_VALUE + 1L)) assertEquals(null, hint(duration = duration))
+        for (duration in listOf(0L, -1L, 3600074L, 3601000L, Int.MAX_VALUE + 1L)) assertEquals(null, hint(duration = duration))
         for (pair in listOf(null to 2, 0 to null, 1 to 2, 0 to 3, null to null)) {
             assertEquals(null, hint(pair.first, pair.second))
         }
-        cache.invalidate("skipdb:v2:tt1234567:0:2:3600")
+        cache.invalidate("skipdb:v3:tt1234567:0:2:3600:3600073")
         assertEquals(null, hint())
-        assertTrue(cache.reads.all { it.startsWith("skipdb:v2:") })
+        assertTrue(cache.reads.all { it.startsWith("skipdb:v3:") })
         assertEquals(requests, SkipHttp.requests)
     }
 
@@ -198,7 +198,7 @@ class SkipTimestampServiceCompositionTest {
 
     @Test fun aMovieHintIsNeverUsedAsAnEpisodeOrAfterProviderRetirement() = runBlocking {
         SkipConfig.provider = "both"
-        val movie = "skipdb:v2:tt1234567:none:none:90"
+        val movie = "skipdb:v3:tt1234567:none:none:90:90100"
         cache.seed(movie, SkipTimestampStore.Entry(System.currentTimeMillis(), emptyList(), 12345))
         suspend fun hint(season: Int? = null, episode: Int? = null) =
             SkipTimestampService.cachedIntroEnd("tt1234567", season, episode, 90100)
@@ -245,7 +245,7 @@ class SkipTimestampServiceCompositionTest {
         repeat(2) { assertEquals(expected, SkipTimestampService.candidates("tt1234567", 1, 2, 3600.0)) }
         assertEquals(1, count(community))
         assertEquals(1, count(custom))
-        assertEquals(null, cache.snapshot().getValue("skipdb:v2:tt1234567:1:2:3600").introEstimateMs)
+        assertEquals(null, cache.snapshot().getValue("skipdb:v3:tt1234567:1:2:3600:3600000").introEstimateMs)
     }
 
     @Test fun `malformed evidence is isolated and cannot create a negative cache entry`() = runBlocking {
@@ -299,7 +299,23 @@ class SkipTimestampServiceCompositionTest {
         }
     }
 
-    @Test fun `cache uses request seconds and distinguishes omitted duration or coordinates from zero`() = runBlocking {
+    @Test fun cutChangesWithinOneWireSecondAreIsolatedOnEveryCachedProvider() = runBlocking {
+        SkipConfig.provider = "skipdb"
+        CustomSkipProvider.base = "https://mirror.example"
+        for ((ms, end) in listOf(3600073 to 17000, 3600074 to 27000, 3600073 to 17000)) {
+            for (provider in listOf(vortx, community, custom)) {
+                SkipHttp.reply(provider, 200, """{"segments":{"intro":{"start_ms":1000,"end_ms":$end}}}""")
+            }
+            val result = SkipTimestampService.candidates("tt1234567", 1, 2, ms / 1000.0)
+            assertEquals(List(3) { end / 1000.0 }, result.map { it.end })
+            assertEquals(end, SkipTimestampService.cachedIntroEnd("tt1234567", 1, 2, ms.toLong()))
+        }
+        for (provider in listOf(vortx, community, custom)) assertEquals(2, count(provider))
+        assertTrue(SkipHttp.requests.filter { it.url.startsWith(vortx) }.all { it.url == vortx + "key=imdb:tt1234567:1:2" })
+        assertTrue(SkipHttp.requests.filterNot { it.url.startsWith(vortx) }.all { it.url.endsWith("&duration=3600") })
+    }
+
+    @Test fun `cache isolates milliseconds while the wire keeps whole seconds and distinct omitted fields`() = runBlocking {
         SkipConfig.provider = "skipdb"
         SkipHttp.reply(community, 200, """{"segments":{}}""")
         val stale = "skipdb:tt1234567:0:0:3600"
@@ -309,10 +325,11 @@ class SkipTimestampServiceCompositionTest {
             assertTrue(SkipTimestampService.candidates("tt1234567", null, null, duration).isEmpty())
         }
         SkipTimestampService.candidates("tt1234567", 0, 0, 3600.0)
-        val root = "skipdb:v2:tt1234567:"
-        assertEquals(listOf("none:none:3600","none:none:3601","none:none:none","none:none:0","none:none:2147483647","0:0:3600")
+        val root = "skipdb:v3:tt1234567:"
+        assertEquals(listOf("none:none:3600:3600100", "none:none:3600:3600900", "none:none:3601:3601000",
+            "none:none:none:none", "none:none:0:500", "none:none:2147483647:2147483647750", "0:0:3600:3600000")
             .map { root + it }, cache.writes.map { it.first })
-        assertEquals(listOf("&duration=3600", "&duration=3601", "", "&duration=0", "&duration=2147483647",
+        assertEquals(listOf("&duration=3600", "&duration=3600", "&duration=3601", "", "&duration=0", "&duration=2147483647",
             "&season=0&episode=0&duration=3600").map { community + "imdb_id=tt1234567" + it },
             SkipHttp.requests.filter { it.url.startsWith(community) }.map { it.url })
     }
@@ -333,8 +350,8 @@ class SkipTimestampServiceCompositionTest {
         }
         val keys = cache.writes.map { it.first }
         assertEquals(3, keys.distinct().size)
-        assertEquals("customskip:v2:$mirrorHash:tt1234567:1:2:3600", keys.first())
-        assertTrue(keys.all { it.matches(Regex("customskip:v2:[0-9a-f]{64}:tt1234567:1:2:3600")) })
+        assertEquals("customskip:v3:$mirrorHash:tt1234567:1:2:3600:3600000", keys.first())
+        assertTrue(keys.all { it.matches(Regex("customskip:v3:[0-9a-f]{64}:tt1234567:1:2:3600:3600000")) })
         assertFalse(android.util.Log.messages.any { line ->
             listOf("mirror.example", "private-path", "fixture-auth", "tt1234567", "start_ms").any(line::contains)
         })
@@ -364,10 +381,10 @@ class SkipTimestampServiceCompositionTest {
             candidate(SkipSegment.Kind.INTRO, 30.0, 50.0), candidate(SkipSegment.Kind.CREDITS, 3400.0, 3500.0),
             candidate(SkipSegment.Kind.PREVIEW, 3500.0, 3550.0), candidate(SkipSegment.Kind.RECAP, 0.0, 8.0, 0.92))
         assertEquals(expected, SkipTimestampService.candidates("tt1234567", 1, 2, 3600.0))
-        val expectedKeys = setOf("vortx:tt1234567:1:2:3600", "introdb:v4:imdb_id=tt1234567:tv:1:2:3600000",
-                                 "skipdb:v2:tt1234567:1:2:3600", "customskip:v2:$mirrorHash:tt1234567:1:2:3600")
+        val expectedKeys = setOf("vortx:v2:tt1234567:1:2:3600000", "introdb:v4:imdb_id=tt1234567:tv:1:2:3600000",
+                                 "skipdb:v3:tt1234567:1:2:3600:3600000", "customskip:v3:$mirrorHash:tt1234567:1:2:3600:3600000")
         assertEquals(expectedKeys, cache.snapshot().keys)
-        assertEquals(12345, cache.snapshot().getValue("skipdb:v2:tt1234567:1:2:3600").introEstimateMs)
+        assertEquals(12345, cache.snapshot().getValue("skipdb:v3:tt1234567:1:2:3600:3600000").introEstimateMs)
         assertEquals(mapOf("Authorization" to "Bearer synthetic-community-key"),
                      SkipHttp.requests.single { it.url.startsWith(community) }.headers)
         assertEquals(mapOf("Authorization" to "Bearer synthetic-custom-key"),

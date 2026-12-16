@@ -10,6 +10,7 @@ import java.io.File
 import java.math.BigDecimal
 import java.net.URL
 import java.security.MessageDigest
+import kotlin.math.roundToLong
 
 /// Layer 2: crowd-sourced skip timestamps merging our own keyless skip.vortx.tv worker (primary, VortX
 /// edge-signed) with TheIntroDB (theintrodb.org), SkipDB (skipdb.tv), the user's optional custom mirror,
@@ -90,11 +91,16 @@ object SkipTimestampService {
         vortx.await() + crowd.await() + custom.await() + aniskip.await()
     }
 
-    /// Cache key for the VortX worker, bucketed by runtime like the other providers. Mirrors Apple
-    /// `SkipTimestampService.vortxCacheKey`.
+    // Preserve the original millisecond clock after round-tripping through seconds.
+    private fun cutKey(durationSeconds: Double): String {
+        val ms = durationSeconds * 1000
+        return if (ms.isFinite() && ms >= 1 && ms < Long.MAX_VALUE.toDouble()) ms.roundToLong().toString() else "none"
+    }
+
+    /// The worker accepts a title key only. Keep local hits and misses separate for every cut.
     fun vortxCacheKey(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double): String {
-        val durationBucket = (durationSeconds / 10).toInt() * 10
-        return "vortx:$imdbId:${season ?: 0}:${episode ?: 0}:$durationBucket"
+        val coordinates = if (season != null && episode != null) "$season:$episode" else "none:none"
+        return "vortx:v2:$imdbId:$coordinates:${cutKey(durationSeconds)}"
     }
 
     fun supports(metaId: String): Boolean = TheIntroDBV4.supports(metaId) || AniSkipService.supports(metaId)
@@ -105,7 +111,8 @@ object SkipTimestampService {
     /// `imdb:tt#:S:E` for an episode or `imdb:tt#` for a film. Fail-soft: any non-200, timeout, or parse
     /// error yields []. Mirrors Apple `vortxSkip`.
     private suspend fun vortxSkip(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double): List<SegmentCandidate> {
-        if (!IMDB_REGEX.matches(imdbId)) return emptyList()
+        if (!IMDB_REGEX.matches(imdbId) || !durationSeconds.isFinite() ||
+            kotlin.math.abs(durationSeconds * 1000) >= Long.MAX_VALUE.toDouble()) return emptyList()
         val key = vortxCacheKey(imdbId, season, episode, durationSeconds)
         store?.entry(key)?.let { cached ->
             Log.i(TAG, "VortX cache hit: ${cached.spans.size} spans")
@@ -167,9 +174,9 @@ object SkipTimestampService {
         }
     }
 
-    private const val COMMUNITY_CACHE = "skipdb:v2"
+    private const val COMMUNITY_CACHE = "skipdb:v3"
 
-    // The cache must represent exactly the fields sent over the wire, including omitted coordinates.
+    // Keep the wire identity and original runtime, even when two cuts send the same whole second.
     private data class DirectLookup(val key: String, val query: String)
 
     private fun directLookup(
@@ -183,7 +190,7 @@ object SkipTimestampService {
             if (season != null && episode != null) append("&season=$season&episode=$episode")
             if (seconds != null) append("&duration=$seconds")
         }
-        return DirectLookup("$cachePrefix:$imdbId:$coordinates:${seconds ?: "none"}", query)
+        return DirectLookup("$cachePrefix:$imdbId:$coordinates:${seconds ?: "none"}:${cutKey(durationSeconds)}", query)
     }
 
     /** Editor hints only reuse the public result for this cut. A miss never starts a request. */
@@ -238,7 +245,7 @@ object SkipTimestampService {
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(normalized.toByteArray())
             .joinToString("") { "%02x".format(it) }
-        return "customskip:v2:$digest"
+        return "customskip:v3:$digest"
     }
 
     /// Shared read path for any SkipDB-compatible `<base>/api/segments` endpoint. Keyed by IMDB id only.
