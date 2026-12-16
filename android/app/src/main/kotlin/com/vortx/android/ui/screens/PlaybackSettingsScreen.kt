@@ -56,6 +56,7 @@ import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlaybackBehaviorSettings
 import com.vortx.android.player.PerformanceMode
 import com.vortx.android.player.PlayerTimeChrome
+import com.vortx.android.player.playerTimeWords
 import com.vortx.android.player.PlayerTimeLabel
 import com.vortx.android.player.PlayerTimeLabelSettings
 import com.vortx.android.player.PlayerVolumeSettings
@@ -383,7 +384,7 @@ fun PlaybackSettingsScreen(
                     )
                     PickerRow(
                         label = stringResource(R.string.player_time_setting_hold_speed),
-                        options = PlayerTimeChrome.holdSpeedOptions(),
+                        options = PlayerTimeChrome.holdSpeedOptions(playerTimeWords()),
                         selectedId = holdSpeed.toString(),
                         onSelect = {
                             val speed = PlayerTimeLabel.parseHoldSpeed(it.toDoubleOrNull())

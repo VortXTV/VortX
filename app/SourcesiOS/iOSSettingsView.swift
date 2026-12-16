@@ -1035,7 +1035,7 @@ struct iOSSettingsView: View {
                 get: { PlayerTimeLabelCore.parseHoldSpeed(holdSpeed) },
                 set: { holdSpeed = $0 })) {
                 ForEach(PlayerTimeLabelCore.holdSpeedChoices, id: \.self) { speed in
-                    Text(PlayerTimeLabelCore.holdPill(speed).text).tag(speed)
+                    Text(PlayerTimeLabelCore.holdPill(speed, words: .device).text).tag(speed)
                 }
             }
             Text(PlayerTimeChrome.text("SETTING_HOLD_SPEED_DESCRIPTION"))

@@ -131,6 +131,7 @@ for (const key of ['timeLabelMode', 'showClock']) {
 }
 check(!tvSettings.includes('PlayerTimeLabelCore.Keys.holdSpeed'), 'Apple TV Settings: no hold speed row without a hold');
 const phoneSettings = read('app/SourcesiOS/iOSSettingsView.swift');
+check(phoneSettings.includes('PlayerTimeLabelCore.holdPill(speed, words: .device).text).tag(speed)'), 'iPhone, iPad and Mac Settings use the same hold label as the player');
 for (const key of ['timeLabelMode', 'showClock', 'holdSpeed']) {
   check(phoneSettings.includes(`@AppStorage(PlayerTimeLabelCore.Keys.${key})`), `iPhone, iPad and Mac Settings: ${key} row`);
 }

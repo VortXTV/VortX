@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_gesture_seeking_forward">Seeking forward</string>
+    <string name="player_gesture_seeking_back">Seeking back</string>
+    <string name="player_gesture_brightness">Brightness</string>
+    <string name="player_gesture_volume">Volume</string>
+    <string name="player_gesture_seconds">%1$s%2$ds</string>
+    <string name="player_close_back">Back</string>
+    <string name="player_code_description">QR code for %1$s</string>
+    <string name="player_code_failed">Could not build a code for this link.</string>
+</resources>

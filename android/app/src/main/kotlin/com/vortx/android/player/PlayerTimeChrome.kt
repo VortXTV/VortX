@@ -88,8 +88,8 @@ internal object PlayerTimeChrome {
     }
 
     /** The Settings choices for the hold speed, each named as the pill names it ("2x"). */
-    fun holdSpeedOptions(): List<Pair<String, String>> =
-        PlayerTimeLabel.HOLD_SPEED_CHOICES.map { it.toString() to PlayerTimeLabel.holdPill(it).text }
+    fun holdSpeedOptions(words: PlayerTimeLabel.Words = PlayerTimeLabel.english): List<Pair<String, String>> =
+        PlayerTimeLabel.HOLD_SPEED_CHOICES.map { it.toString() to PlayerTimeLabel.holdPill(it, words).text }
 }
 
 /**

@@ -422,7 +422,8 @@ internal fun BoxScope.PlayerGestureHudOverlay(
             is PlayerGestureHud.Seek -> {
                 Icon(
                     imageVector = if (current.deltaMs >= 0L) Icons.Filled.FastForward else Icons.Filled.FastRewind,
-                    contentDescription = if (current.deltaMs >= 0L) "Seeking forward" else "Seeking back",
+                    contentDescription = stringResource(if (current.deltaMs >= 0L) R.string.player_gesture_seeking_forward
+                        else R.string.player_gesture_seeking_back),
                     tint = Color.White,
                     modifier = Modifier.size(28.dp),
                 )
@@ -448,7 +449,7 @@ internal fun BoxScope.PlayerGestureHudOverlay(
                 icon = { tint ->
                     Icon(
                         imageVector = Icons.Filled.BrightnessMedium,
-                        contentDescription = "Brightness",
+                        contentDescription = stringResource(R.string.player_gesture_brightness),
                         tint = tint,
                         modifier = Modifier.size(28.dp),
                     )
@@ -464,7 +465,7 @@ internal fun BoxScope.PlayerGestureHudOverlay(
                         } else {
                             Icons.AutoMirrored.Filled.VolumeUp
                         },
-                        contentDescription = "Volume",
+                        contentDescription = stringResource(R.string.player_gesture_volume),
                         tint = tint,
                         modifier = Modifier.size(28.dp),
                     )
@@ -847,12 +848,13 @@ internal fun rememberTouchExplorationEnabled(): Boolean {
 }
 
 /// "+35s" / "-1:10" style signed delta for the seek HUD.
+@Composable
 private fun signedSeconds(deltaMs: Long): String {
     val sign = if (deltaMs < 0L) "-" else "+"
     val totalSeconds = abs(deltaMs) / 1000L
     val minutes = totalSeconds / 60
     val seconds = totalSeconds % 60
-    return if (minutes > 0) "%s%d:%02d".format(sign, minutes, seconds) else "$sign${seconds}s"
+    return if (minutes > 0) "%s%d:%02d".format(sign, minutes, seconds) else stringResource(R.string.player_gesture_seconds, sign, seconds)
 }
 
 /// The floor a brightness drag can reach: just above zero so the panel visibly dims without ever

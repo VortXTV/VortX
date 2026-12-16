@@ -527,7 +527,7 @@ internal fun PlayerChrome(
                 ) {
                     Icon(
                         Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
+                        contentDescription = stringResource(R.string.player_close_back),
                         tint = Color.White,
                     )
                 }
@@ -2154,12 +2154,12 @@ private fun StreamLinkQrOverlay(link: String, title: String, onDismiss: () -> Un
                 ) {
                     Image(
                         bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "QR code for $title",
+                        contentDescription = stringResource(R.string.player_code_description, title),
                         modifier = Modifier.size(360.dp),
                     )
                 }
             } else {
-                Text("Could not build a code for this link.", color = Color.White, fontSize = 14.sp)
+                Text(stringResource(R.string.player_code_failed), color = Color.White, fontSize = 14.sp)
             }
             Text(
                 text = link,
