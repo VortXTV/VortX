@@ -1980,10 +1980,10 @@ fun PlayerScreen(
             trackPreferences.subtitleLanguages)
     /** Explicit viewer picks only; automatic selections never reach this. */
     fun rememberSeriesSubtitle(language: String?, kind: com.vortx.android.sources.SeriesSubtitleChoice.Kind?,
-                               forced: Boolean = false) {
+                               forced: Boolean = false, forcedInstallation: String? = null) {
         val series = subtitleSeriesKey ?: return
         if (kind == null) seriesSubtitleMemory.recordOff(series)
-        else seriesSubtitleMemory.recordOn(series, language, kind, forced)
+        else seriesSubtitleMemory.recordOn(series, language, kind, forced, forcedInstallation)
     }
     var addonSubtitles by remember(playbackSessionKey, engine) { mutableStateOf<List<AddonSubtitle>>(emptyList()) }
     // The viewer's own subtitle files (design S6), in app memory only. They outlive an engine or source change of
@@ -2743,7 +2743,14 @@ fun PlayerScreen(
         fun installedDialogue() = SeriesSubtitleContinuity.installedDialogueLanguages(
             subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).external,
             latestState.audioTracks, latestState.subtitleTracks, trackPreferences, matchAudioSub)
-        val languages = external ?: if (useRanking) installedDialogue() else null
+        fun forcedRequest() = subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).forcedInstallation
+        val installation = if (useRanking) forcedRequest() else null
+        val languages = when {
+            installation != null -> emptyList()
+            external != null -> external
+            useRanking -> installedDialogue()
+            else -> null
+        }
         if (languages == null) {
             trackSelectionPhases = trackSelectionPhases.recordAddonAttempt()
             return@LaunchedEffect
@@ -2756,6 +2763,11 @@ fun PlayerScreen(
             if (!stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) }) return@LaunchedEffect
             val before = latestState
             val (fallback, chosen) = withContext(Dispatchers.Default) {
+                if (installation != null) {
+                    val match = AutomaticCaptionChoice.rememberedForced(inventory, installation, subtitleSeriesKey,
+                        trackPreferences.rejectTerms) ?: return@withContext null
+                    return@withContext match to match
+                }
                 val first = AutomaticCaptionChoice.firstLanguageMatch(inventory, languages) ?: return@withContext null
                 first to AutomaticCaptionChoice.choose(inventory, first, languages, trackPreferences.preferSdh,
                     trackPreferences.rejectTerms)
@@ -2766,7 +2778,8 @@ fun PlayerScreen(
                 before.subtitleTracks != latestState.subtitleTracks ||
                 !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty()) ||
                 automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks) != external ||
-                (external == null && installedDialogue() != languages)) {
+                forcedRequest() != installation ||
+                (external == null && installation == null && installedDialogue() != languages)) {
                 return@LaunchedEffect
             }
             if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true)) {
@@ -4293,12 +4306,23 @@ fun PlayerScreen(
             },
             addonSubtitles = addonSubtitles,
             onSelectAddonSubtitle = { sub ->
-                cancelAutomaticPoolSelection()
-                cancelAddonSubtitlePreparation()
-                showControls()
-                trackSelectionPhases = trackSelectionPhases.holdSubtitle()
-                rememberSeriesSubtitle(sub.lang, com.vortx.android.sources.SeriesSubtitleChoice.Kind.ADDON)
-                engine.beginSubtitleSelection()?.let { original -> mountAddonSubtitle(sub, original) }
+                admitCaptionAction {
+                    if (sub !in addonSubtitles) return@admitCaptionAction false
+                    cancelAutomaticPoolSelection()
+                    cancelAddonSubtitlePreparation()
+                    showControls()
+                    trackSelectionPhases = trackSelectionPhases.holdSubtitle()
+                    val request = engine.beginSubtitleSelection() ?: return@admitCaptionAction false
+                    val installation = AutomaticCaptionChoice.forcedInstallation(sub, subtitleSeriesKey)
+                    val admitted = withCurrentSubtitleOwnerState {
+                        rememberSeriesSubtitle(sub.lang, com.vortx.android.sources.SeriesSubtitleChoice.Kind.ADDON,
+                            AutomaticCaptionChoice.isForced(sub), installation)
+                        true
+                    }
+                    if (!admitted) return@admitCaptionAction false
+                    mountAddonSubtitle(sub, request)
+                    true
+                }
             },
             // The viewer's own files (design S6); the add row only when a document picker can answer.
             ownSubtitleFiles = ownSubtitleFiles,

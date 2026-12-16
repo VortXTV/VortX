@@ -3,6 +3,7 @@ package com.vortx.android.player
 import com.vortx.android.engine.VortxJniBindings
 import com.vortx.android.engine.VortxNativeRuntime
 import com.vortx.android.singularity.LanguageIndexClient
+import java.security.MessageDigest
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
@@ -22,6 +23,28 @@ internal object AutomaticCaptionChoice {
         val primary = tag.substringBefore('-')
         val base = LanguageIndexClient.foldLanguage(primary)?.takeIf { it.length == 2 && it != "un" } ?: return null
         return base + tag.removePrefix(primary)
+    }
+
+    fun isForced(offer: AddonSubtitle): Boolean =
+        offer.forced || "forced" in offer.releaseName.orEmpty().lowercase(Locale.ROOT).split(separators)
+
+    /** Bind the original installation and exact language variant to the series. No download address is kept. */
+    fun forcedInstallation(offer: AddonSubtitle, series: String?): String? {
+        if (series.isNullOrBlank() || '\u0000' in series || !isForced(offer)) return null
+        val base = offer.originalInstalledBase?.takeIf { it.isNotBlank() && it.length <= 8192 } ?: return null
+        val tag = language(offer.lang) ?: return null
+        val identity = "series-forced-v1\u0000$series\u0000$tag\u0000$base"
+        return MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+
+    fun rememberedForced(offers: List<AddonSubtitle>, installation: String, series: String?,
+                         rejected: List<String>): AddonSubtitle? {
+        if (offers.size !in 1..128 || rejected.size > 64) return null
+        return offers.singleOrNull { offer ->
+            val title = offer.releaseName.orEmpty()
+            title.length <= 512 && rejected.none { it.isNotEmpty() && title.contains(it, true) } &&
+                forcedInstallation(offer, series) == installation
+        }
     }
 
     /** Use the same language identities at the player boundary as inside the chooser. */

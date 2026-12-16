@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// A tie-break between installed offers after the player has decided it wants full dialogue.
@@ -33,6 +34,30 @@ struct AutomaticCaptionChoice: Sendable {
     private let indices: [Int]
     private let language: String
 
+    private static func code(_ raw: String, canonical: (String) -> String) -> String? {
+        guard raw.utf8.count <= 16 else { return nil }
+        let raw = raw.replacingOccurrences(of: "_", with: "-")
+        guard raw.range(of: #"^[a-zA-Z]{2,3}(?:-[a-zA-Z]{4})?(?:-(?:[a-zA-Z]{2}|[0-9]{3}))?\z"#,
+                        options: .regularExpression) != nil else { return nil }
+        let base = canonical(raw)
+        guard base.count == 2, base != "un", base.allSatisfy({ $0.isASCII && $0.isLetter }) else { return nil }
+        return base + raw.drop(while: { $0 != "-" }).lowercased()
+    }
+
+    static func isForced(_ title: String?, explicit: Bool) -> Bool {
+        explicit || (title ?? "").lowercased().split { !$0.isLetter && !$0.isNumber }.contains("forced")
+    }
+
+    /// A download URL, filename or provider label can change between episodes. Bind only the
+    /// original installation and exact language variant to this series, without storing the address.
+    static func forcedInstallation(series: String?, base: String, language: String,
+                                   canonical: (String) -> String) -> String? {
+        guard let series, !series.isEmpty, !series.contains("\0"), !base.isEmpty, base.utf8.count <= 8_192,
+              let tag = code(language, canonical: canonical) else { return nil }
+        let identity = "series-forced-v1\0\(series)\0\(tag)\0\(base)"
+        return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     init?(preferred: String, labels: [(language: String, title: String?)], rejected: [String],
           canonical: (String) -> String) {
         self.init(languages: [preferred], labels: labels, rejected: rejected, canonical: canonical)
@@ -42,23 +67,14 @@ struct AutomaticCaptionChoice: Sendable {
           explicitlyForced: (Int) -> Bool = { _ in false },
           canonical: (String) -> String) {
         guard (1...128).contains(labels.count), rejected.count <= 64, (1...32).contains(languages.count) else { return nil }
-        func code(_ raw: String) -> String? {
-            guard raw.utf8.count <= 16 else { return nil }
-            let raw = raw.replacingOccurrences(of: "_", with: "-")
-            guard raw.range(of: #"^[a-zA-Z]{2,3}(?:-[a-zA-Z]{4})?(?:-(?:[a-zA-Z]{2}|[0-9]{3}))?\z"#,
-                            options: .regularExpression) != nil else { return nil }
-            let base = canonical(raw)
-            guard base.count == 2, base != "un", base.allSatisfy({ $0.isASCII && $0.isLetter }) else { return nil }
-            return base + raw.drop(while: { $0 != "-" }).lowercased()
-        }
+        func code(_ raw: String) -> String? { Self.code(raw, canonical: canonical) }
         var available = [(index: Int, track: Track)]()
         for (index, label) in labels.enumerated() {
             let title = label.title ?? ""
             guard let candidate = code(label.language), title.utf8.count <= 512,
                   !rejected.contains(where: { !$0.isEmpty && title.localizedCaseInsensitiveContains($0) })
             else { continue }
-            let forced = explicitlyForced(index) ||
-                title.lowercased().split { !$0.isLetter && !$0.isNumber }.contains("forced")
+            let forced = Self.isForced(title, explicit: explicitlyForced(index))
             available.append((index, Track(id: String(format: "%03d", index), lang: candidate, forced: forced)))
         }
         for language in languages.compactMap(code) {

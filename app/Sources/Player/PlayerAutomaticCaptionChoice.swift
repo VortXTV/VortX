@@ -18,6 +18,27 @@ enum PlayerAutomaticCaptionChoice {
         #endif
     }
 
+    static func forcedInstallation(_ sub: AddonSubtitle, series: String?) -> String? {
+        guard AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced) else { return nil }
+        return AutomaticCaptionChoice.forcedInstallation(series: series, base: sub.installedBaseURL.absoluteString,
+                                                        language: sub.lang, canonical: TrackSelector.canonical)
+    }
+
+    static func rememberedForced(in offers: [AddonSubtitle], installation: String, series: String?,
+                                 rejected: [String]) -> AddonSubtitle? {
+        guard (1...128).contains(offers.count), rejected.count <= 64 else { return nil }
+        var match: AddonSubtitle?
+        for offer in offers {
+            let title = offer.releaseName ?? ""
+            guard title.utf8.count <= 512, !rejected.contains(where: {
+                !$0.isEmpty && title.localizedCaseInsensitiveContains($0)
+            }), forcedInstallation(offer, series: series) == installation else { continue }
+            guard match == nil else { return nil }
+            match = offer
+        }
+        return match
+    }
+
     static func begin(offers: [AddonSubtitle], fallback: AddonSubtitle, languages: [String],
                       preferences: TrackPreferences, target: PlaybackMutationTarget, core: CoreBridge,
                       completion: @escaping @MainActor (AddonSubtitle) -> Void) -> Bool {

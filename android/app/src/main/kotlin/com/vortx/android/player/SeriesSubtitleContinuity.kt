@@ -29,7 +29,7 @@ object SeriesSubtitleContinuity {
      * only visibility; engines without that switch select Off instead.
      */
     data class Decision(val track: Int, val visible: Boolean, val external: External, val source: Source,
-                        val reason: Int = R.string.track_reason_series)
+                        val reason: Int = R.string.track_reason_series, val forcedInstallation: String? = null)
 
     fun decide(
         audio: List<PlayerTrack>,
@@ -45,6 +45,11 @@ object SeriesSubtitleContinuity {
         if (memory == null) {
             return Decision(if (policy >= 0) policy else chainCandidate?.id ?: TrackSelector.SUBTITLE_OFF,
                 policy >= 0, External.Policy, Source.POLICY, selection.subtitleReason)
+        }
+        if (memory.enabled && memory.kind == SeriesSubtitleChoice.Kind.ADDON && memory.forced) {
+            // This applies only to existing installed results. Never substitute dialogue or request a pool search.
+            return Decision(TrackSelector.SUBTITLE_OFF, false, External.None, Source.SERIES_MEMORY,
+                forcedInstallation = memory.forcedInstallation.takeIf { memory.language != null })
         }
         val remembered = memory.language?.let { rememberedTrack(subtitles, it, memory.forced, preferences.rejectTerms) }
         if (!memory.enabled) {
@@ -66,7 +71,7 @@ object SeriesSubtitleContinuity {
             return Decision(remembered.id, true, external, Source.SERIES_MEMORY)
         }
         // The remembered language is not embedded in this release: fetch it from an add-on or the community pool.
-        // Forced subtitles are a container property, never offered externally.
+        // An embedded forced pick stays embedded-only.
         return Decision(chainCandidate?.id ?: TrackSelector.SUBTITLE_OFF, false,
             if (memory.forced) External.None else External.Language(language), Source.SERIES_MEMORY)
     }

@@ -24,6 +24,8 @@ struct SubtitleLoadDecision: Equatable {
     let visible: Bool
     let external: ExternalFallback
     let source: Source
+    /// Match an existing installed response only. This never authorizes an external search.
+    var forcedInstallation: String? = nil
 }
 
 /// Per-series subtitle continuity. The viewer's remembered choice wins over the global policy (an explicit Off
@@ -39,6 +41,11 @@ enum SeriesSubtitleContinuity {
             }
             return SubtitleLoadDecision(track: chainCandidate?.id ?? -1, visible: false,
                                         external: .policy, source: .policy)
+        }
+        if memory.enabled && memory.kind == .addon && memory.forced {
+            // Missing or unverified installation evidence must never turn signs into full dialogue.
+            return SubtitleLoadDecision(track: -1, visible: false, external: .none, source: .seriesMemory,
+                                        forcedInstallation: memory.language == nil ? nil : memory.forcedInstallation)
         }
         let remembered = memory.language.flatMap {
             rememberedTrack(subtitles, language: $0, forced: memory.forced, reject: p.rejectTerms)
@@ -69,7 +76,7 @@ enum SeriesSubtitleContinuity {
             return SubtitleLoadDecision(track: remembered.id, visible: true, external: external, source: .seriesMemory)
         }
         // The remembered language is not embedded in this release: fetch it from an add-on or the community pool.
-        // Forced subtitles are a container property, never offered externally.
+        // An embedded forced pick stays embedded-only.
         return SubtitleLoadDecision(track: chainCandidate?.id ?? -1, visible: false,
                                     external: memory.forced ? .none : .language(language), source: .seriesMemory)
     }

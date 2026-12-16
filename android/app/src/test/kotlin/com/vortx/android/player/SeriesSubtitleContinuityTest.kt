@@ -47,6 +47,59 @@ class SeriesSubtitleContinuityTest {
     }
 
     @Test
+    fun forcedFileFollowsTheSeriesAndOriginalInstallationOnly() {
+        val file = AddonSubtitle("episode-1", "https://cdn.invalid/file.srt", "eng", "Fixture", "Signs",
+            "https://fixture.invalid/private-options/manifest.json", forced = true)
+        val next = file.copy(id = "episode-2", url = "https://other.invalid/next.srt", lang = "en",
+            releaseName = "Episode_FORCED.srt", forced = false)
+        val other = next.copy(originalInstalledBase = "https://fixture.invalid/other/manifest.json")
+        val full = next.copy(releaseName = "Unforced")
+        val binding = requireNotNull(AutomaticCaptionChoice.forcedInstallation(file, "series"))
+        assertEquals(64, binding.length)
+        assertNull(AutomaticCaptionChoice.forcedInstallation(full, "series"))
+        assertNull(AutomaticCaptionChoice.forcedInstallation(file.copy(lang = "und"), "series"))
+        assertNull(AutomaticCaptionChoice.forcedInstallation(file.copy(originalInstalledBase = null), "series"))
+        val offers = listOf(full, other, next)
+        fun choose(rows: List<AddonSubtitle>, series: String = "series") =
+            AutomaticCaptionChoice.rememberedForced(rows, binding, series, listOf("commentary"))
+        assertEquals(next, choose(offers))
+        assertNull(choose(offers, "different"))
+        assertNull(choose(listOf(full, other)))
+        assertNull(choose(listOf(next, file)))
+        assertNull(choose(listOf(next.copy(releaseName = "Commentary_FORCED"))))
+        val script = requireNotNull(AutomaticCaptionChoice.forcedInstallation(file.copy(lang = "zh-Hant"), "series"))
+        assertNull(AutomaticCaptionChoice.rememberedForced(listOf(next.copy(lang = "zh-Hans")), script, "series", emptyList()))
+
+        val disk = MemoryPersistence()
+        store(disk).recordOn("series", "eng", SeriesSubtitleChoice.Kind.ADDON, true, binding)
+        val saved = store(disk).choice("series")
+        assertFalse(disk.values.values.single().contains("fixture.invalid"))
+        assertFalse(disk.values.values.single().contains("private-options"))
+        assertNull(store(disk) { "other-profile" }.choice("series"))
+        val tracks = nextSubs + PlayerTrack(4, "Signs", "eng", forced = true)
+        fun decision(value: SeriesSubtitleChoice?) = SeriesSubtitleContinuity.decide(nextAudio, tracks,
+            prefs(TrackPreferences.ForcedPolicy.ALWAYS), value, preferAddonSubtitles = true)
+        val waiting = decision(saved)
+        assertEquals(binding, waiting.forcedInstallation)
+        assertFalse(waiting.visible)
+        assertEquals(TrackSelector.SUBTITLE_OFF, waiting.track)
+        assertEquals(SeriesSubtitleContinuity.External.None, waiting.external)
+        store(disk).recordOff("series")
+        assertNull(decision(store(disk).choice("series")).forcedInstallation)
+        for (tag in listOf(null, "eng")) {
+            store(disk).recordOn("series", tag, SeriesSubtitleChoice.Kind.ADDON, true)
+            val missing = decision(store(disk).choice("series"))
+            assertNull(missing.forcedInstallation)
+            assertFalse(missing.visible)
+            assertEquals(SeriesSubtitleContinuity.External.None, missing.external)
+        }
+        val prior = SeriesSubtitleMemory.decode(
+            """{"show":{"enabled":true,"language":"en","kind":"addon","forced":false,"ts":100}}""").getValue("show")
+        assertTrue(decision(prior).visible)
+        assertEquals(SeriesSubtitleContinuity.External.Language("en"), decision(prior).external)
+    }
+
+    @Test
     fun explicitOffWinsOverAlwaysAndHoldsTheTrackHidden() {
         val memory = store()
         memory.recordOn("fixture-series", "en", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)

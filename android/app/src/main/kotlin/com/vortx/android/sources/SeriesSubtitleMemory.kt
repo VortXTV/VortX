@@ -21,6 +21,8 @@ data class SeriesSubtitleChoice(
     /** Whether the chosen track was a forced (foreign-parts-only) subtitle. */
     val forced: Boolean,
     val timestamp: Double,
+    /** Local fingerprint of the installation and language variant for an explicit forced file. */
+    val forcedInstallation: String? = null,
 ) {
     enum class Kind(val storageValue: String) { EMBEDDED("embedded"), ADDON("addon"), COMMUNITY("community") }
 }
@@ -140,8 +142,13 @@ class SeriesSubtitleMemory internal constructor(
     }
 
     /** The viewer explicitly turned a subtitle on. */
-    fun recordOn(seriesKey: String, language: String?, kind: SeriesSubtitleChoice.Kind, forced: Boolean) =
-        store(seriesKey) { SeriesSubtitleChoice(true, canonicalLanguage(language), kind, forced, referenceSeconds()) }
+    fun recordOn(seriesKey: String, language: String?, kind: SeriesSubtitleChoice.Kind, forced: Boolean,
+                 forcedInstallation: String? = null) = store(seriesKey) {
+        val fingerprint = forcedInstallation?.takeIf {
+            kind == SeriesSubtitleChoice.Kind.ADDON && forced && installationFormat.matches(it)
+        }
+        SeriesSubtitleChoice(true, canonicalLanguage(language), kind, forced, referenceSeconds(), fingerprint)
+    }
 
     /** The viewer explicitly turned subtitles off. The last language is kept so the next episode holds it ready. */
     fun recordOff(seriesKey: String) = store(seriesKey) { previous ->
@@ -190,6 +197,7 @@ class SeriesSubtitleMemory internal constructor(
         private val unknownLanguages = setOf("", "und", "unknown", "mul", "zxx")
 
         private const val OWNER_FIELD = "owner"
+        private val installationFormat = Regex("[0-9a-f]{64}")
         private const val OWNER_TAG_CHARS = 16
 
         fun storageKey(profile: String): String = "stremiox.seriesSubtitleMemory.$profile"
@@ -230,6 +238,7 @@ class SeriesSubtitleMemory internal constructor(
                     choice.language?.let { put("language", it) }
                     choice.kind?.let { put("kind", it.storageValue) }
                     put("forced", choice.forced)
+                    choice.forcedInstallation?.let { put("forcedInstallation", it) }
                     put("ts", choice.timestamp)
                     put(OWNER_FIELD, ownerTag)
                 })
@@ -254,7 +263,9 @@ class SeriesSubtitleMemory internal constructor(
                 val kind = (row.opt("kind") as? String)?.let { value ->
                     SeriesSubtitleChoice.Kind.entries.firstOrNull { it.storageValue == value }
                 }
-                out[seriesKey] = SeriesSubtitleChoice(enabled, language, kind, row.optBoolean("forced", false), timestamp)
+                val fingerprint = (row.opt("forcedInstallation") as? String)?.takeIf(installationFormat::matches)
+                out[seriesKey] = SeriesSubtitleChoice(enabled, language, kind, row.optBoolean("forced", false),
+                    timestamp, fingerprint)
             }
             return out
         }

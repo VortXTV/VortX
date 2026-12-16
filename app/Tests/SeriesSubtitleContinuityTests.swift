@@ -318,6 +318,52 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         check("an add-on memory with add-ons preferred shows embedded now and replaces it with the add-on",
               preferAddon.track == 1 && preferAddon.visible && preferAddon.external == .language("en"))
 
+        // An installed forced file is scoped to the series, installation and exact language variant.
+        let installation = "https://fixture.invalid/private-options/manifest.json"
+        func binding(_ code: String, _ show: String = "bound", _ base: String = installation) -> String? {
+            AutomaticCaptionChoice.forcedInstallation(series: show, base: base, language: code,
+                                                        canonical: TrackSelector.canonical)
+        }
+        let key = binding("eng")
+        check("a forced role can be declared or a whole filename token",
+              AutomaticCaptionChoice.isForced("Signs", explicit: true) &&
+              AutomaticCaptionChoice.isForced("Movie_FORCED.srt", explicit: false) &&
+              !AutomaticCaptionChoice.isForced("Unforced", explicit: false))
+        check("the same installation accepts aliases but another series, installation or variant cannot match",
+              key?.count == 64 && key == binding("en") && key != binding("en", "next") &&
+              key != binding("en", "bound", "https://fixture.invalid/other/manifest.json") &&
+              binding("zh-Hant") != binding("zh-Hans") && binding("und") == nil && binding("") == nil)
+        SeriesSubtitleMemory.recordOn(seriesKey: "bound", language: "eng", kind: .addon, forced: true,
+                                      forcedInstallation: key)
+        SeriesSubtitleMemory.invalidateCache()
+        let savedFile = SeriesSubtitleMemory.choice(for: "bound")
+        let bound = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: signsOnly + nextSubs,
+            preferences: prefs(.always), memory: savedFile, preferAddonSubtitles: true)
+        check("the next episode waits for the chosen installed signs and never requests the pool",
+              savedFile?.forced == true && bound.forcedInstallation == key && !bound.visible &&
+              bound.track == -1 && bound.external == .none)
+        let savedData = UserDefaults.standard.data(forKey: SeriesSubtitleMemory.storageKey(profileA.uuidString))!
+        check("only the local fingerprint is stored and profile transfer contains just role and language",
+              !String(decoding: savedData, as: UTF8.self).contains("private-options") &&
+              SeriesSubtitleShare(local: savedFile, saved: nil)?.localValue == "forced.en")
+        SeriesSubtitleMemory.recordOff(seriesKey: "bound")
+        let clearedFile = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: nextSubs, preferences: prefs(.always),
+                                                    memory: SeriesSubtitleMemory.choice(for: "bound"))
+        check("an explicit Off cancels the installed match",
+              clearedFile.forcedInstallation == nil && !clearedFile.visible && clearedFile.external == .none)
+        for tag in [nil, "eng"] as [String?] {
+            SeriesSubtitleMemory.recordOn(seriesKey: "bound", language: tag, kind: .addon, forced: true)
+            let missing = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: signsOnly + nextSubs,
+                preferences: prefs(.always), memory: SeriesSubtitleMemory.choice(for: "bound"))
+            check("a forced file with missing evidence cannot become embedded or full",
+                  missing.forcedInstallation == nil && !missing.visible && missing.external == .none)
+        }
+        let prior = try JSONDecoder().decode(SeriesSubtitleChoice.self, from: Data(
+            #"{"enabled":true,"language":"en","kind":"addon","forced":false,"ts":100}"#.utf8))
+        check("older installed preferences keep their exact behaviour",
+              SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: nextSubs, preferences: forcedOnly,
+                  memory: prior, preferAddonSubtitles: true) == preferAddon)
+
         // 8. Profiles are isolated and persistence is synchronous in the owner turn.
         let savedA = try JSONDecoder().decode([String: SeriesSubtitleChoice].self,
             from: UserDefaults.standard.data(forKey: SeriesSubtitleMemory.storageKey(profileA.uuidString))!)

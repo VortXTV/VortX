@@ -17,6 +17,8 @@ struct SeriesSubtitleChoice: Codable, Equatable, Sendable {
     var forced: Bool
     /// When it was chosen, so the cap evicts the least recently chosen series.
     var ts: Date
+    /// Local fingerprint of the installation and language variant for an explicit forced file.
+    var forcedInstallation: String? = nil
 }
 
 /// Per-profile, per-series subtitle memory: the next episode follows the viewer's last explicit subtitle choice
@@ -125,10 +127,14 @@ enum SeriesSubtitleMemory {
 
     /// The viewer explicitly turned a subtitle on.
     @MainActor
-    static func recordOn(seriesKey: String, language: String?, kind: SeriesSubtitleChoice.Kind, forced: Bool) {
+    static func recordOn(seriesKey: String, language: String?, kind: SeriesSubtitleChoice.Kind, forced: Bool,
+                         forcedInstallation: String? = nil) {
         store(seriesKey: seriesKey) { _ in
-            SeriesSubtitleChoice(enabled: true, language: canonicalLanguage(language), kind: kind,
-                                 forced: forced, ts: Date())
+            let fingerprint = forcedInstallation.flatMap { value in
+                kind == .addon && forced && value.utf8.count == 64 && value.allSatisfy(\.isHexDigit) ? value : nil
+            }
+            return SeriesSubtitleChoice(enabled: true, language: canonicalLanguage(language), kind: kind,
+                                        forced: forced, ts: Date(), forcedInstallation: fingerprint)
         }
     }
 

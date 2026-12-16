@@ -10333,15 +10333,23 @@ struct TVPlayerView: View {
             policyLanguages: prefs.subtitleLanguages)
         let installedOnly = external == nil
         let episodeAudio = incomingEpisodeChoice?.audioLanguage
-        guard let languages = external ?? SeriesSubtitleContinuity.installedDialogueLanguages(
-            decision.external, audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
-            episodeAudioLanguage: episodeAudio) else {
-            autoAddonSubTried = true
-            return
+        let languages: [String]
+        let pick: AddonSubtitle?
+        if let installation = decision.forcedInstallation {
+            guard PlayerAutomaticCaptionChoice.enabled else { return }
+            languages = []
+            pick = PlayerAutomaticCaptionChoice.rememberedForced(in: addonSubs, installation: installation,
+                series: seriesSubtitleMemoryKey, rejected: prefs.rejectTerms)
+        } else {
+            guard let requested = external ?? SeriesSubtitleContinuity.installedDialogueLanguages(
+                decision.external, audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
+                episodeAudioLanguage: episodeAudio) else {
+                autoAddonSubTried = true
+                return
+            }
+            languages = requested
+            pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: languages, language: \.lang)
         }
-        // Tier 1 - installed subtitle add-ons. Walk the preference chain in priority order (same tolerant
-        // language match the embedded selector uses, so "tur"/"tr-TR" still hit a "tr" preference).
-        let pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: languages, language: \.lang)
         if let sub = pick {
             if PlayerAutomaticCaptionChoice.enabled, !isTrailer, !isCurrentLiveStream, downloadedPlayback == nil,
                let owner = addonSubsOwner,
@@ -10365,6 +10373,7 @@ struct TVPlayerView: View {
                           LegacyWatchOwnership.applicationEpochIsCurrent(owner.applicationEpoch) else { return }
                     selectAddonSubtitle(chosen, automatic: true)
                 }
+                if decision.forcedInstallation != nil { apply(sub); return }
                 if PlayerAutomaticCaptionChoice.begin(offers: inventory, fallback: sub,
                     languages: languages, preferences: prefs, target: owner.target, core: core, completion: apply) { return }
                 if installedOnly { apply(sub) }
@@ -10961,7 +10970,10 @@ struct TVPlayerView: View {
             userPickedSubtitle = true
             pendingSubtitleReapply = nil
             seriesSubtitleHold.clear()
-            SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .addon, forced: false)
+            let series = seriesSubtitleMemoryKey
+            SeriesSubtitleMemory.recordOn(seriesKey: series ?? "", language: sub.lang, kind: .addon,
+                forced: AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced),
+                forcedInstallation: PlayerAutomaticCaptionChoice.forcedInstallation(sub, series: series))
         }
         let video = curMeta?.videoId
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url,
