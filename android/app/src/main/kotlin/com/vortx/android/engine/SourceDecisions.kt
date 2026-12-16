@@ -51,10 +51,10 @@ internal object SourceDecisions {
     }
 
     fun create(current: Boolean, explicit: Boolean, pending: Boolean, owned: Boolean): Boolean {
-        val allowed = permits("ownedResolution", "create", { Support.create }) {
+        if (!current || !explicit || pending || owned) return false
+        return permits("ownedResolution", "create", { Support.create }) {
             JSONObject().put("current", current).put("explicit", explicit).put("pending", pending).put("owned", owned)
         }
-        return current && explicit && !pending && !owned && allowed
     }
 
     fun renew(current: Boolean, transfer: Int?, file: Int?, sameSource: Boolean): Boolean {

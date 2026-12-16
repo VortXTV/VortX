@@ -56,10 +56,10 @@ enum SourceDecisions {
     }
 
     static func create(current: Bool, explicit: Bool, pending: Bool, owned: Bool) -> Bool {
-        let allowed = permits("ownedResolution", "create", Support.create, [
+        guard current, explicit, !pending, !owned else { return false }
+        return permits("ownedResolution", "create", Support.create, [
             "current": current, "explicit": explicit, "pending": pending, "owned": owned
         ])
-        return current && explicit && !pending && !owned && allowed
     }
 
     static func renew(current: Bool, transfer: Int?, file: Int?, sameSource: Bool) -> Bool {
