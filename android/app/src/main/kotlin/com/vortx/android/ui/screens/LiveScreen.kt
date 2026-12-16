@@ -72,7 +72,7 @@ import com.vortx.android.ui.theme.VortXTheme
 /// remove the favourite. When no installed add-on exposes a live catalog the screen
 /// nudges the user to the Add-ons tab rather than showing a blank surface.
 @Composable
-fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier: Modifier = Modifier) {
+fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, modifier: Modifier = Modifier) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     when (val s = state) {
         is UiState.Loading -> LiveLoadingColumn(modifier)
@@ -94,7 +94,7 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier: M
                 // Every way of opening a channel (tile, guide, previous, reminder) files it in the recents.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
                     if (current() && live.recordOpened(openedFor, listing.channel.key, listing.channel.legacyKey) &&
-                        current()) onItem(listing.item)
+                        current()) onItem(listing.item, listing.channel.key)
                 }
                 var showGuide by rememberSaveable { mutableStateOf(false) }
                 CompositionLocalProvider(LocalLiveBoardCurrent provides current) {

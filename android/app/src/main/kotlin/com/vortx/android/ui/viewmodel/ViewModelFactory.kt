@@ -50,6 +50,7 @@ class StremioXViewModelFactory(
         val name: String? = null,
         val preferredEpisode: PreferredEpisode? = null,
         val continueWatchingAdmission: com.vortx.android.home.ContinueWatchingAdmission? = null,
+        val liveStation: com.vortx.android.iptv.LiveStationSelection? = null,
     )
 
     @Suppress("UNCHECKED_CAST")
@@ -119,7 +120,7 @@ class StremioXViewModelFactory(
             val context = requireNotNull(appContext) {
                 "DetailViewModel requires an app Context (debrid keys + source-list assembly)"
             }
-            DetailViewModel(repo, args.type, args.id, context, args.name, args.preferredEpisode, args.continueWatchingAdmission) as T
+            DetailViewModel(repo, args.type, args.id, context, args.name, args.preferredEpisode, args.continueWatchingAdmission, args.liveStation) as T
         }
         else -> throw IllegalArgumentException("Unknown ViewModel: ${modelClass.name}")
     }

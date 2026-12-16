@@ -14,8 +14,33 @@ internal class LiveChannelVisit(
     val generation: Long,
     val item: MetaItem,
     val board: UiState.Success<List<Catalog>>,
+    val station: LiveStationSelection,
     val current: () -> Boolean,
-)
+) {
+    fun forRoute(generation: Long) = LiveChannelVisit(vm, owner, generation, item, board, station, current)
+    fun selectionFor(route: Long, target: MetaItem): LiveStationSelection? =
+        station.takeIf { generation == route && (item.type == MediaType.TV || item.type == MediaType.CHANNEL) &&
+            target.type == item.type && target.id == item.id }
+}
+
+/** A Live tap can narrow the enabled registry. It can never add a provider or outlive its board. */
+class LiveStationSelection internal constructor(
+    private val owner: ContinueWatchingOwner,
+    private val channel: LiveGuideChannel,
+    private val onBoard: () -> Boolean,
+) {
+    internal val exclusive = !channel.legacyAllowed
+    internal fun belongsTo(catalog: Catalog) = LiveGuidePolicy.listingBase(catalog) == channel.addonBase
+    internal fun current(expected: ContinueWatchingOwner, type: MediaType, id: String) =
+        expected == owner && channel.type == type.id && id == channel.id && onBoard()
+
+    internal fun <T> providers(enabled: List<T>, expected: ContinueWatchingOwner, type: MediaType,
+                               id: String, transport: (T) -> String): List<T> {
+        if (!current(expected, type, id)) return emptyList()
+        val selected = enabled.singleOrNull { transport(it) == channel.addonBase } ?: return emptyList()
+        return if (exclusive) listOf(selected) else enabled
+    }
+}
 
 /** An explicit navigation action. Resolution and source selection stay on the ordinary channel page. */
 class LivePlayerChannel internal constructor(

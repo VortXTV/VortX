@@ -100,6 +100,7 @@ class VortxNativeSessionTest {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val fixture = JSONObject(File("../../test/fixtures/native-resource-contract.json").readText())
+        var observeRequest: ((JSONObject) -> Unit)? = null
         var emptyStreams = false
         var failedStreams = false
         var failedCatalog = ""
@@ -111,6 +112,7 @@ class VortxNativeSessionTest {
         override fun makeCancellation() = object : VortxResourceCancellation { override fun cancel() {}; override fun close() {} }
         override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
             val input = JSONObject(requestJson); val request = input.getJSONObject("request")
+            observeRequest?.invoke(input)
             if (request.getString("id") == "slow" || request.getJSONArray("extra").toString().contains("slow")) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
             val skip = request.getJSONArray("extra").let { extras -> (0 until extras.length()).map { extras.getJSONArray(it) }.find { it.getString(0) == "skip" }?.getString(1) }
             if (request.getString("resource") == "catalog") {
@@ -464,7 +466,7 @@ class VortxNativeSessionTest {
         assertEquals("https://addon.example/config%2Fsecret%3Fvalue/manifest.json", repo.normalizedAddonUrl("https://ADDON.example/config%2Fsecret%3Fvalue/"))
         assertNull(repo.normalizedAddonUrl("https://addon.example/manifest.json?token=never-forward"))
     }
-    private fun catalogFixture(transport: Transport, hidden: Set<String> = emptySet()): VortxNativeSession {
+    private fun catalogFixture(transport: Transport, hidden: Set<String> = emptySet(), secondProvider: String? = null): VortxNativeSession {
         val runtime = Runtime(); val store = Store(); open(runtime, store).close()
         val state = JSONObject(store.value!!)
         val addon = JSONObject().put("transportUrl", "https://fixture.invalid/manifest.json").put("flags", JSONObject()).put("manifest", JSONObject()
@@ -474,6 +476,12 @@ class VortxNativeSessionTest {
             .put("extra", JSONArray().put(JSONObject().put("name", "search"))))
         state.getJSONObject("nativeSync").getJSONObject("addons").put("owner", JSONObject().put("records", JSONObject().put(addon.getString("transportUrl"), JSONObject()
             .put("addedAt", 1).put("removedAt", 0).put("valueAt", 1).put("value", addon))).put("order", JSONObject().put("ids", JSONArray())))
+        if (secondProvider != null) {
+            val records = state.getJSONObject("nativeSync").getJSONObject("addons").getJSONObject("owner").getJSONObject("records")
+            val alternate = JSONObject(records.getJSONObject(addon.getString("transportUrl")).toString())
+            alternate.getJSONObject("value").put("transportUrl", secondProvider)
+            records.put(secondProvider, alternate)
+        }
         // Hydration does not alter an existing sync carrier in this focused fake.
         val bindings = object : VortxRuntimeBindings by runtime {
             override fun resolve(handle: Long, request: String): String {
@@ -901,6 +909,37 @@ class VortxNativeSessionTest {
                 assertTrue(repo.discoverNextPage(requireNotNull(replacement.filters.pageGeneration)).isFailure)
                 assertTrue(transport.catalogSkips.isEmpty())
             }
+        }
+    }
+
+    @Test fun overlappingStationsConstrainTheRealMetadataAndSourceRequests() = runBlocking {
+        val selected = "https://second.invalid/configured/manifest.json"
+        val transport = Transport()
+        val requests = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+        transport.observeRequest = { call ->
+            val addons = call.getJSONArray("addons")
+            for (i in 0 until addons.length()) requests += call.getJSONObject("request").getString("resource") to
+                addons.getJSONObject(i).getString("transportUrl")
+        }
+        transport.fixture.put("meta", JSONObject().put("meta", JSONObject().put("id", "same").put("type", "tv").put("name", "Second")))
+        transport.fixture.put("stream", JSONObject().put("streams", JSONArray().put(JSONObject().put("url", "https://media.invalid/live.m3u8"))))
+        catalogFixture(transport, secondProvider = selected).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val channel = com.vortx.android.iptv.LiveGuideChannel("same", "tv", "Second", null, selected, legacyAllowed = false)
+            var listed = true
+            val choice = com.vortx.android.iptv.LiveStationSelection(repo.continueWatchingOwner(), channel) { listed }
+            assertEquals("Second", repo.liveMeta(MediaType.TV, "same", choice).getOrThrow().name)
+            val last = repo.liveStationStreams(MediaType.TV, "same", choice).toList().last()
+            assertEquals(listOf(selected), last.groups.map { it.base }.distinct())
+            assertEquals(setOf("meta", "stream"), requests.map { it.first }.toSet())
+            assertTrue(requests.all { it.second == selected })
+            listed = false
+            requests.clear()
+            assertTrue(repo.liveMeta(MediaType.TV, "same", choice).isFailure)
+            assertTrue(runCatching { repo.liveStationStreams(MediaType.TV, "same", choice).toList() }.isFailure)
+            assertTrue(requests.isEmpty())
+            repo.meta(MediaType.TV, "same").getOrThrow()
+            assertEquals(2, requests.map { it.second }.distinct().size)
         }
     }
 

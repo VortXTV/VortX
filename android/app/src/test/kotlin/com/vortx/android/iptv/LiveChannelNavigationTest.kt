@@ -116,6 +116,36 @@ class LiveChannelNavigationTest {
         runCurrent()
         assertFalse(visit.current())
         assertTrue(requireNotNull(vm.channelVisit(b, 8)).current())
+        val shared = listOf(row(b, base = "one"), row(b, base = "two"))
+        updates.value = update.copy(rows = shared, sequence = 3)
+        runCurrent()
+        assertNull("an unqualified route cannot select the first provider", vm.channelVisit(b, 9))
+        val stations = LiveGuidePolicy.channels(shared)
+        val selected = requireNotNull(vm.channelVisit(b, 9, stations.last().key))
+        assertTrue(vm.admitsChannel(selected, b))
+        assertNull(selected.selectionFor(10, b))
+        assertNull(selected.selectionFor(9, a))
+        assertNull(vm.channelVisit(b, 9, a.id))
+        val route = requireNotNull(selected.selectionFor(9, b))
+        val both = stations.map { it.addonBase }
+        fun admitted(enabled: List<String>) = route.providers(enabled, viewer, b.type, b.id) { it }
+        assertEquals(listOf(both.last()), admitted(both))
+        assertEquals(listOf(both.last()), admitted(both.reversed()))
+        assertTrue(admitted(both.take(1)).isEmpty())
+        assertTrue(admitted(both + both.last()).isEmpty())
+        viewer = publisher.copy(revision = 2)
+        assertTrue(admitted(both).isEmpty())
+        viewer = publisher
+        updates.value = update.copy(sequence = 4)
+        runCurrent()
+        assertTrue("an old selection cannot become a shared search", admitted(both).isEmpty())
+        val unique = requireNotNull(vm.channelVisit(b, 10))
+        assertEquals(both, unique.station.providers(both, viewer, b.type, b.id) { it })
+        val movie = a.copy(type = MediaType.MOVIE)
+        updates.value = update.copy(rows = listOf(row(movie)), sequence = 5)
+        runCurrent()
+        val ordinary = requireNotNull(vm.channelVisit(movie, 11))
+        assertNull("an on-demand card keeps normal episode resolution", ordinary.selectionFor(11, movie))
     }
 
     @Test fun phoneAndTvRequireExplicitPlayerAndGuideActions() {
@@ -126,8 +156,14 @@ class LiveChannelNavigationTest {
             val code = source(shell)
             assertTrue(shell, "liveChannels = playerChannelSteps(" in code)
             assertTrue(shell, "ownsReplacement() && !retryingSource && !manualSourcePick" in code)
-            assertTrue(shell, "liveVisit = vm.channelVisit(" in code)
+            assertTrue(shell, "vm.channelVisit(item, detailGeneration, stationKey)" in code &&
+                "liveVisit = selected.forRoute(detailGeneration)" in code &&
+                code.split("liveVisit?.selectionFor(detailGeneration,").size == 3)
         }
+        val detail = source("ui/viewmodel/DetailViewModel")
+        assertTrue("liveMeta(type, metaId, station)" in detail && "liveStationStreams(type, metaId, liveStation)" in detail)
+        val repository = source("engine/NativeCatalogRepository")
+        assertTrue(repository.split("station?.providers(").size == 3)
         for (guide in listOf("ui/screens/LiveGuideScreen", "ui/tv/TvLiveGuideScreen")) {
             assertTrue(guide, "LiveGuidePolicy.preview(channel" in source(guide))
         }

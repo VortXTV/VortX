@@ -691,6 +691,7 @@ class DetailViewModel(
     private val routeName: String? = null,
     private val initialPreferredEpisode: PreferredEpisode? = null,
     private val continueWatchingAdmission: com.vortx.android.home.ContinueWatchingAdmission? = null,
+    private val liveStation: com.vortx.android.iptv.LiveStationSelection? = null,
 ) : ViewModel() {
 
     private val app = appContext.applicationContext
@@ -1427,6 +1428,7 @@ class DetailViewModel(
         }
         viewModelScope.launch {
             repo.detailUpdates().collect {
+                if (liveStation?.exclusive == true) return@collect
                 val shown = (_meta.value as? UiState.Success)?.data ?: return@collect
                 repo.peekMeta(type, metaId)?.let { fresh ->
                     if ((_meta.value as? UiState.Success)?.data === shown)
@@ -1606,6 +1608,10 @@ class DetailViewModel(
         loadMetaOnce(initialProfile)?.let { return publishMeta(it) }
         if (sourceSticky.currentProfileId() != initialProfile) return null
 
+        if (liveStation != null) {
+            _metaUnavailable.value = true
+            return null
+        }
         if (metaId.startsWith("tt")) return publishMeta(placeholderMeta())
 
         if (!metaRecoveryAttempted && DetailMetaRecoveryPolicy.isRecoverableNonImdb(metaId)) {
@@ -1629,9 +1635,17 @@ class DetailViewModel(
     /// One watchdog-bounded meta load on the current [metaId]; the loaded [MetaDetail] on success, else null
     /// (a failure OR the watchdog firing) so the ladder can fall through to recovery / placeholder / terminal.
     private suspend fun loadMetaOnce(initialProfile: String): MetaDetail? {
-        val result = withTimeoutOrNull(META_WATCHDOG_MS) { repo.meta(type, metaId) }
+        val result = withTimeoutOrNull(META_WATCHDOG_MS) { routeMeta() }
         if (sourceSticky.currentProfileId() != initialProfile) return null
         return result?.getOrNull()
+    }
+
+    private suspend fun routeMeta(): Result<MetaDetail> {
+        val station = liveStation ?: return repo.meta(type, metaId)
+        val native = repo as? NativeCatalogRepository
+        if (native == null || !isRouteAdmissionCurrent()) return Result.failure(IllegalStateException("Station unavailable"))
+        val result = native.liveMeta(type, metaId, station)
+        return if (isRouteAdmissionCurrent()) result else Result.failure(IllegalStateException("Station changed"))
     }
 
     private fun publishMeta(detail: MetaDetail): MetaDetail {
@@ -1965,7 +1979,7 @@ class DetailViewModel(
         }
         profileReloadJob = viewModelScope.launch {
             // [metaId] carries any recovery already made for this title; a profile switch keeps it.
-            val loaded = repo.meta(type, metaId)
+            val loaded = routeMeta()
             if (sourceSticky.currentProfileId() != profileId) return@launch
             _meta.value = loaded.toUiState()
             val detail = loaded.getOrNull()
@@ -2002,7 +2016,7 @@ class DetailViewModel(
     ) {
         try {
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
-        if (choosingDownloadSource && !isRouteAdmissionCurrent()) return
+        if ((choosingDownloadSource || liveStation != null) && !isRouteAdmissionCurrent()) return
         sourceSettlement.value = EpisodeSourceSettlement(request)
         // Reset per-target state so a superseded episode's rows / cache badges can never leak into the new one.
         sourcesReady = false
@@ -2013,7 +2027,7 @@ class DetailViewModel(
         val detail = (_meta.value as? UiState.Success)?.data
         // [metaId] is the route id, or the `tt` a non-`tt` catalog id was recovered to (see
         // [loadMetaWithRecovery]), so a recovered title's sources fan out on the resolved `tt`.
-        val imdb = metaId.takeIf { it.startsWith("tt") }
+        val imdb = metaId.takeIf { it.startsWith("tt") && liveStation?.exclusive != true }
         val ep = episodeId?.let { eid -> detail?.videos?.firstOrNull { it.id == eid } }
         val season = if (type == MediaType.SERIES) ep?.season else null
         val episodeNum = if (type == MediaType.SERIES) ep?.episode else null
@@ -2041,7 +2055,7 @@ class DetailViewModel(
         }
         // Repository-owned source contexts carry the pool lane. The legacy frontend fetch stays dormant.
         singularity.reset(request.generation)
-        if (detail?.hasEpisodeChoices == true) communityJs.reset() else communityJs.refresh(
+        if (detail?.hasEpisodeChoices == true || liveStation?.exclusive == true) communityJs.reset() else communityJs.refresh(
             scope = viewModelScope,
             imdbId = imdb,
             mediaType = if (type == MediaType.SERIES) "tv" else "movie",
@@ -2058,13 +2072,16 @@ class DetailViewModel(
 
         try {
             fun currentSelection() = when {
+                liveStation != null -> episodeId == null && isRouteAdmissionCurrent()
                 choosingDownloadSource -> isRouteAdmissionCurrent()
                 detail?.hasEpisodeChoices == true -> isRouteAdmissionCurrent() &&
                     detail.supplementalEpisodes.any { it.id == episodeId }
                 else -> true
             }
             check(currentSelection()) { if (choosingDownloadSource) "Source selection expired" else "Episode selection expired" }
-            val updates = if (detail?.hasEpisodeChoices == true) {
+            val updates = if (liveStation != null) {
+                checkNotNull(repo as? NativeCatalogRepository).liveStationStreams(type, metaId, liveStation)
+            } else if (detail?.hasEpisodeChoices == true) {
                 val selected = checkNotNull(detail.supplementalEpisodes.singleOrNull { it.id == episodeId })
                 checkNotNull(repo as? NativeCatalogRepository).manualEpisodeStreams(detail, selected)
             } else if (repo is NativeCatalogRepository && detail != null && detail.id == metaId &&
@@ -3489,6 +3506,7 @@ class DetailViewModel(
     }
 
     fun isRouteAdmissionCurrent(): Boolean {
+        if (liveStation != null && !liveStation.current(repo.continueWatchingOwner(), type, metaId)) return false
         if (continueWatchingAdmission?.isCurrent() == false) return false
         val peer = continueWatchingAdmission?.peerTarget ?: return true
         return (_meta.value as? UiState.Success)?.data?.let(peer::accepts) != false

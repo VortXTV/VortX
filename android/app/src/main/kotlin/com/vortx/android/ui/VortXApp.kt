@@ -584,10 +584,13 @@ fun VortXApp(
             detailGeneration += 1
             openDetail(it)
         }
-        fun openLiveItem(vm: LiveViewModel, item: MetaItem) {
+        fun openLiveItem(vm: LiveViewModel, item: MetaItem, stationKey: String?) {
             if (fileRecoveryPausedNow()) return
+            val selected = vm.channelVisit(item, detailGeneration, stationKey) ?: return
+            if (!vm.admitsChannel(selected, item)) return
+            val previous = detailGeneration
             onItem(item)
-            liveVisit = vm.channelVisit(item, detailGeneration)
+            if (detailGeneration != previous) liveVisit = selected.forRoute(detailGeneration)
         }
         val onRandomLibraryPlay: (MetaItem, () -> Boolean) -> Unit = randomPlay@{ item, gesture ->
             if (fileRecoveryPausedNow()) return@randomPlay
@@ -1167,6 +1170,7 @@ fun VortXApp(
                                 showForNext.name,
                                 showForNext.preferredEpisode,
                                 showForNext.continueWatchingAdmission,
+                                liveStation = liveVisit?.selectionFor(detailGeneration, showForNext),
                             ),
                             appContext = appContext,
                         ),
@@ -1304,7 +1308,7 @@ fun VortXApp(
                         onRoute = { detailGeneration == it && tab == Tab.LIVE && !hiddenTabs.hideLive && !fileRecoveryPausedNow() },
                         ownsMount = { ownsReplacement() && !retryingSource && !manualSourcePick && upNext == null &&
                             episodeHandoffRequest == null && !showPlaybackQueue },
-                        open = ::openLiveItem,
+                        open = { vm, item -> openLiveItem(vm, item, null) },
                     ),
                     onShowQueue = queueOwner?.let { owner -> { if (queueOwnerIsSelected(owner)) showPlaybackQueue = true } },
                     onQueueNaturalEnd = {
@@ -2156,6 +2160,7 @@ fun VortXApp(
                             current.name,
                             current.preferredEpisode,
                             current.continueWatchingAdmission,
+                            liveStation = liveVisit?.selectionFor(detailGeneration, current),
                         ),
                         appContext = appContext,
                     ),
@@ -2497,7 +2502,7 @@ fun VortXApp(
                 Tab.DISCOVER -> browseContent(content)
                 Tab.LIVE -> {
                     val vm = viewModel<LiveViewModel>(factory = factory)
-                    LiveScreen(vm, { openLiveItem(vm, it) }, content)
+                    LiveScreen(vm, { item, key -> openLiveItem(vm, item, key) }, content)
                 }
                 Tab.LIBRARY -> LibraryScreen(
                     viewModel = viewModel<LibraryViewModel>(factory = factory),

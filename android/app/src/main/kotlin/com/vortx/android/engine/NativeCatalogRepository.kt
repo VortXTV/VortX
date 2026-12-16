@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.iptv.LiveStationSelection
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.iptv.LiveGuideProgramme
@@ -369,12 +370,16 @@ internal class NativeCatalogRepository(
         val prepared: Boolean,
         val downloadOnly: Boolean,
         val partyLookup: Boolean = false,
+        val station: LiveStationSelection? = null,
     ) : SourcePreparation {
-        val addons = registry(read)
+        private val enabled = registry(read)
+        val addons = station?.providers(enabled, owner(read.owner), type, id) { it.transportUrl }
+            ?.also { check(it.isNotEmpty()) { "Station unavailable" } } ?: enabled
+        fun stationCurrent() = station?.current(owner(read.owner), type, id) != false
         // Debugger-only aggregate for this accepted source request. Never used to select a source.
         var streamRowCounts: NativeStreamRows.Counts? = null
         // Capture nullable scope before any provider suspension; never retarget an absent participant.
-        val indexerScope = if (downloadOnly || partyLookup) null else nzbSourceAggregator?.captureNativeScope(read.owner)
+        val indexerScope = if (downloadOnly || partyLookup || station?.exclusive == true) null else nzbSourceAggregator?.captureNativeScope(read.owner)
         private var poolAuthorization: com.vortx.android.singularity.SourceIndexAuthorization? = null
         private var poolCaptureAttempted = false
         override val sourcePublicationId: String = java.util.UUID.randomUUID().toString()
@@ -430,7 +435,7 @@ internal class NativeCatalogRepository(
 
         override fun isCurrent(): Boolean = runCatching {
             session.owned(read.owner) { synchronized(this@NativeCatalogRepository) {
-                sessionProvider() === session && !closed && (!adopted || foregroundSources === this) &&
+                sessionProvider() === session && stationCurrent() && !closed && (!adopted || foregroundSources === this) &&
                     (nzbSourceAggregator?.isAdmitted(indexerResult) != false) &&
                     (!prepared || preparedPoolSelection?.isRetired() != true)
             } }
@@ -504,12 +509,12 @@ internal class NativeCatalogRepository(
     }
 
     private fun sourceContext(type: MediaType, id: String, episodeId: String?, episode: Episode?, prepared: Boolean,
-                              downloadOnly: Boolean = false): SourceContext {
+                              downloadOnly: Boolean = false, station: LiveStationSelection? = null): SourceContext {
         val session = session(); val read = session.read()
         return session.owned(read.owner) {
             check(sessionProvider() === session) { "Native account changed" }
             SourceContext(session, read, type, id, episodeId, episode,
-                if (prepared) "prepared-streams-${java.util.UUID.randomUUID()}" else "streams", prepared, downloadOnly)
+                if (prepared) "prepared-streams-${java.util.UUID.randomUUID()}" else "streams", prepared, downloadOnly, station = station)
                 .also { check(sessionProvider() === session) { "Native account changed" } }
         }
     }
@@ -1402,11 +1407,16 @@ internal class NativeCatalogRepository(
         }
     }.flowOn(Dispatchers.IO)
 
-    override suspend fun meta(type: MediaType, id: String): Result<MetaDetail> {
+    override suspend fun meta(type: MediaType, id: String): Result<MetaDetail> = liveMeta(type, id, null)
+
+    internal suspend fun liveMeta(type: MediaType, id: String, station: LiveStationSelection?): Result<MetaDetail> {
         val started = TimeSource.Monotonic.markNow()
         val mount = PlaybackOwnerEpoch.capture()
         return attempt {
-            val session = session(); val read = session.read(); val addons = registry(session, read)
+            val session = session(); val read = session.read(); val enabled = registry(session, read)
+            val addons = station?.providers(enabled, owner(read.owner), type, id) { it.transportUrl }
+                ?.also { check(it.isNotEmpty()) { "Station unavailable" } } ?: enabled
+            fun stationCurrent() = station?.current(owner(read.owner), type, id) != false
             val request = VortxResourceRequest(VortxResourceRequest.Resource.META, type.id, id)
             val caller = currentCoroutineContext()
             var primary: MetaDetail? = null
@@ -1427,13 +1437,14 @@ internal class NativeCatalogRepository(
                 val elapsed = started.elapsedNow().inWholeMilliseconds
                 return episodePeerWaitMs(elapsed, elapsed - firstAt)
             }
+            check(stationCurrent()) { "Station changed" }
             session.loadProviders("meta", read.owner, addons.map { NativeProviderLeg(request, it) },
                 remainingPeerMs = ::remainingPeerMs) { update, ticket ->
                 lastPages = update.pages
                 lastTicket = ticket
                 session.publish("meta", read.owner, update.pages, ticket) {
                     caller.ensureActive()
-                    check(sessionProvider() === session) { "Native account changed" }
+                    check(stationCurrent() && sessionProvider() === session) { "Native account changed" }
                     // Receipts are in installation order, not arrival order. A later high-priority
                     // peer cannot replace the description or replay the first policy decision.
                     val page = update.pages.singleOrNull { processed.add(it.requestId) } ?: return@publish
@@ -1466,8 +1477,8 @@ internal class NativeCatalogRepository(
                 val detail = checkNotNull(primary) { "Native metadata unavailable or blocked" }
                 val result = decorate(detail, session.read())
                 caller.ensureActive()
-                check(sessionProvider() === session && stillAllowed()) { "Metadata approval retired" }
-                synchronized(this@NativeCatalogRepository) { detailCache[type to id] = read.owner to detail }
+                check(stationCurrent() && sessionProvider() === session && stillAllowed()) { "Metadata approval retired" }
+                if (station?.exclusive != true) synchronized(this@NativeCatalogRepository) { detailCache[type to id] = read.owner to detail }
                 val approved = choices
                 if (approved.isEmpty() || mount == null) result else result.withEpisodeChoices {
                     if (PlaybackOwnerEpoch.isCurrent(mount) && session.retainsMetaTicket(owner, ticket) && stillAllowed())
@@ -1539,6 +1550,10 @@ internal class NativeCatalogRepository(
         // preference. Remembered quality stays in ranking and cannot itself authorise a pool wait.
         sourceUpdates(sourceContext(type, id, episodeId, null, prepared = false),
             wantedAddon = wantedAddon.takeUnless { forceRefresh }).collect { emit(it) }
+    }.flowOn(Dispatchers.IO)
+
+    internal fun liveStationStreams(type: MediaType, id: String, station: LiveStationSelection): Flow<StreamLoadUpdate> = flow {
+        sourceUpdates(sourceContext(type, id, null, null, prepared = false, station = station)).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 
     /** A tap supplies a constraint, never authority. Use the normal foreground request and
@@ -1632,7 +1647,7 @@ internal class NativeCatalogRepository(
             check(!context.started && !context.closed) { "Native source consumer already used" }
             context.started = true
         }
-        if (!context.downloadOnly && !context.partyLookup) context.capturePoolOnce()
+        if (!context.downloadOnly && !context.partyLookup && context.station?.exclusive != true) context.capturePoolOnce()
         val session = context.session; val read = context.read; val addons = context.addons
         val type = context.type; val id = context.id; val episodeId = context.episodeId
         val indexerScope = context.indexerScope
@@ -1661,7 +1676,7 @@ internal class NativeCatalogRepository(
         fun publish(update: NativeProviderUpdate, ticket: java.util.UUID, terminal: Boolean): StreamLoadUpdate? = session.publishIfLatestReceipt(slot, read.owner, update.pages, ticket) {
             coroutine.ensureActive()
             check(sessionProvider() === session) { "Native account changed" }
-            check(synchronized(this@NativeCatalogRepository) { !context.closed }) { "Native source consumer closed" }
+            check(context.stationCurrent() && synchronized(this@NativeCatalogRepository) { !context.closed }) { "Native source consumer closed" }
             // Never expose provisional files before the last provider can contradict the chosen episode.
             if (context.downloadOnly && !terminal)
                 return@publishIfLatestReceipt StreamLoadUpdate(emptyList(), update.settled, update.total, false)
@@ -1706,7 +1721,9 @@ internal class NativeCatalogRepository(
                     }.toMap()
             } else emptyMap()
             val currentDetail: MetaDetail? = EngineState.parseMetaDetail(projection, appliedAddonOrder = emptyList())
-            val detail: MetaDetail? = currentDetail ?: synchronized(this) { detailCache[type to id]?.takeIf { it.first == read.owner }?.second }
+            val detail: MetaDetail? = currentDetail ?: if (context.station?.exclusive == true) null else synchronized(this) {
+                detailCache[type to id]?.takeIf { it.first == read.owner }?.second
+            }
             check(detail == null || (detail.id == id && detail.type == type)) { "Native metadata identity mismatch" }
             // Prepared metadata must be approved in this exact request, never borrowed from a
             // foreground cached title; include the expected episode coordinates, not just its id.
@@ -1775,7 +1792,7 @@ internal class NativeCatalogRepository(
                 check(update.pages.any { it.request == stream && it.groups.any { group -> group.status == "ready" } }) { "Native resources unavailable" }
             }
             val bound = synchronized(this) {
-                if (detail != null && !context.downloadOnly && !context.partyLookup) detailCache[type to id] = read.owner to detail
+                if (detail != null && !context.downloadOnly && !context.partyLookup && context.station?.exclusive != true) detailCache[type to id] = read.owner to detail
                 if (!initializedBindings) {
                     if (!context.prepared) {
                         foregroundSources?.takeIf { it !== context }?.retirePool()
@@ -1936,6 +1953,7 @@ internal class NativeCatalogRepository(
                 error("Native account changed")
             }
             val providers = launch {
+                check(context.stationCurrent()) { "Station changed" }
                 session.loadProviders(slot, read.owner, legs) { update, ticket ->
                     synchronized(this@NativeCatalogRepository) {
                         check(!context.closed) { "Native source consumer closed" }

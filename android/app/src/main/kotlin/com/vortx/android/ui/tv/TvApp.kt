@@ -352,10 +352,13 @@ fun TvApp(
                 }
             }
         }
-        fun openLiveItem(vm: LiveViewModel, item: MetaItem) {
+        fun openLiveItem(vm: LiveViewModel, item: MetaItem, stationKey: String?) {
             if (fileRecoveryPausedNow()) return
+            val selected = vm.channelVisit(item, detailGeneration, stationKey) ?: return
+            if (!vm.admitsChannel(selected, item)) return
+            val previous = detailGeneration
             openDetail(item)
-            liveVisit = vm.channelVisit(item, detailGeneration)
+            if (detailGeneration != previous) liveVisit = selected.forRoute(detailGeneration)
         }
         fun openLibraryPlay(item: MetaItem, randomPlay: Boolean = false, providerGesture: (() -> Boolean)? = null) {
             if (fileRecoveryPausedNow()) return
@@ -532,6 +535,7 @@ fun TvApp(
                         playerDetail.name,
                         playerDetail.preferredEpisode,
                         playerDetail.continueWatchingAdmission,
+                        liveStation = liveVisit?.selectionFor(detailGeneration, playerDetail),
                     ),
                     appContext = appContext,
                 ),
@@ -826,7 +830,7 @@ fun TvApp(
                     onRoute = { detailGeneration == it && shellDestination == TvDestination.LIVE && !fileRecoveryPausedNow() },
                     ownsMount = { ownsReplacement() && !retryingSource && !manualSourcePick && !advancingEpisode &&
                         episodeHandoffRequest == null && showingPlaybackQueueFor == null },
-                    open = ::openLiveItem,
+                    open = { vm, item -> openLiveItem(vm, item, null) },
                 ),
                 queueCount = visibleQueueState?.entries?.size ?: 0,
                 onShowQueue = visibleQueueState?.let { {
@@ -1090,6 +1094,7 @@ fun TvApp(
                                 current.name,
                                 current.preferredEpisode,
                                 current.continueWatchingAdmission,
+                                liveStation = liveVisit?.selectionFor(detailGeneration, current),
                             ),
                             appContext = appContext,
                         ),

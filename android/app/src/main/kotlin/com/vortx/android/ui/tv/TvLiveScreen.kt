@@ -84,7 +84,7 @@ import kotlinx.coroutines.delay
 /// remove the favourite; the remote's number keys jump to a channel by its guide number. Empty state nudges to
 /// the Add-ons screen rather than a blank surface.
 @Composable
-fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier: Modifier = Modifier) {
+fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, modifier: Modifier = Modifier) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     when (val s = state) {
         is UiState.Loading -> TvLoading(modifier)
@@ -104,7 +104,7 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier:
                 // Every way of opening a channel (tile, guide, number, previous, reminder) files it in the recents.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
                     if (current() && live.recordOpened(openedFor, listing.channel.key, listing.channel.legacyKey) &&
-                        current()) onItem(listing.item)
+                        current()) onItem(listing.item, listing.channel.key)
                 }
                 var showGuide by remember { mutableStateOf(false) }
                 // Channel numbers are positions in the guide's list, so the wall and the guide agree.
