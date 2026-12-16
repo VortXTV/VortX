@@ -188,6 +188,33 @@ class NativeNzbSourcesTest {
         nzbSourceAggregator = source.aggregator(), sessionProvider = session,
     )
 
+    @Test fun liveRewindRequiresTheExactPublishedStreamAndClock() = runBlocking {
+        val transport = Transport()
+        var fraction = ".000"
+        transport.contentOverride = { request, _ ->
+            if (request.getString("resource") != "meta") null else JSONObject().put("meta",
+                JSONObject().put("id", "fixture").put("name", "Local news").put("type", "tv").put("videos", JSONArray()
+                    .put(JSONObject().put("id", "news").put("released", "2027-01-15T08:00:00" + fraction + "Z"))
+                    .put(JSONObject().put("id", "sport").put("released", "2027-01-15T09:00:00Z"))))
+        }
+        open(transport).use { session ->
+            val repo = NativeCatalogRepository(sessionProvider = { session },
+                playbackResolver = NativePlaybackResolver { source, _ ->
+                    Playable(checkNotNull(source.url), "Live", headers = source.requestHeaders)
+                })
+            suspend fun direct() = repo.streams(MediaType.TV, "fixture", null, forceRefresh = true)
+                .getOrThrow().single().streams.single()
+            val row = direct()
+            assertNotNull(repo.resolve(row, null).getOrThrow().liveProgramme)
+            for (other in listOf(row.copy(url = "https://other.invalid/live.m3u8"),
+                row.copy(sourceInstallation = SourceInstallation()), row.copy(requestHeaders = mapOf("Referer" to "different")))) {
+                assertNull(repo.resolve(other, null).getOrThrow().liveProgramme)
+            }
+            fraction = ".0001"
+            assertNull(repo.resolve(direct(), null).getOrThrow().liveProgramme)
+        }
+    }
+
     @Test fun serverResumeRequiresAnAcceptedReportFromTheExactForegroundMount() = runBlocking {
         val base = Runtime()
         var stamp = 4L

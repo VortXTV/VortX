@@ -856,9 +856,10 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
     }
     if (String(url).includes("/meta/tv/next%2Fone")) {
       requests.push(["guide", "schedule"]);
-      return Response.json({ meta:{ videos:[
-        { title:"Noon bulletin", released:new Date(Date.now() - 60000).toISOString() },
-        { title:"Forecast", released:new Date(Date.now() + 60000).toISOString() },
+      const start = Math.floor(Date.now() / 1000) * 1000;
+      return Response.json({ meta:{ id:"next/one", type:"tv", videos:[
+        { id:"noon", title:"Noon bulletin", released:new Date(start - 60000).toISOString().replace(".000Z", ".0001Z") },
+        { id:"next", title:"Forecast", released:new Date(start + 60000).toISOString() },
       ] } });
     }
     if (!String(url).includes("/catalog/")) return original(url, init);
@@ -883,6 +884,10 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
   assert.equal(location.hash, "#/detail/tv/centre", "a pending number cannot change a new route");
   assert.equal(liveChannelLookup("movie","ignore"), undefined);
   assert.equal(liveChannelLookup("tv","other"), undefined);
+  location.hash = "#/detail/tv/next%2Fone";
+  const rounded = liveChannelLookup("tv","next/one");
+  assert.equal(rounded.programme(C.transportUrl, Date.now()), null, "a sub-millisecond date cannot become a whole second");
+  location.hash = "#/detail/tv/centre";
   const lookup = liveChannelLookup("tv","centre");
   assert.equal(lookup(-1)?.label, "First");
   assert.equal(lookup(1)?.label, "Next <one> · Now Noon bulletin · Next Forecast");

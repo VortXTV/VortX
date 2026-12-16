@@ -10,7 +10,8 @@ extension LiveProgrammeSchedule {
                   $0.request.base == base && $0.request.path.resource == "meta" &&
                   $0.request.path.type == type && $0.request.path.id == id
               }), entries.count == 1, let meta = entries.first?.content?.ready,
-              meta.type == type, meta.id == id, let videos = meta.videos, videos.count > 1 else { return nil }
+              meta.type == type, meta.id == id, let videos = meta.videos, videos.count > 1,
+              videos.allSatisfy({ LiveGuidePolicy.exactProgrammeTime($0.released) }) else { return nil }
         let rows = LiveGuidePolicy.programmes(from: videos.map {
             .init(id: $0.id, title: $0.title, name: nil, released: $0.released, overview: $0.overview)
         })

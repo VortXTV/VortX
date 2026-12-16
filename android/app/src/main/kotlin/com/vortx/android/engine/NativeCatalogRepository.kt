@@ -246,7 +246,14 @@ internal class NativeCatalogRepository(
     private class SourceBinding(val owner: VortxNativeOwner, @Volatile var context: PlaybackContext,
         val pooled: NativeSourceIndexBinding? = null, val server: MediaServerSelection? = null,
         val usenet: StreamSource? = null) {
-        @Volatile var liveGuide: List<LiveGuideProgramme>? = null
+        @Volatile var liveGuide: LivePublication? = null
+    }
+    private class LivePublication(
+        val schedule: List<LiveGuideProgramme>, private val installation: SourceInstallation,
+        private val url: String, private val headers: Map<String, String>,
+    ) {
+        fun accepts(row: StreamSource) = row.sourceInstallation === installation &&
+            row.url == url && row.requestHeaders == headers
     }
     private sealed interface StreamEvent {
         data class Providers(val update: NativeProviderUpdate, val ticket: java.util.UUID,
@@ -1419,7 +1426,9 @@ internal class NativeCatalogRepository(
             }
             val projection = VortxResourceProjection.providerDetails(allowed, metaRequest, stream, addons)
             // Never borrow the winning metadata from another installation or the display cache.
-            val guides = if (type in listOf(MediaType.TV, MediaType.CHANNEL) && !parental(read) &&
+            val liveRows = if (type == MediaType.TV || type == MediaType.CHANNEL)
+                mutableMapOf<SourceBinding, LivePublication>() else null
+            val guides = if (liveRows != null && !parental(read) &&
                 !context.prepared && !context.downloadOnly && !context.partyLookup && episodeId == null) {
                 allowed.filter { it.request == metaRequest }.flatMap { it.groups }.groupBy { it.addonId }
                     .mapNotNull { (key, replies) ->
@@ -1427,6 +1436,9 @@ internal class NativeCatalogRepository(
                         val meta = replies.singleOrNull()?.items(metaRequest.resource)?.singleOrNull() ?: return@mapNotNull null
                         if (meta.opt("id") != id || meta.opt("type") != type.id) return@mapNotNull null
                         val videos = meta.optJSONArray("videos") ?: return@mapNotNull null
+                        if ((0 until videos.length()).any {
+                            !LiveGuidePolicy.exactProgrammeTime(videos.optJSONObject(it)?.opt("released") as? String)
+                        }) return@mapNotNull null
                         val station = LiveGuideChannel(id, type.id, "", null, addon.transportUrl)
                         val guide = LiveGuidePolicy.programmes(videos, station)
                         if (guide.size < 2 || guide.size != videos.length()) null else addon.transportUrl to guide
@@ -1531,7 +1543,8 @@ internal class NativeCatalogRepository(
                         else if (poolBinding != null) listOf("repository-pool", source.id)
                         else if (source.isUsenet) listOf("repository-usenet", installation, source)
                         else listOf(installation, source.addon, source.id, source.fileIdx, source.fileMustInclude,
-                            source.videoHash, source.videoSize, source.filename, source.bingeGroup, source.url, source.infoHash)
+                            source.videoHash, source.videoSize, source.filename, source.bingeGroup, source.url, source.infoHash,
+                            if (liveRows != null) source.requestHeaders.toMap() else null)
                         val token = tokens.getOrPut(tokenKey) { java.util.UUID.randomUUID().toString() }
                         val boundEpisode = if (server != null) serverEpisode else selectedEpisode
                         val playbackContext = PlaybackContext(
@@ -1547,15 +1560,24 @@ internal class NativeCatalogRepository(
                         // Metadata may arrive after this stream. Enrich the stable binding, never replace its
                         // admission identity or revoke a resolver that already captured that exact object.
                         if (detail != null) binding.context = playbackContext
-                        binding.liveGuide = guides[group.base]?.takeIf { installation != null && server == null && poolBinding == null }
-                        source.copy(nativePlaybackToken = token, sourceInstallation = installation)
+                        val row = source.copy(nativePlaybackToken = token, sourceInstallation = installation)
                             .withIndexedTorrentEvidence(source)
+                        val schedule = guides[group.base]
+                        val url = row.url
+                        if (liveRows != null && schedule != null && installation != null && url != null &&
+                            server == null && poolBinding == null && !source.isUsenet && source.infoHash == null) {
+                            liveRows[binding] = binding.liveGuide?.takeIf { it.accepts(row) && it.schedule == schedule }
+                                ?: LivePublication(schedule, installation, url, row.requestHeaders.toMap())
+                        }
+                        row
                     })
                 }
             }
             val authorization = context.poolAdmission()
             synchronized(this@NativeCatalogRepository) {
                 context.latestGroups = bound
+                // A new partial may withdraw rewind authority without cancelling an ordinary resolve.
+                if (liveRows != null) context.bindings.values.forEach { it.liveGuide = liveRows[it] }
                 context.indexerResult = direct
                 if (context.poolResult?.isRetired(context.poolTarget) == false) {
                     sourcePublications[context.sourcePublicationId] = java.lang.ref.WeakReference(context)
@@ -2520,16 +2542,18 @@ internal class NativeCatalogRepository(
         val playable = resolveOwned(session, read, source, episode, binding, context,
             permitsUsenetFallbackCreate = permitsUsenetFallbackCreate, download = download)
         if (binding.server != null) return@resolveAttempt playable
-        val schedule = binding.liveGuide
-        val access = if (schedule != null && !download && episode == null && playable.url == source.url &&
+        val publication = synchronized(this) {
+            binding.liveGuide?.takeIf { it.accepts(source) && context?.stillPublished(source, binding) == true }
+        }
+        val access = if (publication != null && !download && episode == null && playable.url == source.url &&
             playable.headers == source.requestHeaders && !playable.isTorrent && !source.isUsenet &&
             !playable.communityJsTransport && playable.playbackLease == null && playable.url.startsWith("https://")) {
             val owner = read.owner
             val lifetime = NativePlaybackLifetime(sessionProvider, session, owner)
             val policy = ArchiveReplayPolicy(owner.profileID, {
-                runCatching { lifetime.retained() && binding.liveGuide == schedule }.getOrDefault(false)
+                runCatching { lifetime.retained() && binding.liveGuide === publication }.getOrDefault(false)
             }) { query -> session.resolve(query, owner) }
-            LiveProgrammeAccess(binding.context.videoId, playable.url, playable.headers.toMap(), schedule, policy)
+            LiveProgrammeAccess(binding.context.videoId, playable.url, playable.headers.toMap(), publication.schedule, policy)
         } else null
         playable.copy(playbackContext = binding.context, liveProgramme = access)
     }

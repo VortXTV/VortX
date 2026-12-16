@@ -143,6 +143,10 @@ object LiveGuidePolicy {
         }
     }
 
+    private val exactBoundary = Regex("""\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)""")
+    // Do not let Instant.toEpochMilli truncate an unsupported fractional clock into an exact boundary.
+    fun exactProgrammeTime(raw: String?) = raw != null && exactBoundary.matches(raw)
+
     /** Neither an estimated final hour nor a second provider's boundary identifies an airing. */
     fun restartProgramme(rows: List<LiveGuideProgramme>, now: Long): LiveGuideProgramme? {
         val show = rows.singleOrNull { it.isOn(now) } ?: return null

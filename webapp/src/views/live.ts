@@ -386,7 +386,8 @@ async function loadSchedule(channel: LiveGuideChannel): Promise<Schedule> {
     const meta = data?.meta;
     const attributed = meta?.id === channel.id && meta.type === channel.type && list.length === meta.videos?.length &&
       meta.videos.every(v => typeof v.id === "string" && !!v.id && typeof v.released === "string" &&
-        /T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(v.released));
+        /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)$/.test(v.released) &&
+        new Date(v.released.slice(0, 10)).toISOString().startsWith(v.released.slice(0, 10)));
     return list.length ? { state: "loaded", list, attributed, at } : { state: "none", at };
   } catch {
     return { state: "none", at };

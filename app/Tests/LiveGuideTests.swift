@@ -48,6 +48,10 @@ enum LiveGuideTests {
             .init(id: "next", title: "Sport", name: nil, released: "2027-01-15T09:00:00Z", overview: nil),
         ])
         check("an offset change keeps the provider clock", restart(offsetSlots)?.start == base)
+        check("a fractional timestamp cannot round into a restart boundary",
+              LiveGuidePolicy.exactProgrammeTime("2027-01-15T13:30:00.000+05:30") &&
+              !LiveGuidePolicy.exactProgrammeTime("2027-01-15T13:30:00.0001Z") &&
+              !LiveGuidePolicy.exactProgrammeTime("2027-01-15"))
         check("only a unique bounded event can restart", restart(programmes) == showing &&
               restart([showing]) == nil && restart(programmes + [showing]) == nil)
         check("the programme changes at the exact boundary", restart(programmes, at: showing.end) == programmes[1])

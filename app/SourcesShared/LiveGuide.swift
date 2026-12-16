@@ -145,6 +145,13 @@ enum LiveGuidePolicy {
         (programmes.first { $0.isOn(at: instant) }, programmes.first { $0.start > instant })
     }
 
+    /// Check raw boundaries before Foundation can round a nonzero fraction down to a second.
+    static func exactProgrammeTime(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        return raw.range(of: #"^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)\z"#,
+                         options: .regularExpression) != nil
+    }
+
     /// A guide's last, estimated hour is for display only. Restart needs a unique occurrence
     /// and an independently dated following slot on the same provider's channel.
     static func restartProgramme(in rows: [LiveGuideProgramme], channelID: String, at now: Date) -> LiveGuideProgramme? {
