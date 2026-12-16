@@ -6,6 +6,7 @@ enum SourceDecisions {
     static var warmingEnabled: Bool { enabled("directMediaWarm") }
     static var creationEnabled: Bool { enabled("ownedResolution") }
     static var repairEnabled: Bool { enabled("playbackRepair") }
+    static var settlementEnabled: Bool { enabled("sourceSettlement") }
 
     private static func enabled(_ key: String) -> Bool {
         RemoteConfig.snapshot.isFeatureOn(key, default: false)

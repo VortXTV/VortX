@@ -545,11 +545,6 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             trigger.send()
             return
         }
-        let settlement = SourceSettlementPolicy.decide(
-            raw: rawSettlement,
-            auxiliary: auxiliarySettlement,
-            deadlineExpired: settlementDeadlineExpired
-        )
         // Freeze every mutable ranking preference before the worker hop. The
         // worker entry accepts only these checked values, never a TaskLocal
         // branch that can fall back to a live actor/profile singleton.
@@ -607,6 +602,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     guard !streams.isEmpty else { return nil }
                     return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: streams)
                 }
+            }
+            let settlement = SourceSettlementPolicy.decide(raw: rawSettlement, auxiliary: auxiliarySettlement,
+                deadlineExpired: signature.settlementDeadlineExpired) { pending, deadline in
+                SourceDecisions.settlement(current: !Task.isCancelled, pending: pending, deadline: deadline)
             }
             var comparison: SourceOrderComparison.Input?
             let (ranked, rankedBest, rankedTiers, rankedResOpts) =

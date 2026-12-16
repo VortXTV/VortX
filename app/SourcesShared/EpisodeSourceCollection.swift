@@ -284,11 +284,23 @@ enum EpisodeSourceCollection {
         AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex, isSignedIn: isSignedIn)
         mediaServers.refresh(imdb: titleID, season: season, episode: episode, title: title, publicationTarget: mediaTarget)
         while !Task.isCancelled && isCurrent() {
-            let decision = SourceSettlementPolicy.decide(raw: .terminal, auxiliary: [
-                torbox.settlementState(for: target), sourceIndex.settlementState(for: target),
-                mediaServers.settlementState(for: mediaTarget)
-            ], deadlineExpired: ProcessInfo.processInfo.systemUptime >= auxiliaryDeadline)
-            if decision.isSettled { break }
+            let expired = ProcessInfo.processInfo.systemUptime >= auxiliaryDeadline
+            let auxiliary = [torbox.settlementState(for: target), sourceIndex.settlementState(for: target),
+                             mediaServers.settlementState(for: mediaTarget)]
+            let decision = SourceSettlementPolicy.decide(raw: .terminal, auxiliary: auxiliary, deadlineExpired: expired)
+            if decision.isSettled {
+                #if canImport(VortxEngine)
+                if SourceDecisions.settlementEnabled {
+                    let current = isCurrent() && !Task.isCancelled
+                    let answer = await Task.detached(priority: .utility) {
+                        SourceDecisions.settlement(current: current, pending: decision == .settledDeadline,
+                                                   deadline: expired)
+                    }.value
+                    guard answer != "wait" else { return nil }
+                }
+                #endif
+                break
+            }
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return nil }
         }
         guard !Task.isCancelled, isCurrent() else { return nil }

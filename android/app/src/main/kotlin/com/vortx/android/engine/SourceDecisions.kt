@@ -10,6 +10,7 @@ internal object SourceDecisions {
     val creationEnabled get() = RemoteConfig.isFeatureOn("ownedResolution", false)
     val repairEnabled get() = RemoteConfig.isFeatureOn("playbackRepair", false)
     val warmingEnabled get() = RemoteConfig.isFeatureOn("directMediaWarm", false)
+    val settlementEnabled get() = RemoteConfig.isFeatureOn("sourceSettlement", false)
 
     private inline fun permits(key: String, action: String, input: () -> JSONObject): Boolean {
         if (!RemoteConfig.isFeatureOn(key, false)) return true
@@ -46,15 +47,21 @@ internal object SourceDecisions {
         }
     }
 
+    /** Called only for an otherwise eligible publication, outside the session lock. */
+    fun allowSelection(terminal: Boolean, timedOut: Boolean, current: () -> Boolean): Boolean {
+        if (!settlementEnabled) return true
+        val answer = settlement(current(), pending = !terminal || timedOut, deadline = timedOut)
+        return answer != "wait" && current()
+    }
+
     fun settlement(current: Boolean, pending: Boolean, deadline: Boolean): String? {
         if (!current) return "wait"
-        if (!RemoteConfig.isFeatureOn("sourceSettlement", false)) return null
-        if (pending && !deadline) return "wait"
+        if (!settlementEnabled) return null
         val reply = SourcePolicy.resolve("settle", JSONObject().put("current", current)
             .put("pending", pending).put("deadline", deadline)) ?: return null
         val answer = runCatching { reply.text("result") }.getOrNull() ?: return null
-        if (answer == "wait") return answer
-        if (!RemoteConfig.isFeatureOn("sourceSettlement", false)) return null
+        if (answer == "wait" || pending && !deadline) return "wait"
+        if (!settlementEnabled) return null
         return answer.takeIf { it == "complete" && !pending || it == "deadline" && deadline && pending }
     }
 

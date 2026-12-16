@@ -1567,6 +1567,18 @@ internal class NativeCatalogRepository(
                 selectionReady = terminal || indexerFinished && bound.any { it.streams.isNotEmpty() } &&
                     update.resourceSettled(VortxResourceRequest.Resource.STREAM, addons.size),
                 sourcePublicationId = context.sourcePublicationId)
+        }?.let { snapshot ->
+            // Keep progressive rows visible. Only automatic selection waits for required contributors.
+            if (!snapshot.selectionReady || !SourceDecisions.settlementEnabled) return@let snapshot
+            val allowed = SourceDecisions.allowSelection(snapshot.terminal, snapshot.timedOut) {
+                coroutine.isActive && context.isCurrent()
+            }
+            // A newer provider receipt may have arrived while the query ran outside the lock.
+            session.publishIfLatestReceipt(slot, read.owner, update.pages, ticket) {
+                coroutine.ensureActive()
+                check(sessionProvider() === session && synchronized(this@NativeCatalogRepository) { !context.closed })
+                if (allowed) snapshot else snapshot.copy(selectionReady = false)
+            }
         }
         try { coroutineScope {
             val events = Channel<StreamEvent>(capacity = 1)
