@@ -126,6 +126,7 @@ object DownloadManager {
      * this starts empty and is refilled by revived workers through [claimTransfer] or by [reconcileInFlight].
      */
     private val activeGenerations = mutableMapOf<String, String>()
+    private val recoveryBytes = mutableMapOf<String, Long>()
     private val serverPermits = mutableMapOf<String, ServerDownloadPermit>()
     private val peerTransfers = mutableMapOf<String, PeerDownload>()
 
@@ -398,7 +399,12 @@ object DownloadManager {
         current: () -> Boolean,
     ): Boolean {
         if (!ServerDownloads.recovered(row) || !current() || !ServerDownloads.visible(row) ||
-            storageShortfall(row.copy(bytesDone = 0)) || bytes.size.toLong() != row.bytesTotal) return false
+            bytes.size.toLong() != row.bytesTotal) return false
+        synchronized(lock) {
+            val generation = activeGenerations[row.id] ?: return false
+            if (storageShortfall(row.copy(bytesDone = 0))) return false
+            recoveryBytes[generation] = row.bytesTotal
+        }
         return DownloadStore.stageRecovery(row, bytes, current) { publish ->
             synchronized(lock) { admit { current() && ServerDownloads.visible(row) && publish() } }
         }
@@ -820,33 +826,21 @@ object DownloadManager {
 
     // MARK: Transfer lifecycle
 
-    /**
-     * Fail EARLY with a clear message when the volume can't hold the expected file, instead of running a full
-     * multi-GB transfer that ends in an opaque write error. Only a HARD shortfall fails; an unknown size
-     * (`bytesTotal == 0`, which is every fresh download and every torrent) is allowed through -- the worker
-     * re-checks once the server declares a length.
-     *
-     * Only the REMAINING bytes still have to be written: a resumed partial already occupies its downloaded bytes on
-     * the volume, so comparing the FULL size would double-count them and fail a nearly-complete resume as "not enough
-     * storage" with ample free space (a bug Apple explicitly fixed; the same arithmetic applies here).
-     */
-    fun storageShortfall(record: DownloadRecord): Boolean {
-        // Fast path: an unknown or already-complete size can't short the volume, so skip the StatFs syscall entirely
-        // (this also preserves "a fresh download / torrent is allowed through" without touching the disk). The two
-        // guards together are exactly the policy's own early-outs (bytesTotal <= 0, and remaining == 0 i.e.
-        // bytesDone >= bytesTotal), so the delegated call below only ever runs the real free-space comparison.
-        if (record.bytesTotal <= 0 || record.bytesDone >= record.bytesTotal) return false
+    /** Caller holds the manager lock. An unknown source may start its request, then it must have
+     * room for at least one progress interval before reading the body and at each subsequent check. */
+    private fun storageShortfall(record: DownloadRecord, checkingBody: Boolean = false): Boolean {
+        if (record.bytesTotal <= 0 && !checkingBody) return false
+        if (record.bytesTotal > 0 && record.bytesDone >= record.bytesTotal) return false
         val free = runCatching {
-            val stat = StatFs(DownloadStore.downloadsDirectory().absolutePath)
-            stat.availableBlocksLong * stat.blockSizeLong
+            StatFs(DownloadStore.downloadsDirectory().absolutePath).availableBytes
         }.getOrNull() ?: return false
         return DownloadQueuePolicy.hasStorageShortfall(
-            bytesTotal = record.bytesTotal, bytesDone = record.bytesDone,
+            candidate = record, records = DownloadStore.records.value,
+            generations = activeGenerations, restoring = legacyStartupReservations, recoveryBytes = recoveryBytes,
             freeBytes = free, marginBytes = STORAGE_MARGIN_BYTES,
         )
     }
 
-    /** Apple's ~200 MB margin, kept: the OS wants headroom and a partial write should not wedge the volume. */
     private const val STORAGE_MARGIN_BYTES = 200L * 1024L * 1024L
 
     private fun newTransferGeneration(): String = UUID.randomUUID().toString()
@@ -858,6 +852,7 @@ object DownloadManager {
         if (pendingEnqueueGenerations[id] == generation) pendingEnqueueGenerations.remove(id)
         if (activeGenerations[id] != generation) return false
         activeGenerations.remove(id)
+        recoveryBytes.remove(generation)
         return true
     }
 
@@ -1109,6 +1104,7 @@ object DownloadManager {
         id: String,
         generation: String,
         persistIndex: Boolean = true,
+        checkStorage: Boolean = false,
         mutate: (DownloadRecord) -> DownloadRecord,
     ): DownloadRecord? {
         synchronized(lock) {
@@ -1124,11 +1120,19 @@ object DownloadManager {
                         it.transferGeneration == generation
                 },
             ) { live ->
-                mutate(live).copy(
+                val next = mutate(live).copy(
                     state = live.state,
                     transferGeneration = live.transferGeneration,
                     transferRetryCount = live.transferRetryCount,
                 )
+                // Admit a new length before publishing it. Two simultaneous responses cannot
+                // both claim the same space, or reject each other after publishing oversized totals.
+                if ((checkStorage || next.bytesTotal > live.bytesTotal) &&
+                    storageShortfall(next, checkingBody = true)
+                ) {
+                    throw DownloadOutOfSpaceException("Not enough storage to save this download. Free up space and try again.")
+                }
+                next
             }
         }
     }

@@ -53,11 +53,11 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
         private const val CONNECT_TIMEOUT_MS = 30_000
         private const val READ_TIMEOUT_MS = 60_000
-        private const val BUFFER_BYTES = 64 * 1024
+        private const val BUFFER_BYTES = DownloadQueuePolicy.READ_BYTES
 
         /** Apple's progress throttle, unchanged: forward a tick at most every ~0.5s AND ~8 MB per record. */
         private const val PROGRESS_MIN_INTERVAL_MS = 500L
-        private const val PROGRESS_MIN_BYTES = 8_000_000L
+        private const val PROGRESS_MIN_BYTES = DownloadQueuePolicy.UPDATE_BYTES
 
         fun request(recordId: String, generation: String) = OneTimeWorkRequestBuilder<DownloadWorker>()
             .setInputData(
@@ -400,9 +400,10 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             }
             // Persist the identity contract before reading the body. Even an unknown-length response needs its ETag
             // recorded now so a process-death retry can prove whether the saved prefix is appendable.
-            val sized = DownloadManager.handleTransferProgress(
+            DownloadManager.handleTransferProgress(
                 id = record.id,
                 generation = generation,
+                checkStorage = true,
             ) {
                 it.copy(
                     bytesTotal = declaredTotal,
@@ -410,22 +411,6 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     representationETag = responseETag,
                 )
             } ?: throw StaleTransferGenerationException()
-            if (declaredTotal > 0) {
-                // The representation total is resume integrity, not cosmetic progress. Persist it the first time it is
-                // learned, and reconcile bytesDone to the actual partial-file offset before storage validation.
-                // Re-check storage now that a real size is known: the up-front preflight in DownloadManager could not
-                // run for a fresh record (bytesTotal == 0), so this is the first point a genuine shortfall is
-                // knowable. Failing here beats writing until the volume fills.
-                if (DownloadManager.storageShortfall(sized)) {
-                    // DownloadOutOfSpaceException, NOT DownloadWriteException: a full volume must fail HONESTLY and
-                    // terminally. Typed as a write failure it would enter the retry-then-park ladder and re-download
-                    // gigabytes on every unlock, failing at the same byte forever.
-                    throw DownloadOutOfSpaceException(
-                        "Not enough storage to save this download. Free up space and try again.",
-                    )
-                }
-            }
-
             activity?.waiting(android.os.SystemClock.elapsedRealtime())
             writeBody(
                 openBody = { activeConnection.inputStream },
@@ -541,11 +526,9 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 permit.transfer(applicationContext.cacheDir, ::current) { response ->
                     val total = response.body.contentLength()
                     check(total > 0 && current())
-                    val sized = checkNotNull(DownloadManager.handleTransferProgress(record.id, generation) {
+                    checkNotNull(DownloadManager.handleTransferProgress(record.id, generation, checkStorage = true) {
                         it.copy(bytesTotal = total)
                     })
-                    // Until teardown both the isolated peer cache and the selected partial occupy disk.
-                    check(total <= Long.MAX_VALUE / 2 && !DownloadManager.storageShortfall(sized.copy(bytesTotal = total * 2)))
                     activity?.waiting(android.os.SystemClock.elapsedRealtime())
                     writeBody({ response.body.byteStream() }, record, part, 0L, total, null, generation)
                     check(current() && part.length() == total)
@@ -660,11 +643,10 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                                 id = record.id,
                                 generation = generation,
                                 persistIndex = false,
+                                checkStorage = peer != null || total <= 0,
                             ) {
                                 it.copy(bytesDone = written, bytesTotal = if (total > 0) total else it.bytesTotal)
                             } ?: throw StaleTransferGenerationException()
-                            if (peer != null && DownloadManager.storageShortfall(record.copy(
-                                    bytesTotal = total, bytesDone = written))) throw java.io.IOException("Not enough free space.")
                             runCatching {
                                 val fraction = if (total > 0) written.toDouble() / total.toDouble() else -1.0
                                 setForegroundAsync(foregroundInfo(if (peer != null) "Peer download" else record.displayTitle, fraction))
