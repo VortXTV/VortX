@@ -1,10 +1,40 @@
 import Foundation
 import os
 
-/// Layer 2: crowd-sourced skip timestamps from TheIntroDB (theintrodb.org) and/or SkipDB
-/// (skipdb.tv). Looked up by the IMDB id the app already has from Cinemeta (+
-/// season/episode for series, nothing for movies); reads are anonymous. Results, and misses, cache
-/// to disk so an episode costs one request per provider, not one per play.
+/// Only the mounted catalogue item can identify an episode. A saved item also needs the matching
+/// video key, since its original catalogue row is no longer available to confirm an opaque id.
+extension SkipLookupRequestOwner {
+    init?(libraryId: String, videoId: String, type: String, saved: Bool, season: Int?, episode: Int?,
+          durationSeconds: Double, sourceGeneration: Int, loadToken: Load?) {
+        // Typed catalogue keys are scoped to either films or shows, even when their numbers coincide.
+        let prefix = type.lowercased() == "movie" ? "tmdb:movie:" : "tmdb:tv:"
+        func catalogueKey(_ value: String) -> String {
+            value.hasPrefix(prefix) ? "tmdb:" + value.dropFirst(prefix.count) : value
+        }
+        let video = catalogueKey(videoId)
+        guard let id = SkipTimestampService.title(catalogueKey(libraryId), season: season, episode: episode)
+        else { return nil }
+        let anime = AniSkipService.supports(metaId: id)
+        switch type.lowercased() {
+        case "movie":
+            guard !anime, season == nil, episode == nil, video == id else { return nil }
+        case "series":
+            guard let episode, (1...10000).contains(episode),
+                  season.map({ (0...1000).contains($0) }) ?? anime,
+                  !videoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            // Don't treat another provider's id, a different episode or the show key as an opaque row.
+            let opaque = !saved && !videoId.contains(":") && !videoId.hasPrefix("tt")
+            guard opaque || (video != id &&
+                SkipTimestampService.title(video, season: season, episode: episode) == id) else { return nil }
+        default:
+            return nil
+        }
+        self.init(metaId: id, season: season, episode: episode, durationSeconds: durationSeconds,
+                  sourceGeneration: sourceGeneration, loadToken: loadToken, videoId: videoId)
+    }
+}
+
+/// Anonymous timestamp reads use the catalogue identity, independently of tracking or submission.
 enum SkipTimestampService {
 
     /// UserDefaults key for the chosen skip-timestamp provider.
@@ -17,6 +47,18 @@ enum SkipTimestampService {
         UserDefaults.standard.string(forKey: providerKey) ?? "both"
     }
 
+    /// A qualifier corroborates the mounted coordinates. It must never supply missing metadata.
+    fileprivate static func title(_ raw: String, season: Int?, episode: Int?) -> String? {
+        guard raw.utf8.count <= 48 else { return nil }
+        let parts = raw.split(separator: ":", omittingEmptySubsequences: false)
+        let id = parts.prefix(raw.hasPrefix("tt") ? 1 : 2).joined(separator: ":")
+        guard supports(metaId: id) else { return nil }
+        if raw == id { return id }
+        guard let episode, episode > 0 else { return nil }
+        if let season, raw == "\(id):\(season):\(episode)" { return id }
+        return AniSkipService.supports(metaId: id) && raw == "\(id):\(episode)" ? id : nil
+    }
+
     /// All skip candidates for a title, merging our own skip.vortx.tv worker (primary, keyless) with
     /// the chosen third-party crowd source(s), the user's optional custom SkipDB-compatible provider,
     /// and AniSkip (anime). The VortX worker already aggregates SkipDB plus capture-on-miss server-side,
@@ -27,21 +69,29 @@ enum SkipTimestampService {
         // Zero and negative unknown durations still omit the direct request's duration parameter.
         guard durationSeconds.isFinite,
               Int(exactly: (durationSeconds * 1000).rounded(.towardZero)) != nil else { return [] }
-        async let vortx   = vortxSkip(imdbId: imdbId, season: season, episode: episode, durationSeconds: durationSeconds)
-        async let custom  = customSkip(imdbId: imdbId, season: season, episode: episode, durationSeconds: durationSeconds)
-        async let aniskip = AniSkipService.candidates(metaId: imdbId, episode: episode, durationSeconds: durationSeconds)
+        guard let id = title(imdbId, season: season, episode: episode) else { return [] }
+        if AniSkipService.supports(metaId: id) {
+            return await AniSkipService.candidates(metaId: id, episode: episode, durationSeconds: durationSeconds)
+        }
+        guard (season == nil) == (episode == nil) else { return [] }
+        if !id.hasPrefix("tt") {
+            guard provider != "skipdb" else { return [] }
+            return await theIntroDB(imdbId: id, season: season, episode: episode, durationSeconds: durationSeconds)
+        }
+        async let vortx   = vortxSkip(imdbId: id, season: season, episode: episode, durationSeconds: durationSeconds)
+        async let custom  = customSkip(imdbId: id, season: season, episode: episode, durationSeconds: durationSeconds)
         let crowd: [SegmentCandidate]
         switch provider {
         case "skipdb":
-            crowd = await skipDB(imdbId: imdbId, season: season, episode: episode, durationSeconds: durationSeconds)
+            crowd = await skipDB(imdbId: id, season: season, episode: episode, durationSeconds: durationSeconds)
         case "both":
-            async let introdb = theIntroDB(imdbId: imdbId, season: season, episode: episode, durationSeconds: durationSeconds)
-            async let skipdb  = skipDB(imdbId: imdbId, season: season, episode: episode, durationSeconds: durationSeconds)
+            async let introdb = theIntroDB(imdbId: id, season: season, episode: episode, durationSeconds: durationSeconds)
+            async let skipdb  = skipDB(imdbId: id, season: season, episode: episode, durationSeconds: durationSeconds)
             crowd = await introdb + skipdb
         default: // "theintrodb"
-            crowd = await theIntroDB(imdbId: imdbId, season: season, episode: episode, durationSeconds: durationSeconds)
+            crowd = await theIntroDB(imdbId: id, season: season, episode: episode, durationSeconds: durationSeconds)
         }
-        return (await vortx) + crowd + (await custom) + (await aniskip)
+        return (await vortx) + crowd + (await custom)
     }
 
     /// Cache key for the VortX worker, bucketed by runtime like the other providers so a different
@@ -439,20 +489,27 @@ actor SkipTimestampStore {
 enum AniSkipService {
     private static let log = Logger(subsystem: "com.stremiox.app", category: "skiptimes")
 
-    /// Cheap sync check (no network) used by the player's skip gate: AniSkip can handle the anime id
-    /// schemes. The actual MAL resolution + fetch happen in `candidates`, which fails soft if they miss.
+    private static func positiveID(_ value: String) -> Int? {
+        guard (1...10).contains(value.utf8.count), value.utf8.allSatisfy({ (48...57).contains($0) }),
+              let number = Int32(value), number > 0 else { return nil }
+        return Int(number)
+    }
+
     static func supports(metaId: String) -> Bool {
-        ["kitsu:", "mal:", "anilist:", "anidb:"].contains { metaId.hasPrefix($0) }
+        guard metaId.hasPrefix("mal:") || metaId.hasPrefix("kitsu:") else { return false }
+        return positiveID(String(metaId.dropFirst(metaId.hasPrefix("mal:") ? 4 : 6))) != nil
     }
 
     static func candidates(metaId: String, episode: Int?, durationSeconds: Double) async -> [SegmentCandidate] {
-        guard durationSeconds > 0, let episode, episode > 0, let mal = await malId(for: metaId) else { return [] }
+        guard durationSeconds > 0, let length = Int(exactly: durationSeconds.rounded(.towardZero)),
+              let episode, (1...10000).contains(episode), supports(metaId: metaId), !Task.isCancelled,
+              let mal = await malId(for: metaId), !Task.isCancelled else { return [] }
         guard var components = URLComponents(string: "https://api.aniskip.com/v2/skip-times/\(mal)/\(episode)") else { return [] }
         components.queryItems = [
             URLQueryItem(name: "types[]", value: "op"),
             URLQueryItem(name: "types[]", value: "ed"),
             URLQueryItem(name: "types[]", value: "recap"),
-            URLQueryItem(name: "episodeLength", value: String(Int(durationSeconds))),
+            URLQueryItem(name: "episodeLength", value: String(length)),
         ]
         guard let url = components.url else { return [] }
         var request = URLRequest(url: url)
@@ -480,23 +537,10 @@ enum AniSkipService {
         }
     }
 
-    /// Resolve a MAL id from a Stremio anime id. `mal:` is direct; `kitsu:` resolves through the Kitsu
-    /// mappings API. `anilist:` / `anidb:` are not mapped yet (they need a relations index), so they
-    /// fail soft to nil.
     private static func malId(for metaId: String) async -> Int? {
-        if metaId.hasPrefix("mal:") {
-            return (metaId.dropFirst(4).split(separator: ":").first).flatMap { Int($0) }
-        }
-        // Take the id token right after the prefix, NOT .last: an episode-qualified id like
-        // "kitsu:123:1:2" must resolve from anime id 123, not the trailing episode number.
-        if metaId.hasPrefix("kitsu:"), let kitsu = metaId.dropFirst(6).split(separator: ":").first, Int(kitsu) != nil {
-            return await kitsuToMal(String(kitsu))
-        }
-        return nil
-    }
-
-    private static func kitsuToMal(_ kitsuId: String) async -> Int? {
-        guard let url = URL(string: "https://kitsu.io/api/edge/anime/\(kitsuId)/mappings") else { return nil }
+        if metaId.hasPrefix("mal:") { return positiveID(String(metaId.dropFirst(4))) }
+        guard metaId.hasPrefix("kitsu:"), let kitsuId = positiveID(String(metaId.dropFirst(6))),
+              let url = URL(string: "https://kitsu.io/api/edge/anime/\(kitsuId)/mappings") else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
         request.setValue("application/vnd.api+json", forHTTPHeaderField: "Accept")
@@ -504,14 +548,15 @@ enum AniSkipService {
               (resp as? HTTPURLResponse)?.statusCode == 200,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rows = obj["data"] as? [[String: Any]] else { return nil }
+        var mapped: Int?
         for row in rows {
-            let attrs = row["attributes"] as? [String: Any]
-            if (attrs?["externalSite"] as? String) == "myanimelist/anime",
-               let ext = attrs?["externalId"] as? String, let id = Int(ext) {
-                return id
-            }
+            guard let attrs = row["attributes"] as? [String: Any],
+                  attrs["externalSite"] as? String == "myanimelist/anime" else { continue }
+            guard let ext = attrs["externalId"] as? String, let id = positiveID(ext),
+                  mapped == nil || mapped == id else { return nil }
+            mapped = id
         }
-        return nil
+        return mapped
     }
 
     private struct Response: Decodable {

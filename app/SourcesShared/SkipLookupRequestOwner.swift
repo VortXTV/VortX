@@ -3,6 +3,7 @@ import CryptoKit
 
 struct SkipLookupRequestOwner<Load: Hashable & Sendable>: Equatable, Sendable {
     let metaId: String
+    private let videoId: String?
     let season: Int?
     let episode: Int?
     let durationSeconds: Double
@@ -18,10 +19,11 @@ struct SkipLookupRequestOwner<Load: Hashable & Sendable>: Equatable, Sendable {
     }
 
     init?(metaId: String, season: Int?, episode: Int?, durationSeconds: Double,
-          sourceGeneration: Int, loadToken: Load?) {
+          sourceGeneration: Int, loadToken: Load?, videoId: String? = nil) {
         guard !metaId.isEmpty, let milliseconds = Self.usableMilliseconds(durationSeconds),
               let loadToken else { return nil }
         self.metaId = metaId
+        self.videoId = videoId
         self.season = season
         self.episode = episode
         self.durationSeconds = durationSeconds

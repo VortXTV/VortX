@@ -39,6 +39,12 @@ enum VortXEdgeAuth {
 actor URLSession {
     static let shared = URLSession()
     var directRequests: [URL] = []
+    var reads: [URL] = []
+    var mappings: String?
+    func prepareAnime(_ value: String?) {
+        mappings = value
+        reads = []
+    }
     var status = 200
     var body = ""
     var proxy: String?
@@ -56,14 +62,22 @@ actor URLSession {
 
     func data(for request: URLRequest) throws -> (Data, URLResponse) {
         let url = request.url!
+        reads.append(url)
         let payload: String
         let code: Int
         if url.path.hasSuffix("/api/segments") {
             directRequests.append(url)
             payload = body
             code = status
+        } else if url.host == "api.theintrodb.org", let mappings {
+            payload = mappings
+            code = 200
+        } else if url.host == "kitsu.io", let mappings {
+            payload = mappings
+            code = 200
         } else if url.host == "api.aniskip.com" {
-            payload = "private-response-marker"
+            payload = mappings == nil ? "private-response-marker" :
+                #"{"found":true,"results":[{"skipType":"op","interval":{"startTime":15,"endTime":105}}]}"#
             code = 200
         } else if url.path == "/skip", let proxy {
             payload = proxy
@@ -110,6 +124,111 @@ enum SkipDBCompatibleTests {
             expect(duration == (seconds > 0 ? whole.map(String.init) : nil), "duration query at \(seconds)")
         }
         return rows
+    }
+
+    static func mountedOwners() {
+        typealias Owner = SkipLookupRequestOwner<Int>
+        func owner(_ title: String, _ video: String, _ season: Int?, _ number: Int?,
+                   type: String = "series", saved: Bool = false, source: Int = 1, token: Int = 7) -> Owner? {
+            Owner(libraryId: title, videoId: video, type: type, saved: saved, season: season, episode: number,
+                  durationSeconds: 1440, sourceGeneration: source, loadToken: token)
+        }
+        let first = owner("kitsu:720", "kitsu:720:1:2", 1, 2)
+        expect(first?.metaId == "kitsu:720" && first?.episode == 2, "current episode")
+        expect(owner("kitsu:720:1:2", "kitsu:720:1:2", 1, 2)?.metaId == "kitsu:720", "strip proven qualifier")
+        expect(owner("kitsu:720", "kitsu:720:2", nil, 2, saved: true)?.season == nil &&
+               owner("kitsu:720", "kitsu:720:2", nil, 2, saved: true)?.episode == 2, "anime can omit season")
+        expect(owner("mal:42", "mal:42:1:2", 1, 2, saved: true)?.metaId == "mal:42", "saved anime episode")
+        expect(owner("tmdb:101", "tmdb:101", nil, nil, type: "movie")?.metaId == "tmdb:101", "TMDb movie")
+        expect(owner("tmdb:movie:101", "tmdb:movie:101", nil, nil, type: "movie")?.metaId == "tmdb:101",
+               "typed TMDb film retains its domain")
+        expect(owner("tmdb:tv:101", "tmdb:101:3:4", 3, 4)?.metaId == "tmdb:101", "typed TMDb series")
+        expect(owner("tvdb:702", "tvdb:702:0:3", 0, 3)?.season == 0, "TVDb numbered special")
+        expect(owner("tt1234567", "local-video", 1, 2) != nil, "catalogue episode with an opaque video ID")
+        for bad in [
+            owner("mal:42", "mal:42:1:2", 1, nil), owner("kitsu:720", "kitsu:720:1:2", 1, 3),
+            owner("kitsu:720", "kitsu:720:1:3", 2, 3), owner("kitsu:720", "kitsu:721:1:2", 1, 2),
+            owner("mal:42", "opaque", 1, 2, saved: true), owner("anilist:42", "anilist:42:1:2", 1, 2),
+            owner("tvdb:702", "tvdb:702", nil, nil), owner("tt1234567", "tt1234567", nil, nil),
+            owner("tvdb:702", "tvdb:702:0:3", nil, 3), owner("tvdb:702", "tvdb:702:0:0", 0, nil),
+            owner("tmdb:tv:101", "tmdb:tv:101", nil, nil, type: "movie"),
+            owner("tmdb:movie:101", "tmdb:101:3:4", 3, 4),
+            owner("tmdb:10000001", "tmdb:10000001", nil, nil, type: "movie"),
+            owner("tvdb:100000001", "tvdb:100000001:1:2", 1, 2),
+            owner("tmdb:101", "tmdb:101:1:2", nil, nil, type: "movie"),
+            owner("tmdb:101", "tmdb:101", nil, nil, type: "tv")
+        ] { expect(bad == nil, "decline unverified title and episode") }
+        let otherVideo = owner("kitsu:720", "another-video", 1, 2)
+        expect(otherVideo != nil && first?.canPublish(current: otherVideo, isCancelled: false) == false,
+               "distinct video id with identical display coordinates retires the first reply")
+        for changed in [
+            owner("kitsu:720", "kitsu:720:1:3", 1, 3),
+            owner("kitsu:720", "kitsu:720:1:2", 1, 2, source: 2),
+            owner("kitsu:720", "kitsu:720:1:2", 1, 2, token: 8)
+        ] { expect(first?.canPublish(current: changed, isCancelled: false) == false, "discard late reply") }
+    }
+
+    static func catalogueRequests() async {
+        let film = #"{"tvdb_id":702,"type":"movie","intro":[{"start_ms":0,"end_ms":12000}]}"#
+        let special = #"{"tvdb_id":702,"type":"tv","credits":[{"start_ms":1340000,"end_ms":1380000}],"post_credit":[{"start_ms":1380000,"end_ms":1440000}]}"#
+        for (id, season, episode, payload, expected) in [
+            ("tmdb:101", nil, nil, film, "tmdb_id=101&duration_ms=1440000"),
+            ("tvdb:702", 0, 3, special, "tvdb_id=702&season=0&episode=3&duration_ms=1440000")
+        ] as [(String, Int?, Int?, String, String)] {
+            await URLSession.shared.prepareAnime(payload)
+            UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+            UserDefaults.standard.setVolatileDomain([SkipTimestampService.providerKey: "both"],
+                                                    forName: UserDefaults.argumentDomain)
+            let segments = await SkipTimestampService.candidates(imdbId: id, season: season, episode: episode,
+                                                                  durationSeconds: 1440)
+            let reads = await URLSession.shared.reads
+            expect(reads.map(\.absoluteString) == ["https://api.theintrodb.org/v4/media?" + expected],
+                   "non-IMDb title stays with the chosen v4 provider")
+            expect(segments.count == 1 && segments.first?.end == (season == nil ? 12 : 1380),
+                   "the post-credit scene stays outside the supplied credits boundary")
+        }
+        UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain([SkipTimestampService.providerKey: "skipdb"],
+                                                forName: UserDefaults.argumentDomain)
+        await URLSession.shared.prepareAnime(film)
+        _ = await SkipTimestampService.candidates(imdbId: "tmdb:101", season: nil, episode: nil, durationSeconds: 1499)
+        expect(await URLSession.shared.reads.isEmpty, "do not switch providers to resolve an unsupported key")
+        await URLSession.shared.prepareAnime(nil)
+    }
+
+    static func mountedAnime() async {
+        for id in ["anidb:3", "anilist:33", "mal:", "mal:0", "mal:-1", "mal:+1", "mal:2147483648",
+                   "kitsu:..", "kitsu:٣", "kitsu:0", "kitsu:1?ep=2", "kitsu:1:", "mal:1:bogus"] {
+            expect(!SkipTimestampService.supports(metaId: id), "unmapped or malformed id \(id)")
+        }
+        let mapping = #"{"attributes":{"externalSite":"myanimelist/anime","externalId":"42"}}"#
+        func readEpisode(_ id: String, _ episode: Int?, _ rows: String) async -> ([SegmentCandidate], [URL]) {
+            await URLSession.shared.prepareAnime("{\"data\":[\(rows)]}")
+            let spans = await SkipTimestampService.candidates(imdbId: id, season: 1, episode: episode,
+                                                              durationSeconds: 1440)
+            return (spans, await URLSession.shared.reads)
+        }
+        let direct = await readEpisode("mal:42", 2, "")
+        expect(direct.1.map(\.path) == ["/v2/skip-times/42/2"], "direct MAL, no mapping or unrelated requests")
+        let kitsu = await readEpisode("kitsu:720:1:2", 2, mapping)
+        expect(kitsu.1.map(\.path) == ["/api/edge/anime/720/mappings", "/v2/skip-times/42/2"],
+               "mapping is for the title, timestamps for this episode")
+        expect(kitsu.0 == direct.0 && direct.0.first?.end == 105, "same opening after mapping")
+        let other = mapping.replacingOccurrences(of: "42", with: "84")
+        for bad in ["", mapping + "," + other, mapping.replacingOccurrences(of: "42", with: "-42"),
+                    mapping.replacingOccurrences(of: "42", with: "0"),
+                    mapping.replacingOccurrences(of: #""42""#, with: "42"),
+                    mapping.replacingOccurrences(of: "myanimelist/anime", with: "myanimelist/manga")] {
+            let miss = await readEpisode("kitsu:720", 2, bad)
+            expect(miss.0.isEmpty && miss.1.map(\.path) == ["/api/edge/anime/720/mappings"],
+                   "missing, unrelated or ambiguous mapping ends lookup")
+        }
+        for (id, number) in [("mal:42", nil), ("kitsu:720", 0), ("mal:42", 10001),
+                             ("kitsu:720:1:3", 2), ("mal:42:1:3", 2)] {
+            let bad = await readEpisode(id, number, mapping)
+            expect(bad.1.isEmpty && bad.0.isEmpty, "missing or mismatched anime episode \(id)")
+        }
+        await URLSession.shared.prepareAnime(nil)
     }
 
     static func lookupPrivacy() async {
@@ -312,6 +431,9 @@ enum SkipDBCompatibleTests {
         expect(proxy.count == 1 && proxy.first?.confidence == 0.95, "proxy retains independent contract")
         expect(await SkipTimestampStore().entry(for: "vortx:tt1234567:1:2:4900")?.spans.count == 1,
                "proxy key and disk row unchanged")
+        mountedOwners()
+        await catalogueRequests()
+        await mountedAnime()
         await lookupPrivacy()
         print("Apple direct SkipDB \(checks - failures)/\(checks) passed")
         if failures > 0 { exit(1) }

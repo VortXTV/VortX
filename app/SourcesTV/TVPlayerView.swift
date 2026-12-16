@@ -11226,10 +11226,11 @@ struct TVPlayerView: View {
     /// pill simply appears once the result lands, normally well before the intro is reached.
     private var currentSkipLookupOwner: SkipLookupRequestOwner<PlayerLoadToken>? {
         guard let m = curMeta, pendingAdvance == nil,
-              SkipTimestampService.supports(metaId: m.libraryId),
+              !isTrailer, !isCurrentLiveStream,
               let loadToken = coordinator.player?.activeLoadToken,
               assetSanityAttempt.isAccepted(owner: loadToken) else { return nil }
-        return SkipLookupRequestOwner(metaId: m.libraryId, season: m.season, episode: m.episode,
+        return SkipLookupRequestOwner(libraryId: m.libraryId, videoId: m.videoId, type: m.type,
+                                      saved: downloadedPlayback != nil, season: m.season, episode: m.episode,
                                       durationSeconds: duration, sourceGeneration: sourceSwitchGeneration,
                                       loadToken: loadToken)
     }
