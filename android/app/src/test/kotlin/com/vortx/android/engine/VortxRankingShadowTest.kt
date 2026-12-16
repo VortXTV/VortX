@@ -402,6 +402,50 @@ class VortxRankingShadowTest {
         assertSame(baseline.best, observed.best)
     }
 
+    @Test fun wholeBatchesKeepTheLatePreferredReleaseAndOnlyReportOversizeAfterPublication() = runBlocking {
+        val reports = mutableListOf<String>()
+        val fake = Fake { error("A skipped comparison must not reach the runtime") }
+        var consent = true
+        val shadow = VortxRankingShadow({ consent }, fake, reports::add, gradeEnabled = { true })
+        val previous = StreamRanking.reading()
+        try {
+            for (count in listOf(63, 64, 65, 112)) {
+                val preferred = instant.copy(id = "last", title = "2160p BluRay", url = "private-preferred")
+                val rows = List(count - 1) { instant.copy(id = "row-$it", title = "720p", url = "private-$it") } + preferred
+                val raw = listOf(StreamGroup(instant.addon, rows))
+                fun assemble(observe: ((List<StreamGroup>) -> Unit)?) = SourceListModel.assemble(
+                    raw, emptyList(), emptyList(), emptyList(), emptyList(), SourceListModel.Context(), onEligible = observe)
+                val baseline = assemble(null)
+                var captured = emptyList<StreamGroup>()
+                val observed = assemble { captured = it }
+                assertEquals(baseline, observed)
+                assertSame(preferred, observed.best)
+                assertEquals(count, observed.groups.sumOf { it.streams.size })
+                val owner = checkNotNull(PlaybackOwnerEpoch.capture())
+                val sample = checkNotNull(VortxRankingShadow.capture(captured, observed.groups, owner,
+                    VortxRankingShadow.Mode.GRADE, MediaType.MOVIE, null))
+                assertSame(observed.groups, sample.displayed)
+                if (count <= 64) {
+                    assertEquals(count, sample.eligible.sumOf { it.streams.size })
+                    assertFalse(sample.overLimit)
+                } else {
+                    assertTrue(sample.overLimit && sample.eligible.isEmpty())
+                    shadow.compare(this, sample) { true }?.join()
+                    shadow.compare(this, sample) { false }?.join()
+                    consent = false
+                    shadow.compare(this, sample) { true }?.join()
+                    consent = true
+                    PlaybackOwnerEpoch.invalidate()
+                    shadow.compare(this, sample) { true }?.join()
+                }
+            }
+            assertEquals(listOf("source_grade skipped=over_limit", "source_grade skipped=over_limit"), reports)
+            assertEquals(0, fake.opens)
+        } finally {
+            StreamRanking.installReading(previous)
+        }
+    }
+
     @Test fun explicitAddonOrderPreservesRowsAndPickWithoutComparison() {
         val raw = listOf(StreamGroup("one", listOf(first, second)), StreamGroup("two", listOf(instant, equal)))
         val defaults = SourceListModel.Context()

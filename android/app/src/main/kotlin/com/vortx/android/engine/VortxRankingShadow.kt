@@ -61,11 +61,21 @@ internal class VortxRankingShadow(
                     else -> return null
                 }
             }
+            val before = count(eligible)
+            val after = count(displayed)
+            if (before < 2 || after < 2) return null
+            // Never query a prefix. Keep only the display identity used by the publication
+            // fence, so the original source order cannot escape through a skipped comparison.
+            if (before > MAX_ROWS || after > MAX_ROWS) {
+                return Input(emptyList(), displayed, series, owner, mode, overLimit = true)
+            }
             return Input(eligible, displayed, series, owner, mode)
         }
 
-        fun bounded(groups: List<StreamGroup>): Boolean =
-            groups.size <= MAX_ROWS && groups.sumOf { it.streams.size.toLong() } in 2L..MAX_ROWS
+        private fun count(groups: List<StreamGroup>): Long =
+            if (groups.size > MAX_ROWS) MAX_ROWS + 1L else groups.sumOf { it.streams.size.toLong() }
+
+        fun bounded(groups: List<StreamGroup>): Boolean = count(groups) in 2L..MAX_ROWS
     }
 
     class Input(
@@ -74,6 +84,7 @@ internal class VortxRankingShadow(
         val series: Boolean,
         val owner: PlaybackOwnerToken,
         val mode: Mode = Mode.LEGACY,
+        val overLimit: Boolean = false,
     )
 
     private val busy = AtomicBoolean()
@@ -84,6 +95,11 @@ internal class VortxRankingShadow(
         if (!admitted() || !busy.compareAndSet(false, true)) return null
         return scope.launch {
             if (!admitted() || !current()) return@launch
+            val category = if (input.mode == Mode.GRADE) "source_grade" else "source_order"
+            if (input.overLimit) {
+                report("$category skipped=over_limit")
+                return@launch
+            }
             // The publication witness belongs to the caller. Keep the timeout job when hopping back.
             val caller = currentCoroutineContext().minusKey(Job)
             val start = System.nanoTime()
@@ -103,7 +119,6 @@ internal class VortxRankingShadow(
             currentCoroutineContext().ensureActive()
             val elapsed = (System.nanoTime() - start) / 1_000_000
             if (elapsed < timeoutMs && current() && admitted()) {
-                val category = if (input.mode == Mode.GRADE) "source_grade" else "source_order"
                 report("$category $result durationMs=$elapsed")
             }
         }.also { it.invokeOnCompletion { busy.set(false) } }

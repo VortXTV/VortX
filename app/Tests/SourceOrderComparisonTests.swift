@@ -273,8 +273,8 @@ struct VortxCABI: VortxRuntimeABI {
         require(accepted() == nil && Trial.admission(for: fresh, rankedHashes: ["instant"]) == nil &&
                 Trial.admission(for: fresh, rankedHashes: [])?.capture == 1, "retired owner or inherited cache excluded")
         let many = Set((0...64).map(String.init))
-        require(Trial.admission(for: .init(confirmedCacheSnapshot: (1, many)), rankedHashes: many) == nil,
-                "oversized cache is skipped")
+        require(Trial.admission(for: .init(confirmedCacheSnapshot: (1, many)), rankedHashes: many)?.capture == 1,
+                "oversized cache can report a skipped batch to the current diagnostic owner")
         RemoteConfig.snapshot.on = false
         require(Trial.admission(for: fresh, rankedHashes: []) == nil, "feature revoked while diagnostics still on")
         let first = try row("1080p WEB-DL", file: 1)
@@ -345,6 +345,47 @@ struct VortxCABI: VortxRuntimeABI {
         #endif
         RemoteConfig.snapshot.on = true
         let always = { @MainActor @Sendable () -> Bool in true }
+        let oversizeReports = OSAllocatedUnfairLock(initialState: [String]())
+        let skip: @MainActor @Sendable (Trial.Report) -> Void = { report in
+            precondition(report.overLimit && report.agreement == nil)
+            oversizeReports.withLock { $0.append(report.diagnostic) }
+        }
+        let neverOpen: @Sendable () throws -> Trial.Connection = { preconditionFailure("Opened an oversized comparison") }
+        let worker = StreamRanking.WorkerPreferences(source: prefs(avoid: ["hidden"], behavior: "rank"), audioLanguages: [], isKids: true)
+        for count in [63, 64, 65, 112] {
+            let preferred = try row("2160p BluRay", file: count)
+            let groups = [group(Array(repeating: first, count: count - 1) + [preferred])]
+            var batch: Trial.Batch?
+            let host = StreamRanking.capturedPresentation(groups, preferences: worker,
+                continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+            let observed = StreamRanking.capturedPresentation(groups, preferences: worker,
+                continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [],
+                observeOrder: { rows, chosen in
+                    batch = Trial.Batch(groups: rows, ranked: chosen, cachedHashes: [], episode: false)
+                })
+            precondition(host.0 == observed.0 && host.1 == observed.1)
+            precondition(observed.0.flatMap(\.streams).count == count && observed.1 == preferred)
+            guard let batch else { preconditionFailure("Dropped batch") }
+            if count <= 64 {
+                precondition(batch.input?.ranked.count == count)
+            } else {
+                precondition(batch.input == nil)
+                _ = Trial.start(batch, mode: .legacy, current: always, open: neverOpen, consume: skip)
+                _ = Trial.start(batch, mode: .legacy, current: { false }, open: neverOpen, consume: skip)
+                VXProbe.enabled = false
+                _ = Trial.start(batch, mode: .legacy, current: always, open: neverOpen, consume: skip)
+                VXProbe.enabled = true
+            }
+        }
+        precondition(oversizeReports.withLock { $0 } == Array(repeating: "source order skipped=over_limit", count: 2))
+        let cacheBatch = Trial.Batch(groups: pair.groups, ranked: pair.ranked, cachedHashes: many, episode: false)!
+        precondition(cacheBatch.input == nil && fixture(pair.groups, cached: many) == nil)
+        RemoteConfig.snapshot.grades = true
+        let prior = Trial.oversizedGrades
+        _ = Trial.start(cacheBatch, mode: .grades, current: always, open: neverOpen, consume: { Trial.recordGrade($0) })
+        precondition(Trial.oversizedGrades == prior + 1 && Trial.latestGradeReport?.overLimit == true)
+        RemoteConfig.snapshot.grades = false
+        print("PASS: 63/64/65/112 rows keep the late preferred release, skips require consent and never open the runtime")
         let messages = OSAllocatedUnfairLock(initialState: [String]())
         let record: @MainActor @Sendable (Trial.Report) -> Void = { report in
             messages.withLock { $0.append(report.diagnostic) }

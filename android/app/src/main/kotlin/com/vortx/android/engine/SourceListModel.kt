@@ -343,7 +343,7 @@ class SourceListModel(
             rawGroupsHash = raw.hashCode(),
             mediaServerGroupsHash = media.hashCode(),
         )
-        comparison = if (compareOwner == null || mode == null) null else eligible?.takeIf(VortxRankingShadow::bounded)?.let {
+        comparison = if (compareOwner == null || mode == null) null else eligible?.let {
             VortxRankingShadow.capture(it, assembled.groups, compareOwner, mode, comparisonType, ctx.streamId)
         }
         playerOrder.prepare(assembled.requestGeneration, assembled.groups)

@@ -714,7 +714,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             } else {
                 orderRows = nil
             }
-            var comparison: SourceOrderComparison.Input?
+            var comparison: SourceOrderComparison.Batch?
             let (ranked, rankedBest, rankedTiers, rankedResOpts) =
                 StreamRanking.capturedPresentation(assembled, preferences: workerPreferences,
                     continuity: ctx.continuity, pin: ctx.pin, sticky: sticky,
@@ -722,7 +722,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     titleMatch: ctx.titleMatch, titleMatchThreshold: ctx.titleMatchThreshold,
                     orderRows: orderRows,
                     observeOrder: comparisonOwner != nil ? { admitted, eligible in
-                        comparison = SourceOrderComparison.Input(groups: admitted, ranked: eligible,
+                        comparison = SourceOrderComparison.Batch(groups: admitted, ranked: eligible,
                             cachedHashes: cachedHashes, episode: ctx.streamId != nil)
                     } : nil)
             let sample = comparison

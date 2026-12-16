@@ -40,11 +40,29 @@ enum SourceOrderComparison {
     /// compare it when the same facts are confirmed in the current credential generation.
     @MainActor static func admission(for cache: DebridCacheAwareness, rankedHashes: Set<String>)
         -> Admission? {
-        guard let mode = activeMode, rankedHashes.count <= 64 else { return nil }
+        guard let mode = activeMode else { return nil }
         let snapshot = cache.confirmedCacheSnapshot
         guard snapshot.hashes == rankedHashes,
               CredentialScopeRegistry.shared.isCurrent(snapshot.capture) else { return nil }
         return Admission(capture: snapshot.capture, mode: mode)
+    }
+
+    /// Preserve a skip on a current, consented page without flattening or sending a prefix.
+    /// The cache snapshot is retained only to recheck ownership at publication.
+    struct Batch: Sendable {
+        let input: Input?
+        let cachedHashes: Set<String>
+
+        init?(groups: [CoreStreamSourceGroup], ranked: [Row], cachedHashes: Set<String>, episode: Bool) {
+            guard ranked.count >= 2 else { return nil }
+            self.cachedHashes = cachedHashes
+            if Input.exceedsLimit(groups, ranked, cachedHashes) {
+                input = nil
+            } else {
+                guard let sample = Input(groups: groups, ranked: ranked, cachedHashes: cachedHashes, episode: episode) else { return nil }
+                input = sample
+            }
+        }
     }
 
     struct Input: Sendable {
@@ -53,9 +71,13 @@ enum SourceOrderComparison {
         let cachedHashes: Set<String>
         let episode: Bool
 
+        fileprivate static func exceedsLimit(_ groups: [CoreStreamSourceGroup], _ ranked: [Row], _ cache: Set<String>) -> Bool {
+            cache.count > 64 || ranked.count > 64 || groups.count > 64 ||
+                groups.reduce(0, { $0 + $1.streams.count }) > 64
+        }
+
         init?(groups: [CoreStreamSourceGroup], ranked: [Row], cachedHashes: Set<String>, episode: Bool) {
-            guard (2...64).contains(ranked.count), groups.count <= 64,
-                  groups.reduce(0, { $0 + $1.streams.count }) <= 64 else { return nil }
+            guard ranked.count >= 2, !Self.exceedsLimit(groups, ranked, cachedHashes) else { return nil }
             for (_, _, stream) in ranked {
                 let fields = [stream.name, stream.description, stream.behaviorHints?.filename, stream.infoHash]
                 guard fields.allSatisfy({ ($0?.utf16.prefix(1025).count ?? 0) <= 1024 }) else { return nil }
@@ -71,8 +93,10 @@ enum SourceOrderComparison {
         let count: Int
         let agreement: Int?
         let milliseconds: UInt64
+        var overLimit = false
 
         var diagnostic: String {
+            if overLimit { return "source order skipped=over_limit" }
             let result = agreement.map { "agreement=\($0)/\(count)" } ?? "rejected"
             return "source order \(result) durationMs=\(milliseconds)"
         }
@@ -80,7 +104,24 @@ enum SourceOrderComparison {
 
     // A single in-memory aggregate for a local probe. VXProbe.log also writes to the system log.
     @MainActor private(set) static var latestGradeReport: Report?
-    @MainActor static func recordGrade(_ report: Report) { latestGradeReport = report }
+    @MainActor private(set) static var oversizedGrades = 0
+    @MainActor static func recordGrade(_ report: Report) {
+        if report.overLimit { oversizedGrades += 1 }
+        latestGradeReport = report
+    }
+
+    @discardableResult
+    @MainActor static func start(_ batch: Batch, mode: Mode,
+                                 current: @escaping @MainActor @Sendable () -> Bool,
+                                 open: @escaping @Sendable () throws -> Connection = openRuntime,
+                                 consume: @escaping @MainActor @Sendable (Report) -> Void) -> Task<Void, Never>? {
+        if let sample = batch.input {
+            return start(sample, mode: mode, current: current, open: open, consume: consume)
+        }
+        guard !Task.isCancelled, current(), activeMode == mode else { return nil }
+        consume(Report(count: 0, agreement: nil, milliseconds: 0, overLimit: true))
+        return nil
+    }
 
     // One comparison across all screens, with no backlog. A slow synchronous query retains its slot
     // until the handle is closed, even if the initiating screen has already gone away.
