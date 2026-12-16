@@ -79,6 +79,17 @@ for (const reverse of [false, true]) {
   });
 }
 
+test("a WEB tag can precede a file size and HDRip alone does not add HDR", () => {
+  for (const text of ["1080p WEB 1.8 GiB", "Film.1080p.WEB 760MB", "720p WEB · 2 GB"]) {
+    assert.equal(sourceOf(ranking.flavorTags(stream("a", { text }))), "WEB", text);
+  }
+  for (const text of ["The.Web.2026.1080p", "1080p Web of Lies", "1080p The Web 1.8 GiB", "1080p WEB 2 GB/s"]) {
+    assert.equal(sourceOf(ranking.flavorTags(stream("a", { text }))), "", text);
+  }
+  assert.ok(!ranking.flavorTags(stream("a", { text: "Film.1080p.HDRip" })).includes("HDR"));
+  assert.ok(ranking.flavorTags(stream("a", { text: "Film.1080p.HDRip.HDR10" })).includes("HDR10"));
+});
+
 test("the picker retains the selected stream and shows the same range and source as Watch", () => {
   for (const [text, expected] of [["1080p DV BluRay", "Dolby Vision · BluRay"],
     ["The Web.2026.1080p HDTV", "Standard"], ["The.Web.2026.1080p.AMZN.WEB", "WEB"],

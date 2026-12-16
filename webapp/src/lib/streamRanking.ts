@@ -695,7 +695,9 @@ const AVC_RE = boundedPattern("avc");
 const DISC_RIP_RE = boundedPattern("b[dr][ ._-]?rip");
 const WEB_DOWNLOAD_RE = boundedPattern("web[ ._-]?(?:dl|hd|cap)");
 const WEB_RIP_RE = boundedPattern("web[ ._-]?rip");
-const WEB_RE = boundedPattern("web");
+// A title can contain Web. Keep a standalone label, a service tag or a tag
+// following the height, with an optional trailing file size.
+const WEB_RE = /(?<![a-z0-9])(?:^\s*web\s*$|amzn[ ._-]web|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?:[\s·]+[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b)?\s*$)(?![a-z0-9])/;
 const HDTV_RE = boundedPattern("hdtv");
 const DVD_RIP_RE = boundedPattern("dvd[ ._-]?rip");
 
@@ -786,9 +788,6 @@ function flavorTagsIn(s: Stream, t: string): string[] {
   if (isDolbyVisionDisplay(t)) tags.push("DV");
   const hdr = hdrLabel(t);
   if (hdr) tags.push(hdr);
-  // The shared search fixture keeps this legacy pill for HDRip. It is not
-  // affirmative range evidence for scoring, Watch or the HDR-only filter.
-  else if (bounded(t, "hdrip")) tags.push("HDR");
   const parsed = [audioFormatTag(t), channelTag(t), videoCodecTag(t)];
   for (const tag of parsed) if (tag) tags.push(tag);
   if (isCached(s, qualityText(s))) tags.push("Cached");

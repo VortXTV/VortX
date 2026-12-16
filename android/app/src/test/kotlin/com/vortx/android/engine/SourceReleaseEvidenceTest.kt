@@ -78,6 +78,12 @@ class SourceReleaseEvidenceTest {
             "UHD 720 × 576 Blu.Ray" to "576p · BluRay",
             "AMZN.WEB.2560x1440" to "1440p · WEB",
             "The.Web.2026.1080p.HDTV" to "1080p",
+            "1080p WEB 1.8 GiB" to "1080p · WEB",
+            "Film.1080p.WEB 760MB" to "1080p · WEB",
+            "1080p WEB · 2 GB" to "1080p · WEB",
+            "1080p The Web 1.8 GiB" to "1080p",
+            "1080p Web of Lies" to "1080p",
+            "1080p WEB 2 GB/s" to "1080p",
             "Show_1080p_DV_WEBRip" to "1080p · DV · WEB",
             "540p BluRay Remux" to "540p · Remux",
         )) {

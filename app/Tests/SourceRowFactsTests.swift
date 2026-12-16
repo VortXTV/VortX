@@ -294,10 +294,11 @@ private func checkReleaseBoundaries(_ failures: inout Failures) throws {
     let plain = direct("1080p")
     let broadcast = direct("The.Web.1080p.HDTV")
     failures.check("HDTV", "only the resolution matches", StreamRanking.continuityBonus(broadcast, hint: "1080p.amzn.web"), 800)
-    for title in ["The Web 2024 1080p", "Web.2024.1080p", "1080p The Web"] {
+    for title in ["The Web 2024 1080p", "Web.2024.1080p", "1080p The Web", "1080p Web of Lies", "The Web 1.8 GiB", "1080p WEB 2 GB/s"] {
         failures.check(title, "not a release class", StreamRanking.releaseFlavor(direct(title)), "")
     }
-    for label in ["WEB", "1080p WEB", "Film.1080p.AMZN.WEB.x264", "1080p.web"] {
+    for label in ["WEB", "1080p WEB", "Film.1080p.AMZN.WEB.x264", "1080p.web",
+                  "1080p WEB 1.8 GiB", "Film.1080p.WEB 760MB", "720p WEB · 2 GB"] {
         failures.check(label, "web release", StreamRanking.releaseFlavor(direct(label)), "WEB")
     }
     for label in ["720 × 404", "720 x 404", "720×404", "720x404"] {

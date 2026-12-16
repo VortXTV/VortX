@@ -319,19 +319,14 @@ object StreamRanking {
         "hdtv" in text && boundedMatch(text, "hdtv") -> ReleaseClass.HDTV
         "dvd" in text && boundedMatch(text, "dvd[ ._-]?rip") -> ReleaseClass.DVD
         text.contains("tvrip") || text.contains("satrip") || "pdtv" in text && boundedMatch(text, "pdtv") -> ReleaseClass.TV
-        "web" in text && bareWebTag(text) -> ReleaseClass.WEB
+        "web" in text && bareWeb.containsMatchIn(text) -> ReleaseClass.WEB
         else -> null
     }
 
-    private fun bareWebTag(text: String): Boolean {
-        val label = text.trim()
-        if (label == "web" || boundedMatch(label, "amzn[ ._-]web")) return true
-        if (!label.endsWith("web")) return false
-        val preceding = label.dropLast(3)
-        val prefix = preceding.trimEnd { it.isWhitespace() || it in "._-" }
-        if (prefix.length == preceding.length) return false
-        return knownResolution(prefix.takeLastWhile { it.isLetterOrDigit() || it == '×' }) != null
-    }
+    // A terminal WEB after a height may also have the selected file's size.
+    private val bareWeb = Regex(
+        """(?<![a-z0-9])(?:^\s*web\s*$|amzn[ ._-]web|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?:[\s·]+[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b)?\s*$)(?![a-z0-9])""",
+    )
 
     private fun sourceGrade(text: String): Int? = releaseClass(text)?.score
 
