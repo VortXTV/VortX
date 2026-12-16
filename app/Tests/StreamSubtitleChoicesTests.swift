@@ -47,6 +47,14 @@ struct CoreDescriptor {
         let peers = StreamSubtitleChoices.offered(by: try decode([first, unlabelled] as [Any]),
             base: base, installed: [addon], disabled: [], session: session, excluding: [])
         precondition(peers[0].displayTitle != peers[1].displayTitle && peers[1].forced)
+        let sibling = unlabelled.merging(["id": "second-signs", "url": host + "/second.srt"]) { _, value in value }
+        let forced = StreamSubtitleChoices.offered(by: try decode([unlabelled, sibling]),
+            base: base, installed: [addon], disabled: [], session: session, excluding: [])
+        precondition(forced.count == 2 && forced[0].displayTitle != forced[1].displayTitle)
+        for key in ["headers", "requestHeaders", "proxyHeaders", "drm", "drmInfo", "license", "licenseUrl"] {
+            let restricted = try decode([first], fields: ["behaviorHints": [key: ["example": "demo"]]])
+            precondition(restricted.streamSubtitles.isEmpty)
+        }
         precondition(!offered(current: UUID()).contains(files[0]))
         precondition(offered([], []).isEmpty && offered([], [addon, addon]).isEmpty)
         precondition(offered(disabled: [base]).isEmpty)

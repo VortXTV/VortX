@@ -1949,10 +1949,13 @@ extension CoreStream {
         fileMustInclude = try container.decodeIfPresent(String.self, forKey: .fileMustInclude)
         vortxProvider = try container.decodeIfPresent(String.self, forKey: .vortxProvider)
         if container.contains(.subtitles), let url, ytId == nil, externalUrl == nil, vortxProvider == nil,
-           infoHash == nil, nzbUrl == nil, nzbUrls == nil, servers == nil, behaviorHints?.proxyHeaders == nil,
-           ![CodingKeys.headers, .requestHeaders, .proxyHeaders, .drm, .drmInfo, .license, .licenseUrl].contains(where: container.contains),
+           infoHash == nil, nzbUrl == nil, nzbUrls == nil, servers == nil,
            let rows = try? container.superDecoder(forKey: .subtitles) {
-            streamSubtitles = StreamSubtitle.read(from: rows, stream: url)
+            let hints = try? container.nestedContainer(keyedBy: CodingKeys.self, forKey: .behaviorHints)
+            let unsupported: [CodingKeys] = [.headers, .requestHeaders, .proxyHeaders, .drm, .drmInfo, .license, .licenseUrl]
+            if !unsupported.contains(where: { container.contains($0) || hints?.contains($0) == true }) {
+                streamSubtitles = StreamSubtitle.read(from: rows, stream: url)
+            }
         }
     }
 }
