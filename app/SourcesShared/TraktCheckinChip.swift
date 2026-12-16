@@ -27,6 +27,7 @@ struct TraktCheckinChip: View {
     @AppStorage(ExternalSyncToggle.traktCheckin) private var enabled = false
 
     @State private var conflictUntil: Date?
+    @State private var confirmation: TraktCheckinModel.Confirmation?
     @State private var showConflict = false
     @State private var errorMessage: String?
     @State private var showError = false
@@ -34,17 +35,18 @@ struct TraktCheckinChip: View {
     var body: some View {
         if enabled, TraktAuth.storedSessionID != nil, let meta = core.metaDetails?.meta {
             let isSeries = EpisodePlaybackIdentity.usesSeriesLifecycle(type: meta.type)
-            if TraktCheckinModel.canOffer(isSeries: isSeries, season: season, episode: episode) {
-                let key = TraktCheckinModel.key(id: meta.id, season: season, episode: episode)
+            let key = TraktCheckinModel.key(id: meta.id, season: season, episode: episode)
+            if TraktCheckinModel.canOffer(isSeries: isSeries, season: season, episode: episode),
+               let displayed = TraktCheckinModel.confirmation(key: key) {
                 let isActive = model.isActive(key)
-                Button { act(meta, isSeries: isSeries, isActive: isActive) } label: {
+                Button { act(meta, isSeries: isSeries, isActive: isActive, displayed: displayed) } label: {
                     Label(label(isActive: isActive), systemImage: isActive ? "eye.fill" : "eye")
                 }
                 .buttonStyle(ChipButtonStyle(selected: isActive))
                 .disabled(model.working)
                 .alert("Already watching something", isPresented: $showConflict) {
-                    Button("Keep it", role: .cancel) {}
-                    Button("Check in here") { replace(meta, isSeries: isSeries) }
+                    Button("Keep it", role: .cancel) { confirmation = nil }
+                    Button("Check in here") { replace(meta, isSeries: isSeries, displayed: displayed) }
                 } message: {
                     Text(conflictMessage)
                 }
@@ -74,32 +76,35 @@ struct TraktCheckinChip: View {
         return "Trakt already shows you as watching something else until \(until.formatted(date: .omitted, time: .shortened)). Checking in here will stop that."
     }
 
-    private func act(_ meta: CoreMetaItem, isSeries: Bool, isActive: Bool) {
+    private func act(_ meta: CoreMetaItem, isSeries: Bool, isActive: Bool, displayed: TraktCheckinModel.Confirmation) {
         Task {
             if isActive {
-                await model.cancelActive()
+                await model.cancelActive(confirmation: displayed)
                 return
             }
-            let outcome = await model.checkIn(id: meta.id, isSeries: isSeries,
+            let outcome = await model.checkIn(confirmation: displayed, id: meta.id, isSeries: isSeries,
                                               season: season, episode: episode, title: meta.name)
-            handle(outcome)
+            handle(outcome, displayed: displayed)
         }
     }
 
-    private func replace(_ meta: CoreMetaItem, isSeries: Bool) {
+    private func replace(_ meta: CoreMetaItem, isSeries: Bool, displayed: TraktCheckinModel.Confirmation) {
+        guard confirmation == displayed else { return }
+        confirmation = nil
         Task {
-            let outcome = await model.replaceActive(id: meta.id, isSeries: isSeries,
+            let outcome = await model.replaceActive(confirmation: displayed, id: meta.id, isSeries: isSeries,
                                                     season: season, episode: episode, title: meta.name)
-            handle(outcome)
+            handle(outcome, displayed: displayed)
         }
     }
 
-    private func handle(_ outcome: TraktCheckinOutcome) {
+    private func handle(_ outcome: TraktCheckinOutcome, displayed: TraktCheckinModel.Confirmation) {
         switch outcome {
         case .checkedIn:
             // The chip's own label flips to "Watching until …", which is the confirmation. No extra popup.
             break
         case .conflict(let until):
+            confirmation = displayed
             conflictUntil = until
             showConflict = true
         case .failed(let message):

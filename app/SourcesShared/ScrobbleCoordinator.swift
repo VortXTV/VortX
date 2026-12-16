@@ -42,17 +42,13 @@ final class ScrobbleCoordinator: Sendable {
         }
     }
 
-    /// Progress at/above which a stop is a completion (Trakt records a watch at >=80; the app's own
-    /// watched marker is 90, so 90 keeps the two in step). The definitive-watch record is always sent at
-    /// 100 so a provider that keys off the stop percentage records unambiguously.
-    private static let completionThreshold = 90.0
-
     // MARK: - Session latch state (one checked lock-owned value)
 
     private struct State: Sendable {
         /// The exact provider sessions captured when this item+player-token lifecycle began. Boundaries clear
         /// only the affected owner, so a later event from an account-A playback can never adopt account B.
         var sessionOwnership = PlaybackScrobbleSessionOwnership<TraktSessionID, SIMKLSessionID>()
+        var viewer: TrackerViewer?
         var startSent = false
         var stopSent = false
         var traktCompleted = false
@@ -78,9 +74,11 @@ final class ScrobbleCoordinator: Sendable {
     /// When duration is not known yet, progress is 0 and the real percentage is deferred to a later
     /// pause/resume/stop transition. Routine progress ticks never emit `start`.
     @MainActor func playbackStarted(_ meta: PlaybackMeta, position: Double, duration: Double, sessionToken token: String) {
-        guard passesOwnerGate() else { return }
-        let currentTraktSessionID = TraktAuth.storedSessionID
-        let currentSIMKLSessionID = SIMKLAuth.storedSessionID
+        guard let viewer = TrackerViewer.capture(),
+              TrackerTitle.valid(isSeries: meta.usesSeriesLifecycle, season: meta.season, episode: meta.episode)
+        else { return }
+        let currentTraktSessionID = ExternalSyncToggle.isOn(ExternalSyncToggle.traktScrobble) ? TraktAuth.storedSessionID : nil
+        let currentSIMKLSessionID = ExternalSyncToggle.isOn(ExternalSyncToggle.simklScrobble) ? SIMKLAuth.storedSessionID : nil
         let key = sessionKey(meta)
         let (sendStart, providerSessions) = storage.withLock { state in
             let isFreshPlayback = state.sessionOwnership.beginPlayback(
@@ -90,6 +88,7 @@ final class ScrobbleCoordinator: Sendable {
                 simklSessionID: currentSIMKLSessionID
             )
             if isFreshPlayback {
+                state.viewer = viewer
                 state.startSent = false; state.stopSent = false
                 state.traktCompleted = false; state.simklCompleted = false
             }
@@ -98,9 +97,10 @@ final class ScrobbleCoordinator: Sendable {
             return (sendStart, state.sessionOwnership.snapshot)
         }
         guard sendStart else { return }   // same-session re-entry: the start already fired, do not repeat it
+        let sample = TrackerSample(.start, position: position, duration: duration)
         dispatchLifecycle(
             meta,
-            progress: percent(position, duration),
+            progress: sample.progress, sample: sample,
             providerSessions: providerSessions
         ) { ref, provider, session in
             guard provider.capabilities.liveScrobble, provider.scrobbleEnabled else { return }
@@ -110,12 +110,12 @@ final class ScrobbleCoordinator: Sendable {
 
     /// Playback paused. Live scrobble only; providers without it (SIMKL) are skipped by the capability
     /// guard, so a pause never reaches a history endpoint.
-    @MainActor func playbackPaused(_ meta: PlaybackMeta, position: Double, duration: Double) {
-        guard passesOwnerGate() else { return }
-        let providerSessions = attachSession(meta)
+    @MainActor func playbackPaused(_ meta: PlaybackMeta, position: Double, duration: Double, sessionToken: String) {
+        guard let providerSessions = attachSession(meta, token: sessionToken) else { return }
+        let sample = TrackerSample(.pause, position: position, duration: duration)
         dispatchLifecycle(
             meta,
-            progress: percent(position, duration),
+            progress: sample.progress, sample: sample,
             providerSessions: providerSessions
         ) { ref, provider, session in
             guard provider.capabilities.liveScrobble, provider.scrobbleEnabled else { return }
@@ -124,12 +124,12 @@ final class ScrobbleCoordinator: Sendable {
     }
 
     /// Playback resumed from pause. In Trakt's model a resume is a fresh scrobble start.
-    @MainActor func playbackResumed(_ meta: PlaybackMeta, position: Double, duration: Double) {
-        guard passesOwnerGate() else { return }
-        let providerSessions = attachSession(meta)
+    @MainActor func playbackResumed(_ meta: PlaybackMeta, position: Double, duration: Double, sessionToken: String) {
+        guard let providerSessions = attachSession(meta, token: sessionToken) else { return }
+        let sample = TrackerSample(.start, position: position, duration: duration)
         dispatchLifecycle(
             meta,
-            progress: percent(position, duration),
+            progress: sample.progress, sample: sample,
             providerSessions: providerSessions
         ) { ref, provider, session in
             guard provider.capabilities.liveScrobble, provider.scrobbleEnabled else { return }
@@ -141,24 +141,23 @@ final class ScrobbleCoordinator: Sendable {
     /// once (shared `completed` latch with `watched`); below it, a one-time live scrobble stop saves the
     /// resume/pause point. Duration unknown => percentage deferred (treated as sub-completion, resume-save
     /// only), never a bogus completion.
-    @MainActor func playbackStopped(_ meta: PlaybackMeta, position: Double, duration: Double) {
-        guard passesOwnerGate() else { return }
-        let providerSessions = attachSession(meta)
-        let progress = percent(position, duration)
-        if duration > 0, progress >= Self.completionThreshold {
-            recordCompletion(meta, providerSessions: providerSessions)
+    @MainActor func playbackStopped(_ meta: PlaybackMeta, position: Double, duration: Double, sessionToken: String) {
+        guard let providerSessions = attachSession(meta, token: sessionToken) else { return }
+        let sample = TrackerSample(.stop, position: position, duration: duration)
+        if sample.watched {
+            recordCompletion(meta, providerSessions: providerSessions, sample: sample)
             return
         }
         // Sub-completion exit: save a resume/pause point once (live scrobble only).
         let alreadyStopped = storage.withLock { state in
-            let alreadyStopped = state.stopSent
+            let alreadyStopped = state.stopSent || state.traktCompleted
             state.stopSent = true
             return alreadyStopped
         }
         guard !alreadyStopped else { return }
         dispatchLifecycle(
             meta,
-            progress: progress,
+            progress: sample.progress, sample: sample,
             providerSessions: providerSessions
         ) { ref, provider, session in
             guard provider.capabilities.liveScrobble, provider.scrobbleEnabled else { return }
@@ -169,8 +168,7 @@ final class ScrobbleCoordinator: Sendable {
     /// The shared watched chokepoint (`CoreBridge.markPlaybackWatched`): the 90% marker, the EOF path, or
     /// a manual in-player mark. Records the definitive watch exactly once per session.
     @MainActor func watched(_ meta: PlaybackMeta) {
-        guard passesOwnerGate() else { return }
-        let providerSessions = attachSession(meta)
+        guard let providerSessions = attachSession(meta, token: nil) else { return }
         recordCompletion(meta, providerSessions: providerSessions)
     }
 
@@ -201,17 +199,15 @@ final class ScrobbleCoordinator: Sendable {
     /// `markPlaybackWatched` already does at these call sites. An overlay/guest profile pushes nothing.
     @MainActor private func passesOwnerGate() -> Bool { ProfileStore.shared.activeUsesEngineHistory }
 
-    /// Ensure a session exists for `meta` without resetting a matching one. If the key differs from the
-    /// active session (an entry arriving with no prior start), open a fresh session so its latches apply.
-    private func attachSession(
-        _ meta: PlaybackMeta
-    ) -> PlaybackProviderSessionSnapshot<TraktSessionID, SIMKLSessionID> {
+    /// A late callback cannot take over the current playback or reset its once-only latches.
+    @MainActor private func attachSession(
+        _ meta: PlaybackMeta, token: String?
+    ) -> PlaybackProviderSessionSnapshot<TraktSessionID, SIMKLSessionID>? {
+        guard let viewer = TrackerViewer.capture() else { return nil }
         let key = sessionKey(meta)
         return storage.withLock { state in
-            if state.sessionOwnership.attach(itemKey: key) {
-                state.startSent = false; state.stopSent = false
-                state.traktCompleted = false; state.simklCompleted = false
-            }
+            guard state.viewer == viewer, !state.stopSent,
+                  state.sessionOwnership.owns(itemKey: key, playbackToken: token) else { return nil }
             return state.sessionOwnership.snapshot
         }
     }
@@ -227,9 +223,10 @@ final class ScrobbleCoordinator: Sendable {
     }
 
     /// Claim the completion latch and, if won, fan out the definitive watch record at 100% progress.
-    private func recordCompletion(
+    @MainActor private func recordCompletion(
         _ meta: PlaybackMeta,
-        providerSessions: PlaybackProviderSessionSnapshot<TraktSessionID, SIMKLSessionID>
+        providerSessions: PlaybackProviderSessionSnapshot<TraktSessionID, SIMKLSessionID>,
+        sample: TrackerSample? = nil
     ) {
         let (sendTrakt, sendSIMKL) = storage.withLock { state in
             let sendTrakt = !state.traktCompleted
@@ -241,7 +238,7 @@ final class ScrobbleCoordinator: Sendable {
         guard sendTrakt || sendSIMKL else { return }
         dispatchLifecycle(
             meta,
-            progress: 100,
+            progress: 100, sample: sample,
             providerSessions: providerSessions
         ) { ref, provider, session in
             guard provider.capabilities.history, provider.scrobbleEnabled else { return }
@@ -249,12 +246,6 @@ final class ScrobbleCoordinator: Sendable {
             if provider.id == "simkl", !sendSIMKL { return }
             await provider.recordWatched(ref, session: session)
         }
-    }
-
-    /// Progress percentage 0...100, or 0 when duration is not known yet (deferred).
-    private func percent(_ position: Double, _ duration: Double) -> Double {
-        guard duration > 0 else { return 0 }
-        return min(max(position / duration * 100, 0), 100)
     }
 
     /// Resolve the neutral media ref (identity resolution: tt directly, tmdb: via the cached/async
@@ -315,9 +306,9 @@ final class ScrobbleCoordinator: Sendable {
     /// Enqueue a stateful playback transition. Unlike library/watchlist writes, these operations may not
     /// overtake one another: Trakt `start` clears a paused-playback record, so a late start after pause/stop
     /// would destroy the position the later transition just saved.
-    private func dispatchLifecycle(
+    @MainActor private func dispatchLifecycle(
         _ meta: PlaybackMeta,
-        progress: Double,
+        progress: Double, sample: TrackerSample?,
         providerSessions: PlaybackProviderSessionSnapshot<TraktSessionID, SIMKLSessionID>,
         _ op: @escaping @Sendable (
             ExternalMediaRef,
@@ -326,9 +317,19 @@ final class ScrobbleCoordinator: Sendable {
         ) async -> Void
     ) {
         guard TraktAuth.isConfigured || SIMKLAuth.isConfigured else { return }
+        guard let viewer = storage.withLock({ $0.viewer }),
+              providerSessions.traktSessionID != nil || providerSessions.simklSessionID != nil else { return }
         let context = dispatchContext(meta, providerSessions: providerSessions)
         lifecycleQueue.enqueue {
-            await Self.performDispatch(context, progress: progress, op)
+            guard await viewer.isCurrent() else { return }
+            var submitted = progress
+            if let sample, RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: false) {
+                let decision = sample.decision { SourcePolicy.resolve(action: "scrobble", input: $0)?["result"] }
+                submitted = decision.watched ? 100 : decision.progress
+            }
+            await TrackerViewer.$origin.withValue(viewer) {
+                await Self.performDispatch(context, progress: submitted, op)
+            }
         }
     }
 
@@ -363,6 +364,7 @@ final class ScrobbleCoordinator: Sendable {
             }
         }
         guard !connected.isEmpty else { return }
+        if let viewer = TrackerViewer.origin, !(await viewer.isCurrent()) { return }
         guard let ref = await makeRef(
             libraryId: context.libraryId,
             isSeries: context.isSeries,
@@ -371,8 +373,11 @@ final class ScrobbleCoordinator: Sendable {
             title: context.title,
             progress: progress
         ) else { return }
-        for (provider, session) in connected {
-            await op(ref, provider, session)
+        if let viewer = TrackerViewer.origin, !(await viewer.isCurrent()) { return }
+        await withTaskGroup(of: Void.self) { group in
+            for (provider, session) in connected {
+                group.addTask { await op(ref, provider, session) }
+            }
         }
     }
 

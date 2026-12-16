@@ -5229,8 +5229,8 @@ struct PlayerScreen: View {
                    let historyDuration = automaticHistoryDuration(owner: loadToken),
                    let m = curMeta, !effectivelyLive {
                     let pos = max(currentTime, suppressedResumeFloor ?? 0)
-                    if b { ScrobbleCoordinator.shared.playbackPaused(m, position: pos, duration: historyDuration) }
-                    else { ScrobbleCoordinator.shared.playbackResumed(m, position: pos, duration: historyDuration) }
+                    if b { ScrobbleCoordinator.shared.playbackPaused(m, position: pos, duration: historyDuration, sessionToken: playbackSessionID) }
+                    else { ScrobbleCoordinator.shared.playbackResumed(m, position: pos, duration: historyDuration, sessionToken: playbackSessionID) }
                 }
             }
             #if canImport(UIKit)
@@ -5453,7 +5453,7 @@ struct PlayerScreen: View {
             // External sync (Trakt/SIMKL): scrobble STOP at end-of-file (a completion). Additive + fail-soft +
             // gated + once-latched inside the coordinator (dedupes against the watched record above), no-op
             // with empty creds. Fired for the finishing episode before any in-place advance opens a new session.
-            if !effectivelyLive, let m = curMeta { ScrobbleCoordinator.shared.playbackStopped(m, position: max(currentTime, suppressedResumeFloor ?? 0), duration: historyDuration) }
+            if !effectivelyLive, let m = curMeta { ScrobbleCoordinator.shared.playbackStopped(m, position: max(currentTime, suppressedResumeFloor ?? 0), duration: historyDuration, sessionToken: playbackSessionID) }
             if completionOnly { return }
             if sleepAtEpisodeEnd {
                 // Sleep timer set to "End of episode": this one finished, so stop here. Do NOT auto-advance,
@@ -15394,7 +15394,7 @@ struct PlayerScreen: View {
         if !persistenceBlockedForExit, assetSanityAccepted, let historyDuration,
            !effectivelyLive, let m = curMeta, let exitStopPosition {
             ScrobbleCoordinator.shared.playbackStopped(
-                m, position: exitStopPosition, duration: historyDuration
+                m, position: exitStopPosition, duration: historyDuration, sessionToken: playbackSessionID
             )
         }
         // Free the live torrent engine on a GENUINE user exit (this chokepoint, plus the terminal EOF

@@ -2673,8 +2673,8 @@ struct TVPlayerView: View {
                    let historyDuration = automaticHistoryDuration(owner: loadToken),
                    !isCurrentLiveStream, let m = curMeta {
                     let pos = max(currentTime, suppressedResumeFloor ?? 0)
-                    if b { ScrobbleCoordinator.shared.playbackPaused(m, position: pos, duration: historyDuration) }
-                    else { ScrobbleCoordinator.shared.playbackResumed(m, position: pos, duration: historyDuration) }
+                    if b { ScrobbleCoordinator.shared.playbackPaused(m, position: pos, duration: historyDuration, sessionToken: playbackSessionID) }
+                    else { ScrobbleCoordinator.shared.playbackResumed(m, position: pos, duration: historyDuration, sessionToken: playbackSessionID) }
                 }
                 if b {
                     saveProgress(at: currentTime)   // persist on pause
@@ -3329,7 +3329,7 @@ struct TVPlayerView: View {
             // External sync (Trakt/SIMKL): scrobble STOP at end-of-file (a completion). Additive + fail-soft +
             // gated + once-latched inside the coordinator (dedupes against the watched record above), no-op with
             // empty creds. Fired for the finishing episode before any in-place advance opens a new session.
-            if !isCurrentLiveStream, let m = curMeta { ScrobbleCoordinator.shared.playbackStopped(m, position: max(currentTime, suppressedResumeFloor ?? 0), duration: historyDuration) }
+            if !isCurrentLiveStream, let m = curMeta { ScrobbleCoordinator.shared.playbackStopped(m, position: max(currentTime, suppressedResumeFloor ?? 0), duration: historyDuration, sessionToken: playbackSessionID) }
             if completionOnly {
                 // Route was .outgoingCommittedWhileResolving: the outgoing completion is now persisted +
                 // scrobbled, but we cannot advance or exit while the requested next target resolves. Arm the
@@ -14133,7 +14133,7 @@ struct TVPlayerView: View {
         if !persistenceBlockedForExit, assetSanityAccepted,
            !isCurrentLiveStream, let m = curMeta, let exitStopPosition, let exitHistoryDuration {
             ScrobbleCoordinator.shared.playbackStopped(
-                m, position: exitStopPosition, duration: exitHistoryDuration
+                m, position: exitStopPosition, duration: exitHistoryDuration, sessionToken: playbackSessionID
             )
         }
         releaseRefusedPreparedTorrent(keeping: nil, generation: nil)

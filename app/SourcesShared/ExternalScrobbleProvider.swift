@@ -240,6 +240,7 @@ struct TraktProvider: ExternalScrobbleProvider {
                 expectedSession: sessionID
             )
         } catch {
+            guard let viewer = TrackerViewer.origin, await viewer.isCurrent(), scrobbleEnabled else { return }
             enqueueIfTransient(ref, .watched, sessionID: sessionID, error)
         }
     }
@@ -285,9 +286,12 @@ struct TraktProvider: ExternalScrobbleProvider {
     ) {
         if let e = error as? TraktServiceError, e == .ignored || e == .unauthorized { return }
         if error as? TraktAuthError == .sessionChanged { return }
+        let viewer = TrackerViewer.origin
+        if kind == .watched && viewer == nil { return }
         TraktSyncEngine.shared.enqueue(TraktSyncEngine.PendingPush(
             kind: kind, isSeries: ref.isSeries, imdb: ref.imdb, tmdb: ref.tmdb,
-            season: ref.season, episode: ref.episode, sessionID: sessionID))
+            season: ref.season, episode: ref.episode, sessionID: sessionID,
+            watchProfileID: kind == .watched ? viewer?.profileID : nil))
     }
 
     // MARK: Mapping neutral ref -> Trakt wire types
@@ -305,7 +309,8 @@ struct TraktProvider: ExternalScrobbleProvider {
     static func scrobbleItem(_ ref: ExternalMediaRef) -> TraktScrobbleItem? {
         guard ref.hasUsableID else { return nil }
         if ref.isSeries {
-            guard let season = ref.season, let number = ref.episode else { return nil }
+            guard TrackerTitle.valid(isSeries: ref.isSeries, season: ref.season, episode: ref.episode),
+                  let season = ref.season, let number = ref.episode else { return nil }
             return .episodeInShow(show: TraktShow(ids: ids(ref), title: ref.title, year: ref.year),
                                   episode: TraktEpisode(season: season, number: number))
         }

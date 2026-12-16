@@ -407,6 +407,7 @@ actor TraktService {
         expectedSession: TraktSessionID
     ) async throws -> (Data, Int) {
         let transport = transport
+        let viewer = try await TrackerViewer.traktWrite(path: path)
         let result: (Data, Int) = try await auth.performSessionBoundWrite(
             expectedSession: expectedSession
         ) { token in
@@ -422,6 +423,9 @@ actor TraktService {
             request.setValue(TraktAuth.clientID, forHTTPHeaderField: "trakt-api-key")
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.httpBody = bodyData
+            if let viewer {
+                guard try await TrackerViewer.traktWrite(path: path) == viewer else { throw TraktAuthError.sessionChanged }
+            }
             do {
                 let response = try await transport.send(
                     request,

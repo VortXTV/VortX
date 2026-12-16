@@ -268,6 +268,10 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
             request.setValue(SIMKLAuth.userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.httpBody = bodyData
+            if path == "/sync/history" {
+                guard let viewer = TrackerViewer.origin, await viewer.isCurrent(),
+                      ExternalSyncToggle.isOn(ExternalSyncToggle.simklScrobble) else { throw SIMKLError.sessionChanged }
+            }
             do {
                 let response = try await transport.send(
                     request,
@@ -405,9 +409,8 @@ struct SIMKLProvider: ExternalScrobbleProvider {
     private func historyItems(_ ref: ExternalMediaRef) -> SIMKLSyncItems? {
         guard ref.hasUsableID else { return nil }
         if ref.isSeries {
-            guard let season = ref.season, let number = ref.episode else {
-                return SIMKLSyncItems(shows: [SIMKLShow(ids: ids(ref), title: ref.title, year: ref.year)])
-            }
+            guard TrackerTitle.valid(isSeries: ref.isSeries, season: ref.season, episode: ref.episode),
+                  let season = ref.season, let number = ref.episode else { return nil }
             let show = SIMKLShow(ids: ids(ref), title: ref.title, year: ref.year,
                                  seasons: [SIMKLSeason(number: season, episodes: [SIMKLEpisodeNumber(number: number)])])
             return SIMKLSyncItems(shows: [show])

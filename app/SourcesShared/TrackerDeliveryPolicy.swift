@@ -1,0 +1,64 @@
+import Foundation
+
+/// A confirmation belongs to the exact viewer, provider session and item that raised the prompt.
+struct TrackerConfirmation<Viewer: Equatable & Sendable, Session: Equatable & Sendable>: Equatable, Sendable {
+    let viewer: Viewer
+    let session: Session
+    let item: String
+
+    func matches(viewer: Viewer?, session: Session?, item: String) -> Bool {
+        self.viewer == viewer && self.session == session && self.item == item
+    }
+}
+
+enum TrackerTitle {
+    static func valid(isSeries: Bool, season: Int?, episode: Int?) -> Bool {
+        !isSeries || ((season ?? -1) >= 0 && (episode ?? 0) > 0)
+    }
+}
+
+/// Read-only comparison after playback admission. The confirmation threshold is the Apple
+/// policy. Neither this result nor any transport status is authority to update local history.
+struct TrackerSample: Sendable {
+    enum Event: String, Sendable { case start, pause, stop }
+    struct Decision: Sendable {
+        let watched: Bool
+        let progress: Double
+        let fromTrial: Bool
+    }
+    let event: Event
+    let position: Double
+    let duration: Double
+
+    init(_ event: Event, position: Double, duration: Double) {
+        self.event = event
+        self.position = position
+        self.duration = duration
+    }
+
+    var progress: Double {
+        guard position.isFinite, duration.isFinite, duration > 0 else { return 0 }
+        return min(max(position / duration * 100, 0), 100)
+    }
+    var watched: Bool { event == .stop && progress >= 90 }
+
+    func decision(resolve: ([String: Any]) -> Data?) -> Decision {
+        let host = Decision(watched: watched, progress: progress, fromTrial: false)
+        func milliseconds(_ seconds: Double) -> UInt64? {
+            guard seconds.isFinite, seconds >= 0,
+                  let ms = UInt64(exactly: (seconds * 1_000).rounded(.down)), ms <= UInt64.max / 1_000 else { return nil }
+            return ms
+        }
+        guard let positionMs = milliseconds(position), let durationMs = milliseconds(duration), durationMs > 0,
+              let data = resolve(["event": event.rawValue, "positionMs": positionMs, "durationMs": durationMs,
+                                  "watchedAtPermille": 900]),
+              let reply = try? OwnerHistoryExactJSON.Object(data),
+              reply.fields.count == (event == .stop ? 3 : 2),
+              (try? reply.text("action")) == event.rawValue,
+              reply["progressPermille"] == Data(String(min(positionMs * 1_000 / durationMs, 1_000)).utf8)
+        else { return host }
+        if event == .stop, reply["watched"] != Data(String(watched).utf8) { return host }
+        // Keep the exact percentage for the wire. Rounding a seek to a permille can change its meaning.
+        return Decision(watched: reply["watched"] == Data("true".utf8), progress: progress, fromTrial: true)
+    }
+}

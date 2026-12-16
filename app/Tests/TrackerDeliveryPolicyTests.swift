@@ -1,0 +1,57 @@
+import Foundation
+
+@main enum TrackerDeliveryPolicyTests {
+    static func main() {
+        let earlier = TrackerConfirmation(viewer: "a", session: 1, item: "one")
+        precondition(earlier.matches(viewer: "a", session: 1, item: "one"))
+        precondition(!earlier.matches(viewer: "b", session: 1, item: "one"))
+        precondition(!earlier.matches(viewer: "a", session: 2, item: "one"))
+        precondition(!earlier.matches(viewer: "a", session: 1, item: "two"))
+        precondition(!earlier.matches(viewer: nil, session: 1, item: "one"))
+
+        let stop = TrackerSample(.stop, position: 899.9, duration: 1_000)
+        precondition(!stop.watched)
+        let valid = stop.decision { input in
+            precondition(input["positionMs"] as? UInt64 == 899_900)
+            precondition(input["durationMs"] as? UInt64 == 1_000_000)
+            precondition(input["watchedAtPermille"] as? Int == 900 && input["event"] as? String == "stop")
+            return Data(#"{"action":"stop","progressPermille":899,"watched":false}"#.utf8)
+        }
+        precondition(valid.fromTrial && !valid.watched)
+        precondition(valid.progress == stop.progress)
+        for bad in [#"{"action":"stop","progressPermille":899,"watched":true}"#,
+                    #"{"action":"pause","progressPermille":899}"#,
+                    #"{"action":"stop","progressPermille":899,"watched":0}"#,
+                    #"{"action":"stop","progressPermille":899,"watched":false,"retry":1}"#,
+                    #"{"action":"stop","progressPermille":899.0,"watched":false}"#,
+                    #"{"action":"stop","progressPermille":900,"watched":false}"#] {
+            let rejected = stop.decision { _ in Data(bad.utf8) }
+            precondition(!rejected.fromTrial && !rejected.watched && rejected.progress == stop.progress)
+        }
+        let exact = TrackerSample(.stop, position: 90, duration: 100)
+        precondition(exact.watched && exact.decision { _ in nil }.watched)
+        precondition(exact.decision { _ in Data(#"{"action":"stop","progressPermille":900,"watched":true}"#.utf8) }.fromTrial)
+        precondition(!TrackerSample(.pause, position: 95, duration: 100).watched)
+        for duration in [Double.nan, .infinity, -.infinity, -1, 0, .greatestFiniteMagnitude] {
+            let invalid = TrackerSample(.stop, position: 20, duration: duration)
+            precondition(!invalid.decision { _ in fatalError("invalid point sent") }.watched)
+        }
+        precondition(TrackerSample(.start, position: 120, duration: 100).decision { _ in
+            Data(#"{"action":"start","progressPermille":1000}"#.utf8)
+        }.fromTrial)
+
+        var owner = PlaybackScrobbleSessionOwnership<String, String>()
+        _ = owner.beginPlayback(itemKey: "one", playbackToken: "first", traktSessionID: "a", simklSessionID: "b")
+        _ = owner.beginPlayback(itemKey: "one", playbackToken: "rewatch", traktSessionID: "x", simklSessionID: "y")
+        precondition(!owner.owns(itemKey: "one", playbackToken: "first"))
+        precondition(!owner.owns(itemKey: "two", playbackToken: "rewatch"))
+        precondition(owner.owns(itemKey: "one", playbackToken: "rewatch"))
+        precondition(owner.snapshot.traktSessionID == "x")
+        precondition(!TrackerTitle.valid(isSeries: true, season: 1, episode: nil))
+        precondition(!TrackerTitle.valid(isSeries: true, season: nil, episode: 2))
+        precondition(!TrackerTitle.valid(isSeries: true, season: 1, episode: 0))
+        precondition(TrackerTitle.valid(isSeries: true, season: 0, episode: 4))
+        precondition(TrackerTitle.valid(isSeries: false, season: nil, episode: nil))
+        print("PASS tracker consent, rewatch, episode coordinates, exact playback and 90% boundary")
+    }
+}

@@ -291,6 +291,7 @@ struct RemoteConfigData: Decodable {
         let ownedResolution: OptionalSwitch?
         let playbackRepair: OptionalSwitch?
         let sourceSettlement: OptionalSwitch?
+        let trackerReceipts: OptionalSwitch?
         let protectedUsenetControl: OptionalSwitch?
         let torrentSession: OptionalSwitch?
         let usenetSegmentHealth: OptionalSwitch?
@@ -1145,6 +1146,7 @@ actor RemoteConfig {
             put("ownedResolution", f.ownedResolution?.value)
             put("playbackRepair", f.playbackRepair?.value)
             put("sourceSettlement", f.sourceSettlement?.value)
+            put("trackerReceipts", f.trackerReceipts?.value)
             put("protectedUsenetControl", f.protectedUsenetControl?.value)
             put("torrentSession", f.torrentSession?.value)
             put("usenetSegmentHealth", f.usenetSegmentHealth?.value)
