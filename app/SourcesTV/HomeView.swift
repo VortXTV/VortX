@@ -294,7 +294,7 @@ struct HomeView: View {
             if phase == .active, isActive { HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles) }
         }
         .onChange(of: showCollectionsHub) { _, show in if show { collectionsHub.load() } }   // no clear() on toggle-off: render is gated on showCollectionsHub, and clear() blanked the shared hub for Discover too
-        .onChange(of: core.boardRows.first?.id) { seed() }
+        .onChange(of: core.boardRows.first(where: { !$0.items.isEmpty })?.id) { seed() }
         // Built-in titles may arrive after an add-on has claimed the first
         // row. Coalesce board work separately from hero selection.
         .onReceive(core.$boardRows.dropFirst()) { _ in
@@ -505,7 +505,7 @@ struct HomeView: View {
     private func seed() {
         let localHistory = core.usesNativeProfileState || profiles.activeUsesEngineHistory ? core.continueWatching : profiles.cwItems
         focusModel.seedIfEmpty(localHistory.first?.focusedHero
-                               ?? core.boardRows.first?.items.first?.focusedHero)
+                               ?? core.boardRows.first(where: { !$0.items.isEmpty })?.items.first?.focusedHero)
         focusModel.warm(localHistory.map(\.focusedHero))
         // Mirror Continue Watching onto the tvOS Home screen's Top Shelf. Hooked HERE because `seed()`
         // is already the point every input the shelf cares about converges on: it runs on appear and on
@@ -697,7 +697,7 @@ struct HomeView: View {
         // next window of Home catalogs. At the SECTION level so it fires in BOTH the rail and wall layouts;
         // repeats are gated inside CoreBridge.loadBoardNextPage (boardHasNextPage + boardPageInFlight).
         .onAppear {
-            if row.id == core.boardRows.last(where: { !$0.items.isEmpty })?.id {
+            if row.id == core.boardRows.last?.id {
                 core.loadBoardNextPage()
             }
         }

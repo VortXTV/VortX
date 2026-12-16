@@ -2468,14 +2468,19 @@ struct iOSHomeView: View {
                                     showWatchedBadges: true,
                                     onReachEnd: { core.loadBoardRowNextPage(row) }))
                     .onAppear {
-                        if row.id == core.boardRows.last(where: { !$0.items.isEmpty })?.id {
+                        if row.id == core.boardRows.last?.id {
                             core.loadBoardNextPage()
                         }
                     }
-                if row.pageFailed {
-                    Button("Retry") { core.loadBoardRowNextPage(row, retry: true) }
-                        .buttonStyle(ChipButtonStyle(selected: false))
-                        .padding(.horizontal, Theme.Space.md)
+            }
+            if row.pageFailed {
+                Button { core.loadBoardRowNextPage(row, retry: true) } label: {
+                    Label("Retry \(row.title)", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(ChipButtonStyle(selected: false))
+                .padding(.horizontal, Theme.Space.md)
+                .onAppear {
+                    if row.items.isEmpty && row.id == core.boardRows.last?.id { core.loadBoardNextPage() }
                 }
             }
         }

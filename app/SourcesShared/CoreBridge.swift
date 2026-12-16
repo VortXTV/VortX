@@ -6349,7 +6349,9 @@ final class CoreBridge: ObservableObject {
                   !preferences.disabled.contains(ProfileAddonPreferencesPolicy.identity(request.base)),
                   !ghostBases.contains(AddonTombstones.normalize(request.base)) else { continue }
             let items = catalog.compactMap { $0.content?.ready }.flatMap { $0 }
-            guard !items.isEmpty else { continue }
+            if items.isEmpty {
+                guard case .err = catalog.last?.content, catalog.last?.pageGeneration != nil else { continue }
+            }
             let key = catalogKey(base: request.base, type: request.path.type, id: request.path.id)
             guard !preferences.hidden.contains(key) else { continue }
             var row = CoreBoardRow(id: key, title: titles[key] ?? request.path.id,
@@ -6471,7 +6473,9 @@ final class CoreBridge: ObservableObject {
             guard !disabledAddons.contains(ProfileAddonPreferencesPolicy.identity(request.base)) else { continue }
             guard !ghostBases.contains(AddonTombstones.normalize(request.base)) else { continue }
             let items = catalog.compactMap { $0.content?.ready }.flatMap { $0 }
-            guard !items.isEmpty else { continue }
+            if items.isEmpty {
+                guard case .err = catalog.last?.content, catalog.last?.pageGeneration != nil else { continue }
+            }
             let key = Self.catalogKey(base: request.base, type: request.path.type, id: request.path.id)
             if hiddenCatalogs.contains(key) { continue }   // user hid this catalog row (catalog manager)
             var row = CoreBoardRow(id: key, title: titles[key] ?? request.path.id,

@@ -218,6 +218,28 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
         await facade.settled()
         check(facade.dispatchCatalogPage(field: "board", index: 0) == .exhausted, "board ends on a reordered repeat")
 
+        let second = Data(#"{"action":"CatalogsWithExtra","args":{"action":"LoadRange","args":{"start":1,"end":1}}}"#.utf8)
+        transport.queue(.throwing)
+        check(facade.dispatch(data: second, field: "board"), "a new Home row can fail separately")
+        await facade.settled()
+        let before = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("board")!)["catalogs"]!.array!
+        guard case .string(let generation) = before[1].array?.first?["pageGeneration"] else {
+            preconditionFailure("Missing first page error receipt")
+        }
+        let priorCalls = transport.requestCount
+        transport.queue(.ready("recovered"))
+        check(facade.dispatchCatalogPage(field: "board", index: 1, expectedGeneration: generation) ==
+              .started(itemCount: 0, pageCount: 0), "a failed first Home page can be retried on its own")
+        await facade.settled()
+        let after = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("board")!)["catalogs"]!.array!
+        check(after[0] == before[0] && after[1].array?.count == 1 &&
+              after[1].array?.first?["content"]?["content"]?.array?.first?["id"] == .string("recovered"),
+              "first-page retry replaces only the failed row without resetting peers")
+        check(transport.requestCount == priorCalls + 1 && transport.lastRequest?.id == "other" &&
+              transport.lastRequest?.extra == [], "the first page never starts from a guessed offset")
+        check(facade.dispatchCatalogPage(field: "board", index: 1, expectedGeneration: generation) == .rejected,
+              "an old failure cannot restart a recovered row")
+
         transport.queue(.heldFailure)
         try load(facade, genre)
         try await eventually { transport.heldStarted }

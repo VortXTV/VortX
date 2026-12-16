@@ -402,8 +402,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             }
             guard pendingProfileTransitions == 0,
                   !rows.contains(where: { $0.array?.contains { $0["content"]?["type"] == .string("Loading") } == true }) else { return .busy }
-            let pages = settledCatalogPages(rows[index].array ?? [])
-            guard nextCatalogPage(pages) != nil else { return .exhausted }
+            guard let (pages, _) = catalogPagePlan(rows[index].array ?? [], field: field, index: index) else { return .exhausted }
             let action: VortxJSON = .object(["action": .string("CatalogsWithExtra"), "args": .object([
                 "action": .string("LoadNextPage"), "args": .integer(Int64(index))])])
             guard let data = try? JSONEncoder().encode(action), dispatch(data: data, field: field) else { return .rejected }
@@ -1878,8 +1877,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             // still loading. CoreBridge queues that intent and retries it once the range settles.
             guard !rows.contains(where: { $0.array?.contains { $0["content"]?["type"] == .string("Loading") } == true })
             else { return fail("catalog_range_loading") }
-            let pages = settledCatalogPages(rows[index].array ?? [])
-            guard let next = nextCatalogPage(pages) else { return true }
+            guard let (pages, next) = catalogPagePlan(rows[index].array ?? [], field: field, index: index) else { return true }
             guard let loading = try? loadingEntry(next.0, next.1) else { return fail("invalid_catalog_page") }
             var pendingRows = rows
             pendingRows[index] = .array(pages + [loading])
@@ -2143,13 +2141,28 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     private func catalogRequest(_ addon: VortxResourceAddon, _ request: VortxResourceRequest) -> VortxJSON {
         .object(["base": .string(addon.transportUrl), "path": (try? VortxResourceProjection.path(request)) ?? .null])
     }
-    /// Only a failed continuation can be retried from the preceding cursor. A failed first
-    /// page still belongs to the initial catalogue request.
-    private func settledCatalogPages(_ pages: [VortxJSON]) -> [VortxJSON] {
-        guard pages.count > 1, let last = pages.last, last["content"]?["type"] == .string("Err") else { return pages }
+    /// Failures retry exactly the planned request. An initial failure has no preceding
+    /// offset, so revalidate its row against the current selection and installed registry.
+    private func catalogPagePlan(_ pages: [VortxJSON], field: String, index: Int)
+        -> ([VortxJSON], (VortxResourceAddon, VortxResourceRequest))? {
+        guard let last = pages.last else { return nil }
+        guard last["content"]?["type"] == .string("Err") else {
+            return nextCatalogPage(pages).map { (pages, $0) }
+        }
         let preceding = Array(pages.dropLast())
-        guard let next = nextCatalogPage(preceding), last["request"] == catalogRequest(next.0, next.1) else { return pages }
-        return preceding
+        let next: (VortxResourceAddon, VortxResourceRequest)
+        if preceding.isEmpty {
+            guard let selection = selections[field], values[field]?["selected"] == selection else { return nil }
+            let extras = (try? selection["extra"]?.decode([[String]].self)) ?? []
+            let plan = catalogRequests(extra: extras, type: string(selection["type"]))
+            guard plan.indices.contains(index), validCatalogRequest(plan[index].1, addon: plan[index].0) else { return nil }
+            next = plan[index]
+        } else {
+            guard let request = nextCatalogPage(preceding) else { return nil }
+            next = request
+        }
+        guard last["request"] == catalogRequest(next.0, next.1) else { return nil }
+        return (preceding, next)
     }
 
     private func nextCatalogPage(_ pages: [VortxJSON]) -> (VortxResourceAddon, VortxResourceRequest)? {
