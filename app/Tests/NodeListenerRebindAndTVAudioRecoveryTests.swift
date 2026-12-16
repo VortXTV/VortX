@@ -94,6 +94,40 @@ private enum NativeServerAndTVAudioRecoveryTests {
 
         let special = PlayerRecoveryAudioChoice(language: "en", title: "Director commentary")
         let commentary = MPVTrack(id: 99, type: "audio", title: "Director Commentary", lang: "en", selected: false)
+        let main = MPVTrack(id: 45, type: "audio", title: "Main mix", lang: "en", selected: true)
+        let dub = MPVTrack(id: 46, type: "audio", title: "Dub", lang: "ja", selected: false)
+        let english = PlayerRecoveryAudioChoice(language: "eng", title: "Original")
+        check("cross-engine ISO conversion preserves explicit commentary", AppleTrackRecoveryPolicy.audioAction(
+            choice: .init(language: "eng", title: "Director commentary"),
+            tracks: [commentary, main], automaticID: main.id) == .reapply(commentary.id))
+        check("container code and regionless / two-letter tag represent the same mix", AppleTrackRecoveryPolicy.audioAction(
+            choice: english, tracks: [main, dub], automaticID: dub.id) == .reapply(main.id))
+        let british = MPVTrack(id: 47, type: "audio", title: main.title, lang: "en-GB", selected: false)
+        let american = MPVTrack(id: 48, type: "audio", title: main.title, lang: "en-US", selected: false)
+        check("an explicit region wins across containers", AppleTrackRecoveryPolicy.audioAction(
+            choice: .init(language: "eng_US", title: main.title),
+            tracks: [british, american], automaticID: british.id) == .reapply(american.id))
+        check("two ambiguous regions cannot fall back to an unrelated automatic pick", AppleTrackRecoveryPolicy.audioAction(
+            choice: english, tracks: [british, american, dub], automaticID: dub.id) == .retain)
+        check("admission never reselects commentary over an already restored main mix",
+              AppleTrackRecoveryPolicy.admissionAudio(
+                desired: "eng", tracks: [commentary, main], pending: nil) == .init())
+        check("admission restores an explicit commentary before any ordinary same-language mix",
+              AppleTrackRecoveryPolicy.admissionAudio(
+                desired: "eng", tracks: [main, commentary], pending: special) == .init(id: commentary.id, restored: true))
+        check("admission does not install another mix while waiting for commentary",
+              AppleTrackRecoveryPolicy.admissionAudio(
+                desired: "en", tracks: [british], pending: special).waitingForMix)
+        check("admission does not guess between regional variants of a pending manual pick",
+              AppleTrackRecoveryPolicy.admissionAudio(
+                desired: "en", tracks: [american, british], pending: english).waitingForMix)
+        let selectedDub = MPVTrack(id: 66, type: "audio", title: "Dub", lang: "ja", selected: true)
+        check("a pending English selection cannot silently accept the Japanese default",
+              AppleTrackRecoveryPolicy.admissionAudio(
+                desired: "en", tracks: [selectedDub, american, british], pending: english).waitingForMix)
+        check("an already restored track clears the pending intent without issuing a new select",
+              AppleTrackRecoveryPolicy.admissionAudio(
+                desired: "en", tracks: [commentary, main], pending: english) == .init(restored: true))
         check("missing commentary waits even if a default exists", AppleTrackRecoveryPolicy.audioAction(
             choice: special, tracks: audioTracks, automaticID: 8) == .retain)
         check("late commentary receives the new physical id", AppleTrackRecoveryPolicy.audioAction(
@@ -104,6 +138,11 @@ private enum NativeServerAndTVAudioRecoveryTests {
             choice: .init(language: "es", title: "Dub"), tracks: audioTracks, automaticID: 8) == .automatic(8))
         for path in ["app/Sources/PlayerScreen.swift", "app/SourcesTV/TVPlayerView.swift"] {
             let code = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+            check("first frame preserves manual same-language choices on \(path)",
+                  code.contains("AppleTrackRecoveryPolicy.admissionAudio(")
+                    && code.contains("desired: desired, tracks: tracks, pending: pendingAudioReapply")
+                    && code.contains("languages: admission.waitingForMix ? [] : tracks.map")
+                    && code.contains("if admission.restored { pendingAudioReapply = nil }"))
             check("a newer manual choice cancels pending recovery before selecting on \(path)",
                   sourceContainsInOrder(code, ["groupedTrackRows(audioTracks) { id in",
                        "coordinator.player?.activeLoadToken == owner", "$0.lang == row.lang && $0.title == row.title",

@@ -56,7 +56,7 @@ fi
 } > "$preflight_test_dir/production-methods.swift"
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/Sources/Player/ApplePlaybackRecoveryPolicy.swift \
-  app/Sources/Player/MPVTrack.swift app/Sources/Player/PlayerStallPolicy.swift \
+  app/Sources/Player/MPVTrack.swift app/Sources/Player/PlayerStallPolicy.swift app/Sources/Player/AudioLanguagePolicy.swift \
   "$preflight_test_dir/production-methods.swift" app/Tests/NativeDVPreflightMethodTests.swift \
   -o "$preflight_test_dir/preflight"
 "$preflight_test_dir/preflight"

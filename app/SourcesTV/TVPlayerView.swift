@@ -449,8 +449,10 @@ struct TVPlayerView: View {
         if incomingAudioInventory.owner != loadToken {
             incomingAudioInventoryWaitTask?.cancel(); incomingAudioInventoryWaitTask = nil
         }
+        let admission = AppleTrackRecoveryPolicy.admissionAudio(
+            desired: desired, tracks: tracks, pending: pendingAudioReapply)
         let decision = incomingAudioInventory.evaluate(
-            owner: loadToken, languages: tracks.map(\.lang), desired: desired,
+            owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
             now: ProcessInfo.processInfo.systemUptime
         )
         if decision == .waiting {
@@ -470,8 +472,9 @@ struct TVPlayerView: View {
         }
         incomingAudioInventoryWaitTask?.cancel(); incomingAudioInventoryWaitTask = nil
         if decision == .accepted {
-            if let match = tracks.first(where: { TrackSelector.matches($0.lang, desired) }), !match.selected {
-                coordinator.player?.setAudioTrack(match.id)
+            if admission.restored { pendingAudioReapply = nil }
+            if let id = admission.id {
+                coordinator.player?.setAudioTrack(id)
                 guard coordinator.player?.activeLoadToken == loadToken else { return false }
             }
             return true

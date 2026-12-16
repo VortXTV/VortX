@@ -262,6 +262,32 @@ enum AppleTrackRecoveryPolicy {
         return choice.fallbackID(automaticID, in: candidates).map(AudioAction.automatic) ?? .retain
     }
 
+    struct AdmissionAudioAction: Equatable {
+        var id: Int?
+        var restored = false
+        var waitingForMix = false
+    }
+
+    /// The first-frame callback must not replace a restored mix with row zero.
+    /// An unresolved manual choice uses the inventory's existing grace period
+    /// rather than admitting a different language or guessing between dubs.
+    static func admissionAudio(
+        desired: String, tracks: [MPVTrack], pending: PlayerRecoveryAudioChoice?
+    ) -> AdmissionAudioAction {
+        let language = PlayerRecoveryAudioChoice.identity(desired)
+        guard !language.isEmpty else { return .init() }
+        let matches = tracks.filter { $0.isSelectable && PlayerRecoveryAudioChoice.identity($0.lang) == language }
+        guard !matches.isEmpty else { return .init() } // The language gate owns missing and untagged inventories.
+        if let pending {
+            guard case let .reapply(id) = audioAction(choice: pending, tracks: matches, automaticID: nil)
+            else { return .init(waitingForMix: true) }
+            let selected = matches.contains { $0.id == id && $0.selected }
+            return .init(id: selected ? nil : id, restored: true)
+        }
+        guard !matches.contains(where: { $0.selected }) else { return .init() }
+        return .init(id: (matches.first { !PlayerRecoveryAudioChoice.requiresTitle($0.title) } ?? matches.first)?.id)
+    }
+
     static func subtitleAction(
         choice: SubtitleChoice,
         tracks: [MPVTrack],
