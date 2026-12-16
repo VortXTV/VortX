@@ -13,12 +13,12 @@ struct AutomaticCaptionChoice: Sendable {
         let tier = "provider"
         let format = "unknown"
         let forced: Bool
-        let hearingImpaired = false
+        let hearingImpaired: Bool
     }
     private struct Preferences: Encodable {
         let languages: [String]
         let wantForced = false
-        let wantHearingImpaired = false
+        let wantHearingImpaired: Bool
     }
     private struct Request: Encodable {
         let kind = "subtitles"
@@ -33,6 +33,9 @@ struct AutomaticCaptionChoice: Sendable {
     private let tracks: [Track]
     private let indices: [Int]
     private let language: String
+    private let preferSDH: Bool
+    private let expected: Int
+    private static let limit = 128
 
     private static func code(_ raw: String, canonical: (String) -> String) -> String? {
         guard raw.utf8.count <= 16 else { return nil }
@@ -68,47 +71,74 @@ struct AutomaticCaptionChoice: Sendable {
     }
 
     init?(languages: [String], labels: [(language: String, title: String?)], rejected: [String],
-          explicitlyForced: (Int) -> Bool = { _ in false },
+          preferSDH: Bool = false, explicitlyForced: (Int) -> Bool = { _ in false },
           canonical: (String) -> String) {
-        guard (1...128).contains(labels.count), rejected.count <= 64, (1...32).contains(languages.count) else { return nil }
-        func code(_ raw: String) -> String? { Self.code(raw, canonical: canonical) }
-        var available = [(index: Int, track: Track)]()
-        for (index, label) in labels.enumerated() {
-            let title = label.title ?? ""
-            guard let candidate = code(label.language), title.utf8.count <= 512,
-                  !rejected.contains(where: { !$0.isEmpty && title.localizedCaseInsensitiveContains($0) })
-            else { continue }
-            let forced = Self.isForced(title, explicit: explicitlyForced(index))
-            available.append((index, Track(id: String(format: "%03d", index), lang: candidate, forced: forced)))
+        self.init(languages: languages, count: labels.count, rejected: rejected, preferSDH: preferSDH,
+                  label: { (labels[$0].language, labels[$0].title, explicitlyForced($0)) }, canonical: canonical)
+    }
+
+    init?(languages: [String], count: Int, rejected: [String], preferSDH: Bool,
+          label: (Int) -> (language: String, title: String?, forced: Bool), canonical: (String) -> String) {
+        guard count > 0, rejected.count <= 64, (1...32).contains(languages.count) else { return nil }
+        let wanted = languages.compactMap { Self.code($0, canonical: canonical) }
+        guard !wanted.isEmpty else { return nil }
+        func candidate(_ index: Int) -> (lang: String, forced: Bool, hearing: Bool)? {
+            let item = label(index), title = item.title ?? ""
+            guard title.utf8.count <= 512, let lang = Self.code(item.language, canonical: canonical) else { return nil }
+            let tokens = title.lowercased().split { !$0.isLetter && !$0.isNumber }
+            let sdh = tokens.contains("sdh")
+            guard !rejected.contains(where: {
+                !$0.isEmpty && !(preferSDH && sdh && $0.lowercased() == "sdh") &&
+                    title.localizedCaseInsensitiveContains($0)
+            }) else { return nil }
+            return (lang, item.forced || tokens.contains("forced"), sdh || tokens.contains("cc"))
         }
-        for language in languages.compactMap(code) {
-            // Only full dialogue can determine the variant. A forced-only first preference
-            // leaves the viewer's next explicitly configured language available.
-            guard let first = available.first(where: {
-                !$0.track.forced && ($0.track.lang == language ||
-                    (!language.contains("-") && $0.track.lang.hasPrefix(language + "-")))
+
+        // The first full dialogue fixes the variant for each language. Within that variant only
+        // an explicit preference can move a tagged release ahead of the original one.
+        var best: (index: Int, rank: Int, lang: String, hearing: Bool)?
+        for index in 0..<count {
+            guard let row = candidate(index), !row.forced, let rank = wanted.firstIndex(where: {
+                row.lang == $0 || (!$0.contains("-") && row.lang.hasPrefix($0 + "-"))
             }) else { continue }
-            let group = available.filter { $0.track.lang == first.track.lang }
-            self.tracks = group.map(\.track)
-            self.indices = group.map(\.index)
-            self.language = language
-            return
+            if let best, rank >= best.rank {
+                guard rank == best.rank, row.lang == best.lang, preferSDH, row.hearing, !best.hearing else { continue }
+            }
+            best = (index, rank, row.lang, row.hearing)
+            if rank == 0 && (!preferSDH || row.hearing) { break }
         }
-        return nil
+        guard let best else { return nil }
+
+        // Keep at most one request's worth of metadata. Reserve the last slot for a late winner
+        // and keep the original ordinals equally wide so lexical ties preserve release order.
+        var tracks = [Track](), indices = [Int]()
+        let width = max(3, String(count - 1).count)
+        for index in 0..<count {
+            if tracks.count == Self.limit { break }
+            if tracks.count == Self.limit - 1 && index < best.index { continue }
+            guard let row = candidate(index), row.lang == best.lang,
+                  preferSDH || row.forced || row.hearing == best.hearing else { continue }
+            tracks.append(Track(id: String(format: "%0\(width)ld", index), lang: row.lang,
+                                forced: row.forced, hearingImpaired: row.hearing))
+            indices.append(index)
+        }
+        self.tracks = tracks
+        self.indices = indices
+        self.language = wanted[best.rank]
+        self.preferSDH = preferSDH
+        self.expected = best.index
     }
 
     func selectedIndex(resolve: (String) throws -> String) -> Int? {
-        let request = Request(tracks: tracks, prefs: Preferences(languages: [language]))
+        let request = Request(tracks: tracks, prefs: Preferences(languages: [language], wantHearingImpaired: preferSDH))
         guard let data = try? JSONEncoder().encode(request),
               let response = try? resolve(String(decoding: data, as: UTF8.self)),
               response.utf8.count <= 8_192,
               let reply = try? JSONDecoder().decode(Reply.self, from: Data(response.utf8)),
               reply.kind == "subtitles" else { return nil }
         let offset = reply.selected.track_index
-        // Within this group, only the dialogue role distinguishes the offers. A different
-        // tie order would replace the installed release without any supporting evidence.
-        guard offset == tracks.firstIndex(where: { !$0.forced }) else { return nil }
-        return indices[offset]
+        guard indices.indices.contains(offset), indices[offset] == expected else { return nil }
+        return expected
     }
 
     /// The original first-language match is safe only if it survived the script and role filters.

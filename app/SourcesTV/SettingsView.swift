@@ -1522,6 +1522,13 @@ struct SettingsView: View {
             .toggleStyle(.switch).tint(Theme.Palette.accent)
             Text("Use a matching add-on subtitle when available. Keep the built-in track if loading fails.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if let preference = AddonSubtitleHearingToggle(core: core) {
+                preference.id(profiles.activeID)
+                    .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+                    .toggleStyle(.switch).tint(Theme.Palette.accent)
+                Text("When full subtitles are on, prefer files marked SDH or CC for this profile on this device.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
             // Subtitle timing design S1 and 5.10: the contract's name and description, nothing else. VortX and
             // VortX Lite share this screen.
             subtitleTimingControls(isOn: $autoSubtitleTiming, name: SubtitleTimingContract.S_NAME.text,

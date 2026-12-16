@@ -2164,6 +2164,15 @@ struct iOSSettingsView: View {
                 #else
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 #endif
+            if let preference = AddonSubtitleHearingToggle(core: core) {
+                preference.id(profiles.activeID).tint(Theme.Palette.accent)
+                Text("When full subtitles are on, prefer files marked SDH or CC for this profile on this device.")
+                    #if os(macOS)
+                    .font(.footnote).foregroundStyle(Theme.Palette.textSecondary)
+                    #else
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                    #endif
+            }
             // Subtitle timing design S1 and 5.10: the contract's name and description, nothing else.
             Toggle(SubtitleTimingContract.S_NAME.text, isOn: $autoSubtitleTiming)
                 .tint(Theme.Palette.accent)
@@ -2526,7 +2535,7 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
                                   "top shelf", "tv home screen", "home screen", "continue watching",
                                   "quick view", "quick-view", "title preview"]
         case .audioSubtitle: return ["audio language", "fallback audio", "subtitle language", "fallback subtitle",
-                                     "subtitles", "forced", "match audio to subtitle"]
+                                     "subtitles", "forced", "match audio to subtitle", "SDH", "CC", "captions"]
         case .subtitle: return ["font", "size", "fine size", "color", "background", "subtitle style"]
         case .advanced: return ["mpv", "custom options", "diagnostic logging", "diagnostic log", "export log"]
         case .backup: return ["backup", "restore", "export library", "import library"]

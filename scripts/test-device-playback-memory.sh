@@ -150,14 +150,14 @@ check(ordered(removeNative, [
 ]), 'an acknowledged profile deletion purges that profile\'s device playback memory');
 check(count(profiles, 'DevicePlaybackMemory.') === 1, 'switching profile or receiving a roster purges nothing');
 
-// The three boundaries above are the only callers in the apps.
+// Only the three boundaries above can mutate this memory. Reading the owner stamp is safe.
 const callers = [];
 const walk = dir => {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const file = path.join(dir, entry.name);
     if (entry.isDirectory()) walk(file);
     else if (entry.name.endsWith('.swift') && entry.name !== 'DevicePlaybackMemory.swift'
-      && read(file).includes('DevicePlaybackMemory.')) callers.push(file);
+      && /\bDevicePlaybackMemory\.(?!(?:ownerKey|signedOutOwner)\b)/.test(read(file))) callers.push(file);
   }
 };
 for (const dir of ['app/Sources', 'app/SourcesShared', 'app/SourcesTV', 'app/SourcesiOS']) walk(dir);
@@ -181,6 +181,7 @@ for (const [file, declaration] of [
   ['app/SourcesShared/SeriesSubtitleMemory.swift', 'static let keyPrefix'],
   ['app/SourcesShared/SourceQuickFilterMemoryKeys.swift', 'static let savedPrefix'],
   ['app/SourcesShared/DevicePlaybackMemory.swift', 'static let audioPresetPrefix'],
+  ['app/Sources/Player/TrackPreferences.swift', 'static let addonSDHPrefix'],
 ]) {
   const prefix = literal(file, declaration);
   check(prefix !== '' && localPrefixes.includes(`"${prefix}"`), `settings sync keeps ${prefix} on the device`);

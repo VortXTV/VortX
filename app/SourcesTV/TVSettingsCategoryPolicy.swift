@@ -136,7 +136,7 @@ enum SettingsSearchSection: CaseIterable, Hashable {
                                   // so search reaches it under Appearance.
                                   "customize home", "home rows", "top picks", "collections", "order", "hide"]
         case .audioSubtitle: return ["audio language", "fallback audio", "subtitle language", "fallback subtitle",
-                                     "subtitles", "forced", "match audio to subtitle"]
+                                     "subtitles", "forced", "match audio to subtitle", "SDH", "CC", "captions"]
         case .subtitle: return ["font", "size", "fine size", "color", "background", "subtitle style"]
         case .advanced: return ["mpv", "custom options", "diagnostic logging", "diagnostic log", "export log"]
         case .backup: return ["backup", "restore", "export library", "import library"]

@@ -159,11 +159,68 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
             check("forced, stale, malformed and out-of-range choices cannot replace the original",
                   trial?.selectedIndex { _ in reply } == nil)
         }
-        check("unsupported scripts and oversized inventories decline the trial",
+        check("unsupported scripts decline the trial",
               AutomaticCaptionChoice(preferred: "zh-Hant", labels: [("zh-Hans", nil), ("en", nil)],
-                                     rejected: [], canonical: TrackSelector.canonical) == nil &&
-              AutomaticCaptionChoice(preferred: "en", labels: Array(repeating: ("en", nil), count: 129),
                                      rejected: [], canonical: TrackSelector.canonical) == nil)
+        let many = Array(repeating: ("zh-Hant", "Part.Forced"), count: 1_004)
+            + [("zh-Hans", "Other"), ("zh-Hant", "Commentary"), ("zh-Hant", "Release"), ("zh-Hant", "Later")]
+        let overflow = AutomaticCaptionChoice(languages: ["zh-Hant", "en"], labels: many,
+            rejected: ["commentary"], canonical: TrackSelector.canonical)
+        let late = overflow?.selectedIndex { query in
+            let payload = try JSONSerialization.jsonObject(with: Data(query.utf8)) as? [String: Any]
+            guard let tracks = payload?["tracks"] as? [[String: Any]], tracks.count <= 128,
+                  let first = tracks.firstIndex(where: { $0["forced"] as? Bool == false }),
+                  !query.contains("zh-hans"), !query.contains("Release") else { return "{}" }
+            return #"{"kind":"subtitles","selected":{"track_index":\#(first)}}"#
+        }
+        check("a bounded request can select the original dialogue after a long prefix of signs", late == 1_006)
+        check("a shortlist cannot make a forced, rejected or incompatible original eligible",
+              overflow?.eligibleFallback(1_006) == 1_006 && overflow?.eligibleFallback(1_005) == nil &&
+              overflow?.eligibleFallback(1_004) == nil && overflow?.eligibleFallback(0) == nil)
+        let manyRegions = AutomaticCaptionChoice(languages: ["en", "fr"],
+            labels: [("fr", "Backup")] + Array(repeating: ("en-US", "Signs"), count: 200) +
+                [("en-GB", "Print"), ("en-CA", "Other")], rejected: [],
+            explicitlyForced: { (1...200).contains($0) }, canonical: TrackSelector.canonical)
+        check("a late first language outranks an early backup and forced-only region",
+              manyRegions?.eligibleFallback(201) == 201 && manyRegions?.eligibleFallback(0) == nil &&
+              manyRegions?.eligibleFallback(202) == nil)
+
+        let hearingLabels = [("en", "Account.srt"), ("en", "Commentary.SDH"),
+                             ("en", "Forced.CC"), ("en", "English_sDh.srt"), ("en", "Later.CC")]
+        let accessible = AutomaticCaptionChoice(languages: ["en"], labels: hearingLabels,
+            rejected: ["commentary", "SDH"], preferSDH: true, canonical: TrackSelector.canonical)
+        let requested = accessible?.selectedIndex { query in
+            let payload = try JSONSerialization.jsonObject(with: Data(query.utf8)) as? [String: Any]
+            let prefs = payload?["prefs"] as? [String: Any]
+            let rows = payload?["tracks"] as? [[String: Any]]
+            guard prefs?["wantHearingImpaired"] as? Bool == true, prefs?["wantForced"] as? Bool == false,
+                  rows?.compactMap({ $0["hearingImpaired"] as? Bool }) == [false, true, true, true],
+                  !query.contains("Account"), !query.contains("English") else { return "{}" }
+            return #"{"kind":"subtitles","selected":{"track_index":2}}"#
+        }
+        check("SDH preference admits only eligible tagged dialogue and sends both intent and role", requested == 3)
+        for index in [0, 1, 3] {
+            check("a competing release, forced row or later accessible tie cannot override the first eligible SDH",
+                  accessible?.selectedIndex { _ in
+                      #"{"kind":"subtitles","selected":{"track_index":\#(index)}}"#
+                  } == nil)
+        }
+        let noSDH = AutomaticCaptionChoice(languages: ["en"], labels: [("en", "File.CC"), ("en", "Plain")],
+            rejected: ["sdh"], canonical: TrackSelector.canonical)
+        check("without opt-in the first admitted release retains its true role and place",
+              noSDH?.selectedIndex { query in
+                  guard query.contains(#""wantHearingImpaired":false"#),
+                        query.contains(#""hearingImpaired":true"#) else { return "{}" }
+                  return #"{"kind":"subtitles","selected":{"track_index":0}}"#
+              } == 0)
+        let manySDH = AutomaticCaptionChoice(languages: ["en"], labels: Array(repeating: ("en", "Full"), count: 1_002)
+            + [("en", "file.CC")], rejected: ["sdh"], preferSDH: true, canonical: TrackSelector.canonical)
+        check("the last request slot can carry a preferred file after the first thousand",
+              manySDH?.selectedIndex { _ in #"{"kind":"subtitles","selected":{"track_index":127}}"# } == 1_002)
+        let blocked = AutomaticCaptionChoice(languages: ["en"], labels: [("en", "First"), ("en", "Title_CC")],
+            rejected: ["cc"], preferSDH: true, canonical: TrackSelector.canonical)
+        check("the SDH preference never disables custom CC exclusions",
+              blocked?.eligibleFallback(1) == nil && blocked?.eligibleFallback(0) == 0)
 
         // The owner's S2E11 file: audio [ja, en, fr] with the English dub chosen, embedded subtitles en + fr,
         // neither forced. The default forced-only policy turns subtitles off here (the 01:43:56.473 log line).
@@ -595,6 +652,17 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
             check("\(name) remembers an embedded pick or Off only under the fenced key",
                   source.contains("guard let series = seriesSubtitleMemoryKey else { return }"))
         }
+
+        for path in ["app/SourcesTV/SettingsView.swift", "app/SourcesiOS/iOSSettingsView.swift"] {
+            let settings = try String(contentsOfFile: path, encoding: .utf8)
+            check("\(path) offers the viewer-bound SDH setting beside add-on preferences",
+                  settings.contains("AddonSubtitleHearingToggle(core: core)"))
+        }
+        let chooser = try String(contentsOfFile: "app/Sources/Player/PlayerAutomaticCaptionChoice.swift", encoding: .utf8)
+        check("a stored add-on hearing preference needs the current credential and device owner",
+              chooser.contains("switch binding.credential.scope") && chooser.contains("sync.account?.id == owner") &&
+              chooser.contains("DevicePlaybackMemory.ownerKey) == owner") &&
+              chooser.contains("preferSDH == hearingPreference()") && chooser.contains("guard isCurrent else { return }"))
 
         for path in ["app/SourcesTV/DetailView.swift", "app/SourcesiOS/iOSDetailView.swift"] {
             let detail = try String(contentsOfFile: path, encoding: .utf8)

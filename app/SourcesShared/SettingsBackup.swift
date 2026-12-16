@@ -200,6 +200,7 @@ enum SettingsBackup {
         "vortx.streams.sourceLimits.",
         // Explicitly saved sound preset for a profile on this device only.
         "vortx.audio.savedPreset.",
+        "vortx.preferAddonSDH.",
         // Per-profile Live TV favourites, recent channels and reminders (LiveTVPreferences), `<list>.<profile id>`.
         // Device-local until they have a synced per-profile record; the account boundary forgets them with the
         // rest of this device's playback memory.

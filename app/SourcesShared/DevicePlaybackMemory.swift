@@ -43,7 +43,7 @@ enum DevicePlaybackMemory {
     static let profileKeyPrefixes = [
         LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
         SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
-        "vortx.streams.sourceLimits.patternSync.",
+        "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.",
     ] + LiveTVPreferences.profileKeyPrefixes
     /// Device-wide values of the same class: the pending external player handoffs, the usenet releases this
     /// device remembers as missing everywhere or played, and the verified track facts of the files it played.

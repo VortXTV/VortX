@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(SwiftUI)
+import SwiftUI
+#endif
 
 @MainActor
 enum PlayerAutomaticCaptionChoice {
@@ -18,6 +21,24 @@ enum PlayerAutomaticCaptionChoice {
         #endif
     }
 
+    /// The main profile ID is shared by different accounts. A local choice is usable only
+    /// while its live credential, published account and durable device owner agree.
+    static func preferenceProfile(_ target: PlaybackMutationTarget, core: CoreBridge) -> UUID? {
+        guard case .native(let binding?) = target, currentViewer(target, core: core) else { return nil }
+        let sync = VortXSyncManager.shared
+        let owner: String
+        switch binding.credential.scope {
+        case .signedOutDevice:
+            guard !sync.isSignedIn, sync.account == nil else { return nil }
+            owner = DevicePlaybackMemory.signedOutOwner
+        case .account(let id):
+            owner = id.uuidString.lowercased()
+            guard sync.isSignedIn, sync.account?.id == owner else { return nil }
+        }
+        guard UserDefaults.standard.string(forKey: DevicePlaybackMemory.ownerKey) == owner else { return nil }
+        return binding.profileID
+    }
+
     static func forcedInstallation(_ sub: AddonSubtitle, series: String?) -> String? {
         guard AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced) else { return nil }
         return AutomaticCaptionChoice.forcedInstallation(series: series, base: sub.installedBaseURL.absoluteString,
@@ -26,7 +47,7 @@ enum PlayerAutomaticCaptionChoice {
 
     static func rememberedForced(in offers: [AddonSubtitle], installation: String, series: String?,
                                  rejected: [String]) -> AddonSubtitle? {
-        guard (1...128).contains(offers.count), rejected.count <= 64 else { return nil }
+        guard !offers.isEmpty, rejected.count <= 64 else { return nil }
         var match: AddonSubtitle?
         for offer in offers {
             let title = offer.releaseName ?? ""
@@ -101,23 +122,64 @@ enum PlayerAutomaticCaptionChoice {
                       preferences: TrackPreferences, target: PlaybackMutationTarget, core: CoreBridge,
                       completion: @escaping @MainActor (AddonSubtitle) -> Void) -> Bool {
         guard enabled, currentViewer(target, core: core) else { return false }
-        guard offers.contains(fallback), preferences == TrackPreferences.current else { return true }
+        guard let fallbackIndex = offers.firstIndex(of: fallback), preferences == TrackPreferences.current else { return true }
         let preferAddon = TrackPreferences.prefersAddonSubtitles
-        // Handling this request can mean leaving the viewer's current track alone. Never mount a
-        // base-language fallback after rejecting its script, forced-only role or release label.
-        let candidates = offers.count <= 128 ? offers : [fallback]
-        guard let query = AutomaticCaptionChoice(languages: languages, labels: candidates.map { ($0.lang, $0.releaseName) },
-                                                 rejected: preferences.rejectTerms, explicitlyForced: { candidates[$0].forced },
-                                                 canonical: TrackSelector.canonical)
-        else { return true }
-        let safeFallback = candidates.firstIndex(of: fallback).flatMap(query.eligibleFallback)
-        if candidates.count == 1 { return safeFallback == nil }
+        func hearingPreference() -> Bool? {
+            preferenceProfile(target, core: core).map { TrackPreferences.prefersAddonSDH(for: $0) }
+        }
+        let preferSDH = hearingPreference()
+        let rejected = preferences.rejectTerms
+        let makeQuery: @Sendable () -> AutomaticCaptionChoice? = {
+            AutomaticCaptionChoice(languages: languages, count: offers.count, rejected: rejected, preferSDH: preferSDH == true,
+                label: { (offers[$0].lang, offers[$0].releaseName, offers[$0].forced) }, canonical: TrackSelector.canonical)
+        }
+        // A rejected single offer cannot become a base-language fallback. Keep all larger scans
+        // and native work off the main actor, with the installed inventory fixed for this request.
+        if offers.count == 1 { return makeQuery()?.eligibleFallback(fallbackIndex) == nil }
         Task { @MainActor in
-            let index = await Task.detached(priority: .utility) { query.resolveIndex() }.value
+            let (index, safeFallback) = await Task.detached(priority: .utility) { () -> (Int?, Int?) in
+                guard let query = makeQuery() else { return (nil, nil) }
+                return (query.resolveIndex(), query.eligibleFallback(fallbackIndex))
+            }.value
             guard !Task.isCancelled, currentViewer(target, core: core), preferences == TrackPreferences.current,
-                  preferAddon == TrackPreferences.prefersAddonSubtitles else { return }
-            if let selected = enabled ? (index ?? safeFallback) : safeFallback { completion(candidates[selected]) }
+                  preferAddon == TrackPreferences.prefersAddonSubtitles,
+                  preferSDH == hearingPreference() else { return }
+            if let selected = enabled ? (index ?? safeFallback) : safeFallback { completion(offers[selected]) }
         }
         return true
     }
 }
+
+#if canImport(SwiftUI)
+/// Bind the switch to the viewer who opened it, including when two accounts reuse a profile ID.
+struct AddonSubtitleHearingToggle: View {
+    private let core: CoreBridge
+    private let target: PlaybackMutationTarget
+    private let profile: UUID
+    @AppStorage private var enabled: Bool
+
+    init?(core: CoreBridge) {
+        let target = core.captureNativePlaybackTarget()
+        guard PlayerAutomaticCaptionChoice.enabled,
+              let profile = PlayerAutomaticCaptionChoice.preferenceProfile(target, core: core) else { return nil }
+        self.core = core
+        self.target = target
+        self.profile = profile
+        _enabled = AppStorage(wrappedValue: false, TrackPreferences.Key.preferAddonSDH(profile))
+    }
+
+    private var isCurrent: Bool {
+        PlayerAutomaticCaptionChoice.enabled &&
+            PlayerAutomaticCaptionChoice.preferenceProfile(target, core: core) == profile
+    }
+
+    var body: some View {
+        Toggle("Prefer SDH or CC add-on subtitles", isOn: Binding(get: {
+            isCurrent && enabled && TrackPreferences.prefersAddonSDH(for: profile)
+        }, set: { value in
+            guard isCurrent else { return }
+            enabled = value
+        }))
+    }
+}
+#endif
