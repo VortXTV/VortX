@@ -7,6 +7,11 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
     private var next: UInt = 0
     private var states: [UInt: String] = [:]
     private var playbackUnavailable = false
+    private var stateReadCount = 0
+    private var inventoryRead: Int?
+    private var sharedPlaybackProfiles: [String?] = []
+    var stateReads: Int { lock.withLock { stateReadCount } }
+    var publishedProfiles: [String?] { lock.withLock { sharedPlaybackProfiles } }
     private var progressCount = 0
     var progressDispatches: Int { lock.withLock { progressCount } }
     func failPlaybackQueries() { lock.withLock { playbackUnavailable = true } }
@@ -43,12 +48,17 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
     func resolve(_ handle: UInt, request: String) -> String? {
         lock.lock(); defer { lock.unlock() }
         guard var query = try? JSONSerialization.jsonObject(with: Data(request.utf8)) as? [String: Any] else { return nil }
-        if query["kind"] as? String == "installed_addons" { query["addons"] = [] }
+        if query["kind"] as? String == "installed_addons" {
+            inventoryRead = stateReadCount
+            query["addons"] = []
+        }
         if query["kind"] as? String == "external_cw_eligibility" {
             let candidates = query.removeValue(forKey: "candidates") as! [[String: Any]]
             query["verdicts"] = candidates.map { ["key": $0["key"]!, "disposition": "eligible", "reason": "clear"] }
         }
         if query["kind"] as? String == "profile_playback" {
+            sharedPlaybackProfiles.append(inventoryRead == stateReadCount ? query["profileId"] as? String : nil)
+            inventoryRead = nil
             if playbackUnavailable { return "{\"kind\":\"error\"}" }
             query["continueWatching"] = [["metaId": "unsaved-series", "videoId": "opaque-video", "name": "In progress", "type": "series", "offsetMs": 120001, "durationMs": 1200001, "updatedAt": 1700000000, "watched": false, "timesWatched": 0]]
             query["history"] = [["metaId": "watched-movie", "name": "Watched movie", "type": "movie", "offsetMs": 0, "durationMs": 1000000, "updatedAt": 1700000001, "watched": true, "timesWatched": 2]]
@@ -72,7 +82,12 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
         if query["kind"] as? String == "resume_point" { query["resume"] = ["offsetMs": 3001, "durationMs": 100000, "updatedAt": 1700000000] }
         return String(decoding: try! JSONSerialization.data(withJSONObject: query), as: UTF8.self)
     }
-    func state(_ handle: UInt) -> String? { lock.lock(); defer { lock.unlock() }; return states[handle] }
+    func state(_ handle: UInt) -> String? {
+        lock.withLock {
+            stateReadCount += 1
+            return states[handle]
+        }
+    }
     func delta(_ handle: UInt) -> String? { "{}" }
     func free(_ handle: UInt) { lock.lock(); defer { lock.unlock() }; precondition(states.removeValue(forKey: handle) != nil) }
 }
@@ -2117,7 +2132,10 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         let transitionStore = SessionStore()
         let transitionSession = try VortxNativeSession(scope: scope, ownerName: "Owner", abi: abi, store: transitionStore, transport: transport, allowNewAccount: true)
         let mutations = MutationCounter()
+        let beforeCreate = abi.stateReads
         let facade = try await VortxNativeCoreFacade.create(session: transitionSession, registry: [], mutationAccepted: { mutations.increment() }, changed: { _ in })
+        check(abi.stateReads - beforeCreate == 1, "Facade creation read the store \(abi.stateReads - beforeCreate) times")
+        check(abi.publishedProfiles.last == "owner")
         let nativeCW = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("continue_watching_preview")!)
         check(nativeCW["items"]?.array?.first?["state"]?["timeOffset"] == .integer(120001))
         check(nativeCW["items"]?.array?.first?["state"]?["video_id"] == .string("opaque-video"))
@@ -2137,6 +2155,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(facade.reorderAddonURLs([], profileID: "owner"))
         await facade.settled()
         check(mutations.value == 1) // The owner can change the installation order.
+        let beforeSwitch = abi.publishedProfiles.count
         transitionStore.blockNextWrite()
         check(facade.dispatch(data: Data(#"{"action":"Vortx","args":{"type":"switch_profile","id":"kid"}}"#.utf8), field: nil))
         await withCheckedContinuation { done in DispatchQueue.global().async { precondition(transitionStore.entered.wait(timeout: .now() + 5) == .success); done.resume() } }
@@ -2149,6 +2168,8 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         transitionStore.release.signal(); await facade.settled()
         let published = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("native_state")!)
         check(published["activeProfileId"] == .string("kid"))
+        let switched = Array(abi.publishedProfiles.dropFirst(beforeSwitch))
+        check(switched == ["kid", "kid"], "The switch and queued read each need a paired publication: \(switched)")
         check(facade.registryBinding?.profileID == "kid")
         check(facade.lastFailure == nil)
         check(!facade.dispatchForProfile(.object(["type": .string("mark_watched"), "metaId": .string("late")]), profileID: "owner", expectedAccountGeneration: facade.accountGeneration))

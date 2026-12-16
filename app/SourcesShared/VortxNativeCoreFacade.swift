@@ -489,12 +489,11 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let facade = VortxNativeCoreFacade(session: session, registry: registry, mutationAccepted: mutationAccepted,
                                            progressAccepted: progressAccepted, sourceEvent: sourceEvent,
                                            ownedChange: ownedChange, changed: changed)
-        let addonSnapshot = try await session.addonSnapshot()
+        let addonSnapshot = try await session.librarySnapshot()
         let state = addonSnapshot.state
         facade.addonInventories = addonSnapshot.inventories
         facade.ownerHistoryLibrary = addonSnapshot.ownerHistoryLibrary
-        if let ownerLibrary = addonSnapshot.ownerHistoryLibrary { facade.playback = ownerLibrary.playback }
-        else { facade.playback = try await session.playbackProjection() }
+        facade.playback = addonSnapshot.playback
         facade.values = try facade.stateFields(state)
         let host = try await session.hostPreferencesPublication()
         facade.values["native_host_preferences"] = host.presentation
@@ -1140,11 +1139,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         reportAccountMergeFailure: type == "merge_native_sync" || hostRemoteRaw != nil || hostRemote != nil)
                 }
                 durableCommitted = true
-                let addonSnapshot = try await session.addonSnapshot()
+                let addonSnapshot = try await session.librarySnapshot()
                 let state = addonSnapshot.state
-                let playback: VortxJSON
-                if let ownerLibrary = addonSnapshot.ownerHistoryLibrary { playback = ownerLibrary.playback }
-                else { playback = try await session.playbackProjection() }
+                let playback = addonSnapshot.playback
                 let hostPublication = try await session.hostPreferencesPublication()
                 let host = hostPublication.presentation
                 let website = try await session.websiteEditOutcome()

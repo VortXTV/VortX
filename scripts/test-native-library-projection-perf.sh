@@ -132,8 +132,17 @@ if (mode !== '--owner-history-red') {
     && !snapshot.includes('try?'), 'one synchronous actor snapshot must require its original fenced composed view without fallback');
   assert.equal((current.match(/ownerHistoryLibrary = addonSnapshot\.ownerHistoryLibrary/g) || []).length, 2,
     'creation and locked acknowledged mutation must replace the composed view with their own snapshot');
-  assert.equal((current.match(/ownerLibrary\.playback/g) || []).length, 2,
+  const library = member(session, 'func librarySnapshot()');
+  assert.ok(library.includes('let snapshot = try addonSnapshot()')
+    && library.includes('let playback = try snapshot.ownerHistoryLibrary?.playback ?? playbackProjection(in: snapshot.state)')
+    && library.includes('return (snapshot.state, snapshot.inventories, snapshot.ownerHistoryLibrary, playback)')
+    && !/\bawait\b|\btry\?|presentationState\(/.test(library),
+    'require the same composed view or validated runtime state for playback without a second actor turn');
+  assert.equal((current.match(/let addonSnapshot = try await session\.librarySnapshot\(\)/g) || []).length, 2,
+    'creation and acknowledged mutation must each request their own paired publication');
+  assert.equal((current.match(/playback = addonSnapshot\.playback/g) || []).length, 2,
     'creation and acknowledged mutation must use playback from the same composed view');
+  assert.ok(!current.includes('session.playbackProjection()'), 'the facade cannot take a second playback sample');
   const projection = member(current, 'private func projectedLibraryItems(');
   assert.ok(projection.includes('view.profileID == active') && projection.includes('view.scope == string(state["nativeSync"]?["scope"])')
     && projection.includes('view.ownerProfileID == string(state["nativeSync"]?["ownerProfileId"])'), 'cached VIEW must reject replacement account/owner/profile');

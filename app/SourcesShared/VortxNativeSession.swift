@@ -2695,7 +2695,9 @@ actor VortxNativeSession {
         return try lease.withActive { try runtime.stateJSON() }
     }
     func playbackProjection() throws -> VortxJSON {
-        let state = try presentationState()
+        try playbackProjection(in: presentationState())
+    }
+    private func playbackProjection(in state: VortxJSON) throws -> VortxJSON {
         guard let profile = state["activeProfileId"] else { throw VortxNativeError.invalidSnapshot }
         let query = VortxJSON.object(["kind": .string("profile_playback"), "profileId": profile])
         let result = try ownerHistory != nil ? ownerHistoryResolve(query)
@@ -2855,6 +2857,14 @@ actor VortxNativeSession {
             ownerLibrary = view
         } else { ownerLibrary = nil }
         return (state, inventories, ownerLibrary)
+    }
+
+    /// Keep playback and inventory on the same actor turn, including older runtime sessions.
+    func librarySnapshot() throws -> (state: VortxJSON, inventories: [String: [VortxJSON]],
+                                     ownerHistoryLibrary: OwnerHistorySessionPublication.Presentation?, playback: VortxJSON) {
+        let snapshot = try addonSnapshot()
+        let playback = try snapshot.ownerHistoryLibrary?.playback ?? playbackProjection(in: snapshot.state)
+        return (snapshot.state, snapshot.inventories, snapshot.ownerHistoryLibrary, playback)
     }
     func resourceRegistry() throws -> [VortxResourceAddon] {
         let state = try presentationState()
