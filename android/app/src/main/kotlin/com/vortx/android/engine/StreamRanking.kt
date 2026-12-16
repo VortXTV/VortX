@@ -351,12 +351,9 @@ object StreamRanking {
         if (hint.isNullOrEmpty()) return 0
         val text = qualityText(s)
         var bonus = 0
-        for (res in listOf("2160", "1080", "720")) {
-            if (boundedMatch(hint, "${res}p?")) {
-                if (boundedMatch(text, "${res}p?")) bonus += 800
-                break
-            }
-        }
+        var previous = 0
+        forEachHeight(hint) { if (it == 2160 || it == 1080 || it == 720) previous = maxOf(previous, it) }
+        if (previous != 0) forEachHeight(text) { if (it == previous) bonus = 800 }
         if (hint.contains("remux") && text.contains("remux")) {
             bonus += 500
         } else if (hint.contains("web") && text.contains("web")) {
@@ -582,12 +579,9 @@ object StreamRanking {
     fun qualityLabel(source: StreamSource): String = qualityLabel(qualityText(source))
 
     private fun qualityLabel(t: String): String {
-        explicitResolution(t)?.let { r ->
-            if (r >= 4000) return if (implausibleForResolution(t)) "Other" else "4K"
-            return "${r}p"
-        }
-        if ((boundedMatch(t, "4k") || boundedMatch(t, "uhd")) && !implausibleForResolution(t)) return "4K"
-        return "Other"
+        val height = knownResolution(t) ?: return "Other"
+        if (height < 4000) return "${height}p"
+        return if (implausibleForResolution(t, height)) "Other" else "4K"
     }
 
     /// The flavour tags WITHOUT the resolution label (Remux · HDR · Atmos · HEVC · Cached, plus a junk
@@ -1345,7 +1339,8 @@ object StreamRanking {
 
     private fun computeScore(source: StreamSource, prefs: SourcePrefsSnapshot): Int {
         val text = qualityText(source)
-        var score = resolution(text)
+        val height = resolution(text)
+        var score = height
         // Source ladder: STRICT, the dominant within-resolution key (a remux must beat a bigger WEB-DL).
         score += sourceGrade(text) ?: 0
         // Video range: DV > HDR10+ > HDR10/HLG > SDR. DV uses the wide predicate the router trusts.
@@ -1365,7 +1360,7 @@ object StreamRanking {
         else if (text.contains("ac3") || boundedMatch(text, "dd") || text.contains("dolby digital")) score += 4
         // AV1: many Android TV boxes still software-decode 4K AV1; nudge toward HEVC/H.264 peers.
         if (boundedMatch(text, "av1")) {
-            score -= if (text.contains("2160") || text.contains("4k") || text.contains("uhd")) 1500 else 150
+            score -= if (advertises2160(text, height) || text.contains("4k") || text.contains("uhd")) 1500 else 150
         }
         // 3D releases render as a split frame on a flat panel.
         if (boundedMatch(text, "3d") || boundedMatch(text, """hsbs|half[ .\-_]?sbs|sbs[ .\-_]?3d""")) score -= 2000
@@ -1393,7 +1388,7 @@ object StreamRanking {
         // Fake-quality + junk guards sink a source below every legitimate stream. NOT applied to a
         // media-server source: that is the user's OWN file on their OWN box.
         if (!source.isMediaServer) {
-            if (implausibleForResolution(text)) score -= 100_000
+            if (implausibleForResolution(text, height)) score -= 100_000
             if (junkClass(text) != null) score -= 100_000
         }
         return score
@@ -1538,23 +1533,55 @@ object StreamRanking {
         return name.substring(nameStart) + " " + rest.substring(restStart)
     }
 
-    /// Explicit numeric resolution token, boundary-checked, winning over marketing tokens. Mirrors Apple
-    /// `explicitResolution`.
-    private fun explicitResolution(t: String): Int? {
-        val tokens = listOf("2160" to 4000, "1440" to 1440, "1080" to 1080, "720" to 720, "576" to 576, "540" to 540, "480" to 480)
-        for ((token, value) in tokens) if (boundedMatch(t, "${token}p?")) return value
-        return null
+    private val heightToken = Regex("""(?<![a-z0-9])(2160|1440|1080|720|576|540|480)p?(?![a-z0-9])""").toPattern()
+    private val measurementSuffix = Regex(
+        """(?:\.[0-9]+)?[\p{Zs}\t]*[gm]i?b(?![a-z0-9])""" +
+            // "2160 seeders" is a count. "1080 Seeders: 2160" still has a bare 1080 height.
+            """|[\p{Zs}\t]+(?:seed(?:er)?s|peers?|leechers?)(?![a-z0-9]|[\p{Zs}\t]*[:0-9])""",
+        RegexOption.IGNORE_CASE,
+    ).toPattern()
+    private val countLabel = Regex(
+        """(?<![a-z0-9])(?:seed(?:er)?s?[\p{Zs}\t]*:[\p{Zs}\t]*|(?:peers?|leechers?)[:\p{Zs}\t]+)[0-9]+|""" +
+            DISPLAY_SEEDERS, RegexOption.IGNORE_CASE,
+    ).toPattern()
+
+    /** Only inspect bare heights. Keep the original measurements intact for size and swarm scoring. */
+    private fun measuredNumber(text: String, start: Int, end: Int): Boolean {
+        if (end < text.length && measurementSuffix.matcher(text).region(end, text.length).lookingAt()) return true
+        var before = start
+        while (before > 0 && (text[before - 1] == ':' || text[before - 1] == '\t' ||
+                text[before - 1].category == CharCategory.SPACE_SEPARATOR)) before--
+        if (before > 0 && text[before - 1] == '\uFE0F') before--
+        if (before >= 2 && text.startsWith("👤", before - 2)) return true
+        var word = before
+        while (word > 0 && text[word - 1].isLetter()) word--
+        return before - word in 4..8 && countLabel.matcher(text).region(word, text.length).useTransparentBounds(true).lookingAt()
     }
 
-    /// The parsed resolution when the text carries a recognizable token, null when none. Mirrors Apple
-    /// `knownResolution`.
+    private inline fun forEachHeight(text: String, visit: (Int) -> Unit) {
+        val matcher = heightToken.matcher(text)
+        while (matcher.find()) {
+            if (matcher.end(1) == matcher.end() && measuredNumber(text, matcher.start(), matcher.end())) continue
+            visit(matcher.group(1)!!.toInt())
+        }
+    }
+
+    /// The highest explicit height wins over marketing tokens, including a 1080p encode of a UHD disc.
     internal fun knownResolution(t: String): Int? {
-        explicitResolution(t)?.let { return it }
-        if (boundedMatch(t, "4k") || boundedMatch(t, "uhd")) return 4000
-        return null
+        var highest = 0
+        forEachHeight(t) { height ->
+            if (height == 2160) return 4000
+            highest = maxOf(highest, height)
+        }
+        if (highest != 0) return highest
+        return if (boundedMatch(t, "4k|uhd")) 4000 else null
     }
 
     private fun resolution(t: String): Int = knownResolution(t) ?: 100
+
+    // A dimension such as 3840x2160 is not a bare height, but still warrants the 4K guards.
+    private fun advertises2160(text: String, height: Int): Boolean =
+        height == 4000 || text.contains("2160") && boundedMatch(text, """[0-9]{3,5}[x×]2160[pi]?|2160i""")
 
     /// True when the text advertises Dolby Vision, via the SAME wide predicate the Apple router trusts.
     /// Mirrors Apple `isDolbyVision`.
@@ -1604,16 +1631,16 @@ object StreamRanking {
     /// True when the stream advertises a resolution but its KNOWN file size is far too small to be real at
     /// that resolution. Conservative floors; false when size is unknown. Mirrors Apple
     /// `implausibleForResolution`.
-    private fun implausibleForResolution(text: String): Boolean {
+    private fun implausibleForResolution(text: String, height: Int = resolution(text)): Boolean {
         val gb = sizeGB(text)
         val mb = if (gb > 0) gb * 1024 else sizeMB(text)
         if (mb <= 0) return false
         val isEpisode = firstMatch(text, """s\d{1,2}[ ._-]?e\d{1,2}""") != null ||
             text.contains("season") || text.contains("episode")
-        if (text.contains("2160") || boundedMatch(text, "4k") || boundedMatch(text, "uhd")) {
+        if (advertises2160(text, height) || boundedMatch(text, "4k") || boundedMatch(text, "uhd")) {
             return mb < (if (isEpisode) 700 else 1800)
         }
-        if (boundedMatch(text, "1080p?")) {
+        if (height == 1080) {
             return mb < (if (isEpisode) 150 else 600)
         }
         return false
