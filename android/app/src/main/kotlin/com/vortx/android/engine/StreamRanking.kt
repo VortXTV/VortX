@@ -348,7 +348,7 @@ object StreamRanking {
     internal fun episodeFile(stream: StreamSource): EpisodeFile {
         val base = stream.filename.orEmpty().substringAfterLast('/').substringAfterLast('\\')
         val name = stripTemplateBlobs(base.lowercase())
-        val sizes = re("""(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*|(?=[0-9]{3,4}p))(2160|1440|1080|720|576|540|480|360|240)p?(?![a-z0-9])""")
+        val sizes = re("""(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*|(?=[0-9]{3,4}[pi]))(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])""")
         val height = sizes.findAll(name).minOfOrNull { it.groupValues[1].toInt() }
             ?: if (boundedMatch(name, "4k|uhd")) 2160 else null
         val grade = sourceGrade(name) ?: sourceGrade(technicalTags(signature(stream)))
@@ -382,8 +382,7 @@ object StreamRanking {
                 else if (previousTag == "WEB") bonus += 300
             }
         }
-        val hdrTokens = listOf("hdr", "dovi", "dolby vision", "dolbyvision")
-        if (hdrTokens.any { hint.contains(it) } && hdrTokens.any { text.contains(it) }) bonus += 300
+        if (rangeTag(hint.lowercase()) != null && rangeTag(text) != null) bonus += 300
         return bonus
     }
 
@@ -1097,7 +1096,7 @@ object StreamRanking {
             if (seeders == 0) return false // explicitly-dead swarm
         }
         if (prefs.excludeAV1 && boundedMatch(text, "av1")) return false // no Apple AV1 hw decode
-        if (prefs.hdrOnly && !isDolbyVisionDisplayText(text) && hdrTag(text) == null) return false
+        if (prefs.hdrOnly && rangeTag(text) == null) return false
         if (prefs.maxResolution > 0 && resolution(text) > prefs.maxResolution) return false // cap known res
         if (prefs.minResolution > 0) {
             val res = knownResolution(text)
@@ -1352,10 +1351,13 @@ object StreamRanking {
         var score = height
         // Source ladder: STRICT, the dominant within-resolution key (a remux must beat a bigger WEB-DL).
         score += sourceGrade(text) ?: 0
-        // Video range: DV > HDR10+ > HDR10/HLG > SDR. DV uses the wide predicate the router trusts.
-        if (isDolbyVisionText(text)) score += 45
-        else if (text.contains("hdr10+") || text.contains("hdr10plus")) score += 24
-        else if (text.contains("hdr") || text.contains("hlg")) score += 18
+        // Only a positive display tag earns range credit. A bare profile can still guide the decoder.
+        score += when (rangeTag(text)) {
+            "DV" -> 45
+            "HDR10+" -> 24
+            "HDR10", "HDR" -> 18
+            else -> 0
+        }
         // File size: a small final tiebreak (cap +12), never a primary signal.
         score += minOf((sizeGB(text) * 0.15), 12.0).toInt()
         // Audio ladder (object-based > lossless > lossy).
@@ -1572,7 +1574,7 @@ object StreamRanking {
     private val measurementSuffix = Regex(
         """(?:\.[0-9]+)?[\p{Zs}\s]*[gm]i?b(?![a-z0-9])""" +
             // An unsupported height still makes the first number a width. Keep '720 x264' intact.
-            """|[\p{Zs}\s]*(?:×[\p{Zs}\s]*|x[\p{Zs}\s]+)[0-9]{3,5}""" +
+            """|[\p{Zs}\s]*(?:×|x(?!26[45](?![a-z0-9])))[\p{Zs}\s]*[0-9]{3,5}""" +
             // A count followed by a size ("540 seeds 576 MB") contains no video height.
             """|[\p{Zs}\s]+(?:seed(?:er)?s|peers?|leechers?)[\p{Zs}\s]+[0-9]+(?:\.[0-9]+)?[\p{Zs}\s]*[gm]i?b(?![a-z0-9])""" +
             // Counts can precede both names ("2160 seeders 7 peers") or follow them
@@ -1620,25 +1622,34 @@ object StreamRanking {
 
     private fun resolution(t: String): Int = knownResolution(t) ?: 100
 
-    private fun hdrTag(text: String): String? = when {
-        "hdr10" in text && boundedMatch(text, """hdr10(?:\+|p|plus)""") -> "HDR10+"
-        "hdr10" in text && boundedMatch(text, "hdr10") -> "HDR10"
-        ("hdr" in text || "hlg" in text) && boundedMatch(text, "(?:dv|dovi)?hdr|hlg") -> "HDR"
-        else -> null
-    }
-
     // Release tags may use underscores. A bare profile number is routing evidence only.
     private const val DISPLAY_DOLBY_VISION =
         """dolby[ ._-]?vision|dovi(?:hdr)?|dv(?:hdr|[ ._-]?p?[578])?|bl\+?rpu|p(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)"""
-    private val deniedVision = Regex("""(?<![a-z0-9])(?:no|not|non|without)[ ._-]+(?:$DISPLAY_DOLBY_VISION)(?![a-z0-9])""")
+    private val deniedRange = Regex(
+        """(?<![a-z0-9])(?:no|not|non|without)[ ._-]+(?:$DISPLAY_DOLBY_VISION|hdr(?:10(?:\+|p|plus)?)?|hlg)(?![a-z0-9])""",
+    )
 
-    private fun visionText(text: String): String =
-        if ("no" in text || "without" in text) deniedVision.replace(text, " ") else text
+    // Remove just the negated marker. "No.DV.HDR10" still advertises an HDR10 fallback.
+    private fun positiveRangeText(text: String): String =
+        if ("no" in text || "without" in text) deniedRange.replace(text, " ") else text
 
     private fun isDolbyVisionText(text: String): Boolean =
-        boundedMatch(visionText(text), """$DISPLAY_DOLBY_VISION|p(?:rofile[ ._-]?)?[578](?:\.[0-9])?""")
+        boundedMatch(positiveRangeText(text), """$DISPLAY_DOLBY_VISION|p(?:rofile[ ._-]?)?[578](?:\.[0-9])?""")
 
-    private fun isDolbyVisionDisplayText(text: String): Boolean = boundedMatch(visionText(text), DISPLAY_DOLBY_VISION)
+    private fun isDolbyVisionDisplayText(text: String): Boolean = boundedMatch(positiveRangeText(text), DISPLAY_DOLBY_VISION)
+
+    private fun rangeTag(text: String): String? = if (isDolbyVisionDisplayText(text)) "DV" else hdrTag(text)
+
+    private fun hdrTag(text: String): String? {
+        if ("hdr" !in text && "hlg" !in text) return null
+        val positive = positiveRangeText(text)
+        return when {
+            boundedMatch(positive, """hdr10(?:\+|p|plus)""") -> "HDR10+"
+            boundedMatch(positive, "hdr10") -> "HDR10"
+            boundedMatch(positive, "(?:dv|dovi)?hdr|hlg") -> "HDR"
+            else -> null
+        }
+    }
 
     private const val DISPLAY_SEEDERS =
         """(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))"""

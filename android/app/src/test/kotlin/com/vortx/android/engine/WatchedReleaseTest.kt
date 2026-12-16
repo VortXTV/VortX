@@ -43,6 +43,24 @@ class WatchedReleaseTest {
         }
     }
 
+    @Test fun aFourKListingDoesNotOverruleAnInterlacedLowerEpisodeFile() {
+        val origin = watched.copy(title = "Show S01E01 2160p WEB-DL English", filename = "Show.S01E01.2160p.mkv")
+        val seen = requireNotNull(WatchedRelease.capture(origin,
+            Playable(origin.url!!, "First", watchPartyVideoId = "1"), 2160, "en", 2L))
+        fun eligible(quality: String): Boolean {
+            val candidate = next.copy(title = "Show S01E02 2160p WEB-DL English", filename = "Show.S01E02.$quality.mkv")
+            return seen.eligible(listOf(group.copy(streams = listOf(candidate))),
+                Episode("2", "Second", 1, 2), 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }.isNotEmpty()
+        }
+        assertTrue(eligible("2160p"))
+        assertTrue(eligible("2160i"))
+        assertFalse(eligible("1080i"))
+        assertFalse(eligible("1920x1080I"))
+        assertFalse(eligible("UHD.1440i"))
+        assertFalse(eligible("720i"))
+        assertTrue(eligible("1080")) // a bare episode number is not explicit technical evidence
+    }
+
     @Test fun aSharedReleaseIdCannotHideALowerResolutionOrSourceOrDifferentTeam() {
         val origin = watched.copy(filename = "Series.S01E01.1080p.BluRay.x264-TEAM.mkv")
         val seen = requireNotNull(WatchedRelease.capture(origin,

@@ -113,6 +113,41 @@ class SourceReleaseEvidenceTest {
         }
     }
 
+    @Test fun onlyPositiveRangeEvidenceCanWinTheFilterScoreOrContinuityBonus() {
+        val hdrOnly = defaults.copy(hdrOnly = true)
+        val hdr = row("b", "Film.1080p.HDR")
+        val baseline = StreamRanking.score(row("c", "Film.1080p.SDR"), defaults)
+        for (claim in listOf("No.HLG", "No.DVHDR", "No.DoVi", "No.HDR", "No-HDR10", "Without HDR10+",
+            "Not_HDR10P", "Non.Dolby.Vision", "HDRip", "TheHDRoom", "P5", "P8")) {
+            val item = row("a", "Film.1080p.SDR.$claim")
+            assertFalse(claim, StreamRanking.passesUserFilters(item, hdrOnly))
+            assertEquals(claim, "1080p", StreamRanking.watchLabel(item))
+            assertEquals(claim, baseline, StreamRanking.score(item, defaults))
+            assertEquals(claim, 800, StreamRanking.continuityBonus(item, StreamRanking.signature(hdr)))
+            assertEquals(claim, 800, StreamRanking.continuityBonus(hdr, StreamRanking.signature(item)))
+            for (grades in listOf(true, false)) assertEquals(claim, "1080p", StreamRanking.comparisonTokens(item, grades).first)
+        }
+    }
+
+    @Test fun negationsLeaveIndependentRangeEvidenceAndScoreWeightsIntact() {
+        val baseline = StreamRanking.score(row("a", "Film.1080p.SDR"), defaults)
+        for ((claim, points) in listOf("No.DV.HDR10" to 18, "No.HDR.DV" to 45, "No.DoVi.HLG" to 18,
+            "HDR10+.Without.DV" to 24, "DVHDR" to 45, "DoVi" to 45)) {
+            val item = row("b", "Film.1080p.$claim")
+            assertTrue(claim, StreamRanking.passesUserFilters(item, defaults.copy(hdrOnly = true)))
+            assertEquals(claim, baseline + points, StreamRanking.score(item, defaults))
+            assertEquals(claim, 1100, StreamRanking.continuityBonus(item, "1080p hdr"))
+            assertEquals(claim, 1100, StreamRanking.continuityBonus(row("c", "1080p HDR"), StreamRanking.signature(item)))
+        }
+    }
+
+    @Test fun bothSidesOfContinuityMustHaveARealRangeTag() {
+        val previous = row("a", "Film.1080p.No.DoVi")
+        val current = row("b", "Film.1080p.HDR")
+        assertEquals(800, StreamRanking.continuityBonus(current, StreamRanking.signature(previous)))
+        assertEquals(800, StreamRanking.continuityBonus(previous, StreamRanking.signature(current)))
+    }
+
     @Test fun webTitleWordsNeedTechnicalEvidence() {
         for (text in listOf("The Web 2024 1080p", "1080p The.Web", "Web.2024", "private 1080p Web 2160 seeds")) {
             val item = row("a", text)
@@ -156,12 +191,14 @@ class SourceReleaseEvidenceTest {
     }
 
     @Test fun countsNextToFileSizesAndWidthsAreNotResolutionClaims() {
-        for (text in listOf("540 seeds 576 MB", "540 seeders 234.5 MiB", "720 × 404", "2160 x 960")) {
+        for (text in listOf("540 seeds 576 MB", "540 seeders 234.5 MiB", "720 × 404", "2160 x 960", "2160 x960", "2160 ×960")) {
             val item = row("a", text)
             assertNull(text, StreamRanking.knownResolution(item))
             assertEquals(text, "Other", StreamRanking.comparisonTokens(item, grades = true).first)
         }
         assertEquals("1080p", StreamRanking.qualityLabel(row("b", "1080 Seeds 2160 | Peers 7")))
+        assertEquals("720p", StreamRanking.qualityLabel(row("b", "720 x264")))
+        assertEquals("1080p", StreamRanking.qualityLabel(row("b", "1080 x265")))
     }
 
     @Test fun compactAndWordedVideoHeightsShareTheSamePenaltyAndExplicitOrderPolicy() {
