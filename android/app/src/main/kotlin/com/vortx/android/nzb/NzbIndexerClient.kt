@@ -48,8 +48,9 @@ internal class NzbIndexerClient(
         val mode = config.searchPlan?.mode ?: NzbSearchMode.AUTO
         val hasId = config.hasSupportedId(search)
         val auto = mode == NzbSearchMode.AUTO
-        fun matching(rows: List<NzbRelease>) = if (!search.isEpisode) rows else rows.filter {
-            episodeTokenMatches(it.title, requireNotNull(search.season), requireNotNull(search.episode))
+        val titleAllowed = config.searchPlan?.support?.title != false
+        fun matching(rows: List<NzbRelease>, allowUnmarked: Boolean = false) = if (!search.isEpisode) rows else rows.filter {
+            matchesEpisode(it.title, requireNotNull(search.season), requireNotNull(search.episode), allowUnmarked)
         }
         suspend fun send(target: URI): Response {
             coroutineContext.ensureActive()
@@ -62,10 +63,16 @@ internal class NzbIndexerClient(
         if (auto || (mode != NzbSearchMode.TITLE && hasId)) {
             val typed = request(endpoint, apiKey, search, fallback = false, idOnly = !auto)
             when (val primary = send(typed)) {
-                is Response.Releases -> releases = matching(primary.releases)
+                is Response.Releases -> {
+                    releases = matching(primary.releases, allowUnmarked = auto)
+                    // A new episode query needs real conflicting rows, not an empty or unusable response.
+                    if (auto && titleAllowed && search.isEpisode && primary.releases.isNotEmpty() && releases.isEmpty()) {
+                        useTitle = true
+                    }
+                }
                 is Response.Error -> {
                     // Only an unavailable optional function permits falling back to text.
-                    if (primary.code != 203 || mode == NzbSearchMode.ID) throw NzbFailure.Api(primary.code)
+                    if (primary.code != 203 || !titleAllowed || mode == NzbSearchMode.ID) throw NzbFailure.Api(primary.code)
                     useTitle = true
                 }
             }
@@ -289,9 +296,42 @@ internal class NzbIndexerClient(
     internal sealed interface Response { data class Releases(val releases: List<NzbRelease>) : Response; data class Error(val code: Int) : Response }
     internal sealed interface CapsResponse { data class Caps(val capabilities: NzbIndexerCapabilities) : CapsResponse; data class Error(val code: Int) : CapsResponse }
     private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
-    private fun episodeTokenMatches(title: String, season: Int, episode: Int): Boolean = Regex("(?i)s%02de%02d(?![0-9])".format(Locale.ROOT, season, episode)).containsMatchIn(title)
 
-    internal companion object { const val MAX_RESPONSE_BYTES = 1_500_000; const val MAX_RESULTS = 50; const val TIMEOUT_MS = 15_000; const val MAX_TITLE_BYTES = 8_192; const val MAX_ENCLOSURE_BYTES = 8_192 }
+    // A partial label or a pack may disprove a typed result, but cannot prove a text result.
+    private fun matchesEpisode(title: String, season: Int, episode: Int, allowUnmarked: Boolean): Boolean {
+        var possible = allowUnmarked
+        for (hit in episodeLabels.findAll(title)) {
+            val fields = hit.groupValues
+            when {
+                fields[6].isNotEmpty() -> if (fields[6].toInt() != season) possible = false
+                fields[7].isNotEmpty() -> if (fields[7].toInt() != episode) possible = false
+                else -> {
+                    possible = false
+                    if (fields[1].ifEmpty { fields[3] }.toInt() != season) continue
+                    val episodes = fields[2].ifEmpty { fields[4] }.lowercase().split('e').map { it.toInt() }
+                    if (episode in episodes) return true
+                    val end = fields[5].toIntOrNull()
+                    if (end != null && episode in episodes.last()..end) return true
+                }
+            }
+        }
+        return possible
+    }
+
+    internal companion object {
+        const val MAX_RESPONSE_BYTES = 1_500_000
+        const val MAX_RESULTS = 50
+        const val TIMEOUT_MS = 15_000
+        const val MAX_TITLE_BYTES = 8_192
+        const val MAX_ENCLOSURE_BYTES = 8_192
+
+        // Prefer a full coordinate (S02E03, Season 2 Episode 3, 2x03), including lists and ranges.
+        private val episodeLabels = Regex(
+            "(?i)(?:s(?:eason)?[ ._-]*([0-9]{1,5})[ ._-]*e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}(?:e[0-9]{1,6})*+)" +
+                "|(?<![a-z0-9])([0-9]{1,2})x([0-9]{2,3}))(?![0-9])(?:-e?([0-9]{1,3})(?![a-z0-9]))?" +
+                "|(?<![a-z0-9])(?:s(?:eason)?[ ._-]*([0-9]{1,5})|e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}))(?![a-z0-9])"
+        )
+    }
 }
 
 private fun ByteArray.hasPrefix(first: Byte, second: Byte): Boolean = size >= 2 && this[0] == first && this[1] == second

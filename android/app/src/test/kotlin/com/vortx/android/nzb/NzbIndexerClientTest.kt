@@ -13,6 +13,78 @@ class NzbIndexerClientTest {
     private val config = NzbIndexerConfig(id = "alpha", name = "Indexer", endpoint = "https://indexer.example/api")
     private val episode = NzbSearch(title = "Example Show", seriesImdbId = "tt1234567", season = 2, episode = 3)
 
+    private fun rss(vararg titles: String): String {
+        val items = titles.mapIndexed { index, title ->
+            "<item><title>$title</title><enclosure url='https://indexer.example/$index'/></item>"
+        }
+        return "<rss><channel>${items.joinToString("")}</channel></rss>"
+    }
+
+    @Test fun conflictingEpisodesAllowOneStrictTitleFallback() = runBlocking {
+        val actions = mutableListOf<String>()
+        val client = NzbIndexerClient { url, _ ->
+            val primary = "t=tvsearch" in url.query
+            actions += if (primary) "tvsearch" else "search"
+            val body = if (primary) rss("Other.S02E04", "Other.S02E030", "Other.2x05", "Other.Season 3.Complete",
+                "Example.Season 2 Episode 4", "Example.S02E04-E06", "Example.S02E02E04", "Example.E04")
+            else rss("Example.S02E03", "Other.S02E030", "Example.S02.Pack", "Unmarked")
+            NzbHttpResponse(200, body.toByteArray())
+        }
+        val result = client.search(config, "fixture", episode).getOrThrow()
+        assertEquals(listOf("tvsearch", "search"), actions)
+        assertEquals(listOf("Example.S02E03"), result.map { it.title })
+        actions.clear()
+        val restricted = config.copy(searchPlan = NzbSearchPlan(NzbSearchMode.AUTO, NzbSearchSupport(episodeId = true)))
+        assertTrue(client.search(restricted, "fixture", episode).getOrThrow().isEmpty())
+        assertEquals(listOf("tvsearch"), actions)
+        var calls = 0
+        val unsupported = NzbIndexerClient { _, _ ->
+            calls++
+            NzbHttpResponse(200, "<error code='203'/>".toByteArray())
+        }
+        assertTrue(unsupported.search(restricted, "fixture", episode).isFailure)
+        assertEquals(1, calls)
+    }
+
+    @Test fun typedEpisodeKeepsMatchingSeasonAndUnknownWithoutConflictingCoordinates() = runBlocking {
+        var calls = 0
+        val keep = listOf("Example.S02E03", "Example.2x03", "Example.S02.Complete", "Example.1920x1080",
+            "Example.Season 2 Episode 3", "Example.S02E02-E04", "Example.S02E01E03", "Example.S02E01-04")
+        val client = NzbIndexerClient { _, _ ->
+            calls++
+            val body = rss("Other.S02E04", "Other.S03.Pack", *keep.toTypedArray())
+            NzbHttpResponse(200, body.toByteArray())
+        }
+        assertEquals(keep, client.search(config, "fixture", episode).getOrThrow().map { it.title })
+        assertEquals(1, calls)
+    }
+
+    @Test fun withdrawalAfterConflictingRowsStopsTheTitleFallback() = runBlocking {
+        var calls = 0
+        val client = NzbIndexerClient { _, _ ->
+            calls++
+            NzbHttpResponse(200, rss("Other.S02E04").toByteArray())
+        }
+        assertTrue(client.search(config, "fixture", episode) { calls == 0 }.isFailure)
+        assertEquals(1, calls)
+    }
+
+    @Test fun refusalMalformedOrUnusableRowsNeverAuthoriseASecondSearch() = runBlocking {
+        val unlinked = "<rss><channel><item><title>Other.S02E04</title></item></channel></rss>"
+        val mixedError = rss("Other.S02E04").replace("</channel>",
+            "<newznab:error xmlns:newznab='urn:test' code='100'/></channel>")
+        for (body in listOf(mixedError, "<error code='100'/>", "<error code='0203'/>", "<rss><channel/>",
+            "<rss><channel><error code='203'/></channel></rss>", unlinked, "<rss><")) {
+            var calls = 0
+            val client = NzbIndexerClient { _, _ ->
+                calls++
+                NzbHttpResponse(200, body.toByteArray())
+            }
+            assertTrue(client.search(config, "fixture", episode).getOrNull().isNullOrEmpty())
+            assertEquals(1, calls)
+        }
+    }
+
     @Test fun bothSearchesAndResultMatchingUseAsciiEvenInArabicLocales() = runBlocking {
         val original = Locale.getDefault(Locale.Category.FORMAT)
         try {
