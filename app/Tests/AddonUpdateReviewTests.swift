@@ -74,6 +74,11 @@ struct VortXSyncManager {
     var installFailed = false
     var installMessage: String?
     var updateReview: CoreBridge.AddonUpdateReview?
+    var addonSheet: String?
+    var showPairing = false
+    var visibilityOperation = UUID()
+    var visibilityUpdate: String?
+    var visibilityMessages: [String: String] = [:]
 
     init() {
         AddonURLGuard.calls = 0
@@ -92,9 +97,21 @@ struct VortXSyncManager {
         return { self.install(editor, text: text) }
     }
     func submitDraft() { installAction()() }
-    func leave() { clearInstall() }
     func settle() async {
         while installing { await Task.yield() }
+    }
+}
+
+struct StoreAddon {
+    let transportUrl = "https://store.invalid/manifest.json"
+}
+
+@MainActor final class AddonStoreForm {
+    let core = CoreBridge()
+    var installing: Set<String> = []
+    func submit() { installStore(StoreAddon()) }
+    func settle() async {
+        while !installing.isEmpty { await Task.yield() }
     }
 }
 
@@ -119,6 +136,47 @@ struct VortXSyncManager {
 
 @main @MainActor enum AddonReviewTests {
     static func main() async {
+        for event in ["account", "session", "picker"] {
+            let form = AddonForm()
+            form.addonSheet = "edit"
+            form.showPairing = true
+            form.picker(true)
+            form.leave()
+            precondition(form.addonSheet == "edit" && form.showPairing, "presenting a sheet closed it")
+            form.visibilityUpdate = "pending"
+            form.visibilityMessages = ["row": "old"]
+            let operation = form.visibilityOperation
+            form.core.viewer = UUID()
+            switch event {
+            case "account": form.accountChanged()
+            case "session": form.sessionChanged()
+            default: form.picker(false)
+            }
+            precondition(form.addonSheet == nil && !form.showPairing, "\(event) left the previous viewer's add-on sheet open")
+            precondition(form.visibilityOperation != operation && form.visibilityUpdate == nil && form.visibilityMessages.isEmpty)
+            print("PASS \(event) retires open sheets and previous viewer's row messages")
+        }
+        let queuedCard = AddonStoreForm()
+        queuedCard.submit()
+        queuedCard.core.viewer = UUID()
+        await queuedCard.settle()
+        precondition(queuedCard.core.actions.isEmpty && AddonURLGuard.calls == 0,
+                     "queued store install adopted a different account")
+        print("PASS queued store install retires before fetching on an account change")
+        queuedCard.submit()
+        queuedCard.submit()
+        queuedCard.core.registry = UUID()
+        await queuedCard.settle()
+        precondition(queuedCard.core.actions.count == 1 && AddonURLGuard.calls == 1)
+        print("PASS new account can install once after an unrelated registry publication")
+        AddonURLGuard.calls = 0
+        let unavailable = AddonStoreForm()
+        unavailable.core.available = false
+        unavailable.submit()
+        unavailable.core.available = true
+        await unavailable.settle()
+        precondition(unavailable.core.actions.isEmpty && AddonURLGuard.calls == 0)
+        print("PASS a store tap while picking a viewer cannot apply after unlock")
         let pending = AddonForm()
         pending.core.addonsForManagement = []
         pending.core.rawAddonsByUrl = [:]

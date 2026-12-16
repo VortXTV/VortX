@@ -5,6 +5,7 @@ mkdir -p app/build
 work=$(mktemp -d app/build/addon-update-review.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 view=app/SourcesShared/AddonsView.swift
+store=app/SourcesShared/AddonStoreView.swift
 bridge=app/SourcesShared/CoreBridge.swift
 # Exercise the actual prompt, tap and installer with a local registry and in-memory responses.
 {
@@ -19,6 +20,11 @@ bridge=app/SourcesShared/CoreBridge.swift
     echo '}'
     echo 'extension AddonForm {'
     sed -n '/^    private func installField(/,/^    }/p; /^    private func clearInstall()/,/^    }/p' "$view"
+    sed -n '/^    private func retireAddonViewer()/,/^    }/p' "$view"
+    sed -n 's/^ *\.onReceive(.*VortXSyncManager\.credentialScopeDidChangeNote)) { _ in \(.*\) }$/    func accountChanged() { \1 }/p
+            s/^ *\.onReceive(.*LegacyWatchOwnership\.sessionDidChange)) { _ in \(.*\) }$/    func sessionChanged() { \1 }/p
+            s/^ *\.onReceive(profiles\.\$pickedThisLaunch\.dropFirst()) { picked in \(.*\) }$/    func picker(_ picked: Bool) { \1 }/p
+            s/^ *\.onDisappear { \(.*\) }$/    func leave() { \1 }/p' "$view"
     sed -n '/^    private func install(_ editor:/,/^    }/p; /^    private func runInstall(/,/^    }/p' "$view"
     echo 'func dialog() -> some View { EmptyView()'
     sed -n '/^            \.confirmationDialog("Add-on already installed"/,/^            }$/p' "$view"
@@ -35,11 +41,14 @@ bridge=app/SourcesShared/CoreBridge.swift
     echo 'extension AddonEditor {'
     sed -n '/^    private func update() {/,/^    }/p' "$view"
     echo '}'
+    echo 'extension AddonStoreForm {'
+    sed -n '/^    private func installStore(/,/^    }/p' "$store"
+    echo '}'
     cat app/Tests/AddonUpdateReviewTests.swift
 } > "$work/Review.swift"
 grep -q 'presenting: updateReview) { review in' "$view"
-grep -q 'VortXSyncManager.credentialScopeDidChangeNote)) { _ in clearInstall() }' "$view"
-grep -q 'LegacyWatchOwnership.sessionDidChange)) { _ in clearInstall() }' "$view"
+grep -Fq 'return Button { if !isInstalled { installStore(addon) } }' "$store"
+grep -Fq 'Button(isInstalling ? "Installing…" : "Install") { installStore(addon) }' "$store"
 grep -q 'Button(installing .*install(editor, text: shown)' "$view"
 xcrun swiftc -swift-version 6 -parse-as-library -warnings-as-errors "$work/Review.swift" -o "$work/review"
 "$work/review"
@@ -51,4 +60,4 @@ check_addon_review_sdk() {
 }
 check_addon_review_sdk iphoneos arm64-apple-ios16.0
 check_addon_review_sdk appletvos arm64-apple-tvos18.0
-xcrun swiftc -frontend -parse "$view" "$bridge"
+xcrun swiftc -frontend -parse "$view" "$bridge" "$store"

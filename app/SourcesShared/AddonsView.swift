@@ -389,17 +389,10 @@ struct AddonsView: View {
             .phonePartyTitle(String(localized: "Add-ons"))
             #endif
             .task(id: core.addonsForManagement.count) { health.probe(core.addonsForManagement.map(\.transportUrl)) }
-            .onValueChange(of: profiles.activeID) { _ in
-                addonSheet = nil
-                showPairing = false
-                clearInstall()
-                visibilityOperation = UUID()
-                visibilityUpdate = nil
-                visibilityMessages = [:]
-            }
-            .onReceive(profiles.$pickedThisLaunch.dropFirst()) { picked in if !picked { clearInstall() } }
-            .onReceive(NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)) { _ in clearInstall() }
-            .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)) { _ in clearInstall() }
+            .onValueChange(of: profiles.activeID) { _ in retireAddonViewer() }
+            .onReceive(profiles.$pickedThisLaunch.dropFirst()) { picked in if !picked { retireAddonViewer() } }
+            .onReceive(NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)) { _ in retireAddonViewer() }
+            .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)) { _ in retireAddonViewer() }
             .onDisappear { clearInstall() }
             .sheet(item: $addonSheet) { sheet in
                 switch sheet {
@@ -496,6 +489,15 @@ struct AddonsView: View {
             self.newAddonURL = text
             self.installMessage = nil
         })
+    }
+
+    private func retireAddonViewer() {
+        addonSheet = nil
+        showPairing = false
+        clearInstall()
+        visibilityOperation = UUID()
+        visibilityUpdate = nil
+        visibilityMessages = [:]
     }
 
     private func clearInstall() {

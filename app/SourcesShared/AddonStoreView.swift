@@ -397,10 +397,11 @@ struct AddonStoreView: View {
     }
 
     private func installStore(_ addon: StoreAddon) {
-        guard !installing.contains(addon.transportUrl) else { return }
+        guard !installing.contains(addon.transportUrl),
+              let owner = core.captureNativeAddonEditTarget(requirePublishedOrder: false) else { return }
         installing.insert(addon.transportUrl)
         Task { @MainActor in
-            _ = await core.installAddon(urlString: addon.transportUrl)
+            _ = await core.installAddon(urlString: addon.transportUrl, presented: owner)
             installing.remove(addon.transportUrl)
             // core.addons republishes from the engine after install, flipping this row to Installed.
         }
