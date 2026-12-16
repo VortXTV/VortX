@@ -161,6 +161,14 @@ let streamReqToken = 0;
 let detailActionToken = 0;
 let dismissBadges: (() => void) | null = null;
 let badgeSizes: ResizeObserver | undefined;
+let badgeFrame: number | undefined;
+
+function retireBadges(): void {
+  if (badgeFrame !== undefined) window.cancelAnimationFrame?.(badgeFrame);
+  badgeFrame = undefined;
+  badgeSizes?.disconnect();
+  badgeSizes = undefined;
+}
 
 /** Open the Detail surface for a title. Loads meta first (so the page paints), then streams. A VortX link in the
  *  route (`link`, read from the address by default) opens its episode with Play ready and offers its time on Play;
@@ -175,7 +183,7 @@ export async function openDetail(
 ): Promise<void> {
   dismissBadges?.();
   dismissBadges = null;
-  badgeSizes?.disconnect();
+  retireBadges();
   // A second navigation to this title can subscribe before the old page detaches.
   if (state) cancelTorrentCheck(state);
   const previous = state?.metadata;
@@ -612,7 +620,7 @@ export function closeDetail(): void {
   state?.metadata.abort();
   dismissBadges?.();
   dismissBadges = null;
-  badgeSizes?.disconnect();
+  retireBadges();
   disarmLinkFocus();
   removePageStatus();
   trailerAbort?.abort();
@@ -635,6 +643,7 @@ function sourcesCurrent(owner: DetailState): boolean {
   cancelTorrentCheck(owner);
   dismissBadges?.();
   dismissBadges = null;
+  retireBadges();
   owner.sourcesCurrent = undefined;
   if (owner.backups) {
     owner.backups = undefined;
@@ -916,6 +925,7 @@ function render(): void {
   const before = keepFocus ? focusedControl(hostEl) : null;
   const wishes = focusWishes;
   focusWishes = [];
+  retireBadges();
   state.renderedSources = undefined;
   state.renderedVariants = undefined;
   renderedReleases = releases();
@@ -924,10 +934,9 @@ function render(): void {
   else renderMovie(hostEl, state.meta);
   if (keepFocus) restoreControlFocus(hostEl, before, wishes);
   if (!dismissBadges) landLinkFocus(hostEl);
-  badgeSizes?.disconnect();
   if (state.sourceListMode) {
     bindSourceSearch(hostEl, state, wishes.length ? null : caret);
-    badgeSizes = fitBadges(hostEl);
+    if (badgeFrame === undefined) badgeSizes = fitBadges(hostEl);
     if (state.sourceListMode === "viewer") offerBadges(hostEl);
   }
 }
@@ -1323,6 +1332,7 @@ function bindSourceSearch(host: HTMLElement, owner: DetailState, caret: (number 
     owner.sourceSearch = sourceSearchQuery(field.value);
     owner.sourcePage = new SourcePage();
     if (sourceRules(getSettings()) !== snapshot.rules) return render();
+    retireBadges();
     const next = sourceResults(snapshot);
     results.innerHTML = next.html;
     // A held episode announces its reason alone until the viewer starts filtering.
@@ -1330,8 +1340,7 @@ function bindSourceSearch(host: HTMLElement, owner: DetailState, caret: (number 
     count.textContent = next.count;
     if (explanation) explanation.textContent = sourceSearchExplanation(owner.sourceSearch);
     clear.hidden = !field.value;
-    badgeSizes?.disconnect();
-    badgeSizes = fitBadges(host);
+    if (badgeFrame === undefined) badgeSizes = fitBadges(host);
   };
   field.addEventListener("input", update);
   field.addEventListener("keydown", (event) => {
@@ -1350,6 +1359,65 @@ function alternativesCurrent(owner: DetailState, snapshot: SourceListSnapshot): 
 
 function alternativesLabel(count: number, open: boolean): string {
   return `${open ? "Hide" : "Show"} ${count} ${count === 1 ? "alternative" : "alternatives"} for this file`;
+}
+
+type Palette = ReturnType<typeof badgePainter>;
+type Decorate = (button: HTMLButtonElement, palette: Palette) => void;
+type RowBadges = { now?: Palette; later?: (key: string, decorate: Decorate) => void };
+
+// Land a complete, playable page first. One frame lets the browser paint the buttons and
+// accept input. The next adds artwork to those same buttons, never recreating the controls.
+function rowBadges(owner: DetailState, snapshot: SourceListSnapshot, settings: ReturnType<typeof getSettings>): RowBadges | null {
+  if (settings[STYLE] !== "plain" && settings[STYLE] !== "tinted") return null;
+  if (typeof window === "undefined" || !window.requestAnimationFrame) return { now: badgePainter(settings) };
+  const host = hostEl, visible = snapshot.visible;
+  const pending = new Map<string, Decorate>();
+  let palette: Palette | undefined;
+  function current() {
+    return host === hostEl && host?.isConnected && owner.renderedSources === snapshot &&
+      snapshot.visible === visible && sourcesCurrent(owner);
+  }
+  function decorate() {
+    if (!current() || !host) return;
+    badgeFrame = undefined;
+    const latest = getSettings();
+    if (latest[STYLE] !== settings[STYLE] || sourceRules(latest) !== snapshot.rules || !owner.listingCurrent?.()) {
+      pending.clear();
+      return;
+    }
+    // Yield between small batches on slower devices. Leave the readable row intact if the
+    // optional palette is unavailable and never issue a second request for the listing.
+    const until = performance.now() + 5;
+    try {
+      palette ??= badgePainter(latest);
+    } catch {
+      pending.clear();
+      return;
+    }
+    // An ownership or settings read can itself cause a redraw with identical row indices.
+    if (!current()) return;
+    for (const button of host.querySelectorAll<HTMLButtonElement>(".source-results .stream")) {
+      const key = button.dataset.group + "-" + button.dataset.index;
+      const job = pending.get(key);
+      if (!job) continue;
+      pending.delete(key);
+      job(button, palette);
+      if (pending.size && performance.now() >= until) {
+        badgeFrame = window.requestAnimationFrame(decorate);
+        return;
+      }
+    }
+    pending.clear();
+    badgeSizes?.disconnect();
+    badgeSizes = fitBadges(host);
+  }
+  return { later(key, job) {
+    pending.set(key, job);
+    if (badgeFrame !== undefined) return;
+    badgeFrame = window.requestAnimationFrame(() => {
+      if (current()) badgeFrame = window.requestAnimationFrame(decorate);
+    });
+  } };
 }
 
 function sourceResults(snapshot: SourceListSnapshot): { count: string; html: string } {
@@ -1404,7 +1472,7 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
     filters: state.quickFilters, menu: state.quickMenu, index: scoped });
   // While hidden sources are shown, each one says so; the rest of the list is what the filters keep.
   const kept = snapshot.kept;
-  const paint = settings[STYLE] === "plain" || settings[STYLE] === "tinted" ? badgePainter(settings) : null;
+  const paint = rowBadges(state, snapshot, settings);
   const marks = state.marks?.choices() ?? null;
   const owner = state;
   const language = rowViewerLanguage(settings.audioLang ?? "");
@@ -1504,18 +1572,18 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
 }
 
 /** The row's screen reader label: what the row shows, in reading order, with formats spelled out. */
-function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts, release: string | null, hiddenByFilter: boolean,
-  drawn?: ReturnType<typeof sourceBadgeRow>): string {
+function spokenStreamRow(addon: string, torrent: boolean, facts: SourceRowFacts, release: string | null, hiddenByFilter: boolean,
+  label: string, description: string, drawn?: ReturnType<typeof sourceBadgeRow>): string {
   const parts = [
     drawn?.quality ?? facts.quality ?? "",
     addon,
-    isTorrent(stream) ? "Torrent" : "",
+    torrent ? "Torrent" : "",
     facts.linkLabel ?? "",
     release ?? "",
     hiddenByFilter ? "Hidden by your filters" : "",
     drawn?.speech ?? spokenRowFacts(facts),
-    stream.name || stream.title || "",
-    stream.description ?? "",
+    label,
+    description,
   ];
   return parts.map((part) => part.replace(/\s+/g, " ").trim()).filter(Boolean).join(", ");
 }
@@ -1540,7 +1608,7 @@ function presentation(owner: DetailState, stream: Stream, language: string) {
  *  add-on's own name and description unchanged. A compact row drops the name and description when the pills or
  *  facts line already say something; its spoken label stays complete. */
 function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, index: number, slot: number, hiddenByFilter = false, compact = false,
-  paint: ReturnType<typeof badgePainter> | null = null, personal = "", alternative = 0): string {
+  paint: RowBadges | null = null, personal = "", alternative = 0): string {
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
@@ -1554,20 +1622,34 @@ function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, in
   const pills = facts.pills.map((pill) => `<span class="qtag">${escapeHtml(pill)}</span>`).join("");
   const factsLine = facts.factsLine ? `<span class="stream-facts">${escapeHtml(facts.factsLine)}</span>` : "";
   const brief = compact && (!!facts.quality || !!facts.factsLine);
-  const label = stream.name || stream.title;
+  const label = stream.name || stream.title || "";
+  const description = stream.description ?? "";
   const name = label && !brief ? `<div class="stream-name">${escapeHtml(label)}</div>` : "";
-  const desc = stream.description && !brief ? `<div class="stream-desc">${escapeHtml(stream.description)}</div>` : "";
-  const drawn = paint ? sourceBadgeRow(facts, isTorrent(stream), paint, badge, torrentBadge, link + release + filtered) : undefined;
+  const desc = description && !brief ? `<div class="stream-desc">${escapeHtml(description)}</div>` : "";
+  const draw = (palette: Palette) => sourceBadgeRow(facts, !!torrentBadge, palette, badge, torrentBadge, link + release + filtered);
+  const drawn = paint?.now ? draw(paint.now) : undefined;
   const prefix = alternative ? `Alternative ${alternative}` : "";
-  const spoken = escapeHtml(spokenStreamRow(group.addon, stream, facts, releaseText, hiddenByFilter, drawn));
-  const markId = `source-marks-${slot}-${index}`;
+  const spoken = (art?: ReturnType<typeof sourceBadgeRow>) => (prefix ? prefix + ", " : "") +
+    spokenStreamRow(group.addon, !!torrentBadge, facts, releaseText, hiddenByFilter, label, description, art);
+  const key = `${slot}-${index}`;
+  const markId = "source-marks-" + key;
   const marks = personal ? `<span class="sb-style" id="${markId}" data-row-marks>${personal}</span>` : "";
+  const details = (art: ReturnType<typeof sourceBadgeRow> | undefined, decorations: string) => `
+        <span class="stream-meta">${prefix ? `<span class="qtag">${prefix}</span>` : ""}${art?.meta ?? quality + badge + torrentBadge + link + release + filtered + pills}${decorations}</span>
+        ${art?.factsLine ?? factsLine}${name}${desc}`;
+  paint?.later?.(key, (button, palette) => {
+    const text = button.querySelector(".stream-text");
+    if (!text || button.dataset.base !== group.base) return;
+    const art = draw(palette);
+    // Personal marks can be revoked independently while the list remains visible.
+    text.innerHTML = details(art, text.querySelector("[data-row-marks]") ? marks : "");
+    text.classList.add("sb-row");
+    button.setAttribute("aria-label", spoken(art));
+  });
   return `
-    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${prefix ? prefix + ", " : ""}${spoken}"${alternative ? ' data-alternative="true" disabled' : ""}${personal ? ` aria-describedby="${markId}"` : ""}>
+    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${escapeHtml(spoken(drawn))}"${alternative ? ' data-alternative="true" disabled' : ""}${personal ? ` aria-describedby="${markId}"` : ""}>
       <span class="stream-icon">${icon("play")}</span>
-      <span class="stream-text${drawn ? " sb-row" : ""}">
-        <span class="stream-meta">${prefix ? `<span class="qtag">${prefix}</span>` : ""}${drawn?.meta ?? quality + badge + torrentBadge + link + release + filtered + pills}${marks}</span>
-        ${drawn?.factsLine ?? factsLine}${name}${desc}
+      <span class="stream-text${drawn ? " sb-row" : ""}">${details(drawn, marks)}
       </span>
     </button>`;
 }

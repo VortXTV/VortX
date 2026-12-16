@@ -5,7 +5,11 @@ import { registerHooks } from "node:module";
 import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
 // Exercise the real settings and detail views. The player and add-on boundary stay offline.
+const badges = new URL("./sourceBadges.ts", import.meta.url).href;
 const mocks = {
+  "../lib/sourceBadges": `export * from "${badges}";
+    import { badgePainter as original } from "${badges}";
+    export function badgePainter(...args) { globalThis.beforePalette?.(); return original(...args); }`,
   "../lib/addon": 'export const fetchMeta=async()=>globalThis.seriesFixture??{type:"movie",id:"fixture",name:"Film"}, fetchStreams=async()=>globalThis.groups, fetchSubtitles=async()=>[], fetchSimilar=async()=>[];',
   "../lib/player": 'export const play=async(url,title,options)=>{globalThis.plays++;globalThis.lastPlay={url,options}}, close=()=>{globalThis.playing=false},isPlayerOpen=()=>globalThis.playing,currentPlayToken=()=>0,setSkipSegments=()=>{};',
   "../lib/nativePlayer": 'export const playNative=async()=>{},releaseNative=()=>{};',
@@ -84,6 +88,196 @@ test("choosing Tinted on real rows preserves order and identity and never plays 
   assert.equal(chooser(),null);
   assert.equal(plays,0);
   closeDetail();
+});
+
+// Drive real source rows and Enter, with a manually stepped browser clock. Only the optional
+// palette is stalled. A measured delay never decides the pass, the order at the play sink does.
+async function withBadgeFrames(run) {
+  const previous = groups, settings = getSettings(), count = plays;
+  const jobs = new Map();
+  let next = 0;
+  window.requestAnimationFrame = job => { jobs.set(++next,job); return next; };
+  window.cancelAnimationFrame = id => jobs.delete(id);
+  const frame = () => {
+    const batch = [...jobs.values()];
+    jobs.clear();
+    for (const job of batch) job(performance.now());
+  };
+  const drain = () => { for (let i = 0; jobs.size && i < 80; ++i) frame(); assert.equal(jobs.size,0); };
+  const select = event => { void handleDetailClick(event.target); };
+  host.addEventListener("click",select);
+  const enter = (button, repeat = false) => {
+    button.focus();
+    if (button.dispatchEvent(keydown("Enter",{ repeat }))) button.click();
+  };
+  try {
+    updateSettings({ [STYLE]:"tinted", [SEEN]:true, useAddonOrder:true, limitPerAddon:false });
+    await run({ jobs, frame, drain, enter });
+  } finally {
+    closeDetail();
+    host.removeEventListener("click",select);
+    delete window.requestAnimationFrame;
+    delete window.cancelAnimationFrame;
+    delete globalThis.beforePalette;
+    globalThis.groups = previous;
+    globalThis.plays = count;
+    delete globalThis.lastPlay;
+    updateSettings(settings);
+  }
+}
+
+test("stalled optional badges never delay the first playable source or steal focus", async () => {
+  await withBadgeFrames(async ({ jobs, frame, drain, enter }) => {
+    const streams = Array.from({length:40}, (_,i) => ({
+      url:"https://media.invalid/" + i + ".mp4", name:"Episode 4K DV HEVC " + i, description:"WEB-DL 18.4 GB"
+    }));
+    globalThis.groups = [{...groups[0],streams}];
+    const waits = [], observed = [];
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
+    for (let i = 0; i < 5; ++i) {
+      await open();
+      let painted = 0;
+      globalThis.beforePalette = () => { ++painted; Atomics.wait(sleeper,0,0,60); };
+      const before = plays, start = performance.now();
+      await toggle();
+      const rows = host.querySelectorAll(".stream");
+      assert.equal(rows.length,40);
+      const button = rows[0], initial = button.getAttribute("aria-label");
+      enter(button,true);
+      assert.equal(plays,before,"held Enter must not play");
+      enter(button);
+      waits.push(Number((performance.now() - start).toFixed(2)));
+      assert.equal(plays,before+1);
+      assert.equal(lastPlay.url,streams[Number(button.dataset.index)].url);
+      observed.push(painted);
+      assert.ok(jobs.size <= 1,"one frame callback for the whole page");
+      frame();
+      assert.equal(painted,observed[i],"allow an initial browser paint before decorating");
+      drain();
+      assert.equal(painted,1);
+      assert.ok(button.querySelector('[data-badge="quality.4k"]'));
+      assert.match(initial,/4K/);
+      assert.match(button.getAttribute("aria-label"),/4K Ultra HD.*Dolby Vision/);
+      assert.equal(document.activeElement,button);
+      assert.equal(host.querySelector(".stream"),button);
+      assert.equal(plays,before+1);
+      closeDetail();
+    }
+    console.log("40 rows, 60 ms palette stall, open-to-Enter sink ms",waits,"palettes before Play",observed);
+    assert.deepEqual(observed,[0,0,0,0,0]);
+  });
+});
+
+test("a late badge pass cannot decorate or select a replacement after source search, close or a profile change", async () => {
+  await withBadgeFrames(async ({jobs, frame, drain, enter}) => {
+    let calls = 0;
+    globalThis.beforePalette = () => { ++calls; };
+    await open(); await toggle();
+    const retired = host.querySelector(".stream");
+    retired.focus();
+    frame();
+    const stale = [...jobs.values()];
+    assert.equal(stale.length,1);
+    const field = host.querySelector(".source-query");
+    field.focus(); field.value = "CAM";
+    field.dispatchEvent(new FakeEvent("input"));
+    const surviving = host.querySelector(".stream");
+    assert.notEqual(retired,surviving);
+    const before = plays;
+    await handleDetailClick(retired);
+    assert.equal(plays,before);
+    for (const job of stale) job(performance.now());
+    assert.equal(calls,0);
+    assert.equal(document.activeElement,field);
+    assert.equal(surviving.querySelector(".source-badge"), null);
+    surviving.focus(); drain();
+    assert.equal(document.activeElement,surviving);
+    assert.equal(host.querySelector(".stream"),surviving);
+    assert.ok(surviving.querySelector('[data-badge="warning.cam"]'));
+    enter(surviving,true);
+    assert.equal(plays,before);
+    enter(surviving);
+    assert.equal(plays,before+1);
+    assert.equal(lastPlay.url,groups[0].streams[1].url);
+    await open(); await toggle(); frame();
+    const closed = [...jobs.values()];
+    closeDetail();
+    assert.equal(jobs.size,0);
+    for (const job of closed) job(performance.now());
+    assert.equal(calls,1);
+    await open(); await toggle(); frame();
+    const profile = activeProfile(), prior = profile.kids;
+    try {
+      profile.kids = true;
+      drain();
+      assert.equal(calls,1);
+      assert.equal(host.querySelector(".stream"),null);
+    } finally { profile.kids = prior; }
+  });
+});
+
+test("refresh replaces the same slot without reviving the old source or rereading provider text", async () => {
+  await withBadgeFrames(async ({jobs, frame, drain, enter}) => {
+    updateSettings({[STYLE]:"plain"});
+    await open(); await toggle(); frame();
+    const before = plays, old = host.querySelector(".stream"), stale = [...jobs.values()];
+    const stream = {url:"https://media.invalid/replaced.mp4",name:"Replacement 720p WEB-DL"};
+    globalThis.groups = [{...groups[0], streams:[stream]}];
+    await handleDetailClick(host.querySelector('[data-action="refresh-sources"]'));
+    const current = host.querySelector(".stream");
+    assert.notEqual(current,old);
+    assert.equal(current.dataset.index,old.dataset.index);
+    current.focus();
+    for (const job of stale) job(performance.now());
+    assert.equal(current.querySelector(".source-badge"),null);
+    await handleDetailClick(old);
+    assert.equal(plays,before);
+    const name = stream.name;
+    Object.defineProperty(stream,"name",{configurable:true,get(){throw new Error("provider text read again");}});
+    drain();
+    Object.defineProperty(stream,"name",{value:name});
+    assert.equal(document.activeElement,current);
+    assert.match(current.getAttribute("aria-label"),/Replacement/);
+    assert.ok(current.querySelector('[data-badge="quality.720p"]'));
+    enter(current,true);
+    assert.equal(plays,before);
+    enter(current);
+    assert.equal(plays,before+1);
+    assert.equal(lastPlay.url,stream.url);
+  });
+});
+
+test("a redraw during palette preparation cannot paint a new page with the same row indices", async () => {
+  await withBadgeFrames(async ({frame,drain}) => {
+    await open(); await toggle();
+    const original = host.querySelector(".stream");
+    globalThis.beforePalette = () => {
+      delete globalThis.beforePalette;
+      void toggle(); void toggle();
+    };
+    frame(); frame();
+    const replacement = host.querySelector(".stream");
+    assert.notEqual(original,replacement);
+    assert.equal(replacement.querySelector(".source-badge"),null);
+    drain();
+    assert.ok(replacement.querySelector('[data-badge="quality.4k"]'));
+  });
+});
+
+test("optional palette failure leaves readable source buttons and keyboard activation intact", async () => {
+  await withBadgeFrames(async ({drain,enter}) => {
+    globalThis.beforePalette = () => { throw new Error("palette unavailable"); };
+    await open(); await toggle();
+    const button = host.querySelector(".stream"), before = plays;
+    button.focus();
+    drain();
+    assert.equal(document.activeElement,button);
+    assert.match(button.getAttribute("aria-label"),/4K/);
+    assert.equal(button.querySelector(".source-badge"),null);
+    enter(button);
+    assert.equal(plays,before+1);
+    assert.equal(lastPlay.url,groups[0].streams[0].url);
+  });
 });
 
 test("the chooser defers for Kids, playback and other overlays, then Escape keeps Classic on this profile", async () => {
