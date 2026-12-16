@@ -135,10 +135,14 @@ internal class LimitedPcm16(private val channels: Int, private val sampleRate: I
             offset += 2 * channels
         }
         scratch.flip()
-        val complete = sink(scratch)
-        if (filter != null && scratch.position() != size) filter.keepPrefix(input, channels, scratch.position())
-        input.position(input.position() + scratch.position())
-        return complete
+        try {
+            return sink(scratch)
+        } finally {
+            // A failed write can be retried on this same output. Commit only bytes actually consumed.
+            val consumed = scratch.position()
+            if (filter != null && consumed != size) filter.keepPrefix(input, channels, consumed)
+            input.position(input.position() + consumed)
+        }
     }
 }
 

@@ -10,6 +10,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackGainTest {
+    @Test fun aThrowingOutputCommitsOnlyTheSpeechFramesItConsumed() {
+        fun play(accepted: Int?): List<Int> {
+            val original = buffer(4).putShort(25000).putShort(-4500).putShort(9000).putShort(0).apply { flip() }
+            val gain = PlaybackGain { true }
+            val key = Any()
+            gain.attach(key) { 1 }
+            assertTrue(gain.select(SessionAudioPreset.DIALOGUE, gain.presetState()))
+            val limiter = LimitedPcm16(1)
+            val output = mutableListOf<Int>()
+            if (accepted != null) {
+                val error = java.io.IOException("output unavailable")
+                assertSame(error, runCatching {
+                    gain.write(key, limiter, original) { data ->
+                        repeat(accepted) { output.add(data.short.toInt()) }
+                        throw error
+                    }
+                }.exceptionOrNull())
+                assertEquals(accepted * 2, original.position())
+            }
+            assertTrue(gain.write(key, limiter, original) { data ->
+                while (data.hasRemaining()) output.add(data.short.toInt())
+                true
+            })
+            return output
+        }
+        for (count in 0..3) assertEquals(play(null), play(count))
+    }
+
     @Test fun nightKeepsQuietSamplesAndReducesPeaksWithoutBreakingStereoOrBoost() {
         val key = Any()
         val gain = PlaybackGain { true }
