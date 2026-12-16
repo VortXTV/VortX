@@ -77,14 +77,17 @@ class NativeNzbSegmentHealthTest {
         NativeNzbTransport.settleOperationCancels()
     }
 
-    @Test fun existingPlayableGapIsSilentUntilBothSidesOptIn() = runBlocking {
+    @Test fun coldDefaultUsesOnlyAdvertisedHealthAndHonoursRevocation() = runBlocking {
         played(cold = true)
+        assertEquals(true, sent.single().get("segmentHealth"))
+        assertEquals(listOf("usenet selected_media missingParts=1"), warnings)
+        lines.clear()
         enabled = false
         played()
         enabled = true
         capability = original
         played()
-        assertTrue(sent.none { it.has("segmentHealth") })
+        assertTrue(sent.drop(1).none { it.has("segmentHealth") })
         assertTrue(warnings.isEmpty())
         capability = capable
         played()

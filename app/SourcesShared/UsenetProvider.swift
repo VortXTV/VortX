@@ -475,7 +475,7 @@ enum UsenetLocalResolver {
                     session: session, timeout: requestTimeout, routeDeadline: deadline,
                     selection: chosen, onRelease: hearRelease,
                     segmentHealth: .init(enabled: {
-                        RemoteConfig.snapshot.isFeatureOn("usenetSegmentHealth", default: false)
+                        RemoteConfig.snapshot.isFeatureOn("usenetSegmentHealth", default: true)
                     }, warn: { count in
                         DiagnosticsLog.log("usenet", "Selected media may be incomplete. Missing parts=\(count)")
                     }, warnBytes: { count, bytes in

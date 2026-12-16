@@ -15,7 +15,7 @@ enum RemoteConfig {
             #if VORTX_PROTECTED_CONTROL_TEST
             if key == "protectedUsenetControl" { return MobileProbe.enabled.withLock { $0 } }
             #endif
-            precondition(key == "usenetSegmentHealth" && !fallback)
+            precondition(key == "usenetSegmentHealth" && fallback)
             return RemoteConfig.segment.withLock { $0 }
         }
     }

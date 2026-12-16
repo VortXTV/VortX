@@ -54,7 +54,7 @@ internal class NativeNzbTransport(
         .callTimeout(40, TimeUnit.SECONDS).build(),
     /** How much of a release the engine may download ahead to disk (null: leave the engine default). */
     private val diskAllowance: () -> Long? = { null },
-    private val segmentHealthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", false) },
+    private val segmentHealthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", true) },
 ) {
     private val client = client.newBuilder().proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false).build()
     /**

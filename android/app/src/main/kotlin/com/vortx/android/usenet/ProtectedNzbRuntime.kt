@@ -29,7 +29,7 @@ internal class ProtectedNzbRuntime(
     private val enabled: () -> Boolean,
     private val capture: () -> Authority?,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    private val healthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", false) },
+    private val healthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", true) },
     private val logHealth: (String) -> Unit = { com.vortx.android.diagnostics.DiagnosticsLog.log("usenet", it) },
     private val factory: () -> ProtectedNzbCommands = { ProtectedNzbCommands() },
     private val permitsLimits: (Authority, NativeNzbInputs.RestrictedSaved) -> Boolean = { _, _ -> false },
