@@ -91,6 +91,14 @@ internal class MediaServerPlayback(
         return progressTarget?.read(requireNotNull(authorization), calls) { active() && sourceCurrent() }
     }
 
+    internal suspend fun resumeIdentity(context: PlaybackContext, durationMs: Long, preview: JellyfinProgress,
+                                        current: () -> Boolean): String? {
+        val mounted = { ownsProgress(context) && current() && canCheckProgress(durationMs) }
+        if (!mounted()) return null
+        return progressTarget?.resumeIdentity(authorization ?: return null, calls, preview,
+            editionHandle ?: return null, mounted)
+    }
+
     internal val watchServerId get() = progressTarget?.serverId
 
     internal suspend fun syncWatch(context: PlaybackContext, durationMs: Long, previous: Boolean?,

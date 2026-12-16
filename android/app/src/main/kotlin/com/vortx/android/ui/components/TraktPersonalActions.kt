@@ -50,6 +50,7 @@ import kotlinx.coroutines.launch
 internal class PersonalViewer(
     val account: SessionOwnerSnapshot.Account,
     val epoch: Long,
+    val profileId: String,
     val current: () -> Boolean,
 ) {
     // Check secure storage outside the transport's first-I/O lock, including on the main thread
@@ -79,7 +80,7 @@ internal fun personalViewer(ratings: Boolean): PersonalViewer? {
         if (ratings && !ScrobbleService.watchlistEnabled(app, ScrobbleService.KEY_TRAKT_RATINGS)) return@remember null
         val epoch = TraktAuth.watchlistEpoch(account) ?: return@remember null
         // First-I/O admission already holds the credential guard. Compare publications only here.
-        PersonalViewer(account, epoch) {
+        PersonalViewer(account, epoch, roster.activeID) {
             val live = store.pickerRoster.value
             PlaybackOwnerEpoch.isCurrent(token) && app.syncManager === manager &&
                 manager.sessionUiState.value is VortXSyncManager.SessionUiState.SignedIn &&

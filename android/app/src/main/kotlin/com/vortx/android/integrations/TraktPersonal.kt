@@ -76,7 +76,8 @@ internal object TraktPersonal {
 
     private const val MOVIE_PLAYBACK = "/sync/playback/movies?extended=full"
     private const val EPISODE_PLAYBACK = "/sync/playback/episodes?extended=full"
-    class Pause(val positionMs: Long, val pausedAt: java.time.Instant) : Result
+    class Pause(val positionMs: Long, val pausedAt: java.time.Instant, val playbackId: Long? = null,
+                val progress: String? = null) : Result
 
     class Title(private val bucket: String, private val imdb: String?, private val tmdb: Int?) {
         /** Trakt records a percentage for a title, never an edition-bound file position. */
@@ -104,7 +105,10 @@ internal object TraktPersonal {
                 require(position in 1L until durationMs)
                 val pausedAt = match.text("paused_at")
                 require(pausedAt.length in 20..40)
-                Pause(position, java.time.Instant.ofEpochMilli(java.time.Instant.parse(pausedAt).toEpochMilli()))
+                // Older responses still offer a one-time seek, but cannot be recognised as the same pause later.
+                val playbackId = match["id"]?.let { runCatching { OHJson.integer(it) }.getOrNull() }?.takeIf { it > 0 }
+                val instant = java.time.Instant.parse(pausedAt).also { it.toEpochMilli() }
+                Pause(position, instant, playbackId, percent.stripTrailingZeros().toPlainString())
             }
         }
 

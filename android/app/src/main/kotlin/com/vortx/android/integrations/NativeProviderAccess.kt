@@ -125,6 +125,17 @@ internal class NativeProviderVault(private val secure: CredentialStoreAccess, pr
         return check.availability == PersistentCredentialAvailability.AVAILABLE && check.values[slot] == after
     }
 
+    fun resumeDecision(owner: SessionOwnerSnapshot.Account, value: NativeProviderCredentials, pair: ResumeDecision,
+                       change: ResumeDecision.Change?, current: () -> Boolean): ResumeDecision.Review? {
+        if (value.scope != scope(owner) || !current()) return null
+        val keys = NativeProviderCredentials.GROUPS.first()
+        if (keys.any { value.value(it).isNullOrBlank() } ||
+            (value.value("traktExpiry")?.toLongOrNull() ?: 0L) <= System.currentTimeMillis() / 1000L) return null
+        // Event identities survive a process restart. A relink, including the same values, retires them.
+        val events = keys.sorted().joinToString("|") { value.submissionNamespace(it) }
+        return pair.resolve(secure, value.scope, events, change, current)
+    }
+
     fun revision(owner: SessionOwnerSnapshot.Account, value: NativeProviderCredentials): Long {
         val events = value.events(NativeProviderCredentials.KEYS)
         if (owner != observedOwner || !NativeProviderCredentials.same(events, observedEvents)) {
@@ -417,6 +428,18 @@ internal object NativeProviderAccess {
             if (selected !== guard.bindingIdentity || !guard.matches(value)) null else action()
         }
     }
+
+    fun resumeDecisions(owner: SessionOwnerSnapshot.Account, expectedRevision: Long, profile: String) =
+        ResumeDecision.Access { pair, change, current ->
+            if (pair.profile != profile || !current()) return@Access null
+            runCatching {
+                access(owner) { selected, captured, value ->
+                    if (captured != owner || selected.vault.revision(captured, value) != expectedRevision) null
+                    else selected.vault.resumeDecision(captured, value, pair, change, current)
+                }
+            }.getOrNull()
+        }
+
     fun reserveSubmission(owner: SessionOwnerSnapshot.Account, service: String, expectedRevision: Long,
                           profile: String, release: String): Boolean = runCatching {
         access(owner) { selected, captured, value ->

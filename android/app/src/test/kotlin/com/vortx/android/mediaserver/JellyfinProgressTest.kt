@@ -1,6 +1,8 @@
 package com.vortx.android.mediaserver
 
 import androidx.compose.runtime.mutableStateOf
+import com.vortx.android.integrations.FakeCredentialStore
+import com.vortx.android.integrations.ResumeDecision
 import com.vortx.android.model.PlaybackContext
 import com.vortx.android.player.ControlSheet
 import com.vortx.android.player.JellyfinProgressChoice
@@ -226,6 +228,115 @@ class JellyfinProgressTest {
             serve = { page { row, _, _ -> row.put("ProviderIds", JSONObject().put("Imdb", "tt111111")) }.toString() }
             assertFalse(checkNotNull(lease.checkProgress(duration) { true }).exactTitle)
         }
+    }
+
+    @Test fun resumedComparisonMustRecheckBothSourcesAndNeverMovesThePlayerOrPosts() = runBlocking {
+        val title = "tt123456"
+        val context = PlaybackContext(PlaybackContext.Owner("owner", true), title, title, "movie",
+            null, null, "Fixture", null, PlaybackContext.Provenance(null, null, false, null, null))
+        var ticks = 18_000_000_000L
+        var access = true
+        serve = { req ->
+            if (req.url.encodedPath == "/prefix/Users/Me") JSONObject().put("Id", user).put("Policy", JSONObject()
+                .put("IsDisabled", false).put("EnableAllDevices", true).put("EnableMediaPlayback", access)).toString()
+            else page { row, _, data ->
+                row.put("ProviderIds", JSONObject().put("Imdb", title))
+                data.put("PlaybackPositionTicks", ticks)
+            }.toString()
+        }
+        val storage = FakeCredentialStore()
+        var reads = 0
+        var live = true
+        var playbackId = 942L
+        var progress = "16.66667"
+        suspend fun open(backing: FakeCredentialStore, use: suspend (JellyfinProgressChoice) -> Unit) {
+            mount(file = hit.copy(progressTitle = title)).use { lease ->
+                lease.bindProgress(context)
+                val menu = JellyfinProgressChoice(lease, { player }, { switches.captureSourceWitness(outer) }, { seeks.add(it) }, context)
+                checkOnce(menu)
+                coroutineScope {
+                    menu.compare(this, checkNotNull(menu.preview()), { live }, { live },
+                        ResumeDecision.Access { pair, change, current ->
+                            pair.resolve(backing, "account", "grant", change, current)
+                        }) { request, current ->
+                            reads++
+                            assertTrue(current())
+                            assertNull(request.body)
+                            request.read(200, """[{"id":$playbackId,"type":"movie","movie":{"ids":{"imdb":"tt123456"}},"progress":$progress,"paused_at":"2024-01-01T00:00:00Z"}]""")
+                        }
+                }
+                use(menu)
+                menu.dismiss()
+            }
+        }
+        open(storage) { menu ->
+            val review = checkNotNull(menu.resumeReview())
+            assertNull(review.choice)
+            coroutineScope { repeat(2) { menu.resolve(this, review, ResumeDecision.Source.TRAKT) } }
+            assertEquals(2, reads)
+            assertEquals(ResumeDecision.Source.TRAKT, menu.resumeReview()?.choice)
+        }
+        // Do not collapse different remote observations to the same rendered millisecond.
+        ticks++
+        open(storage) { assertNull(checkNotNull(it.resumeReview()).choice) }
+        ticks--
+        progress = "16.666671"
+        open(storage) { assertNull(checkNotNull(it.resumeReview()).choice) }
+        progress = "16.66667"
+        open(storage.reopen()) { menu ->
+            val original = checkNotNull(menu.resumeReview())
+            assertEquals(ResumeDecision.Source.TRAKT, original.choice)
+            playbackId++
+            coroutineScope { menu.resolve(this, original, ResumeDecision.Source.JELLYFIN) }
+            assertNull(menu.resumeReview())
+            assertTrue(menu.changed)
+            playbackId--
+        }
+        open(storage) { menu ->
+            val original = checkNotNull(menu.resumeReview())
+            assertEquals(ResumeDecision.Source.TRAKT, original.choice)
+            val held = checkNotNull(menu.preview())
+            ticks = 8_000_000_000L
+            coroutineScope { menu.resolve(this, original, ResumeDecision.Source.JELLYFIN) }
+            assertNull(menu.resumeReview())
+            assertTrue(menu.changed)
+            menu.choose(held, 600000L)
+            menu.restart(held, 600000L)
+            assertTrue(seeks.isEmpty())
+        }
+        open(storage) { menu ->
+            val original = checkNotNull(menu.resumeReview())
+            assertNull(original.choice)
+            live = false
+            coroutineScope { menu.resolve(this, original, ResumeDecision.Source.TRAKT) }
+            assertNull(menu.resumeReview())
+        }
+        live = true
+        ticks = 18_000_000_000L
+        playbackId = 0L
+        open(storage) { menu ->
+            assertNull(menu.resumeReview())
+            assertNotNull(menu.traktPreview())
+        }
+        playbackId = 942L
+        access = false
+        open(storage) { menu ->
+            assertNull(menu.resumeReview())
+            assertNull(menu.traktPreview())
+            assertTrue(menu.changed)
+        }
+        assertTrue(seeks.isEmpty())
+        assertEquals(600000L, player!!.positionMs)
+        access = true
+        open(storage.reopen()) { menu ->
+            val memory = checkNotNull(menu.resumeReview())
+            val preview = checkNotNull(menu.preview())
+            val pause = checkNotNull(menu.traktPreview())
+            assertTrue(seeks.isEmpty())
+            repeat(2) { menu.chooseSaved(memory, preview, pause, 600000L) }
+            assertEquals(listOf(1200000L), seeks)
+        }
+        assertTrue(requests.all { it.method == "GET" })
     }
 
     @Test fun tenTwentyThirtyAndRestartAreSeparateChoicesBoundToLiveViewerAndDirection() = runBlocking {

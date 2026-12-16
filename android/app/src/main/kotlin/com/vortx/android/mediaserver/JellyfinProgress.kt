@@ -1,6 +1,7 @@
 package com.vortx.android.mediaserver
 
 import com.vortx.android.engine.OHJson
+import com.vortx.android.integrations.ProviderSubmissionReceipt
 import com.vortx.android.model.PlaybackContext
 import java.time.Instant
 import java.util.concurrent.TimeUnit
@@ -28,7 +29,7 @@ internal fun JSONObject.hasProgressProvider(title: String): Boolean {
 
 /** A preview, never a watch-history mutation or a timestamp-based precedence decision. */
 internal class JellyfinProgress(val watched: Boolean, val positionMs: Long, val lastPlayed: Instant?,
-                               val exactTitle: Boolean = false) {
+                               val exactTitle: Boolean = false, val positionTicks: Long? = null) {
     override fun toString() = "JellyfinProgress(<private>)"
 }
 
@@ -93,6 +94,19 @@ internal class JellyfinProgressTarget private constructor(
             user.opt("Id") == userId && policy.opt("IsDisabled") == false &&
                 policy.opt("EnableMediaPlayback") == true && device
         }.also { if (it == false) automaticAllowed = false } == true
+
+    /** Reconfirm the connected user and the exact, unchanged pause before recording a choice. */
+    suspend fun resumeIdentity(authorization: String, calls: Call.Factory, expected: JellyfinProgress,
+                               edition: String, current: () -> Boolean): String? {
+        if (!automaticAllowed || expected.watched || !expected.exactTitle || expected.lastPlayed == null ||
+            expected.positionMs <= 0 || !current() || !permitted(authorization, calls, current)) return null
+        val fresh = request("GET", endpoint, authorization, calls, current, automatic = true, decode = ::decode)
+            ?: return null
+        if (!fresh.exactTitle || fresh.watched || fresh.positionMs != expected.positionMs ||
+            fresh.positionTicks != expected.positionTicks || fresh.lastPlayed != expected.lastPlayed || !current()) return null
+        return ProviderSubmissionReceipt.digest(base, userId, item.serverId.toString(), item.itemId,
+            item.progressSeries, item.progressSeason, item.progressEpisode, item.durationTicks, edition)
+    }
 
     suspend fun sync(authorization: String, calls: Call.Factory, previous: Boolean?, current: () -> Boolean,
                      local: suspend () -> JellyfinWatchMark?,
@@ -163,6 +177,7 @@ internal class JellyfinProgressTarget private constructor(
         val source = row.getJSONArray("MediaSources").takeIf { it.length() == 1 }?.getJSONObject(0) ?: return null
         if (source.opt("Id") != item.mediaSourceId || !source.singleServerPart() ||
             source.integer("Size") != item.sizeBytes || source.integer("RunTimeTicks")?.div(10000L) != item.durationMs ||
+            item.durationTicks != null && source.integer("RunTimeTicks") != item.durationTicks ||
             source.has("SupportsDirectPlay") && source.opt("SupportsDirectPlay") != true ||
             source.has("RequiresOpening") && source.opt("RequiresOpening") != false ||
             item.container != null && source.opt("Container") != item.container ||
@@ -174,7 +189,7 @@ internal class JellyfinProgressTarget private constructor(
         val offset = ticks / 10000L
         if (offset >= requireNotNull(item.durationMs)) return null
         val date = (data.opt("LastPlayedDate") as? String)?.takeIf { it.length <= 40 }?.let {
-            runCatching { Instant.ofEpochMilli(Instant.parse(it).toEpochMilli()) }.getOrNull()
+            runCatching { Instant.parse(it).also { value -> value.toEpochMilli() } }.getOrNull()
         }
         val exact = item.progressTitle != null && if (type == "Movie") {
             row.optJSONObject("ProviderIds")?.hasProgressProvider(item.progressTitle) == true
@@ -183,7 +198,7 @@ internal class JellyfinProgressTarget private constructor(
                 row.integer("ParentIndexNumber") == item.progressSeason?.toLong() &&
                 row.integer("IndexNumber") == item.progressEpisode?.toLong()
         }
-        return JellyfinProgress(played, offset, date, exact)
+        return JellyfinProgress(played, offset, date, exact, ticks)
     }
 
     private fun JSONObject.integer(key: String): Long? = when (val value = opt(key)) {
