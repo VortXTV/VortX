@@ -45,6 +45,9 @@ object SkipTimestampService {
         if (raw.length > 48) return null
         val id = if (raw.startsWith("tt")) raw.substringBefore(':') else raw.split(':').take(2).joinToString(":")
         if (!supports(id)) return null
+        // AniSkip has no season parameter. A special or later season needs a separate mapping
+        // before its local number can identify the same timeline as a MAL episode.
+        if (AniSkipService.supports(id) && season != null && season != 1) return null
         if (raw == id) return id
         if (episode == null || episode <= 0) return null
         if (season != null && raw == "$id:$season:$episode") return id

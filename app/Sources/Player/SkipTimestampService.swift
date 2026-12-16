@@ -23,7 +23,7 @@ extension SkipLookupRequestOwner {
                   season.map({ (0...1000).contains($0) }) ?? anime,
                   !videoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             // Don't treat another provider's id, a different episode or the show key as an opaque row.
-            let opaque = !saved && !videoId.contains(":") && !videoId.hasPrefix("tt")
+            let opaque = !saved && season != nil && !videoId.contains(":") && !videoId.hasPrefix("tt")
             guard opaque || (video != id &&
                 SkipTimestampService.title(video, season: season, episode: episode) == id) else { return nil }
         default:
@@ -53,6 +53,9 @@ enum SkipTimestampService {
         let parts = raw.split(separator: ":", omittingEmptySubsequences: false)
         let id = parts.prefix(raw.hasPrefix("tt") ? 1 : 2).joined(separator: ":")
         guard supports(metaId: id) else { return nil }
+        // AniSkip has no season parameter. A special or later season needs a separate mapping
+        // before its local number can identify the same timeline as a MAL episode.
+        if AniSkipService.supports(metaId: id), let season, season != 1 { return nil }
         if raw == id { return id }
         guard let episode, episode > 0 else { return nil }
         if let season, raw == "\(id):\(season):\(episode)" { return id }

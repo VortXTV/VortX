@@ -38,7 +38,7 @@ data class MountedSkipIdentity private constructor(
                 "series" -> {
                     if (episode == null || episode !in 1..10000 || video.isBlank()) return null
                     if (season == null && !anime || season != null && season !in 0..1000) return null
-                    val opaque = !saved && ':' !in video && !video.startsWith("tt")
+                    val opaque = !saved && season != null && ':' !in video && !video.startsWith("tt")
                     if (!opaque && (video == id || SkipTimestampService.title(video, season, episode) != id)) return null
                 }
                 else -> return null

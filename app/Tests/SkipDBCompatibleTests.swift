@@ -146,6 +146,8 @@ enum SkipDBCompatibleTests {
         expect(owner("tvdb:702", "tvdb:702:0:3", 0, 3)?.season == 0, "TVDb numbered special")
         expect(owner("tt1234567", "local-video", 1, 2) != nil, "catalogue episode with an opaque video ID")
         for bad in [
+            owner("mal:42", "mal:42:2:2", 2, 2), owner("kitsu:720", "kitsu:720:0:2", 0, 2),
+            owner("mal:42", "opaque", nil, 2),
             owner("mal:42", "mal:42:1:2", 1, nil), owner("kitsu:720", "kitsu:720:1:2", 1, 3),
             owner("kitsu:720", "kitsu:720:1:3", 2, 3), owner("kitsu:720", "kitsu:721:1:2", 1, 2),
             owner("mal:42", "opaque", 1, 2, saved: true), owner("anilist:42", "anilist:42:1:2", 1, 2),
@@ -214,6 +216,13 @@ enum SkipDBCompatibleTests {
         expect(kitsu.1.map(\.path) == ["/api/edge/anime/720/mappings", "/v2/skip-times/42/2"],
                "mapping is for the title, timestamps for this episode")
         expect(kitsu.0 == direct.0 && direct.0.first?.end == 105, "same opening after mapping")
+        for season in [0, 2] {
+            await URLSession.shared.prepareAnime("{\"data\":[\(mapping)]}")
+            let spans = await SkipTimestampService.candidates(imdbId: "kitsu:720", season: season, episode: 2,
+                                                              durationSeconds: 1440)
+            let reads = await URLSession.shared.reads
+            expect(spans.isEmpty && reads.isEmpty, "season-local numbering must not reuse the first opening")
+        }
         let other = mapping.replacingOccurrences(of: "42", with: "84")
         for bad in ["", mapping + "," + other, mapping.replacingOccurrences(of: "42", with: "-42"),
                     mapping.replacingOccurrences(of: "42", with: "0"),

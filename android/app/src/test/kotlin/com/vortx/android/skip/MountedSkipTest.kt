@@ -59,6 +59,20 @@ class MountedSkipTest {
         }
     }
 
+    @Test fun seasonLocalNumbersCannotAliasOneAnimeEpisode() {
+        for (id in listOf("mal:42", "kitsu:720")) {
+            val first = episode("$id:1:2", 1, 2)
+            val second = episode("$id:2:2", 2, 2)
+            val special = episode("$id:0:2", 0, 2)
+            val absolute = episode("$id:2", 0, 2).copy(hasExplicitSeason = false)
+            val opaque = absolute.copy(id = "opaque")
+            val show = detail(id, first, second, special, absolute, opaque)
+            assertEquals(2, mounted(show, first).mountedSkipIdentity()?.episode)
+            assertEquals(2, mounted(show, absolute).mountedSkipIdentity()?.episode)
+            for (bad in listOf(second, special, opaque)) assertNull(mounted(show, bad).mountedSkipIdentity())
+        }
+    }
+
     @Test fun onlyTheSelectedRowMayNameAnEpisode() {
         val row = episode("kitsu:720:1:2", 1, 2)
         val show = detail("kitsu:720", row)
