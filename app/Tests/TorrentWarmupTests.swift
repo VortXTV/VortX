@@ -11,6 +11,13 @@ enum TorrentWarmupTests {
         precondition(poll.request.url?.absoluteString == base + path + "?view=transfer")
         let selectedURL = base + path + "?view=transfer&fileIdx=1"
         precondition(poll.selectedRequest?.url?.absoluteString == selectedURL)
+        precondition(poll.matchesSelection(infoHash: hash.uppercased(), index: 1))
+        precondition(!poll.matchesSelection(infoHash: hash, index: 0))
+        precondition(!poll.matchesSelection(infoHash: String(repeating: "f", count: 40), index: 1))
+        precondition(!poll.matchesSelection(infoHash: nil, index: 1))
+        let movie = TorrentWarmup(playback: URL(string: "\(base)/\(hash)/0")!, base: base, isCustom: false)!
+        precondition(!movie.matchesSelection(infoHash: hash, index: nil))
+        precondition(movie.matchesSelection(infoHash: hash, index: 0))
         for bad in ["", "01", "-1", "+1", "4294967296", "2/1", "%31", "1?fileIdx=2", "1#2", "1/"] {
             precondition(TorrentWarmup(playback: URL(string: "\(base)/\(hash)/\(bad)")!, base: base, isCustom: false) == nil)
         }
@@ -38,6 +45,7 @@ enum TorrentWarmupTests {
         let matching = TorrentWarmup(playback: customPlayback, base: customBase, isCustom: true)
         precondition(matching?.request.url?.absoluteString == customBase + path)
         precondition(matching?.selectedRequest == nil)
+        precondition(matching?.matchesSelection(infoHash: hash, index: 1) == false)
         precondition(TorrentWarmup(playback: customPlayback, base: base, isCustom: true) == nil)
         precondition(TorrentWarmup(playback: remotePlayback, base: remote, isCustom: false) == nil)
         for alternate in ["http://localhost:12223", "http://127.0.0.1:12222", "https://localhost:12222"] {
@@ -123,15 +131,16 @@ enum TorrentWarmupTests {
 
         var active = true
         var lines: [String] = []
-        var replies: [Data?] = [measured, nil, sibling, ready]
+        var replies: [Data?] = [measured, nil, aggregate, sibling, ready]
         let warm = await poll.run(selectedEnabled: { true }, current: { active }, publish: { lines.append($0) },
                                   read: { request in
-            precondition(request.url?.absoluteString == selectedURL)
+            let expected = replies.count == 3 ? poll.request.url?.absoluteString : selectedURL
+            precondition(request.url?.absoluteString == expected, "missing selected stats must fall back on the next poll")
             return replies.removeFirst()
         }, pause: {})
         precondition(warm == .warm && replies.isEmpty && lines == [poll.sample(measured).line, TorrentWarmup.Sample.waiting.line,
-            poll.sample(sibling, selected: true).line, poll.sample(ready, selected: true).line])
-        let older = await poll.run(retryAfter: .distantPast, current: { true }, publish: { _ in }, read: {
+            poll.sample(aggregate).line, poll.sample(sibling, selected: true).line, poll.sample(ready, selected: true).line])
+        let older = await poll.run(retryAfter: .distantPast, selectedEnabled: { false }, current: { true }, publish: { _ in }, read: {
             precondition($0.url == poll.request.url)
             return aggregate
         }, pause: { preconditionFailure() })
@@ -197,7 +206,10 @@ enum TorrentWarmupTests {
                              "resume == resumeRetryGeneration", "token == coordinator.player?.activeLoadToken",
                              "let isCustom = StremioServer.isCustom", "base: base, isCustom: isCustom)",
                              "curURL == playback", "StremioServer.base == base", "StremioServer.isCustom == isCustom",
-                             "torrentStatus?.id == round", "TorrentWarmup.feature", "default: false", "fromStart:",
+                             "torrentStatus?.id == round", "TorrentWarmup.feature, default: true", "fromStart:",
+                             "token != nil", "curDebridRef == nil", "let stream = curSourceStream",
+                             "StremioServer.transferStatsBase == base", "!PlaybackSettings.torrentsDisabled",
+                             "warmup.matchesSelection(infoHash: stream.infoHash, index: stream.fileIdx)",
                              "outcome == .retry", "!scrubbing", "pendingLibmpvResumeSeek == nil",
                              "!hasStartedPlaying", "!loadFailed", "guard current()", "retryLoad(resetAutoRetries: true)"] {
                 precondition(body.contains(required), "\(file) missing \(required)")

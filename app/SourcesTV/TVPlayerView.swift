@@ -9578,7 +9578,10 @@ struct TVPlayerView: View {
                     && curURL == playback && StremioServer.base == base && StremioServer.isCustom == isCustom
             }
             let outcome = await warmup.run(selectedEnabled: {
-                RemoteConfig.snapshot.isFeatureOn(TorrentWarmup.feature, default: false)
+                guard token != nil, curDebridRef == nil, !PlaybackSettings.torrentsDisabled,
+                      let stream = curSourceStream, stream.isTorrent, StremioServer.transferStatsBase == base,
+                      warmup.matchesSelection(infoHash: stream.infoHash, index: stream.fileIdx) else { return false }
+                return RemoteConfig.snapshot.isFeatureOn(TorrentWarmup.feature, default: true)
             }, fromStart: {
                 !scrubbing && inFlightSeekTarget == nil && pendingLibmpvResumeSeek == nil
                     && pendingAetherSeekProgressOwner == nil && postFrameResumeSeekWatchdogTarget == nil

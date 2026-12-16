@@ -31,7 +31,7 @@ internal data class TorrentTransferFacts(
 
     companion object {
         const val LIMIT = 32 * 1024
-        fun selectedEnabled() = RemoteConfig.isFeatureOn("torrentSession", false)
+        fun selectedEnabled() = RemoteConfig.isFeatureOn("torrentSession", true)
 
         fun decode(body: ByteArray, hash: String, requestedFile: Int? = null): TorrentTransferFacts? {
             if (body.size !in 1..LIMIT) return null
@@ -79,6 +79,7 @@ class LocalTorrentObservation private constructor(
     private val base: String,
     private val hash: String,
     private val file: Int,
+    private val confirmedFile: Boolean,
     private val owner: PlaybackOwnerToken,
     // Protected media grants only authorize the selected read. Stats and audio evidence
     // still require the embedded server's observation lock.
@@ -94,6 +95,9 @@ class LocalTorrentObservation private constructor(
     internal fun admitsFile(url: String, infoHash: String?, index: Int?, viewer: PlaybackOwnerToken): Boolean =
         owner === viewer && file == index && hash == infoHash?.lowercase() && admits(url)
 
+    // Serialised by lifecycle. A missing file sample gets one aggregate poll, never a second GET per tick.
+    private var aggregateNext = false
+
     internal suspend fun sample(
         url: String,
         visible: () -> Boolean,
@@ -103,7 +107,7 @@ class LocalTorrentObservation private constructor(
         // during this short read so a stopped port cannot be rebound mid-request.
         lifecycle?.withLock {
             val context = currentCoroutineContext()
-            val selected = TorrentTransferFacts.selectedEnabled()
+            val selected = confirmedFile && !aggregateNext && TorrentTransferFacts.selectedEnabled()
             fun admitted(): Boolean {
                 context.ensureActive()
                 return admits(url) && visible() && (!selected || TorrentTransferFacts.selectedEnabled())
@@ -115,12 +119,19 @@ class LocalTorrentObservation private constructor(
                     .header("Accept-Encoding", "identity").build()
                 val call = calls.newCall(request)
                 if (!admitted()) return@withLock null
+                aggregateNext = false
                 call.execute().use { response ->
-                    if (response.code != 200 || response.request.url != request.url || !admitted()) return@use null
+                    if (response.request.url != request.url || !admitted()) return@use null
+                    if (response.code != 200) {
+                        aggregateNext = selected && response.code in listOf(400, 404, 405, 501)
+                        return@use null
+                    }
                     val body = response.body
                     if (body.contentLength() > TorrentTransferFacts.LIMIT ||
                         body.source().request(TorrentTransferFacts.LIMIT + 1L)) return@use null
-                    TorrentTransferFacts.decode(body.bytes(), hash, if (selected) file else null)?.takeIf { admitted() }
+                    val bytes = body.bytes()
+                    aggregateNext = selected && (bytes.isEmpty() || bytes.contentEquals(OHJson.literal("null")))
+                    TorrentTransferFacts.decode(bytes, hash, if (selected) file else null)?.takeIf { admitted() }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -144,11 +155,11 @@ class LocalTorrentObservation private constructor(
         }
 
         fun bind(base: String, hash: String, index: Int, owner: PlaybackOwnerToken?, lifecycle: Mutex?,
-                 current: () -> Boolean): LocalTorrentObservation? {
+                 sourceIndex: Int? = null, current: () -> Boolean): LocalTorrentObservation? {
             val port = base.removePrefix("http://127.0.0.1:").toIntOrNull() ?: return null
             if (base != "http://127.0.0.1:$port" || port !in 1..65535 || index < 0 ||
                 !hash.matches(Regex("[a-f0-9]{40}")) || owner?.isActive != true || !current()) return null
-            return LocalTorrentObservation(base, hash, index, owner, lifecycle, current)
+            return LocalTorrentObservation(base, hash, index, sourceIndex == index, owner, lifecycle, current)
         }
     }
 }

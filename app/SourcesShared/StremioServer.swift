@@ -41,6 +41,15 @@ enum StremioServer {
     }
     static var isCustom: Bool { base != embedded }
 
+    /// File stats belong only to the published local listener. A protected media port has no stats API.
+    static var transferStatsBase: String? {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        if VortxNativeServer.protectedSession != nil { return nil }
+        #endif
+        guard (UserDefaults.standard.string(forKey: urlKey) ?? "").isEmpty else { return nil }
+        return nativeTransportBase
+    }
+
     /// Whether the embedded server can proxy (the Lite build ships no server, so it can't).
     static var canProxy: Bool {
         #if VORTX_NO_EMBEDDED_SERVER

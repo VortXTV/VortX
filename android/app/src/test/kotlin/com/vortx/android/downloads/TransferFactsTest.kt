@@ -87,7 +87,7 @@ class TransferFactsTest {
             snapshot.set(RemoteConfig, validate.invoke(RemoteConfig, config))
         }
         val owner = PlaybackOwnerToken()
-        val grant = checkNotNull(LocalTorrentObservation.bind(base, hash, 1, owner, Mutex()) { true })
+        val grant = checkNotNull(LocalTorrentObservation.bind(base, hash, 1, owner, Mutex(), sourceIndex = 1) { true })
         val stats = "$base/$hash/stats.json?view=transfer"
         var expected = "$stats&fileIdx=1"
         var delivery: () -> Unit = {}
@@ -112,8 +112,10 @@ class TransferFactsTest {
         val metadata = """"transferVersion":2,"peers":1,"connecting":0,"downloaded":9000000,"downloadSpeed":0,"""
         val cold = metadata + """"fileIdx":1,"fileLength":7000000,"fileDownloaded":0,"contiguous":0"""
         try {
-            enabled(true)
+            snapshot.set(RemoteConfig, validate.invoke(RemoteConfig, JSONObject()))
+            assertTrue("Selected stats must be offered without a remote override", TorrentTransferFacts.selectedEnabled())
             assertEquals("1 peer · 0 B/s · 0 B in selected file · 0 B from start", sample(cold))
+            enabled(true)
             val warm = metadata + """"fileIdx":1,"fileLength":7000000,"fileDownloaded":4000000,"contiguous":3000001"""
             assertEquals("1 peer · 0 B/s · 4000000 B in selected file · 3000001 B from start", sample(warm))
             assertEquals("Start of selected file cached", status(warm))
@@ -144,6 +146,46 @@ class TransferFactsTest {
             assertTrue(sample(v1 + """"downloaded":9000000""")!!.contains("in torrent cache"))
         } finally {
             snapshot.set(RemoteConfig, original)
+        }
+    }
+
+    @Test fun absentSelectedStatsFallBackOnTheNextTickWithoutExtraRequests() = runBlocking {
+        val owner = PlaybackOwnerToken()
+        val grant = checkNotNull(LocalTorrentObservation.bind(base, hash, 1, owner, Mutex(), sourceIndex = 1) { true })
+        val requests = mutableListOf<String>()
+        var code = 200
+        val fixture = OkHttpClient.Builder().dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String) = error("No network")
+        }).addInterceptor { chain ->
+            val request = chain.request()
+            requests.add(request.url.encodedQuery!!)
+            val data = if (requests.size == 1) "null" else body(v1 + """"downloaded":6000000""")
+            Response.Builder().request(request).code(code).protocol(Protocol.HTTP_1_1).message("synthetic")
+                .body(data.toResponseBody()).build()
+        }.build()
+        assertNull(grant.sample(media, { true }, fixture))
+        assertEquals(1, requests.size)
+        assertNull(grant.sample(media, { false }, fixture))
+        val older = checkNotNull(grant.sample(media, { true }, fixture))
+        assertEquals(6000000L, older.residentBytes)
+        assertNull(older.selectedFile)
+        assertEquals("Waiting for torrent data", older.waitReason())
+        assertEquals(listOf("view=transfer&fileIdx=1", "view=transfer"), requests)
+        for (unsupported in listOf(400, 404, 405, 501)) {
+            code = unsupported
+            assertNull(grant.sample(media, { true }, fixture))
+            code = 200
+            assertEquals(older, grant.sample(media, { true }, fixture))
+            assertEquals(listOf("view=transfer&fileIdx=1", "view=transfer"), requests.takeLast(2))
+        }
+        val implicit = checkNotNull(LocalTorrentObservation.bind(base, hash, 0, owner, Mutex()) { true })
+        assertEquals(older, implicit.sample("$base/$hash/0", { true }, fixture))
+        assertEquals("unconfirmed movie index", "view=transfer", requests.last())
+        for (index in listOf(null, 1, 0)) {
+            val movie = checkNotNull(LocalTorrentObservation.bind(base, hash, 0, owner, Mutex(), index) { true })
+            val facts = checkNotNull(movie.sample("$base/$hash/0", { true }, fixture))
+            assertNull(facts.selectedFile)
+            assertEquals(if (index == 0) "view=transfer&fileIdx=0" else "view=transfer", requests.last())
         }
     }
 
@@ -191,7 +233,7 @@ class TransferFactsTest {
         val io = Mutex()
         var current = true
         var visible = true
-        fun bind(origin: String) = LocalTorrentObservation.bind(origin, hash, 1, owner, io) { current }
+        fun bind(origin: String) = LocalTorrentObservation.bind(origin, hash, 1, owner, io, sourceIndex = 1) { current }
         for (bad in listOf("http://localhost:41235", "http://127.0.0.2:41235", "$base/", "$base?x", "$base@outside.invalid",
             "http://127.0.0.1:0", "http://127.0.0.1:65536", "https://outside.invalid")) assertNull(bind(bad))
         val grant = checkNotNull(bind(base))
@@ -207,7 +249,7 @@ class TransferFactsTest {
                 requests++
                 val request = chain.request()
                 assertEquals("GET", request.method)
-                assertEquals("$base/$hash/stats.json?view=transfer", request.url.toString())
+                assertEquals("$base/$hash/stats.json?view=transfer&fileIdx=1", request.url.toString())
                 assertEquals(setOf("Accept-Encoding"), request.headers.names())
                 delivery()
                 Response.Builder().request(request).code(code).protocol(Protocol.HTTP_1_1).message("synthetic")
@@ -292,7 +334,9 @@ class TransferFactsTest {
         for (guard in listOf("protectedTrial", "protectedRuntime == null", "generation == lifecycleGeneration",
             "baseUrlOrNull() == origin")) assertTrue(guard, server.contains(guard))
         assertFalse(server.contains("awaitStartIfNeeded"))
-        assertTrue(read("engine/NativePlaybackResolver").contains("VortxServer.transferObservation("))
+        assertTrue(read("engine/NativePlaybackResolver").contains(
+            "VortxServer.transferObservation(base, hash, fallbackFileIdx, epoch, target.fileIdx)"))
+        assertTrue(server.contains("LocalTorrentObservation.bind(origin, hash, file, owner, legacy, sourceIndex)"))
         assertFalse(read("engine/StreamingServerSelection").contains("transferObservation("))
         for (path in listOf("downloads/DownloadStore", "downloads/DownloadManager", "model/DownloadModels")) {
             assertFalse(read(path).contains("torrentObservation"))

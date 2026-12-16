@@ -235,7 +235,7 @@ class PeerDownloadTest {
         assertTrue(peer.claim(row, owner))
         val native = Runtime()
         val calls = mutableListOf<String>()
-        val stats = "$base/$hash/stats.json?view=transfer"
+        val stats = "$base/$hash/stats.json?view=transfer&fileIdx=0"
         val compact = client(body = """{"infoHash":"$hash","transferVersion":1,"peers":0,"connecting":0}""") { calls.add(it) }
         val legacy = client(body = """{"infoHash":"$hash","peerSearchRunning":true,"peers":2,"swarmConnections":6}""") { calls.add(it) }
         assertNull(peer.sample(compact) { true })

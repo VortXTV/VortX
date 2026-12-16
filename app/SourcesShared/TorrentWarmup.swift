@@ -61,6 +61,11 @@ struct TorrentWarmup: Sendable {
         }
     }
 
+    /// File zero can be a movie fallback. Only the mounted source can attest to an explicit selection.
+    func matchesSelection(infoHash: String?, index: Int?) -> Bool {
+        selectedRequest != nil && infoHash?.lowercased() == hash && index == Int(fileIdx)
+    }
+
     private static func fetch(_ request: URLRequest) async -> Data? {
         await StreamingServerConnectionPolicy.read(request, limit: limit)
     }
@@ -73,13 +78,16 @@ struct TorrentWarmup: Sendable {
              current: () -> Bool, publish: (String) -> Void,
              read: (URLRequest) async -> Data? = fetch,
              pause: () async -> Void = { try? await Task.sleep(for: .seconds(2)) }) async -> Outcome {
+        var aggregateNext = false
         while current(), !Task.isCancelled {
             guard Date() < deadline else { return .cold }
-            let selected = selectedEnabled() ? selectedRequest : nil
+            let selected = !aggregateNext && selectedEnabled() ? selectedRequest : nil
             let data = await read(selected ?? request)
             guard current(), !Task.isCancelled else { return .retired }
             guard Date() < deadline else { return .cold }
             let observation = sample(data, selected: selected != nil && selectedEnabled(), fromStart: fromStart())
+            // A listener may have only torrent-wide counters. Keep the original poll budget.
+            aggregateNext = selected != nil && observation == .waiting
             publish(observation.line)
             guard current(), !Task.isCancelled else { return .retired }
             if observation.warm { return .warm }

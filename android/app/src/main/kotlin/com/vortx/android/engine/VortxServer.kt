@@ -266,11 +266,11 @@ object VortxServer {
     fun baseUrlOrNull(): String? = if (protectedTrial) protectedRuntime?.current()?.origin else baseUrl
 
     internal fun transferObservation(
-        origin: String, hash: String, file: Int, owner: com.vortx.android.player.PlaybackOwnerToken?,
+        origin: String, hash: String, file: Int, owner: com.vortx.android.player.PlaybackOwnerToken?, sourceIndex: Int?,
     ): LocalTorrentObservation? {
         if (protectedTrial || protectedRuntime != null) return null
         val generation = lifecycleGeneration
-        return LocalTorrentObservation.bind(origin, hash, file, owner, legacy) {
+        return LocalTorrentObservation.bind(origin, hash, file, owner, legacy, sourceIndex) {
             !protectedTrial && protectedRuntime == null && generation == lifecycleGeneration && baseUrlOrNull() == origin
         }
     }

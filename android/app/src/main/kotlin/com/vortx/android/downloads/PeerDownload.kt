@@ -66,7 +66,7 @@ internal class PeerDownload private constructor(
         return PeerDownloadServer.run(cache, runtime, lifecycle, ::authorized) { origin ->
             val url = "$origin/${file.hash}/${file.index}"
             val observation = checkNotNull(LocalTorrentObservation.bind(origin, file.hash, file.index,
-                file.owner, lifecycle) { live() && current() })
+                file.owner, lifecycle, sourceIndex = file.index) { live() && current() })
             val bound = Reader(url, observation)
             reader.set(bound)
             try {
