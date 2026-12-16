@@ -2074,12 +2074,22 @@ internal class VortxNativeSession private constructor(
     /** Source/metadata fanout has one publication lease, but one fresh native budget per provider. */
     suspend fun loadProviders(name: String, owner: VortxNativeOwner, legs: List<NativeProviderLeg>,
                               remainingPeerMs: (() -> Long?)? = null,
+                              issueInitialReceipt: Boolean = false,
                               onUpdate: suspend (NativeProviderUpdate, UUID) -> Unit) {
         val slot = begin(name, owner)
         var completed = false
         try {
             val observeRows = NativeStreamRows.enabled() &&
                 legs.count { it.request.resource == VortxResourceRequest.Resource.STREAM } in 1..32
+            if (issueInitialReceipt && legs.isNotEmpty()) {
+                // Linked servers may answer before any add-on. Bind those results to the same latest
+                // request without inventing a completed provider or advancing the selection barrier.
+                synchronized(this) {
+                    check(current(name, slot)) { "Native request superseded" }
+                    slot.completed = emptyList()
+                }
+                onUpdate(NativeProviderUpdate(emptyList(), 0, legs.size), slot.ticket)
+            }
             collectNativeProviderBatch(legs, remainingPeerMs = remainingPeerMs, load = { leg ->
                 val bridge = bridge(name, slot)
                 try {

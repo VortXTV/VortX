@@ -14,14 +14,11 @@ import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
@@ -47,7 +44,7 @@ internal class ServerSettingsViewer(val owner: PlaybackOwnerToken, private val p
 /// therefore never enter a settings backup and never leave the device except straight to the user's own
 /// server / plex.tv.
 ///
-/// DORMANT BY DEFAULT: with no server recorded, [hasServers] is false, [selections] returns `[]` synchronously
+/// DORMANT BY DEFAULT: with no server recorded, [hasServers] is false, [lookup] returns `null` synchronously
 /// before any provider work, and nothing here touches the network. The store is the single gate the detail
 /// source contributor checks (`hasServers == false` -> zero media-server network anywhere in the app).
 object MediaServerRepository {
@@ -471,69 +468,58 @@ object MediaServerRepository {
 
     // MARK: - Lookup (coordinator)
 
-    /// Query every connected server CONCURRENTLY for a title and collect the direct-play hits. Tries the
-    /// detail id first per provider, then the title+year fallback on a clean no-match. Returns `[]` with no
-    /// providers (the dormancy path). Each provider fails soft: a thrown error from one server is dropped
-    /// (an AuthFailed additionally badges that server needs-reauth), so one bad server never sinks the rest.
-    /// Mirrors the Apple `MediaServerCoordinator.find`.
-    internal suspend fun selections(detailId: String, season: Int?, episode: Int?, title: String, year: Int?): List<MediaServerSelection> {
-        val viewer = viewer() ?: return emptyList()
-        val profile = ProfileStore.sharedOrNull()?.preparedPlaybackAccess ?: return emptyList()
+    /** Capture viewer, profile permission and exact provider objects once for this title and its retries. */
+    internal fun lookup(detailId: String, season: Int?, episode: Int?, title: String, year: Int?): MediaServerLookup? {
+        val viewer = viewer() ?: return null
+        val profile = ProfileStore.sharedOrNull()?.preparedPlaybackAccess ?: return null
         val snapshot = providerState
         val configs = catalogState
+        val servers = servers(viewer)
+        // Used under the native session monitor as well as in the player. Keep the recheck scalar.
         fun current() = viewer.isActive && ProfileStore.sharedOrNull()?.preparedPlaybackAccess === profile &&
             configs.generation == snapshot.generation && providerState === snapshot
-        if (snapshot.providers.isEmpty()) return emptyList()
-        // Off the main thread: library-sized `/Items` and `/allLeaves` responses are parsed here (the Apple
-        // flowOn discipline: never decode a library-sized response on the main thread). Network itself
-        // already hops to Dispatchers.IO inside IntegrationsHttp.
-        return withContext(Dispatchers.Default) {
-            val hits = coroutineScope {
-                snapshot.providers.map { sp ->
-                    async {
-                        try {
-                            if (!current() || sp.id in refused.value) return@async null
-                            sp.provider.editionsByImdb(detailId, season, episode) {
-                                if (title.isNotEmpty() && current() && sp.id !in refused.value)
-                                    sp.provider.editionsByTitle(title, year, season, episode, detailId)
-                                else emptyList()
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: MediaServerProviderException.AuthFailed) {
-                            refused(sp.id, snapshot.generation, viewer, 401)
-                            null
-                        } catch (e: MediaServerProviderException.Denied) {
-                            refused(sp.id, snapshot.generation, viewer, 403)
-                            null
-                        } catch (e: Exception) {
-                            null // fail soft: a flaky/unreachable server never breaks the others
-                        }
-                    }
-                }.awaitAll().filterNotNull().flatten()
+        if (!current() || servers.isEmpty()) return null
+        val targets = servers.mapIndexed { index, record ->
+            val provider = snapshot.providers.singleOrNull { it.id == record.id }?.provider
+            val config = configs.configs.singleOrNull { it.id == record.id && it.kind == record.kind }
+            val label = if (servers.count { it.kind == record.kind } == 1) record.kind.label
+                else "${record.kind.label} · ${index + 1}"
+            fun blocked() = when {
+                refused.value[record.id] == 403 -> MediaServerLookup.Stage.DENIED
+                record.needsReauth || record.id in refused.value || provider == null || config == null ->
+                    MediaServerLookup.Stage.RECONNECT
+                else -> null
             }
-            if (!current()) return@withContext emptyList()
-            val latest = providerState
-            fenceMediaServerHits(
-                startGeneration = snapshot.generation,
-                currentGeneration = latest.generation,
-                activeIds = latest.activeIds,
-                hits = hits,
-            ).mapNotNull { hit ->
-                val config = configs.configs.singleOrNull { it.id == hit.serverId && it.kind == hit.kind }
-                    ?: return@mapNotNull null
-                if (hit.serverId in refused.value) return@mapNotNull null
-                val version = if (hits.size > 1) hit.copy(hasAlternateCuts = true) else hit
-                MediaServerSelection(config, version,
-                    current = { current() && hit.serverId !in refused.value },
-                    refusal = { refused(hit.serverId, snapshot.generation, viewer, it) },
-                    conversionOwner = {
-                        val store = ProfileStore.sharedOrNull()
-                        store != null && store.preparedPlaybackAccess === profile &&
-                            watchProfileEligible(store.active, store.needsPicker || store.pickerRoster.value?.needsSelection != false)
-                    })
+            fun refuse(status: Int) {
+                if (current()) refused(record.id, snapshot.generation, viewer, status)
+            }
+            MediaServerLookup.Target(label, ::blocked, ::refuse) {
+                checkNotNull(provider)
+                checkNotNull(config)
+                var missed = false
+                val hits = provider.editionsByImdb(detailId, season, episode) {
+                    currentCoroutineContext().ensureActive()
+                    missed = true
+                    if (title.isNotEmpty() && current() && blocked() == null)
+                        provider.editionsByTitle(title, year, season, episode, detailId)
+                    else emptyList()
+                }
+                currentCoroutineContext().ensureActive()
+                if (hits.isEmpty() && !missed) throw MediaServerProviderException.Unsupported
+                val latest = providerState
+                fenceMediaServerHits(snapshot.generation, latest.generation, latest.activeIds, hits)
+                    .filter { it.serverId == record.id && it.kind == config.kind && current() && blocked() == null }
+                    .map { hit ->
+                        MediaServerSelection(config, hit, current = { current() && blocked() == null },
+                            refusal = ::refuse, conversionOwner = {
+                                val store = ProfileStore.sharedOrNull()
+                                store != null && store.preparedPlaybackAccess === profile &&
+                                    watchProfileEligible(store.active, store.needsPicker || store.pickerRoster.value?.needsSelection != false)
+                            })
+                    }
             }
         }
+        return MediaServerLookup(targets, ::current)
     }
 
     /// Public source rows carry opaque identities only. The resolver retains each transport privately.

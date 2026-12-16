@@ -34,7 +34,8 @@ internal class MediaServerSelection(
     private val conversionOwner: () -> Boolean = { false },
 ) {
     val row = MediaServerRepository.synthetic(hit)
-    val requiresEditionResume = hit.hasAlternateCuts
+    @Volatile internal var onlyVersion = true
+    val requiresEditionResume get() = hit.hasAlternateCuts || !onlyVersion
 
     /** Row identity alone cannot prove an unchanged timeline after a file replacement or user change. */
     internal val editionDigest: String? by lazy {
@@ -112,8 +113,8 @@ internal class MediaServerSelection(
         val auth = if (config.kind == MediaServerKind.JELLYFIN) config.accessHeaders().getValue("Authorization") else null
         val lease = MediaServerPlayback("vortx-server://media/${UUID.randomUUID()}", target, auth, active, refusal, calls,
             kind = config.kind, editionHandle = editionDigest, periods = stack,
-            segmentReader = ServerSegmentReader.forSelection(config, hit, calls),
-            progressTarget = JellyfinProgressTarget.forSelection(config, hit),
+            segmentReader = if (onlyVersion) ServerSegmentReader.forSelection(config, hit, calls) else null,
+            progressTarget = if (onlyVersion) JellyfinProgressTarget.forSelection(config, hit) else null,
             plexPartId = hit.partId.takeIf { config.kind == MediaServerKind.PLEX && hit.editionId != null },
             textTarget = JellyfinTextTarget.forSelection(config, hit),
             videoTarget = JellyfinVideoTarget.forSelection(config, hit) { current() && conversionOwner() })

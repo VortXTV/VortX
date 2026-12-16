@@ -10,6 +10,7 @@ import com.vortx.android.mediaserver.JellyfinWatchMark
 import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.mediaserver.MediaServerOriginal
 import com.vortx.android.mediaserver.MediaServerSelection
+import com.vortx.android.mediaserver.MediaServerLookup
 import com.vortx.android.mediaserver.MediaServerRepository
 
 import com.vortx.android.party.partyMatch
@@ -312,6 +313,7 @@ internal class NativeCatalogRepository(
         data class Providers(val update: NativeProviderUpdate, val ticket: java.util.UUID,
             val accepted: CompletableDeferred<Unit>) : StreamEvent
         data class Indexer(val result: Result<NzbSourceAggregation>) : StreamEvent
+        data class Servers(val batch: MediaServerLookup.Batch) : StreamEvent
         data class Pool(val result: NativeSourceIndexResult?) : StreamEvent
         data object PoolRevoked : StreamEvent
         data object PoolPreferenceElapsed : StreamEvent
@@ -398,6 +400,7 @@ internal class NativeCatalogRepository(
         var closed = false
         var adopted = false
         var latestGroups = emptyList<StreamGroup>()
+        var linkedServers: LinkedServers? = null
         var indexerResult = NzbSourceAggregation.empty()
         @Volatile private var preparedPoolSelection: NativeSourceIndexBinding? = null
         fun capturePoolOnce() {
@@ -1624,7 +1627,8 @@ internal class NativeCatalogRepository(
     /** Keep server discovery on the foreground detail path. An opaque row gets exactly the
      * same native title, owner, episode and retirement checks as an add-on source. */
     internal fun mediaServerStreams(detail: MetaDetail, episodeId: String?, wantedAddon: String? = null,
-        lookup: suspend (String, Int?, Int?, String, Int?) -> List<MediaServerSelection> = MediaServerRepository::selections,
+        linked: MediaServerLookup? = null,
+        lookup: (suspend (String, Int?, Int?, String, Int?) -> List<MediaServerSelection>)? = null,
     ): Flow<StreamLoadUpdate> = flow {
         check(!detail.hasEpisodeChoices)
         val context = sourceContext(detail.type, detail.id, episodeId, null, prepared = false)
@@ -1634,17 +1638,49 @@ internal class NativeCatalogRepository(
             MediaType.SERIES -> episode != null
             else -> false
         }
-        val selections = if (eligible && context.isCurrent())
-            lookup(detail.id, episode?.season, episode?.episode, detail.name, detail.releaseInfo?.take(4)?.toIntOrNull())
-        else emptyList()
-        if (selections.isNotEmpty()) editionResume.prepare(context.read.owner)
         check(context.isCurrent()) { "Media server owner changed" }
-        sourceUpdates(context, servers = selections, serverEpisode = episode, wantedAddon = wantedAddon).collect { emit(it) }
+        if (eligible) {
+            val year = detail.releaseInfo?.take(4)?.toIntOrNull()
+            val request = linked ?: if (lookup == null)
+                MediaServerRepository.lookup(detail.id, episode?.season, episode?.episode, detail.name, year)
+            else MediaServerLookup(listOf(MediaServerLookup.Target("Server") {
+                lookup(detail.id, episode?.season, episode?.episode, detail.name, year)
+            }))
+            if (request != null) context.linkedServers = LinkedServers(request, detail, episode)
+        }
+        sourceUpdates(context, wantedAddon = wantedAddon).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 
+    /** Keep the same object, opaque token and playback binding as later siblings arrive. */
+    private class LinkedServers(val lookup: MediaServerLookup, val detail: MetaDetail, val episode: Episode?) {
+        val tokens = java.util.IdentityHashMap<MediaServerSelection, String>()
+        var batch = lookup.snapshot()
+        var published = false
+        var canRetry = false
+        var addonsUnavailable = false
+    }
+
+    private fun SourceContext.bindServerGroups(): List<StreamGroup> {
+        val linked = linkedServers ?: return emptyList()
+        return linked.batch.rows.filter { it.current() }.groupBy { it.row.vortxProvider }.values.map { versions ->
+            StreamGroup(versions.first().row.addon, versions.map { server ->
+                val source = server.row
+                val token = linked.tokens.getOrPut(server) { java.util.UUID.randomUUID().toString() }
+                val binding = bindings.getOrPut(token) {
+                    val target = PlaybackContext(
+                        PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
+                        linked.episode?.season, linked.episode?.episode, linked.detail.name, linked.detail.poster,
+                        PlaybackContext.Provenance(source.addon, source.quality, false, null, null),
+                        nativeSessionRevision = read.owner.revision)
+                    SourceBinding(read.owner, target, server = server)
+                }
+                check(binding.server === server && binding.owner == read.owner) { "Server selection expired" }
+                source.copy(nativePlaybackToken = token)
+            })
+        }
+    }
+
     private fun sourceUpdates(context: SourceContext, shown: MetaDetail? = null,
-                              servers: List<MediaServerSelection> = emptyList(),
-                              serverEpisode: Episode? = null,
                               wantedAddon: String? = null): Flow<StreamLoadUpdate> = flow {
         synchronized(this@NativeCatalogRepository) {
             check(!context.started && !context.closed) { "Native source consumer already used" }
@@ -1674,9 +1710,13 @@ internal class NativeCatalogRepository(
         var approvedSearch: com.vortx.android.nzb.NzbSearch? = null
         var direct = NzbSourceAggregation.empty()
         var providersFinished = false
+        val linked = context.linkedServers
+        var serversFinished = linked == null
+        var editionPrepared = false
         var indexerStarted = false
         var indexerFinished = indexerScope == null
-        fun publish(update: NativeProviderUpdate, ticket: java.util.UUID, terminal: Boolean): StreamLoadUpdate? = session.publishIfLatestReceipt(slot, read.owner, update.pages, ticket) {
+        fun publish(update: NativeProviderUpdate, ticket: java.util.UUID, terminal: Boolean,
+                    serverUpdate: Boolean = false): StreamLoadUpdate? = session.publishIfLatestReceipt(slot, read.owner, update.pages, ticket) {
             coroutine.ensureActive()
             check(sessionProvider() === session) { "Native account changed" }
             check(context.stationCurrent() && synchronized(this@NativeCatalogRepository) { !context.closed }) { "Native source consumer closed" }
@@ -1778,10 +1818,7 @@ internal class NativeCatalogRepository(
             val selectedEpisode = detail?.videos?.find { it.id == episodeId }
             val indexerGroups = if (nzbSourceAggregator?.isAdmitted(direct, coroutine.isActive) == true) direct.groups else emptyList()
             val pooled = context.poolResult?.takeIf { it.isCurrent(context.poolTarget) }
-            val serverRows = servers.filter { it.current() }.groupBy { it.row.vortxProvider }.values.map { versions ->
-                StreamGroup(versions.first().row.addon, versions.map { it.row })
-            }
-            val combined = mergeNzbGroups(rawGroups, indexerGroups) + (pooled?.groups() ?: emptyList()) + serverRows
+            val combined = mergeNzbGroups(rawGroups, indexerGroups) + (pooled?.groups() ?: emptyList())
             val groups = if (parental(read)) combined.map { group -> group.copy(streams = group.streams.filter {
                 StreamRanking.passesUserFilters(it, com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT.copy(isKids = true))
             }) } else combined
@@ -1791,11 +1828,12 @@ internal class NativeCatalogRepository(
                     if (coroutine.isActive && !context.closed && NativeStreamRows.enabled()) context.streamRowCounts = counts
                 }
             }
-            if (terminal && groups.none { it.streams.isNotEmpty() } && addons.isNotEmpty()) {
-                check(update.pages.any { it.request == stream && it.groups.any { group -> group.status == "ready" } }) {
+            val addonsUnavailable = terminal && addons.isNotEmpty() &&
+                update.pages.none { it.request == stream && it.groups.any { group -> group.status == "ready" } }
+            if (addonsUnavailable && groups.none { it.streams.isNotEmpty() })
+                check(linked != null && linked.lookup.current() && linked.batch.notices.isNotEmpty()) {
                     update.pages.filter { it.request == stream }.flatMap { it.groups }.resourceFailureMessage()
                 }
-            }
             val bound = synchronized(this) {
                 if (detail != null && !context.downloadOnly && !context.partyLookup && context.station?.exclusive != true) detailCache[type to id] = read.owner to detail
                 if (!initializedBindings) {
@@ -1827,23 +1865,19 @@ internal class NativeCatalogRepository(
                         // A later partial must not revoke the source token already being resolved.
                         val poolBinding = if (group.base == com.vortx.android.singularity.SourceIndexClient.GROUP_ID)
                             requireNotNull(pooled?.binding(source)) { "Unadmitted pooled source" } else null
-                        val server = if (source.isMediaServer) {
-                            checkNotNull(servers.singleOrNull { it.row === source }) { "Unadmitted server source" }
-                        } else null
-                        val tokenKey = if (server != null) listOf("repository-server", server)
-                        else if (poolBinding != null) listOf("repository-pool", source.id)
+                        check(!source.isMediaServer) { "Unadmitted server source" }
+                        val tokenKey = if (poolBinding != null) listOf("repository-pool", source.id)
                         else if (source.isUsenet) listOf("repository-usenet", installation, source)
                         else listOf(installation, source.addon, source.id, source.fileIdx, source.fileMustInclude,
                             source.videoHash, source.videoSize, source.filename, source.bingeGroup, source.url, source.infoHash,
                             if (liveRows != null) source.requestHeaders.toMap() else null)
                         val token = tokens.getOrPut(tokenKey) { java.util.UUID.randomUUID().toString() }
-                        val boundEpisode = if (server != null) serverEpisode else selectedEpisode
                         val playbackContext = PlaybackContext(
                             PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
-                            boundEpisode?.season, boundEpisode?.episode, detail?.name ?: id, detail?.poster,
+                            selectedEpisode?.season, selectedEpisode?.episode, detail?.name ?: id, detail?.poster,
                             PlaybackContext.Provenance(source.addon, source.quality, false, null, null), nativeSessionRevision = read.owner.revision)
                         val binding = context.bindings.getOrPut(token) {
-                            SourceBinding(read.owner, playbackContext, poolBinding, server,
+                            SourceBinding(read.owner, playbackContext, poolBinding, null,
                                 source.takeIf { it.isUsenet }?.copy(sourceInstallation = installation),
                                 source.takeIf { it.isTorrent }?.copy(sourceInstallation = installation))
                         }
@@ -1857,17 +1891,18 @@ internal class NativeCatalogRepository(
                         val schedule = guides[group.base]
                         val url = row.url
                         if (liveRows != null && schedule != null && installation != null && url != null &&
-                            server == null && poolBinding == null && !source.isUsenet && source.infoHash == null) {
+                            poolBinding == null && !source.isUsenet && source.infoHash == null) {
                             liveRows[binding] = binding.liveGuide?.takeIf { it.accepts(row) && it.schedule == schedule }
                                 ?: LivePublication(schedule, installation, url, row.requestHeaders.toMap())
                         }
                         row
                     })
-                }
+                } + context.bindServerGroups()
             }
             val authorization = context.poolAdmission()
             synchronized(this@NativeCatalogRepository) {
                 context.latestGroups = bound
+                linked?.addonsUnavailable = addonsUnavailable
                 // A new partial may withdraw rewind authority without cancelling an ordinary resolve.
                 if (liveRows != null) context.bindings.values.forEach { it.liveGuide = liveRows[it] }
                 context.indexerResult = direct
@@ -1876,7 +1911,7 @@ internal class NativeCatalogRepository(
                 }
                 val target = context.poolTarget
                 val sourceIndex = sourceIndexSource
-                if (!context.prepared && target != null && authorization != null && sourceIndex != null && rawGroups.isNotEmpty()) {
+                if (!serverUpdate && !context.prepared && target != null && authorization != null && sourceIndex != null && rawGroups.isNotEmpty()) {
                     context.hoardPending = com.vortx.android.singularity.SourceIndexClient.descriptors(rawGroups)
                     if (context.hoardJob?.isActive != true) {
                         val nextWorker = sourceIndex.launch(start = CoroutineStart.LAZY) {
@@ -1900,7 +1935,7 @@ internal class NativeCatalogRepository(
                 }
             }
             StreamLoadUpdate(bound, update.settled, update.total, terminal,
-                selectionReady = terminal || indexerFinished && bound.any { it.streams.isNotEmpty() } &&
+                selectionReady = terminal || serversFinished && indexerFinished && bound.any { it.streams.isNotEmpty() } &&
                     update.resourceSettled(VortxResourceRequest.Resource.STREAM, addons.size),
                 sourcePublicationId = context.sourcePublicationId)
         }?.let { snapshot ->
@@ -1921,6 +1956,7 @@ internal class NativeCatalogRepository(
             val events = Channel<StreamEvent>(capacity = 1)
             val coordinatorScope = this
             var indexerJob: Job? = null
+            var serverJob: Job? = null
             var poolStarted = false
             var poolFinished = context.poolAdmission() == null
             // Series history stores a display label, not a provider identity. An installed
@@ -1936,7 +1972,16 @@ internal class NativeCatalogRepository(
             var preferenceTimer: Job? = null
             var preferredWindowClosed = false
             var held: StreamLoadUpdate? = null
+            fun admitServerDecision(snapshot: StreamLoadUpdate) {
+                if (linked == null) return
+                synchronized(this@NativeCatalogRepository) {
+                    check(foregroundSources === context && !context.closed) { "Native request superseded" }
+                    linked.published = snapshot.selectionReady
+                    linked.canRetry = snapshot.terminal
+                }
+            }
             suspend fun present(snapshot: StreamLoadUpdate) {
+                if (linked != null && !snapshot.terminal && snapshot.groups.none { it.streams.isNotEmpty() }) return
                 // Only the explicitly preferred participant may hold an otherwise ready decision.
                 // Its receipt, never a matching display name, releases the request. Paint every partial.
                 val waiting = wantsPool && !poolFinished && !preferredWindowClosed
@@ -1950,7 +1995,9 @@ internal class NativeCatalogRepository(
                     }
                 }
                 held = snapshot.takeIf { waiting && it.selectionReady }
-                emit(if (held != null) snapshot.copy(selectionReady = false) else snapshot)
+                val visible = if (held != null) snapshot.copy(selectionReady = false) else snapshot
+                admitServerDecision(visible)
+                emit(visible)
             }
             context.poolRevoked = { coordinatorScope.launch { runCatching { events.send(StreamEvent.PoolRevoked) } } }
             val ownerWatcher = launch {
@@ -1959,7 +2006,7 @@ internal class NativeCatalogRepository(
             }
             val providers = launch {
                 check(context.stationCurrent()) { "Station changed" }
-                session.loadProviders(slot, read.owner, legs) { update, ticket ->
+                session.loadProviders(slot, read.owner, legs, issueInitialReceipt = linked != null) { update, ticket ->
                     synchronized(this@NativeCatalogRepository) {
                         check(!context.closed) { "Native source consumer closed" }
                         context.ticket = ticket
@@ -1972,12 +2019,22 @@ internal class NativeCatalogRepository(
                 events.send(StreamEvent.ProvidersFinished)
             }
             try {
-                while (!providersFinished || !indexerFinished || !poolFinished) {
+                while (!providersFinished || !indexerFinished || !poolFinished || !serversFinished) {
                     val event = events.receive()
                     when (event) {
                         is StreamEvent.Providers -> {
                             lastUpdate = event.update; lastTicket = event.ticket
                             val snapshot = publish(lastUpdate, event.ticket, terminal = false)
+                            if (linked != null && serverJob == null) {
+                                serverJob = launch {
+                                    var completed = false
+                                    linked.lookup.collect(admitted = context::isCurrent) { batch ->
+                                        if (batch.finished || batch.rows.isNotEmpty()) events.send(StreamEvent.Servers(batch))
+                                        completed = batch.finished
+                                    }
+                                    if (!completed) events.send(StreamEvent.Servers(MediaServerLookup.Batch(emptyList(), emptyList(), true)))
+                                }
+                            }
                             if (!indexerStarted && indexerScope != null) approvedSearch?.let { search ->
                                 indexerStarted = true
                                 indexerJob = launch {
@@ -2011,6 +2068,15 @@ internal class NativeCatalogRepository(
                             event.accepted.complete(Unit)
                         }
                         is StreamEvent.Indexer -> { direct = event.result.getOrThrow(); indexerFinished = true }
+                        is StreamEvent.Servers -> {
+                            check(context.isCurrent()) { "Media server owner changed" }
+                            if (event.batch.rows.isNotEmpty() && !editionPrepared) {
+                                editionResume.prepare(read.owner)
+                                editionPrepared = true
+                            }
+                            serversFinished = event.batch.finished
+                            checkNotNull(linked).batch = event.batch
+                        }
                         is StreamEvent.Pool -> {
                             context.poolResult = event.result?.takeIf { it.isCurrent(context.poolTarget) }
                             poolFinished = true
@@ -2029,7 +2095,10 @@ internal class NativeCatalogRepository(
                                 coroutine.ensureActive()
                                 check(sessionProvider() === session && synchronized(this@NativeCatalogRepository) { !context.closed })
                                 snapshot.copy(selectionOnly = true)
-                            }?.let { emit(it) }
+                            }?.let {
+                                admitServerDecision(it)
+                                emit(it)
+                            }
                             continue
                         }
                         StreamEvent.ProvidersFinished -> {
@@ -2044,13 +2113,14 @@ internal class NativeCatalogRepository(
                         // Defer that one partial; the queued callback will publish the retained direct
                         // result with the newer receipt. Slot/owner replacement still throws.
                         lastTicket?.let { ticket ->
-                            publish(lastUpdate, ticket, providersFinished && indexerFinished && poolFinished)?.let { present(it) }
+                            publish(lastUpdate, ticket, providersFinished && indexerFinished && poolFinished && serversFinished,
+                                serverUpdate = event is StreamEvent.Servers)?.let { present(it) }
                         }
                     }
                 }
             } finally {
                 preferenceTimer?.cancel()
-                providers.cancel(); indexerJob?.cancel(); ownerWatcher.cancel(); events.cancel()
+                providers.cancel(); indexerJob?.cancel(); serverJob?.cancel(); ownerWatcher.cancel(); events.cancel()
                 context.poolJob?.cancel()
                 context.poolRevoked = null
             }
@@ -2853,6 +2923,64 @@ internal class NativeCatalogRepository(
         }
     }
 
+    internal data class ServerProgress(
+        val groups: List<StreamGroup>,
+        val notices: List<MediaServerLookup.Notice>,
+        val pending: Boolean,
+        val canRetry: Boolean,
+        val addonsUnavailable: Boolean,
+    )
+
+    /** Status never uses an address, filename, server label or error body. No resource work on Main. */
+    internal fun serverProgress(publicationId: String?): ServerProgress? {
+        val context = synchronized(this) { foregroundSources?.takeIf { it.sourcePublicationId == publicationId } }
+            ?: return null
+        val linked = context.linkedServers ?: return null
+        if (sessionProvider() !== context.session || !context.session.retainsPlaybackOwner(context.read.owner) ||
+            !linked.lookup.current()) return null
+        val snapshot = linked.lookup.snapshot()
+        return synchronized(this) {
+            if (foregroundSources !== context || context.closed) return@synchronized null
+            val groups = context.latestGroups.filter { it.streams.firstOrNull()?.isMediaServer == true }
+                .filter { context.bindings[it.streams.first().nativePlaybackToken]?.server?.current?.invoke() == true }
+            ServerProgress(groups, snapshot.notices.filter { it.stage != MediaServerLookup.Stage.READY },
+                pending = !linked.published, canRetry = linked.canRetry && snapshot.finished,
+                addonsUnavailable = linked.addonsUnavailable)
+        }
+    }
+
+    internal suspend fun retryServer(publicationId: String, notice: MediaServerLookup.Notice,
+                                     admitted: () -> Boolean = { true }): ServerProgress? =
+        withContext(Dispatchers.IO) {
+            val context = synchronized(this@NativeCatalogRepository) {
+                foregroundSources?.takeIf { it.sourcePublicationId == publicationId && it.linkedServers?.canRetry == true }
+            } ?: return@withContext null
+            val linked = context.linkedServers ?: return@withContext null
+            val task = currentCoroutineContext()
+            fun mounted() = task.isActive && admitted() && context.isCurrent() && linked.lookup.current() &&
+                synchronized(this@NativeCatalogRepository) { foregroundSources === context && context.linkedServers === linked }
+            var committed = false
+            linked.lookup.collect(notice, ::mounted) { batch ->
+                if (!mounted()) return@collect
+                if (batch.finished && batch.rows.isNotEmpty()) editionResume.prepare(context.read.owner)
+                context.session.owned(context.read.owner) {
+                    synchronized(this@NativeCatalogRepository) {
+                        if (!mounted()) return@synchronized
+                        linked.batch = batch
+                        linked.published = batch.finished
+                        linked.canRetry = batch.finished
+                        // Preserve every ordinary, pooled and indexed binding. A retry cannot
+                        // retarget the native request, fire a cache check or spend a play intent.
+                        context.latestGroups = context.latestGroups.filterNot { group ->
+                            group.streams.any { it.isMediaServer }
+                        } + context.bindServerGroups()
+                        committed = batch.finished
+                    }
+                }
+            }
+            if (committed && mounted()) serverProgress(publicationId) else null
+        }
+
     /** Only a unique, visible, currently bound file may replace a ranked server row. */
     internal fun preferredServerCopy(proposed: StreamSource, episode: Episode?, rows: List<StreamSource>): StreamSource? =
         automaticServerCopy(proposed, episode, rows)?.first
@@ -2860,6 +2988,7 @@ internal class NativeCatalogRepository(
     private fun automaticServerCopy(proposed: StreamSource, episode: Episode?, rows: List<StreamSource>):
         Pair<StreamSource, ServerEditionResume.Automatic>? {
         val context = synchronized(this) { foregroundSources } ?: return null
+        if (!synchronized(this) { context.linkedServers?.published == true }) return null
         val target = context.serverBinding(proposed, episode) ?: return null
         val candidates = rows.mapNotNull { row ->
             val binding = context.serverBinding(row, episode) ?: return@mapNotNull null
