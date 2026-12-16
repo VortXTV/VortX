@@ -4537,10 +4537,11 @@ struct iOSSearchView: View {
             ContentUnavailableViewCompat(title: "Search", systemImage: "magnifyingglass",
                 message: "Search across everything your add-ons cover.").frame(minHeight: 360)
         } else if searchPresentation.results.isEmpty {
+            let unavailable = core.searchPages(for: query).contains(where: \.retry)
             ContentUnavailableViewCompat(
-                title: isWaitingForCurrentQuery ? "Searching…" : "No results",
+                title: isWaitingForCurrentQuery ? "Searching…" : (unavailable ? "Search incomplete" : "No results"),
                 systemImage: "magnifyingglass",
-                message: isWaitingForCurrentQuery ? "" : "Nothing matched what you typed.")
+                message: isWaitingForCurrentQuery ? "" : (unavailable ? "Some catalogs could not load. Retry below." : "Nothing matched what you typed."))
                 .frame(minHeight: 360)
         } else {
             // Search has no hero; cards tap straight through to detail and long-press offers the
@@ -4930,10 +4931,12 @@ struct iOSDiscoverView: View {
     @ViewBuilder private var mergedSearchResults: some View {
         CinemaSearchCollections(query: searchQuery) { path.append($0) }
         if searchPresentation.results.isEmpty {
+            let waiting = searchDebouncePending || searchPresentation.isLoading
+            let unavailable = core.searchPages(for: searchQuery).contains(where: \.retry)
             ContentUnavailableViewCompat(
-                title: (searchDebouncePending || searchPresentation.isLoading) ? "Searching…" : "No results",
+                title: waiting ? "Searching…" : (unavailable ? "Search incomplete" : "No results"),
                 systemImage: "magnifyingglass",
-                message: (searchDebouncePending || searchPresentation.isLoading) ? "" : "Nothing matched what you typed.")
+                message: waiting ? "" : (unavailable ? "Some catalogs could not load. Retry below." : "Nothing matched what you typed."))
                 .frame(minHeight: 360)
         } else {
             let sections = searchPresentation.results.sections.map { section -> (String, [RailItem]) in

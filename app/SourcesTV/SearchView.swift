@@ -350,6 +350,7 @@ private struct TVSearchContent: View {
 
     private var emptyText: String {
         if isWaitingForCurrentQuery { return "Searching..." }
+        if core.searchPages(for: query).contains(where: \.retry) { return "Some catalogs could not load. Retry below." }
         return hasSearchQuery ? "No matches for \"\(query)\"."
             : "Start typing to search across everything your add-ons cover."
     }
