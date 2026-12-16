@@ -2,15 +2,76 @@ package com.vortx.android.engine
 
 import com.vortx.android.cast.CastEligibility
 import com.vortx.android.model.Playable
+import com.vortx.android.player.PlaybackOwnerToken
 import java.io.ByteArrayInputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
 
 class StreamingServerSelectionTest {
     private val hash = "a".repeat(40)
     private val base = "http://100.89.1.2:11470/server"
+
+    @Test fun `prepared reads stay on the exact active local mount throughout the response`() = runBlocking {
+        val local = "http://127.0.0.1:11470"
+        val owner = PlaybackOwnerToken()
+        var generation = 1
+        val grant = checkNotNull(LocalTorrentObservation.bind(local, hash, 1, owner, Mutex()) { generation == 1 })
+        val playable = Playable("$local/$hash/1", "episode", viaStreamingServer = true, isTorrent = true,
+            torrentObservation = grant)
+        var requests = 0
+        var during: () -> Unit = {}
+        var replacement: String? = null
+        val head = ByteArray(8 * 1024 * 1024)
+        val fixture = OkHttpClient.Builder().dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String) = error("No network")
+        }).addInterceptor { chain ->
+            requests++
+            val request = chain.request()
+            val response = replacement?.let { request.newBuilder().url(it).build() } ?: request
+            during()
+            Response.Builder().request(response).code(206).protocol(Protocol.HTTP_1_1).message("fixture")
+                .header("Content-Range", "bytes 0-8388607/11000000").body(head.toResponseBody()).build()
+        }.build()
+        suspend fun warm(item: Playable) = StreamingServerTransport.readPreparedTorrent(item, { local }, fixture)
+        assertTrue(warm(playable))
+        for (index in listOf("01", "4294967296", "1?other=2", "1/", "%31", "-1")) {
+            assertFalse(index, warm(playable.copy(url = "$local/$hash/$index", torrentObservation = null)))
+        }
+        assertFalse(warm(playable.copy(url = "$local/$hash/2")))
+        assertFalse(warm(playable.copy(startPositionMs = 1L)))
+        assertFalse(warm(playable.copy(providerAdmission = { false })))
+        assertEquals(1, requests)
+        replacement = "$local/$hash/2"
+        assertFalse(warm(playable))
+        replacement = null
+        during = { generation++ }
+        assertFalse(warm(playable))
+        assertFalse(warm(playable))
+        assertEquals(3, requests)
+        generation = 1
+        during = { owner.retire() }
+        assertFalse(warm(playable))
+        assertFalse(warm(playable))
+        assertEquals(4, requests)
+        val selected = ChosenStreamingServer(base)
+        val route = selected.route(hash, 1, StreamingServerPreparedFile("one.mp4")) { true }
+        val remote = playable.copy(url = "$base/$hash/1", streamingServerRoute = route, torrentObservation = null)
+        suspend fun onChosenServer() = StreamingServerTransport.readPreparedTorrent(remote,
+            { error("A remote mount must not query the local listener") }, fixture)
+        during = {}
+        assertTrue(onChosenServer())
+        during = { selected.retire() }
+        assertFalse(onChosenServer())
+        assertFalse(onChosenServer())
+        assertEquals(6, requests)
+    }
 
     private suspend fun resolve(selection: StreamingServerSelection, owner: () -> Boolean = { true },
         prepare: suspend (ChosenStreamingServer, String, Int) -> StreamingServerPreparedFile = { _, _, _ -> StreamingServerPreparedFile("episode.mkv") }): Playable =

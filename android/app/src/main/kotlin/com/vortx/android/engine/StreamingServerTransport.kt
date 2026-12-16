@@ -66,33 +66,52 @@ object StreamingServerTransport {
         return current() && elapsedMs() <= 6_000L
     }
 
-    internal suspend fun warmPreparedTorrent(playable: Playable): Boolean {
-        if (!playable.isTorrent || !playable.viaStreamingServer) return false
+    internal suspend fun warmPreparedTorrent(playable: Playable): Boolean =
+        readPreparedTorrent(playable, VortxServer::baseUrlOrNull,
+            if (playable.streamingServerRoute == null) localWarmClient else client)
+
+    internal suspend fun readPreparedTorrent(playable: Playable, embeddedOrigin: () -> String?, server: Call.Factory): Boolean {
+        // An initial range only proves the beginning of a file, never a resume offset.
+        if (!playable.isTorrent || !playable.viaStreamingServer || playable.startPositionMs != 0L) return false
         val route = playable.streamingServerRoute
+        val observation = playable.torrentObservation
+        val local = if (route == null) {
+            val origin = embeddedOrigin() ?: return false
+            val port = origin.removePrefix("http://127.0.0.1:").toIntOrNull() ?: return false
+            val index = playable.url.substringAfterLast('/').toUIntOrNull() ?: return false
+            val hash = playable.url.removePrefix("$origin/").substringBefore('/')
+            if (origin != "http://127.0.0.1:$port" || port !in 1..65535 ||
+                !Regex("[a-f0-9]{40}").matches(hash) || playable.url != "$origin/$hash/$index") return false
+            origin
+        } else null
         fun current(): Boolean {
-            if (route != null) return route.permits(playable.url)
-            val base = VortxServer.baseUrlOrNull() ?: return false
-            return base.startsWith("http://127.0.0.1:") && playable.url.startsWith("$base/") &&
-                Regex("[a-f0-9]{40}/[0-9]+").matches(playable.url.removePrefix("$base/"))
+            if (!playable.providerIsCurrent()) return false
+            if (route != null) return observation == null && route.permits(playable.url)
+            return local == embeddedOrigin() && observation?.admits(playable.url) != false
         }
         if (!current()) return false
         val request = Request.Builder().url(playable.url)
             .header("Range", "bytes=0-${WARM_BYTES - 1}").header("Accept-Encoding", "identity").build()
-        val server = if (route == null) localWarmClient else client
         val startedAt = System.nanoTime()
         val warmed = suspendCancellableCoroutine<Boolean> { continuation ->
             val call = server.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
+            if (!continuation.isActive || !current()) {
+                call.cancel()
+                continuation.resume(false)
+                return@suspendCancellableCoroutine
+            }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, error: IOException) = continuation.resume(false)
                 override fun onResponse(call: Call, response: Response) {
                     val ready = try {
                         response.use {
+                            if (it.request.url != request.url || !current()) return@use false
                             readWarmHead(it.code, it.header("Content-Range"), it.body.byteStream(),
-                                current = { continuation.isActive && !call.isCanceled() },
+                                current = { continuation.isActive && !call.isCanceled() && current() },
                                 elapsedMs = { (System.nanoTime() - startedAt) / 1_000_000L })
                         }
-                    } catch (_: IOException) { false }
+                    } catch (_: Exception) { false }
                     continuation.resume(ready)
                 }
             })
