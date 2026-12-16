@@ -63,7 +63,7 @@ const HOST_PROFILE_FIELDS = new Set(["avatar", "playback"]);
 const WIRE_MAX_CLOCK = Number.MAX_SAFE_INTEGER - 1;
 const HOST_MAX_CLOCK = Number.MAX_SAFE_INTEGER - 1;
 const NATIVE_PROFILE_FIELDS = new Set(["name", "familyEdit", "pin", "deleted", "disabledAddons", "settings"]);
-const NATIVE_SETTINGS_FIELDS = new Set(["accent", "oled", "textScale", "isKids", "avatar", "playback"]);
+const NATIVE_SETTINGS_FIELDS = new Set(["accent", "oled", "textScale", "isKids", "avatar", "playback", "badgeStyle", "badgeStyleChooserSeen", "badgeTints"]);
 const SAFE_PLAYBACK_FIELDS = new Set([
   "audioLang", "subtitleLang", "forced", "subFont", "subSize", "subColor", "subBackground", "subSizeScale",
   "useAddonOrder", "sourceTypeOrder", "safetyMode", "instantOnly", "hideDeadTorrents", "hdrOnly", "excludeAV1",

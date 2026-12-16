@@ -33,6 +33,24 @@ test("the web settings store uses the shared badge keys and canonical values", (
   }
 });
 
+test("supported native badge events keep the typed sparse settings, including an explicit tint reset", async () => {
+  const {nativeProfileEditPatch} = await import("./nativeProfileEvents.ts");
+  const settings = {badgeStyle:"tinted", badgeStyleChooserSeen:true, badgeTints:{}};
+  assert.deepEqual(nativeProfileEditPatch({id:"one", settings:{...settings, ignored:true}}), {id:"one", settings});
+  const {badgeLookFromProfile, profileBadgeFields} = await import("./sourceBadgeSettings.ts");
+  assert.deepEqual(badgeLookFromProfile({badgeStyle:"bad", badgeStyleChooserSeen:1, badgeTints:"{}"}), {});
+  assert.deepEqual(badgeLookFromProfile({badgeTints:{audio:"#12345678"}}), {});
+  assert.deepEqual(profileBadgeFields({[tints]:"{}"}), {badgeTints:{}});
+  assert.deepEqual(profileBadgeFields({[tints]:"bad"}), {});
+  for (let i = 0; i < 100; ++i) {
+    const size = "#" + (0xaabb00 + i).toString(16);
+    const patch = badgeLookFromProfile({...settings, badgeTints:{size, audio:"#ff0033", unknown:"#000000", range:"bad"}});
+    const older = badgeLookFromProfile({accent:"ember"});
+    assert.deepEqual({...patch, ...older}, {...older, ...patch});
+    assert.deepEqual(profileBadgeFields(patch), {...settings, badgeTints:{audio:"#FF0033", size:size.toUpperCase()}});
+  }
+});
+
 test("a profile change, a missing old snapshot, deletion and backup keep badge ownership", async () => {
   const profiles = await import("./profiles.ts");
   const {exportBackup} = await import("./store.ts");

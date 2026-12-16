@@ -29,11 +29,37 @@ internal data class BadgePreferences(
 
         fun read(style: Any?, seen: Any?, tints: Any?): BadgePreferences {
             val obj = (tints as? String)?.let { runCatching { JSONObject(it) }.getOrNull() }
-            val valid = badgeCategories.mapNotNull { key ->
-                (obj?.opt(key) as? String)?.takeIf(badgeHex::matches)?.let { key to it.uppercase() }
-            }.toMap()
-            return BadgePreferences(styleOrClassic(style), seen == true, valid)
+            return BadgePreferences(styleOrClassic(style), seen == true, obj?.let(::validTints).orEmpty())
         }
+
+        fun validTints(obj: JSONObject) = badgeCategories.mapNotNull { key ->
+            (obj.opt(key) as? String)?.takeIf(badgeHex::matches)?.let { key to it.uppercase() }
+        }.toMap()
+    }
+}
+
+/** Missing fields preserve the existing selection. Only an empty object clears the tint map. */
+internal data class BadgePatch(
+    val style: String? = null, val seen: Boolean? = null, val tints: Map<String, String>? = null,
+) {
+    val isEmpty get() = style == null && seen == null && tints == null
+
+    fun appliedTo(old: BadgePreferences) =
+        BadgePreferences(style ?: old.style, seen ?: old.seen, tints ?: old.tints)
+
+    companion object {
+        fun read(settings: JSONObject) = BadgePatch(
+            (settings.opt("badgeStyle") as? String)?.takeIf { it == "classic" || it == "plain" || it == "tinted" },
+            settings.opt("badgeStyleChooserSeen") as? Boolean,
+            settings.optJSONObject("badgeTints")?.let { raw ->
+                BadgePreferences.validTints(raw).takeIf { raw.length() == 0 || it.isNotEmpty() }
+            },
+        )
+
+        fun change(old: BadgePreferences, next: BadgePreferences) = BadgePatch(
+            next.style.takeUnless { old.style == it }, next.seen.takeUnless { old.seen == it },
+            next.tints.takeUnless { old.tints == it },
+        )
     }
 }
 
@@ -53,7 +79,7 @@ internal class BadgePress {
     }
 }
 
-/** Local file backup can carry these settings. They are not part of the native profile event schema. */
+/** Only the selected profile can translate between local backup keys and typed roster fields. */
 internal class BadgeKeys private constructor(private val suffix: String) {
     val style = "vortx.streams.badgeStyle.$suffix"
     val seen = "vortx.streams.badgeStyleChooserSeen.$suffix"

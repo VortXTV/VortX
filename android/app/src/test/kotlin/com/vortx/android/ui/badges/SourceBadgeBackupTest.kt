@@ -10,6 +10,35 @@ import org.junit.Test
 import java.util.Base64
 
 class SourceBadgeBackupTest {
+    @Test fun sparseNativeBadgeSettingsPreserveOlderWritesAndDistinguishExplicitReset() {
+        val prior = BadgePreferences("tinted", true, mapOf("audio" to "#123456"))
+        val unchanged = BadgePatch.read(JSONObject().put("accent", "ember"))
+        assertEquals(prior, unchanged.appliedTo(prior))
+        for (invalid in listOf(JSONObject.NULL, "{}", org.json.JSONArray(), JSONObject().put("other", "#112233"),
+            JSONObject().put("audio", "#AA00FF99"))) {
+            val bad = BadgePatch.read(JSONObject().put("badgeStyle", "invalid")
+                .put("badgeStyleChooserSeen", 1).put("badgeTints", invalid))
+            assertTrue(bad.isEmpty)
+            assertEquals(prior, bad.appliedTo(prior))
+        }
+        val cleared = BadgePatch.read(JSONObject().put("badgeTints", JSONObject())).appliedTo(prior)
+        assertEquals(prior.copy(tints = emptyMap()), cleared)
+        assertEquals(BadgePatch(tints = emptyMap()), BadgePatch.change(prior, cleared))
+        repeat(100) { index ->
+            val hex = "#%06x".format(0xaabb00 + index)
+            val edit = BadgePatch.read(JSONObject().put("badgeStyleChooserSeen", true).put("badgeStyle", "tinted")
+                .put("badgeTints", JSONObject().put("size", hex).put("audio", "#ff0033")
+                    .put("unknown", "#123456").put("quality", "bad")))
+            val one = unchanged.appliedTo(edit.appliedTo(BadgePreferences()))
+            val two = edit.appliedTo(unchanged.appliedTo(BadgePreferences()))
+            assertEquals(one, two)
+            assertTrue(one.seen)
+            assertEquals("tinted", one.style)
+            assertEquals("""{"audio":"#FF0033","size":"${hex.uppercase()}"}""", one.tintJson)
+            assertTrue(BadgePatch.change(one, one).isEmpty)
+        }
+    }
+
     @Test fun aLateDialogCannotAnswerForAnotherProfileOrReopenedAccount() {
         val owner = SessionOwnerSnapshot.Account("A", 1)
         val profile = UserProfile(id = "main", name = "Main", avatar = "A")

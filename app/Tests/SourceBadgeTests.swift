@@ -15,6 +15,27 @@ enum SourceBadgeTests {
             checked += 1
             if !ok { failed += 1; print("FAIL \(name)") }
         }
+        let prior = SourceBadgeChoice(style: "tinted", seen: true, tints: ##"{"audio":"#123456"}"##)
+        let unchanged = SourceBadgePatch(settings: ["accent": "ember"])
+        check(unchanged.isEmpty && unchanged.applied(to: prior) == prior, "omitted settings preserve prior values")
+        for invalid: Any in [NSNull(), "{}", [1], ["unknown": "#123456"], ["size": "#12345678"]] {
+            let patch = SourceBadgePatch(settings: ["badgeTints": invalid, "badgeStyle": "bogus", "badgeStyleChooserSeen": 1])
+            check(patch.isEmpty && patch.applied(to: prior) == prior, "invalid field cannot clear a valid preference")
+        }
+        let cleared = SourceBadgePatch(settings: ["badgeTints": Item()]).applied(to: prior)
+        check(cleared.seen && cleared.style == prior.style && cleared.tints.isEmpty, "empty object clears only tints")
+        let clear = SourceBadgePatch(from: prior, to: cleared)
+        check(clear.style == nil && clear.seen == nil && clear.tints == [:], "sparse tint reset")
+        for index in 0..<100 {
+            let hex = String(format: "#%06x", 0xaabb00 + index)
+            let edit = SourceBadgePatch(settings: ["badgeStyleChooserSeen": true, "badgeStyle": "tinted",
+                "badgeTints": ["size": hex, "audio": "#ff0033", "unexpected": "#FFFFFF", "quality": "bad"]])
+            let one = unchanged.applied(to: edit.applied(to: .init()))
+            let two = edit.applied(to: unchanged.applied(to: .init()))
+            check(one == two && one.seen && one.style == "tinted" &&
+                one.json == "{\"audio\":\"#FF0033\",\"size\":\"\(hex.uppercased())\"}", "profile wire round trip")
+            check(SourceBadgePatch(from: one, to: one).isEmpty, "identical choice never writes")
+        }
         let grammar = fixture["pathGrammar"] as! Item
         for vector in grammar["parseVectors"] as! [Item] {
             let d = vector["d"] as! String

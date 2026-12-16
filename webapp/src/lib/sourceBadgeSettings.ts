@@ -12,15 +12,45 @@ export interface BadgeSettings {
 export const BADGE_DEFAULTS: BadgeSettings = { [STYLE]: "classic", [SEEN]: false, [TINTS]: "{}" };
 const tintable = ["audio", "codec", "direct", "languages", "quality", "range", "seeders", "size", "sourceType"];
 
+function tintMap(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const values = raw as Record<string, unknown>;
+  const valid: Record<string, string> = {};
+  for (const key of tintable) {
+    const value = values[key];
+    if (typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value)) valid[key] = value.toUpperCase();
+  }
+  return !Object.keys(values).length || Object.keys(valid).length ? valid : undefined;
+}
+
 export function readTints(raw: unknown): Record<string, string> {
   if (typeof raw !== "string" || raw === "{}") return {};
-  try {
-    const values = JSON.parse(raw);
-    if (!values || typeof values !== "object" || Array.isArray(values)) return {};
-    return Object.fromEntries(tintable.filter(key =>
-      typeof values[key] === "string" && /^#[0-9a-f]{6}$/i.test(values[key]),
-    ).map(key => [key, values[key].toUpperCase()]));
-  } catch { return {}; }
+  try { return tintMap(JSON.parse(raw)) ?? {}; } catch { return {}; }
+}
+
+// A sparse profile edit must never turn an omitted or invalid field into a default.
+export function badgeLookFromProfile(settings: Record<string, unknown>): Partial<BadgeSettings> {
+  const result: Partial<BadgeSettings> = {};
+  const {badgeStyle: style, badgeStyleChooserSeen: seen, badgeTints} = settings;
+  if (style === "classic" || style === "plain" || style === "tinted") result[STYLE] = style;
+  if (typeof seen === "boolean") result[SEEN] = seen;
+  const tints = tintMap(badgeTints);
+  if (tints) result[TINTS] = JSON.stringify(tints);
+  return result;
+}
+
+export function profileBadgeFields(look: Partial<BadgeSettings>): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  const style = look[STYLE], seen = look[SEEN], raw = look[TINTS];
+  if (style === "classic" || style === "plain" || style === "tinted") result.badgeStyle = style;
+  if (typeof seen === "boolean") result.badgeStyleChooserSeen = seen;
+  if (typeof raw === "string") {
+    try {
+      const tints = tintMap(JSON.parse(raw));
+      if (tints) result.badgeTints = tints;
+    } catch { /* A malformed local value is not a reset. */ }
+  }
+  return result;
 }
 
 export function badgeSettings(s: Partial<Record<keyof BadgeSettings, unknown>>): BadgeSettings {
