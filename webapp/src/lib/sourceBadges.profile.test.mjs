@@ -52,6 +52,7 @@ test("unsupported native projections and force-off keep edits local", async () =
 test("typed profile events use only the selected adult and original revision", async () => {
   const {doc, profile, settings, events, account, journal, id} = await fixture(true);
   try {
+    doc.nativeSync.profiles[id].badgeClocks = {badgeStyle: 2_000_000_123};
     const before = structuredClone(doc.nativeSync);
     const current = () => settings.getSettings();
     assert.equal(current()[style], "tinted");
@@ -76,6 +77,7 @@ test("typed profile events use only the selected adult and original revision", a
     assert.deepEqual(wire.roster, [{id, settings:{badgeTints:{}}}]);
     assert.deepEqual(doc.nativeSync, before);
     assert.equal(wire.badgeRevision, undefined);
+    assert.equal(wire.observedNativeClock, 2_000_000_123);
     const retry = structuredClone(edit.intent.event);
     await events.applyProfileIntent(doc, edit.intent);
     assert.deepEqual(edit.intent.event, retry);
@@ -97,4 +99,18 @@ test("old-client omissions preserve local values and a real clear resets only ti
     assert.equal(settings.getSettings()[seen], true);
     assert.deepEqual(journal(), []);
   } finally { await account.signOut(); }
+});
+
+test("native event watermarks include only typed badge field clocks, across both roster spellings", async () => {
+  const { observedNativeProfileClock } = await import("./nativeProfileEvents.ts");
+  for (const key of ["badgeStyle", "badgeStyleChooserSeen", "badgeTints"]) {
+    const profiles = {one:{fieldClocks:{accent:8}, badgeClocks:{[key]:21},
+      badgeSources:{[key]:100}, profile:{rev:101,settings:{unrelated:102}}},
+      two:{fieldClocks:{name:10}, badgeClocks:{unknown:99, BadgeTints:111, badgeTints:"22"}}};
+    for (const nativeSync of [{profiles}, {roster:{profiles}}]) assert.equal(observedNativeProfileClock({nativeSync}), 21);
+  }
+  for (const invalid of [1.5, true, -5, "70", Number.MAX_SAFE_INTEGER, null]) {
+    assert.equal(observedNativeProfileClock({nativeSync:{profiles:{one:{fieldClocks:{name:9},
+      badgeClocks:{badgeTints:invalid}}}}}), 9);
+  }
 });
