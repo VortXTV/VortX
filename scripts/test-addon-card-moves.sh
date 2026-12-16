@@ -24,7 +24,8 @@ facade=app/SourcesShared/VortxNativeCoreFacade.swift
   echo '}'
   echo 'extension VortxNativeCoreFacade {'
   for member in 'var registryBinding:' 'func addonOrderIsCurrent(' 'func reorderAddonURLs(' 'private func addonOwner(' \
-                'private func installedAddonURLs(' 'private func addonMemberKey('; do
+                'private func installedAddonURLs(' 'private func addonMemberKey(' 'private func addonDescriptor(' \
+                'private func dispatchAddonMutation(' 'private struct AddonConfirmation {'; do
     sed -n "/^    ${member}/,/^    }/p" "$facade"
   done
   echo '}'

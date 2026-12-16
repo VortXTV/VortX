@@ -1481,15 +1481,17 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let action: VortxJSON = .object(["type": .string("reorder_addons"), "profileId": .string(bucket), "transportUrls": .array(urls.map(VortxJSON.string))])
         guard let data = try? JSONEncoder().encode(action) else { return false }
         let raw = String(decoding: data, as: UTF8.self)
-        guard let expectedGeneration else { return enqueueMutation(type: "reorder_addons", raw: raw) }
-        // Shared profiles write personal rankings elsewhere. A card may only submit its own bucket.
-        guard bucket == profileID, resourceRegistryValid, registryGeneration == expectedGeneration else {
+        // Both a card and the full order editor may only submit their own bucket.
+        // Shared profiles save personal ranking overrides in ProfileStore.
+        let generation = expectedGeneration ?? registryGeneration
+        guard bucket == profileID, resourceRegistryValid, registryGeneration == generation,
+              values["native_state"]?["roster"]?["profiles"]?[profileID]?["parental"]?["kids"] != .bool(true) else {
             return fail("stale_or_invalid_addon_order")
         }
         return enqueueMutation(type: "reorder_addons", raw: raw, admission: { [weak self] in
             guard let self else { return false }
             return self.lock.withLock {
-                !self.closed && self.resourceRegistryValid && self.registryGeneration == expectedGeneration
+                !self.closed && self.resourceRegistryValid && self.registryGeneration == generation
                     && self.values["native_state"]?["activeProfileId"] == .string(profileID)
                     && self.values["native_state"].flatMap(self.addonOwner) == profileID
             }
@@ -2020,20 +2022,34 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         addonConfirmation = nil; addonOperation = UUID()
         let operation = addonOperation, account = accountEpoch
         guard !closed, pendingProfileTransitions == 0, let state = values["native_state"], let owner = addonOwner(for: state),
-              let profile = string(state["activeProfileId"]) else {
+              let profile = string(state["activeProfileId"]), profile == owner,
+              let record = state["roster"]?["profiles"]?[profile],
+              record["deleted"] != .bool(true), record["parental"]?["kids"] != .bool(true) else {
             return fail("stale_or_invalid_addon_owner")
         }
         guard let current = installedAddonURLs(state: state, owner: owner) else { return fail("invalid_native_addon_inventory") }
+        // A queued removal must not catch a replacement at the same URL. Independent new
+        // installs can still follow each other without invalidating the next one in a batch.
+        let generation = registryGeneration
+        let newInstall = subaction == "InstallAddon" || subaction == "InstallAddonLocal"
+        let admission: @Sendable () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.lock.withLock {
+                guard !self.closed, self.accountEpoch == account,
+                      newInstall || self.registryGeneration == generation,
+                      let live = self.values["native_state"], live["activeProfileId"] == .string(profile),
+                      self.addonOwner(for: live) == owner,
+                      let active = live["roster"]?["profiles"]?[profile] else { return false }
+                return active["deleted"] != .bool(true) && active["parental"]?["kids"] != .bool(true)
+            }
+        }
+        func editable(_ url: String) -> Bool {
+            guard let row = addonInventories[owner]?.first(where: { string($0["transportUrl"]) == url }) else { return false }
+            return row["flags"]?["protected"] != .bool(true)
+        }
         func raw(_ action: VortxJSON) throws -> String { String(decoding: try JSONEncoder().encode(action), as: UTF8.self) }
         func enqueueInstall(type: String, actions: [String], descriptor: (url: String, addon: VortxJSON)) -> Bool {
-            enqueueMutation(type: type, raw: "", actions: actions, admission: { [weak self] in
-                guard let self else { return false }
-                return self.lock.withLock {
-                    !self.closed && self.accountEpoch == account
-                        && self.string(self.values["native_state"]?["activeProfileId"]) == profile
-                        && self.values["native_state"].flatMap(self.addonOwner) == owner
-                }
-            }, completion: { [weak self] result in
+            enqueueMutation(type: type, raw: "", actions: actions, admission: admission, completion: { [weak self] result in
                 guard case .success = result, let self else { return }
                 self.lock.withLock {
                     guard !self.closed, self.pendingProfileTransitions == 0,
@@ -2059,18 +2075,17 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                     "type": .string("install_addon"), "profileId": .string(owner), "addon": descriptor.addon,
                 ]))], descriptor: descriptor)
             case "UninstallAddon", "UninstallAddonLocal":
-                guard let descriptor = addonDescriptor(args), let identity = addonMemberKey(descriptor.url),
-                      current.contains(where: { addonMemberKey($0) == identity }) else {
+                guard let descriptor = addonDescriptor(args), editable(descriptor.url) else {
                     return fail("unknown_addon_identity")
                 }
                 return enqueueMutation(type: "remove_addon", raw: try raw(.object([
                     "type": .string("remove_addon"), "profileId": .string(owner), "transportUrl": .string(descriptor.url),
-                ])))
+                ])), admission: admission)
             case "ReplaceAddon", "ReplaceAddonLocal":
                 // Validate both immutable identities before queuing any removal.  `dispatch` runs
                 // the whole list against one throwaway runtime, so an install/reorder failure leaves
                 // the old membership, order and visible registry untouched.
-                guard let old = addonDescriptor(args?["old"]), let new = addonDescriptor(args?["new"]),
+                guard let old = addonDescriptor(args?["old"]), editable(old.url), let new = addonDescriptor(args?["new"]),
                       let oldIdentity = addonMemberKey(old.url), let newIdentity = addonMemberKey(new.url),
                       let oldIndex = current.firstIndex(where: { addonMemberKey($0) == oldIdentity }),
                       (oldIdentity == newIdentity || !current.contains(where: { addonMemberKey($0) == newIdentity })) else {

@@ -183,18 +183,30 @@ private struct AddonPanelScrollContainer<Content: View>: View {
             && ProfileAddonPreferencesPolicy.unique(ordered.map(\.transportUrl)).count == ordered.count
     }
 
-    func move(at index: Int, by delta: Int, core: CoreBridge, profiles: ProfileStore,
-              revision: Int, signedIn: Bool) {
-        guard signedIn, canMove, rows.indices.contains(index), delta == -1 || delta == 1,
+    private func isCurrent(at index: Int, core: CoreBridge, profiles: ProfileStore,
+                           revision: Int, signedIn: Bool) -> Bool {
+        guard signedIn, rows.indices.contains(index),
               self.revision == revision, let profileID, profiles.activeID == profileID,
               profiles.activeSharesMainAddons == sharesMain, !profiles.needsPicker, profiles.active?.isKids == false,
-              let viewer, core.nativeNavigationTargetIsCurrent(viewer), core.nativePlaybackTargetIsCurrent(target)
-        else { return }
-        let urls = rows.map(\.addon.transportUrl)
+              let viewer, core.nativeNavigationTargetIsCurrent(viewer), core.nativePlaybackTargetIsCurrent(target),
+              let registryGeneration, let profile = profiles.active,
+              core.nativeAddonOrderGeneration(for: profile) == registryGeneration else { return false }
         let live = VortXSyncManager.orderedByApplied(core.addonsForManagement, url: { $0.transportUrl })
-        guard live.map(\.transportUrl) == urls, let registryGeneration, let profile = profiles.active,
-              core.nativeAddonOrderGeneration(for: profile) == registryGeneration,
-              let moved = AddonReorderMove.move(urls, key: urls[index], by: delta) else { return }
+        return live.map(\.transportUrl) == rows.map(\.addon.transportUrl)
+    }
+
+    func remove(at index: Int, core: CoreBridge, profiles: ProfileStore, revision: Int, signedIn: Bool) {
+        guard !sharesMain, isCurrent(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn),
+              !rows[index].addon.isProtected else { return }
+        core.uninstallAddon(rows[index].addon)
+    }
+
+    func move(at index: Int, by delta: Int, core: CoreBridge, profiles: ProfileStore,
+              revision: Int, signedIn: Bool) {
+        guard canMove, delta == -1 || delta == 1, let profileID, let registryGeneration,
+              isCurrent(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn) else { return }
+        let urls = rows.map(\.addon.transportUrl)
+        guard let moved = AddonReorderMove.move(urls, key: urls[index], by: delta) else { return }
         profiles.setAddonOrder(moved.order, for: profileID, expectedGeneration: registryGeneration)
     }
 }
@@ -617,7 +629,7 @@ struct AddonsView: View {
         #if os(tvOS)
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
-                addonActionChips(row.addon, isOff: isOff)
+                addonActionChips(row, cards: cards, isOff: isOff)
                 if cards.canMove {
                     Menu { moveActions(cards, index: row.index) } label: {
                         Label("Move", systemImage: "arrow.up.arrow.down")
@@ -628,11 +640,12 @@ struct AddonsView: View {
             }
         }
         #else
-        FlowLayout(spacing: Theme.Space.sm) { addonActionChips(row.addon, isOff: isOff) }
+        FlowLayout(spacing: Theme.Space.sm) { addonActionChips(row, cards: cards, isOff: isOff) }
         #endif
     }
 
-    @ViewBuilder private func addonActionChips(_ addon: CoreDescriptor, isOff: Bool) -> some View {
+    @ViewBuilder private func addonActionChips(_ row: AddonCardOrder.Row, cards: AddonCardOrder, isOff: Bool) -> some View {
+        let addon = row.addon
         // Configurable add-ons (Torrentio, debrid configs, …) expose a web settings page. Available
         // regardless of protected state; protected defaults are not configurable anyway.
         if addon.isConfigurable && !profiles.activeSharesMainAddons {
@@ -650,7 +663,10 @@ struct AddonsView: View {
             }
             visibilityToggle(addon, isOff: isOff)
             if !profiles.activeSharesMainAddons {
-                Button { core.uninstallAddon(addon) } label: { Label("Remove", systemImage: "trash") }
+                Button {
+                    cards.remove(at: row.index, core: core, profiles: profiles, revision: orderObserver.revision,
+                                 signedIn: account.isSignedIn || vortxSync.isSignedIn)
+                } label: { Label("Remove", systemImage: "trash") }
                     .buttonStyle(ChipButtonStyle(selected: true, accent: Theme.Palette.danger, accentText: Theme.Palette.danger))
                     .fixedSize()
             }

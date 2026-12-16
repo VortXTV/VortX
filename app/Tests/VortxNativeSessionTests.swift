@@ -2052,6 +2052,9 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
                 expectedAccountGeneration: facade.accountGeneration, edition: edition)
             check(offset == nil)
         }
+        check(facade.reorderAddonURLs([], profileID: "owner"))
+        await facade.settled()
+        check(mutations.value == 1) // The owner can change the installation order.
         transitionStore.blockNextWrite()
         check(facade.dispatch(data: Data(#"{"action":"Vortx","args":{"type":"switch_profile","id":"kid"}}"#.utf8), field: nil))
         await withCheckedContinuation { done in DispatchQueue.global().async { precondition(transitionStore.entered.wait(timeout: .now() + 5) == .success); done.resume() } }
@@ -2065,11 +2068,11 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(facade.registryBinding?.profileID == "kid")
         check(facade.lastFailure == nil)
         check(!facade.dispatchForProfile(.object(["type": .string("mark_watched"), "metaId": .string("late")]), profileID: "owner", expectedAccountGeneration: facade.accountGeneration))
-        check(mutations.value == 1) // switch acknowledged; queued get_state does not schedule a push
+        check(mutations.value == 2) // switch acknowledged; queued get_state does not schedule a push
         check(!facade.reorderAddonURLs([], profileID: "owner"))
-        check(facade.reorderAddonURLs([], profileID: "kid"))
+        check(!facade.reorderAddonURLs([], profileID: "kid"))
         await facade.settled()
-        check(mutations.value == 2) // the single admitted local reorder acknowledges once
+        check(mutations.value == 2) // Shared viewers can edit their preferences, never the owner bucket.
         let remote: VortxJSON = .object(["schemaVersion": .integer(1), "scope": .string(scope.account), "ownerProfileId": .string(scope.ownerProfileID), "fixturePeer": .string("retained")])
         let exported = try await facade.mergeSyncDocument(remote)
         check(exported == remote && exported["activeProfileId"] == nil && exported["libraries"] == nil)

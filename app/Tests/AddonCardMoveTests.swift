@@ -5,6 +5,7 @@ struct CoreDescriptor {
     let transportUrl: String
     let name = "Same title"
     var disabled = false
+    var isProtected = false
 }
 
 enum VortXSyncManager {
@@ -44,16 +45,35 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     var pendingProfileTransitions = 0
     var writes: [([String], UUID)] = []
     var beforeFIFO: (() -> Void)?
+    var accountEpoch = UUID()
+    private var addonOperation = UUID()
+    private var addonConfirmation: AddonConfirmation?
+    var removals: [String] = []
+    func remove(_ url: String) -> Bool {
+        dispatchAddonMutation(subaction: "UninstallAddonLocal", args: Self.descriptor(url))
+    }
+    static func descriptor(_ url: String) -> VortxJSON {
+        .object(["transportUrl": .string(url), "manifest": .object([
+            "id": .string("same"), "name": .string("Same title"), "version": .string("1"),
+            "future": .object(["enabled": .bool(true)])])])
+    }
     func profileSnapshot() -> (state: VortxJSON, generation: UUID)? {
         values["native_state"].map { ($0, registryGeneration) }
     }
     func string(_ value: VortxJSON?) -> String? { if case .string(let text) = value { return text }; return nil }
     func fail(_ code: String) -> Bool { false }
-    func enqueueMutation(type: String, raw: String, admission: (@Sendable () throws -> Bool)? = nil) -> Bool {
+    func enqueueMutation(type: String, raw: String, actions: [String]? = nil,
+                         admission: (@Sendable () throws -> Bool)? = nil,
+                         completion: (@Sendable (Result<VortxJSON, Error>) -> Void)? = nil) -> Bool {
         beforeFIFO?()
         beforeFIFO = nil
         if let admission, (try? admission()) != true { return false }
         let action = try! JSONDecoder().decode(VortxJSON.self, from: Data(raw.utf8))
+        if type == "remove_addon" {
+            precondition(action["type"] == .string("remove_addon"))
+            removals.append(string(action["transportUrl"])!)
+            return true
+        }
         precondition(action["type"] == .string("reorder_addons"))
         writes.append((try! action["transportUrls"]!.decode([String].self), UUID(uuidString: string(action["profileId"])!)!))
         return true
@@ -76,7 +96,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
         values["native_state"] = .object(state)
         addonInventories[addons == "share_primary" ? session.scope.ownerProfileID : id] =
-            rows.map { .object(["transportUrl": .string($0.transportUrl)]) }
+            rows.map { Self.descriptor($0.transportUrl) }
         registryGeneration = UUID()
     }
 }
@@ -95,6 +115,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     var available = true
     var restoring = false
     var addonsForManagement: [CoreDescriptor] = []
+    func uninstallAddon(_ addon: CoreDescriptor) { _ = nativeFacade!.remove(addon.transportUrl) }
     func captureNativePlaybackTarget() -> PlaybackMutationTarget { session }
     func nativePlaybackTargetIsCurrent(_ target: PlaybackMutationTarget) -> Bool { available && !restoring && session == target }
     func captureNativeNavigationTarget() -> NativeNavigationTarget? {
@@ -169,6 +190,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         profiles.active = secondary
         facade.acknowledge(secondary, account: "shared", addons: "share_primary", rows: installed)
         let shared = capture()
+        precondition(!facade.remove(a), "Shared viewers cannot remove Main's installations")
+        precondition(!facade.reorderAddonURLs([b, a, c], profileID: secondary.id.uuidString),
+                     "A shared ordering belongs to the viewer, never the installation bucket")
+
         profiles.needsPicker = true
         precondition(!capture().canMove)
         press(shared, 1, 1)
@@ -255,19 +280,56 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         press(capture(), 1, 1)
         precondition(core.writes.count == 3 && core.writes.last?.1 == main.id)
 
+        func remove(_ cards: AddonCardOrder, _ index: Int, signedIn: Bool = true) {
+            cards.remove(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn)
+        }
+        remove(shared, 0)
+        remove(capture(), 0, signedIn: false)
+        let replaced = capture()
+        facade.acknowledge(main, account: "local_only", addons: "own", rows: installed)
+        remove(replaced, 1)
+        let unchangedOwner = capture()
+        core.generation = UUID()
+        remove(unchangedOwner, 1)
+        let reordered = capture()
+        revision += 1
+        remove(reordered, 2)
+        precondition(facade.removals.isEmpty, "Only the presenting viewer can remove a card")
+
+        facade.beforeFIFO = { facade.registryGeneration = UUID() }
+        precondition(!facade.remove(a), "Removal cannot follow a replacement at the same URL")
+        facade.beforeFIFO = { facade.accountEpoch = UUID() }
+        precondition(!facade.remove(a), "Removal cannot switch accounts")
+        facade.beforeFIFO = {
+            facade.acknowledge(secondary, account: "shared", addons: "share_primary", rows: installed)
+        }
+        precondition(!facade.remove(a), "A pending click cannot remove a later profile's installation")
+        facade.acknowledge(main, account: "local_only", addons: "own", rows: installed)
+        precondition(facade.removals.isEmpty && facade.remove(b) && facade.removals == [b],
+                     "Transport path case chooses the correct installation even with identical titles")
+
         for invalid in [a, "https://FIXTURE.invalid/Config,A/manifest.json", "  "] {
             core.addonsForManagement = installed + [CoreDescriptor(transportUrl: invalid)]
             facade.acknowledge(main, account: "local_only", addons: "own", rows: core.addonsForManagement)
             let duplicate = capture()
             precondition(!duplicate.canMove && Set(duplicate.rows.map(\.id)).count == 4)
             press(duplicate, 2, 1)
+            remove(duplicate, 0)
+            precondition(facade.removals == [b], "Ambiguous installation keys must not remove either entry")
         }
         core.addonsForManagement = [installed[0]]
         precondition(!capture().canMove && core.writes.count == 3 && profiles.updates.count == 1)
+        facade.acknowledge(main, account: "local_only", addons: "own", rows: core.addonsForManagement)
+        core.addonsForManagement[0].isProtected = true
+        remove(capture(), 0)
+        precondition(facade.removals == [b])
+        core.addonsForManagement[0].isProtected = false
+        remove(capture(), 0)
+        precondition(facade.removals == [b, a], "A sole installation is removable without being movable")
         let source = try String(contentsOfFile: "app/SourcesShared/AddonsView.swift", encoding: .utf8)
         for token in ["ForEach(cards.rows)", ".contextMenu", ".accessibilityActions", "Label(\"Move Up\"",
                       "Label(\"Move Down\"", "cards.move(at:", "AddonReorderMove.upEnabled(",
-                      "AddonReorderMove.downEnabled(", ".onMove(perform: move)", "focused = result.focus"] {
+                      "AddonReorderMove.downEnabled(", ".onMove(perform: move)", "focused = result.focus", "cards.remove(at:"] {
             precondition(source.contains(token), "Missing card or existing editor wiring: \(token)")
         }
         print("Installed add-on card order, duplicate handling, live owner, remote reorder and existing controls passed")
