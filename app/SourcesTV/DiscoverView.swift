@@ -18,7 +18,9 @@ struct DiscoverView: View {
     @State private var showFilters = false
     @State private var filteredFill = CoreDiscover.FilteredFill()
     @State private var detail: CoreDiscover.ReturnTarget?
-    @State private var pendingReturn: CoreDiscover.ReturnTarget?
+    @State private var posterReturn = TVPosterReturn<CoreDiscover.ReturnTarget>()
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.engineObservationActive) private var engineActive
     @FocusState private var focusedTitle: [String]?
     /// Cinematic landscape cards (TMDB key required) are wider, so fewer per row; portrait keeps 6-up.
     private var columns: [GridItem] {
@@ -57,16 +59,18 @@ struct DiscoverView: View {
                         .padding(.bottom, Theme.Space.xl)
                     }
                     .task(id: detail) {
-                        guard detail == nil, let target = pendingReturn else { return }
-                        pendingReturn = nil
-                        guard let title = visibleReturn(target) else { return }
-                        proxy.scrollTo(title.catalogIdentity, anchor: .center)
-                        let originalFocus = focusedTitle
-                        await Task.yield()
-                        guard !Task.isCancelled, detail == nil, visibleReturn(target) != nil,
-                              focusedTitle == nil || focusedTitle == originalFocus else { return }
-                        focusedTitle = title.catalogIdentity
+                        guard detail == nil, !showFilters, engineActive, scenePhase == .active,
+                              let key = posterReturn.begin(canRestore) else { return }
+                        proxy.scrollTo(key, anchor: .center)
                     }
+                    .onPosterRemoteMove { if detail == nil && posterReturn.hasSelection { posterReturn.cancel() } }
+                    .onChange(of: focusedTitle) { previous, current in
+                        if posterReturn.hasSelection { posterReturn.focusMoved(from: previous, to: current) }
+                    }
+                    .onChange(of: engineActive && scenePhase == .active) { _, active in
+                        if !active && detail == nil { posterReturn.cancel() }
+                    }
+                    .onDisappear { if detail == nil { posterReturn.cancel() } }
                 }
                 .heroBottomStrip()
                 // Re-selecting the active Discover tab scrolls back to the top.
@@ -81,13 +85,14 @@ struct DiscoverView: View {
         .onChange(of: core.discover?.items.first?.id) { seed() }
         .onChange(of: showCollectionsHub) { _, show in if show { collectionsHub.load() } }   // no clear() on toggle-off: render is gated on showCollectionsHub, and clear() blanked the shared hub for Home too
         .onChange(of: core.discover?.pageGeneration) { _, generation in
+            if posterReturn.hasSelection { posterReturn.validate(canRestore) }
             guard generation != nil else { return }
             if core.discover?.catalog.count == 1 { filteredFill = .init() }
             seed()
             autoFillFilteredGrid()
         }
         .onChange(of: catalogPrefs.discoverFilters) {
-            pendingReturn = nil
+            posterReturn.cancel()
             filteredFill = .init()
             focusModel.resetFocus()
             seed()
@@ -109,6 +114,11 @@ struct DiscoverView: View {
         guard filters.isActive, let discover = core.discover, core.discoverHasNextPage else { return }
         let shownCount = discover.items.filter { filters.matches($0, currentYear: Self.currentYear) }.count
         if filteredFill.claim(visibleCount: shownCount) { core.loadDiscoverNextPage(for: discover) }
+    }
+
+    private func canRestore(_ target: CoreDiscover.ReturnTarget) -> Bool {
+        guard let item = visibleReturn(target), let discover = core.discover else { return false }
+        return discover.items.lazy.filter { $0.catalogIdentity == item.catalogIdentity }.prefix(2).count == 1
     }
 
     private func visibleReturn(_ target: CoreDiscover.ReturnTarget) -> CoreMeta? {
@@ -135,6 +145,7 @@ struct DiscoverView: View {
                 ForEach(shown) { type in
                     Button {
                         if !type.selected { focusModel.resetFocus() }
+                        posterReturn.cancel()
                         core.selectDiscover(type.request)
                     } label: { Text(type.type.capitalized) }
                         .buttonStyle(ChipButtonStyle(selected: type.selected))
@@ -150,6 +161,7 @@ struct DiscoverView: View {
                 ForEach(catalogs) { catalog in
                     Button {
                         if !catalog.selected { focusModel.resetFocus() }
+                        posterReturn.cancel()
                         core.selectDiscover(catalog.request)
                     } label: { Text(catalog.catalog).lineLimit(1) }
                         .buttonStyle(ChipButtonStyle(selected: catalog.selected))
@@ -168,6 +180,7 @@ struct DiscoverView: View {
                     ForEach(genre.options) { option in
                         Button {
                             if !option.selected { focusModel.resetFocus() }
+                            posterReturn.cancel()
                             core.selectDiscover(option.request)
                         } label: { Text(AddonTerms.localize(option.label)).lineLimit(1) }
                             .buttonStyle(ChipButtonStyle(selected: option.selected))
@@ -186,7 +199,7 @@ struct DiscoverView: View {
             Text("Discover").screenTitleStyle()
             Spacer(minLength: Theme.Space.md)
             if hasCatalog {
-                Button { showFilters = true } label: {
+                Button { posterReturn.cancel(); showFilters = true } label: {
                     Label(filters.isActive ? "Filters (\(filters.activeCount))" : "Filters",
                           systemImage: "line.3.horizontal.decrease.circle")
                 }
@@ -211,6 +224,7 @@ struct DiscoverView: View {
                 Text("Couldn’t load this catalog. Try again.")
                     .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                 Button {
+                    posterReturn.cancel()
                     core.retryDiscover(discover)
                 } label: { Text("Retry") }
                 .buttonStyle(ChipButtonStyle(selected: false))
@@ -232,6 +246,7 @@ struct DiscoverView: View {
         }
         if filters.isActive, core.discoverHasNextPage {
             Button("Load more") {
+                posterReturn.cancel()
                 filteredFill = .init()
                 core.loadDiscoverNextPage(for: discover)
             }
@@ -266,12 +281,18 @@ struct DiscoverView: View {
                            width: kPosterWidth, landscapeWidth: kLandscapeCardWidth, menu: .catalog,
                            onFocus: { focusModel.focus(item.focusedHero) },
                            onDetails: {
-                               guard let target = discover.returnTarget(for: item), visibleReturn(target) != nil else { return }
-                               pendingReturn = target
+                               guard detail == nil, let target = discover.returnTarget(for: item),
+                                     visibleReturn(target) != nil else { return }
+                               posterReturn.select(target, key: item.catalogIdentity)
                                detail = target
                            })
                     .id(item.catalogIdentity)
                     .focused($focusedTitle, equals: item.catalogIdentity)
+                    .whenPosterVisible(posterReturn.ticket(for: item.catalogIdentity)) { ticket in
+                        guard detail == nil, !showFilters, engineActive, scenePhase == .active,
+                              posterReturn.finish(ticket, key: item.catalogIdentity, canRestore) else { return }
+                        focusedTitle = item.catalogIdentity
+                    }
                     // Infinite scroll: load the next catalog page when focus reaches the last VISIBLE card
                     // (same shared engine path the touch grid uses). With a filter on, the last visible card
                     // is the last MATCH; the auto-fill onChange handlers keep paging past a filtered-out tail.
