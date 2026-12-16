@@ -347,7 +347,13 @@ struct SettingsBackupSecretsTests {
         print("\n=== T2: decodeDomain() must not APPLY a secret (restore + pull-apply read side) ===")
         // Encode a POISONED blob directly, bypassing the write-side filter. This is an account doc or backup
         // file written by a PRE-FIX build, which is the case that exists in the wild right now.
+        let changedTracker = ExternalSyncToggle.traktScrobble
+        let unchangedTracker = ExternalSyncToggle.simklScrobble
+        UserDefaults.standard.set(true, forKey: changedTracker)
+        UserDefaults.standard.set(true, forKey: unchangedTracker)
         var poisonedDomain: [String: Any] = [
+                changedTracker: false,
+                unchangedTracker: true,
                 leakedKey: sessionBlob,
                 invalidationKey: true,
                 "vortx.owner.resumeCache.readdReceipt.v2.11111111-1111-1111-1111-111111111111": ["tt-a": 456],
@@ -493,6 +499,8 @@ struct SettingsBackupSecretsTests {
                 && SettingsBackup.isSyncable("stremiox.update.dismissedVersion")
                 && SettingsBackup.isSyncable("vortx.collections.userPolicy")
                 && SettingsBackup.isSyncable("vortx.addons.userPolicy"))
+        let changedPermission = TrackerPermission(changedTracker)
+        let retainedPermission = TrackerPermission(unchangedTracker)
         let restoredCount: Int?
         do {
             restoredCount = try SettingsBackup.restore(from: poisoned)
@@ -514,6 +522,11 @@ struct SettingsBackupSecretsTests {
         check("T8.5 actual restore preserves provider settings and cannot opt in another viewer",
               localProviders.allSatisfy { SettingsDirtyKeys.valuesEqual(UserDefaults.standard.object(forKey: $0.key), $0.value) }
                 && UserDefaults.standard.object(forKey: "jsProviders.enabled.other") == nil)
+
+        check("T8.6 restoring a changed toggle revokes only that tracker’s in-flight requests",
+              !ExternalSyncToggle.isOn(changedTracker)
+                && changedPermission != TrackerPermission(changedTracker)
+                && retainedPermission == TrackerPermission(unchangedTracker))
 
         print("\n=== T9: native legacy conversion cursors are per-device bookkeeping ===")
         testNativeLegacyConversionCursor(bundleID: bundleID)
