@@ -67,6 +67,33 @@ function fixture(meta = movie, streams = async () => []) {
 }
 function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
 
+test("only a direct, currently owned file can use a receiver, even before encryption events", async () => {
+  const url = "https://media.invalid/film.mp4";
+  const row = {url, name:"Film 1080p", behaviorHints:{filename:"film.mp4", notWebReady:false}};
+  const f = fixture(movie, async () => [{transportUrl:"a",addonName:"A",streams:[row]}]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("play-best");
+  const eligible = f.played[0].options.receiverEligible;
+  assert.equal(eligible(url), true);
+  assert.equal(eligible(url+"?other"), false);
+  for (const [key, value] of Object.entries({drm:{},proxyHeaders:{},headers:{},licenseUrl:"private",infoHash:"a".repeat(40)})) {
+    row[key] = value;
+    assert.equal(eligible(url), false, key);
+    delete row[key];
+  }
+  for (const key of ["drm", "proxyHeaders", "requestHeaders"]) {
+    row.behaviorHints[key] = {};
+    assert.equal(eligible(url), false, key);
+    delete row.behaviorHints[key];
+  }
+  assert.equal(eligible(url), true);
+  await openDetail(host, [], "movie", "tt2"); await flush();
+  assert.equal(eligible(url), false);
+  assert.equal(f.played.length, 1);
+  closeDetail();
+});
+
 test("the controller can return to this listing without starting a fallback or closing a newer title", async () => {
   const f = fixture(movie, async () => [group("a"), group("b")]);
   const host = new Element();

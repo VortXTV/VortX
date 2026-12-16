@@ -1930,9 +1930,15 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,
     receiverEligible: owner && meta && !kids ? url => {
       const row = byUrl.get(url);
-      if (!row || row.url !== url || row.infoHash || row.externalUrl || row.ytId || row.behaviorHints?.notWebReady ||
-          (row.behaviorHints && "proxyHeaders" in row.behaviorHints) || !current() || owner.meta !== meta ||
-          owner.groups !== groupsAtPlay || owner.streamsLoading || !owner.sourcesCurrent?.() || !owner.listingCurrent?.()) return false;
+      // Unknown transport fields may carry credentials, a license, or a proxy requirement
+      // before the browser reports an encrypted track. Leave those files with the local player.
+      if (!row || row.url !== url || !current() || owner.meta !== meta || owner.groups !== groupsAtPlay ||
+          owner.streamsLoading || !owner.sourcesCurrent?.() || !owner.listingCurrent?.() ||
+          Object.keys(row).some(key => !["url", "name", "title", "description", "behaviorHints"].includes(key))) return false;
+      const hints = row.behaviorHints;
+      if (hints !== undefined && (!hints || typeof hints !== "object" || Array.isArray(hints) ||
+          (hints.notWebReady !== undefined && hints.notWebReady !== false) ||
+          Object.keys(hints).some(key => !["filename", "bingeGroup", "notWebReady", "videoHash", "videoSize"].includes(key)))) return false;
       return owner.groups.some(group => group.streams.includes(row));
     } : undefined,
     // A media address alone can belong to different rows. Keep the installation and file
