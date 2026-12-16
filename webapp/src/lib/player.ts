@@ -413,8 +413,13 @@ async function mountAndLoad(
   let subtitleReason = "Subtitles off";
   let unlistedSubtitles = 0;
   let explainedTrack: TextTrack | null = null;
-  // What the play session showed on the source before this one (a fallback): that file is shown again here
-  // instead of the language policy's pick, and the session's timing is applied to it.
+  let policyTrack: TextTrack | null = null;
+  const installedChoiceCurrent = opts.live ? undefined : opts.subtitleChoiceCurrent;
+  // Re-evaluate an automatic file against this source and the current preferences.
+  // Keep the timing machine and any explicit selection, including Off.
+  if (installedChoiceCurrent && subtitleTiming?.choice?.kind === "app" && !subtitleTiming.choice.manual) {
+    subtitleTiming = { ...subtitleTiming, choice: null };
+  }
   const restoreChoice = subtitleTiming?.choice ?? null;
   const seriesCurrent = opts.seriesSubtitleCurrent;
   const series = opts.live || !seriesCurrent ? undefined :
@@ -730,12 +735,17 @@ async function mountAndLoad(
       seriesPick = null;
     }
     const strictVariants = new Set<TextTrack>();
-    if (opts.subtitleChoiceCurrent && !opts.live && !restoreChoice && settings.subtitlesMode !== "off") {
-      if (!opts.subtitleChoiceCurrent()) return;
+    if (installedChoiceCurrent && settings.subtitlesMode !== "off") {
+      if (!installedChoiceCurrent()) return;
       const attached = new Map(sourceAppSubtitles.map(sub => [sub.track, sub]));
-      const authored = candidates.find(track => !attached.has(track) && track.mode === "showing");
+      const authored = candidates.find(track => track !== policyTrack && !attached.has(track) &&
+        track.mode === "showing" && (settings.subtitlesMode !== "forced" || forcedCaption(track)));
       if (authored) {
-        for (const track of candidates) if (attached.has(track)) track.mode = "disabled";
+        for (const track of candidates) {
+          if (track === policyTrack || attached.has(track) ||
+              (settings.subtitlesMode === "forced" && !forcedCaption(track))) track.mode = "disabled";
+        }
+        policyTrack = null;
         explainedTrack = authored;
         subtitleReason = "Browser choice";
         return;
@@ -763,18 +773,21 @@ async function mountAndLoad(
     if (settings.subtitlesMode === "always" && !languagePick(candidates, settings.subtitleLang, settings.subtitleFallbackLang, strictVariants)) {
       // The old first-file fallback applies only to add-ons. Leave a browser default in place,
       // including a forced caption, and never infer a default from the first embedded track.
-      const embedded = candidates.find(track => track.mode === "showing" && !sourceAppSubtitles.some(sub => sub.track === track));
+      const embedded = candidates.find(track => track !== policyTrack && track.mode === "showing" &&
+        !sourceAppSubtitles.some(sub => sub.track === track));
       if (embedded) {
         explainedTrack = embedded;
         subtitleReason = "Browser choice";
         showOnly(embedded);
         return;
       }
+      if (policyTrack && candidates.includes(policyTrack)) policyTrack.mode = "disabled";
       candidates = candidates.filter(track => sourceAppSubtitles.some(sub => sub.track === track));
     }
     subtitleReason = applySubtitlePreference(candidates, settings.subtitlesMode, settings.subtitleLang,
       settled || settings.subtitlesMode === "forced", settings.subtitleFallbackLang, strictVariants);
     explainedTrack = candidates.find(track => track.mode === "showing") ?? null;
+    policyTrack = installedChoiceCurrent ? explainedTrack : null;
   };
   const refreshEmbedded = () => {
     if (!ownsPlay()) return;
@@ -789,7 +802,7 @@ async function mountAndLoad(
         if (!ownsPlay()) return;
         listing = subs;
         await addSubtitleTracks(vid, listedSubtitles(subs), ownsPlay, () => true, refreshSubtitles, onAttached, subs, applyPolicy,
-          opts.subtitleEpisode ?? (opts.item?.type === "series" ? {} : undefined), !!opts.subtitleChoiceCurrent && !opts.live);
+          opts.subtitleEpisode ?? (opts.item?.type === "series" ? {} : undefined), !!installedChoiceCurrent);
       })
       .catch(() => undefined)
       .then(() => {

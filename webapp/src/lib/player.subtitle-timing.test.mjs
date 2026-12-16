@@ -1354,3 +1354,88 @@ test("a disallowed script cannot reappear as the automatic first subtitle", asyn
   assert.equal(backup.video.textTracks[0].mode, "showing");
   assert.match(backup.ctx.subtitleMenu().reason, /backup/i);
 });
+
+for (const mode of ["always", "forced"]) {
+  test(`a provisional embedded track yields to the preferred installed caption in ${mode} mode`, async t => {
+    const { updateSettings } = await import("./settings.ts");
+    t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "", subtitlesMode: "always" }); });
+    updateSettings({ subtitleLang: "en", subtitleFallbackLang: "fr", subtitlesMode: mode });
+    const file = { id: "1", lang: "en", url: "https://subs.test/preferred.srt", forcedLines: mode === "forced" };
+    serve(file.url, FILE_CUES);
+    const pending = deferred();
+    await player.play("https://media.test/late.mp4", "Late", { subtitleChoiceCurrent: () => true, subtitles: pending.promise });
+    const { video } = state.controls.at(-1);
+    const embedded = new FakeTextTrack("subtitles", "fr");
+    if (mode === "forced") embedded.mode = "showing";
+    video.builtins.push(embedded);
+    video.dispatchEvent(new Event("loadedmetadata"));
+    if (mode === "always") assert.equal(embedded.mode, "showing", "the policy chooses the backup until English arrives");
+    pending.resolve([file]);
+    await waitFor(() => video.children.length === 1, "the preferred caption arrives");
+    assert.equal(embedded.mode, "disabled");
+    assert.equal(video.children[0].track.mode, "showing");
+  });
+}
+
+for (const changed of ["owner", "missing", "script", "mode", "preferred", "manual", "off"]) {
+  test(`an installed caption rechecks automatic choices on source fallback after a change in ${changed}`, async t => {
+    const { updateSettings } = await import("./settings.ts");
+    t.after(() => {
+      player.close();
+      updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "", subtitlesMode: "always", subOnlyPreferred: false });
+    });
+    updateSettings({ subtitleLang: "zh-Hant", subtitleFallbackLang: "", subtitlesMode: "always", subOnlyPreferred: false });
+    const files = ["zh-Hant", "zh-Hans", "zh-Hant"].map((lang, n) =>
+      ({ id: String(n), lang, forcedLines: n === 2, url: "https://subs.test/recheck/" + n + ".srt" }));
+    if (changed === "preferred") files.push({ id: "3", lang: "en", url: "https://subs.test/recheck/en.srt" });
+    const requests = [];
+    for (const file of files) routes.set(file.url, () => {
+      requests.push(file.lang);
+      return new Response(srt(FILE_CUES));
+    });
+    let current = true;
+    const fallbacks = ["https://media.test/start.mp4", "https://media.test/fallback.mp4"];
+    await player.play(fallbacks[0], "Retry", { fallbacks, subtitleChoiceCurrent: () => current, subtitles: Promise.resolve(files) });
+    const first = state.controls.at(-1);
+    await waitFor(() => first.video.children.length === files.length, "source A has all files");
+    assert.equal(first.video.textTracks[0].mode, "showing");
+    if (changed === "owner") current = false;
+    if (changed === "missing") routes.set(files[0].url, () => new Response("", { status: 503 }));
+    if (changed === "script") files[0].lang = "zh-Hans";
+    if (changed === "mode") updateSettings({ subtitlesMode: "off" });
+    if (changed === "preferred") updateSettings({ subtitleLang: "en", subOnlyPreferred: true });
+    if (changed === "manual") first.ctx.onSelectSubtitle(first.video.textTracks[1]);
+    if (changed === "off") first.ctx.onSelectSubtitle(null);
+    requests.length = 0;
+    first.ctx.onTryNextSource();
+    const second = state.controls.at(-1);
+    const expected = changed === "missing" ? 2 : changed === "preferred" ? 1 : files.length;
+    await waitFor(() => second.video.children.length >= expected, "source B has its available files");
+    if (changed === "preferred") assert.deepEqual(requests, ["en"], "download only the current preferred language");
+    assert.equal(second.video.children.length, expected, "an old automatic choice cannot widen the current filter");
+    assert.deepEqual(second.video.textTracks.filter(track => track.mode === "showing").map(track => track.language),
+      changed === "manual" ? ["zh-Hans"] : changed === "preferred" ? ["en"] : []);
+  });
+}
+
+test("only a browser-owned default can outlive a withdrawn automatic backup", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "" }); });
+  updateSettings({ subtitleLang: "en", subtitleFallbackLang: "fr", subtitlesMode: "always" });
+  await player.play("https://media.test/changed.mp4", "Changed", { subtitleChoiceCurrent: () => true });
+  const { video } = state.controls.at(-1);
+  const backup = new FakeTextTrack("subtitles", "fr");
+  video.builtins.push(backup);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(backup.mode, "showing");
+  updateSettings({ subtitleFallbackLang: "" });
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(backup.mode, "disabled");
+  updateSettings({ subtitleFallbackLang: "fr" });
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(backup.mode, "showing");
+  const external = Object.assign(new FakeTextTrack("forced", "es"), { mode: "showing" });
+  video.builtins.push(external);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(video.textTracks.map(track => track.mode), ["disabled", "showing"]);
+});
