@@ -17,7 +17,8 @@ struct SourcePatternTerms: Equatable, Sendable {
         var terms = [String]()
         let spaces = CharacterSet(charactersIn: " ")
         for line in input.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
-            let term = line.trimmingCharacters(in: spaces).lowercased()
+            // The shared record must also compare byte-for-byte on UTF-16 clients.
+            let term = line.trimmingCharacters(in: spaces).lowercased().precomposedStringWithCanonicalMapping
             if term.isEmpty { continue }
             var hasLetterOrDigit = false
             guard term.utf16.count <= 48 else { throw Failure.invalid }
@@ -50,7 +51,7 @@ struct SourcePatternTerms: Equatable, Sendable {
         if terms.contains(term) { return Self(terms: terms.filter { $0 != term }) }
         let candidate = try Self.parse(term)
         guard candidate.terms == [term], terms.count < 32 else { throw Failure.invalid }
-        return Self(terms: terms + [term])
+        return Self(terms: terms + candidate.terms)
     }
 
     func active(except local: Self, enabled: Bool, kids: Bool = false) -> [String] {

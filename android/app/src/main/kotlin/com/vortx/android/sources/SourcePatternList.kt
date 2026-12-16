@@ -1,6 +1,7 @@
 package com.vortx.android.sources
 
 import android.content.SharedPreferences
+import java.text.Normalizer
 import com.vortx.android.sync.NativeSettingsFence
 
 internal const val SHARED_PATTERN_FIELD = "sources.avoid.v1"
@@ -50,11 +51,13 @@ class SourcePatternList private constructor(
         private const val MAX_TERMS = 32
         private const val MAX_TERM_LENGTH = 48
 
-        private fun parse(input: String): List<String>? {
+        private fun parse(input: String, shared: Boolean = false): List<String>? {
             if (input.length !in 1..MAX_INPUT) return null
             val terms = linkedSetOf<String>()
             for (line in input.replace("\r\n", "\n").split('\n')) {
-                val term = line.trim(' ').lowercase()
+                val lower = line.trim(' ').lowercase()
+                // Shared bytes must agree with clients using canonical string equality.
+                val term = if (shared) Normalizer.normalize(lower, Normalizer.Form.NFC) else lower
                 if (term.isEmpty()) continue
                 if (term.length > MAX_TERM_LENGTH || term.none { it.isLetterOrDigit() } ||
                     term.any { !it.isLetterOrDigit() && it !in " ._+-" }) return null
@@ -64,10 +67,13 @@ class SourcePatternList private constructor(
             return terms.toList().takeIf { it.isNotEmpty() }
         }
 
+        internal fun sharedPreview(input: String) =
+            parse(input, shared = true)?.let { SourcePatternList(it, emptySet()) }
+
         internal fun shared(raw: String?): SourcePatternList? {
             if (raw == null) return EMPTY
             if (raw.length > MAX_INPUT + 3 || !raw.startsWith("v1\n")) return null
-            return EMPTY.preview(raw.drop(3))?.takeIf { it.wire == raw }
+            return sharedPreview(raw.drop(3))?.takeIf { it.wire == raw }
         }
 
         internal fun decode(raw: String?): SourcePatternList? {
@@ -156,7 +162,7 @@ internal class SourcePatternStore(
             if (exceptions(viewer) != expected) return false
             val terms = if (term in expected.terms) expected.terms - term else expected.terms + term
             val next = if (terms.isEmpty()) SourcePatternList.EMPTY
-                else SourcePatternList.EMPTY.preview(terms.joinToString("\n"))?.takeIf { it.terms == terms } ?: return false
+                else SourcePatternList.sharedPreview(terms.joinToString("\n"))?.takeIf { it.terms == terms } ?: return false
             put(viewer, viewer.syncKey + ".except", next.wire) && exceptions(viewer) == next
         }
 

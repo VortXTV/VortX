@@ -8,6 +8,10 @@ struct SourcePatternSyncTests {
         precondition(first.wire == "v1\nremux\nh.265\n+dual-audio")
         let decoded = try SourcePatternTerms.decode(first.wire)
         precondition(decoded == first)
+        // Shared wire comparison must be byte-exact across UTF-16 and Swift string equality.
+        let nfc = try SourcePatternTerms.parse("\u{1100}\u{1161}\n\u{AC00}")
+        precondition(nfc.wire!.utf8.elementsEqual("v1\n\u{AC00}".utf8))
+        precondition((try? SourcePatternTerms.decode("v1\n\u{1100}\u{1161}")) == nil)
         let deletion = try SourcePatternTerms.decode(nil)
         precondition(deletion.terms.isEmpty && deletion.wire == nil)
         let hidden = try SourcePatternTerms.parse("remux\nweb-dl")

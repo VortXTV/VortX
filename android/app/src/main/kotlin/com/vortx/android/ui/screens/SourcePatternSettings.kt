@@ -174,7 +174,7 @@ private fun SharedPatternEditor(
                 maxLines = 5,
             )
             GlassButton(onClick = {
-                val parsed = SourcePatternList.EMPTY.preview(draft)
+                val parsed = SourcePatternList.sharedPreview(draft)
                 preview = parsed?.takeIf { it != saved }
                 message = when (parsed) {
                     null -> "Check the format and length of each term."

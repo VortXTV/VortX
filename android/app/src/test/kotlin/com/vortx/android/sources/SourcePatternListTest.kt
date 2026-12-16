@@ -171,6 +171,11 @@ class SourcePatternListTest {
     @Test fun sharedListIsCanonicalAndExceptionsOnlyAffectThatList() {
         val shared = requireNotNull(SourcePatternList.shared("v1\nremux\ncam"))
         assertEquals("v1\nremux\ncam", shared.wire)
+        val mixed = "\u1100\u1161\n\uAC00"
+        assertEquals("v1\n\uAC00", SourcePatternList.sharedPreview(mixed)?.wire)
+        assertNull(SourcePatternList.shared("v1\n$mixed"))
+        assertNull(SourcePatternList.shared("v1\n\u1100\u1161"))
+        assertEquals(mixed, empty.preview(mixed)?.export) // preserve the local import format
         assertEquals(empty, SourcePatternList.shared(null))
         assertNull(SourcePatternList.shared("v1\nremux\nremux"))
         assertNull(SourcePatternList.shared("v1\nremux\n\ncam"))
