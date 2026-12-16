@@ -4791,12 +4791,19 @@ struct TVPlayerView: View {
     @State private var preparedSourceRequest: TVSourcePanelPolicy.Target?
 
     private func retainEpisodeSources(_ groups: [CoreStreamSourceGroup], titleID: String, videoID: String,
-                                      owner: EpisodeSourceOwner, refreshing: Bool = false) {
+                                      resume: WatchedRelease.Panel? = nil, owner: EpisodeSourceOwner, refreshing: Bool = false) {
         guard owner.isCurrent else { return }
         let stillCurrent = isolatedEpisodeSourceOwner?.isCurrent == true
         let media = pendingAdvance?.meta ?? curMeta
-        let sameMount = refreshing && stillCurrent && media?.libraryId == titleID && media?.videoId == videoID
-        let prior = sameMount ? isolatedEpisodeSources[videoID] : nil
+        let sameMount = refreshing && media?.libraryId == titleID && media?.videoId == videoID
+        let prior: WatchedRelease.Panel?
+        if !sameMount {
+            prior = nil
+        } else if let existing = isolatedEpisodeSources[videoID] {
+            prior = stillCurrent ? existing : nil
+        } else {
+            prior = playbackMutationTarget.stillOwnsCurrentContext(core: core) ? resume : nil
+        }
         let ref = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
         let panel = WatchedRelease.episodePanel(
             titleID: titleID, videoID: videoID, groups: groups, previous: prior,
@@ -11567,6 +11574,18 @@ struct TVPlayerView: View {
         let mediaGeneration = sourceSwitchGeneration, episodeGeneration = episodeSwitchGeneration
         let choice = SeriesSourceSticky.snapshot(for: current.libraryId)
         let deadline = ProcessInfo.processInfo.systemUptime + SourceSettlementPolicy.maximumWait
+        let resume: WatchedRelease.Panel?
+        if startedFromResume, downloadedPlayback == nil, pendingAdvance == nil,
+           curMeta?.libraryId == current.libraryId, curMeta?.videoId == current.videoId,
+           curSourceStream == initialSourceStream, isolatedEpisodeSources[current.videoId] == nil,
+           owner.isCurrent, playbackMutationTarget.stillOwnsCurrentContext(core: core) {
+            resume = WatchedRelease.resumeEvidence(
+                titleID: current.libraryId, videoID: current.videoId, scopedGroups: core.streamGroups(forStreamId: current.videoId),
+                stream: curSourceStream, url: curURL, resolvedHash: curDebridRef?.infoHash ?? currentTorrentHash,
+                profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation, installed: owner.installed)
+        } else {
+            resume = nil
+        }
         directResumeSourceTask = Task { @MainActor in
             defer {
                 if directResumeSourceGeneration == generation {
@@ -11584,7 +11603,8 @@ struct TVPlayerView: View {
                 providers: owner.providers(seriesID: current.libraryId, videoID: current.videoId), wantedAddon: choice.addon, deadline: deadline,
                 isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
             if !groups.isEmpty {
-                retainEpisodeSources(groups, titleID: current.libraryId, videoID: current.videoId, owner: owner, refreshing: true)
+                retainEpisodeSources(groups, titleID: current.libraryId, videoID: current.videoId,
+                                     resume: resume, owner: owner, refreshing: true)
             }
         }
     }

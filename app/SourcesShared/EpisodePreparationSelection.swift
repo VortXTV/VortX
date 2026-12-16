@@ -203,6 +203,24 @@ struct WatchedRelease: Sendable {
         let videoID: String
         let groups: [CoreStreamSourceGroup]
         let evidence: [CoreStreamSourceGroup]
+        // A Continue Watching launch can precede the first decoded frame. Only this
+        // exact verified row can supply a missing installation during that window.
+        var resumeInstallation: String? = nil
+    }
+
+    static func resumeEvidence(titleID: String, videoID: String, scopedGroups: [CoreStreamSourceGroup],
+                               stream: CoreStream?, url: URL?, resolvedHash: String?, profile: String?,
+                               installation: String?, installed: [(base: String, name: String)]) -> Panel? {
+        guard !titleID.isEmpty, !videoID.isEmpty, let stream, let profile,
+              let origin = mountedOrigin(stream: stream, url: url, resolvedHash: resolvedHash, groups: scopedGroups,
+                                         profile: profile, selectedInstallation: installation) else { return nil }
+        let matches = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == origin.installation }
+        guard matches.count == 1, let group = scopedGroups.first(where: {
+            PlaybackInstallation.token(for: $0.id, profile: profile) == origin.installation && $0.streams.contains(stream)
+        }) else { return nil }
+        let accepted = CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: [stream])
+        return Panel(titleID: titleID, videoID: videoID, groups: [], evidence: [accepted],
+                     resumeInstallation: origin.installation)
     }
 
     static func episodePanel(titleID: String, videoID: String, groups: [CoreStreamSourceGroup],
@@ -212,8 +230,15 @@ struct WatchedRelease: Sendable {
             return Panel(titleID: titleID, videoID: videoID, groups: groups, evidence: groups)
         }
         let proof = refreshingPanel(groups, previous: previous.evidence, stream: stream, url: url,
-                                    resolvedHash: resolvedHash, profile: profile, installation: installation)
-        return Panel(titleID: titleID, videoID: videoID, groups: groups, evidence: proof)
+                                    resolvedHash: resolvedHash, profile: profile,
+                                    installation: installation ?? previous.resumeInstallation)
+        var panel = Panel(titleID: titleID, videoID: videoID, groups: groups, evidence: proof)
+        if installation == nil, let launch = previous.resumeInstallation,
+           mountedOrigin(stream: stream, url: url, resolvedHash: resolvedHash, groups: proof,
+                         profile: profile, selectedInstallation: nil)?.installation == launch {
+            panel.resumeInstallation = launch
+        }
+        return panel
     }
 
     /// The sources panel can finish with only other add-ons' replies. It must not

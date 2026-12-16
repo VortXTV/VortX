@@ -463,6 +463,13 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
                 && refresh.contains("episodePanel") && refresh.contains("isolatedEpisodeSourceOwner?.isCurrent == true")
                 && refresh.contains("mountedInstallation") && refresh.contains("curSourceStream"),
                 "a partial refresh keeps accepted evidence under the same episode, profile and installation")
+            let hydration = region(host, host == tv ? "private func hydrateEpisodeSourcesForPlayerUI(" : "private func hydrateEpisodeSources(", "\n    }\n")
+            let beforeFetch = hydration.components(separatedBy: "await EpisodeSourceCollection.collect(").first ?? ""
+            check(beforeFetch.contains("WatchedRelease.resumeEvidence") && beforeFetch.contains("owner.isCurrent")
+                && beforeFetch.contains("playbackMutationTarget.stillOwnsCurrentContext") && beforeFetch.contains("startedFromResume")
+                && beforeFetch.contains("core.streamGroups(forStreamId:") && beforeFetch.contains("installed: owner.installed")
+                && hydration.contains("resume: resume") && refresh.contains("sameMount") && refresh.contains("resume"),
+                "resume proof is scoped before fetching, rechecked on the same mount and separate from fresh choices")
             let rollback = region(host, "private func currentEpisodeSourceSnapshot()", "private func restoreEpisodeSourceSnapshot(")
             check(rollback.contains("groups: mountedSourceEvidence") && origin.contains("groups: mountedSourceEvidence"),
                   "rollback before the first frame preserves the mounted installation even when a partial refresh omits it")

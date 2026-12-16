@@ -817,6 +817,52 @@ enum BingeSourceMemoryRaceContractTests {
             WatchedRelease.episodePanel(titleID: title, videoID: video, groups: [partial], previous: prior,
                 stream: watched, url: realURL, resolvedHash: nil, profile: profile, installation: token)
         }
+        func opening(_ rows: [CoreStreamSourceGroup], registry: [(base: String, name: String)]? = nil,
+                     url: URL? = nil) -> WatchedRelease.Panel? {
+            WatchedRelease.resumeEvidence(titleID: "show", videoID: "E2", scopedGroups: rows,
+                stream: watched, url: url ?? realURL, resolvedHash: nil, profile: profile,
+                installation: nil, installed: registry ?? installed)
+        }
+        let resume = opening([fromChosen([watched, smaller]), partial])
+        let firstRefresh = WatchedRelease.episodePanel(titleID: "show", videoID: "E2",
+            groups: [partial], previous: resume, stream: watched, url: realURL,
+            resolvedHash: nil, profile: profile, installation: nil)
+        expect(resume?.groups.isEmpty == true && resume?.evidence == [fromChosen([watched])]
+               && firstRefresh.groups == [partial] && anchored(firstRefresh.evidence),
+               "Continue Watching keeps only exact launch proof when the first isolated answer omits it")
+        expect(WatchedRelease.mountedOrigin(stream: watched, url: realURL, resolvedHash: nil,
+               groups: firstRefresh.evidence, profile: profile, selectedInstallation: nil)?.installation == token,
+               "the decoder can identify the resumed installation before its first frame")
+        let stillOpening = WatchedRelease.episodePanel(titleID: "show", videoID: "E2", groups: [partial],
+            previous: firstRefresh, stream: watched, url: realURL, resolvedHash: nil, profile: profile, installation: nil)
+        expect(anchored(stillOpening.evidence) && stillOpening.groups == [partial],
+               "two quick isolated replies before the first frame cannot lose the same proven resume")
+        expect(anchored(refresh(firstRefresh).evidence) && !anchored(refresh(resume, title: "other").evidence)
+               && !anchored(refresh(resume, video: "E3").evidence),
+               "later same-episode refreshes keep the resume proof without leaking to a neighbour")
+        expect(opening([fromChosen([watched, watched])]) == nil &&
+               opening([fromChosen([watched]), CoreStreamSourceGroup(id: other, addon: "Same", streams: [watched])]) == nil &&
+               opening([fromChosen([contradiction])]) == nil &&
+               opening([fromChosen([watched])], url: URL(string: "https://fixture.invalid/e1.mkv")) == nil,
+               "must prove a single mounted row before the first refresh")
+        expect(opening([fromChosen([watched])], registry: []) == nil &&
+               opening([fromChosen([watched])], registry: installed + installed) == nil,
+               "an absent or duplicate installation cannot establish launch authority")
+        func later(_ owner: String, selected: String?, reply: CoreStreamSourceGroup) -> WatchedRelease.Panel {
+            WatchedRelease.episodePanel(titleID: "show", videoID: "E2", groups: [reply], previous: resume,
+                stream: watched, url: realURL, resolvedHash: nil, profile: owner, installation: selected)
+        }
+        let collision = later(profile, selected: nil, reply: CoreStreamSourceGroup(id: other, addon: "Same", streams: [watched]))
+        let afterCollision = WatchedRelease.episodePanel(titleID: "show", videoID: "E2", groups: [partial],
+            previous: collision, stream: watched, url: realURL, resolvedHash: nil, profile: profile, installation: nil)
+        expect(WatchedRelease.mountedOrigin(stream: watched, url: realURL, resolvedHash: nil,
+               groups: collision.evidence, profile: profile, selectedInstallation: nil) == nil
+               && !anchored(afterCollision.evidence),
+               "a conflicting reply from another installation retires inferred ownership even on later refreshes")
+        expect(!anchored(later("different", selected: nil, reply: partial).evidence) &&
+               !anchored(later(profile, selected: PlaybackInstallation.token(for: other, profile: profile), reply: partial).evidence) &&
+               !anchored(later(profile, selected: token, reply: fromChosen([contradiction])).evidence),
+               "a new profile, another selected installation or a conflicting answer invalidates launch proof")
         let updated = refresh(issued)
         expect(updated.groups == [partial] && anchored(updated.evidence) && anchored(refresh(updated).evidence),
                "the omitted link can prove the playing release but cannot be selected again")
