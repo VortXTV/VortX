@@ -77,10 +77,14 @@ internal class ServerEditionResume(
     }
 
     private class Receipt(val point: ServerEditionHistory.Point, val viewer: PlaybackOwnerToken, val access: Any)
+    // A Ready may overlap another lookup. Equal movie/episode contexts are separate launches.
+    // Selection only references its context and server weakly, so abandoned files are not retained.
+    private val pending = mutableListOf<Selection>()
     private var selected: Selection? = null
     private var receipt: Receipt? = null
 
     fun clear() { selected = null; receipt = null }
+    fun forgetReceipt() { receipt = null }
 
     /** Read device consent on discovery's IO dispatcher. Ranking consults only this published cache. */
     fun prepare(owner: VortxNativeOwner) {
@@ -116,7 +120,8 @@ internal class ServerEditionResume(
                  automatic: Automatic? = null,
                  resolve: (JSONObject) -> JSONObject): Long {
         val local = receipt
-        clear()
+        forgetReceipt()
+        pending.removeAll { it.context.get().let { captured -> captured == null || captured === context } }
         if (!enabled() || context.nativeSessionRevision != owner.revision ||
             context.owner != PlaybackContext.Owner(owner.profileID, true) || context.videoId.isBlank()) return 0
         val viewer = PlaybackOwnerEpoch.capture() ?: return 0
@@ -129,7 +134,7 @@ internal class ServerEditionResume(
             else ServerEditionHistory.proof(device, video, file)
         val next = Selection(context, server, digest, viewer, access, generation, owner, video, automatic)
         if (!next.current(currentAccess(owner))) return 0
-        selected = next
+        pending.add(next)
         val previous = if (device != null) history()?.saved(device, video)
             else local?.takeIf { it.viewer === viewer && it.access === access }?.point
         if (previous == null || previous.digest != digest) return 0
@@ -147,8 +152,14 @@ internal class ServerEditionResume(
     }
 
     fun begin(context: PlaybackContext) {
-        val bound = selected
-        if (bound?.context?.get() !== context) clear() else bound.automatic?.begin()
+        val next = pending.firstOrNull { it.context.get() === context }
+        if (next == null) {
+            if (selected?.context?.get() !== context) clear()
+            return
+        }
+        next.automatic?.begin()
+        pending.remove(next)
+        selected = next
     }
 
     fun end(context: PlaybackContext) {

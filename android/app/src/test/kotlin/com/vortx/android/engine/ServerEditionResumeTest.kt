@@ -207,6 +207,23 @@ class ServerEditionResumeTest {
         assertFalse(session.change(session.state.value) { false })
     }
 
+    @Test fun onlyAStartedReplacementCanTakeProgressFromTheMountedEdition() {
+        val incoming = context.copy()
+        val different = fixture.selection(hit = fixture.hit.copy(editionId = "two", partId = "two", mediaSourceId = "two"))
+        gate.selected(owner, context, selected) { error("No prior selection") }
+        gate.begin(context)
+        gate.selected(owner, incoming, different) { error("No prior selection") }
+        assertEquals(9L, gate.beforeReport(context) { point })
+        assertNull(gate.beforeReport(incoming) { error("Pending file cannot write") })
+        gate.end(context)
+        gate.begin(incoming)
+        assertNull(gate.beforeReport(context) { error("Outgoing file is retired") })
+        assertEquals(9L, gate.beforeReport(incoming) { point })
+        gate.afterReport(incoming, 8L, listOf("""{"ok":true}"""), 20001L, 100000L) { point }
+        gate.end(incoming)
+        assertEquals(20001L, gate.selected(owner, context.copy(), different) { reply() })
+    }
+
     @Test fun ordinaryGateConsumesOnlyTheLocalSessionAndRechecksItsOriginalAccess() {
         val trial = ServerEditionTrial.local
         val original = fixture.access

@@ -2949,7 +2949,7 @@ internal class NativeCatalogRepository(
                 }
                 if (!download && sequenceOwner === resolveSequence) synchronized(this) {
                     requireCurrent()
-                    editionResume.clear()
+                    editionResume.forgetReceipt()
                 }
                 if (binding == null) playable else {
                     val resume = session.resolve(JSONObject().put("kind", "resume_point").put("id", binding.context.videoId), read.owner)

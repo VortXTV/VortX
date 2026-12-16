@@ -424,8 +424,16 @@ class NativeDurableWatchReceiptJniTest {
         checkEditionLaunch(start = true)
     }
 
+    @Test fun abandonedSecondResolveCannotReplaceTheFirstReadyPlayersConsent() = runBlocking {
+        checkEditionLaunch(start = true, overlap = true)
+    }
+
+    @Test fun overlappingResolveCannotRemoveTheFirstReadyPlayersBeginFence() = runBlocking {
+        checkEditionLaunch(overlap = true)
+    }
+
     private suspend fun checkEditionLaunch(revokeDuringLookup: Boolean = false,
-                                           explicit: Boolean = false, start: Boolean = false) {
+                                           explicit: Boolean = false, start: Boolean = false, overlap: Boolean = false) {
         val native = bindings()
         val directory = Files.createTempDirectory(File("build").toPath(), "edition-launch-").toFile()
         val history = ServerEditionHistory(directory)
@@ -468,12 +476,16 @@ class NativeDurableWatchReceiptJniTest {
                     } else {
                         val ready = result.getOrThrow()
                         assertTrue(ready.providerIsCurrent())
+                        if (overlap) repo.resolveExplicitPick(row, null).getOrThrow().playbackLease?.close()
                         if (start) {
                             val token = repo.beginPlaybackSession(ready.playbackContext, repo.continueWatchingOwner()).getOrThrow()
                             repo.reportProgress(token, 26000, 100000).getOrThrow()
                         }
                         revoke()
                         assertEquals("A pending handoff still needs the original consent", explicit || start, ready.providerIsCurrent())
+                        if (!explicit && !start) {
+                            assertTrue(repo.beginPlaybackSession(ready.playbackContext, repo.continueWatchingOwner()).isFailure)
+                        }
                     }
                     assertNull(repo.preferredServerCopy(row, null, rows))
                     val manual = repo.resolveExplicitPick(row, null).getOrThrow()
