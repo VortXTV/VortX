@@ -15,6 +15,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackResolveFenceTest {
+    @Test fun onlyAnExplicitRestartOrValidLinkCanSkipTheSavedPositionLookup() {
+        assertEquals(0L, requestedServerStart(true, true, 42000L))
+        assertEquals(42000L, requestedServerStart(true, false, 42000L))
+        assertEquals(0L, requestedServerStart(true, false, 0L))
+        assertNull(requestedServerStart(true, false, null))
+        assertNull(requestedServerStart(true, false, -1L))
+        assertNull(requestedServerStart(false, false, 42000L))
+        assertNull(requestedServerStart(false, true, 42000L))
+    }
+
+    @Test fun savedProviderTimeCannotReplaceAVerifiedServerTimeOrAConfirmedZero() {
+        val priorProviderPosition = 42000L
+        val requestedStart = requestedServerStart(false, false, priorProviderPosition)
+        for (verified in listOf(0L, 20001L)) {
+            assertEquals(verified, selectedPlaybackStartPosition(true, verified, 90000L, requestedStart))
+        }
+        assertEquals(priorProviderPosition, selectedPlaybackStartPosition(true, 20001L, 90000L, priorProviderPosition))
+    }
+
     @Test fun serverPositionFailureRevealsThePickerOnlyForTheCurrentPlaybackAttempt() {
         val unavailable = Playback.Failed(com.vortx.android.engine.ServerPositionUnavailable())
         assertTrue(unavailable.retryServerVersion)

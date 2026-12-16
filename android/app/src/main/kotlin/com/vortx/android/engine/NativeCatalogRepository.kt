@@ -2866,15 +2866,23 @@ internal class NativeCatalogRepository(
         resolveForeground(source, episode, permitsUsenetFallbackCreate = false, download = true)
     override suspend fun resolveExplicitPick(source: StreamSource, episode: Episode?): Result<Playable> =
         resolveForeground(source, episode, permitsUsenetFallbackCreate = true)
+    private class ServerStart(val positionMs: Long, val explicit: Boolean)
+    internal suspend fun resolveServerAt(source: StreamSource, episode: Episode?, positionMs: Long, explicit: Boolean) =
+        resolveForeground(source, episode, permitsUsenetFallbackCreate = false, serverStart = ServerStart(positionMs, explicit))
+
     private suspend fun resolveForeground(source: StreamSource, episode: Episode?,
-        permitsUsenetFallbackCreate: Boolean, download: Boolean = false): Result<Playable> = resolveAttempt {
+        permitsUsenetFallbackCreate: Boolean, download: Boolean = false,
+        serverStart: ServerStart? = null): Result<Playable> = resolveAttempt {
         val session = session(); val read = session.read()
         val context = synchronized(this) { foregroundSources }
         val binding = synchronized(this) { context?.bindings?.get(source.nativePlaybackToken) }
         check(binding != null && binding.owner == read.owner) { "Native source selection expired; reload sources" }
         check(binding.pooled == null || binding.pooled.accepts(source, context?.poolTarget)) { "Pooled source admission expired" }
         check(episode == null || episode.id == binding.context.videoId) { "Native episode selection changed" }
-        val automatic = if (binding.server != null && !permitsUsenetFallbackCreate && !download) {
+        if (serverStart != null) check(source.isMediaServer && binding.server != null && serverStart.positionMs >= 0L) {
+            "Server selection expired. Reload sources."
+        }
+        val automatic = if (binding.server != null && !permitsUsenetFallbackCreate && serverStart?.explicit != true && !download) {
             val rows = synchronized(this) { context?.latestGroups.orEmpty().flatMap { it.streams }.filter { it.isMediaServer } }
             val choice = automaticServerCopy(source, episode, rows)
             check(choice != null && choice.first == source) { "Choose a server version to play." }
@@ -2890,7 +2898,8 @@ internal class NativeCatalogRepository(
         if (context?.prepared == false && context.episode != null)
             check(episode == context.episode) { "Episode selection changed" }
         val playable = resolveOwned(session, read, source, episode, binding, context,
-            permitsUsenetFallbackCreate = permitsUsenetFallbackCreate, download = download, automatic = automatic)
+            permitsUsenetFallbackCreate = permitsUsenetFallbackCreate, download = download, automatic = automatic,
+            requestedStartMs = serverStart?.positionMs)
         if (binding.server != null) return@resolveAttempt playable
         val publication = synchronized(this) {
             binding.liveGuide?.takeIf { it.accepts(source) && context?.stillPublished(source, binding) == true }
@@ -2910,7 +2919,8 @@ internal class NativeCatalogRepository(
     private suspend fun resolveOwned(session: VortxNativeSession, read: VortxNativeRead, source: StreamSource,
         episode: Episode?, binding: SourceBinding? = null, context: SourceContext? = null,
         sequenceOwner: AtomicLong = resolveSequence, permitsUsenetFallbackCreate: Boolean = false,
-        download: Boolean = false, automatic: ServerEditionResume.Automatic? = null): Playable {
+        download: Boolean = false, automatic: ServerEditionResume.Automatic? = null,
+        requestedStartMs: Long? = null): Playable {
         val revision = if (download) downloadSourceRevision else sequenceOwner
         val sequence = if (download) revision.get() else revision.incrementAndGet()
         val sourceToken = source.nativePlaybackToken
@@ -2993,7 +3003,9 @@ internal class NativeCatalogRepository(
                 if (binding?.server != null) return@owned synchronized(this) {
                     requireCurrent()
                     val captured = binding.context.copy()
-                    val checkedPosition = editionResume.selected(read.owner, captured, binding.server, automatic) { session.resolve(it, read.owner) }
+                    val checkedPosition = editionResume.selected(read.owner, captured, binding.server, automatic, requestedStartMs) {
+                        session.resolve(it, read.owner)
+                    }
                     requireCurrent()
                     check(playable.providerIsCurrent()) { "Server source changed" }
                     check(automatic?.current() != false) { "Choose a server version to play." }

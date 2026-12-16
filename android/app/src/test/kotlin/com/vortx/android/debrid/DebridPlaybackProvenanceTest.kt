@@ -191,7 +191,8 @@ class DebridPlaybackProvenanceTest {
         assertTrue(viewModel.contains("if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)"))
         assertEquals("only the detail tap and the checked server version may be explicit", 2,
             Regex("explicitPick = ").findAll(viewModel).count())
-        assertTrue(viewModel.contains("if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)"))
+        assertTrue(viewModel.contains("if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick, " +
+            "serverStartMs = requestedServerStart(manualPick, false, startPositionOverrideMs))"))
         assertTrue(viewModel.contains("val choice = PlayerSwitchChoice(source, automatic, switchIsCurrent)"))
         assertTrue(viewModel.contains("private val explicit = source.isMediaServer && !automatic " +
             "fun current() = !explicit || gesture?.invoke() == true"))

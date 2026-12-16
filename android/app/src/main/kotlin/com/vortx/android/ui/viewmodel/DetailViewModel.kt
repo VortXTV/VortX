@@ -676,6 +676,13 @@ internal fun selectedPlaybackStartPosition(nativeEnabled: Boolean, resolved: Lon
     else -> resolved
 }
 
+/** Player retry offsets and remembered positions do not authorize skipping the edition check. */
+internal fun requestedServerStart(userPlay: Boolean, fromStart: Boolean, overrideMs: Long?): Long? = when {
+    !userPlay -> null
+    fromStart -> 0L
+    else -> overrideMs?.takeIf { it >= 0L }
+}
+
 class DetailViewModel(
     private val repo: CatalogRepository,
     private val type: MediaType,
@@ -2706,7 +2713,8 @@ class DetailViewModel(
                         // Only the tapped row carries the manual permission; a fallback row resolves as an automatic pick.
                         resolvePlaybackChoice(playAdmission.takeIf { candidate === source }) {
                             withTappedRoutes(source, tappedRoutes) {
-                                if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)
+                                if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick,
+                                    serverStartMs = requestedServerStart(manualPick, false, startPositionOverrideMs))
                                 else resolveForOwner(candidate, episode, actionOwner)
                             }
                         }
@@ -2734,7 +2742,9 @@ class DetailViewModel(
                             bingeMeasuredHeight = selection?.proof?.measuredHeight,
                             inheritedAudioIntent = selection?.inheritedAudioIntent,
                             startPositionMs = selectedPlaybackStartPosition(nativeEnabled = true,
-                                playable.startPositionMs, resumeMs, startPositionOverrideMs),
+                                playable.startPositionMs, resumeMs, startPositionOverrideMs.takeIf {
+                                    !chosen.isMediaServer || manualPick || selection?.exactRetry == true
+                                }),
                             userForcedSource = playable.userForcedSource || manualPick,
                             mediaRef = ref,
                             skipIdentity = skipIdentity,
@@ -3374,7 +3384,11 @@ class DetailViewModel(
             sameSourceReresolved = false
         }
         _playback.value = Playback.Resolving
-        val resumeMs = if (fromStart) 0L else startPositionOverrideMs?.coerceAtLeast(0L) ?: resumeOffsetMs()
+        // A remembered provider link may lead to a newly ranked server edition. Only
+        // the viewer's explicit start or link can override that edition's verified point.
+        val requestedStart = if (best.isMediaServer) requestedServerStart(userPlay, fromStart, startPositionOverrideMs)
+            else startPositionOverrideMs
+        val resumeMs = if (fromStart) 0L else requestedStart?.coerceAtLeast(0L) ?: resumeOffsetMs()
         val ref = currentMediaRef()
         val episode = currentModelEpisode()
         val skipIdentity = (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
@@ -3394,7 +3408,9 @@ class DetailViewModel(
             // carry an immutable session/source lease, so a cached fast path cannot manufacture an unowned
             // Playable after an account change.
             val resolved = resolveOrRetireOnChildCancel({ retireRejectedPlaybackResolve(resolveLease) }) {
-                resolvePlaybackChoice(playAdmission) { resolveForOwner(best, episode, actionOwner) }
+                resolvePlaybackChoice(playAdmission) {
+                    resolveForOwner(best, episode, actionOwner, serverStartMs = requestedStart)
+                }
             } ?: return@launch
             if (!canPublishPlaybackResolve(resolveLease)) {
                 resolved.getOrNull()?.playbackLease?.close()
@@ -3407,7 +3423,7 @@ class DetailViewModel(
                         playable.copy(
                             mountIdentity = Any(),
                             startPositionMs = selectedPlaybackStartPosition(nativeEnabled = true,
-                                playable.startPositionMs, resumeMs, startPositionOverrideMs, fromStart),
+                                playable.startPositionMs, resumeMs, requestedStart, fromStart),
                             mediaRef = ref,
                             skipIdentity = skipIdentity,
                             watchPartyVideoId = episode?.id ?: id,
@@ -3612,6 +3628,7 @@ class DetailViewModel(
         owner: DebridOwnerToken?,
         // True for a tapped detail row or a confirmed server row in the player.
         explicitPick: Boolean = false,
+        serverStartMs: Long? = null,
         download: Boolean = false,
     ): Result<Playable> {
         // A tapped NZB row on an account with TorBox waits for TorBox (up to ten minutes) with its own budget.
@@ -3625,6 +3642,8 @@ class DetailViewModel(
                     ownerBoundResult(expectedOwner = owner, currentOwner = debridKeys::ownerToken,
                         discard = { it.playbackLease?.close() }) {
                         if (download) repo.resolveForDownload(source, episode)
+                        else if (source.isMediaServer && serverStartMs != null && repo is NativeCatalogRepository)
+                            repo.resolveServerAt(source, episode, serverStartMs, explicit = explicitPick)
                         else withTorrentPreference(source, owner) {
                             if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
                         }

@@ -440,6 +440,54 @@ class NativeDurableWatchReceiptJniTest {
         checkEditionLaunch(failFirst = true, explicit = true)
     }
 
+    @Test fun explicitEditionStartsKeepPendingProgressAndDoNotDependOnAnUnusedCheckpoint() = runBlocking {
+        val native = bindings()
+        var queries = 0
+        var available = false
+        val observed = object : VortxRuntimeBindings by native {
+            override fun resolve(handle: Long, request: String): String? {
+                if (JSONObject(request).optString("kind") == "edition_resume") {
+                    queries++
+                    if (!available) return """{"kind":"error","code":"checkpoint_uncertain"}"""
+                }
+                return native.resolve(handle, request)
+            }
+        }
+        val fixture = EditionFixture()
+        VortxNativeSession.open(scope, "Owner", observed, Store(), noNetwork(), true).use { session ->
+            val repo = NativeCatalogRepository(editionResume = fixture.gate { true }) { session }
+            val selection = fixture.selection(hit = fixture.hit.copy(mediaSourceCount = 1, hasAlternateCuts = false))
+            val first = fixture.play(repo, selection)
+            try {
+                val token = repo.beginPlaybackSession(first.playbackContext, repo.continueWatchingOwner()).getOrThrow()
+                repo.endPlaybackSession(token, 20001, 100000).getOrThrow()
+            } finally { first.playbackLease?.close() }
+            var rows = emptyList<StreamSource>()
+            repo.mediaServerStreams(MetaDetail("tt123456", MediaType.MOVIE, "Fixture"), null) { _, _, _, _, _ ->
+                listOf(selection)
+            }.collect { update -> rows = update.groups.flatMap { it.streams }.filter { it.isMediaServer } }
+            val row = rows.single()
+            assertTrue(repo.resolveExplicitPick(row, null).exceptionOrNull() is ServerPositionUnavailable)
+            val restart = repo.resolveServerAt(row, null, 0L, explicit = false).getOrThrow()
+            try { assertEquals(0L, restart.startPositionMs) } finally { restart.playbackLease?.close() }
+            val link = repo.resolveServerAt(row, null, 45000L, explicit = true).getOrThrow()
+            try {
+                assertEquals(45000L, link.startPositionMs)
+                assertEquals(1, queries)
+                available = true
+                val prior = repo.resolveExplicitPick(row, null).getOrThrow()
+                try { assertEquals(20001L, prior.startPositionMs) } finally { prior.playbackLease?.close() }
+                val token = repo.beginPlaybackSession(link.playbackContext, repo.continueWatchingOwner()).getOrThrow()
+                repo.endPlaybackSession(token, 46000, 100000).getOrThrow()
+                val updated = repo.resolveExplicitPick(row, null).getOrThrow()
+                try { assertEquals(46000L, updated.startPositionMs) } finally { updated.playbackLease?.close() }
+            } finally { link.playbackLease?.close() }
+            fixture.current = false
+            assertTrue(repo.resolveServerAt(row, null, 0L, explicit = false).isFailure)
+            assertTrue(repo.resolveServerAt(row, null, 45000L, explicit = true).isFailure)
+        }
+    }
+
     @Test fun automaticEditionIsStillCheckedWhileReadyAwaitsHandoff() = runBlocking {
         checkEditionLaunch()
     }

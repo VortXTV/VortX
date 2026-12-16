@@ -122,9 +122,9 @@ internal class ServerEditionResume(
     /** Zero means no matching position. Null means a known position could not be verified.
      * A failed or cancelled lookup must leave the receipt available for a fresh tap. */
     fun selected(owner: VortxNativeOwner, context: PlaybackContext, server: MediaServerSelection,
-                 automatic: Automatic? = null,
+                 automatic: Automatic? = null, requestedStartMs: Long? = null,
                  resolve: (JSONObject) -> JSONObject): Long? {
-        fun noPosition(): Long { forgetReceipt(); return 0L }
+        fun noPosition(): Long { forgetReceipt(); return requestedStartMs ?: 0L }
         pending.removeAll { it.context.get().let { captured -> captured == null || captured === context } }
         if (!enabled() || context.nativeSessionRevision != owner.revision ||
             context.owner != PlaybackContext.Owner(owner.profileID, true) || context.videoId.isBlank()) return noPosition()
@@ -144,6 +144,12 @@ internal class ServerEditionResume(
         if (previous == null || previous.digest != digest) {
             pending.add(next)
             return noPosition()
+        }
+        // A user-supplied time does not consume the saved point. The new player still has
+        // to adopt its own pending selection before any progress can replace that point.
+        if (requestedStartMs != null) {
+            pending.add(next)
+            return requestedStartMs
         }
         val request = JSONObject().put("kind", "edition_resume").put("version", 1)
             .put("profileId", owner.profileID).put("id", context.videoId)
