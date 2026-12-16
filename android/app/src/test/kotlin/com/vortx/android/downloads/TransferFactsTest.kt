@@ -1,5 +1,6 @@
 package com.vortx.android.downloads
 
+import com.vortx.android.config.RemoteConfig
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
@@ -18,6 +19,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -75,6 +77,75 @@ class TransferFactsTest {
     private fun body(fields: String) = """{"infoHash":"$hash",$fields}"""
     private fun decode(fields: String) = TorrentTransferFacts.decode(body(fields).toByteArray(), hash)
     private val v1 = """"transferVersion":1,"""
+
+    @Test fun onlyTheAdmittedFileCanExplainProgressWhenEpisodeStatsAreEnabled() = runBlocking {
+        val snapshot = RemoteConfig::class.java.getDeclaredField("snapshot").apply { isAccessible = true }
+        val validate = RemoteConfig::class.java.getDeclaredMethod("validate", JSONObject::class.java).apply { isAccessible = true }
+        val original = RemoteConfig.current()
+        fun enabled(value: Boolean) {
+            val config = JSONObject().put("features", JSONObject().put("torrentSession", value))
+            snapshot.set(RemoteConfig, validate.invoke(RemoteConfig, config))
+        }
+        val owner = PlaybackOwnerToken()
+        val grant = checkNotNull(LocalTorrentObservation.bind(base, hash, 1, owner, Mutex()) { true })
+        val stats = "$base/$hash/stats.json?view=transfer"
+        var expected = "$stats&fileIdx=1"
+        var delivery: () -> Unit = {}
+        var reply = ""
+        val fixture = OkHttpClient.Builder()
+            .dns(object : okhttp3.Dns { override fun lookup(hostname: String) = error("No network") })
+            .addInterceptor { chain ->
+                val request = chain.request()
+                assertEquals(expected, request.url.toString())
+                delivery()
+                Response.Builder().request(request).code(200).protocol(Protocol.HTTP_1_1).message("synthetic")
+                    .body(reply.toResponseBody()).build()
+            }.build()
+        suspend fun sample(fields: String): String? {
+            reply = body(fields)
+            return grant.sample(media, { true }, fixture)?.display { "$it B" }
+        }
+        suspend fun status(fields: String): String {
+            reply = body(fields)
+            return grant.sample(media, { true }, fixture).waitReason()
+        }
+        val metadata = """"transferVersion":2,"peers":1,"connecting":0,"downloaded":9000000,"downloadSpeed":0,"""
+        val cold = metadata + """"fileIdx":1,"fileLength":7000000,"fileDownloaded":0,"contiguous":0"""
+        try {
+            enabled(true)
+            assertEquals("1 peer · 0 B/s · 0 B in selected file · 0 B from start", sample(cold))
+            val warm = metadata + """"fileIdx":1,"fileLength":7000000,"fileDownloaded":4000000,"contiguous":3000001"""
+            assertEquals("1 peer · 0 B/s · 4000000 B in selected file · 3000001 B from start", sample(warm))
+            assertEquals("Start of selected file cached", status(warm))
+            assertEquals("Waiting for torrent data", status(warm.replace("3000001", "3000000")))
+            val short = metadata + """"fileIdx":1,"fileLength":365,"fileDownloaded":364,"contiguous":364"""
+            assertEquals("Waiting for torrent data", status(short))
+            assertEquals("Selected file cached", status(short.replace("364", "365")))
+            assertEquals("Selected file cached", status(metadata +
+                """"fileIdx":1,"fileLength":9000000,"fileDownloaded":9000000,"contiguous":8388608"""))
+            for (invalid in listOf(cold.replace("Idx\":1", "Idx\":0"), cold + ""","fileIdx":1""",
+                    cold.replace("7000000", "0"), warm.replace("3000001", "4000001"),
+                    warm.replace("4000000", "8000000"), warm.replace("3000001", "3.0"),
+                    warm.replace("3000001", "true"), warm.replace("3000001", "null"),
+                    warm.replace("9000000", "null"), warm.replace("Idx\":1", "Idx\":1.0"),
+                    short.replace("365", "364").replace("contiguous\":364", "contiguous\":363"),
+                    metadata + """"fileIdx":1,"fileLength":9000000,"fileDownloaded":9000000,"contiguous":8388609""",
+                    warm.replace("9000000", "3999999"))) assertNull(sample(invalid))
+            assertTrue(sample(v1 + """"downloaded":9000000""")!!.contains("in torrent cache"))
+            reply = body(warm)
+            val live = TransferSample(checkNotNull(grant.sample(media, { true }, fixture)), 20L)
+            assertNotNull(live.fresh(20L))
+            delivery = { enabled(false) }
+            assertNull(sample(warm))
+            assertNull(live.fresh(21L))
+            delivery = {}
+            expected = stats
+            assertNull(sample(warm))
+            assertTrue(sample(v1 + """"downloaded":9000000""")!!.contains("in torrent cache"))
+        } finally {
+            snapshot.set(RemoteConfig, original)
+        }
+    }
 
     @Test fun zeroIsDifferentFromAnUnavailableSamplerAndOldConnectionsIncludePeers() {
         val waiting = decode(v1 + """"peers":0,"connecting":0,"downloadSpeed":0.0,"downloaded":0""")!!

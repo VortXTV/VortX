@@ -22,7 +22,10 @@ import com.vortx.android.model.Playable
 import kotlinx.coroutines.delay
 
 internal data class TransferSample(val facts: TorrentTransferFacts, val measuredAt: Long) {
-    fun fresh(now: Long) = facts.takeIf { measuredAt >= 0 && now >= measuredAt && now - measuredAt <= 3000L }
+    fun fresh(now: Long) = facts.takeIf {
+        measuredAt >= 0 && now >= measuredAt && now - measuredAt <= 3000L &&
+            (it.selectedFile == null || TorrentTransferFacts.selectedEnabled())
+    }
 }
 
 @Composable
@@ -67,11 +70,15 @@ internal fun TorrentTransferFacts.display(format: (Long) -> String): String = li
     peers?.let { if (it == 1L) "1 peer" else "$it peers" },
     connecting?.takeIf { it > 0 }?.let { "$it connecting" },
     bytesPerSecond?.let { if (it > 0.0 && it < 1.0) "<1 B/s" else format(it.toLong()) + "/s" },
-    residentBytes?.let { format(it) + " in torrent cache" },
+    if (selectedFile == null) residentBytes?.let { format(it) + " in torrent cache" }
+    else format(selectedFile.downloaded) + " in selected file",
+    selectedFile?.let { format(it.contiguous) + " from start" },
 ).joinToString(" · ")
 
 internal fun TorrentTransferFacts?.waitReason(): String = when {
     this == null -> "Waiting for torrent data · Live stats unavailable"
+    selectedFile?.complete == true -> "Selected file cached"
+    selectedFile?.startCached == true -> "Start of selected file cached"
     bytesPerSecond != null && bytesPerSecond > 0 -> "Receiving torrent data"
     connecting != null && connecting > 0 -> "Connecting to peers"
     peers == 0L && connecting == 0L -> "Waiting for peers"
@@ -122,7 +129,7 @@ internal fun activeDownloadLine(record: DownloadRecord): String {
     }
 }
 
-/** File activity comes only from local writes. The sampler describes the whole torrent. */
+/** Download progress comes only from local writes. Only peer counts are taken from the sampler. */
 internal fun peerDownloadLine(file: String, progress: String, facts: TorrentTransferFacts?): String {
     val summary = when {
         facts == null -> "Peer stats unavailable"

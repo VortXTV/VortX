@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.config.RemoteConfig
 import com.vortx.android.player.PlaybackOwnerToken
 import java.net.InetAddress
 import java.net.Proxy
@@ -15,24 +16,32 @@ import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
-/** All counters describe this torrent as a whole, never the selected file or the player's buffer. */
+/** Aggregate counters describe the whole torrent. File progress is never a playback-buffer estimate. */
 internal data class TorrentTransferFacts(
     val peers: Long?,
     val connecting: Long?,
     val residentBytes: Long?,
     val bytesPerSecond: Double?,
+    val selectedFile: SelectedFile? = null,
 ) {
+    data class SelectedFile(val length: Long, val downloaded: Long, val contiguous: Long) {
+        val complete get() = downloaded == length
+        val startCached get() = contiguous >= minOf(length, 3_000_001L)
+    }
+
     companion object {
         const val LIMIT = 32 * 1024
+        fun selectedEnabled() = RemoteConfig.isFeatureOn("torrentSession", false)
 
-        fun decode(body: ByteArray, hash: String): TorrentTransferFacts? {
+        fun decode(body: ByteArray, hash: String, requestedFile: Int? = null): TorrentTransferFacts? {
             if (body.size !in 1..LIMIT) return null
             return runCatching {
                 val fields = OHJson.Obj(body)
                 if (OHJson.text(fields.raw("infoHash")) != hash) return null
                 fun raw(key: String) = fields[key]?.takeIf { it.size <= 48 }?.let(OHJson::utf8)
                 val legacy = "transferVersion" !in fields.keys
-                if (!legacy && raw("transferVersion") != "1") return null
+                val selected = raw("transferVersion") == "2"
+                if (!legacy && !selected && raw("transferVersion") != "1") return null
                 // Legacy servers also emitted zeroes when there was no live sampler.
                 val live = !legacy || raw("peerSearchRunning") == "true"
                 fun count(key: String): Long? = raw(key)?.takeUnless { it.startsWith('-') }?.toLongOrNull()
@@ -47,7 +56,18 @@ internal data class TorrentTransferFacts(
                         value <= Long.MAX_VALUE.toBigDecimal() && it.isFinite() && (it > 0 || live && value.signum() == 0)
                     }
                 }
-                TorrentTransferFacts(peers, connecting, count("downloaded"), speed)
+                val total = count("downloaded")
+                val file = if (selected) {
+                    if (requestedFile == null || count("fileIdx") != requestedFile.toLong()) return null
+                    val length = count("fileLength") ?: return null
+                    val downloaded = count("fileDownloaded") ?: return null
+                    val contiguous = count("contiguous") ?: return null
+                    if (length == 0L || downloaded > length || total == null || downloaded > total ||
+                        contiguous > minOf(downloaded, 8_388_608L) ||
+                        downloaded == length && contiguous != minOf(length, 8_388_608L)) return null
+                    SelectedFile(length, downloaded, contiguous)
+                } else null
+                TorrentTransferFacts(peers, connecting, total, speed, file)
                     .takeIf { peers != null || connecting != null || it.residentBytes != null || speed != null }
             }.getOrNull()
         }
@@ -78,13 +98,15 @@ class LocalTorrentObservation private constructor(
         // during this short read so a stopped port cannot be rebound mid-request.
         lifecycle.withLock {
             val context = currentCoroutineContext()
+            val selected = TorrentTransferFacts.selectedEnabled()
             fun admitted(): Boolean {
                 context.ensureActive()
-                return admits(url) && visible()
+                return admits(url) && visible() && (!selected || TorrentTransferFacts.selectedEnabled())
             }
             if (!admitted()) return@withLock null
             try {
-                val request = Request.Builder().url("$base/$hash/stats.json?view=transfer")
+                val query = if (selected) "&fileIdx=$file" else ""
+                val request = Request.Builder().url("$base/$hash/stats.json?view=transfer$query")
                     .header("Accept-Encoding", "identity").build()
                 val call = calls.newCall(request)
                 if (!admitted()) return@withLock null
@@ -93,7 +115,7 @@ class LocalTorrentObservation private constructor(
                     val body = response.body
                     if (body.contentLength() > TorrentTransferFacts.LIMIT ||
                         body.source().request(TorrentTransferFacts.LIMIT + 1L)) return@use null
-                    TorrentTransferFacts.decode(body.bytes(), hash)?.takeIf { admitted() }
+                    TorrentTransferFacts.decode(body.bytes(), hash, if (selected) file else null)?.takeIf { admitted() }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
