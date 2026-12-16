@@ -43,6 +43,8 @@ final class JSProviderStore: ObservableObject {
     @Published private(set) var isInstalling = false
     private var installID: UUID?
     private var ownerSubscription: AnyCancellable?
+    private var pickerSubscription: AnyCancellable?
+    private var rosterSubscription: AnyCancellable?
     private var rolloutSubscription: AnyCancellable?
     private var previousRollout = false
     private var cached: (namespace: String, providers: [JSInstalledProvider])?
@@ -111,6 +113,20 @@ final class JSProviderStore: ObservableObject {
                 self.previousRollout = self.rolloutEnabled
                 self.revokePendingWork()
             }
+        // Unlocking the same profile or changing its Kids setting need not rotate the account
+        // epoch. Retire live player grants during publication, even with no source-list on screen.
+        pickerSubscription = ProfileStore.shared.$pickedThisLaunch.dropFirst().sink { [weak self] picked in
+            if !picked { self?.revokePendingWork() }
+        }
+        rosterSubscription = ProfileStore.shared.$profiles.dropFirst().sink { [weak self] roster in
+            let profiles = ProfileStore.shared
+            guard let id = profiles.active?.id,
+                  roster.first(where: { $0.id == id })?.isKids == false,
+                  profiles.pickedThisLaunch || roster.count == 1 else {
+                self?.revokePendingWork()
+                return
+            }
+        }
         ownerSubscription = NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)
             .sink { @Sendable [weak self] _ in
                 Task { @MainActor in self?.revokePendingWork() }

@@ -2,6 +2,7 @@
 // Standalone with the actual provider URL policy, manifest and store. Pass an empty scratch directory.
 import Foundation
 import CryptoKit
+import Combine
 
 private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
     private var values: [String: Any] = [:]
@@ -57,6 +58,16 @@ private enum JSProviderStoreAdmissionTests {
         store.userEnabled = false
         store.userEnabled = true
         expect(!JSProviderPlaybackAuthority.shared.accepts(proof), "a toggle revokes retained player routes without a source")
+        guard let pickerProof = store.playbackGrant(for: original) else { throw CocoaError(.fileReadUnknown) }
+        ProfileStore.shared.pickedThisLaunch = false
+        expect(!JSProviderPlaybackAuthority.shared.accepts(pickerProof), "picker instantly retires retained playback")
+        ProfileStore.shared.pickedThisLaunch = true
+        expect(!JSProviderPlaybackAuthority.shared.accepts(pickerProof), "unlock cannot restore a pre-picker route")
+        guard let adultProof = store.playbackGrant(for: original) else { throw CocoaError(.fileReadUnknown) }
+        ProfileStore.shared.profiles[0].isKids = true
+        expect(!JSProviderPlaybackAuthority.shared.accepts(adultProof), "same-profile child change retires the player grant")
+        ProfileStore.shared.profiles[0].isKids = false
+        expect(!JSProviderPlaybackAuthority.shared.accepts(adultProof), "restoring adult mode cannot revive a previous grant")
         store.setSettingsJSON("{\"custom\":true}", for: "sample")
 
         owner = nil
@@ -137,9 +148,14 @@ enum LegacyWatchOwnership {
     nonisolated(unsafe) static var current: UUID?
     static func captureApplicationEpoch() -> UUID? { current }
 }
-enum ProfileStore {
-    struct Profile { let id: UUID; let isKids: Bool }
-    static let shared = (active: Optional<Profile>.none, needsPicker: true)
+@MainActor
+final class ProfileStore {
+    struct Profile { let id: UUID; var isKids: Bool }
+    static let shared = ProfileStore()
+    @Published var profiles = [Profile(id: UUID(), isKids: false)]
+    @Published var pickedThisLaunch = true
+    var active: Profile? { profiles.first }
+    var needsPicker: Bool { !pickedThisLaunch }
 }
 struct CredentialScopeRegistry {
     static let shared = Self()
