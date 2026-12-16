@@ -1139,6 +1139,7 @@ internal class DebridResolver(
         addonSelection: AddonUsenetSelection? = null,
         /** Acknowledgement is separate from the one-use limit spent before submission. */
         onCreateAcknowledged: () -> Unit = {},
+        expectedRevision: Long? = null,
         fallbackClaim: UsenetFallbackCreates.Claim? = null,
     ): String = withContext(Dispatchers.IO + ProviderCredential(DebridService.TOR_BOX,
         keys.credentialSnapshot(DebridService.TOR_BOX)) + (addonSelection ?: EmptyCoroutineContext)) {
@@ -1147,7 +1148,8 @@ internal class DebridResolver(
         val owner = expectedOwner ?: keys.ownerToken() ?: throw DebridException.NoKey
         if (!keys.isCurrent(owner)) throw DebridException.OwnerChanged
         val credential = currentCoroutineContext()[ProviderCredential]?.snapshot ?: throw DebridException.OwnerChanged
-        if (credential.owner != owner || fallbackClaim?.matches(credential, knownHash?.lowercase() ?: nzbUrl) == false)
+        if (credential.owner != owner || (expectedRevision != null && credential.revision != expectedRevision) ||
+            fallbackClaim?.matches(credential, knownHash?.lowercase() ?: nzbUrl) == false)
             throw DebridException.OwnerChanged
         val apiKey = credential.key
         if (apiKey.isEmpty()) throw DebridException.NoKey
@@ -1179,13 +1181,15 @@ internal class DebridResolver(
                     reserveCreate("usenet", knownHash?.lowercase()?.takeIf { it.matches(Regex("[0-9a-f]{32}")) },
                         episode, fileIdx, fileMustInclude)
                     val created = requestForOwner(owner) {
-                        if (wait?.token?.isStopped == true) throw DebridException.WaitStoppedBeforeJob
-                        if (fallbackClaim?.spend() == false) throw DebridException.OwnerChanged
-                        postJson(
+                        issueOnce(
                             "$base/createusenetdownload",
                             apiKey,
-                            JSONObject().put("link", nzbUrl).put("post_processing", -1),
-                        )
+                            JSONObject().put("link", nzbUrl).put("post_processing", -1).toString(),
+                            type = "application/json",
+                        ) {
+                            if (wait?.token?.isStopped == true) throw DebridException.WaitStoppedBeforeJob
+                            if (fallbackClaim?.spend() == false) throw DebridException.OwnerChanged
+                        }
                     }
                     // A refused create is an error, never a job still preparing.
                     if (created.opt("success") != true) throw DebridException.Provider(CREATE_REFUSED)
@@ -1847,9 +1851,9 @@ internal class DebridResolver(
     /// the socket. Credential-bound calls are enqueued under the revision lock. No blocking I/O
     /// runs under that lock, and a retired action is checked again before the worker touches the socket.
     private suspend fun <T> sendCancellable(conn: HttpURLConnection, block: () -> T): T =
-        sendCancellable(conn::disconnect, block)
+        sendCancellable(conn::disconnect, null, block)
 
-    private suspend fun <T> sendCancellable(disconnect: () -> Unit, block: () -> T): T =
+    private suspend fun <T> sendCancellable(disconnect: () -> Unit, beforeDispatch: (() -> Unit)?, block: () -> T): T =
         suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { runCatching { disconnect() } }
             val credential = cont.context[ProviderCredential]
@@ -1862,6 +1866,9 @@ internal class DebridResolver(
                         cont.context[ProviderSource]?.current?.invoke() == false ||
                         (credential != null && keys.credentialSnapshot(credential.service) != credential.snapshot))
                         throw DebridException.OwnerChanged
+                    // A denied or cancelled worker must leave the one-use fallback available.
+                    if (!cont.isActive) return@Runnable
+                    beforeDispatch?.invoke()
                     block()
                 }
                 if (outcome.isFailure) runCatching { disconnect() }
@@ -1886,7 +1893,8 @@ internal class DebridResolver(
     /** Provider mutations include AllDebrid's GET upload. Count network exchanges as well as calls:
      * redirects, route retries and HTTP follow-ups must never replay an ambiguous submission. */
     private suspend fun issueOnce(url: String, bearer: String? = null, payload: String? = null,
-                                  type: String = "application/x-www-form-urlencoded", empty: Boolean = false): JSONObject {
+                                  type: String = "application/x-www-form-urlencoded", empty: Boolean = false,
+                                  beforeDispatch: (() -> Unit)? = null): JSONObject {
         if (connection != null) {
             // Injected provider fixture. It is never part of the production transport.
             val conn = open(url)
@@ -1898,7 +1906,7 @@ internal class DebridResolver(
                 conn.doOutput = true
                 conn.setFixedLengthStreamingMode(bytes.size)
             }
-            return sendCancellable(conn) {
+            return sendCancellable(conn::disconnect, beforeDispatch) {
                 if (bytes != null) conn.outputStream.use { it.write(bytes) }
                 if (!empty) execute(conn) else try {
                     requireSuccess(conn.responseCodeSafe())
@@ -1910,7 +1918,7 @@ internal class DebridResolver(
         if (bearer != null) request.header("Authorization", "Bearer $bearer")
         if (payload != null) request.post(payload.toRequestBody(type.toMediaType()))
         val call = mutationClient.newCall(request.build())
-        return sendCancellable(call::cancel) {
+        return sendCancellable(call::cancel, beforeDispatch) {
             try {
                 call.execute().use { response ->
                     requireSuccess(response.code)
@@ -1931,9 +1939,6 @@ internal class DebridResolver(
 
     private suspend fun postForm(urlString: String, bearer: String, fields: Map<String, String>) =
         issueOnce(urlString, bearer, formBody(fields))
-
-    private suspend fun postJson(urlString: String, bearer: String, json: JSONObject) =
-        issueOnce(urlString, bearer, json.toString(), "application/json")
 
     private suspend fun postFormNoBody(urlString: String, bearer: String, fields: Map<String, String>) =
         issueOnce(urlString, bearer, formBody(fields), empty = true)

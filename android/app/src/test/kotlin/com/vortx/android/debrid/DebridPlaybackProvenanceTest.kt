@@ -144,7 +144,10 @@ class DebridPlaybackProvenanceTest {
         assertTrue(bare === usenetPlaybackFailure(bare))
     }
 
-    private enum class Interruption { SIGN_OUT_DURING_LOOKUP, SIGN_OUT_AFTER_ISSUE, CANCEL_LOOKUP, ROTATE_DURING_LOCAL_READ }
+    private enum class Interruption {
+        SIGN_OUT_DURING_LOOKUP, SIGN_OUT_AFTER_ISSUE, CANCEL_LOOKUP,
+        ROTATE_DURING_LOCAL_READ, ROTATE_BEFORE_CACHE_HINT, ROTATE_BEFORE_REUSE
+    }
 
     @Test
     fun onlyTheUnissuedFallbackMayBeRetriedAfterAnInterruption() = runBlocking {
@@ -182,19 +185,29 @@ class DebridPlaybackProvenanceTest {
             val saved = object : UsenetPlaybackProviders {
                 override fun snapshot(owner: DebridOwnerToken?) = UsenetProviderRead.Available(requireNotNull(owner),
                     UsenetProviderServerList(servers = listOf(UsenetProviderServer(name = "Primary", host = "own.invalid",
-                        port = 563, username = "fixture", password = "fixture", maxConnections = 2, useSSL = true))), 1L)
+                        port = 563, username = "fixture", password = "fixture", maxConnections = 2, useSSL = true))), 1L).also {
+                    if (event == Interruption.ROTATE_BEFORE_CACHE_HINT && state.get() == signedIn)
+                        check(keys.setKey(DebridService.TOR_BOX, "replacement"))
+                }
                 override fun isCurrent(owner: DebridOwnerToken, expectedRevision: Long) = expectedRevision == 1L
             }
             val hash = identity.replace("-", "")
             val coordinator = DebridCoordinator(resolver, keys, usenetProviderStore = saved, protectedRuntime = null,
                 nzbTransport = NativeNzbTransport(serverBase = {
-                    if (event == Interruption.ROTATE_DURING_LOCAL_READ && state.get() == signedIn)
+                    if ((event == Interruption.ROTATE_DURING_LOCAL_READ || event == Interruption.ROTATE_BEFORE_REUSE) &&
+                        state.get() == signedIn)
                         check(keys.setKey(DebridService.TOR_BOX, "replacement"))
                     throw NativeNzbTransport.Unavailable("provider_timeout", coveredPost = hash)
                 }))
             val candidate = DebridCoordinator.DebridCandidate(nzbUrl = "https://fixture.invalid/item", usenetKnownHash = hash)
             suspend fun play() = runCatching {
-                withProviderPlay({ true }) { coordinator.resolvePlaybackRef(candidate, permitsUsenetFallbackCreate = true) }
+                when {
+                    event == Interruption.ROTATE_BEFORE_REUSE && state.get() == signedIn ->
+                        coordinator.resolvePlaybackRef(candidate)
+                    event == Interruption.ROTATE_BEFORE_CACHE_HINT && state.get() == signedIn ->
+                        coordinator.resolvePlaybackRef(candidate, confirmedUsenetURLs = candidate.usenetUrls.toSet())
+                    else -> withProviderPlay({ true }) { coordinator.resolvePlaybackRef(candidate, permitsUsenetFallbackCreate = true) }
+                }
             }
             if (event == Interruption.CANCEL_LOOKUP) {
                 val pending = async { play() }
@@ -204,7 +217,7 @@ class DebridPlaybackProvenanceTest {
             } else assertTrue(play().isFailure)
             val issued = listOf("mylist", "createusenetdownload")
             val before = when (event) {
-                Interruption.ROTATE_DURING_LOCAL_READ -> emptyList()
+                Interruption.ROTATE_DURING_LOCAL_READ, Interruption.ROTATE_BEFORE_CACHE_HINT, Interruption.ROTATE_BEFORE_REUSE -> emptyList()
                 Interruption.SIGN_OUT_AFTER_ISSUE -> issued
                 else -> listOf("mylist")
             }
@@ -215,6 +228,48 @@ class DebridPlaybackProvenanceTest {
             val expected = if (event == Interruption.SIGN_OUT_AFTER_ISSUE) listOf("mylist") else issued
             assertEquals("new gesture after $event", expected, calls.toList())
         }
+    }
+
+    @Test fun retiredGestureBeforeWorkerDispatchLeavesTheFallbackUnspentAndTheVaultReceiptIntact() = runBlocking {
+        val account = TorrentFixture().apply { listed = false }
+        val credential = account.keys.credentialSnapshot(DebridService.TOR_BOX)
+        val hash = account.hash.take(32)
+        var active = true
+        account.onOpen = { if (it == "createusenetdownload") active = false }
+        suspend fun tryCreate() = run {
+            val pending = checkNotNull(UsenetFallbackCreates.claim(credential, hash)) { "no write reached the provider" }
+            try {
+                runCatching {
+                    withProviderPlay({ active }) {
+                        account.resolver.resolveUsenet("https://fixture.invalid/item", knownHash = hash,
+                            expectedOwner = account.owner, fallbackClaim = pending)
+                    }
+                }.exceptionOrNull()
+            } finally { pending.release() }
+        }
+        assertTrue(tryCreate() === DebridResolver.DebridException.OwnerChanged)
+        assertFalse(active)
+        assertEquals(listOf("mylist"), account.calls)
+        assertTrue(account.writes.isEmpty())
+        active = true
+        assertTrue(tryCreate() === DebridResolver.DebridException.NotCached)
+        assertTrue(active)
+        assertEquals(listOf("mylist", "mylist"), account.calls)
+        assertTrue(account.writes.isEmpty())
+    }
+
+    @Test fun anIssuedCreateSpendsTheOneFallbackDownloadEvenWithoutAReply() {
+        val fixture = TorrentFixture()
+        val credential = fixture.keys.credentialSnapshot(DebridService.TOR_BOX)
+        val pending = checkNotNull(UsenetFallbackCreates.claim(credential, fixture.hash))
+        assertNull("a pending claim still blocks a second", UsenetFallbackCreates.claim(credential, fixture.hash))
+        pending.release()
+        val issued = checkNotNull(UsenetFallbackCreates.claim(credential, fixture.hash))
+        assertTrue(issued.spend())
+        issued.release()
+        assertNull("a spent claim stays spent", UsenetFallbackCreates.claim(credential, fixture.hash))
+        assertFalse("a released claim cannot spend anything", pending.spend())
+        checkNotNull(UsenetFallbackCreates.claim(credential, "nzb-b")).release()
     }
 
     @Test fun pendingFallbackCannotFollowAChangedCredentialIntoTheResolver() = runBlocking {
@@ -239,12 +294,19 @@ class DebridPlaybackProvenanceTest {
     fun coordinatorClaimsOneTorBoxDownloadPerAccountAndNzb() {
         val coordinator = source("src/main/kotlin/com/vortx/android/debrid/DebridCoordinator.kt")
         assertTrue(coordinator.contains("fallbackClaim = UsenetFallbackCreates.claim(credential, candidate.usenetKnownHash?.lowercase() ?: url)"))
-        assertTrue(coordinator.contains("fallbackClaim = fallbackClaim)"))
+        assertTrue(coordinator.contains("expectedRevision = torBoxRevision, fallbackClaim = fallbackClaim)"))
         assertTrue(coordinator.contains("releaseFallbackCreate = { fallbackClaim?.release() }"))
         // A dispatched request may already be accepted even when the response is lost.
         val resolver = source("src/main/kotlin/com/vortx/android/debrid/DebridResolver.kt").substringAfter("suspend fun resolveUsenet(")
-        val spend = resolver.indexOf("if (fallbackClaim?.spend() == false) throw DebridException.OwnerChanged")
-        assertTrue(spend > 0 && resolver.indexOf("postJson(") > spend)
+        val create = resolver.substringAfter("val created = requestForOwner(owner)").substringBefore("onCreateAcknowledged()")
+        assertTrue(create.contains("issueOnce(") && create.contains("if (fallbackClaim?.spend() == false) throw DebridException.OwnerChanged"))
+        val transport = resolver.substringAfter("private suspend fun issueOnce(").substringBefore("private fun requireSuccess(")
+        assertTrue(transport.contains("sendCancellable(conn::disconnect, beforeDispatch)"))
+        assertTrue(transport.contains("sendCancellable(call::cancel, beforeDispatch)"))
+        val worker = resolver.substringAfter("val request = Runnable {").substringBefore("if (outcome.isFailure)")
+        val dispatch = worker.indexOf("beforeDispatch?.invoke()")
+        assertTrue(worker.indexOf("throw DebridException.OwnerChanged") in 0 until dispatch &&
+            worker.lastIndexOf("if (!cont.isActive)") in 0 until dispatch && worker.indexOf("block()") > dispatch)
         // A viewer's wait reaches the TorBox leg, and the route's budget grows to hold it.
         assertTrue(coordinator.contains("wait = usenetWait"))
         assertTrue(coordinator.contains("timeoutMs = usenetRouteTimeoutMs(usenetWait)"))
@@ -673,6 +735,7 @@ class DebridPlaybackProvenanceTest {
         val row = JSONObject().put("id", 35).put("hash", hash).put("files", JSONArray().put(file))
             .put("download_finished", true).put("download_present", true).put("download_state", "cached")
         val calls = mutableListOf<String>()
+        val writes = mutableListOf<String>()
         val redirects = mutableListOf<Boolean>()
         var onOpen: (String) -> Unit = {}
         var onRequest: (String) -> Unit = {}
@@ -690,7 +753,7 @@ class DebridPlaybackProvenanceTest {
                 override fun connect() = Unit
                 override fun disconnect() = Unit
                 override fun usingProxy() = false
-                override fun getOutputStream() = ByteArrayOutputStream()
+                override fun getOutputStream() = ByteArrayOutputStream().also { writes += path }
                 private val path = url.path.substringAfterLast('/')
                 override fun getResponseCode(): Int {
                     calls += path

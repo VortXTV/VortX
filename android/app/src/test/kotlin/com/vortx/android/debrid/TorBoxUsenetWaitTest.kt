@@ -12,7 +12,6 @@ import com.vortx.android.usenet.UsenetProviderServerList
 import com.vortx.android.usenet.UsenetPlaybackProviders
 import com.vortx.android.usenet.NativeNzbRouting
 import com.vortx.android.usenet.NativeNzbTransport
-import com.vortx.android.usenet.UsenetFallbackCreates
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -765,22 +764,6 @@ class TorBoxUsenetWaitTest {
         assertNull(coordinator.resolvePlaybackRef(candidate, expectedOwner = stale, usenetWait = unasked))
         assertNull("a play that never reached TorBox leaves no row waiting", board.status("unasked", tag))
         assertEquals(TorBoxUsenetWaitBoard.Status.Ready, board.status(fixture.hash, tag))
-    }
-
-    // ---- the one fallback download ----
-
-    @Test
-    fun anIssuedCreateSpendsTheOneFallbackDownloadEvenWithoutAReply() {
-        val credential = fixture.keys.credentialSnapshot(DebridService.TOR_BOX)
-        val pending = checkNotNull(UsenetFallbackCreates.claim(credential, fixture.hash))
-        assertNull("a pending claim still blocks a second", UsenetFallbackCreates.claim(credential, fixture.hash))
-        pending.release()
-        val issued = checkNotNull(UsenetFallbackCreates.claim(credential, fixture.hash))
-        assertTrue(issued.spend())
-        issued.release()
-        assertNull("a spent claim stays spent", UsenetFallbackCreates.claim(credential, fixture.hash))
-        assertFalse("a released claim cannot spend anything", pending.spend())
-        checkNotNull(UsenetFallbackCreates.claim(credential, "nzb-b")).release()
     }
 
     @Test

@@ -416,6 +416,9 @@ internal class DebridCoordinator(
             throw IllegalStateException("Usenet routes are off for this add-on. Change them in Add-ons.")
         if ((nativeUsenetEnabled || protectedRuntime != null) && !candidate.hasDirectUrl && candidate.usenetUrls.isNotEmpty()) {
             // This branch is exclusive: native mode never falls through to Kotlin NntpClient/ProgressiveSession.
+            // Bind both cache reads and the optional fallback to the account selected before local work.
+            val torBoxRevision = if (routes.permitsCloudNzb) keys.credentialSnapshot(DebridService.TOR_BOX)
+                .takeIf { it.owner == owner && it.key.isNotBlank() && it.revision >= 0 }?.revision else null
             val providerRead = usenetProviderStore?.snapshot(owner)
             val providerRevision = when (providerRead) {
                 is UsenetProviderRead.Available -> providerRead.revision
@@ -465,9 +468,6 @@ internal class DebridCoordinator(
                     releaseMemory.rememberProtected(it, memoryGeneration, candidate.usenetUrls, releaseAttempts.reports, opened)
                 }
             }
-            // Keep the account selected before trying local providers, without retaining its key.
-            val torBoxRevision = if (routes.permitsCloudNzb) keys.credentialSnapshot(DebridService.TOR_BOX)
-                .takeIf { it.owner == owner && it.key.isNotBlank() && it.revision >= 0 }?.revision else null
             var fallbackClaim: UsenetFallbackCreates.Claim? = null
             val routed = try {
                 NativeNzbRouting.resolve(
@@ -506,7 +506,7 @@ internal class DebridCoordinator(
                         try {
                             resolver.resolveUsenet(url, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx,
                                 episode, owner, allowCreate = allowCreate, wait = usenetWait, addonSelection = selection,
-                                fallbackClaim = fallbackClaim)
+                                expectedRevision = torBoxRevision, fallbackClaim = fallbackClaim)
                         } catch (notCached: DebridResolver.DebridException.NotCached) {
                             // No TorBox job and none may start: the route reports the own providers' failure instead.
                             if (allowCreate) throw notCached else null
