@@ -355,8 +355,8 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
             SeriesSubtitleMemory.recordOn(seriesKey: "bound", language: tag, kind: .addon, forced: true)
             let missing = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: signsOnly + nextSubs,
                 preferences: prefs(.always), memory: SeriesSubtitleMemory.choice(for: "bound"))
-            check("a forced file with missing evidence cannot become embedded or full",
-                  missing.forcedInstallation == nil && !missing.visible && missing.external == .none)
+            check("a forced file with missing evidence cannot be recovered by URL or become embedded or full",
+                  missing.forcedFile != nil && missing.forcedInstallation == nil && !missing.visible && missing.external == .none)
         }
         let prior = try JSONDecoder().decode(SeriesSubtitleChoice.self, from: Data(
             #"{"enabled":true,"language":"en","kind":"addon","forced":false,"ts":100}"#.utf8))
@@ -555,6 +555,13 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
                     && source.contains("seriesSubtitleHold.freeze(")
                     && source.contains("memory: seriesSubtitleHold.memory(")
                     && source.components(separatedBy: "seriesSubtitleHold.clear()").count >= 4)
+            let reapply = source.components(separatedBy: "private func reapplySubtitleChoice(").last?
+                .components(separatedBy: "case let .external(urlStr, _, _):").last?
+                .components(separatedBy: "addonSubs.first(where:").first ?? ""
+            check("\(name) checks the forced installation before any engine recovery by URL",
+                  reapply.contains("subtitleLoadDecision(TrackPreferences.current).forcedFile") &&
+                  reapply.contains("applySubtitleDecision(track: -1, visible: false)") &&
+                  reapply.contains("if file.installation != nil") && reapply.contains("autoAddonSubTried = false"))
             let memoryUses = lines.filter { $0.contains("SeriesSubtitleMemory.") }
             check("\(name) never reaches the subtitle memory through the unfenced series key",
                   !memoryUses.isEmpty && memoryUses.allSatisfy { line in

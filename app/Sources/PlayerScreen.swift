@@ -16096,6 +16096,16 @@ struct PlayerScreen: View {
             noteEmbeddedSubtitleTiming(id)
             coordinator.player?.setSubtitleTrack(id)
         case let .external(urlStr, _, _):
+            if let file = subtitleLoadDecision(TrackPreferences.current).forcedFile {
+                // A new mount can reuse a download URL for another role or installation. Let the
+                // current inventory restore this series choice, even if its listing arrives later.
+                coordinator.player?.applySubtitleDecision(track: -1, visible: false)
+                if file.installation != nil {
+                    userPickedSubtitle = false
+                    autoAddonSubTried = false
+                }
+                return
+            }
             // Re-enter the installed-source guarded-byte route, so the timing coordinator mounts it again.
             if let source = addonSubs.first(where: { $0.url == urlStr }) {
                 selectAddonSubtitle(source)
@@ -16106,7 +16116,7 @@ struct PlayerScreen: View {
         case let .pooled(id):
             if let sub = pooledSubs.first(where: { $0.id == id }) { selectPooledSubtitle(sub, auto: true) }
         }
-        VXProbe.log("subs", "re-applied explicit pick across engine switch: \(choice)")
+        VXProbe.log("subs", "re-applied explicit pick across engine switch")
     }
 
     /// Contribute the file's REAL audio + subtitle track languages to the community language index with

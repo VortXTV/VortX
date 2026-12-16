@@ -24,8 +24,10 @@ struct SubtitleLoadDecision: Equatable {
     let visible: Bool
     let external: ExternalFallback
     let source: Source
-    /// Match an existing installed response only. This never authorizes an external search.
-    var forcedInstallation: String? = nil
+    /// A forced file with no reliable identity still vetoes recovery by a reused download URL.
+    struct ForcedFile: Equatable { let installation: String? }
+    var forcedFile: ForcedFile? = nil
+    var forcedInstallation: String? { forcedFile?.installation }
 }
 
 /// Per-series subtitle continuity. The viewer's remembered choice wins over the global policy (an explicit Off
@@ -44,8 +46,9 @@ enum SeriesSubtitleContinuity {
         }
         if memory.enabled && memory.kind == .addon && memory.forced {
             // Missing or unverified installation evidence must never turn signs into full dialogue.
+            let installation = memory.language == nil ? nil : memory.forcedInstallation
             return SubtitleLoadDecision(track: -1, visible: false, external: .none, source: .seriesMemory,
-                                        forcedInstallation: memory.language == nil ? nil : memory.forcedInstallation)
+                                        forcedFile: .init(installation: installation))
         }
         let remembered = memory.language.flatMap {
             rememberedTrack(subtitles, language: $0, forced: memory.forced, reject: p.rejectTerms)
