@@ -65,6 +65,10 @@ export function mountMdblistLists(host: HTMLElement): void {
   if (!section) return;
   const key = getSettings().mdblistKey.trim();
   const identity = key ? `${storageKey}\n${key}` : null;
+  const previous = inflight ?? cache?.identity;
+  if (previous?.startsWith(`${storageKey}\n`) && previous !== identity && storedIds(storageKey).length) {
+    saveIds(storageKey, []);
+  }
   // Another profile or key: a load still running for the old one must never paint here.
   if ((inflight !== null && inflight !== identity) || (cache && cache.identity !== identity)) abandonLoad();
   if (!key) {
@@ -74,7 +78,7 @@ export function mountMdblistLists(host: HTMLElement): void {
   }
   if (cache?.identity !== identity) cache = null;
   if (inflight === identity) paint(section, storageKey, cache?.snapshot ?? null, "Loading your lists");
-  else if (cache && Date.now() - cache.snapshot.at < REFRESH_MS) paint(section, storageKey, cache.snapshot);
+  else if (cache && Date.now() >= cache.snapshot.at && Date.now() - cache.snapshot.at < REFRESH_MS) paint(section, storageKey, cache.snapshot);
   else void load(storageKey, key, `${storageKey}\n${key}`);
 }
 
@@ -104,16 +108,30 @@ async function load(storageKey: string, key: string, identity: string): Promise<
     if (ticket === generation) abandonLoad();
     return;
   }
+  const previous = cache?.identity === identity ? cache.snapshot : null;
   const snapshot: Snapshot = { at: Date.now(), lists: [], quota: null, failure: null, rows: new Map(), rowFailure: null };
   if (!mine.ok) {
+    if (mine.failure === "invalidKey" || mine.failure === "forbidden") {
+      saveIds(storageKey, []);
+    } else if (previous) {
+      snapshot.lists = previous.lists;
+      snapshot.rows = new Map(previous.rows);
+      snapshot.quota = previous.quota;
+    }
     snapshot.failure = mine.failure;
     if (mine.failure === "dailyLimit") snapshot.quota = { limit: null, remaining: 0, resetEpochSeconds: null };
   } else {
     snapshot.lists = mine.value.lists;
     snapshot.quota = mine.value.quota;
-    const shown = effectiveShownLists(storedIds(storageKey), snapshot.lists.map((list) => list.id));
+    const chosen = storedIds(storageKey);
+    const shown = effectiveShownLists(chosen, snapshot.lists.map((list) => list.id));
+    if (chosen.length !== shown.length) saveIds(storageKey, shown);
     for (const id of shown) {
-      const stop = await readRow(snapshot, id, key, isCurrent);
+      const prior = previous?.rows.get(id);
+      if (prior) snapshot.rows.set(id, prior);
+    }
+    for (const id of shown) {
+      const stop = await readRow(snapshot, storageKey, id, key, isCurrent);
       if (!isCurrent()) {
         if (ticket === generation) abandonLoad();
         return;
@@ -127,27 +145,33 @@ async function load(storageKey: string, key: string, identity: string): Promise<
 }
 
 /** Reads one list into the snapshot. True when the failure means no more requests should go out now. */
-async function readRow(snapshot: Snapshot, id: number, key: string, isCurrent: () => boolean): Promise<boolean> {
+async function readRow(snapshot: Snapshot, storageKey: string, id: number, key: string, isCurrent: () => boolean): Promise<boolean> {
   const stopped = () => snapshot.rowFailure !== null && STOPS_ALL.has(snapshot.rowFailure);
   if (!isCurrent() || stopped()) return true;
   if (snapshot.quota?.remaining === 0) {
     snapshot.rowFailure = "dailyLimit";
     return true;
   }
-  const result = await fetchListItems(id, key, MDBLIST_ITEM_CAP, undefined, () => isCurrent() && !stopped());
+  const selected = () => storedIds(storageKey).includes(id);
+  const result = await fetchListItems(id, key, MDBLIST_ITEM_CAP, undefined, () => isCurrent() && selected() && !stopped());
   if (!isCurrent()) return true;
   // Another toggle can stop the entire snapshot while this request is in flight. A late
   // authorisation refusal must still clear private rows, even if the quota ran out first.
   const refused = !result.ok && (result.failure === "invalidKey" || result.failure === "forbidden");
-  if (stopped() && !refused) return true;
+  if ((!selected() || stopped()) && !refused) return true;
   if (result.ok) {
-    snapshot.rows.set(id, listPosterItems(result.value.entries));
+    if (!result.value.partialFailure || !snapshot.rows.has(id)) snapshot.rows.set(id, listPosterItems(result.value.entries));
     snapshot.quota = result.value.quota ?? snapshot.quota;
   }
   const failure = !result.ok ? result.failure : snapshot.quota?.remaining === 0 ? "dailyLimit" : result.value.partialFailure;
   if (!failure) return false;
   snapshot.rowFailure = failure;
-  if (failure === "invalidKey" || failure === "forbidden") snapshot.rows.clear();
+  if (refused) {
+    snapshot.lists = [];
+    snapshot.rows.clear();
+    snapshot.failure = failure;
+    saveIds(storageKey, []);
+  }
   if (failure === "dailyLimit") snapshot.quota = { limit: snapshot.quota?.limit ?? null, remaining: 0, resetEpochSeconds: snapshot.quota?.resetEpochSeconds ?? null };
   return STOPS_ALL.has(failure);
 }
@@ -155,9 +179,11 @@ async function readRow(snapshot: Snapshot, id: number, key: string, isCurrent: (
 async function toggle(section: HTMLElement, storageKey: string, id: number, show: boolean): Promise<void> {
   const current = cache;
   if (inflight !== null || !current || mounted !== section || !section.isConnected || !ownsLists(storageKey, current.identity)) return;
-  const ids = storedIds(storageKey).filter((stored) => stored !== id);
-  saveIds(storageKey, show ? [...ids, id] : ids);
   const snapshot = current.snapshot;
+  const chosen = storedIds(storageKey);
+  if (!snapshot.lists.some((list) => list.id === id) || show === chosen.includes(id) ||
+      (show && chosen.length >= MDBLIST_MAX_SHOWN_LISTS)) return;
+  saveIds(storageKey, show ? [...chosen, id] : chosen.filter((stored) => stored !== id));
   if (!show) {
     snapshot.rows.delete(id);
     paintMounted(current.identity, storageKey, snapshot);
@@ -167,7 +193,7 @@ async function toggle(section: HTMLElement, storageKey: string, id: number, show
   const ticket = generation;
   const isCurrent = () => ticket === generation && cache === current && ownsLists(storageKey, current.identity);
   paintMounted(current.identity, storageKey, snapshot, "Loading titles");
-  await readRow(snapshot, id, key, isCurrent);
+  await readRow(snapshot, storageKey, id, key, isCurrent);
   if (isCurrent()) paintMounted(current.identity, storageKey, snapshot);
 }
 
