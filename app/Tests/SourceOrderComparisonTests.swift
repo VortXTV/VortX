@@ -303,6 +303,32 @@ struct VortxCABI: VortxRuntimeABI {
             titleMatch: SourceTitleMatch.Target(title: "Private Ocean Festival", year: 2026),
             titleMatchThreshold: 90, manualOnlyGroups: ["pending"])
         require(strict.0.count == 2 && strict.1 == fallback, "a provisional title match cannot hide the only settled fallback")
+        let archive = try stream(#"{"rarUrls":[["opaque",4]]}"#)
+        let low = try stream(#"{"name":"Film.2024.480p.CAM","url":"https://fixture.invalid/cam.mp4"}"#)
+        let sorted = StreamRanking.capturedPresentation([group([archive, low])], preferences: displayWorker,
+            continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+        require(sorted.0.flatMap(\.streams) == [low, archive] && sorted.1 == low,
+            "an unavailable archive cannot outrank an admitted low quality row")
+        let movie = SourceTitleMatch.Target(title: "Example Movie", year: 2024)
+        let other = try stream(#"{"name":"Different.Film.2024.1080p.mkv","url":"https://fixture.invalid/other.mp4"}"#)
+        let exact = try stream(#"{"name":"Example.Movie.2024.1080p.mkv","url":"https://fixture.invalid/exact.mp4"}"#)
+        for order in [[other, archive], [archive, other]] {
+            let restored = StreamRanking.titleMatched([group(order)], target: movie, threshold: 90)
+            require(restored.flatMap(\.streams) == order, "a refusal cannot suppress the title fallback")
+            let kept = StreamRanking.titleMatched([group(order), group([exact], id: "exact")], target: movie, threshold: 90)
+            require(kept.flatMap(\.streams) == [archive, exact], "a real title match still filters the other film")
+            let pending = StreamRanking.capturedPresentation([group(order), group([exact], id: "waiting")],
+                preferences: displayWorker, continuity: nil, pin: nil, sticky: nil,
+                providerPenalty: nil, debridCachedHashes: [], titleMatch: movie, titleMatchThreshold: 90,
+                manualOnlyGroups: ["waiting"])
+            require(pending.1 == other && pending.0.flatMap(\.streams).contains(archive)
+                && pending.0.flatMap(\.streams).contains(exact),
+                "a refusal next to a pending match preserves the settled choice")
+        }
+        let separate = StreamRanking.capturedPresentation([group([archive]), group([other], id: "other")],
+            preferences: displayWorker, continuity: nil, pin: nil, sticky: nil, providerPenalty: nil,
+            debridCachedHashes: [], titleMatch: movie, titleMatchThreshold: 90)
+        require(separate.1 == other && separate.0.count == 2, "an archive-only provider cannot hide a film")
         let third = try row("1080p WEB-DL", file: 3, hash: "instant")
         let hidden = try row("hidden 2160p")
         let cam = try row("1080p CAM")

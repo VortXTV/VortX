@@ -97,10 +97,10 @@ internal class VortxRankingShadow(
             if (!admitted() || !current()) return@launch
             val category = if (input.mode == Mode.GRADE) "source_grade" else "source_order"
             if (input.overLimit) {
-                // Trailers are never ranked. Look only for a pair, off the publication thread.
+                // Count only feature candidates. Look only for a pair, off the publication thread.
                 val comparable = withContext(Dispatchers.Default) {
                     input.displayed.asSequence().flatMap { it.streams.asSequence() }
-                        .filterNot { it.isYouTubeTrailer }.take(2).count() == 2
+                        .filter { it.isFeatureCandidate }.take(2).count() == 2
                 }
                 if (comparable && admitted() && current()) report("$category skipped=over_limit")
                 return@launch
@@ -136,7 +136,7 @@ internal class VortxRankingShadow(
 
     private fun rows(groups: List<StreamGroup>): List<Row>? {
         if (!bounded(groups)) return null
-        return groups.flatMap { group -> group.streams.filterNot { it.isYouTubeTrailer }.map { Row(group, it) } }
+        return groups.flatMap { group -> group.streams.filter { it.isFeatureCandidate }.map { Row(group, it) } }
             .takeIf { it.size >= 2 }
     }
 

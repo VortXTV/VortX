@@ -1128,11 +1128,12 @@ object StreamRanking {
         if (threshold <= 0 || target == null) return groups
         val kept = groups.mapNotNull { group ->
             val streams = group.streams.filter {
-                SourceTitleMatch.passes(listOf(it.filename, it.description, it.title), target, threshold)
+                it.archive != null || SourceTitleMatch.passes(listOf(it.filename, it.description, it.title), target, threshold)
             }
             if (streams.isEmpty()) null else group.copy(streams = streams)
         }
-        return kept.ifEmpty { groups }
+        // Keep refusal rows visible, but they cannot suppress the fallback for ordinary sources.
+        return if (kept.any { group -> group.streams.any { it.archive == null } }) kept else groups
     }
 
     fun applyUserFilters(

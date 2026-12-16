@@ -53,6 +53,18 @@ class VortxRankingShadowTest {
         override fun delta(handle: Long): String = error("Unexpected delta")
     }
 
+    @Test fun displayedArchiveIsNotASecondRankingCandidate() = runBlocking {
+        val archive = EngineState.parseStreamGroups("""{"streams":[{"content":{"type":"Ready","content":[
+            {"rarUrls":null,"url":"https://fixture.invalid/denied"}]}}]}""").single().streams.single()
+        val fake = Fake { reply("0", "1") }
+        val shadow = VortxRankingShadow({ true }, fake, {})
+        shadow.compare(this, input(listOf(first, archive))) { true }?.join()
+        assertEquals(0, fake.opens)
+        shadow.compare(this, input(listOf(first, archive, second))) { true }?.join()
+        assertEquals(1, fake.opens)
+        assertEquals(2, JSONObject(fake.requests.single()).getJSONArray("streams").length())
+    }
+
     @Test fun offAndStaleDoNoNativeWork() = runBlocking {
         val fake = Fake { good }
         val reports = mutableListOf<String>()

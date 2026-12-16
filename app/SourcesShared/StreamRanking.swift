@@ -801,6 +801,8 @@ enum StreamRanking {
     /// same semantic key/computation; this helper never reads mutable preferences.
     private static func score(_ s: CoreStream, debridCachedHashes: Set<String>,
                               preferredAudioLanguages: [String], preferences: ScorePreferences) -> Int {
+        // Display-only refusals follow ordinary rows, including unavailable releases.
+        guard s.archive == nil else { return -1_000_000 }
         // A coordinator-confirmed debrid cache hit adjusts the score, so it must NOT share a memo entry with
         // the same stream scored without the cached set (that would leak a hit-adjusted score into an empty-set
         // call and vice-versa). Earlier this BYPASSED the memo for cached hits, but that made every cached
@@ -1467,12 +1469,13 @@ enum StreamRanking {
         guard threshold > 0, let target else { return groups }
         let kept = groups.compactMap { group -> CoreStreamSourceGroup? in
             let streams = group.streams.filter {
-                SourceTitleMatch.passes(texts: [$0.behaviorHints?.filename, $0.description, $0.name],
+                $0.archive != nil || SourceTitleMatch.passes(texts: [$0.behaviorHints?.filename, $0.description, $0.name],
                                         target: target, threshold: threshold)
             }
             return streams.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: streams)
         }
-        return kept.isEmpty ? groups : kept
+        // Keep refusal rows visible, but they cannot suppress the fallback for ordinary sources.
+        return kept.contains { group in group.streams.contains { $0.archive == nil } } ? kept : groups
     }
 
     static func applyUserFilters(_ groups: [CoreStreamSourceGroup], debridCachedHashes: Set<String> = []) -> [CoreStreamSourceGroup] {
@@ -1586,7 +1589,9 @@ enum StreamRanking {
         }
         // The optional fallback can restore only rows admitted by all ordinary/parental filters.
         var groups = titleMatched(admitted, target: titleMatch, threshold: titleMatchThreshold)
-        if !manualOnlyGroups.isEmpty, groups.allSatisfy({ manualOnlyGroups.contains($0.id) }) {
+        if !manualOnlyGroups.isEmpty, groups.allSatisfy({ group in
+            manualOnlyGroups.contains(group.id) || group.streams.allSatisfy { $0.archive != nil }
+        }) {
             // Without the pending file every settled row missed the optional
             // title filter. Preserve that fallback until all servers reply.
             let matched = groups
