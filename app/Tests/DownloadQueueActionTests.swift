@@ -8,6 +8,7 @@ struct DownloadRecord: Equatable {
     var heldForOwner: Bool?
     var macDownloadLocationID: UUID?
     var bytesDone: Int64 = 200
+    var hlsProgress: Double?
     var hlsRelativePath: String?
     let groupingKey: String
     let name: String
@@ -178,8 +179,23 @@ enum DownloadQueueActionTests {
         precondition(host.attempts.count == 1)
         host.assetTaskForRecord[row.id] = nil
         precondition(host.retryAction(for: row) == .start)
-        let failed = DownloadRecord(groupingKey: "series", name: "02", state: .failed)
+        row.hlsProgress = 0.25
+        host.current = row
+        guard host.retryAction(for: row) == .restart else {
+            print("FAIL time-only HLS progress loses the restart warning")
+            exit(1)
+        }
+        host.assetTaskForRecord[row.id] = .init(state: .suspended)
+        precondition(host.retryAction(for: row) == .resume)
+        host.assetTaskForRecord[row.id] = nil
+        var failed = DownloadRecord(groupingKey: "series", name: "02", state: .failed)
         precondition(host.retryAction(for: failed) == .restart)
+        failed.bytesDone = 0
+        failed.hlsProgress = 0.25
+        precondition(host.retryAction(for: failed) == .restart)
+        failed.hlsProgress = 0
+        precondition(host.retryAction(for: failed) == .retry)
+        print("PASS cold and suspended HLS retries retain time coverage warnings")
         #else
         guard host.retryAction(for: row) == nil else {
             print("FAIL unsupported HLS has a retry button")

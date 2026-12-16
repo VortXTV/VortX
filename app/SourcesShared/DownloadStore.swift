@@ -145,10 +145,13 @@ final class DownloadStore: ObservableObject {
             migrated.setHLSProgress(record.fractionComplete)
             // Some older callbacks supplied an absolute URL without a base. Only adopt a package
             // whose location can still be proved to be inside this app's current container.
-            if let path = record.hlsRelativePath, path.hasPrefix("/"),
+            #if os(iOS)
+            if record.state == .completed, record.localFilename == "\(record.id.uuidString).movpkg",
+               let path = record.hlsRelativePath, path.hasPrefix("/"),
                let relative = DownloadPackageSize.relativePath(for: URL(fileURLWithPath: path)) {
                 migrated.hlsRelativePath = relative
             }
+            #endif
             return migrated
         }.sorted { $0.addedAt > $1.addedAt }
         for record in records where record.isHLSOffline { measureInstalledPackage(record) }
@@ -340,14 +343,10 @@ final class DownloadStore: ObservableObject {
             guard record.macDownloadLocationID == nil else { return nil }
             #if os(iOS)
             guard DownloadRecord.isSafeHLSPackageRelativePath(relative) else { return nil }
-            let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).resolvingSymlinksInPath()
             let candidate = fileURL(for: record)
-            let resolved = candidate.resolvingSymlinksInPath()
-            guard resolved.path.hasPrefix(home.path + "/"), resolved.pathExtension.lowercased() == "movpkg",
-                  let attributes = try? candidate.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-                  attributes.isDirectory == true, attributes.isSymbolicLink == false,
-                  fileManager.isReadableFile(atPath: resolved.path) else { return nil }
-            return resolved
+            guard DownloadPackageSize.relativePath(for: candidate) == relative,
+                  fileManager.isReadableFile(atPath: candidate.path) else { return nil }
+            return candidate.resolvingSymlinksInPath()
             #else
             return nil
             #endif
@@ -462,19 +461,32 @@ final class DownloadStore: ObservableObject {
     func remove(id: UUID) {
         guard let idx = records.firstIndex(where: { $0.id == id }) else { return }
         let record = records[idx]
-        guard let url = storedFileURL(for: record) else { return }
-        #if os(macOS)
-        if let location = record.macDownloadLocationID {
-            let locations = MacDownloadLocations.shared
-            if let filename = record.macDownloadFilename, let fileID = record.macDownloadStagedFileID,
-               !locations.removeOwnedFile(location: location, filename: filename, fileID: fileID,
-                                          bytes: record.macDownloadStagedBytes) { return }
+        if record.isHLSPackage {
+            // An invalid index row can still be removed without unlinking an unowned asset.
+            #if os(iOS)
+            if record.state == .completed, record.localFilename == "\(id.uuidString).movpkg",
+               let url = validatedPlaybackURL(for: record),
+               !records.enumerated().contains(where: { offset, other in
+                   offset != idx && other.isHLSOffline && fileURL(for: other).resolvingSymlinksInPath().path == url.path
+               }) {
+                try? fileManager.removeItem(at: url)
+            }
+            #endif
         } else {
+            guard let url = storedFileURL(for: record) else { return }
+            #if os(macOS)
+            if let location = record.macDownloadLocationID {
+                let locations = MacDownloadLocations.shared
+                if let filename = record.macDownloadFilename, let fileID = record.macDownloadStagedFileID,
+                   !locations.removeOwnedFile(location: location, filename: filename, fileID: fileID,
+                                              bytes: record.macDownloadStagedBytes) { return }
+            } else {
+                try? fileManager.removeItem(at: url)
+            }
+            #else
             try? fileManager.removeItem(at: url)
+            #endif
         }
-        #else
-        try? fileManager.removeItem(at: url)
-        #endif
         #if os(iOS) || os(macOS)
         DownloadSubtitleFile.removeDownload(id, in: DownloadSubtitleFile.applicationSupport)
         #endif
@@ -525,6 +537,8 @@ final class DownloadStore: ObservableObject {
         for record in rows {
             let bytes: Int64
             if record.isHLSPackage {
+                if record.hlsRelativePath == nil, record.state == .queued || record.state == .failed,
+                   record.fractionComplete == 0 { continue }
                 guard let measured = packageBytes(record) else { return nil }
                 bytes = measured
             } else if onDisk {

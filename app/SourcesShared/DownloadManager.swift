@@ -970,7 +970,8 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         return DownloadRetryAction.forTransfer(
             state: record.state, bytesDone: record.bytesDone, canResume: canResume,
-            external: record.macDownloadLocationID != nil, held: record.heldForOwner == true)
+            external: record.macDownloadLocationID != nil, held: record.heldForOwner == true,
+            hasTimeCoverage: (record.hlsProgress ?? 0) > 0)
     }
 
     /// A stale button must not requeue a replacement or turn a displayed Resume into a known restart.
@@ -2354,7 +2355,10 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 }
                 let id = self.recordForAssetTask[taskId] ?? taskDesc.flatMap { UUID(uuidString: $0) }
                 self.recordForAssetTask[taskId] = nil
-                if let id { self.assetTaskForRecord[id] = nil; self.lastProgressPush[id] = nil }
+                if let id, self.assetTaskForRecord[id]?.taskIdentifier == taskId {
+                    self.assetTaskForRecord[id] = nil
+                    self.lastProgressPush[id] = nil
+                }
                 self.fillAvailableSlots()
             }
             return
@@ -2377,7 +2381,9 @@ extension DownloadManager: URLSessionDownloadDelegate {
             guard let id = self.recordForAssetTask[taskId] ?? taskDesc.flatMap({ UUID(uuidString: $0) }),
                   let record = self.store.record(id: id),
                   HLSBackgroundRecoveryPolicy.accepts(self.recoveryCandidate(for: record), for: .hlsAsset),
+                  (self.assetTaskForRecord[id]?.taskIdentifier ?? taskId) == taskId,
                   (record.taskIdentifier == nil || record.taskIdentifier == taskId) else {
+                self.recordForAssetTask[taskId] = nil
                 if let location = self.hlsAssetLifecycle.discard(taskIdentifier: taskId) {
                     self.cleanupHLSAsset(at: location, taskIdentifier: taskId)
                 }
@@ -2475,7 +2481,8 @@ extension DownloadManager: AVAssetDownloadDelegate {
         let fraction = total > 0 && total.isFinite ? loaded / total : 0
         let taskId = assetDownloadTask.taskIdentifier
         Task { @MainActor [weak self] in
-            guard let self, let id = self.recordForAssetTask[taskId] else { return }
+            guard let self, let id = self.recordForAssetTask[taskId],
+                  self.assetTaskForRecord[id]?.taskIdentifier == taskId else { return }
             let now = ProcessInfo.processInfo.systemUptime
             if let last = self.lastProgressPush[id], now - last.at < 0.5 { return }
             self.lastProgressPush[id] = (bytes: 0, at: now)

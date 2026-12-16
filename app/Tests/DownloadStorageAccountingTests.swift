@@ -85,6 +85,15 @@ enum DownloadStorageAccountingTests {
                 check(size?.allocatedBytes == Int64(actual.compactMap { $0 }.reduce(0, +)), "allocated package \(i)")
             }
         }
+        var legacy = fixture("legacy.download")
+        legacy.remoteURL = "https://media.invalid/file.m3u8?format=hls"
+        let migrated = legacy.fractionComplete
+        legacy.setHLSProgress(migrated)
+        check(legacy.fractionComplete == 0.25 && legacy.bytesTotal == 0 && legacy.bytesDone == 0,
+              "a recovered HLS task retains coverage without a package filename")
+        check(DownloadRetryAction.forTransfer(state: .paused, bytesDone: legacy.bytesDone, canResume: false,
+                  external: false, held: false, hasTimeCoverage: (legacy.hlsProgress ?? 0) > 0) == .restart,
+              "migrated coverage still warns before restarting")
         let root = library.appendingPathComponent("0.movpkg", isDirectory: true)
         let relative = URL(fileURLWithPath: "Library/0.movpkg", isDirectory: true, relativeTo: home)
         check(DownloadPackageSize.relativePath(for: root, home: home) == "Library/0.movpkg"
@@ -94,6 +103,10 @@ enum DownloadStorageAccountingTests {
         check(DownloadPackageSize.measure(missing) == nil, "missing package is unknown")
         try fm.createDirectory(at: missing, withIntermediateDirectories: false)
         check(DownloadPackageSize.measure(missing)?.logicalBytes == 0, "an empty directory has no file payload")
+        let linkedFolder = home.appendingPathComponent("mirror", isDirectory: true)
+        try fm.createSymbolicLink(at: linkedFolder, withDestinationURL: library)
+        check(DownloadPackageSize.relativePath(for: linkedFolder.appendingPathComponent("0.movpkg"),
+                                               home: home) == nil, "a linked parent cannot alias an installed package")
         let alias = library.appendingPathComponent("alias.movpkg")
         try fm.createSymbolicLink(at: alias, withDestinationURL: root)
         check(DownloadPackageSize.relativePath(for: alias, home: home) == nil

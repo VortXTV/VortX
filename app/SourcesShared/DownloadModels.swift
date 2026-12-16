@@ -23,11 +23,11 @@ enum DownloadRetryAction: String {
     case start = "Start", retry = "Retry", resume = "Resume", restart = "Restart"
 
     static func forTransfer(state: DownloadState, bytesDone: Int64, canResume: Bool,
-                            external: Bool, held: Bool) -> Self? {
+                            external: Bool, held: Bool, hasTimeCoverage: Bool = false) -> Self? {
         guard !held, state == .paused || state == .failed else { return nil }
         if external { return .restart }
         if canResume { return .resume }
-        if bytesDone > 0 { return .restart }
+        if bytesDone > 0 || hasTimeCoverage { return .restart }
         return state == .failed ? .retry : .start
     }
 
@@ -597,7 +597,12 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
         }
     }
 
-    var isHLSPackage: Bool { isHLSOffline || localFilename.hasSuffix(".movpkg") }
+    var isHLSPackage: Bool {
+        if isHLSOffline || hlsProgress != nil || localFilename.hasSuffix(".movpkg") { return true }
+        // Reconnected legacy tasks can have a generic filename and the old time denominator.
+        return !isTorrent && state != .completed && bytesTotal == 10_000
+            && URL(string: remoteURL)?.pathExtension.lowercased() == "m3u8"
+    }
 
     mutating func setHLSProgress(_ fraction: Double) {
         hlsProgress = fraction.isFinite ? min(1, max(0, fraction)) : 0
@@ -632,7 +637,11 @@ struct DownloadPackageSize: Sendable, Equatable {
               let kind = try? package.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]),
               kind.isDirectory == true, kind.isSymbolicLink == false else { return nil }
         let relative = String(path.dropFirst(prefix.count))
-        return DownloadRecord.isSafeHLSPackageRelativePath(relative) ? relative : nil
+        // Accept the system's spelling of the home directory or its canonical root, but never
+        // a link inside it. A late duplicate callback must not delete an installed package by alias.
+        guard package.path == path || package.path == home.appendingPathComponent(relative).path,
+              DownloadRecord.isSafeHLSPackageRelativePath(relative) else { return nil }
+        return relative
     }
 
     /// Only invoked off the UI thread. A partial enumeration is an unknown measurement.
