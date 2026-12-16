@@ -10,16 +10,18 @@ import SwiftUI
 /// the only surface that mentions the feature. The add flows are the only place a network call originates
 /// until a server exists.
 struct MediaServersSettingsView: View {
+    var addFirst = false
     @ObservedObject private var profiles = ProfileStore.shared
     @ObservedObject private var core = CoreBridge.shared
 
     var body: some View {
-        MSAccountSettings(store: MediaServerStore.shared).id(MediaServerOwner.current)
+        MSAccountSettings(store: MediaServerStore.shared, addFirst: addFirst).id(MediaServerOwner.current)
     }
 }
 
 private struct MSAccountSettings: View {
     @ObservedObject var store: MediaServerStore
+    let addFirst: Bool
     @State private var adding: MediaServerKind?
     @State private var syncLogins = MediaServerStore.shared.syncLogins
     @State private var rememberEditions = false
@@ -36,6 +38,7 @@ private struct MSAccountSettings: View {
                 Text("A VortX profile PIN only unlocks this profile. It does not switch Plex Home users or change server permissions.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 if let owner = MediaServerOwner.current, store.isCurrent {
+                    if addFirst { addControls(owner) }
                     if store.servers.isEmpty {
                         Text("If you connected a server before this update, sign in again to confirm its owner.")
                             .font(Theme.Typography.label)
@@ -67,11 +70,7 @@ private struct MSAccountSettings: View {
                         MSServerCard(record: record, owner: owner) { if owner == MediaServerOwner.current { store.remove(id: record.id) } }
                     }
 
-                    if let kind = adding {
-                        MSAddServerFlow(owner: owner, kind: kind, onDone: { adding = nil }, onCancel: { adding = nil }).id(owner)
-                    } else {
-                        addSection
-                    }
+                    if !addFirst { addControls(owner) }
                 } else {
                     Text("Media servers require an unlocked adult profile on the main account.")
                         .font(Theme.Typography.label)
@@ -83,6 +82,14 @@ private struct MSAccountSettings: View {
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .onValueChange(of: MediaServerOwner.current) { _ in adding = nil }
+    }
+
+    @ViewBuilder private func addControls(_ owner: MediaServerOwner) -> some View {
+        if let kind = adding {
+            MSAddServerFlow(owner: owner, kind: kind, onDone: { adding = nil }, onCancel: { adding = nil }).id(owner)
+        } else {
+            addSection
+        }
     }
 
     private var addSection: some View {

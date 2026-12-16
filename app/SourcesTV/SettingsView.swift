@@ -178,6 +178,11 @@ struct SettingsView: View {
                 .navigationDestination(for: TVSettingsCategory.self) { category in
                     settingsCategoryPage(category)
                 }
+                .navigationDestination(for: TVSettingsSearch.Destination.self) { destination in
+                    settingsSearchPage(destination)
+                }
+                .onChange(of: profiles.activeID) { settingsQuery = "" }
+                .onChange(of: account.credentialBoundaryGeneration) { settingsQuery = "" }
         }
         .fullScreenCover(isPresented: $showDiagExport, onDismiss: {
             VXDiagExport.shared.stop()
@@ -245,7 +250,16 @@ struct SettingsView: View {
                 Text("Settings").screenTitleStyle()
                 searchSection
                 if isSearching {
-                    if !hasAnySettingsMatch { noSettingsMatchSection }
+                    let destinations = settingsSearch?.matches(settingsQuery) ?? []
+                    if destinations.isEmpty && matchingSettingsSections.isEmpty { noSettingsMatchSection }
+                    ForEach(destinations, id: \.self) { destination in
+                        NavigationLink(value: destination) {
+                            Label(searchTitle(destination.action), systemImage: "arrow.right.circle")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(Theme.Space.md)
+                        }
+                        .buttonStyle(RowFocusStyle())
+                    }
                     ForEach(matchingSettingsSections, id: \.self) { id in
                         settingsSection(id)
                     }
@@ -348,9 +362,55 @@ struct SettingsView: View {
         SettingsSearchSection.matchingSections(for: settingsQuery)
     }
 
-    /// True when at least one section matches the current query (drives the empty-state card).
-    private var hasAnySettingsMatch: Bool {
-        !matchingSettingsSections.isEmpty
+    private var settingsSearch: TVSettingsSearch? {
+        TVSettingsSearch(profileID: profiles.active?.id, accountGeneration: account.credentialBoundaryGeneration,
+                         unlocked: !profiles.needsPicker && profiles.pickerPresentation().pinChallenge == nil,
+                         isKids: profiles.active?.isKids != false || ProfileStore.activeIsKids(),
+                         canAddServer: MediaServerOwner.current != nil, shipsTopShelf: Self.shipsTopShelf)
+    }
+
+    private func searchTitle(_ action: TVSettingsSearch.Action) -> String {
+        switch action {
+        case .topShelf: return String(localized: "Top Shelf")
+        case .addServer: return String(localized: "Add a server")
+        case .watchParty: return String(localized: "Watch Party")
+        case .subtitleTiming: return SubtitleTimingContract.S_NAME.text
+        case .subtitleStyle: return String(localized: "Subtitle Style")
+        }
+    }
+
+    // Keep the query on the landing page. Remote Back pops only the control.
+    @ViewBuilder private func settingsSearchPage(_ destination: TVSettingsSearch.Destination) -> some View {
+        if isSearching, settingsSearch?.admits(destination) == true {
+            switch destination.action {
+            case .addServer:
+                MediaServersSettingsView(addFirst: true)
+            case .topShelf:
+                searchControl { section("Appearance") { topShelfSettings } }
+            case .watchParty:
+                searchControl { section("Appearance") { WatchPartySettingsToggle() } }
+            case .subtitleTiming:
+                searchControl {
+                    section("Audio & Subtitles") {
+                        subtitleTimingControls(isOn: $autoSubtitleTiming, name: SubtitleTimingContract.S_NAME.text,
+                                               detail: SubtitleTimingContract.S_DESCRIPTION.text)
+                    }
+                }
+            case .subtitleStyle:
+                searchControl { subtitleSection }
+            }
+        } else {
+            Text("This setting is no longer available.")
+        }
+    }
+
+    private func searchControl<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        ScrollView {
+            content()
+                .padding(.horizontal, Theme.Space.screenEdge)
+                .padding(.vertical, Theme.Space.xl)
+        }
+        .background(Theme.Palette.canvas.ignoresSafeArea())
     }
 
     /// The focusable search field at the top of Settings. Focusing it opens the tvOS keyboard; typing
@@ -1411,6 +1471,14 @@ struct SettingsView: View {
 
     // MARK: Audio & subtitle preferences
 
+    @ViewBuilder private func subtitleTimingControls(isOn: Binding<Bool>, name: String, detail: String) -> some View {
+        Toggle(isOn: isOn) {
+            Text(name).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+        }
+        .toggleStyle(.switch).tint(Theme.Palette.accent)
+        Text(detail).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+    }
+
     private var audioSubtitleSection: some View {
         section("Audio & Subtitles") {
             choiceRow(String(localized: "Match audio to subtitle languages"), [("0", "Off"), ("1", "On")], selection: $matchAudioSubRaw)
@@ -1446,13 +1514,8 @@ struct SettingsView: View {
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             // Subtitle timing design S1 and 5.10: the contract's name and description, nothing else. VortX and
             // VortX Lite share this screen.
-            Toggle(isOn: $autoSubtitleTiming) {
-                Text(SubtitleTimingContract.S_NAME.text)
-                    .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
-            }
-            .toggleStyle(.switch).tint(Theme.Palette.accent)
-            Text(SubtitleTimingContract.S_DESCRIPTION.text)
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            subtitleTimingControls(isOn: $autoSubtitleTiming, name: SubtitleTimingContract.S_NAME.text,
+                                   detail: SubtitleTimingContract.S_DESCRIPTION.text)
             Text("The player auto-picks these when a title starts. Each language falls back to your second choice when a title has none in the first. Turn on Match audio to subtitle languages to drive both from one list. Forced shows only foreign-dialogue captions; Always shows full subtitles in your language. Foreign-language titles always get full subtitles so you can follow. Only show subtitles in my languages hides add-on and community subtitles in other languages from the in-player list (untagged-language subtitles always stay). Recognize image subtitles uses on-device text recognition to make PGS subtitles selectable during Dolby Vision playback. Turn it off if recognition affects performance. This setting stays on this device.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
         }
