@@ -338,7 +338,7 @@ test("a confirmed desktop end clears just the played episode", async () => {
       const resumeId = item.id + ":1:" + episode;
       const file = { infoHash: "a".repeat(40), fileIdx: episode };
       await playNative(file, "Synthetic", { item: { ...item, resumeId },
-        checkedEpisode: { permits: (row, id) => row === file && id === resumeId } });
+        checkedFile: { permits: (row, id) => row === file && id === resumeId } });
       bridge.progress({ positionMs: 50_000, durationMs: 100_000 }, true);
       if (episode === 5) {
         await closeNative();
