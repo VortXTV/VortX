@@ -54,6 +54,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -262,7 +264,17 @@ internal class NativeCatalogRepository(
     }
     private var discoverPage: DiscoverPage? = null
     private var discoverSelection = java.util.UUID.randomUUID()
-    private var homeSelection = java.util.UUID.randomUUID()
+    // Home, Live and Browse observe the same board. A cold observer must not retire
+    // the cursor of a visible row. A replacement session never waits for the old one.
+    private class HomeLoad(session: VortxNativeSession, val owner: VortxNativeOwner) {
+        val mount = java.lang.ref.WeakReference(session)
+        val update = session.updates.value
+        val gate = Mutex()
+        var ready = false
+        fun matches(session: VortxNativeSession, owner: VortxNativeOwner) =
+            mount.get() === session && this.owner == owner && update == session.updates.value
+    }
+    private var homeSelection: HomeLoad? = null
     // Scoped to the native owner revision. Registry edits retire this revision even on remove/reinstall.
     private var installationOwner: VortxNativeOwner? = null
     private val installations = mutableMapOf<String, SourceInstallation>()
@@ -1059,13 +1071,33 @@ internal class NativeCatalogRepository(
             ContinueWatchingSnapshot(expectedOwner, visibleLocal(items, read))
         }
     }
-    override suspend fun home(): Result<List<Catalog>> = attempt {
-        val session = session(); val read = session.read()
-        val specs = catalogs(read).filter { canLoad(it, emptySet()) }
-        val selection = synchronized(this) {
-            homePages.clear()
-            java.util.UUID.randomUUID().also { homeSelection = it }
+    override suspend fun home() = loadHome(refresh = true)
+
+    private suspend fun loadHome(refresh: Boolean): Result<List<Catalog>> = attempt {
+        val session = session()
+        val (read, selection) = session.withCurrentRead { read ->
+            check(sessionProvider() === session)
+            read to synchronized(this) {
+                val existing = homeSelection
+                if (!refresh && existing != null && existing.matches(session, read.owner)) existing
+                else HomeLoad(session, read.owner).also { homePages.clear(); homeSelection = it }
+            }
         }
+        selection.gate.withLock {
+            session.owned(read.owner) {
+                check(sessionProvider() === session && selection.matches(session, read.owner))
+                val cached = synchronized(this) {
+                    check(homeSelection === selection)
+                    if (selection.ready) homePages.values.map { it.catalog } else null
+                }
+                if (cached != null) return@owned listOf(Catalog("continue", "Continue Watching", cw(read))) + cached
+                null
+            } ?: fetchHome(session, read, selection).also { if (refresh) homePageChanges.tryEmit(Unit) }
+        }
+    }
+
+    private suspend fun fetchHome(session: VortxNativeSession, read: VortxNativeRead, selection: HomeLoad): List<Catalog> {
+        val specs = catalogs(read).filter { canLoad(it, emptySet()) }
         val pages = session.load("board", read.owner, specs.map { it.request() to listOf(it.addon) })
         requireAnySettled(pages)
         val cursors = specs.zip(pages).associate { (spec, page) -> spec.key to CatalogCursor(session, spec, page) }
@@ -1077,12 +1109,15 @@ internal class NativeCatalogRepository(
             val row = parsedRows[spec.key] ?: if (cursor.more) Catalog(spec.key, spec.title, emptyList()) else return@mapNotNull null
             HomePage(read.owner, spec, row.copy(hasNextPage = cursor.more, pageGeneration = cursor.generation), cursor)
         }
-        session.publish("board", read.owner, pages) {
+        return session.publish("board", read.owner, pages) {
+            val current = Catalog("continue", "Continue Watching", cw(session.read()))
+            check(sessionProvider() === session && selection.matches(session, read.owner))
             synchronized(this) {
-                check(homeSelection == selection && sessionProvider() === session)
+                check(homeSelection === selection)
                 rows.forEach { homePages[it.catalog.id] = it }
+                selection.ready = true
             }
-            listOf(Catalog("continue", "Continue Watching", cw(session.read()))) + rows.map { it.catalog }
+            listOf(current) + rows.map { it.catalog }
         }
     }
     override fun homeUpdates(): Flow<HomeUpdate> = kotlinx.coroutines.flow.channelFlow {
@@ -1092,13 +1127,12 @@ internal class NativeCatalogRepository(
                 send(HomeUpdate(emptyList(), profileId = unavailableOwner.profileId, authoritative = true, owner = unavailableOwner))
                 return@collectLatest
             }
-            merge(session.updates.map { true }, homePageChanges.map { false }).collectLatest update@ { reload ->
-                val read = runCatching { session.read() }.getOrNull() ?: return@update
-                val result = if (reload) home() else runCatching { session.owned(read.owner) {
-                    listOf(Catalog("continue", "Continue Watching", cw(read))) + synchronized(this) { homePages.values.filter { it.owner == read.owner }.map { it.catalog } }
-                } }
-                if (!runCatching { sessionProvider() === session && session.accepts(read.owner) }.getOrDefault(false)) return@update
-                send(HomeUpdate(result.getOrThrow(), read.owner.revision, session.updates.value, read.owner.profileID, true, owner(read.owner)))
+            merge(session.updates.map { Unit }, homePageChanges).collectLatest update@ {
+                val (read, revision) = runCatching { session.withCurrentRead { it to session.updates.value } }.getOrNull() ?: return@update
+                val result = loadHome(refresh = false)
+                if (!runCatching { sessionProvider() === session && session.accepts(read.owner) &&
+                        session.updates.value == revision }.getOrDefault(false)) return@update
+                send(HomeUpdate(result.getOrThrow(), read.owner.revision, revision, read.owner.profileID, true, owner(read.owner)))
             }
         }
     }
@@ -1137,7 +1171,7 @@ internal class NativeCatalogRepository(
         } finally { synchronized(this) { previous.cursor.loading = false } }
     }
     override suspend fun loadMoreHomeRows() = attempt { session(); Unit } // all available catalogs already loaded
-    override suspend fun ensureLiveCatalogsLoaded() = home().map { true }
+    override suspend fun ensureLiveCatalogsLoaded() = loadHome(refresh = false).map { true }
 
     override suspend fun discover(requestJson: String?): Result<DiscoverResult> = attempt {
         val session = session(); val read = session.read(); val specs = catalogs(read)

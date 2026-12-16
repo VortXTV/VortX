@@ -550,6 +550,46 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun `Live and additional Home collectors share the current owner page cursor`() = runBlocking {
+        val transport = Transport().apply {
+            failedCatalog = "broken"
+            catalogPage = { skip -> if (skip == null) catalogTitles("first") else catalogTitles("second") }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val original = repo.home().getOrThrow().last()
+            repo.ensureLiveCatalogsLoaded().getOrThrow()
+            val browse = withTimeout(3000) { repo.homeUpdates().first() }.rows.last()
+            val home = withTimeout(3000) { repo.homeUpdates().first() }.rows.last()
+            repo.loadHomeRowNextPage(original).getOrThrow()
+            assertEquals(listOf("1"), transport.catalogSkips)
+            assertEquals(original.pageGeneration, browse.pageGeneration)
+            assertEquals(browse.pageGeneration, home.pageGeneration)
+            val later = withTimeout(3000) { repo.homeUpdates().first() }.rows.last()
+            assertEquals(listOf("first", "second"), later.items.map { it.id })
+            assertNotEquals(original.pageGeneration, later.pageGeneration)
+        }
+    }
+
+    @Test fun `same owner after a native session reopens loads a new Home generation`() = runBlocking {
+        val transport = Transport().apply {
+            failedCatalog = "broken"
+            catalogPage = { catalogTitles("same") }
+        }
+        catalogFixture(transport).use { first ->
+            catalogFixture(transport).use { second ->
+                var current = first
+                val repo = NativeCatalogRepository { current }
+                val before = withTimeout(3000) { repo.homeUpdates().first() }.rows.last()
+                current = second
+                val after = withTimeout(3000) { repo.homeUpdates().first() }.rows.last()
+                assertNotEquals(before.pageGeneration, after.pageGeneration)
+                repo.loadHomeRowNextPage(before).getOrThrow()
+                assertTrue(transport.catalogSkips.isEmpty())
+            }
+        }
+    }
+
     @Test fun `catalog selection and session changes retire pending continuations`() = runBlocking {
         val transport = Transport().apply {
             catalogPage = { skip ->
