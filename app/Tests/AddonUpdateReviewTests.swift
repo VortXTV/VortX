@@ -1,0 +1,154 @@
+// Built by scripts/test-addon-update-review.sh. Only the editor state, network and engine are synthetic.
+import Foundation
+
+@MainActor enum AddonURLGuard {
+    struct Rejection: Error { let message: String }
+    static var calls = 0
+    static var redirect: URL?
+    static var duringFetch: (() -> Void)?
+    static func fetch(_ url: URL) async -> Result<(Data, URL), Rejection> {
+        calls += 1
+        duringFetch?()
+        return .success((Data(#"{"id":"fixture","name":"Updated"}"#.utf8), redirect ?? url))
+    }
+}
+
+struct CoreDescriptor {
+    struct Hints { var configurationRequired = false }
+    struct Manifest { var behaviorHints: Hints? }
+    let transportUrl: String
+    var manifest = Manifest()
+    var isProtected = false
+}
+struct CredentialScopeRegistry {
+    static let shared = Self()
+    func capture() -> Int { 1 }
+}
+enum AddonTombstones {
+    static func forget(_ url: String) { fatalError("Native edit cleared a local removal") }
+    static func tombstone(_ url: String) { fatalError("Native edit wrote a local removal") }
+}
+struct VortXSyncManager {
+    static let shared = Self()
+    func replaceInAppAddonOrder(oldTransportURL: String, newTransportURL: String) { fatalError() }
+}
+
+@MainActor final class CoreBridge {
+    typealias NativeNavigationTarget = UUID
+    var viewer = UUID(), registry = UUID()
+    var available = true
+    var addonsForManagement: [CoreDescriptor] = []
+    var rawAddonsByUrl: [String: [String: Any]] = [:]
+    var actions: [[String: Any]] = []
+    var manifestPreviewCache: [String: Bool] = [:]
+    let usesNativeProfileState = true
+    static let addonNeedsConfigurationMessage = "Configure first."
+    func captureNativeAddonEditTarget(requirePublishedOrder: Bool = true) -> NativeAddonEditTarget? {
+        available ? .init(viewer: viewer, generation: registry) : nil
+    }
+    func nativeNavigationTargetIsCurrent(_ target: UUID) -> Bool { viewer == target }
+    func nativeAddonEditorIsCurrent(_ target: NativeAddonEditTarget) -> Bool { available && target.viewer == viewer }
+    func capturePublicationToken() -> UUID { viewer }
+    func addonMutationStillAllowed(_ token: UUID) -> Bool { viewer == token }
+    func addonMutationFailureMessage(_ token: UUID, credential: Int) -> String { "Expired" }
+    func takeCachedManifest(_ url: String) -> (manifest: [String: Any], canonicalURL: String)? { nil }
+    static func isRetryable(_ rejection: AddonURLGuard.Rejection) -> Bool { false }
+    func addonMutationAction(_ action: String, local: String) -> String { local }
+    func dispatchCtx(_ action: [String: Any], beforeDispatch: (() -> Void)?) -> Bool {
+        beforeDispatch?()
+        actions.append(action)
+        registry = UUID()
+        return true
+    }
+    func awaitAddonInstalled(_ identity: String, replacingManifest: [String: Any]?,
+                             expectedManifest: [String: Any]?) async -> Bool { true }
+}
+
+@MainActor final class AddonForm {
+    let core = CoreBridge()
+    var newAddonURL = "https://fixture.invalid/manifest.json?profile=one"
+    var installing = false, installFailed = false
+    var installMessage: String?
+    var updateReview: CoreBridge.AddonUpdateReview?
+
+    init() {
+        AddonURLGuard.calls = 0
+        AddonURLGuard.redirect = nil
+        AddonURLGuard.duringFetch = nil
+        core.addonsForManagement = [CoreDescriptor(transportUrl: newAddonURL)]
+        core.rawAddonsByUrl[newAddonURL] = [
+            "transportUrl": newAddonURL, "manifest": ["id": "fixture", "name": "Reviewed", "version": "1"],
+        ]
+    }
+    func settle() async {
+        while installing { await Task.yield() }
+    }
+}
+
+@main @MainActor enum AddonReviewTests {
+    static func main() async {
+        func reject(_ name: String, fetches: Int = 0, _ change: (AddonForm) -> Void) async {
+            let form = AddonForm()
+            let tap = form.prompt()
+            change(form)
+            tap()
+            await form.settle()
+            precondition(form.core.actions.isEmpty, "\(name) dispatched an unintended mutation")
+            precondition(AddonURLGuard.calls == fetches && form.installFailed && !form.newAddonURL.isEmpty, name)
+            precondition(form.installMessage?.contains("profile=") == false, "Never echo configured addresses")
+            print("PASS \(name)")
+        }
+        await reject("sync removal while confirming") { form in
+            form.core.addonsForManagement = []
+            form.core.rawAddonsByUrl = [:]
+            form.core.registry = UUID()
+        }
+        await reject("same-address reinstall") { $0.core.registry = UUID() }
+        await reject("viewer changed") { $0.core.viewer = UUID() }
+        await reject("access revoked") { $0.core.available = false }
+        await reject("configured URL edited") { $0.newAddonURL += "changed" }
+        await reject("descriptor changed") { form in
+            form.core.rawAddonsByUrl[form.newAddonURL]?["manifest"] = ["id": "fixture", "name": "Other"]
+        }
+        await reject("redirect to a new configuration", fetches: 1) { _ in
+            AddonURLGuard.redirect = URL(string: "https://fixture.invalid/manifest.json?profile=two")
+        }
+        await reject("redirect to another installed configuration", fetches: 1) { form in
+            let other = "https://fixture.invalid/manifest.json?profile=other"
+            form.core.addonsForManagement.append(CoreDescriptor(transportUrl: other))
+            form.core.rawAddonsByUrl[other] = ["transportUrl": other, "manifest": ["id": "other"]]
+            AddonURLGuard.redirect = URL(string: other)
+        }
+        await reject("registry advanced during download", fetches: 1) { form in
+            AddonURLGuard.duringFetch = { form.core.registry = UUID() }
+        }
+        await reject("descriptor withdrawn during download", fetches: 1) { form in
+            AddonURLGuard.duringFetch = { form.core.rawAddonsByUrl = [:] }
+        }
+        let queued = AddonForm()
+        queued.prompt()()
+        queued.core.registry = UUID()
+        await queued.settle()
+        precondition(queued.installFailed && queued.core.actions.isEmpty && AddonURLGuard.calls == 0)
+        print("PASS registry advanced between tap and task")
+        let form = AddonForm()
+        let original = form.core.registry
+        form.prompt()()
+        await form.settle()
+        precondition(form.core.actions.count == 1 && !form.installFailed && form.newAddonURL.isEmpty)
+        let action = form.core.actions[0]
+        precondition(action["action"] as? String == "ReplaceAddonLocal")
+        precondition(action["expectedRegistry"] as? String == original.uuidString)
+        print("PASS current review refreshes the same installation")
+        let fresh = await form.core.installAddonConfirmed(urlString: "https://fresh.invalid/manifest.json")
+        precondition(fresh == .installed && form.core.actions.last?["action"] as? String == "InstallAddonLocal")
+        print("PASS ordinary install")
+        let edit = AddonForm()
+        let existing = await edit.core.installAddonConfirmed(urlString: edit.newAddonURL)
+        precondition(existing == .alreadyInstalled && AddonURLGuard.calls == 0)
+        let changed = await edit.core.installAddonConfirmed(urlString: "https://fixture.invalid/manifest.json?profile=two",
+                                                           replacingDescriptor: edit.core.addonsForManagement[0])
+        precondition(changed == .installed && edit.core.actions.last?["action"] as? String == "ReplaceAddonLocal")
+        print("PASS ordinary duplicate detection and explicit Change URL")
+    }
+}

@@ -2203,12 +2203,39 @@ final class CoreBridge: ObservableObject {
         canonicalAddonIdentity(urlString)
     }
 
+    /// A refresh can only replace the installation that prompted the question.
+    struct AddonUpdateReview {
+        fileprivate let target: NativeAddonEditTarget
+        fileprivate let identity: String
+        fileprivate let descriptor: Data
+    }
+
+    @MainActor func captureAddonUpdateReview(_ identity: String) -> AddonUpdateReview? {
+        guard let target = captureNativeAddonEditTarget(),
+              let descriptor = installedAddonDescriptor(identity) else { return nil }
+        return AddonUpdateReview(target: target, identity: identity, descriptor: descriptor)
+    }
+
+    @MainActor private func installedAddonDescriptor(_ identity: String) -> Data? {
+        let matches = addonsForManagement.filter { $0.transportUrl == identity }
+        guard matches.count == 1, let row = matches.first, !row.isProtected,
+              row.manifest.behaviorHints?.configurationRequired != true,
+              let raw = rawAddonsByUrl[identity], raw["transportUrl"] as? String == identity,
+              raw["manifest"] is [String: Any] else { return nil }
+        return try? JSONSerialization.data(withJSONObject: raw, options: .sortedKeys)
+    }
+
+    @MainActor private func addonUpdateIsCurrent(_ review: AddonUpdateReview, identity: String) -> Bool {
+        identity == review.identity && nativeAddonEditTargetIsCurrent(review.target) &&
+            installedAddonDescriptor(identity) == review.descriptor
+    }
+
     /// Legacy facade: nil means the engine has confirmed the add-on, while the typed path below carries
     /// already-installed/retryability information for QR acknowledgements.
     @MainActor
-    func installAddon(urlString: String, replacingExisting: Bool = false,
+    func installAddon(urlString: String, updateReview: AddonUpdateReview? = nil,
                       replacingDescriptor: CoreDescriptor? = nil) async -> String? {
-        switch await installAddonConfirmed(urlString: urlString, replacingExisting: replacingExisting,
+        switch await installAddonConfirmed(urlString: urlString, updateReview: updateReview,
                                            replacingDescriptor: replacingDescriptor) {
         case .installed, .alreadyInstalled:
             return nil
@@ -2222,7 +2249,7 @@ final class CoreBridge: ObservableObject {
     /// intact when the new manifest never confirms. A replacement is rejected before dispatch if the old
     /// descriptor is protected/configuration-required or its distinct target already exists.
     @MainActor
-    func installAddonConfirmed(urlString: String, replacingExisting: Bool = false,
+    func installAddonConfirmed(urlString: String, updateReview: AddonUpdateReview? = nil,
                                replacingDescriptor: CoreDescriptor? = nil,
                                requireExactIdentity: Bool = false) async -> AddonInstallOutcome {
         let mutationToken = capturePublicationToken()
@@ -2230,8 +2257,9 @@ final class CoreBridge: ObservableObject {
         guard !Task.isCancelled, addonMutationStillAllowed(mutationToken) else {
             return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
         }
+        let replacingExisting = updateReview != nil
         let editing = replacingExisting || replacingDescriptor != nil
-        let target = captureNativeAddonEditTarget(requirePublishedOrder: editing)
+        let target = updateReview?.target ?? captureNativeAddonEditTarget(requirePublishedOrder: editing)
         if usesNativeProfileState, target == nil {
             return .failed(retryable: true, message: "Switch to the profile that manages these add-ons and try again.")
         }
@@ -2246,7 +2274,10 @@ final class CoreBridge: ObservableObject {
         guard let normalized = normalizedAddonURL(urlString), let url = URL(string: normalized) else {
             return .failed(retryable: false, message: "Enter a valid add-on URL (https://…/manifest.json).")
         }
-        if addonsForManagement.contains(where: { $0.transportUrl == normalized }), !replacingExisting {
+        if let updateReview, replacingDescriptor != nil || !addonUpdateIsCurrent(updateReview, identity: normalized) {
+            return .failed(retryable: false, message: "Your add-ons changed. Reopen Add-ons and try again.")
+        }
+        if addonsForManagement.contains(where: { $0.transportUrl == normalized }), !editing {
             return .alreadyInstalled
         }
 
@@ -2270,6 +2301,9 @@ final class CoreBridge: ObservableObject {
             case .failure(let rejection):
                 return .failed(retryable: Self.isRetryable(rejection), message: rejection.message)
             case .success(let (data, finalURL)):
+                if let updateReview, finalURL.absoluteString != updateReview.identity {
+                    return .failed(retryable: false, message: "This add-on returned a different address. Review it before installing.")
+                }
                 // Converter credentials belong to one registered playlist. A redirect must
                 // never install a different add-on while the local record keeps the old URL.
                 if requireExactIdentity && (normalized != urlString || finalURL.absoluteString != urlString) {
@@ -2312,7 +2346,10 @@ final class CoreBridge: ObservableObject {
 
         // A redirect can land on an already-installed identity different from the submitted URL.
         let replacing = addonsForManagement.contains(where: { $0.transportUrl == identity })
-        if replacing, !replacingExisting { return .alreadyInstalled }
+        if let updateReview, !addonUpdateIsCurrent(updateReview, identity: identity) {
+            return .failed(retryable: false, message: "Your add-ons changed. Reopen Add-ons and try again.")
+        }
+        if replacing, !editing { return .alreadyInstalled }
         let previousManifest: [String: Any]? = replacing
             ? (rawAddonsByUrl[identity]?["manifest"] as? [String: Any]) : nil
 

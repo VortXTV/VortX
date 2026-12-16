@@ -235,7 +235,7 @@ struct AddonsView: View {
     @State private var installMessage: String?
     @State private var installFailed = false
     @State private var addonSheet: AddonSheet?   // the per-add-on Configure / Change-URL sheet
-    @State private var showUpdateConfirm = false   // "already installed -> update?" prompt
+    @State private var updateReview: CoreBridge.AddonUpdateReview?
     @State private var showPairing = false         // the Install-by-QR "pair once, add many" sheet
     @State private var visibilityUpdate: String?
     @State private var visibilityOperation = UUID()
@@ -390,7 +390,7 @@ struct AddonsView: View {
             .onValueChange(of: profiles.activeID) { _ in
                 addonSheet = nil
                 showPairing = false
-                showUpdateConfirm = false
+                updateReview = nil
                 visibilityOperation = UUID()
                 visibilityUpdate = nil
                 visibilityMessages = [:]
@@ -408,11 +408,13 @@ struct AddonsView: View {
             #else
             .sheet(isPresented: $showSignIn) { iOSSignInView().vortxDialogSurface() }
             #endif
-            .confirmationDialog("Add-on already installed", isPresented: $showUpdateConfirm, titleVisibility: .visible) {
-                Button("Update") { runInstall(replacingExisting: true) }
+            .confirmationDialog("Add-on already installed", isPresented: Binding(
+                get: { self.updateReview != nil }, set: { if !$0 { self.updateReview = nil } }
+            ), titleVisibility: .visible, presenting: updateReview) { review in
+                Button("Update") { self.runInstall(review: review) }
                     .disabled(installing)
                 Button("Cancel", role: .cancel) {}
-            } message: {
+            } message: { _ in
                 Text("This add-on is already installed. Update it to its latest manifest?")
             }
         }
@@ -487,25 +489,30 @@ struct AddonsView: View {
         // Already installed? Offer to UPDATE (re-fetch the manifest) instead of erroring (owner request).
         if let normalized = core.normalizedAddonURL(newAddonURL),
            core.addonsForManagement.contains(where: { $0.transportUrl == normalized }) {
-            showUpdateConfirm = true
+            guard let review = core.captureAddonUpdateReview(normalized) else {
+                installFailed = true
+                installMessage = "This add-on cannot be updated. Reopen Add-ons and try again."
+                return
+            }
+            updateReview = review
             return
         }
-        runInstall(replacingExisting: false)
+        runInstall()
     }
 
-    private func runInstall(replacingExisting: Bool) {
+    private func runInstall(review: CoreBridge.AddonUpdateReview? = nil) {
         guard !installing else { return }
         installing = true
         installMessage = nil
         let url = newAddonURL
         Task { @MainActor in
-            let error = await core.installAddon(urlString: url, replacingExisting: replacingExisting)
+            let error = await core.installAddon(urlString: url, updateReview: review)
             installing = false
             installFailed = error != nil
             if let error {
                 installMessage = error
             } else {
-                installMessage = replacingExisting ? String(localized: "Updated.") : String(localized: "Installed.")
+                installMessage = review != nil ? String(localized: "Updated.") : String(localized: "Installed.")
                 newAddonURL = ""
             }
         }
@@ -1227,7 +1234,6 @@ private struct EditAddonURLView: View {
                 return
             }
             if let error = await CoreBridge.shared.installAddon(urlString: newURL,
-                                                                 replacingExisting: true,
                                                                  replacingDescriptor: addon) {
                 message = error; working = false; return
             }
