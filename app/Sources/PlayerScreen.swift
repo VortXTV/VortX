@@ -9156,7 +9156,8 @@ struct PlayerScreen: View {
     }
 
     private func rememberSeriesAudio(_ language: String, explicit: Bool) {
-        guard let key = seriesStickyKey, let language = BingeAudioContinuityPolicy.canonical(language),
+        guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let key = seriesStickyKey, let language = BingeAudioContinuityPolicy.canonical(language),
               explicit || (observedAudioLanguage == nil && incomingEpisodeChoice == nil) else { return }
         observedAudioLanguage = language
         let old = SeriesSourceSticky.currentSnapshot(for: key)
@@ -14922,11 +14923,13 @@ struct PlayerScreen: View {
             }
             return rs
         case .audio:
+            let viewer = playbackMutationTarget
             let offered = audioTracks, owner = coordinator.player?.activeLoadToken
             var rs = groupedTrackRows(audioTracks) { id in
-                guard let owner, coordinator.player?.activeLoadToken == owner,
+                guard !playbackExited, viewer == playbackMutationTarget, viewer.stillOwnsCurrentContext(core: core),
+                      let owner, coordinator.player?.activeLoadToken == owner,
                       let row = offered.first(where: { $0.id == id && $0.isSelectable }),
-                      let track = audioTracks.first(where: {
+                      let track = coordinator.player?.audioAndSubtitleTracks().audio.first(where: {
                           $0.isSelectable && $0.id == id && $0.lang == row.lang && $0.title == row.title
                       }) else { return }
                 issuedAudio = .init(owner: owner, track: track)

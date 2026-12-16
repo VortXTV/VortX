@@ -170,7 +170,9 @@ private enum NativeServerAndTVAudioRecoveryTests {
                   code.contains("issuedAudio?.currentID(owner: coordinator.player?.activeLoadToken, tracks: audioTracks) == nil"))
             check("a newer manual choice cancels pending recovery before selecting on \(path)",
                   sourceContainsInOrder(code, ["groupedTrackRows(audioTracks) { id in",
-                       "coordinator.player?.activeLoadToken == owner", "$0.lang == row.lang && $0.title == row.title",
+                       "viewer == playbackMutationTarget", "viewer.stillOwnsCurrentContext(core: core)",
+                       "coordinator.player?.activeLoadToken == owner", "coordinator.player?.audioAndSubtitleTracks().audio",
+                       "$0.lang == row.lang && $0.title == row.title",
                        "pendingAudioReapply = nil", "pendingAutomaticAudioLanguage = nil",
                        "coordinator.player?.setAudioTrack(id)", "rememberSeriesAudio(track.lang, explicit: true)"]))
             check("staged audio publication retries a retained choice on \(path)",
@@ -181,12 +183,12 @@ private enum NativeServerAndTVAudioRecoveryTests {
         if let tv = try? String(contentsOfFile: tvSourcePath, encoding: .utf8) {
             check("a paired phone and the track picker commit through the same checked TV audio action",
                   sourceContainsInOrder(tv, ["groupedTrackRows(audioTracks) { id in",
-                    "selectPlaybackAudio(id, offered: offered, owner: owner)",
+                    "selectPlaybackAudio(id, offered: offered, owner: owner, viewer: viewer)",
                     "private func selectPlaybackAudio(", "coordinator.player?.activeLoadToken == owner",
                     "issuedAudio = .init(owner: owner, track: track)", "pendingAudioReapply = nil",
                     "pendingAutomaticAudioLanguage = nil", "coordinator.player?.setAudioTrack(id)",
                     "private func watchPartyPhoneTV()", "let audioOwner = player.activeLoadToken",
-                    "guard audioTracks == tracks.audio", "return selectPlaybackAudio(id, offered: tracks.audio, owner: audioOwner)"]))
+                    "guard audioTracks == tracks.audio", "return selectPlaybackAudio(id, offered: tracks.audio, owner: audioOwner, viewer: viewer)"]))
         }
         guard let tvSource = try? String(contentsOfFile: tvSourcePath, encoding: .utf8),
               let start = tvSource.range(of: "private func healLoopbackMountOnForeground"),
