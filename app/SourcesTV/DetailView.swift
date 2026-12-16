@@ -2303,6 +2303,9 @@ struct CoreSeasonedEpisodes: View {
     // `videos`; episodes additionally on `season`.
     @State private var seasons: [Int] = []
     @State private var episodes: [CoreVideo] = []
+    @State private var newestFirst = false
+    @State private var lastFocusedEpisode: String?
+    @FocusState private var orderFocused: Bool
     @State private var episodeIDs: [String] = []
     @State private var eligibleEpisodeIDs: Set<String> = []
     /// TMDB season poster art for the season selector, keyed by season number (0 = Specials).
@@ -2422,9 +2425,26 @@ struct CoreSeasonedEpisodes: View {
     private var resumeSeason: Int? { resumeVideoId.flatMap { id in videos.first { $0.id == id }?.season } }
 
     private func recomputeSeasons() { seasons = Array(Set(videos.map { $0.season ?? 0 })).sorted() }
+    // Display order is local to this detail page. Launch, Up Next and initial placement all
+    // use the same chronological list, including when a caller has no precomputed list.
+    private var playbackEpisodes: [CoreVideo] {
+        orderedEpisodes.isEmpty ? videos.orderedBySeasonEpisode : orderedEpisodes
+    }
+
+    private func reverseEpisodeOrder() {
+        noteEpisodeInteraction()
+        newestFirst.toggle()
+        episodes.reverse()
+        if let id = lastFocusedEpisode, episodes.lazy.filter({ $0.id == id }).prefix(2).count == 1 {
+            requestEpisodeFocus(id)
+        }
+    }
+
     private func recomputeEpisodes() {
-        episodes = videos.filter { ($0.season ?? 0) == season }.sorted { ($0.episode ?? 0) < ($1.episode ?? 0) }
-        episodeIDs = episodes.map(\.id)
+        let ordered = playbackEpisodes.filter { ($0.season ?? 0) == season }
+        episodeIDs = ordered.map(\.id)
+        episodes = newestFirst ? Array(ordered.reversed()) : ordered
+        if let id = lastFocusedEpisode, !episodeIDs.contains(id) { lastFocusedEpisode = nil }
         let now = Date()
         eligibleEpisodeIDs = Set(episodes.filter {
             TVEpisodeInitialPositionPolicy.isEligible(releasedDate: $0.releasedDate, released: $0.released, asOf: now)
@@ -2433,7 +2453,20 @@ struct CoreSeasonedEpisodes: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
-            RailHeader(eyebrow: "\(episodes.count) episode\(episodes.count == 1 ? "" : "s")", title: "Episodes")
+            HStack {
+                RailHeader(eyebrow: "\(episodes.count) episode\(episodes.count == 1 ? "" : "s")", title: "Episodes")
+                if episodes.count > 1 {
+                    Spacer()
+                    Button(action: reverseEpisodeOrder) {
+                        Label(newestFirst ? "Newest first" : "Oldest first",
+                              systemImage: newestFirst ? "arrow.down" : "arrow.up")
+                    }
+                    .buttonStyle(ChipButtonStyle())
+                    .accessibilityHint(newestFirst ? "Show oldest episodes first" : "Show newest episodes first")
+                    .focused($orderFocused)
+                    .padding(.trailing, Theme.Space.screenEdge)
+                }
+            }
 
             // Always render the season chips, even for a single season: they are the
             // only home of the bulk watched menu (long press), so hiding them left
@@ -2590,8 +2623,12 @@ struct CoreSeasonedEpisodes: View {
             requestEpisodeFocus(request.ids[index])
         }
         .onChange(of: focusedEpisode) {
-            guard let id = focusedEpisode, id != pendingFocusEpisode?.videoID else { return }
-            noteEpisodeInteraction()
+            guard let id = focusedEpisode else { return }
+            lastFocusedEpisode = id
+            if id != pendingFocusEpisode?.videoID { noteEpisodeInteraction() }
+        }
+        .onChange(of: orderFocused) {
+            if orderFocused { noteEpisodeInteraction() }
         }
         .onChange(of: focusedSeason) {
             if focusedSeason != nil { noteEpisodeInteraction() }
@@ -2606,6 +2643,8 @@ struct CoreSeasonedEpisodes: View {
             focusInteractionGeneration &+= 1
             manualWatchedAction.cancel()
             pendingFocusEpisode = nil
+            lastFocusedEpisode = nil
+            newestFirst = false
             didApplyInitial = false
             applyPreferredSeason()
         }
@@ -2632,6 +2671,7 @@ struct CoreSeasonedEpisodes: View {
             // videos-arrived pass never clobbers the season you chose. The validity CLAMP below is exempt:
             // it is a stopgap while episodes stream in, and locking on it would shut out a not-yet-loaded
             // Continue-Watching hint before it can land.
+            lastFocusedEpisode = nil
             if seasonClampPending { seasonClampPending = false }
             else { didApplyInitial = true }
             recomputeEpisodes()
@@ -2748,7 +2788,7 @@ struct CoreSeasonedEpisodes: View {
         return NavigationLink {
             // `orderedEpisodes` (sorted once by the page), NOT the computed `meta.orderedEpisodes`: this
             // destination is built eagerly for every row on every body evaluation. ALL seasons → cross-season auto-advance.
-            CoreEpisodeStreams(meta: meta, video: v, season: v.season ?? season, episodes: orderedEpisodes,
+            CoreEpisodeStreams(meta: meta, video: v, season: v.season ?? season, episodes: playbackEpisodes,
                                initialTraktSessionID: initialTraktSessionID,
                                initialContinueWatchingIntent: initialContinueWatchingIntent,
                                initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
@@ -2811,7 +2851,7 @@ struct CoreSeasonedEpisodes: View {
     /// The episode the page's Play target points at: the engine's current episode while unwatched, else the
     /// next unwatched one after it (a finished episode keeps its series as up next).
     private var upNextEpisodeID: String? {
-        let ordered = orderedEpisodes.isEmpty ? episodes : orderedEpisodes
+        let ordered = playbackEpisodes
         guard let current = resumeVideoId else { return ordered.first { ($0.season ?? 1) > 0 && !watched.contains($0.id) }?.id }
         if !watched.contains(current) { return current }
         guard let index = ordered.firstIndex(where: { $0.id == current }) else { return nil }

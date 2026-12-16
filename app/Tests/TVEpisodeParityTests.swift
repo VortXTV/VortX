@@ -1,6 +1,12 @@
 import Foundation
 
-struct CoreVideo { let id: String }
+struct CoreVideo {
+    let id: String
+    var season: Int? = 1
+    var episode: Int?
+    var released: String?
+    var releasedDate: Date?
+}
 struct FixtureDetailTarget { var id: String; var type: String }
 struct FixtureMeta { var id: String; var type: String }
 struct FixtureMetaDetails { var meta: FixtureMeta? }
@@ -108,6 +114,54 @@ struct FixtureMetaDetails { var meta: FixtureMeta? }
 
         // Execute the actual request, interaction and deferred-focus admission functions. The UI
         // keeps its existing bounded scroll-then-focus retry; only a current request may enter it.
+        let grid = ProductionTVEpisodeFocus()
+        let season = (1...13).map { CoreVideo(id: "ep\($0)", episode: $0, released: $0 == 13 ? "2999-10-01" : nil) }
+        grid.videos = [CoreVideo(id: "bonus", season: 0, episode: 1)] + season.reversed()
+            + [CoreVideo(id: "second", season: 2, episode: 1)]
+        grid.orderedEpisodes = grid.videos.orderedBySeasonEpisode
+        grid.resumeVideoId = "ep5"
+        grid.watched = Set(ids.prefix(4))
+        grid.recomputeEpisodes()
+        grid.lastFocusedEpisode = "ep5"
+        grid.reverseEpisodeOrder()
+        expect(grid.pendingFocusEpisode?.videoID == "ep5" && grid.episodes[8].id == "ep5",
+               "reversal seats the same video at its displayed position")
+        let returning = grid.pendingFocusEpisode!
+        grid.noteEpisodeInteraction()
+        grid.recomputeEpisodes()
+        expect(!grid.focusRequestIsCurrent(returning) && grid.pendingFocusEpisode == nil,
+               "late metadata cannot retake focus after another remote move")
+        expect(grid.playbackEpisodes.map(\.id) == ["bonus"] + season.map(\.id) + ["second"],
+               "the launch queue retains chronological cross-season playback")
+        guard grid.episodes.map(\.id) == season.reversed().map(\.id) else {
+            print("FAIL newest first must reverse only the displayed season")
+            exit(1)
+        }
+        expect(grid.episodeIDs == season.map(\.id) && !grid.eligibleEpisodeIDs.contains("ep13"),
+               "reversed rows keep chronological initial placement and release eligibility")
+        expect(grid.upNextEpisodeID == "ep5", "resumed episode remains Up Next despite reverse display")
+        grid.watched.insert("ep5")
+        expect(grid.upNextEpisodeID == "ep6", "completed E5 advances to E6")
+        grid.orderedEpisodes = []
+        expect(grid.upNextEpisodeID == "ep6", "missing precomputed list must also advance in chronological order")
+        grid.reverseEpisodeOrder()
+        expect(grid.episodes.map(\.id) == grid.episodeIDs && grid.pendingFocusEpisode?.videoID == "ep5",
+               "oldest first restores order and returns to the same video")
+        grid.reverseEpisodeOrder()
+        grid.videos = [CoreVideo(id: "b", season: 0, episode: 0), CoreVideo(id: "a", season: 0, episode: 0)]
+        grid.season = 0
+        grid.recomputeEpisodes()
+        expect(grid.episodeIDs == ["a", "b"] && grid.episodes.map(\.id) == ["b", "a"],
+               "specials with matching numbers retain distinct, stable identities")
+
+        grid.reverseEpisodeOrder()
+        expect(grid.pendingFocusEpisode == nil, "removed focus cannot jump to a different special")
+        grid.videos.append(CoreVideo(id: "b", season: 0, episode: 1))
+        grid.recomputeEpisodes()
+        grid.lastFocusedEpisode = "b"
+        grid.reverseEpisodeOrder()
+        expect(grid.pendingFocusEpisode == nil, "repeated identifiers cannot become a focus target")
+
         let focus = ProductionTVEpisodeFocus()
         focus.requestEpisodeFocus("ep44")
         let first = focus.pendingFocusEpisode!
