@@ -253,6 +253,7 @@ struct CoreSearchSelected: Decodable {
 }
 
 struct CoreCatalogPage: Decodable {
+    let pageGeneration: String?
     let request: CoreResourceRequest
     let content: CoreLoadable<[CoreMeta]>?
 }
@@ -310,6 +311,7 @@ enum CoreLoadable<T: Decodable>: Decodable {
 extension CoreLoadable: Sendable where T: Sendable {}
 
 struct CoreMeta: Decodable, Identifiable, Sendable {
+    var catalogIdentity: [String] { [type, id] }
     let id: String
     let type: String
     let name: String
@@ -527,6 +529,8 @@ struct CoreManifestCatalog: Decodable {
 /// catalog's content type (the per-row `request.path.type`, e.g. "movie" / "series" / "tv"), so a
 /// caller can pick out the Live rows (`LiveTypes`) without re-decoding the board state.
 struct CoreBoardRow: Identifiable {
+    var pageGeneration: String? = nil
+    var pageFailed = false
     let id: String
     let title: String
     let type: String
@@ -1891,6 +1895,41 @@ struct SourceOrigin: Equatable, Sendable {
 // MARK: discover (catalog_with_filters)
 
 struct CoreDiscover: Decodable {
+    var pageGeneration: String? { catalog.last?.pageGeneration }
+
+    /// The first settled page survives an append. A fresh selection, including A to B to A,
+    /// receives a new root receipt even when it contains a title with the same id.
+    struct ReturnTarget: Hashable {
+        let root: String
+        let type: String
+        let id: String
+    }
+
+    func returnTarget(for item: CoreMeta) -> ReturnTarget? {
+        guard let root = catalog.first?.pageGeneration else { return nil }
+        return ReturnTarget(root: root, type: item.type, id: item.id)
+    }
+
+    func restoredTitle(_ target: ReturnTarget?) -> CoreMeta? {
+        guard let target, target.root == catalog.first?.pageGeneration else { return nil }
+        return items.first { $0.type == target.type && $0.id == target.id }
+    }
+
+    /// A very selective filter can hide every incoming page. Limit speculative reads and
+    /// leave a manual continuation available even when no visible card can trigger one.
+    struct FilteredFill {
+        private var remaining = 4
+
+        mutating func claim(visibleCount: Int) -> Bool {
+            guard visibleCount < 18 else {
+                self = Self()
+                return false
+            }
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
+    }
     let selectable: CoreDiscoverSelectable
     let catalog: [CoreCatalogPage]          // Vec<ResourceLoadable<Vec<MetaItemPreview>>> (pages)
     /// Native failed-page request, preserved verbatim so retry retains catalog, genre and offset.
@@ -1898,9 +1937,7 @@ struct CoreDiscover: Decodable {
     let retryRequest: CoreRequest?
     var hasFailedPage: Bool { catalog.contains { if case .err = $0.content { return true }; return false } }
     var items: [CoreMeta] { catalog.compactMap { $0.content?.ready }.flatMap { $0 } }
-    /// True while any catalog page is still loading (e.g. a just-dispatched next-page request). Lets the
-    /// bridge tell a mid-load emit (same item count, more coming) apart from a settled end-of-catalog
-    /// (load finished with no new items), so cursorless-pagination end-detection never latches early.
+    /// A pending page must settle before the next cursor is used.
     var isLoadingPage: Bool { catalog.contains { $0.content?.isLoading == true } }
 }
 

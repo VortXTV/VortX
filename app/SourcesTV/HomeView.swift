@@ -1606,7 +1606,7 @@ struct CoreCatalogRowView: View {
             RailHeader(title: row.title)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(row.items) { item in
+                    ForEach(row.items, id: \.catalogIdentity) { item in
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                    isWatched: watchedIndex.ids.contains(item.id),
                                    menu: .catalog,
@@ -1615,7 +1615,11 @@ struct CoreCatalogRowView: View {
                                    })
                             // #95: horizontal infinite scroll. The last card asks the engine for this
                             // catalog's next page, so a Home row keeps loading instead of capping at ~20.
-                            .onAppear { if item.id == row.items.last?.id { core.loadBoardRowNextPage(engineIndex: row.engineIndex) } }
+                            .onAppear { if item.catalogIdentity == row.items.last?.catalogIdentity { core.loadBoardRowNextPage(row) } }
+                    }
+                    if row.pageFailed {
+                        Button("Retry") { core.loadBoardRowNextPage(row, retry: true) }
+                            .buttonStyle(ChipButtonStyle(selected: false))
                     }
                 }
                 .padding(.horizontal, Theme.Space.screenEdge)
@@ -1656,7 +1660,7 @@ struct CoreCatalogWallSection: View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             RailHeader(title: row.title)
             LazyVGrid(columns: columns, spacing: Theme.Space.xl) {
-                ForEach(row.items) { item in
+                ForEach(row.items, id: \.catalogIdentity) { item in
                     PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                width: TVGridMetrics.posterCellWidth, landscapeWidth: TVGridMetrics.landscapeCellWidth,
                                menu: .catalog,
@@ -1667,7 +1671,11 @@ struct CoreCatalogWallSection: View {
                         // materializes cells as D-pad focus scrolls the section toward its end, so the last
                         // card's onAppear asks the engine for this catalog's next page and the section grows
                         // in place (no-op while in flight / once exhausted, gated inside CoreBridge).
-                        .onAppear { if item.id == row.items.last?.id { core.loadBoardRowNextPage(engineIndex: row.engineIndex) } }
+                        .onAppear { if item.catalogIdentity == row.items.last?.catalogIdentity { core.loadBoardRowNextPage(row) } }
+                }
+                if row.pageFailed {
+                    Button("Retry") { core.loadBoardRowNextPage(row, retry: true) }
+                        .buttonStyle(ChipButtonStyle(selected: false))
                 }
             }
             .padding(.horizontal, Theme.Space.screenEdge)

@@ -3355,7 +3355,7 @@ actor VortxNativeSession {
                 let accepted = VortxResourceSnapshot(ownerID: snapshot.ownerID, requestID: snapshot.requestID,
                     generation: snapshot.generation, request: snapshot.request, groups: [content], sourceURLs: snapshot.sourceURLs)
                 pages[name, default: []].append(accepted)
-                rows[index] = .array([try VortxResourceProjection.entry(content, request: item.1, registry: registry)])
+                rows[index] = .array([try VortxResourceProjection.entry(content, request: item.1, registry: registry, generation: snapshot.requestID)])
                 _ = try publish()
                 if scheduled < pending.count { schedule(scheduled); scheduled += 1 }
             }

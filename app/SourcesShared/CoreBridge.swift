@@ -35,8 +35,9 @@ final class CoreSearchPublicationFence: @unchecked Sendable {
 struct CoreBoardPageRequest {
     let itemCount: Int
     let pageCount: Int
-    func acceptsSettlement(pageCount observedPageCount: Int, isLoading: Bool) -> Bool {
-        observedPageCount > pageCount && !isLoading
+    var previousGeneration: String? = nil
+    func acceptsSettlement(pageCount observedPageCount: Int, isLoading: Bool, generation: String? = nil) -> Bool {
+        observedPageCount > pageCount && !isLoading && (previousGeneration == nil || generation != previousGeneration)
     }
 }
 
@@ -1514,7 +1515,7 @@ final class CoreBridge: ObservableObject {
         discoverPublishedFingerprint = nil; resetDiscoverPagination(); searchLoaded = false
         rawAddonsByUrl = [:]; manifestPreviewCache = [:]
         boardCatalogTotal = 0; boardPageInFlight = false; boardRowPageInFlight = [:]; boardRowExhausted = []
-        deferredBoardRowPages = []; deferredBoardRangeDepth = nil
+        deferredBoardRowPages = [:]; deferredBoardRangeDepth = nil
         beforeNotifications() // synchronous,nonescaping; only original detached handles
         cancelLegacy(); cancelEffects()
         guard owns() else { return nil }
@@ -2862,7 +2863,7 @@ final class CoreBridge: ObservableObject {
         boardPageInFlight = false
         boardRowPageInFlight = [:]   // catalogs reload from page 1, so engine indices reset (#95)
         boardRowExhausted = []
-        deferredBoardRowPages = []; deferredBoardRangeDepth = nil
+        deferredBoardRowPages = [:]; deferredBoardRangeDepth = nil
         dispatch(action: ["action": "Load",
                           "args": ["model": "CatalogsWithExtra",
                                    "args": ["type": NSNull(), "extra": []]]],
@@ -2887,7 +2888,7 @@ final class CoreBridge: ObservableObject {
     /// touched only on the main queue (mirrors `boardPageInFlight`).
     private var boardRowPageInFlight: [Int: CoreBoardPageRequest] = [:] // counts at dispatch, not at callback time
     private var boardRowExhausted: Set<Int> = []          // engine indices whose last settled load added nothing
-    private var deferredBoardRowPages: Set<Int> = []
+    private var deferredBoardRowPages: [Int: String] = [:]
     private var deferredBoardRangeDepth: Int?
 
     /// True while the requested range has not covered the engine's raw catalog count. The visible
@@ -2925,56 +2926,63 @@ final class CoreBridge: ObservableObject {
                  field: "board")
     }
 
-    /// Load the next page of ITEMS for one Home catalog row (#95, the horizontal infinite scroll). The
-    /// engine appends to `board.catalogs[engineIndex]` and re-emits `board`, so the row grows in place.
-    /// No-op while a page is already in flight for this row, or once the row is exhausted (a settled load
-    /// added no new items). Call from the row's last-card `onAppear`. Main-queue only (mirrors the others).
+    /// Keep the settled page receipt when another row is busy. A refresh, owner change or
+    /// replacement at the same ordinal invalidates a delayed appearance or retry.
     @MainActor
-    func loadBoardRowNextPage(engineIndex: Int) {
-        guard !boardRowExhausted.contains(engineIndex), boardRowPageInFlight[engineIndex] == nil else { return }
-        guard let board = decode(CoreBoardState.self, field: "board"), engineIndex < board.catalogs.count else { return }
-        let count = board.catalogs[engineIndex].compactMap { $0.content?.ready }.flatMap { $0 }.count
-        guard count > 0 else { return }   // the row has not hydrated yet; nothing to page from
+    func loadBoardRowNextPage(_ row: CoreBoardRow, retry: Bool = false) {
+        guard row.pageFailed == retry, let generation = row.pageGeneration else { return }
+        loadBoardRowNextPage(engineIndex: row.engineIndex, generation: generation)
+    }
+
+    @MainActor
+    private func loadBoardRowNextPage(engineIndex: Int, generation: String) {
+        guard !boardRowExhausted.contains(engineIndex), boardRowPageInFlight[engineIndex] == nil,
+              boardRows.contains(where: { $0.engineIndex == engineIndex && $0.pageGeneration == generation }),
+              let board = decode(CoreBoardState.self, field: "board"), board.catalogs.indices.contains(engineIndex),
+              board.catalogs[engineIndex].last?.pageGeneration == generation else { return }
         if !boardRowPageInFlight.isEmpty || board.catalogs.joined().contains(where: { $0.content?.isLoading == true }) {
-            deferredBoardRowPages.insert(engineIndex); return
+            deferredBoardRowPages[engineIndex] = generation
+            return
         }
         guard let nativeFacade, !enginePublicationBlocked else { return }
-        switch nativeFacade.dispatchCatalogPage(field: "board", index: engineIndex) {
+        switch nativeFacade.dispatchCatalogPage(field: "board", index: engineIndex, expectedGeneration: generation) {
         case .started(let itemCount, let pageCount):
-            boardRowPageInFlight[engineIndex] = CoreBoardPageRequest(itemCount: itemCount, pageCount: pageCount)
-        case .busy: deferredBoardRowPages.insert(engineIndex)
+            boardRowPageInFlight[engineIndex] = CoreBoardPageRequest(itemCount: itemCount, pageCount: pageCount,
+                                                                     previousGeneration: generation)
+        case .busy: deferredBoardRowPages[engineIndex] = generation
         case .exhausted: boardRowExhausted.insert(engineIndex)
         case .rejected: break
         }
     }
 
-    /// Reconcile in-flight per-row pagination after a `board` emit (#95). A SETTLED load (the catalog no
-    /// longer loading) that GREW the row clears the in-flight gate so the next page can load; a settled
-    /// load that added nothing marks the row exhausted so it stops (a finite catalog never loops on no-op
-    /// loads, mirroring `discoverExhausted`). Main-queue only; takes the board decoded off-main by the caller.
+    /// Settle exactly one appended page. Only successful pages without new titles exhaust a row.
     @MainActor
     private func reconcileBoardRowPagination(_ board: CoreBoardState?) {
         guard let board else { return }
         for (index, request) in boardRowPageInFlight {
             guard index < board.catalogs.count else { boardRowPageInFlight[index] = nil; continue }
             let pages = board.catalogs[index]
-            guard request.acceptsSettlement(pageCount: pages.count, isLoading: pages.contains(where: { $0.content?.isLoading == true })) else { continue }
-            if pages.contains(where: { $0.content?.isLoading == true }) { continue }   // still settling; wait
+            guard request.acceptsSettlement(pageCount: pages.count,
+                                            isLoading: pages.contains(where: { $0.content?.isLoading == true }),
+                                            generation: pages.last?.pageGeneration) else { continue }
             let count = pages.compactMap { $0.content?.ready }.flatMap { $0 }.count
             boardRowPageInFlight[index] = nil
-            if count <= request.itemCount { boardRowExhausted.insert(index) }
+            if count <= request.itemCount {
+                if case .err = pages.last?.content { continue }
+                boardRowExhausted.insert(index)
+            }
         }
         guard boardRowPageInFlight.isEmpty, !board.catalogs.joined().contains(where: { $0.content?.isLoading == true }) else { return }
         if let depth = deferredBoardRangeDepth {
             deferredBoardRangeDepth = nil
             if depth > boardRowsLoaded { widenBoardRange(to: depth); return }
         }
-        deferredBoardRowPages = deferredBoardRowPages.filter { $0 < board.catalogs.count && !boardRowExhausted.contains($0) }
-        for index in deferredBoardRowPages.sorted() {
-            deferredBoardRowPages.remove(index); loadBoardRowNextPage(engineIndex: index)
+        for index in deferredBoardRowPages.keys.sorted() {
+            guard let generation = deferredBoardRowPages.removeValue(forKey: index) else { continue }
+            loadBoardRowNextPage(engineIndex: index, generation: generation)
             // Exhausted/rejected admissions emit no callback. Drain them now so a later
             // pageable row cannot remain queued forever behind an unsupported catalog.
-            if !boardRowPageInFlight.isEmpty || deferredBoardRowPages.contains(index) { break }
+            if !boardRowPageInFlight.isEmpty || deferredBoardRowPages[index] != nil { break }
         }
     }
 
@@ -3051,39 +3059,24 @@ final class CoreBridge: ObservableObject {
                  field: "discover")
     }
 
-    /// True when the current Discover catalog has another page to load. `selectable.nextPage` is the
-    /// authoritative cursor, but the engine only sets it when the add-on declares the `skip` extra. Many
-    /// add-ons (e.g. AIO Metadata, KhmerAve) omit `skip`, so the cursor is always nil even though
-    /// `LoadNextPage` pages them fine and the official app paginates them too. For those catalogs we fall
-    /// back to a count-driven gate that keeps paging until a fully-settled load returns no new items
-    /// (`discoverExhausted`).
-    ///
-    /// #95: a catalog can ADVERTISE `skip` (so a cursor appears) yet have its cursor go nil mid-catalog
-    /// while more items still exist (MyTraktSync stops at ~15-20 this way). The old gate latched
-    /// `discoverEverHadCursor` the first time any cursor appeared and then returned `false` forever once the
-    /// cursor went nil, permanently disabling the count-driven fallback and stranding the catalog at one
-    /// page. So we no longer hard-stop on the latch alone: when there is no cursor we defer to the same
-    /// count-driven gate the cursorless catalogs use, which keeps paging only until a settled `LoadNextPage`
-    /// returns no new items (`discoverExhausted`). A genuinely finished cursored catalog therefore makes at
-    /// most ONE extra no-op `LoadNextPage` (the engine ignores it when there is truly no next page) and then
-    /// `discoverExhausted` stops it -- additive, and it does not loop. A healthy catalog that still has its
-    /// cursor returns early on the first line and is unaffected.
+    /// Retry only the exact failed selection and offset shown by this button.
+    @MainActor
+    func retryDiscover(_ snapshot: CoreDiscover) {
+        guard snapshot.hasFailedPage, let generation = snapshot.pageGeneration,
+              discover?.pageGeneration == generation, let request = snapshot.retryRequest,
+              let requestDict = Self.encodeToDict(request) else { return }
+        dispatch(action: ["action": "Load", "args": ["model": "CatalogWithFilters",
+                          "args": ["request": requestDict, "pageGeneration": generation]]], field: "discover")
+    }
+
+    /// The native projection derives the next request from raw page length and fresh typed
+    /// identities. A missing cursor after a repeat or an error is already conclusive.
     @MainActor
     var discoverHasNextPage: Bool {
-        if discover?.selectable.nextPage != nil { return true }
-        return !discoverExhausted && (discover?.items.count ?? 0) > 0   // count-driven fallback (#95)
+        guard let discover, !discover.isLoadingPage, !discover.hasFailedPage else { return false }
+        return discover.selectable.nextPage != nil
     }
-    /// Set while a next-page load is dispatched, cleared when the load SETTLES (not on the interim
-    /// "Loading" emit), so a burst of last-item onAppear events from the grid can't fire duplicate loads.
     private var discoverPageInFlight = false
-    /// Latched true when a next-page load settles without growing the list (no more pages), so a finite
-    /// catalog never loops on no-op loads. Reset on every catalog change. #95: this is now the SOLE stop for
-    /// a cursor that went nil (cursorless from the start, or a cursored catalog whose cursor dropped
-    /// mid-catalog), so it must stay accurate for both.
-    private var discoverExhausted = false
-    /// Item count captured when a next-page load is dispatched, to detect whether the settled load grew the
-    /// list (more pages) or not (end of a cursorless catalog).
-    private var discoverCountAtLoad = 0
     /// Fingerprint of the last `discover` payload actually published to `self.discover`. The engine
     /// re-announces `discover` as changed on every LibraryChanged FOR FREE (`catalog_with_filters.rs`
     /// returns `Effects::none()` for `LibraryChanged`, so `has_changed` is set with nothing actually
@@ -3097,25 +3090,23 @@ final class CoreBridge: ObservableObject {
     /// no-op gate for a newly settled profile.
     private var discoverPublishedFingerprint: Int?
 
-    /// Load the next page of the current Discover catalog (infinite scroll). The engine appends the
-    /// page to `discover.catalog` and clears `next_page` at the end. No-op at the end or while a page
-    /// is already in flight. Previously missing entirely, the catalog stopped at its first page, which
-    /// add-on authors saw as "next page / next catalog not loading."
+    /// A card can disappear and reappear after the user has selected a different feed.
     @MainActor
-    func loadDiscoverNextPage() {
-        guard discoverHasNextPage, !discoverPageInFlight else { return }
+    @discardableResult
+    func loadDiscoverNextPage(for snapshot: CoreDiscover) -> Bool {
+        guard let generation = snapshot.pageGeneration, discover?.pageGeneration == generation,
+              discoverHasNextPage, !discoverPageInFlight else { return false }
         discoverPageInFlight = true
-        discoverCountAtLoad = discover?.items.count ?? 0
-        dispatch(action: ["action": "CatalogWithFilters", "args": ["action": "LoadNextPage"]], field: "discover")
+        let started = dispatch(action: ["action": "CatalogWithFilters",
+                                        "args": ["action": "LoadNextPage", "pageGeneration": generation]],
+                               field: "discover")
+        if !started { discoverPageInFlight = false }
+        return started
     }
 
-    /// Reset the cursorless-pagination tracking on every catalog change (new type / catalog / genre), so
-    /// the next catalog starts fresh and the previous one's exhausted/cursor state never leaks across.
     @MainActor
     private func resetDiscoverPagination() {
         discoverPageInFlight = false
-        discoverExhausted = false
-        discoverCountAtLoad = 0
     }
 
     /// Load the Library (all types, most-recent first). Auto-refreshes on library changes.
@@ -6152,8 +6143,6 @@ final class CoreBridge: ObservableObject {
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),
            next.fingerprint != discoverPublishedFingerprint || discoverPageInFlight {
             discoverPublishedFingerprint = next.fingerprint
-            if discoverPageInFlight, let value = next.value, !value.isLoadingPage,
-               value.items.count <= discoverCountAtLoad { discoverExhausted = true }
             discover = next.value
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),
                next.value?.isLoadingPage != true { discoverPageInFlight = false }
@@ -6329,8 +6318,11 @@ final class CoreBridge: ObservableObject {
             guard !items.isEmpty else { continue }
             let key = catalogKey(base: request.base, type: request.path.type, id: request.path.id)
             guard !preferences.hidden.contains(key) else { continue }
-            rows.append(.init(id: key, title: titles[key] ?? request.path.id,
-                type: request.path.type, items: items, engineIndex: engineIndex))
+            var row = CoreBoardRow(id: key, title: titles[key] ?? request.path.id,
+                                   type: request.path.type, items: items, engineIndex: engineIndex)
+            row.pageGeneration = catalog.last?.pageGeneration
+            if case .err = catalog.last?.content { row.pageFailed = true }
+            rows.append(row)
         }
         let ordered = rows.enumerated().sorted { lhs, rhs in
             let left = preferences.order.rank(lhs.element.id), right = preferences.order.rank(rhs.element.id)
@@ -6448,8 +6440,11 @@ final class CoreBridge: ObservableObject {
             guard !items.isEmpty else { continue }
             let key = Self.catalogKey(base: request.base, type: request.path.type, id: request.path.id)
             if hiddenCatalogs.contains(key) { continue }   // user hid this catalog row (catalog manager)
-            rows.append(CoreBoardRow(id: key, title: titles[key] ?? request.path.id,
-                                     type: request.path.type, items: items, engineIndex: engineIndex))
+            var row = CoreBoardRow(id: key, title: titles[key] ?? request.path.id,
+                                   type: request.path.type, items: items, engineIndex: engineIndex)
+            row.pageGeneration = catalog.last?.pageGeneration
+            if case .err = catalog.last?.content { row.pageFailed = true }
+            rows.append(row)
         }
         // Apply the user's catalog order; unlisted catalogs keep the engine's relative order after the listed ones.
         return rows.enumerated().sorted { a, b in

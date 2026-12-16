@@ -16,10 +16,10 @@ struct DiscoverView: View {
     private var showCollectionsHub: Bool { catalogPrefs.showCollectionsDiscover }
     /// Presents the advanced filter panel (genre / year / age rating / duration / seasons / upcoming).
     @State private var showFilters = false
-    /// Below this many matching cards, while more pages exist, auto-load the next page so a strict filter
-    /// still fills the grid instead of stranding two or three cards. Bounded: the engine stops handing out
-    /// `discoverHasNextPage` at the end of the catalog.
-    private let filterFillFloor = 18
+    @State private var filteredFill = CoreDiscover.FilteredFill()
+    @State private var detail: CoreDiscover.ReturnTarget?
+    @State private var pendingReturn: CoreDiscover.ReturnTarget?
+    @FocusState private var focusedTitle: [String]?
     /// Cinematic landscape cards (TMDB key required) are wider, so fewer per row; portrait keeps 6-up.
     private var columns: [GridItem] {
         catalogPrefs.landscapeCards && apiKeys.hasTMDB
@@ -33,41 +33,66 @@ struct DiscoverView: View {
                 // The living backdrop: art owns the screen, details pinned above the strip. The
                 // title, chips, and grid all live in the bottom strip and tuck under the hero.
                 BrowseHeroBackdrop(model: focusModel, detailsBottom: 520)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: Theme.Space.md) {
-                        Color.clear.frame(height: 0).scrollToTopAnchor()   // re-select Discover tab -> scroll here
-                        titleRow(hasCatalog: core.discover != nil)
-                        if showCollectionsHub, CollectionsHubModel.isAvailable {
-                            TVCollectionsHub(model: collectionsHub)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: Theme.Space.md) {
+                            Color.clear.frame(height: 0).scrollToTopAnchor()   // re-select Discover tab -> scroll here
+                            titleRow(hasCatalog: core.discover != nil)
+                            if showCollectionsHub, CollectionsHubModel.isAvailable {
+                                TVCollectionsHub(model: collectionsHub)
+                            }
+                            if let discover = core.discover {
+                                typeChips(discover.selectable.types)
+                                catalogChips(discover.selectable.catalogs)
+                                genreChips(discover.selectable.extra)
+                                results(discover)
+                            } else if account.isSignedIn || vortxSync.isSignedIn {
+                                BigSpinner()
+                                    .padding(Theme.Space.xxl).frame(maxWidth: .infinity)
+                            } else {
+                                CoreEmptyState.signedOut
+                            }
                         }
-                        if let discover = core.discover {
-                            typeChips(discover.selectable.types)
-                            catalogChips(discover.selectable.catalogs)
-                            genreChips(discover.selectable.extra)
-                            results(discover)
-                        } else if account.isSignedIn || vortxSync.isSignedIn {
-                            BigSpinner()
-                                .padding(Theme.Space.xxl).frame(maxWidth: .infinity)
-                        } else {
-                            CoreEmptyState.signedOut
-                        }
+                        .padding(.top, Theme.Space.sm)
+                        .padding(.bottom, Theme.Space.xl)
                     }
-                    .padding(.top, Theme.Space.sm)
-                    .padding(.bottom, Theme.Space.xl)
+                    .task(id: detail) {
+                        guard detail == nil, let target = pendingReturn else { return }
+                        pendingReturn = nil
+                        guard let title = visibleReturn(target) else { return }
+                        proxy.scrollTo(title.catalogIdentity, anchor: .center)
+                        let originalFocus = focusedTitle
+                        await Task.yield()
+                        guard !Task.isCancelled, detail == nil, visibleReturn(target) != nil,
+                              focusedTitle == nil || focusedTitle == originalFocus else { return }
+                        focusedTitle = title.catalogIdentity
+                    }
                 }
                 .heroBottomStrip()
                 // Re-selecting the active Discover tab scrolls back to the top.
                 .scrollToTopOnBump(TabScrollKeys.discover)
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
+            .navigationDestination(item: $detail) { target in
+                DetailView(type: target.type, id: target.id)
+            }
         }
         .onAppear { if core.discover == nil { core.loadDiscover() }; seed(); if showCollectionsHub { collectionsHub.load() } }
         .onChange(of: core.discover?.items.first?.id) { seed() }
         .onChange(of: showCollectionsHub) { _, show in if show { collectionsHub.load() } }   // no clear() on toggle-off: render is gated on showCollectionsHub, and clear() blanked the shared hub for Home too
-        // Keep the filtered grid full: when a page settles or the filter set changes, pull the next page
-        // while too few cards match and more pages exist (loadDiscoverNextPage self-guards duplicate loads).
-        .onChange(of: core.discover?.items.count ?? 0) { seed(); autoFillFilteredGrid() }
-        .onChange(of: catalogPrefs.discoverFilters) { focusModel.resetFocus(); seed(); autoFillFilteredGrid() }
+        .onChange(of: core.discover?.pageGeneration) { _, generation in
+            guard generation != nil else { return }
+            if core.discover?.catalog.count == 1 { filteredFill = .init() }
+            seed()
+            autoFillFilteredGrid()
+        }
+        .onChange(of: catalogPrefs.discoverFilters) {
+            pendingReturn = nil
+            filteredFill = .init()
+            focusModel.resetFocus()
+            seed()
+            autoFillFilteredGrid()
+        }
         .sheet(isPresented: $showFilters) {
             if let discover = core.discover {
                 DiscoverFilterPanel(prefs: catalogPrefs,
@@ -83,7 +108,13 @@ struct DiscoverView: View {
         let filters = catalogPrefs.discoverFilters
         guard filters.isActive, let discover = core.discover, core.discoverHasNextPage else { return }
         let shownCount = discover.items.filter { filters.matches($0, currentYear: Self.currentYear) }.count
-        if shownCount < filterFillFloor { core.loadDiscoverNextPage() }
+        if filteredFill.claim(visibleCount: shownCount) { core.loadDiscoverNextPage(for: discover) }
+    }
+
+    private func visibleReturn(_ target: CoreDiscover.ReturnTarget) -> CoreMeta? {
+        guard let item = core.discover?.restoredTitle(target) else { return nil }
+        let filters = catalogPrefs.discoverFilters
+        return !filters.isActive || filters.matches(item, currentYear: Self.currentYear) ? item : nil
     }
 
     /// Current calendar year, used by the year-window + upcoming-only filters.
@@ -180,8 +211,7 @@ struct DiscoverView: View {
                 Text("Couldn’t load this catalog. Try again.")
                     .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                 Button {
-                    if let request = discover.retryRequest { core.selectDiscover(request) }
-                    else { core.loadDiscover() }
+                    core.retryDiscover(discover)
                 } label: { Text("Retry") }
                 .buttonStyle(ChipButtonStyle(selected: false))
             }
@@ -198,7 +228,15 @@ struct DiscoverView: View {
         } else if shown.isEmpty {
             emptyFiltered
         } else {
-            gridOf(shown)
+            gridOf(shown, discover: discover)
+        }
+        if filters.isActive, core.discoverHasNextPage {
+            Button("Load more") {
+                filteredFill = .init()
+                core.loadDiscoverNextPage(for: discover)
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            .padding(.horizontal, Theme.Space.screenEdge)
         }
     }
 
@@ -221,16 +259,27 @@ struct DiscoverView: View {
         .padding(Theme.Space.xxl).frame(maxWidth: .infinity)
     }
 
-    private func gridOf(_ shown: [CoreMeta]) -> some View {
+    private func gridOf(_ shown: [CoreMeta], discover: CoreDiscover) -> some View {
         LazyVGrid(columns: columns, spacing: Theme.Space.xl) {
-            ForEach(shown) { item in
+            ForEach(shown, id: \.catalogIdentity) { item in
                 PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                            width: kPosterWidth, landscapeWidth: kLandscapeCardWidth, menu: .catalog,
-                           onFocus: { focusModel.focus(item.focusedHero) })
+                           onFocus: { focusModel.focus(item.focusedHero) },
+                           onDetails: {
+                               guard let target = discover.returnTarget(for: item), visibleReturn(target) != nil else { return }
+                               pendingReturn = target
+                               detail = target
+                           })
+                    .id(item.catalogIdentity)
+                    .focused($focusedTitle, equals: item.catalogIdentity)
                     // Infinite scroll: load the next catalog page when focus reaches the last VISIBLE card
                     // (same shared engine path the touch grid uses). With a filter on, the last visible card
                     // is the last MATCH; the auto-fill onChange handlers keep paging past a filtered-out tail.
-                    .onAppear { if item.id == shown.last?.id { core.loadDiscoverNextPage() } }
+                    .onAppear {
+                        if item.catalogIdentity == shown.last?.catalogIdentity {
+                            core.loadDiscoverNextPage(for: discover)
+                        }
+                    }
             }
         }
         .padding(.horizontal, Theme.Space.screenEdge)

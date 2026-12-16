@@ -384,13 +384,16 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     }
     /// Atomically distinguish a started page from an exhausted no-op. A Boolean dispatch result
     /// cannot tell the UI whether it should retain its latch, retry after settlement, or stop.
-    func dispatchCatalogPage(field: String, index: Int) -> CatalogPageAdmission {
+    func dispatchCatalogPage(field: String, index: Int, expectedGeneration: String? = nil) -> CatalogPageAdmission {
         lock.withLock {
             guard !closed, resourceRegistryValid, ["board", "search"].contains(field),
                   let rows = values[field]?["catalogs"]?.array, rows.indices.contains(index) else { return .rejected }
+            if let expectedGeneration, rows[index].array?.last?["pageGeneration"] != .string(expectedGeneration) {
+                return .rejected
+            }
             guard pendingProfileTransitions == 0,
                   !rows.contains(where: { $0.array?.contains { $0["content"]?["type"] == .string("Loading") } == true }) else { return .busy }
-            let pages = rows[index].array ?? []
+            let pages = settledCatalogPages(rows[index].array ?? [])
             guard nextCatalogPage(pages) != nil else { return .exhausted }
             let action: VortxJSON = .object(["action": .string("CatalogsWithExtra"), "args": .object([
                 "action": .string("LoadNextPage"), "args": .integer(Int64(index))])])
@@ -1834,9 +1837,11 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             // still loading. CoreBridge queues that intent and retries it once the range settles.
             guard !rows.contains(where: { $0.array?.contains { $0["content"]?["type"] == .string("Loading") } == true })
             else { return fail("catalog_range_loading") }
-            guard let next = nextCatalogPage(rows[index].array ?? []) else { return true }
+            let pages = settledCatalogPages(rows[index].array ?? [])
+            guard let next = nextCatalogPage(pages) else { return true }
             guard let loading = try? loadingEntry(next.0, next.1) else { return fail("invalid_catalog_page") }
-            var pendingRows = rows; pendingRows[index] = .array((rows[index].array ?? []) + [loading])
+            var pendingRows = rows
+            pendingRows[index] = .array(pages + [loading])
             let pending: VortxJSON = .object(["selected": values[field]?["selected"] ?? .null, "catalogs": .array(pendingRows)])
             return enqueue(field, initial: pending, replacingSelection: false) { [self] in
                 [field: try await session.loadCatalog(screen, request: next.1, addons: [next.0], append: true)]
@@ -1877,6 +1882,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
         if name == "Load", model == "CatalogWithFilters", field == "discover" {
             let supplied = action["args"]?["args"]?["request"]
+            if let generation = action["args"]?["args"]?["pageGeneration"] {
+                guard values[field]?["catalog"]?.array?.last?["pageGeneration"] == generation,
+                      supplied != nil, supplied == values[field]?["retryRequest"] else { return false }
+            }
             let requests = catalogRequests(extra: [], type: nil)
             let chosen: (VortxResourceAddon, VortxResourceRequest)?
             if let supplied, let request = try? path(supplied["path"]), let addon = registrySnapshot.first(where: { .string($0.transportUrl) == supplied["base"] }), validCatalogRequest(request, addon: addon) { chosen = (addon, request) }
@@ -1891,10 +1900,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             let retryPage = supplied != nil && supplied == values[field]?["retryRequest"]
                 && chosen.1.extra.contains { $0.first == "skip" }
                 && previous.first?["request"] != supplied
+            if !retryPage && chosen.1.extra.contains(where: { $0.first == "skip" }) { return false }
             return enqueueDiscover(chosen: chosen, requests: requests, append: retryPage)
         }
         if name == "CatalogWithFilters", string(action["args"]?["action"]) == "LoadNextPage", field == "discover" {
             guard let pages = values[field]?["catalog"]?.array else { return fail("missing_selection") }
+            if let generation = action["args"]?["pageGeneration"], pages.last?["pageGeneration"] != generation {
+                return false
+            }
             guard let next = nextCatalogPage(pages) else { return true }
             return enqueueDiscover(chosen: next, requests: catalogRequests(extra: [], type: nil), append: true)
         }
@@ -2064,6 +2077,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let extras = definition["extra"]?.array ?? []
         let supported = Set(extras.compactMap { string($0["name"]) } + (definition["extraSupported"]?.array ?? []).compactMap { string($0) })
         guard request.extra.allSatisfy({ supported.contains($0[0]) }),
+              (definition["extraRequired"]?.array ?? []).allSatisfy({ name in request.extra.contains { .string($0[0]) == name } }),
               extras.filter({ $0["isRequired"] == .bool(true) }).allSatisfy({ definition in request.extra.contains { .string($0[0]) == definition["name"] } }) else { return false }
         for extra in request.extra {
             if extra[0] == "skip", UInt64(extra[1]) == nil { return false }
@@ -2075,6 +2089,15 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     private func catalogRequest(_ addon: VortxResourceAddon, _ request: VortxResourceRequest) -> VortxJSON {
         .object(["base": .string(addon.transportUrl), "path": (try? VortxResourceProjection.path(request)) ?? .null])
     }
+    /// Only a failed continuation can be retried from the preceding cursor. A failed first
+    /// page still belongs to the initial catalogue request.
+    private func settledCatalogPages(_ pages: [VortxJSON]) -> [VortxJSON] {
+        guard pages.count > 1, let last = pages.last, last["content"]?["type"] == .string("Err") else { return pages }
+        let preceding = Array(pages.dropLast())
+        guard let next = nextCatalogPage(preceding), last["request"] == catalogRequest(next.0, next.1) else { return pages }
+        return preceding
+    }
+
     private func nextCatalogPage(_ pages: [VortxJSON]) -> (VortxResourceAddon, VortxResourceRequest)? {
         guard let last = pages.last, last["content"]?["type"] == .string("Ready"),
               let items = last["content"]?["content"]?.array, !items.isEmpty,
@@ -2083,7 +2106,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
               let definition = catalogDefinition(request, addon: addon),
               (definition["extra"]?.array ?? []).contains(where: { $0["name"] == .string("skip") }) || (definition["extraSupported"]?.array ?? []).contains(.string("skip")) else { return nil }
         let offset = request.extra.first(where: { $0.first == "skip" }).flatMap { UInt64($0[1]) } ?? 0
-        let (next, overflow) = offset.addingReportingOverflow(UInt64(items.count))
+        let sourceCount = last["content"]?["sourceCount"]?.projectedUInt64 ?? UInt64(items.count)
+        let (next, overflow) = offset.addingReportingOverflow(sourceCount)
         guard !overflow else { return nil }
         let result = VortxResourceRequest(resource: .catalog, type: request.type, id: request.id,
                                          extra: request.extra.filter { $0.first != "skip" } + [["skip", String(next)]])
@@ -2156,7 +2180,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 let supported = Set((catalog["extra"]?.array ?? []).compactMap { string($0["name"]) } + (catalog["extraSupported"]?.array ?? []).compactMap { string($0) })
                 guard extra.allSatisfy({ $0.count == 2 && supported.contains($0[0]) }) else { return nil }
                 let required = (catalog["extra"]?.array ?? []).filter { $0["isRequired"] == .bool(true) }.compactMap { string($0["name"]) }
-                guard required.allSatisfy({ name in extra.contains { $0.first == name } }) else { return nil }
+                guard required.allSatisfy({ name in extra.contains { $0.first == name } }),
+                      (catalog["extraRequired"]?.array ?? []).allSatisfy({ name in extra.contains { .string($0[0]) == name } })
+                else { return nil }
                 return (addon, VortxResourceRequest(resource: .catalog, type: kind, id: id, extra: extra))
             }
         }

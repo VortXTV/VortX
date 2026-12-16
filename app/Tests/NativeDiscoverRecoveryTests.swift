@@ -6,10 +6,13 @@ import CryptoKit
 // SESSION_FIXTURES
 // DISCOVER_MODELS
 
-struct CoreMeta: Decodable { let id: String }
+struct CoreMeta: Decodable {
+    let id: String
+    let type: String
+}
 
 private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecked Sendable {
-    enum Response { case throwing, failed, ready(String), empty, heldFailure }
+    enum Response { case throwing, failed, ready(String), titles([(String, String)]), empty, heldFailure }
     final class Token: VortxResourceCancellation, @unchecked Sendable {
         private let lock = NSLock()
         private var value = false
@@ -23,6 +26,7 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
     private var didFinishHeld = false
     let release = DispatchSemaphore(value: 0)
     func queue(_ response: Response) { lock.withLock { responses.append(response) } }
+    var requestCount: Int { lock.withLock { requests.count } }
     var lastRequest: VortxResourceRequest? { lock.withLock { requests.last } }
     var heldStarted: Bool { lock.withLock { held != nil } }
     var heldCancelled: Bool { lock.withLock { held?.cancelled == true } }
@@ -50,6 +54,12 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
         case .ready(let id):
             group = .object(["addonId": input["addons"]!.array![0]["id"]!, "status": .string("ready"),
                 "content": .object(["metas": .array([.object(["id": .string(id), "type": .string("movie"), "name": .string(id)])])])])
+        case .titles(let titles):
+            let metas: [VortxJSON] = titles.map { id, type in
+                .object(["id": .string(id), "type": .string(type), "name": .string(id)])
+            }
+            group = .object(["addonId": input["addons"]!.array![0]["id"]!, "status": .string("ready"),
+                "content": .object(["metas": .array(metas)])])
         case .empty:
             group = .object(["addonId": input["addons"]!.array![0]["id"]!, "status": .string("ready"),
                 "content": .object(["metas": .array([])])])
@@ -111,6 +121,14 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
         check(recovered.items.map(\.id) == ["first"] && !recovered.hasFailedPage && !recovered.isLoadingPage && recovered.retryRequest == nil,
               "exact Retry reaches success and clears terminal error")
         check(transport.lastRequest?.extra == [["genre", "Drama"]], "retry transport receives original genre")
+        guard let errorGeneration = failed.pageGeneration else { preconditionFailure("Missing error receipt") }
+        let staleRetry: VortxJSON = .object(["action": .string("Load"), "args": .object([
+            "model": .string("CatalogWithFilters"), "args": .object([
+                "pageGeneration": .string(errorGeneration),
+                "request": try JSONDecoder().decode(VortxJSON.self, from: JSONEncoder().encode(genre))
+            ])])])
+        try check(!facade.dispatch(data: try JSONEncoder().encode(staleRetry), field: "discover"),
+                  "a previous failure cannot restart a recovered selection")
 
         transport.queue(.failed)
         try load(facade, genre)
@@ -137,6 +155,68 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
         await facade.settled()
         let paged = try snapshot(facade)
         check(paged.items.map(\.id) == ["recovered", "page-two"] && !paged.hasFailedPage, "retry replaces failed page and preserves preceding page")
+
+        let oldReturn = paged.returnTarget(for: paged.items[0])
+        let retired = Data(#"{"action":"CatalogWithFilters","args":{"action":"LoadNextPage","pageGeneration":"old-selection"}}"#.utf8)
+        check(!facade.dispatch(data: retired, field: "discover"), "a delayed end event must not advance a replacement selection")
+
+        let next = Data(#"{"action":"CatalogWithFilters","args":{"action":"LoadNextPage"}}"#.utf8)
+        transport.queue(.titles([("a", "movie"), ("b", "movie"), ("a", "movie")]))
+        try load(facade, genre)
+        await facade.settled()
+        let first = try snapshot(facade)
+        check(first.items.map(\.id) == ["a", "b"], "first page keeps the first occurrence of each title")
+        check(first.selectable.nextPage?.request.path.extra == [["genre", "Drama"], ["skip", "3"]], "first raw count includes overlaps")
+        transport.queue(.titles([("b", "movie"), ("c", "movie"), ("a", "series")]))
+        check(first.restoredTitle(oldReturn) == nil, "a replacement catalogue rejects a retired focus target")
+        let firstReturn = first.returnTarget(for: first.items[0])
+        check(first.restoredTitle(.init(root: "retired", type: "movie", id: "a")) == nil,
+              "a new selection with the same typed title still retires focus")
+        guard let generation = first.pageGeneration else { preconditionFailure("Missing catalogue receipt") }
+        let authenticatedNext = Data(#"{"action":"CatalogWithFilters","args":{"action":"LoadNextPage","pageGeneration":"\#(generation)"}}"#.utf8)
+        check(facade.dispatch(data: authenticatedNext, field: "discover"), "overlap page admitted")
+        await facade.settled()
+        let overlap = try snapshot(facade)
+        check(overlap.items.map { $0.type + "/" + $0.id } == ["movie/a", "movie/b", "movie/c", "series/a"], "typed identities survive overlaps")
+        check(overlap.restoredTitle(firstReturn)?.id == "a", "a page append keeps the original title addressable")
+        let seriesReturn = overlap.returnTarget(for: overlap.items[3])
+        check(overlap.restoredTitle(seriesReturn)?.type == "series", "focus honours a typed identity when ids collide")
+        var fills = CoreDiscover.FilteredFill()
+        for _ in 0..<4 { check(fills.claim(visibleCount: 0), "a thin filtered page can continue") }
+        check(!fills.claim(visibleCount: 0), "a sparse filter cannot page forever")
+        check(!fills.claim(visibleCount: 24), "full results do not prefetch")
+        check(fills.claim(visibleCount: 1), "new visible results reset the sparse page budget")
+        check(overlap.selectable.nextPage?.request.path.extra == [["genre", "Drama"], ["skip", "6"]], "overlaps do not shift next offset")
+        transport.queue(.titles([("c", "movie"), ("b", "movie")]))
+        check(!facade.dispatch(data: authenticatedNext, field: "discover"), "previous page receipt is retired on append")
+        check(facade.dispatch(data: next, field: "discover"), "repeated page admitted once")
+        await facade.settled()
+        let repeated = try snapshot(facade)
+        check(repeated.items.count == 4 && repeated.selectable.nextPage == nil && !repeated.hasFailedPage, "reordered repeat ends paging")
+        let count = transport.requestCount
+        _ = facade.dispatch(data: next, field: "discover")
+        await facade.settled()
+        check(count == transport.requestCount, "end events after exhaustion cannot contact provider")
+
+        let board = Data(#"{"action":"Load","args":{"model":"CatalogsWithExtra","args":{"extra":[]}}}"#.utf8)
+        let hydrate = Data(#"{"action":"CatalogsWithExtra","args":{"action":"LoadRange","args":{"start":0,"end":0}}}"#.utf8)
+        transport.queue(.titles([("a", "movie"), ("a", "movie")]))
+        check(facade.dispatch(data: board, field: "board"), "board load accepted")
+        check(facade.dispatch(data: hydrate, field: "board"), "first row requested")
+        await facade.settled()
+        transport.queue(.failed)
+        check(facade.dispatchCatalogPage(field: "board", index: 0, expectedGeneration: "retired") == .rejected, "board rejects a replaced row")
+        check(facade.dispatchCatalogPage(field: "board", index: 0) == .started(itemCount: 1, pageCount: 1), "board admission counts unique titles")
+        await facade.settled()
+        check(transport.lastRequest?.extra == [["skip", "2"]], "board cursor counts the raw provider page")
+        transport.queue(.titles([("a", "movie"), ("b", "movie")]))
+        check(facade.dispatchCatalogPage(field: "board", index: 0) == .started(itemCount: 1, pageCount: 1), "failed board page retries in place")
+        await facade.settled()
+        check(transport.lastRequest?.extra == [["skip", "2"]], "board retries the failed offset")
+        transport.queue(.titles([("b", "movie"), ("a", "movie")]))
+        check(facade.dispatchCatalogPage(field: "board", index: 0) == .started(itemCount: 2, pageCount: 2), "retry replaces the error")
+        await facade.settled()
+        check(facade.dispatchCatalogPage(field: "board", index: 0) == .exhausted, "board ends on a reordered repeat")
 
         transport.queue(.heldFailure)
         try load(facade, genre)
@@ -169,6 +249,21 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
         await context.settled()
         check(context.stateData("discover") == nil, "late failed old-profile response cannot restore old Discover")
         await context.shutdown()
+
+        let legacyExtras = DiscoverRecoveryTransport()
+        let legacyRegistry = [VortxResourceAddon(id: "fixture", transportUrl: registry[0].transportUrl,
+            manifest: .object(["catalogs": .array([
+                .object(["id": .string("search-only"), "type": .string("movie"),
+                         "extraRequired": .array([.string("search")]), "extraSupported": .array([.string("skip"), .string("search")])]),
+                .object(["id": .string("plain"), "type": .string("movie")])
+            ])]))]
+        let legacy = try await make(legacyExtras, registry: legacyRegistry)
+        legacyExtras.queue(.ready("plain"))
+        try load(legacy)
+        await legacy.settled()
+        check(legacyExtras.lastRequest?.id == "plain", "a required legacy search extra cannot enter an unfiltered feed")
+        try check(try snapshot(legacy).selectable.nextPage == nil, "a source without skip never offers a continuation")
+        await legacy.shutdown()
 
         let noCatalogs = try await make(DiscoverRecoveryTransport(), registry: [])
         try load(noCatalogs)

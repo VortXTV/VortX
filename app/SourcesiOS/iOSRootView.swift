@@ -2466,12 +2466,17 @@ struct iOSHomeView: View {
                                                                              engineIndex: row.engineIndex))
                                     },
                                     showWatchedBadges: true,
-                                    onReachEnd: { core.loadBoardRowNextPage(engineIndex: row.engineIndex) }))
+                                    onReachEnd: { core.loadBoardRowNextPage(row) }))
                     .onAppear {
                         if row.id == core.boardRows.last(where: { !$0.items.isEmpty })?.id {
                             core.loadBoardNextPage()
                         }
                     }
+                if row.pageFailed {
+                    Button("Retry") { core.loadBoardRowNextPage(row, retry: true) }
+                        .buttonStyle(ChipButtonStyle(selected: false))
+                        .padding(.horizontal, Theme.Space.md)
+                }
             }
         }
     }
@@ -4667,10 +4672,7 @@ struct iOSDiscoverView: View {
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     /// Presents the advanced filter panel (genre / year / age rating / duration / seasons / upcoming).
     @State private var showFilters = false
-    /// Below this many matching cards, while more pages exist, auto-load the next page so a strict filter
-    /// still fills the grid instead of stranding a few cards. Bounded: the engine stops handing out
-    /// `discoverHasNextPage` at the catalog end. Mirrors the tvOS Discover auto-fill.
-    private let filterFillFloor = 18
+    @State private var filteredFill = CoreDiscover.FilteredFill()
     /// Current calendar year, used by the year-window + upcoming-only filters.
     private static let currentYear = Calendar.current.component(.year, from: Date())
 
@@ -4806,8 +4808,15 @@ struct iOSDiscoverView: View {
         .onAppear { onNavigationDepthChanged?(path.count) }
         // Keep the filtered grid full: when a page settles or the filter set changes, pull the next page
         // while too few cards match and more pages exist (loadDiscoverNextPage self-guards duplicate loads).
-        .onValueChange(of: core.discover?.items.count ?? 0) { _ in autoFillFilteredGrid() }
-        .onValueChange(of: catalogPrefs.discoverFilters) { _ in autoFillFilteredGrid() }
+        .onValueChange(of: core.discover?.pageGeneration) { generation in
+            guard generation != nil else { return }
+            if core.discover?.catalog.count == 1 { filteredFill = .init() }
+            autoFillFilteredGrid()
+        }
+        .onValueChange(of: catalogPrefs.discoverFilters) { _ in
+            filteredFill = .init()
+            autoFillFilteredGrid()
+        }
         // Quiet the ambient hero while this tab is hidden (mounted but opacity 0, so onDisappear never
         // fires); re-arm on return. Reseeds below are gated the same way so re-emits can't re-arm it.
         .onValueChange(of: isActive) { active in
@@ -5042,7 +5051,18 @@ struct iOSDiscoverView: View {
                 RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0,
                          background: $0.background, description: $0.description,
                          releaseInfo: $0.releaseInfo, imdbRating: $0.imdbRating, genres: $0.genres)
-            }, onTap: handleTap, onWatch: watchFromQuickView, showWatchedBadges: true, onReachEnd: { core.loadDiscoverNextPage() })
+            }, onTap: handleTap, onWatch: watchFromQuickView, showWatchedBadges: true,
+               onReachEnd: { core.loadDiscoverNextPage(for: discover) })
+        }
+        if discover.hasFailedPage, !discover.isLoadingPage {
+            Button("Retry") { core.retryDiscover(discover) }
+                .buttonStyle(ChipButtonStyle(selected: false))
+        } else if filters.isActive, core.discoverHasNextPage {
+            Button("Load more") {
+                filteredFill = .init()
+                core.loadDiscoverNextPage(for: discover)
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
         }
     }
 
@@ -5052,7 +5072,7 @@ struct iOSDiscoverView: View {
         let filters = catalogPrefs.discoverFilters
         guard filters.isActive, let discover = core.discover, core.discoverHasNextPage else { return }
         let shownCount = discover.items.filter { filters.matches($0, currentYear: Self.currentYear) }.count
-        if shownCount < filterFillFloor { core.loadDiscoverNextPage() }
+        if filteredFill.claim(visibleCount: shownCount) { core.loadDiscoverNextPage(for: discover) }
     }
 
     /// The genre labels offered by the filter panel: the engine's declared genre extra first, then genres
@@ -5260,11 +5280,12 @@ struct iOSDiscoverFilterPanel: View {
 /// title across pages, and a grid `ForEach` keyed by id would otherwise warn and silently drop the later
 /// cells (the search path already de-dups the same way).
 private func dedupedMetasById(_ metas: [CoreMeta]) -> [CoreMeta] {
-    var seen = Set<String>()
-    return metas.filter { seen.insert($0.id).inserted }
+    var seen = Set<[String]>()
+    return metas.filter { seen.insert($0.catalogIdentity).inserted }
 }
 
 struct RailItem: Identifiable {
+    var catalogIdentity: [String] { [type, id] }
     let id: String
     let type: String
     let name: String
@@ -6407,7 +6428,7 @@ struct PosterGrid: View {
     }
     var body: some View {
         LazyVGrid(columns: columns, alignment: .center, spacing: Theme.Space.md) {
-            ForEach(items) { item in
+            ForEach(items, id: \.catalogIdentity) { item in
                 Button {
                     if shouldPresentQuickView(for: item) { presentQuickView(item) }
                     else { onTap(item) }
@@ -6429,7 +6450,7 @@ struct PosterGrid: View {
                 // Infinite scroll: when the last card materializes (LazyVGrid only builds visible
                 // cells), ask the caller to load the next page. The engine + CoreBridge guards make
                 // this a no-op at the end or while a page is already in flight.
-                .onAppear { if item.id == items.last?.id { onReachEnd?() } }
+                .onAppear { if item.catalogIdentity == items.last?.catalogIdentity { onReachEnd?() } }
             }
         }
         .frame(maxWidth: .infinity)
@@ -6566,11 +6587,11 @@ private struct PosterRailBody: View {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: Theme.Space.sm) {
-                        ForEach(items) { item in
+                        ForEach(items, id: \.catalogIdentity) { item in
                             railCard(item, proxy: proxy)
                                 // #95: horizontal infinite scroll. The last card pages the catalog (no-op
                                 // on rails without onReachEnd: Continue Watching, editorial collections).
-                                .onAppear { if item.id == items.last?.id { onReachEnd?() } }
+                                .onAppear { if item.catalogIdentity == items.last?.catalogIdentity { onReachEnd?() } }
                         }
                     }
                     .padding(.horizontal, Theme.Space.md)
@@ -6637,7 +6658,7 @@ private struct PosterRailBody: View {
         // matching the browse grid and tvOS poster cards. scale 1.04 is touch-tuned.
         .buttonStyle(CardFocusStyle(scale: 1.04))
         .environment(\.cinemaCardHasExternalLift, true)
-        .id(item.id)
+        .id(item.catalogIdentity)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
             accessibilityProvenance.map { "\(item.name), \($0)" } ?? item.name
@@ -6657,7 +6678,7 @@ private struct PosterRailBody: View {
                 .macCardFocus(isFocused)
                 // Only the old and new focused cells receive a changed Bool as focus walks the row.
                 .onValueChange(of: isFocused) { focused in
-                    if focused { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(item.id, anchor: .center) } }
+                    if focused { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(item.catalogIdentity, anchor: .center) } }
                 }
         } else {
             base
@@ -6678,7 +6699,7 @@ private struct PosterRailBody: View {
         let next = max(0, min(items.count - 1, pageIndex + direction * Self.pageStride))
         pageIndex = next
         withAnimation(.easeOut(duration: 0.28)) {
-            proxy.scrollTo(items[next].id, anchor: .leading)
+            proxy.scrollTo(items[next].catalogIdentity, anchor: .leading)
         }
     }
 
