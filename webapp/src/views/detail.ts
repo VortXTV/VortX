@@ -80,6 +80,8 @@ import type { HopFacts } from "../lib/sourceStall";
 const TRAILER_HOST = "https://www.youtube-nocookie.com";
 
 interface SourceListSnapshot {
+  routePages: ((page: number) => string)[];
+  openRoute?: { toggle: HTMLElement; panel: HTMLElement; overflow: HTMLElement };
   moves: (() => SourceRow)[];
   listed: RankedGroup[];
   visible: RankedGroup[];
@@ -659,21 +661,44 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   if (hit.action === "play-best") return playBest();
   if (hit.action === "play-variant") return playVariant(hit.node);
   if (hit.action === "play-stream") return playStreamRow(hit.node);
-  if (hit.action === "source-alternatives") {
+  if (hit.action === "source-alternatives" || hit.action === "source-route-page") {
     const node = hit.node;
-    if (!hostEl?.contains(node) || !state.renderedSources) return true;
-    if (!alternativesCurrent(state, state.renderedSources)) {
+    const snapshot = state.renderedSources;
+    if (!hostEl?.contains(node) || !snapshot || (node as HTMLButtonElement).disabled) return true;
+    if (!alternativesCurrent(state, snapshot)) {
       render();
       return true;
     }
+    const paging = hit.action === "source-route-page";
     const panel = document.getElementById(node.getAttribute("aria-controls") ?? "");
-    if (!panel || !hostEl.contains(panel)) return true;
-    const open = panel.hidden === true;
+    if (!panel || !hostEl.contains(panel) || (paging && (panel.hidden || !panel.contains(node)))) return true;
+    const open = paging || panel.hidden === true;
     panel.hidden = !open;
-    const choices = panel.querySelectorAll<HTMLButtonElement>("button");
-    choices.forEach(choice => { choice.disabled = !open; });
-    node.setAttribute("aria-expanded", String(open));
-    node.textContent = alternativesLabel(choices.length, open);
+    const overflow = panel.querySelector<HTMLElement>(".route-page");
+    if (overflow) {
+      const draw = snapshot.routePages[Number(overflow.dataset.index)];
+      if (!draw) return true;
+      // One window of up to forty distant options, even when several files have mirrors.
+      const previous = snapshot.openRoute;
+      if (!paging && open && previous && previous.panel !== panel) {
+        previous.overflow.innerHTML = "";
+        previous.panel.hidden = true;
+        previous.panel.querySelectorAll<HTMLButtonElement>("button").forEach(choice => { choice.disabled = true; });
+        previous.toggle.setAttribute("aria-expanded", "false");
+        previous.toggle.textContent = alternativesLabel(Number(previous.toggle.dataset.count), false);
+      }
+      if (!paging) snapshot.openRoute = open ? { toggle: node, panel, overflow } : undefined;
+      overflow.innerHTML = open ? draw(paging ? Number(node.dataset.page) : 0) : "";
+      badgeSizes?.disconnect();
+      badgeSizes = fitBadges(hostEl);
+    }
+    panel.querySelectorAll<HTMLButtonElement>("button").forEach(choice => { choice.disabled = !open; });
+    if (paging) {
+      overflow?.querySelector<HTMLElement>(".stream")?.focus();
+    } else {
+      node.setAttribute("aria-expanded", String(open));
+      node.textContent = alternativesLabel(Number(node.dataset.count), open);
+    }
     return true;
   }
   ++detailActionToken;
@@ -1215,6 +1240,7 @@ function sourceList(filtered: RankedGroup[]): string {
   const total = state.showFiltered ? streamCount(listed) : countPlayableStreams(state.groups);
   const settings = getSettings();
   const snapshot: SourceListSnapshot = {
+    routePages: [],
     moves: [],
     rules: sourceRules(settings),
     listed,
@@ -1359,7 +1385,7 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   let currentListing: boolean | undefined;
   const bundles = fileAlternatives(expanded.rows, stream => !!oneVideo && (!kept || kept.has(stream)) &&
     !!linkAvailability(stream) && isWebReady(stream) && shownReleases().verdict(stream) !== "dead" &&
-    (currentListing ??= !!owner.listingCurrent?.()));
+    (currentListing ??= !!owner.listingCurrent?.()), page.pageCount > 1 ? summary : expanded.rows);
   // Alternatives may be displayed with a different add-on's primary row. Put each control
   // after the last visible bundle containing one of that installation's rows, never inside it.
   const lastBundle = new Map<AddonWindow, number>();
@@ -1385,18 +1411,33 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
     footers.set(position, (footers.get(position) ?? "") + footer);
   }
 
-  const rows = bundles.map(({ first, alternatives, position: i }) => {
+  snapshot.routePages = [];
+  snapshot.openRoute = undefined;
+  const rows = bundles.map(({ first, alternatives, otherPages, position: i }) => {
     const position = page.first - 1 + i;
     const heading = split && (i === 0 || i === expanded.boundary)
       ? `<h3 class="quality-eyebrow">${i < expanded.boundary ? "Links matching the Instant filter" : "Torrents and other sources"}</h3>` : "";
     const primary = heading + draw(first);
     const footer = footers.get(i) ?? "";
-    if (!alternatives.length) return primary + footer;
+    const count = alternatives.length + otherPages.length;
+    if (!count) return primary + footer;
     const id = `file-options-${position}`;
-    return primary + `<div class="source-filter"><button class="chip" data-action="source-alternatives"
-      aria-expanded="false" aria-controls="${id}">${alternativesLabel(alternatives.length, false)}</button></div>
+    // Keep distant options out of the initial DOM and page them separately from the source list.
+    const routePage = (requested: number) => {
+      const routes = paginateSourceRows(otherPages, requested);
+      const move = (page: number, label: string) => page < 0 || page >= routes.pageCount ? "" :
+        `<button class="chip" data-action="source-route-page" aria-controls="${id}" data-page="${page}">${label}</button>`;
+      return `<div class="source-filter">${move(routes.page - 1, "Previous routes")}
+        <span class="muted small">From other pages · ${routes.first}–${routes.last} of ${routes.total}</span>
+        ${move(routes.page + 1, "Next routes")}</div>` +
+        routes.rows.map((row, n) => draw(row, alternatives.length + routes.first + n)).join("");
+    };
+    const overflow = otherPages.length
+      ? `<div class="streams route-page" data-index="${snapshot.routePages.push(routePage) - 1}"></div>` : "";
+    return primary + `<div class="source-filter"><button class="chip" data-action="source-alternatives" data-count="${count}"
+      aria-expanded="false" aria-controls="${id}">${alternativesLabel(count, false)}</button></div>
       <div class="streams" id="${id}" role="group" aria-label="Alternatives for this file" hidden>
-        ${alternatives.map((row, n) => draw(row, n + 1)).join("")}
+        ${alternatives.map((row, n) => draw(row, n + 1)).join("")}${overflow}
       </div>` + footer;
   }).join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;

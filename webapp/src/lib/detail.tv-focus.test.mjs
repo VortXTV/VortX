@@ -576,6 +576,81 @@ test("top three keeps duplicate installations and split sections independent, in
   } finally { cleanUp(host); }
 });
 
+test("one disclosure reaches other source pages without extra requests, stale playback or bypassing limits", async () => {
+  const group = titled("cinema", Array(87).fill("[RD+] WEB-DL"));
+  group.streams.forEach(stream => Object.assign(stream, {
+    fileIdx: 3, infoHash: "ab".repeat(20), title: "Film 1080p",
+  }));
+  let calls = 0;
+  const host = await overlay({ streams: async () => { calls++; return [group]; } });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    const toggle = '[data-action="source-alternatives"]';
+    assert.equal(host.querySelector(toggle).textContent, "Show 86 alternatives for this file");
+    assert.equal(host.querySelectorAll(".stream").length, 40, "distant rows render only on request");
+    await press(host, toggle);
+    assert.ok(host.querySelectorAll(".stream").length <= 80);
+    const old = host.querySelector('.stream[data-index="40"]');
+    assert.equal(old.disabled, false);
+    await press(host, '[data-action="source-route-page"][data-page="1"]');
+    assert.equal(focused(host).index, "80");
+    await handleDetailClick(old);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+    await press(host, '.stream[data-index="86"]');
+    assert.deepEqual(globalThis.tvFocusFixture.played, [group.streams[86].url]);
+    await press(host, toggle);
+    assert.equal(host.querySelectorAll(".stream").length, 40);
+    await press(host, '[data-action="source-page"][data-page="1"]');
+    await press(host, '[data-action="source-page"][data-page="2"]');
+    await press(host, toggle);
+    await press(host, '.stream[data-index="0"]');
+    assert.equal(globalThis.tvFocusFixture.played.at(-1), group.streams[0].url);
+    await press(host, '[data-action="source-limit"]');
+    assert.equal(host.querySelector(toggle).textContent, "Show 2 alternatives for this file");
+    assert.equal(calls, 1);
+  } finally { cleanUp(host); }
+});
+
+test("opening a second file retires the first remote window and leaves its original rows closed", async () => {
+  const group = titled("cinema", Array(160).fill("[RD+] WEB-DL"));
+  group.streams.forEach((stream, i) => Object.assign(stream, { fileIdx: i % 2, infoHash: "ad".repeat(20) }));
+  const host = await overlay({ streams: async () => [group] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    const [first, second] = host.querySelectorAll('[data-action="source-alternatives"]');
+    await handleDetailClick(first);
+    const distant = host.querySelector('.stream[data-index="40"]');
+    assert.ok(distant);
+    await handleDetailClick(second);
+    assert.equal(first.getAttribute("aria-expanded"), "false");
+    assert.equal(host.querySelectorAll(".stream").length, 80);
+    assert.equal(host.querySelector('.stream[data-index="2"]').disabled, true);
+    await handleDetailClick(distant);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally { cleanUp(host); }
+});
+
+test("identical files on separate pages retain each add-on and the original choice", async () => {
+  const a = titled("cinema", Array(40).fill("[RD+] 1080p")), b = titled("mirror", ["[RD+] 1080p"]);
+  for (const stream of [a.streams[0], b.streams[0]]) Object.assign(stream, { infoHash: "6a".repeat(20), fileIdx: 0 });
+  const host = await overlay({ streams: async () => [a, b] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="source-alternatives"]');
+    const alternate = host.querySelector('.stream[data-group="1"][data-index="0"]');
+    assert.match(alternate.getAttribute("aria-label"), /mirror/i);
+    await handleDetailClick(alternate);
+    assert.deepEqual(globalThis.tvFocusFixture.played, [b.streams[0].url]);
+    await press(host, '[data-action="filter"][data-base="cinema"]');
+    assert.equal(host.querySelector('[data-action="source-alternatives"]'), null);
+    await handleDetailClick(alternate);
+    assert.equal(globalThis.tvFocusFixture.played.length, 1);
+  } finally { cleanUp(host); }
+});
+
 test("expanding an exact file leaves its alternatives closed, focusable and playable by the original index", async () => {
   const source = titled("cinema", Array(42).fill("[RD+] WEB-DL"));
   source.addonName = "https://private.invalid/secret";

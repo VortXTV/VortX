@@ -871,7 +871,7 @@ test("only an exact file and matching release details group on the visible page"
   }
 });
 
-test("a display group cannot straddle a page, exceed an add-on limit, or change a live listing", async () => {
+test("a cross-page group keeps initial rendering bounded, honours limits and skips live listings", async () => {
   const host = new Element();
   const items = Array.from({ length: 42 }, (_, index) => identified(index));
   fixture(movie, async () => [{ ...group("a"), streams: items }]);
