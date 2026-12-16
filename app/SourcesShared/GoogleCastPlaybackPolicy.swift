@@ -12,6 +12,7 @@ struct GoogleCastPlaybackPolicy {
     private var acknowledgedPauseGeneration: UInt64?
     private(set) var suspended = false
     private(set) var reconnectDeadline: TimeInterval?
+    private(set) var initialCaptionDeadline: TimeInterval?
     private var resumedSession: AnyObject?
     private var resumedClient: AnyObject?
 
@@ -24,7 +25,8 @@ struct GoogleCastPlaybackPolicy {
         return !suspended && onCurrentSession && onBoundClient && echoedOwner == owner.uuidString
     }
 
-    mutating func begin(owner: UUID, position: Double, duration: Double) {
+    mutating func begin(owner: UUID, position: Double, duration: Double, sharingCaption: Bool = false,
+                        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         self.owner = owner
         confirmedPosition = position.isFinite ? min(604800, max(0, position)) : 0
         self.duration = duration.isFinite ? min(604800, max(0, duration)) : 0
@@ -32,7 +34,20 @@ struct GoogleCastPlaybackPolicy {
         pendingPaused = nil
         pauseGeneration = 0
         acknowledgedPauseGeneration = nil
+        initialCaptionDeadline = sharingCaption ? uptime + GoogleCastStartPolicy.loadTimeout : nil
         resume()
+    }
+    /// Only for a matching playable receipt. Track information may lag the first video status.
+    /// Once confirmed, captions are the receiver's choice for the rest of this load.
+    mutating func acceptsInitialCaption(_ action: GoogleCastCaptionPolicy.Action, at uptime: TimeInterval) -> Bool {
+        guard let deadline = initialCaptionDeadline else { return true }
+        guard uptime < deadline else { return false }
+        guard action == .active else {
+            initialCaptionDeadline = min(deadline, uptime + 10)
+            return false
+        }
+        initialCaptionDeadline = nil
+        return true
     }
     @discardableResult mutating func requestPaused(_ paused: Bool) -> UInt64 {
         pauseGeneration &+= 1
@@ -97,6 +112,7 @@ struct GoogleCastPlaybackPolicy {
     }
     mutating func retire() {
         owner = nil; pendingSeek = nil; pendingPaused = nil; acknowledgedPauseGeneration = nil
+        initialCaptionDeadline = nil
         resume()
     }
 }
@@ -104,6 +120,8 @@ struct GoogleCastPlaybackPolicy {
 /// A device picker can close without ever choosing a receiver. During a real load the local player
 /// keeps running until the selected receiver reports playable media for this exact command.
 enum GoogleCastStartPolicy {
+    static let loadTimeout: TimeInterval = 60
+
     static func canTransfer(playing: Bool, paused: Bool, currentReceipt: Bool) -> Bool {
         currentReceipt && (playing || paused)
     }

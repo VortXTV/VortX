@@ -242,6 +242,33 @@ import Foundation
               offer(approved, tracks: [audio, otherText], active: [13, 15]) == .unavailable &&
               offer(approved, tracks: [audio, publicTrack], active: [13, 16], current: .shared(UUID())) == .unavailable &&
               offer(approved, tracks: [audio, publicTrack], active: [13, 16], current: .off) == .off)
+        var handoff = GoogleCastPlaybackPolicy()
+        let waiting = offer(approved, tracks: [audio, publicTrack], active: [13])
+        let confirmed = offer(approved, tracks: [audio, publicTrack], active: [13, 16])
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("a playable video without the requested track keeps playback local",
+              !handoff.acceptsInitialCaption(waiting, at: 104) && handoff.initialCaptionDeadline == 114)
+        handoff.suspend(at: 105)
+        handoff.resume()
+        check("reconnect and repeated incomplete statuses cannot extend the first confirmation window",
+              !handoff.acceptsInitialCaption(.off, at: 111) &&
+              !handoff.acceptsInitialCaption(offer(), at: 113) && handoff.initialCaptionDeadline == 114 &&
+              !handoff.acceptsInitialCaption(confirmed, at: 114))
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("a late first status cannot extend the load timeout",
+              !handoff.acceptsInitialCaption(waiting, at: 159) && handoff.initialCaptionDeadline == 160 &&
+              !handoff.acceptsInitialCaption(confirmed, at: 160))
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("an exact track echo completes handoff once and allows later receiver changes",
+              !handoff.acceptsInitialCaption(waiting, at: 101) &&
+              handoff.acceptsInitialCaption(confirmed, at: 110.99) && handoff.initialCaptionDeadline == nil &&
+              handoff.acceptsInitialCaption(.off, at: 180))
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 180)
+        handoff.retire()
+        check("retirement discards the pending caption", handoff.initialCaptionDeadline == nil)
+        handoff.begin(owner: other, position: 1, duration: 50)
+        check("video-only approval and manual receiver offers do not require track confirmation",
+              handoff.acceptsInitialCaption(waiting, at: 200) && handoff.acceptsInitialCaption(offer(), at: 200))
         for active in [[13], [13, 11]] {
             check("a selection changed during connection cannot publish an old offer or active claim",
                   offer(active: active, current: .off) == .off &&

@@ -269,13 +269,14 @@ import UIKit
         }
         options.playPosition = transport.position.isFinite ? min(604800, max(0, transport.position)) : 0
         options.autoplay = !transport.paused
-        policy.begin(owner: item.owner, position: options.playPosition, duration: transport.duration)
+        policy.begin(owner: item.owner, position: options.playPosition, duration: transport.duration,
+                     sharingCaption: subtitle != nil)
         loadPauseGeneration = policy.requestPaused(transport.paused)
         state.position = policy.confirmedPosition; state.duration = policy.duration; state.paused = transport.paused
         guard permitsLoad(approval, sharing: subtitle != nil) else { retire(); return }
         loadIssued = true
         state.approval = nil; state.verifyingPreview = false
-        loadDeadline = Date().addingTimeInterval(60)
+        loadDeadline = Date().addingTimeInterval(GoogleCastStartPolicy.loadTimeout)
         let requestBinding = bindingGeneration
         let request = client.loadMedia(media.build(), with: options)
         loadRequest = request; loadRequestBinding = requestBinding; request.delegate = self
@@ -362,6 +363,14 @@ import UIKit
     }
 
     func stopCasting() { finish(resumeLocal: true, stopReceiver: true, message: nil) }
+    private func finishUnconfirmedCaption(at uptime: TimeInterval) -> Bool {
+        guard let deadline = policy.initialCaptionDeadline, let item,
+              uptime >= deadline || item.currentCaption() != item.caption || loadDeadline.map({ Date() >= $0 }) == true
+        else { return false }
+        finish(resumeLocal: false, stopReceiver: true,
+               message: "The receiver did not confirm the selected captions. Playback stays on this device.")
+        return true
+    }
     private func finishExpiredReconnect(at uptime: TimeInterval) -> Bool {
         guard policy.reconnectExpired(at: uptime) else { return false }
         finish(resumeLocal: true, stopReceiver: false,
@@ -385,7 +394,7 @@ import UIKit
         let uptime = ProcessInfo.processInfo.systemUptime
         // Expiry wins even when a matching status arrives on this same tick. Weak candidate loss
         // and repeated callbacks cannot extend the policy's original monotonic attempt.
-        if finishExpiredReconnect(at: uptime) { return }
+        if finishUnconfirmedCaption(at: uptime) || finishExpiredReconnect(at: uptime) { return }
         bindResumedCandidate(at: uptime)
         if !receivedPlayableState, let deadline = loadDeadline, Date() >= deadline {
             if state.approval != nil { retire(); return }
@@ -428,13 +437,15 @@ import UIKit
             return
         }
         guard [.playing, .paused, .buffering].contains(status.playerState) else { return }
+        let caption = captionAction(item, status: status, current: item.currentCaption())
         if !state.owned {
+            let uptime = ProcessInfo.processInfo.systemUptime
             guard GoogleCastStartPolicy.canTransfer(playing: status.playerState == .playing,
-                paused: status.playerState == .paused, currentReceipt: policy.owner == item.owner) else { return }
+                paused: status.playerState == .paused, currentReceipt: policy.owner == item.owner),
+                !finishUnconfirmedCaption(at: uptime), policy.acceptsInitialCaption(caption, at: uptime) else { return }
             state.owned = true; state.connecting = false
             item.takeOver()
         }
-        let caption = captionAction(item, status: status, current: item.currentCaption())
         if state.caption != caption { state.caption = caption }
         if state.choosingCaption, caption == .active || caption == .off || caption == .unavailable {
             clearCaptionRequest()
@@ -461,7 +472,8 @@ import UIKit
         let returnPlaying = playLocally ?? !(policy.pendingPaused ?? state.paused)
         let currentSession = GCKCastContext.sharedInstance().sessionManager.currentCastSession
         let echoedOwner = (client?.mediaStatus?.mediaInformation?.customData as? [String: Any])?["vortxLoad"] as? String
-        let mayStopReceiver = loadIssued && boundSession === currentSession && echoedOwner == oldItem?.owner.uuidString
+        let mayStopReceiver = loadIssued && boundSession === currentSession && client != nil
+            && currentSession?.remoteMediaClient === client && echoedOwner == oldItem?.owner.uuidString
         // Before a receiver echoes our load, cancel the local request. A session whose media has been
         // replaced by another sender never grants us authority to stop that sender's new media.
         generation = UUID(); preparation?.cancel(); preparation = nil
@@ -538,7 +550,9 @@ import UIKit
             if Date() >= retired.expires || owner == retired.owner.uuidString && status?.playerState == .idle {
                 retiredLoads.removeValue(forKey: key)
                 if client !== retired.client, !retiredLoads.values.contains(where: { $0.client === retired.client }) { retired.client.remove(self) }
-            } else if owner == retired.owner.uuidString, Date() >= retired.nextStopAttempt {
+            } else if owner == retired.owner.uuidString, Date() >= retired.nextStopAttempt,
+                      retired.session === GCKCastContext.sharedInstance().sessionManager.currentCastSession,
+                      retired.session.remoteMediaClient === retired.client {
                 retired.client.stop()
                 retired.nextStopAttempt = Date().addingTimeInterval(5)
                 retiredLoads[key] = retired
