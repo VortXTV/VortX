@@ -1076,3 +1076,97 @@ test("picture swipes never take a live timeline, vertical drag, speed hold or mo
     } finally {ui.dispose();}
   }
 });
+
+function pinchPicture(ui) {
+  const target = ui.host.querySelector("#pl-touch-seek");
+  ui.stage.getBoundingClientRect = () => ({ left: 0, width: 1000, height: 500 });
+  const send = (type, pointerId, clientX) => ui.pointer(type, {
+    pointerType: "touch", target, pointerId, isPrimary: pointerId === 1, clientX, clientY: 200,
+  });
+  return {
+    start() { send("pointerdown", 1, 100); send("pointerdown", 2, 200); },
+    move(x) { send("pointermove", 2, x); },
+    end() { send("pointerup", 2, 200); send("pointerup", 1, 100); },
+    send,
+  };
+}
+
+test("pinching adjusts only the picture continuously, clamps, and starts the next pinch at that zoom", () => {
+  const ui = mount({ media:{ readyState:4, src:"source" } });
+  try {
+    const gesture = pinchPicture(ui);
+    gesture.start();
+    gesture.move(225);
+    assert.equal(ui.video.style.scale, "1.25");
+    assert.equal(ui.pill().textContent, "125%");
+    assert.equal(ui.controller.gamepadTarget(), null);
+    assert.equal(pending(450).length, 0);
+    gesture.move(275);
+    assert.equal(ui.video.style.scale, "1.75");
+    gesture.move(560);
+    assert.equal(ui.video.style.scale, "3");
+    gesture.end();
+    assert.equal(ui.video.style.scale, "3");
+    gesture.start();
+    gesture.move(150);
+    assert.equal(ui.video.style.scale, "1.5");
+    gesture.end();
+    gesture.start();
+    gesture.move(125);
+    gesture.end();
+    assert.ok(!ui.video.style.scale);
+    assert.ok(!ui.stage.style.scale);
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.playbackRate, 1);
+    assert.equal(ui.video.volume, 0.5);
+    assert.ok(ui.pill().hidden);
+  } finally { ui.dispose(); }
+});
+
+test("a pinch rolls back on cancellation and never survives owner, media, or aspect replacement", () => {
+  let admitted = true;
+  const ui = mount({ paused:true, media:{ readyState:4, src:"source" }, context:{ canSeek:()=>admitted } });
+  try {
+    const gesture = pinchPicture(ui);
+    for (const cancel of [
+      () => gesture.send("pointercancel", 1, 100),
+      () => gesture.send("lostpointercapture", 2, 300),
+      () => gesture.send("pointerdown", 3, 150),
+      () => window.dispatchEvent(new Event("blur")),
+      () => ui.controller.dismissSurface(),
+      () => { admitted = false; },
+      () => { ui.video.src = "new"; },
+      () => ui.video.dispatchEvent(new Event("loadstart")),
+    ]) {
+      admitted = true;
+      ui.video.src = "source";
+      gesture.start(); gesture.move(300);
+      assert.equal(ui.video.style.scale, "2");
+      cancel(); gesture.end();
+      assert.ok(!ui.video.style.scale);
+    }
+    admitted = true;
+    gesture.start(); gesture.move(300); gesture.end();
+    ui.host.querySelector("#pl-settings-btn").click();
+    ui.host.querySelector('[data-action="player-aspect"]').click();
+    assert.ok(!ui.video.style.scale);
+    ui.controller.dismissSurface();
+    gesture.start(); gesture.move(300); gesture.end();
+    ui.video.dispatchEvent(new Event("emptied"));
+    assert.ok(!ui.video.style.scale);
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.paused,true);
+  } finally { ui.dispose(); }
+});
+
+test("two contacts cannot zoom a live or cast picture or a disabled timeline", () => {
+  for (const options of [{ context:{live:true} }, { media:{remote:{state:"connected"}} }, { context:{canSeek:()=>false} }]) {
+    const ui = mount({ ...options, media:{ readyState:4, src:"source", ...options.media } });
+    try {
+      const gesture = pinchPicture(ui);
+      gesture.start(); gesture.move(350); gesture.end();
+      assert.ok(!ui.video.style.scale);
+      assert.equal(ui.video.currentTime,600);
+    } finally { ui.dispose(); }
+  }
+});

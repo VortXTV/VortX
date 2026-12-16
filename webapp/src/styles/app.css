@@ -1137,6 +1137,7 @@ input:focus-visible {
 /* ---- Player ---- */
 
 .player-overlay {
+  overflow: hidden;
   background: #000;
 }
 .player-video {
@@ -2576,9 +2577,11 @@ video::cue {
   -webkit-user-select: none;
   font-size: 0.95rem;
 }
-.pl-touch-seek { position: absolute; inset: 0; z-index: -1; touch-action: pan-y pinch-zoom; }
+.pl-touch-seek { position: absolute; inset: 0; z-index: -1; touch-action: none; }
 /* Claim vertical drags only over the right half of the picture. Menus keep native scrolling. */
 .pl-touch-volume { position: absolute; inset: 0 0 0 50%; z-index: -1; touch-action: pan-x pinch-zoom; }
+/* Two contacts on an admitted picture zoom the video, including across the volume surface. */
+.pl-touch-seek:not([hidden]) + .pl-touch-volume { touch-action: none; }
 .pl-toptint, .pl-bottomtint {
   position: absolute;
   left: 0;

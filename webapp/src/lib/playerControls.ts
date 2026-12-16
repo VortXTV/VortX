@@ -1128,6 +1128,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       $("pl-still-stop")?.focus();
       return true;
     }
+    if (pinch) { endHold(); return true; }
     if (cancelSeek()) return true;
     if (timing.escape()) return true;
     if (!openMenu) return dismissUpcoming("back") || cancelCountdown();
@@ -1221,7 +1222,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       (settingsMenu.querySelector<HTMLElement>('[data-action="player-moment-add"]') ?? $("pl-settings-btn"))?.focus();
     } else if (action === "player-animation") {
       if (disposed || !scaling || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
-      if (scaling.active() || allowScaling(ctx.sourcePresentation?.())) scaling.toggle();
+      if (scaling.active() || allowScaling(ctx.sourcePresentation?.())) {
+        resetZoom();
+        scaling.toggle();
+      }
       buildSettingsMenu();
     } else if (action === "player-quality" && hls) {
       scaling?.stop();
@@ -1273,6 +1277,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       closeMenus();
       subtitleFileInput?.click();
     } else if (action === "player-aspect") {
+      resetZoom();
       scaling?.stop();
       const fit = value === "cover" || value === "fill" ? value : "contain";
       video.style.objectFit = fit;
@@ -1533,6 +1538,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let holdTimer = 0;
   let holdFrom: {
     id: number; x: number; y: number; volume: number | null; dragging: boolean; height: number;
+    contact?: { target: HTMLElement; src: string };
     swipe?: { start: number; secondsPerPixel: number; src: string; duration: number };
   } | null = null;
   let heldRate: number | null = null;
@@ -1540,7 +1546,34 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let suppressClick = false;
   const canGesture = () => previewTime === null && scrubPointer === null && canSeek() && speed.current() && !video.ended;
   const speedAvailable = () => onDemand() && !video.paused && !video.seeking && (video.readyState ?? 4) >= 2;
+  // Zoom belongs to the picture for this play. The aspect setting, captions overlay, menus
+  // and seek rail keep their original geometry. Keep a committed scale to roll back cancellation.
+  type Contact = { id: number; x: number; y: number; target: HTMLElement };
+  let pinch: { fingers: Contact[]; span: number; src: string; scale: number } | null = null;
+  let zoom = 1;
+  const applyZoom = (scale: number) => { video.style.scale = scale === 1 ? "" : String(scale); };
+  const zoomable = (src: string) => {
+    if (!src || src !== video.src || !canGesture() || !onDemand() || video.seeking ||
+        (video.readyState ?? 0) < 2 || document.pictureInPictureElement === video || scaling?.active()) return false;
+    try { return !video.remote || video.remote.state === "disconnected"; } catch { return false; }
+  };
+  const finishZoom = (commit: boolean) => {
+    const gesture = pinch;
+    if (!gesture) return;
+    pinch = null;
+    if (commit && zoomable(gesture.src)) zoom = gesture.scale;
+    applyZoom(zoom);
+    ratePill.hidden = true;
+    for (const { target, id } of gesture.fingers) {
+      if (target.hasPointerCapture?.(id)) target.releasePointerCapture(id);
+    }
+  };
+  const resetZoom = () => {
+    finishZoom(false);
+    if (zoom !== 1) { zoom = 1; applyZoom(zoom); }
+  };
   const endHold = () => {
+    finishZoom(false);
     window.clearTimeout(holdTimer);
     const press = holdFrom;
     if (press && (press.dragging || heldRate !== null)) suppressClick = true;
@@ -1587,7 +1620,28 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (heldCode && code ? code === heldCode : e.key?.toLowerCase() === "h") endHold();
   };
   const onHoldDown = (e: PointerEvent) => {
-    if (holdFrom || heldRate !== null) endHold();
+    const first = holdFrom;
+    const pair = first && first.contact && !first.dragging && heldRate === null && e.isPrimary === false &&
+      e.pointerType === "touch" && e.pointerId !== first.id && picture(e.target) && zoomable(first.contact.src);
+    if (first || pinch || heldRate !== null) endHold();
+    if (pair && first?.contact) {
+      suppressClick = true;
+      window.clearTimeout(tapTimer);
+      lastTap = 0;
+      const span = Math.hypot(first.x - e.clientX, first.y - e.clientY);
+      if (!Number.isFinite(span) || span < 12) return;
+      pinch = { span, src:first.contact.src, scale:zoom, fingers:[
+        { id:first.id, x:first.x, y:first.y, target:first.contact.target },
+        { id:e.pointerId, x:e.clientX, y:e.clientY, target:e.target as HTMLElement },
+      ] };
+      try {
+        for (const {target, id} of pinch.fingers) {
+          target.setPointerCapture(id);
+          if (target.hasPointerCapture?.(id) === false) return endHold();
+        }
+      } catch { endHold(); }
+      return;
+    }
     if (e.isPrimary === false) return;
     // Hiding Stay here on press can retarget the release click to the bare picture.
     suppressClick = e.target === stayBtn && stayBtn?.hidden === true;
@@ -1602,6 +1656,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const target = volume ? touchVolume : swipe ? touchSeek : stage;
     holdFrom = {
       id: e.pointerId, x: e.clientX, y: e.clientY, dragging: false,
+      contact: e.pointerType === "touch" ? { target: e.target as HTMLElement, src: video.src } : undefined,
       volume: volume ? video.volume : null, height: volume ? stage.getBoundingClientRect().height : 0, swipe,
     };
     if (!speedAllowed) return;
@@ -1616,6 +1671,21 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }, HOLD_DELAY_MS);
   };
   const onHoldMove = (e: PointerEvent) => {
+    if (pinch) {
+      const finger = pinch.fingers.find(point => point.id === e.pointerId);
+      if (!finger) return;
+      if (!zoomable(pinch.src) || finger.target.hasPointerCapture?.(finger.id) === false) return endHold();
+      finger.x = e.clientX;
+      finger.y = e.clientY;
+      const [a, b] = pinch.fingers;
+      const span = Math.hypot(a.x - b.x, a.y - b.y);
+      if (!Number.isFinite(span)) return endHold();
+      pinch.scale = Math.min(3, Math.max(1, zoom * span / pinch.span));
+      applyZoom(pinch.scale);
+      ratePill.textContent = Math.round(pinch.scale * 100) + "%";
+      ratePill.hidden = false;
+      return;
+    }
     const press = holdFrom;
     if (!press || press.id !== e.pointerId || heldRate !== null) return;
     const dy = press.y - e.clientY;
@@ -1659,6 +1729,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     ratePill.hidden = false;
   };
   const releasePointer = (e: PointerEvent) => {
+    if (pinch?.fingers.some(point => point.id === e.pointerId)) {
+      finishZoom(e.type === "pointerup");
+      return;
+    }
     const press = holdFrom;
     if (!press || e.pointerId !== press.id) return;
     const commit = press.swipe && press.dragging && e.type === "pointerup" && canSeek() && speed.current() &&
@@ -1677,6 +1751,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stage.addEventListener("pointercancel", releasePointer);
   stage.addEventListener("lostpointercapture", releasePointer);
   const stopEvents = ["ended", "emptied", "error", "loadstart", "seeking", "waiting"];
+  const zoomResets = ["emptied", "error", "loadstart", "enterpictureinpicture"];
+  for (const event of zoomResets) video.addEventListener(event, resetZoom);
   for (const event of stopEvents) video.addEventListener(event, endHold);
   document.addEventListener("keyup", releaseKey, true);
   document.addEventListener("focusin", focusChanged);
@@ -1816,6 +1892,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const offMoments = moments ? onProfilesChange(refreshMoments) : undefined;
   const refreshSpeed = () => {
+    if (!speedCurrent()) resetZoom();
     renderChannels();
     refreshMoments();
     const wasReady = speedReady;
@@ -1886,7 +1963,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // Identity only, polled once a frame. Check the viewer and source at the actual press below.
   const gamepadTarget = () => {
     if (disposed || !stage.isConnected || video.isConnected === false || document.hidden ||
-        previewTime !== null || scrubPointer !== null || holdFrom || heldRate !== null) return null;
+        previewTime !== null || scrubPointer !== null || holdFrom || pinch || heldRate !== null) return null;
     if (stillDialog && !stillDialog.hidden) return stillDialog;
     if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]')) return null;
     if (timing.earOpen()) return earBar;
@@ -2047,6 +2124,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       host.removeEventListener("pointerdown", noteStillHere);
       document.removeEventListener("keydown", noteStillHere);
       endHold();
+      resetZoom();
+      for (const event of zoomResets) video.removeEventListener(event, resetZoom);
       for (const event of stopEvents) video.removeEventListener(event, endHold);
       document.removeEventListener("keyup", releaseKey, true);
       document.removeEventListener("focusin", focusChanged);
