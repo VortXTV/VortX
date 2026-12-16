@@ -24,11 +24,16 @@ internal object AutomaticCaptionChoice {
     private fun resolve(query: String): String =
         VortxNativeRuntime.create(VortxJniBindings, "caption-choice", "Caption choice").use { it.resolve(query) }
 
+    fun choose(offers: List<AddonSubtitle>, fallback: AddonSubtitle, preferred: String, preferSdh: Boolean,
+               rejected: List<String>, resolve: (String) -> String = ::resolve): AddonSubtitle? =
+        pick(offers, preferred, preferSdh, rejected, resolve)
+            ?: pick(listOf(fallback), preferred, preferSdh, rejected, resolve)
+
     // Only send bounded language, disposition flags and synthetic indices. The original address,
     // release name and source stay in the installed inventory for the existing selection path.
     fun pick(offers: List<AddonSubtitle>, preferred: String, preferSdh: Boolean, rejected: List<String>,
              resolve: (String) -> String = ::resolve): AddonSubtitle? {
-        if (offers.size !in 2..128 || rejected.size > 64) return null
+        if (offers.size !in 1..128 || rejected.size > 64) return null
         val language = language(preferred) ?: return null
         var variant = language.takeIf { '-' in it }
         val tracks = JSONArray()
@@ -49,6 +54,7 @@ internal object AutomaticCaptionChoice {
             candidates += offer
         }
         if (candidates.indices.none { !tracks.getJSONObject(it).getBoolean("forced") }) return null
+        if (offers.size == 1) return candidates.single()
         val preferences = JSONObject().put("languages", JSONArray().put(language))
             .put("wantForced", false).put("wantHearingImpaired", preferSdh)
         val query = JSONObject().put("kind", "subtitles").put("tracks", tracks).put("prefs", preferences)

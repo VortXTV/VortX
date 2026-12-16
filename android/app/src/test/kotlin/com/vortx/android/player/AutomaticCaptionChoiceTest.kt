@@ -10,6 +10,21 @@ class AutomaticCaptionChoiceTest {
     private val offers = listOf(offer("zh-Hans", "First"), offer("zh-Hant", "Part.Forced"),
         offer("zh-Hant", "Full"), offer("zh-Hant", "Dialogue.SDH"), offer("en", "English"))
 
+    @Test fun enabledFallbackCannotRestoreARejectedForcedOrMismatchedRow() {
+        val wrong = offers.take(2)
+        val selected = AutomaticCaptionChoice.choose(wrong, wrong.first(), "zh-Hant", false, emptyList()) {
+            error("no full dialogue")
+        }
+        assertNull(selected)
+        for (row in listOf(offers[0], offers[1], offers[3])) {
+            assertNull(AutomaticCaptionChoice.choose(offers, row, "zh-Hant", false, listOf("sdh")) { "{}" })
+        }
+        assertEquals(offers[2], AutomaticCaptionChoice.choose(offers, offers[2], "zh-Hant", false, emptyList()) { "{}" })
+        assertEquals(offers[2], AutomaticCaptionChoice.choose(listOf(offers[2]), offers[2], "zh-Hant", false, emptyList()) {
+            error("a single eligible track does not need ranking")
+        })
+    }
+
     @Test fun explicitScriptAndAccessibleDialogueWinOnlyWithinTheEligibleLanguage() {
         val selected = AutomaticCaptionChoice.pick(offers, "zh-Hant", true, listOf("sdh")) { query ->
             assertFalse(query.contains("Private"))

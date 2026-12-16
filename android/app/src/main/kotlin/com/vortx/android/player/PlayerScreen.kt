@@ -2697,12 +2697,12 @@ fun PlayerScreen(
         val original = engine.captureSubtitleSelection() ?: return@LaunchedEffect
         val inventory = addonSubtitles
         val sub = if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, false) &&
-            inventory.size in 2..128 && !currentPlayable.isLive && !currentPlayable.isTrailer &&
+            !currentPlayable.isLive && !currentPlayable.isTrailer &&
             trackViewer != null && trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication))) {
             val wanted = languages.first { TrackSelector.matches(fallback.lang, it) }
             val before = latestState
             val chosen = withContext(Dispatchers.Default) {
-                AutomaticCaptionChoice.pick(inventory, wanted, trackPreferences.preferSdh, trackPreferences.rejectTerms)
+                AutomaticCaptionChoice.choose(inventory, fallback, wanted, trackPreferences.preferSdh, trackPreferences.rejectTerms)
             }
             if (!trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) ||
                 !admitCurrentSubtitleEngine { engine.isSubtitleSelectionCurrent(original) } ||
@@ -2712,7 +2712,9 @@ fun PlayerScreen(
                 automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks) != languages) {
                 return@LaunchedEffect
             }
-            if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, false)) chosen ?: fallback else fallback
+            if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, false)) {
+                chosen ?: return@LaunchedEffect
+            } else fallback
         } else fallback
         // Reserve before mounting: the engine publishes a new inventory for the sidecar, which recomposes
         // this effect. The reservation prevents a second automatic overlay for the same loaded engine.
