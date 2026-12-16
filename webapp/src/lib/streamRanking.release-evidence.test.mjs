@@ -102,6 +102,30 @@ test("template contents cannot promote a service, remove a pending warning or br
   assert.equal(ranking.resolutionOf({ name: "720p {", title: "1080p }" }), 1080);
 });
 
+test("a standalone count label stays a measurement even without a peers column", () => {
+  for (const name of ["Seeders 2160", "Seeds 1440", "Seeders\n576", "Peers 540"]) {
+    assert.equal(ranking.resolutionOf({ name }), null, name);
+    assert.equal(ranking.resolutionOf({ name: "UHD " + name }), 2160, name);
+    assert.equal(ranking.automaticQualityAllowed({ name }), true, name);
+  }
+  assert.equal(ranking.resolutionOf({ name: "1080 Seeds 2160 | Peers 7" }), 1080);
+});
+
+test("filename delimiters support plain DV without admitting longer words", () => {
+  const row = { ...stream("a", { text: "" }), behaviorHints: { filename: "Film_1080p_DV_AMZN_WEB.mp4" } };
+  const other = { ...stream("b", { text: "1080p DVD DVB DVDRip" }) };
+  assert.equal(ranking.watchLabel(row), "1080p · DV · WEB");
+  assert.deepEqual(ranking.applyStreamFilters(group([other, row]), { ...settings, hdrOnly: true })[0].streams, [row]);
+  assert.equal(ranking.score(row), ranking.score(stream("a", { text: "1080p DV AMZN WEB" })));
+});
+
+test("nested formatter noise cannot contribute a height, release class or decoder restriction", () => {
+  const row = stream("a", { text: "720p {2160p Remux x265 {rule {a {b {c}}}}} WEB-DL" });
+  assert.equal(ranking.watchLabel(row), "720p · WEB");
+  assert.equal(ranking.isWebReady(row), true);
+  assert.equal(ranking.linkAvailability({ ...row, name: "[RD+] {", title: "x }" }), null);
+});
+
 test("a width is not a height, a measured number cannot upgrade a release, and real browser limits remain", () => {
   const rows = [stream("a", { text: "2160 x 1080 1440 seeds" }), stream("b", { text: "2560x1440" })];
   assert.deepEqual(ranking.applyStreamFilters(group(rows), { ...settings, maxQuality: 1080 })[0].streams, [rows[0]]);

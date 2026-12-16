@@ -78,6 +78,10 @@ function lowerText(fields: readonly (string | undefined)[], separator = " "): st
     .replace(/\uFE0F/g, ""); // strip the variation selector so an emoji + selector matches the bare glyph
 }
 
+function reportedText(s: Stream, separator = " "): string {
+  return lowerText([s.name, s.title, s.description, s.behaviorHints?.filename], separator);
+}
+
 /** A stream's add-on name, then the rest of its text (title, description, file name), each read as qualityText
  *  reads the whole, so the two joined are qualityText. */
 function nameAndRest(s: Stream): readonly [string, string] {
@@ -92,7 +96,7 @@ function bounded(text: string, pattern: string): boolean {
 
 // A line break can wrap one field's measurement. A different field starts a new claim.
 function measurementText(s: Stream): string {
-  return withoutTemplates(lowerText([s.name, s.title, s.description, s.behaviorHints?.filename], "\0"));
+  return withoutTemplates(reportedText(s, "\0"));
 }
 
 const LABELLED_SEEDERS = /(?<![a-z0-9])seed(er)?s?\s*:\s*([0-9]+)/;
@@ -105,7 +109,7 @@ const DISPLAY_SEEDERS_RE = /(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,\/
 const HEIGHT = /(?<![a-z0-9])(?:\d{3,5}\s*[x×]\s*)?(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])/g;
 const MEASURE_SUFFIX = /(?:\.\d+)?\s*[gm]i?b(?![a-z0-9])|\s+seed(?:er)?s\s+\d+\s+(?:peers?|leechers?)(?![a-z0-9]|\s*[:0-9])|\s+(?:seed(?:er)?s|peers?|leechers?)(?![a-z0-9]|\s*[:0-9])/y;
 const COUNT_PREFIX = new RegExp([
-  LABELLED_SEEDERS.source, /(?<![a-z0-9])(?:peers?|leechers?)[:\s]+\d+/.source, DISPLAY_SEEDERS_RE.source,
+  LABELLED_SEEDERS.source, /(?<![a-z0-9])(?:seeds|seeders?|peers?|leechers?)[:\s]+\d+/.source,
 ].join("|"), "y");
 
 // Check bare heights only. Keep "1080 Seeds 2160 | Peers 7" distinct from "2160 seeders 7 peers".
@@ -605,8 +609,6 @@ function boundedPattern(pattern: string): RegExp {
   return new RegExp(`(?<![a-z0-9])(?:${pattern})(?![a-z0-9])`);
 }
 
-const TEMPLATE_BLOB_RE = /\{[^{}\0]*\}/g;
-const MAX_TEMPLATE_PASSES = 4;
 const CONTAINER_EXTENSION_RE = /\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])/g;
 
 /** A .ts container must not become a TeleSync tag. Only the display parser drops extensions. */
@@ -614,15 +616,23 @@ function rowText(s: Stream): string {
   return qualityText(s).replace(CONTAINER_EXTENSION_RE, "");
 }
 
-/** Process innermost formatter fragments first. A brace in one field cannot consume another field. */
+/** Skip balanced formatters in one pass regardless of nesting depth.
+ *  Leave unmatched braces visible to the link admission check. */
 function withoutTemplates(raw: string): string {
-  let text = raw;
-  for (let pass = 0; pass < MAX_TEMPLATE_PASSES && text.includes("{"); pass++) {
-    const next = text.replace(TEMPLATE_BLOB_RE, " ");
-    if (next === text) break;
-    text = next;
+  if (!raw.includes("{")) return raw;
+  let depth = 0, open = 0, next = 0;
+  let clean = "";
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\0") depth = 0; // Never complete a formatter using the next field.
+    else if (raw[i] === "{") {
+      if (depth === 0) open = i;
+      depth++;
+    } else if (raw[i] === "}" && depth > 0 && --depth === 0) {
+      clean += raw.slice(next, open) + " ";
+      next = i + 1;
+    }
   }
-  return text;
+  return clean + raw.slice(next);
 }
 
 function withoutRowNoise(raw: string): string {
@@ -635,7 +645,7 @@ const DOLBY_VISION_DISPLAY_RE =
   /(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bdv[ ._-]?p?[578]\b|\bp(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)\b)/;
 
 export function isDolbyVisionDisplay(text: string): boolean {
-  return DOLBY_VISION_DISPLAY_RE.test(text.toLowerCase());
+  return DOLBY_VISION_DISPLAY_RE.test(text.toLowerCase().replaceAll("_", " "));
 }
 
 const HDR10_PLUS_SHORT_RE = boundedPattern("hdr10p");
@@ -930,11 +940,11 @@ const PENDING_SERVICE = new RegExp(String.raw`\[(?:${DEBRID_CODES}|putio)(?:\s+u
 
 export function linkAvailability(stream: Stream): "Web link" | "Instant per add-on" | null {
   if (hasArchive(stream) || !stream.url || stream.ytId || stream.externalUrl) return null;
-  const text = lowerText([stream.name, stream.title, stream.description, stream.behaviorHints?.filename]);
+  const text = reportedText(stream);
   if (!instantTier(stream, qualityText(stream), text) || text.includes("🎟") || PENDING_SERVICE.test(text) ||
       bounded(text, "not[ ._-]+(?:yet[ ._-]+)?(?:in[ ._-]+)?(?:cached?|available|ready|instant)|cache[: ._-]+miss")) return null;
-  const claims = [stream.name, stream.title, stream.description, stream.behaviorHints?.filename].join("\n").toLowerCase().replace(/\uFE0F/g, "");
-  const clean = withoutRowNoise(claims);
+  const claims = reportedText(stream, "\n");
+  const clean = measurementText(stream).replaceAll("\0", "\n").replace(CONTAINER_EXTENSION_RE, "");
   if (/[{}]/.test(clean) ||
       /(?:^|[⚡\]|:·{\n])[ \t]*(?:downloading|waiting|pending|queued|unavailable)[ \t]*(?=$|[|:·}\n])/u.test(claims)) return null;
   if (INSTANT_CLAIM.test(clean) || DEBRID_INSTANT_RE.test(clean)) return "Instant per add-on";
@@ -946,7 +956,7 @@ export function linkAvailability(stream: Stream): "Web link" | "Instant per add-
 export function continuityFacts(stream: Stream): { language: string; tier: "direct" | "cached" } | null {
   if (hasArchive(stream)) return null;
   const text = qualityText(stream);
-  const tier = instantTier(stream, text, lowerText([stream.name, stream.title, stream.description, stream.behaviorHints?.filename]));
+  const tier = instantTier(stream, text, reportedText(stream));
   if (!tier) return null;
   if (stream.infoHash !== undefined && (typeof stream.infoHash !== "string" ||
     !/^[a-f0-9]{40}$/i.test(stream.infoHash) || !Number.isSafeInteger(stream.fileIdx) || stream.fileIdx! < 0)) return null;
