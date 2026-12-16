@@ -313,6 +313,7 @@ class CastSessionCoordinatorTest {
         val f = Fixture().active()
         val old = f.coordinator.binding!!
         f.coordinator.select("same-url-other-episode")
+        assertNull(f.coordinator.takeResume("owner"))
         f.status(old, "load-A", 1_999_000L, now = 100L)
         assertFalse(f.coordinator.isOwned)
         assertTrue(f.coordinator.chooseRoute("same-url-other-episode", "B", 200L))
@@ -503,6 +504,53 @@ class CastSessionCoordinatorTest {
                 }
             }
         }
+    }
+
+    @Test fun `handback keeps one accepted clock and transport through buffering and unconfirmed seeks`() {
+        val f = Fixture().active()
+        val binding = f.coordinator.binding!!
+        val paused = status("load-A", 304_000L).copy(playing = false, paused = true)
+        f.coordinator.freshStatus(binding, paused, 11L)
+        f.coordinator.freshStatus(binding, status("load-A", 305_000L).copy(buffering = true), 12L)
+        f.coordinator.seek(900_000L, 13L)
+        f.status(binding, "load-A", 310_000L, 14L)
+        f.coordinator.suspended(f.a, f.ca, 15L)
+        assertEquals(false, f.coordinator.point?.playing)
+        f.coordinator.retire(true)
+        assertNull(f.coordinator.takeResume("other"))
+        val result = f.coordinator.takeResume("owner")!!
+        assertFalse(result.wantsPlay)
+        assertEquals(304_000L, result.positionMs)
+        assertNull(f.coordinator.takeResume("owner"))
+    }
+
+    @Test fun `startup and idle cannot authorise a handback or replace a confirmed pause`() {
+        for (confirmed in listOf(false, true)) {
+            val f = Fixture().pending()
+            val binding = f.coordinator.binding!!
+            val idle = status("load-A", 999_000L).copy(playing = false)
+            if (confirmed) f.coordinator.freshStatus(binding, idle.copy(positionMs = 0, paused = true), 4L)
+            f.coordinator.freshStatus(binding, idle.copy(buffering = true), 5L)
+            f.coordinator.freshStatus(binding, idle, 6L)
+            f.coordinator.retire(false)
+            val handback = f.coordinator.takeResume("owner")
+            if (confirmed) {
+                assertFalse(handback!!.wantsPlay)
+                assertEquals(0L, handback.positionMs)
+            } else assertNull(handback)
+        }
+    }
+
+    @Test fun `confirmed successor cannot inherit a previous receipt when its clock is invalid`() {
+        val f = Fixture().active()
+        f.coordinator.retire(true)
+        assertTrue(f.coordinator.chooseRoute("owner", "B", 20L))
+        f.coordinator.starting(f.b, "B", 21L)
+        val ticket = f.coordinator.started(f.b, f.cb, "B", 22L, f.b)!!
+        assertTrue(f.coordinator.begin(ticket, "load-B", 23L, "https://receiver.invalid/file"))
+        f.coordinator.freshStatus(ticket.binding, status("load-B", -1L), 24L)
+        f.coordinator.retire(true)
+        assertNull(f.coordinator.takeResume("owner"))
     }
 
     private class Fixture {

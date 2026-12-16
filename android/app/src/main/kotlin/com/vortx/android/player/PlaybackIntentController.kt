@@ -64,6 +64,7 @@ internal class PlaybackIntentController(
     initialState: PlaybackIntentState = PlaybackIntentState(),
 ) {
     private var state = initialState
+    private var localIntent = Any()
     private var engine: PlayerEngine? = null
 
     @Synchronized
@@ -97,13 +98,30 @@ internal class PlaybackIntentController(
     }
 
     @Synchronized
-    fun userPlay() = update(state.copy(userWantsPlay = true))
+    fun userPlay() = requestPlayback(true)
 
     @Synchronized
-    fun userPause() = update(state.copy(userWantsPlay = false))
+    fun userPause() = requestPlayback(false)
 
     @Synchronized
-    fun userToggle(currentlyPaused: Boolean) = update(state.copy(userWantsPlay = currentlyPaused))
+    fun userToggle(currentlyPaused: Boolean) = requestPlayback(currentlyPaused)
+
+    private fun requestPlayback(play: Boolean) {
+        // Even a repeated PAUSE may supersede a receiver PLAY while the local engine is blocked.
+        localIntent = Any()
+        update(state.copy(userWantsPlay = play))
+    }
+
+    @Synchronized
+    fun localIntentToken(): Any = localIntent
+
+    /** Adopt the receiver decision and remove CAST in one step, without briefly playing on a pause. */
+    @Synchronized
+    fun finishCast(candidate: PlayerEngine, localIntentAtLoad: Any?, receiverWantsPlay: Boolean) {
+        if (engine !== candidate || PlaybackBlocker.CAST !in state.blockers) return
+        val local = blocking(PlaybackBlocker.CAST, false)
+        update(if (localIntentAtLoad === localIntent) local.copy(userWantsPlay = receiverWantsPlay) else local)
+    }
 
     @Synchronized
     fun setBlocked(blocker: PlaybackBlocker, blocked: Boolean) = update(blocking(blocker, blocked))

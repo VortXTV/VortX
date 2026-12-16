@@ -1567,6 +1567,7 @@ fun PlayerScreen(
         castManager.setNowPlaying(owner = castOwner,
             playable = if (streamCastable) currentPlayable else null,
             positionProvider = { latestState.positionMs.coerceAtLeast(0L) },
+            localIntentProvider = playbackIntent::localIntentToken,
             autoplayProvider = { playbackIntent.snapshot().shouldPlay && !latestState.isPaused && !latestState.hasEnded },
             isCurrent = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
                 currentPlayable.providerIsCurrent() && CastEligibility.isCastable(currentPlayable) },
@@ -1593,12 +1594,16 @@ fun PlayerScreen(
             playbackIntent.setBlocked(PlaybackBlocker.CAST, true)
         } else if (wasCasting) {
             wasCasting = false
-            val resumeAt = castManager.takeResumePosition(castOwner)
-            if (resumeAt != null && withCurrentSubtitleOwnerState { true }) {
+            val handback = castManager.takeHandback(castOwner)
+            if (handback != null && currentCastOwner == castOwner && engineHolder.get() === engine &&
+                sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
+                playbackIntent.isBound(engine) && withCurrentSubtitleOwnerState { true } && currentPlayable.providerIsCurrent()) {
                 progressTimeline.beginLocalResume(engine, engine.state.value)
-                seekLocalTo(resumeAt)
+                seekLocalTo(handback.positionMs)
+                playbackIntent.finishCast(engine, handback.localIntentAtLoad, handback.wantsPlay)
+            } else {
+                playbackIntent.setBlocked(PlaybackBlocker.CAST, false)
             }
-            playbackIntent.setBlocked(PlaybackBlocker.CAST, false)
         }
     }
 

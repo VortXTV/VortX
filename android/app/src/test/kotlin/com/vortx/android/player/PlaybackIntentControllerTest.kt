@@ -1,5 +1,6 @@
 package com.vortx.android.player
 
+import com.vortx.android.cast.CastSessionCoordinator
 import com.vortx.android.player.extras.ExternalPlayerResults
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.CompletableDeferred
@@ -392,6 +393,68 @@ class PlaybackIntentControllerTest {
         reconcileAndPublishEngine(old, { true }, { true }, subject, publish = { error("released") })
         subject.userPlay()
         assertEquals(listOf("pause"), old.actions)
+    }
+
+    @Test fun `confirmed receiver pause and play replace the local choice without an intermediate play`() {
+        for (remotePlay in listOf(false, true)) {
+            val engine = RecordingEngine()
+            val subject = PlaybackIntentController(PlaybackIntentState(userWantsPlay = !remotePlay))
+            subject.bind(engine)
+            val cast = CastSessionCoordinator { }
+            val session = Any()
+            cast.select("owner")
+            check(cast.chooseRoute("owner", "route", 0L))
+            cast.starting(session, "route", 1L)
+            val ticket = cast.started(session, Any(), "route", 2L, session)!!
+            check(cast.begin(ticket, "load", 3L, "https://fixture.invalid/vod", subject.localIntentToken()))
+            fun status(play: Boolean, time: Long) {
+                cast.freshStatus(ticket.binding, CastSessionCoordinator.Status("load", time, 2_000_000L,
+                    playing = play, paused = !play, buffering = false), time)
+            }
+            status(!remotePlay, 250L)
+            subject.setBlocked(PlaybackBlocker.CAST, true)
+            status(remotePlay, 543L)
+            cast.retire(true)
+            val handback = cast.takeResume("owner")!!
+            assertEquals(543L, handback.positionMs)
+            engine.actions.clear()
+            subject.finishCast(engine, handback.localIntentAtLoad, handback.wantsPlay)
+            assertEquals(listOf(if (remotePlay) "play" else "pause"), engine.actions)
+            assertEquals(remotePlay, subject.snapshot().shouldPlay)
+        }
+    }
+
+    @Test fun `later local commands including repeats take priority while focus changes do not`() {
+        for (play in listOf(false, true)) {
+            val engine = RecordingEngine()
+            val subject = PlaybackIntentController(PlaybackIntentState(userWantsPlay = play))
+            subject.bind(engine)
+            val request = subject.localIntentToken()
+            subject.setBlocked(PlaybackBlocker.CAST, true)
+            if (play) subject.userPlay() else subject.userPause()
+            subject.finishCast(engine, request, !play)
+            assertEquals(play, subject.snapshot().shouldPlay)
+        }
+    }
+
+    @Test fun `receiver play waits for every blocker and cannot release a replacement engine`() {
+        val engine = RecordingEngine()
+        val subject = PlaybackIntentController(PlaybackIntentState(userWantsPlay = false))
+        subject.bind(engine)
+        val request = subject.localIntentToken()
+        PlaybackBlocker.entries.forEach { subject.setBlocked(it, true) }
+        subject.setSourceTerminal(true)
+        subject.finishCast(RecordingEngine(), request, true)
+        assertTrue(PlaybackBlocker.CAST in subject.snapshot().blockers)
+        assertFalse(subject.snapshot().userWantsPlay)
+        subject.finishCast(engine, request, true)
+        assertTrue(subject.snapshot().userWantsPlay)
+        assertEquals(PlaybackBlocker.entries.toSet() - PlaybackBlocker.CAST, subject.snapshot().blockers)
+        PlaybackBlocker.entries.forEach { subject.setBlocked(it, false) }
+        assertFalse(subject.snapshot().shouldPlay)
+        assertFalse("play" in engine.actions)
+        subject.setSourceTerminal(false)
+        assertEquals("play", engine.actions.last())
     }
 
     private class RecordingEngine : PlayerEngine {

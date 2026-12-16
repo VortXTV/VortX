@@ -41,6 +41,7 @@ class CastManager(appContext: Context) {
     private var selectionOwner: String? = null
     private var nowPlaying: Playable? = null
     private var positionProvider: () -> Long = { 0L }
+    private var localIntentProvider: () -> Any? = { null }
     private var autoplayProvider: () -> Boolean = { false }
     private var selectionIsCurrent: () -> Boolean = { false }
     private var observed: CastSessionCoordinator.Binding? = null
@@ -166,7 +167,7 @@ class CastManager(appContext: Context) {
         publish()
     }
     internal fun setNowPlaying(owner: String, playable: Playable?, positionProvider: () -> Long,
-        autoplayProvider: () -> Boolean,
+        autoplayProvider: () -> Boolean, localIntentProvider: () -> Any,
         isCurrent: () -> Boolean, timeline: (CastConfirmedProgress?, Boolean, Long?) -> Unit) {
         val next = owner.takeIf { playable != null }
         handle(coordinator.select(next))
@@ -175,6 +176,7 @@ class CastManager(appContext: Context) {
         nowPlaying = playable
         this.positionProvider = positionProvider
         this.autoplayProvider = autoplayProvider
+        this.localIntentProvider = localIntentProvider
         selectionIsCurrent = isCurrent
         timelineListener = { timeline(it.point, it.remoteActive, it.resumePositionMs) }
         syncCallback(); publish()
@@ -216,7 +218,7 @@ class CastManager(appContext: Context) {
         if (admitted) removeCallback() else syncCallback()
         publish()
     }
-    fun takeResumePosition(owner: String): Long? = coordinator.takeResume(owner)?.positionMs
+    internal fun takeHandback(owner: String): CastHandback? = coordinator.takeResume(owner)
     fun confirmedProgress(owner: String): CastConfirmedProgress? = coordinator.confirmed(owner)
     fun play() { if (ownsCurrentMedia()) client()?.play() }
     fun pause() { if (ownsCurrentMedia()) client()?.pause() }
@@ -283,7 +285,8 @@ class CastManager(appContext: Context) {
         val playable = nowPlaying ?: return
         val client = ticket.binding.client as? RemoteMediaClient ?: return
         val id = UUID.randomUUID().toString()
-        if (!coordinator.begin(ticket, id, now(), playable.url)) return
+        val localIntent = if (playable.isLive) null else localIntentProvider()
+        if (!coordinator.begin(ticket, id, now(), playable.url, localIntent)) return
         fun admitted(): Boolean {
             val session = castContext?.sessionManager?.currentCastSession
             return attached && !preservingExit && ticket.owner == selectionOwner && nowPlaying === playable && selectionIsCurrent() &&

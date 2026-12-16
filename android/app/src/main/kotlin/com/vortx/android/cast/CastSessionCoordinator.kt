@@ -5,7 +5,10 @@ import java.security.MessageDigest
 private fun castContentDigest(url: String) = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
 
 /** In-memory media proof. The owner is an opaque mounted selection, never an account or source URL. */
-data class CastConfirmedProgress(val owner: String, val positionMs: Long, val durationMs: Long)
+data class CastConfirmedProgress(val owner: String, val positionMs: Long, val durationMs: Long, val playing: Boolean? = null)
+
+/** Receiver transport and clock from one accepted LOAD. The local command token stays on this device. */
+internal class CastHandback(val owner: String, val positionMs: Long, val wantsPlay: Boolean, val localIntentAtLoad: Any?)
 internal data class CastTimelineUpdate(val point: CastConfirmedProgress?, val remoteActive: Boolean, val resumePositionMs: Long?)
 
 internal enum class CastFailure { CONNECTION, MEDIA, TIMEOUT, DISCONNECTED, CAPTION }
@@ -48,7 +51,8 @@ internal class CastSessionCoordinator(
         val caption: CastCaptionApproval?, var session: Any? = null)
     private data class Resume(val deadline: Long, var ready: Boolean = false, var proof: Status? = null)
     private data class Load(val owner: String, val id: String, var binding: Binding,
-        var deadline: Long?, val content: ByteArray, var confirmed: Boolean = false, var point: CastConfirmedProgress? = null,
+        var deadline: Long?, val content: ByteArray, val localIntentAtLoad: Any?,
+        var confirmed: Boolean = false, var point: CastConfirmedProgress? = null,
         var playing: Boolean = false, var paused: Boolean = false, var buffering: Boolean = true,
         var resume: Resume? = null, var seekTarget: Long? = null, var seekDeadline: Long? = null,
         var pendingCaption: CastCaptionApproval? = null)
@@ -65,7 +69,7 @@ internal class CastSessionCoordinator(
     private var nextEpoch = 0L
     private var leaving = false
     private var retiredPoint: CastConfirmedProgress? = null
-    private var resumePoint: CastConfirmedProgress? = null
+    private var pendingHandback: CastHandback? = null
     var binding: Binding? = null
         private set
     val currentOwner: String? get() = load?.owner
@@ -82,6 +86,7 @@ internal class CastSessionCoordinator(
         if (owner == next) return null
         val stop = retire(stopReceiver = true)
         owner = next
+        pendingHandback = null
         leaving = false
         grant = null
         ticket = null
@@ -122,12 +127,12 @@ internal class CastSessionCoordinator(
         grant = null
         return LoadTicket(requireNotNull(owner), requireNotNull(binding), pending.caption).also { ticket = it }
     }
-    fun begin(request: LoadTicket, id: String, now: Long, content: String): Boolean {
+    fun begin(request: LoadTicket, id: String, now: Long, content: String, localIntentAtLoad: Any? = null): Boolean {
         if (content.isBlank()) return false
         if (leaving || ticket !== request || owner != request.owner || !request.binding.same(binding) || id.isBlank()) return false
         ticket = null
         load = Load(request.owner, id, request.binding, now + LOAD_TIMEOUT_MS, castContentDigest(content),
-            pendingCaption = request.caption)
+            localIntentAtLoad = localIntentAtLoad, pendingCaption = request.caption)
         return true
     }
     fun failLoad(source: Binding, id: String, reason: CastFailure = CastFailure.MEDIA): Stop? {
@@ -247,15 +252,17 @@ internal class CastSessionCoordinator(
     private fun applyStatus(active: Load, status: Status) {
         if (status.receipt != active.id) return
         active.resume = null
+        if (!active.confirmed) pendingHandback = null
         active.confirmed = true
         active.playing = status.playing
         active.paused = status.paused
         active.buffering = status.buffering
         if (status.playing || status.paused) active.deadline = null
         val target = active.seekTarget
-        if (!status.buffering && status.positionMs in 0L..MAX_POSITION_MS && status.durationMs in 1L..MAX_POSITION_MS &&
+        if (!status.buffering && status.playing != status.paused &&
+            status.positionMs in 0L..MAX_POSITION_MS && status.durationMs in 1L..MAX_POSITION_MS &&
             validProgress(status.positionMs, status.durationMs) && (target == null || kotlin.math.abs(status.positionMs - target) <= SEEK_TOLERANCE_MS)) {
-            active.point = CastConfirmedProgress(active.owner, status.positionMs, status.durationMs)
+            active.point = CastConfirmedProgress(active.owner, status.positionMs, status.durationMs, status.playing)
             active.seekTarget = null
             active.seekDeadline = null
         }
@@ -305,7 +312,10 @@ internal class CastSessionCoordinator(
             if (lateStops.size == MAX_LATE_STOPS) lateStops.removeAt(0)
             lateStops += LateStop(stop, deadline + LOAD_TIMEOUT_MS)
         }
-        active.point?.let { retiredPoint = it; resumePoint = it }
+        active.point?.let { point ->
+            retiredPoint = point
+            pendingHandback = point.playing?.let { CastHandback(point.owner, point.positionMs, it, active.localIntentAtLoad) }
+        }
         load = null
         if (active.confirmed) timeline(CastTimelineUpdate(active.point, remoteActive = false, resumePositionMs = active.point?.positionMs))
         return stop
@@ -333,7 +343,8 @@ internal class CastSessionCoordinator(
     fun detach() { leaving = true; grant = null; ticket = null; retire(false); binding = null; lateStops.clear() }
     fun confirmed(requestOwner: String): CastConfirmedProgress? =
         (load?.point ?: retiredPoint)?.takeIf { it.owner == requestOwner }
-    fun takeResume(requestOwner: String): CastConfirmedProgress? = resumePoint?.takeIf { it.owner == requestOwner }?.also { resumePoint = null }
+    fun takeResume(requestOwner: String): CastHandback? =
+        pendingHandback?.takeIf { it.owner == requestOwner }?.also { pendingHandback = null }
 
     companion object {
         private const val MAX_LATE_STOPS = 4
