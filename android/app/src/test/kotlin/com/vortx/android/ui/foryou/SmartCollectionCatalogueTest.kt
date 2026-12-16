@@ -3,15 +3,18 @@ package com.vortx.android.ui.foryou
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.data.ContinueWatchingSnapshot
 import com.vortx.android.foryou.ForYouQuery
+import com.vortx.android.foryou.ForYouTmdb
 import com.vortx.android.foryou.SmartCollection
 import com.vortx.android.foryou.SmartCollectionRules
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import java.time.LocalDate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -77,6 +80,85 @@ class SmartCollectionCatalogueTest {
         assertEquals(2, calls)
         assertEquals(SmartResult.READY, model.row(rules).status)
         assertTrue(model.row(rules).items.isEmpty())
+    }
+
+    private fun discover(read: suspend (String) -> JSONObject) =
+        SmartCollectionCatalogue(day, { current }) { movies, shows ->
+            ForYouTmdb.ruleTitles(movies, shows, read = read)
+        }
+
+    private val discoverPage = """{"results":[{"id":2,"title":"Film","poster_path":"/film.jpg"}]}"""
+    private val emptyPage = """{"results":[]}"""
+
+    @Test fun discoverFailureAndMalformedResponsesAllowManualRetryInsteadOfClaimingNoMatches() = runTest {
+        for (bad in listOf(null, "{}", """{"results":"bad"}""", """{"results":[{}]}""")) {
+            var retry = false
+            var reads = 0
+            val model = discover { path ->
+                reads++
+                if (retry || path.startsWith("/discover/tv?")) JSONObject(emptyPage)
+                else JSONObject(bad ?: throw java.io.IOException("offline"))
+            }
+            model.load(rules)
+            assertEquals(bad, SmartResult.FAILED, model.row(rules).status)
+            val afterFailure = reads
+            retry = true
+            model.load(rules)
+            assertEquals(afterFailure, reads)
+            model.load(rules, retryFailed = true)
+            assertEquals(SmartResult.READY, model.row(rules).status)
+            assertTrue(model.row(rules).items.isEmpty())
+        }
+    }
+
+    @Test fun failedIdResolutionCannotCertifyAnEmptyPreviewButAnExplicitlyMissingIdCan() = runTest {
+        for (reply in listOf(null, "{}", """{"imdb_id":"ttoops"}""", """{"imdb_id":null}""")) {
+            val model = discover { path ->
+                when {
+                    path.startsWith("/discover/tv?") -> JSONObject(emptyPage)
+                    path.startsWith("/discover/movie?") -> JSONObject(discoverPage)
+                    path == "/movie/2/external_ids" -> JSONObject(reply ?: throw java.io.IOException("offline"))
+                    else -> error("Unexpected discovery path")
+                }
+            }
+            model.load(rules)
+            val expected = if (reply == """{"imdb_id":null}""") SmartResult.READY else SmartResult.FAILED
+            assertEquals(reply, expected, model.row(rules).status)
+            assertTrue(model.row(rules).items.isEmpty())
+        }
+    }
+
+    @Test fun workingMatchesSurviveAnUnavailablePageOrSiblingLookup() = runTest {
+        val model = discover { path ->
+            when {
+                path.startsWith("/discover/movie?") -> JSONObject("""{"results":[
+                    {"id":1,"title":"One","poster_path":"/one.jpg"},
+                    {"id":2,"title":"Two","poster_path":"/two.jpg"}
+                ]}""")
+                path == "/movie/2/external_ids" -> JSONObject("""{"imdb_id":"tt1234567"}""")
+                else -> throw java.io.IOException("unavailable")
+            }
+        }
+        model.load(rules)
+        assertEquals(listOf("tt1234567"), model.row(rules).items.map { it.id })
+    }
+
+    @Test fun cancelledDiscoveryDoesNotCacheAnEmptyOrFailedCollection() = runTest {
+        var cancelled = true
+        val model = discover { path ->
+            if (cancelled) throw CancellationException("retired")
+            when {
+                path.startsWith("/discover/tv?") -> JSONObject(emptyPage)
+                path.startsWith("/discover/movie?") -> JSONObject(discoverPage)
+                else -> JSONObject("""{"imdb_id":"tt1234567"}""")
+            }
+        }
+        try { model.load(rules); fail("cancellation must reach the caller") }
+        catch (_: CancellationException) { }
+        assertEquals(SmartResult.UNREQUESTED, model.row(rules).status)
+        cancelled = false
+        model.load(rules)
+        assertEquals(listOf("tt1234567"), model.row(rules).items.map { it.id })
     }
 
     @Test fun watchedUpdatesUseTheActiveHistoryWithoutASecondCatalogueRequest() = runTest {

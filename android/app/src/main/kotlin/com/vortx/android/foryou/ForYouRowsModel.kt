@@ -93,10 +93,17 @@ internal class ForYouRowsModel(
         if (plan.isEmpty()) return
         interestJob = scope.launch {
             for (row in plan) {
-                val items = when (val source = row.source) {
-                    is ForYouSource.Discover -> ruleTitles(source.movie, source.tv)
-                    is ForYouSource.Person -> personTitles(source.id)
+                val items = try {
+                    when (val source = row.source) {
+                        is ForYouSource.Discover -> ruleTitles(source.movie, source.tv)
+                        is ForYouSource.Person -> personTitles(source.id)
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    emptyList()
                 }
+                coroutineContext.ensureActive()
                 if (interestKey != key) return@launch
                 interestRaw = interestRaw + ForYouInterestRow(row, items)
                 publish()
