@@ -256,6 +256,7 @@ fun DetailScreen(
     val mutationError by viewModel.mutationError.collectAsStateWithLifecycle()
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
     com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
+    com.vortx.android.ui.components.MovieFileDialog(viewModel.movieFiles)
     com.vortx.android.ui.components.ServerDownloadConfirmation(viewModel)
     val recovery by viewModel.recovery.collectAsStateWithLifecycle()
     recovery?.let { prompt ->

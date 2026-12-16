@@ -177,6 +177,10 @@ internal class ProtectedNzbRuntime(
         fun mediaCurrent() = published === this && valid()
         fun readable() = !quarantined && forgetting == null && mediaCurrent()
 
+        // Never hold the protected listener's drain lock while the viewer picks a file.
+        fun movieServer() = com.vortx.android.engine.LocalMovieServer(origin, serial,
+            retained = ::readable, admitted = { readable() && admitted() && readable() })
+
         // Share the listener's drain lock. Only a published session can lend a stats read.
         fun transferObservation(hash: String, index: Int, sourceIndex: Int?, current: () -> Boolean) =
             LocalTorrentObservation.bind(origin, hash, index, authority.epoch, serial, sourceIndex,

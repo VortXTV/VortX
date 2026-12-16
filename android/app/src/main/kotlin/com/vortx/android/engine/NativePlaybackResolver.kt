@@ -148,7 +148,8 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
         val guarded = VortxServer.protectedRuntime
         val epoch = if (guarded != null || source.isTorrent) PlaybackOwnerEpoch.capture() else null
         // Capture the user choice before debrid/network work. Never adopt a newer server after I/O.
-        val selectedServer = if (source.isTorrent) StreamingServerSelectionStore.instance(context).capture() else null
+        val server = if (source.isTorrent) StreamingServerSelectionStore.instance(context).movieSelection() else null
+        val selectedServer = server?.first
         val direct = nativeDirectPlayable(source)
         val retry = currentCoroutineContext()[ProviderRenewal]
         var localAdmission: (() -> Boolean)? = direct?.takeIf { it.communityJsTransport }?.let { it::providerIsCurrent }
@@ -233,12 +234,35 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                     }
                     if (!isCurrent() || !com.vortx.android.debrid.claimProviderPlay())
                         throw DebridResolver.DebridException.NotCached
-                    val fallbackFileIdx = checkNotNull(nativeTorrentFallbackFileIndex(target.fileIdx, episode != null)) {
+                    val explicit = nativeTorrentFallbackFileIndex(target.fileIdx, episode != null, movie = null)
+                    check(explicit != null || episode == null) {
                         "This source could not be resolved for the selected episode. Choose another source or check your debrid account."
                     }
+                    val chooser = currentCoroutineContext()[MovieFileChooser]
+                    val hash = target.infoHash.lowercase()
+                    val gesture = com.vortx.android.debrid.claimedProviderPlayCurrent()
+                    fun viewerCurrent() = epoch != null && PlaybackOwnerEpoch.isCurrent(epoch) && server?.second?.invoke() == true
+                    if (explicit == null) check(chooser != null && viewerCurrent() && gesture()) {
+                        "Select the movie again from Sources or choose an indexed file."
+                    }
+                    suspend fun movieFile(local: LocalMovieServer?): MovieTorrentFile {
+                        fun retained() = viewerCurrent() && local?.retained?.invoke() != false &&
+                            (local == null || VortxServer.protectedRuntime === guarded)
+                        fun admitted() = gesture() && playbackIsCurrent() && local?.admitted?.invoke() != false
+                        val file = resolveMovieFile(source, hash, checkNotNull(chooser), ::retained, ::admitted) {
+                            StreamingServerTransport.movieManifest(selectedServer, local, hash) { retained() && admitted() }
+                        }
+                        localAdmission = ::retained
+                        return file
+                    }
                     if (selectedServer != null) {
-                        resolveSelectedStreamingServerTorrent(selectedServer, target.infoHash, fallbackFileIdx,
+                        if (explicit != null) resolveSelectedStreamingServerTorrent(selectedServer, hash, explicit,
                             source.title, isCurrent, playbackIsCurrent)
+                        else {
+                            val file = movieFile(null)
+                            resolveSelectedStreamingServerTorrent(selectedServer, hash, file.index,
+                                source.title, isCurrent, playbackIsCurrent) { _, _, _ -> StreamingServerPreparedFile(file.name) }
+                        }
                     } else {
                         if (guarded != null && (epoch == null || !PlaybackOwnerEpoch.isCurrent(epoch)))
                             throw CancellationException("Playback owner changed")
@@ -255,10 +279,14 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                         checkNotNull(base) { "Native torrent server is unavailable; configure debrid or choose a streaming server in Playback settings" }
                         if (guarded != null && (localAdmission?.invoke() != true ||
                                 !isCurrent() || !playbackIsCurrent())) throw CancellationException("Playback owner changed")
-                        val hash = target.infoHash.lowercase()
+                        val checked = if (explicit == null) movieFile(session?.movieServer() ?: VortxServer.movieServer(base)) else null
+                        val fallbackFileIdx = checkNotNull(nativeTorrentFallbackFileIndex(target.fileIdx, episode != null, checked))
                         val grant = if (guarded == null) VortxServer.transferObservation(base, hash, fallbackFileIdx, epoch, target.fileIdx)
                         else checkNotNull(session).transferObservation(hash, fallbackFileIdx, target.fileIdx) {
                             VortxServer.protectedRuntime === guarded
+                        }
+                        if (checked != null) check(grant != null && localAdmission?.invoke() == true) {
+                            "The streaming server changed. Choose the movie again."
                         }
                         Playable("$base/$hash/$fallbackFileIdx", source.title, viaStreamingServer = true, isTorrent = true,
                             torrentObservation = grant)

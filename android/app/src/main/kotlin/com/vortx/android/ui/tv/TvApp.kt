@@ -670,6 +670,7 @@ fun TvApp(
         }
 
         if (playable != null) {
+            playerVm?.let { com.vortx.android.ui.components.MovieFileDialog(it.movieFiles) }
             // The player is a separate early-return branch, so it must enter the TV Material scope here
             // rather than inheriting the browse shell's scope below. This keeps TV focus surfaces and their
             // pressed/selected locals available without changing the phone PlayerScreen host.

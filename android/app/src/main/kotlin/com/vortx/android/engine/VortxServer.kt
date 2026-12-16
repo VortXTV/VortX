@@ -265,6 +265,13 @@ object VortxServer {
     /// read for code that only wants to KNOW, never to boot the server.
     fun baseUrlOrNull(): String? = if (protectedTrial) protectedRuntime?.current()?.origin else baseUrl
 
+    internal fun movieServer(origin: String): LocalMovieServer {
+        val generation = lifecycleGeneration
+        return LocalMovieServer(origin, legacy, retained = {
+            !protectedTrial && protectedRuntime == null && generation == lifecycleGeneration && baseUrlOrNull() == origin
+        })
+    }
+
     internal fun transferObservation(
         origin: String, hash: String, file: Int, owner: com.vortx.android.player.PlaybackOwnerToken?, sourceIndex: Int?,
     ): LocalTorrentObservation? {

@@ -89,6 +89,10 @@ internal suspend fun <T> withProviderSource(isCurrent: () -> Boolean, profile: S
 internal suspend fun providerPlayIsCurrent(): Boolean =
     currentCoroutineContext()[ProviderPlay]?.let { !it.spent.get() && it.current() } == true
 
+/** Recheck the original gesture after its single dispatch. This cannot authorize a second write. */
+internal suspend fun claimedProviderPlayCurrent(): () -> Boolean =
+    currentCoroutineContext()[ProviderPlay]?.takeIf { it.spent.get() }?.current ?: { false }
+
 internal suspend fun claimProviderPlay(): Boolean {
     currentCoroutineContext().ensureActive()
     val play = currentCoroutineContext()[ProviderPlay] ?: return false

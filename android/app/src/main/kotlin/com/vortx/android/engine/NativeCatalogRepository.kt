@@ -2986,6 +2986,13 @@ internal class NativeCatalogRepository(
                     // A handed-off lease outlives its resolve Job and subsequent source loads.
                     playbackIsCurrent = NativePlaybackLifetime(sessionProvider, session, read.owner),
                     permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
+                if (!download && source.isTorrent && source.fileIdx == null && binding != null &&
+                    currentCoroutineContext()[MovieFileChooser] != null) {
+                    check(context != null && context.type == MediaType.MOVIE && episode == null &&
+                        !context.prepared && !context.downloadOnly && binding.context.videoId == context.id) {
+                        "Select a movie again from Sources."
+                    }
+                }
                 if (!download || !source.isTorrent) resolve() else {
                     check(!com.vortx.android.debrid.providerPlayIsCurrent()) { "Choose Download again from Sources." }
                     val adult = peerAdmission { !parental(read) }

@@ -702,6 +702,7 @@ class DetailViewModel(
     val routeId: String get() = id
     val routeType: MediaType get() = type
     internal val choosingDownloadSource: Boolean get() = continueWatchingAdmission?.peerTarget != null
+    internal val movieFiles = com.vortx.android.engine.MovieFileChooser()
 
     /// The EFFECTIVE meta/source id: the route [id] first, swapped ONCE by [loadMetaWithRecovery] to a
     /// recovered `tt` when a non-`tt` catalog id (`tmdb:`/`tvdb:`/`kitsu:`) has no add-on meta. Only the
@@ -3663,7 +3664,10 @@ class DetailViewModel(
                         else if (source.isMediaServer && serverStartMs != null && repo is NativeCatalogRepository)
                             repo.resolveServerAt(source, episode, serverStartMs, explicit = explicitPick)
                         else withTorrentPreference(source, owner) {
-                            if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
+                            suspend fun resolve() = if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
+                            if (type == MediaType.MOVIE && episode == null && source.isTorrent && source.fileIdx == null)
+                                kotlinx.coroutines.withContext(movieFiles) { resolve() }
+                            else resolve()
                         }
                     }
                 }

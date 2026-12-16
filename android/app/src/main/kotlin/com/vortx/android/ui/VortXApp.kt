@@ -1178,6 +1178,7 @@ fun VortXApp(
                 } else {
                     null
                 }
+            advanceVm?.let { com.vortx.android.ui.components.MovieFileDialog(it.movieFiles) }
             // Hardware/gesture back pops the player overlay instead of exiting the app. It also
             // revokes an Up Next or retry resolver that may still be running behind the player.
             DisposableEffect(advanceVm, queueDeparture) {

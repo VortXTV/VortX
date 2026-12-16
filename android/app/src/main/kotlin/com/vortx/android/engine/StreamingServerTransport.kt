@@ -123,21 +123,53 @@ object StreamingServerTransport {
         boundedObject(bytes, MAX_SETTINGS_BYTES)?.opt("values") is JSONObject
 
     internal suspend fun prepare(selection: ChosenStreamingServer, infoHash: String, fileIndex: Int): StreamingServerPreparedFile {
-        require(Regex("[a-f0-9]{40}").matches(infoHash))
-        if (!selection.isCurrent()) throw CancellationException("Streaming server choice changed")
-        val body = JSONObject().put("torrent", JSONObject().put("infoHash", infoHash)).toString()
-        val (status, bytes) = try {
-            execute(createClient, Request.Builder().url("${selection.base}/$infoHash/create")
-                .post(body.toRequestBody("application/json".toMediaType())).build(), MAX_CREATE_BYTES, selection)
-        } catch (error: Exception) {
-            if (!selection.isCurrent()) throw CancellationException("Streaming server choice changed")
-            throw error
-        }
+        val (status, bytes) = create(selection, null, infoHash) { true }
         val file = checkNotNull(preparedFile(status, bytes, infoHash, fileIndex)) {
             "Streaming server could not prepare the selected torrent file"
         }
         if (!selection.isCurrent()) throw CancellationException("Streaming server choice changed")
         return file
+    }
+
+    private val localCreate by lazy {
+        localWarmClient.newBuilder().readTimeout(12, TimeUnit.SECONDS).callTimeout(12, TimeUnit.SECONDS).build()
+    }
+
+    // The same bounded request prepares the movie and supplies its positional manifest. Never re-create on a tap.
+    internal suspend fun movieManifest(selection: ChosenStreamingServer?, local: LocalMovieServer?,
+        hash: String, current: () -> Boolean): ByteArray {
+        val (status, bytes) = try {
+            if (local == null) create(checkNotNull(selection), null, hash, current)
+            else local.read { create(null, local, hash, current) }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { error("Could not load the movie files. Select the source to retry.") }
+        return checkedManifest(status, bytes)
+    }
+
+    internal fun checkedManifest(status: Int, bytes: ByteArray): ByteArray {
+        check(status != 404 && status != 405 && status != 501) {
+            "This server cannot list movie files. Choose an indexed source."
+        }
+        check(status == 200 && bytes.isNotEmpty() && bytes.size <= MAX_CREATE_BYTES) {
+            "Could not load the movie files. Select the source to retry."
+        }
+        return bytes
+    }
+
+    private suspend fun create(selection: ChosenStreamingServer?, local: LocalMovieServer?, infoHash: String,
+        current: () -> Boolean): Pair<Int, ByteArray> {
+        require(Regex("[a-f0-9]{40}").matches(infoHash))
+        val base = selection?.base ?: checkNotNull(local).origin
+        val body = JSONObject().put("torrent", JSONObject().put("infoHash", infoHash)).toString()
+        val request = Request.Builder().url("$base/$infoHash/create")
+            .post(body.toRequestBody("application/json".toMediaType())).build()
+        return try {
+            if (selection?.isCurrent() == false || !current()) throw CancellationException("Streaming server choice changed")
+            execute(if (selection == null) localCreate else createClient, request, MAX_CREATE_BYTES, selection)
+        } catch (error: Exception) {
+            if (selection?.isCurrent() == false) throw CancellationException("Streaming server choice changed")
+            throw error
+        }
     }
 
     internal fun preparedFile(status: Int, bytes: ByteArray, infoHash: String, fileIndex: Int): StreamingServerPreparedFile? {

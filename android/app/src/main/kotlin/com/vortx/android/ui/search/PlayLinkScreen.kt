@@ -66,6 +66,8 @@ fun PlayLinkScreen(
     val savedLinks = remember { SavedLinksStore(context) }
     val directLinksOnly = remember { PlaybackBehaviorSettings.directLinksOnly(context) }
     val scope = rememberCoroutineScope()
+    val movieFiles = remember { com.vortx.android.engine.MovieFileChooser() }
+    com.vortx.android.ui.components.MovieFileDialog(movieFiles)
     val focusManager = LocalFocusManager.current
     val colors = VortXTheme.colors
 
@@ -83,7 +85,9 @@ fun PlayLinkScreen(
         // Capture before the launch and repository IO hops. No credential values are requested.
         val current = if (magnetLink == null) null else captureProviderGesture()
         scope.launch {
-            val result = if (current == null) resolve() else withProviderPlay(current) { resolve() }
+            val result = if (current == null) resolve() else kotlinx.coroutines.withContext(movieFiles) {
+                withProviderPlay(current) { resolve() }
+            }
             working = false
             if (current != null && !current()) {
                 result.getOrNull()?.playbackLease?.close()
