@@ -420,11 +420,16 @@ export interface NativeProgress {
 }
 
 /** A bridge can be replaced without replacing the visible overlay. */
-export function captureNativePlayback(): () => boolean {
+export function captureNativePlayback(): (phase?: "afterStop") => boolean {
   const generation = activeGeneration;
   const owner = activeServer;
   const id = activeSession;
-  return () => generation === activeGeneration && owner === activeServer && id === activeSession && nativePlaybackActive();
+  return phase => {
+    // Only the immediately following stop can carry the original file's Next request.
+    if (phase === "afterStop") return generation !== null && requestedGeneration === generation + 1 &&
+      pendingGeneration === null && !!owner && owner === currentServer();
+    return generation === activeGeneration && owner === activeServer && id === activeSession && nativePlaybackActive();
+  };
 }
 
 /** Legacy shells can drive the time label but cannot prove which file reported the position. */

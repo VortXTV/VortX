@@ -14,7 +14,7 @@ const bridge = globalThis.__nativeTime = { progress: null, paused: [], seeks: []
 const mocks = {
   "./desktop": `const s = globalThis.__nativeTime;
     export const torrentFile = stream => stream;
-    export const nativePlaybackActive = () => true;
+    export const nativePlaybackOwned = () => true;
     export const captureNativePlayback = () => () => true;
     export const playTorrent = async () => true;
     export const stopTorrent = async () => {};

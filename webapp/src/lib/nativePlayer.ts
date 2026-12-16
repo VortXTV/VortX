@@ -2,7 +2,7 @@ import { el, escapeHtml } from "./dom";
 import { captureProgressAdmission, cwPosition, recordProgress } from "./store";
 import {
   captureNativePlayback,
-  nativePlaybackActive,
+  nativePlaybackOwned,
   nativeStatus,
   onNativeProgress,
   playTorrent,
@@ -143,13 +143,23 @@ function renderClock(host: HTMLElement): void {
   setLabel(node, clock.accessibility);
 }
 
+/** The same #player element is reused for other players. Capture a child of this render too. */
+function captureMount(host: HTMLElement): () => boolean {
+  const mine = session;
+  const status = host.querySelector("[data-native-status]");
+  return () => session === mine && wiredHost === host && el("player") === host && host.isConnected &&
+    !host.classList.contains("hidden") && !!status && host.querySelector("[data-native-status]") === status;
+}
+
 /** While Ends at or the clock shows, redraw them every second (the shell stops reporting while paused). */
 function scheduleClock(host: HTMLElement): void {
   if (clockTimer !== null) clearInterval(clockTimer);
   clockTimer = null;
   const s = getSettings();
   if (s.timeLabelMode !== "endsAt" && !s.showClock) return;
+  const mounted = captureMount(host);
   clockTimer = setInterval(() => {
+    if (!mounted()) return;
     renderTime(host);
     renderClock(host);
   }, CLOCK_TICK_MS);
@@ -169,7 +179,9 @@ function revealChrome(host: HTMLElement): void {
   hideTimer = null;
   const status = host.querySelector<HTMLElement>("[data-native-status]")?.textContent ?? "";
   if (!autoHide || paused || status) return;
+  const mounted = captureMount(host);
   hideTimer = setTimeout(() => {
+    if (!mounted()) return;
     hideTimer = null;
     setChromeHidden(host, true);
   }, HIDE_AFTER_MS);
@@ -237,11 +249,10 @@ export async function closeNative(): Promise<void> {
   await stopTorrent();
 }
 
-async function togglePause(host: HTMLElement): Promise<void> {
-  const mine = session;
+async function togglePause(host: HTMLElement, current: () => boolean): Promise<void> {
   paused = !paused;
   await setNativePaused(paused);
-  if (mine !== session) return;
+  if (!current()) return;
   const button = host.querySelector<HTMLButtonElement>('[data-native-action="pause"]');
   if (button) {
     button.textContent = paused ? "Play" : "Pause";
@@ -256,38 +267,39 @@ function isNativeControlTarget(target: EventTarget | null): boolean {
 }
 
 /** A session that stopped on screen keeps one working control: Back, which closes the player. */
-function wireBackOnly(host: HTMLElement): void {
-  const mine = session;
+function wireBackOnly(host: HTMLElement, ownsPlayback?: () => boolean): void {
+  const mounted = captureMount(host);
   wiredHost = host;
   host.onclick = (event) => {
-    if (mine !== session) return;
+    if (!mounted() || (nativePlaybackOwned() && !ownsPlayback?.())) return;
     const action = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-native-action]")?.dataset
       .nativeAction;
     if (action === "close") void closeNative();
   };
 }
 
-function wireControls(host: HTMLElement, mine: number, current: () => boolean, onNextEpisode?: () => void): void {
+function wireControls(host: HTMLElement, mounted: () => boolean, current: () => boolean, onNextEpisode?: () => void): void {
   wiredHost = host;
   host.onclick = (event) => {
-    if (mine !== session) return;
+    if (!mounted()) return;
     const action = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-native-action]")?.dataset
       .nativeAction;
     if (action === "close") void closeNative();
-    else if (action === "pause") void togglePause(host);
+    else if (!current()) return;
+    else if (action === "pause") void togglePause(host, current);
     else if (action === "back10") void seekNative(-SEEK_STEP_SECONDS);
     else if (action === "fwd10") void seekNative(SEEK_STEP_SECONDS);
     else if (action === "next") onNextEpisode?.();
     else if (action === "time-label") updateSettings({ timeLabelMode: nextTimeLabelMode(getSettings().timeLabelMode) });
   };
   const reveal = () => {
-    if (mine === session) revealChrome(host);
+    if (mounted()) revealChrome(host);
   };
   revealHandler = reveal;
   host.addEventListener("pointermove", reveal);
   host.addEventListener("pointerdown", reveal);
   offSettings = onSettingsChange(() => {
-    if (mine !== session) return;
+    if (!mounted()) return;
     renderTime(host);
     renderClock(host);
     scheduleClock(host);
@@ -297,8 +309,7 @@ function wireControls(host: HTMLElement, mine: number, current: () => boolean, o
   const discrete = new Set(["Space", "k", "KeyK", "n", "KeyN"]);
   let pending: { key: PlayerKey; seconds: number } | null = null;
   const cancel = () => { pending = null; };
-  const allowed = (e: KeyboardEvent) => mine === session && current() && host.isConnected &&
-    !host.classList.contains("hidden") && !document.hidden && !isNativeControlTarget(e.target);
+  const allowed = (e: KeyboardEvent) => current() && !document.hidden && !isNativeControlTarget(e.target);
   const modified = (e: KeyboardEvent) => e.altKey || e.ctrlKey || e.metaKey || e.shiftKey;
   const seek = (event: KeyboardEvent, delta: number): boolean => {
     if (event.repeat) {
@@ -327,7 +338,7 @@ function wireControls(host: HTMLElement, mine: number, current: () => boolean, o
     globalThis.removeEventListener?.("pagehide", cancel);
   };
   keyHandler = (event: KeyboardEvent) => {
-    if (mine !== session || event.defaultPrevented || editingKey(event)) return;
+    if (!mounted() || event.defaultPrevented || editingKey(event)) return;
     const isEscape = event.key === "Escape" || event.code === "Escape";
     revealChrome(host);
     if (modified(event) || (!isEscape && !allowed(event))) return;
@@ -342,7 +353,7 @@ function wireControls(host: HTMLElement, mine: number, current: () => boolean, o
       case "Space":
       case "k":
       case "KeyK":
-        void togglePause(host);
+        void togglePause(host, current);
         break;
       case "ArrowLeft":
       case "j":
@@ -382,17 +393,30 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   host.setAttribute("aria-hidden", "false");
   setStatus(host, "Starting…");
   const admitted = captureProgressAdmission();
+  const mounted = captureMount(host);
+  let playbackCurrent: ReturnType<typeof captureNativePlayback> | undefined;
+  let retired = false;
   let started = false;
   let nextGeneration = mine;
   let requestedNext = false;
-  const current = () => session === nextGeneration && admitted();
+  const current = () => {
+    if (retired || session !== nextGeneration || !admitted()) return false;
+    if (nextGeneration === mine) return mounted() && (!started || playbackCurrent?.() === true);
+    // A natural end removes our controls. The next lookup can outlive that precise stop,
+    // but cannot target a new bridge or a host that another player has already filled.
+    return el("player") === host && host.isConnected && host.classList.contains("hidden") &&
+      host.childNodes.length === 0 && playbackCurrent?.("afterStop") === true;
+  };
+  const canAdvance = () => started && !requestedNext && current() && options.canControl?.() !== false;
+  const canControl = () => session === mine && canAdvance();
   const advance = () => {
-    if (!started || requestedNext || !current()) return;
+    if (!canAdvance()) return;
     requestedNext = true;
     options.onNextEpisode?.(current);
   };
-  wireControls(host, mine, () => started && !requestedNext && current() && (options.canControl?.() ?? true),
-    options.onNextEpisode ? advance : undefined);
+  // Back must remain available during startup or when the bridge disappears, never for a replacement file.
+  const ownsControls = () => mounted() && (!playbackCurrent || playbackCurrent() || !nativePlaybackOwned());
+  wireControls(host, ownsControls, canControl, options.onNextEpisode ? advance : undefined);
   clockStyle = clockStyleFor();
   renderTime(host);
   renderClock(host);
@@ -407,21 +431,22 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   } catch {
     started = false;
   }
-  if (mine !== session) return;
+  if (!mounted()) return;
   if (!started) {
     setStatus(host, "This source could not be played. It may have no peers right now.");
     // The overlay remains so Back still works, but a failed Windows/native start must not leave a
     // document-level shortcut handler claiming keys after the typed mpv command was rejected.
     removeKeyHandler();
+    wireBackOnly(host);
     return;
   }
+  playbackCurrent = captureNativePlayback();
   setStatus(host, "");
   autoHide = true;
   revealChrome(host);
 
   if (options.canControl) gamepadHandler = ({ action, repeat, multiplier }) => {
-    if (mine !== session || requestedNext || !current() || !options.canControl?.() || !nativePlaybackActive() ||
-        !host.isConnected || host.classList.contains("hidden") || document.hidden || isTypingTarget(document.activeElement)) return false;
+    if (!canControl() || document.hidden || isTypingTarget(document.activeElement)) return false;
     const move = action === "moveLeft" || action === "moveUp" ? -1 : action === "moveRight" || action === "moveDown" ? 1 : 0;
     const seek = action === "seekBack" || action === "seekForward";
     if (repeat && !move && !seek) return false;
@@ -442,23 +467,18 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       const delta = SEEK_STEP_SECONDS * multiplier;
       if (!Number.isFinite(delta) || delta <= 0) return false;
       void seekNative(action === "seekBack" ? -delta : delta);
-    } else if (action === "playPause") void togglePause(host);
+    } else if (action === "playPause") void togglePause(host, canControl);
     else if (action === "next" && options.onNextEpisode) { advance(); return true; }
     else return false;
     revealChrome(host);
     return true;
   };
 
-  const playbackCurrent = captureNativePlayback();
-  const statusNode = host.querySelector("[data-native-status]");
-  let retired = false;
   const ownsMonitor = () => {
-    if (retired) return false;
-    if (mine === session && wiredHost === host && el("player") === host && host.isConnected &&
-        !host.classList.contains("hidden") && statusNode && host.querySelector("[data-native-status]") === statusNode &&
-        playbackCurrent() && current() && (requestedNext || options.canControl?.() !== false)) return true;
+    if (retired || mine !== session) return false;
+    if (current() && (requestedNext || options.canControl?.() !== false)) return true;
     retired = true;
-    if (mine === session) stopMonitoring();
+    stopMonitoring();
     return false;
   };
   let nearEnd: { at: number; duration: number } | null = null;
@@ -518,7 +538,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       ++session;
       setStatus(host, "Playback stopped unexpectedly.");
       teardown();
-      wireBackOnly(host);
+      wireBackOnly(host, playbackCurrent);
       return;
     }
     // A stop, initial idle or legacy state without an explicit end only dismisses the overlay.
@@ -527,9 +547,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       recordProgress(item, nearEnd.duration, nearEnd.duration, admitted);
     }
     const stopped = closeNative();
-    // A manual Next may still be fetching. Only this session's own idle
-    // transition carries that request over. An explicit close still revokes it.
-    nextGeneration = session;
+    // A manual Next may still be fetching. Only this session's natural end carries it over.
+    if (status.reason === "eof") nextGeneration = session;
     if (finished && !requestedNext) void stopped.then(advance);
   }, STATUS_POLL_MS);
 }

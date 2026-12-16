@@ -2,7 +2,7 @@ import { Storage } from "./auth-adoption.fixtures.mjs";
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { createFakeDom, keydown } from "./fixtures/fakeDom.mjs";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
 // Exercise the real Detail, torrent lane, link parser and native player. All shell effects are local fakes.
 const fixture = globalThis.__nativeWeb = {};
@@ -895,6 +895,114 @@ test("the current manual Next still advances exactly one episode",async()=>{
   assert.deepEqual(f.starts,[75,75]);
 });
 
+for (const [loss, action] of [
+  ["markup", "keyboard"], ["markup", "escape"], ["markup", "next"], ["markup", "pause"],
+  ["markup", "close"], ["markup", "seek"], ["markup", "gamepad"], ["hidden", "next"],
+  ["bridge", "keyboard"], ["bridge", "next"], ["profile", "next"], ["profile", "pause"],
+]) {
+  test("retired native input stays inert after losing " + loss + " for " + action, async () => {
+    const f = await setup();
+    await press();
+    const click = f.player.onclick;
+    const handle = native.nativeGamepadTarget();
+    const target = f.player.querySelector('[data-native-action="' + action + '"]');
+    if (action === "seek") document.body.dispatchEvent(keydown("l", { code: "KeyL" }));
+    if (loss === "markup") f.player.innerHTML = f.player.innerHTML;
+    if (loss === "hidden") f.player.classList.add("hidden");
+    if (loss === "bridge") globalThis.__TAURI__.core.invoke = async () => {};
+    if (loss === "profile") f.profile.nativeBinding = "changed";
+    await pollStatus();
+    const html = f.player.innerHTML, commands = f.commands.slice();
+    let event;
+    if (action === "keyboard") event = keydown("n", { code: "KeyN" });
+    if (action === "escape") event = keydown("Escape");
+    if (action === "seek") event = new FakeEvent("keyup", { key: "l", code: "KeyL", bubbles: true });
+    if (event) document.body.dispatchEvent(event);
+    else if (action === "gamepad") assert.equal(handle({ action: "next" }), false);
+    else click({ target });
+    await flush();
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+    assert.deepEqual(f.commands, commands);
+    assert.equal(f.player.innerHTML, html);
+    assert.ok(!event?.defaultPrevented);
+  });
+}
+
+for (const loss of ["bridge", "markup", "stopped"]) {
+  test("a pending native Next cannot publish after losing " + loss, async () => {
+    const f = await setup();
+    await press();
+    const lookup = later();
+    f.rows = () => lookup.promise;
+    f.player.onclick({ target: f.player.querySelector('[data-native-action="next"]') });
+    await flush();
+    assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+    if (loss === "bridge") globalThis.__TAURI__.core.invoke = async () => {};
+    if (loss === "markup") f.player.innerHTML = "<b>Replacement</b>";
+    if (loss === "stopped") {
+      f.readStatus = () => ({ state: "idle", reason: "stopped" });
+      await pollStatus();
+    }
+    // A browser-playable row remains visible even if the torrent bridge disappears.
+    lookup.release(rows(direct));
+    await flush();
+    await flush();
+    assert.equal(f.detail.querySelector('[data-action="play-stream"]'), null);
+  });
+}
+
+for (const loss of ["bridge", "markup"]) {
+  test("a natural native stop cannot pass Next to a replacement " + loss, async () => {
+    const f = await setup();
+    await press();
+    await finish();
+    if (loss === "bridge") globalThis.__TAURI__.core.invoke = async () => {};
+    if (loss === "markup") f.player.innerHTML = "<b>Replacement</b>";
+    await complete();
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+  });
+}
+
+test("a pending pause cannot relabel new controls under the same native host", async () => {
+  const f = await setup();
+  await press();
+  f.pause = later();
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="pause"]') });
+  f.player.innerHTML = '<button data-native-action="pause">Replacement</button><p data-native-status></p>';
+  f.pause.release();
+  await flush();
+  assert.equal(f.player.querySelector("button").textContent, "Replacement");
+});
+
+for (const loss of ["playing", "failed"]) {
+  test("an old Back cannot stop a second native file after " + loss, async () => {
+    const f = await setup();
+    await press();
+    if (loss === "failed") {
+      f.status = "failed";
+      await pollStatus();
+    }
+    const click = f.player.onclick, target = f.player.querySelector('[data-native-action="close"]');
+    assert.equal(await desktop.playTorrent(torrent), true);
+    const commands = f.commands.slice();
+    document.body.dispatchEvent(keydown("Escape"));
+    click({ target });
+    await flush();
+    assert.deepEqual(f.commands, commands);
+    assert.ok(desktop.nativePlaybackActive());
+  });
+}
+
+test("Back still dismisses an overlay when its native bridge disappears", async () => {
+  const f = await setup();
+  await press();
+  delete globalThis.__TAURI__;
+  await pollStatus();
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="close"]') });
+  await flush();
+  assert.ok(f.player.classList.contains("hidden"));
+});
+
 for (const action of ["finish", "close", "replace"]) {
   test("a pending manual Next survives only its own natural stop: " + action, async () => {
     const f = await setup();
@@ -946,6 +1054,9 @@ test("a failed native start cannot claim Next",async()=>{
   f.player.onclick?.({target:f.player.querySelector('[data-native-action="next"]')});
   await flush();
   assert.deepEqual(f.requests,["tt9:1:1"]);
+  f.player.onclick({target:f.player.querySelector('[data-native-action="close"]')});
+  await flush();
+  assert.ok(f.player.classList.contains("hidden"), "Back still closes the failed start");
 });
 
 test("an HTTP play with no first frame cannot roll into a raw torrent", async () => {
