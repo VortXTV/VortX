@@ -2340,8 +2340,10 @@ class DetailViewModel(
                         episodeNum != null && episodeNum > 0) DebridResolver.Episode(season, episodeNum) else return@launch
                     else -> return@launch
                 }
-                fun current() = sourceModel.state.value === sample && sourcesReady && isRouteAdmissionCurrent() &&
-                    ProfileStore.sharedOrNull()?.activeIsKids == false &&
+                val rawComplete = partySettlement.value === request
+                val inputsCurrent = sourceModel.observationGuard(sample)
+                fun current() = inputsCurrent() && (partySettlement.value === request) == rawComplete &&
+                    sourcesReady && isRouteAdmissionCurrent() && ProfileStore.sharedOrNull()?.activeIsKids == false &&
                     episodeId == _selectedEpisodeId.value && cacheCheckGate.isCurrent(cacheGeneration) &&
                     sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
                     PlaybackOwnerEpoch.isCurrent(playbackOwner) && debridKeys.isCurrent(owner) &&
@@ -2349,7 +2351,6 @@ class DetailViewModel(
                     DebridKeys.credentialRevision.value == cacheDisplayRevision &&
                     sourcePublicationBridge.visibleGroups(request, sample.groups) === sample.groups
                 if (!current()) return@launch
-                val rawComplete = partySettlement.value === request
                 val message = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                     val rows = SourceCacheObservation.rows(sample.groups, hits, target) ?: return@withContext null
                     SourceDecisions.observe(rows, pending = !rawComplete || !sourceModel.observationSettled(sample),

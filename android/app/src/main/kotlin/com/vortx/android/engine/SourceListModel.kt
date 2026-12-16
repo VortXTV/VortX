@@ -231,6 +231,27 @@ class SourceListModel(
     /// Stop the coalescer. The TorBox / Singularity sources own their own scopes (close them separately).
     fun close() { job?.cancel() }
 
+    /** A contributor may change before the coalescer publishes a replacement list.
+     * Check identities on Main and leave the full input hashes to the background comparison. */
+    internal fun observationGuard(sample: SourceListState): () -> Boolean {
+        val tb = torbox ?: return { false }
+        val sing = singularity ?: return { false }
+        val js = communityJs
+        val raw = rawGroups.value
+        val media = mediaServerGroups.value
+        val ctx = context.value
+        val tbState = tb.settlement.value
+        val singState = sing.settlement.value
+        val jsSettled = js?.settled?.value
+        return {
+            state.value === sample && context.value === ctx && rawGroups.value === raw && mediaServerGroups.value === media &&
+                torbox === tb && singularity === sing && communityJs === js &&
+                tb.epoch == sample.torboxEpoch && sing.epoch == sample.singularityEpoch &&
+                (js?.epoch?.value ?: 0) == sample.communityJsEpoch && js?.settled?.value == jsSettled &&
+                tb.settlement.value == tbState && sing.settlement.value == singState
+        }
+    }
+
     /** Read existing contributor receipts without waiting or starting any work. */
     internal fun observationSettled(sample: SourceListState): Boolean {
         val tb = torbox ?: return false

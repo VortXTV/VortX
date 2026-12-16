@@ -191,9 +191,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         return current
     }
 
-    private func currentPlaybackSignature(context ctx: Context) -> Signature? {
+    private func currentPlaybackSignature(context ctx: Context, inputHashes: Set<String>? = nil) -> Signature? {
         guard let core, let torbox, let singularity, let mediaServers, let debridCache else { return nil }
-        let cachedHashes = debridCache.cachedHashes
+        let cachedHashes = inputHashes ?? debridCache.cachedHashes
         let tombstones: Set<String> = core.usesNativeProfileState ? [] : AddonTombstones.all()
         let sticky: (addon: String?, bingeGroup: String?)? = ctx.streamId != nil && !ctx.metaId.isEmpty
             ? SeriesSourceSticky.preference(for: ctx.metaId) : nil
@@ -515,6 +515,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let target = PlaybackMutationTarget.capture(core: core)
         let revision = DebridKeys.shared.revision
         let generation = self.generation, cacheGeneration = debridCache.fileHitGeneration
+        // This very response replaces the published cache. Recheck all other inputs and contributor epochs.
+        let inputHashes = debridCache.cachedHashes
         let rows = publishedGroups, pending = publishedSettlement != .settledAll
         let deadline = publishedSettlement == .settledDeadline
         Task { [weak self, weak core, weak debridCache] in
@@ -526,7 +528,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                   self.generation == generation, self.core === core, self.debridCache === debridCache,
                   !self.context.isKids, !ProfileStore.activeIsKids(),
                   self.publishedIdentity == self.outputIdentity(for: self.context),
-                  core.streamsEpoch == signature.streamsEpoch, debridCache.fileHitGeneration == cacheGeneration,
+                  debridCache.fileHitGeneration == cacheGeneration, self.pendingSignature == nil,
+                  signature == self.currentPlaybackSignature(context: self.livePlaybackContext(pin: self.context.pin),
+                                                              inputHashes: inputHashes),
                   DebridKeys.shared.revision == revision, target.stillOwnsCurrentContext(core: core) else { return }
             VXProbe.log("sources", message)
         }
