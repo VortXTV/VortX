@@ -2,6 +2,7 @@
 // Run: scripts/test-network-shares.sh
 
 import Foundation
+import CryptoKit
 
 private var failures = 0
 private func check(_ name: String, _ condition: @autoclosure () -> Bool) {
@@ -18,6 +19,8 @@ enum NetworkSharesTests {
         webFolders()
         siblingSubtitles()
         privateFolders()
+        seriesFolders()
+        do { try savedSeries() } catch { check("cold series correction replay", false) }
         subtitleWiring()
         if failures > 0 { print("\n\(failures) check(s) failed"); exit(1) }
         print("\nAll network share checks passed")
@@ -63,6 +66,175 @@ enum NetworkSharesTests {
         let smbRows = NetworkSharePolicy.smbEntries([("A B.mkv", 8), ("A B.de.srt", 8), ("A B.fr.srt", 7)], directory: smb)
         check("SMB captions come from sibling regular files", NetworkSharePolicy.visible(smbRows)
             .first(where: { $0.isVideo })?.subtitles.map(\.url) == [smb.appendingPathComponent("A B.de.srt")])
+    }
+
+    static func seriesFolders() {
+        let root = URL(string: "https://nas.invalid/videos/")!
+        let series = root.appendingPathComponent("Bird", isDirectory: true)
+        let mount = UUID()
+        var matches = NetworkShareMatching<String>()
+        func open(_ url: URL) -> NetworkShareScan {
+            let scan = matches.begin(share: mount, root: root, directory: url, viewer: "a")!
+            matches.finish(scan, viewer: "a", allowed: true)
+            matches.set(.enabled, for: scan, viewer: "a")
+            return scan
+        }
+        func episode(_ folder: URL, _ file: String, _ scan: NetworkShareScan) -> NetworkShareEpisode? {
+            let row = NetworkShareEntry(name: "Display name.mkv", url: folder.appendingPathComponent(file), isFolder: false, size: nil)
+            return NetworkShareDirectory([row]).rows(matching: scan).first?.episode
+        }
+        _ = open(root)
+        _ = open(series)
+        let a = series.appendingPathComponent("Season 01", isDirectory: true)
+        let b = series.appendingPathComponent("S02", isDirectory: true)
+        let first = open(a), second = open(b)
+        let one = episode(a, "Bird.S01E08.mp4", first)!
+        let two = episode(b, "Bird.S02E03.mkv", second)!
+        let different = episode(b, "Bird.S01E03.mkv", second)!
+        let sibling = episode(b, "Birds.S02E03.mkv", second)!
+        matches.rename(one, to: "Corrected", in: first, viewer: "a")
+        check("one correction reaches the checked sibling season", matches.name(two, in: second, viewer: "a") == "Corrected")
+        check("season number and exact parent both matter", matches.name(different, in: second, viewer: "a") == nil &&
+              matches.name(sibling, in: second, viewer: "a") == nil)
+        check("a sibling response cannot mint an episode for this scan", episode(b, "Bird.S02E03.mkv", first) == nil)
+        matches.rename(two, to: "Newer", in: second, viewer: "a")
+        matches.undo(one, in: first, viewer: "a")
+        check("undo crosses seasons without joining unrelated directories", matches.name(two, in: second, viewer: "a") == "Corrected")
+        let encodes = ["Bird.S01E01.mp4", "Bird.S01E01.mkv"].map {
+            NetworkShareEntry(name: $0, url: a.appendingPathComponent($0), isFolder: false, size: nil)
+        }
+        let ambiguous = NetworkShareDirectory(encodes).rows(matching: first)
+        check("two encodes of the same episode remain browsable but cannot claim a correction",
+              ambiguous.count == 2 && ambiguous.allSatisfy { $0.episode == nil })
+        matches.set(.off, for: first, viewer: "a")
+        matches.set(.enabled, for: first, viewer: "a")
+        check("stopping matching actually clears the shared correction", matches.name(one, in: first, viewer: "a") == nil)
+
+        let standalone = UUID()
+        func fromRoot(_ url: URL) -> NetworkShareScan {
+            let scan = matches.begin(share: standalone, root: series, directory: url, viewer: "a")!
+            matches.finish(scan, viewer: "a", allowed: true)
+            matches.set(.enabled, for: scan, viewer: "a")
+            return scan
+        }
+        _ = fromRoot(series)
+        let seasonOne = fromRoot(a), seasonTwo = fromRoot(b)
+        let bird = episode(a, "Bird.S01E08.mp4", seasonOne)!
+        let next = episode(b, "Bird.S02E03.mkv", seasonTwo)!
+        matches.rename(bird, to: "Root series", in: seasonOne, viewer: "a")
+        check("a mount rooted at the series can correct its child seasons",
+              matches.name(next, in: seasonTwo, viewer: "a") == "Root series")
+    }
+
+    static func savedSeries() throws {
+        let root = URL(string: "https://nas.invalid/videos/")!
+        let series = root.appendingPathComponent("Bird", isDirectory: true)
+        let first = series.appendingPathComponent("Season 1", isDirectory: true)
+        let second = series.appendingPathComponent("Season 2", isDirectory: true)
+        let privateTree = root.appendingPathComponent("Private", isDirectory: true)
+        let mount = NetworkShare(id: UUID(), name: "My videos", kind: .webdav, url: root.absoluteString,
+                                 username: "local-person", addedAt: Date())
+        let profile = UUID()
+        let scope = NetworkShareMatchScope(share: mount, account: "account-owner", profile: profile)!
+        let key = SymmetricKey(size: .bits256)
+        var matches = NetworkShareMatching<String>()
+        var viewer = "epoch A"
+        func open(_ url: URL, allowed: Bool = true) -> NetworkShareScan {
+            let scan = matches.begin(share: mount.id, root: root, directory: url, viewer: viewer)!
+            matches.finish(scan, viewer: viewer, allowed: allowed)
+            return scan
+        }
+        func sample(_ url: URL, _ name: String, _ scan: NetworkShareScan) -> NetworkShareEpisode {
+            let entry = NetworkShareEntry(name: name, url: url.appendingPathComponent(name), isFolder: false, size: nil)
+            return NetworkShareDirectory([entry]).rows(matching: scan)[0].episode!
+        }
+        func cold(_ bytes: Data, epoch: String) throws -> NetworkShareScan {
+            matches = .init()
+            viewer = epoch
+            let scan = matches.begin(share: mount.id, root: root, directory: root, viewer: viewer)!
+            try matches.restore(bytes, scope: scope, scan: scan, viewer: viewer, key: key)
+            return scan
+        }
+        _ = open(root)
+        _ = open(series)
+        let firstScan = open(first)
+        let secondScan = open(second)
+        matches.set(.enabled, for: firstScan, viewer: viewer)
+        matches.set(.enabled, for: secondScan, viewer: viewer)
+        let excluded = open(privateTree)
+        matches.set(.excluded, for: excluded, viewer: viewer)
+        let old = sample(first, "Bird.S01E08.mp4", firstScan)
+        matches.rename(old, to: "Correct name", in: firstScan, viewer: viewer)
+        matches.rename(old, to: "Current name", in: firstScan, viewer: viewer)
+        let bytes = try matches.archive(scope: scope, viewer: viewer, key: key)
+        check("the stored envelope reveals no path, title or mount identity",
+              ["Current name", "Correct name", "Bird", "nas.invalid", "local-person", "account-owner",
+               profile.uuidString, mount.id.uuidString].allSatisfy { bytes.range(of: Data($0.utf8)) == nil })
+        let start = try cold(bytes, epoch: "epoch B")
+        let early = open(second)
+        check("the envelope never authorises an unseen ancestor", matches.mode(early, viewer: viewer) == .blocked)
+        matches.finish(start, viewer: viewer, allowed: true)
+        let excludedAgain = open(privateTree)
+        check("folder exclusions survive a restart", matches.mode(excludedAgain, viewer: viewer) == .excluded)
+        _ = open(series)
+        let secondAgain = open(second)
+        let later = sample(second, "Bird.S02E03.mkv", secondAgain)
+        check("freshly scanned sibling season sees the durable series edit",
+              matches.name(later, in: secondAgain, viewer: viewer) == "Current name")
+        matches.undo(old, in: firstScan, viewer: "epoch A")
+        matches.rename(old, to: "Wrong epoch", in: secondAgain, viewer: viewer)
+        check("neither a previous owner epoch nor its old episode can write",
+              matches.name(later, in: secondAgain, viewer: viewer) == "Current name")
+        matches.undo(later, in: secondAgain, viewer: viewer)
+        let undone = try matches.archive(scope: scope, viewer: viewer, key: key)
+        let reopened = try cold(undone, epoch: "epoch C")
+        matches.finish(reopened, viewer: viewer, allowed: true)
+        _ = open(series)
+        let firstAgain = open(first)
+        let current = sample(first, "Bird.S01E08.mp4", firstAgain)
+        check("undo from season two still applies to season one after a second restart",
+              matches.name(current, in: firstAgain, viewer: viewer) == "Correct name")
+        let replacement = NetworkShare(id: UUID(), name: mount.name, kind: mount.kind, url: mount.url,
+                                       username: mount.username, addedAt: Date())
+        var moved = mount
+        moved.url = "https://nas.invalid/different/"
+        var relogged = mount
+        relogged.username = "other-user"
+        var damaged = bytes
+        damaged[damaged.startIndex] ^= 1
+        let attempts = [
+            (bytes, NetworkShareMatchScope(share: mount, account: "other-owner", profile: profile)!, viewer, key),
+            (bytes, NetworkShareMatchScope(share: mount, account: "account-owner", profile: UUID())!, viewer, key),
+            (bytes, NetworkShareMatchScope(share: replacement, account: "account-owner", profile: profile)!, viewer, key),
+            (bytes, NetworkShareMatchScope(share: moved, account: "account-owner", profile: profile)!, viewer, key),
+            (bytes, NetworkShareMatchScope(share: relogged, account: "account-owner", profile: profile)!, viewer, key),
+            (damaged, scope, viewer, key),
+            (bytes, scope, "epoch B", key),
+            (bytes, scope, viewer, SymmetricKey(size: .bits256))
+        ]
+        for (data, identity, owner, secret) in attempts {
+            var fresh = NetworkShareMatching<String>()
+            let scan = fresh.begin(share: mount.id, root: root, directory: root, viewer: viewer)!
+            do {
+                try fresh.restore(data, scope: identity, scan: scan, viewer: owner, key: secret)
+                check("mismatched owner, mount, credentials, epoch or damaged data rejected", false)
+            } catch {
+                fresh.finish(scan, viewer: viewer, allowed: true)
+                let other = fresh.begin(share: mount.id, root: root, directory: privateTree, viewer: viewer)!
+                fresh.finish(other, viewer: viewer, allowed: true)
+                check("failed restore never partially applies a saved rule", fresh.mode(other, viewer: viewer) == .off)
+            }
+        }
+        _ = open(series, allowed: false)
+        let scrubbed = try matches.archive(scope: scope, viewer: viewer, key: key)
+        let checked = try cold(scrubbed, epoch: "epoch D")
+        matches.finish(checked, viewer: viewer, allowed: true)
+        _ = open(series)
+        let clean = open(first)
+        check("a marker removes saved opt-ins below it even after restart", matches.mode(clean, viewer: viewer) == .off)
+        matches.set(.enabled, for: clean, viewer: viewer)
+        let unedited = sample(first, "Bird.S01E08.mp4", clean)
+        check("a marker clears saved corrections too", matches.name(unedited, in: clean, viewer: viewer) == nil)
     }
 
     static func privateFolders() {
@@ -211,6 +383,11 @@ enum NetworkSharesTests {
               && queue.contains("return mountGeneration"))
         let store = source("SourcesShared/NetworkShareStore")
         check("caption credentials require an authoritative read", store.contains("Keychain.confirmedString("))
+        check("the share browser loads, saves and retires its own sealed series choices",
+              store.contains("matching.restore(") && store.contains("staged.archive(") &&
+              store.contains("NetworkShareMatchFiles.remove(share.id)") &&
+              store.contains("binding.credential.namespace") && store.contains("binding.profileID") &&
+              store.contains("guard store.change(") && !store.contains("or restart the app"))
         let selection = source("Sources/Player/NetworkShareCaptionSelection")
         check("share bytes are converted locally without automatic timing", selection.contains("ViewerSubtitleFile.load(bytes,")
               && selection.contains("kind: .file") && selection.contains("eligible: false, mount: apply")

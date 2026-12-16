@@ -6,6 +6,7 @@ import SwiftUI
 extension Theme.Radius { static let control: CGFloat = 12 }
 
 extension View {
+    func vortxDialogSurface() -> some View { self }
     func vortxGlassField<S: InsettableShape>(in shape: S) -> some View { background(shape.fill(Color.gray)) }
 }
 
@@ -59,7 +60,14 @@ enum PreparedEpisodePickPolicy {
         let isKids: Bool
     }
 }
-struct PlaybackMutationTarget: Equatable, Sendable {
-    static func capture(core: CoreBridge) -> Self { Self() }
+enum PlaybackMutationTarget: Equatable, Sendable {
+    struct Binding: Equatable, Sendable {
+        struct Credential: Equatable, Sendable { let namespace: String }
+        let profileID: UUID
+        let credential: Credential
+        let accountGeneration: UUID?
+    }
+    case native(Binding?)
+    static func capture(core: CoreBridge) -> Self { .native(nil) }
     func stillOwnsCurrentContext(core: CoreBridge) -> Bool { true }
 }
