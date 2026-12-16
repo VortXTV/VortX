@@ -8936,7 +8936,13 @@ struct iOSSourceList: View {
 
     @ViewBuilder private func streamRow(_ origin: SourceOrigin, _ stream: CoreStream) -> some View {
         let addon = origin.addon
-        if let url = stream.playableURL(isEpisode: isEpisode) {
+        if let archive = stream.archive {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Text(verbatim: "\(addon) · \(archive.ordinal + 1) · \(archive.name)")
+                Text(verbatim: archive.description).font(.callout).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+        } else if let url = stream.playableURL(isEpisode: isEpisode) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
             HStack(spacing: Theme.Space.sm) {
                 Button { playSourceRow(stream, url, origin: origin) } label: {

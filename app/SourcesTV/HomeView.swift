@@ -984,10 +984,9 @@ private struct HomeHeroTrailerLayer: View {
 /// The add-on meta response, narrowed to the trailer fields (parity with `TrailerRequest.from(meta:)` over
 /// the same shape the engine decodes into `CoreMetaItem`).
 private struct TrailerMetaResponse: Decodable {
-    struct Stream: Decodable { let ytId: String?; let url: String? }
     struct Link: Decodable { let name: String; let category: String; let url: String? }
     struct Meta: Decodable {
-        let trailerStreams: [Stream]?
+        let trailerStreams: [CoreStream.Trailer]?
         let links: [Link]?
         let releaseInfo: String?
 

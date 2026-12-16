@@ -588,9 +588,63 @@ private func supplementalEpisodeTests() {
            "manual choice rechecks owner and cannot trigger implicit source requests or autoplay")
 }
 
+private func archiveUnavailabilityTests() {
+    func decode(_ rows: [[String: Any]]) -> [CoreStream]? {
+        try? JSONDecoder().decode([CoreStream].self, from: JSONSerialization.data(withJSONObject: rows))
+    }
+    let ordinary = ["url": "https://example.invalid/movie.mp4", "name": "Movie"]
+    let parts: [[Any]] = [["opaque-first", 31], ["opaque-next"], ["opaque-last", NSNull()]]
+    let families = ["rarUrls": "RAR", "zipUrls": "ZIP", "7zipUrls": "7z", "tgzUrls": "TGZ", "tarUrls": "TAR"]
+    for (key, format) in families {
+        let conflict: [String: Any] = [key: NSNull(), "name": "private", "url": "https://private.invalid/movie.mp4",
+            "infoHash": String(repeating: "d", count: 40), "fileIdx": 0, "sources": ["private"],
+            "externalUrl": "private", "ytId": "abcdefghijk", "nzbUrl": "https://private.invalid/n.nzb",
+            "nzbUrls": ["private"], "servers": ["private"], "vortxProvider": "private",
+            "behaviorHints": ["proxyHeaders": ["request": ["X-Test": "private"]]]]
+        guard let rows = decode([ordinary, conflict, conflict, ordinary]), rows.count == 4 else {
+            expect(false, "\(format) retained between ordinary rows"); continue
+        }
+        let row = rows[1]
+        let previews = [conflict, ["ytId": "ordinary-id", "fileMustInclude": []]]
+        let clips = try? JSONDecoder().decode([CoreStream.Trailer].self, from: JSONSerialization.data(withJSONObject: previews))
+        expect(clips?.first?.url == nil && clips?.compactMap(\.ytId) == ["ordinary-id"],
+               "\(format) keeps home trailer selection on the ordinary neighbour")
+        expect(rows.first == rows.last && rows[0].playableURL?.absoluteString == ordinary["url"],
+               "\(format) leaves both neighbours playable")
+        expect(row.name == "\(format) archive" && row.description?.contains("conflicting") == true
+               && row.id != rows[2].id, "\(format) conflict shown distinctly")
+        expect(!row.isPlaybackCandidate && !row.isYouTubeTrailer && !row.isTorrent && !row.isUsenet
+               && row.playableURL(isEpisode: true) == nil && row.requestHeaders == nil && row.streamSubtitles.isEmpty,
+               "\(format) with null and competing routes never plays")
+        expect(!String(reflecting: row).contains("private") && row.vortxProvider == nil
+               && row.externalUrl == nil && row.fileIdx == nil, "\(format) holds no route or private value")
+        expect(decode([ordinary, [key: parts, "url": [:], "fileMustInclude": ["["], "behaviorHints": false], ordinary])?.count == 3,
+               "\(format) invalid detail fields cannot suppress adjacent sources")
+    }
+    let probes: [[String: Any]] = [["rarUrls": parts, "fileIdx": 0, "fileMustInclude": []], ["7zipUrls": parts],
+        ["zipUrls": parts], ["rarUrls": parts, "fileIdx": 65536], ["rarUrls": parts, "fileMustInclude": ["[private"]],
+        ["rarUrls": parts, "behaviorHints": ["vortx": ["fileIdx": 1]]], ["rarUrls": parts, "tgzUrls": NSNull()]]
+    let rejected: [Any] = [NSNull(), [], [["opaque", 0]], [["opaque", "10"]], [["opaque", 1, 2]], [["a"], ["a"]],
+        [[" leading"]], [[String(repeating: "x", count: 8193)]], (0..<129).map { ["p\($0)"] },
+        (0..<9).map { [String($0) + String(repeating: "x", count: 8191)] }]
+    guard let rows = decode(probes + rejected.map { ["tarUrls": $0] }) else {
+        expect(false, "archive selectors remain a local refusal"); return
+    }
+    for (index, reason) in ["cannot open", "cannot open", "format", "filter or file", "filter or file", "conflicting", "conflicting"].enumerated() {
+        expect(rows[index].description?.contains(reason) == true, "archive reason \(index)")
+    }
+    expect(rows[0].archive?.member == 0 && rows[1].archive?.member == nil
+        && rows[0].archive?.lengths == [31, nil, nil], "ordered lengths and explicit zero survive separately from a playback selector")
+    expect(CoreStream.declaresArchive(["rarUrls": NSNull()]) && !CoreStream.declaresArchive(ordinary),
+           "raw progress identity also excludes null archives")
+    expect(rows.dropFirst(probes.count).allSatisfy { $0.description?.contains("invalid") == true }, "reject invalid parts and budgets")
+    expect(rows.allSatisfy { !$0.isPlaybackCandidate && !String(reflecting: $0).contains("opaque") }, "no implicit archive route")
+}
+
 @main
 private struct EpisodePlaybackIdentityTests {
     static func main() async {
+        archiveUnavailabilityTests()
         supplementalEpisodeTests()
         // Same anime title, two metadata arrivals: the first must not pin a blank hero/inventory.
         func metadata(_ changes: [String: Any] = [:]) -> CoreMetaItem {

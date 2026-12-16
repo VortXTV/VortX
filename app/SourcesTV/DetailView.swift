@@ -5384,7 +5384,14 @@ struct CoreStreamList: View {
 
     @ViewBuilder private func streamRow(_ origin: SourceOrigin, _ stream: CoreStream) -> some View {
         let addon = origin.addon
-        if playableURL(for: stream) != nil || (canResolveNatively(stream) && (stream.isTorrent || stream.isUsenet)) {
+        if let archive = stream.archive {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Text(verbatim: "\(addon) · \(archive.ordinal + 1) · \(archive.name)")
+                Text(verbatim: archive.description).font(.callout).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .focusable()
+        } else if playableURL(for: stream) != nil || (canResolveNatively(stream) && (stream.isTorrent || stream.isUsenet)) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(origin, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream), checkedSwarms: torboxSearch.currentSwarmCounts()) }
                     .buttonStyle(RowFocusStyle())

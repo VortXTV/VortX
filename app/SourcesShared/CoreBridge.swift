@@ -5163,7 +5163,7 @@ final class CoreBridge: ObservableObject {
     @discardableResult
     @MainActor
     func loadEnginePlayer(for stream: CoreStream, sourceGroupID: String? = nil) -> Bool {
-        guard let data = stateData("meta_details"),
+        guard stream.archive == nil, let data = stateData("meta_details"),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         let metaItems = object["metaItems"] as? [[String: Any]] ?? []
         let metaRequest = (metaItems.first { ($0["content"] as? [String: Any])?["type"] as? String == "Ready" }
@@ -5193,7 +5193,10 @@ final class CoreBridge: ObservableObject {
             guard let content = group["content"] as? [String: Any],
                   content["type"] as? String == "Ready",
                   let streams = content["content"] as? [[String: Any]] else { continue }
-            if firstReadyStream == nil, let s = streams.first { firstReadyStream = s; firstReadyRequest = group["request"] }
+            if firstReadyStream == nil, let s = streams.first(where: { !CoreStream.declaresArchive($0) }) {
+                firstReadyStream = s
+                firstReadyRequest = group["request"]
+            }
             let requestPath = ((group["request"] as? [String: Any])?["path"] as? [String: Any])
             let requestVideoID = requestPath?["id"] as? String ?? metaPath?["id"] as? String ?? ""
             let requestType = requestPath?["type"] as? String ?? metaType
@@ -5201,6 +5204,7 @@ final class CoreBridge: ObservableObject {
                 type: requestType, season: nil, episode: nil, videoID: requestVideoID
             )
             if let match = streams.first(where: { raw in
+                guard !CoreStream.declaresArchive(raw) else { return false }
                 if sourceGroupID != nil {
                     guard let data = try? JSONSerialization.data(withJSONObject: raw),
                           let candidate = try? JSONDecoder().decode(CoreStream.self, from: data) else { return false }
@@ -5260,6 +5264,7 @@ final class CoreBridge: ObservableObject {
     @MainActor
     func loadEnginePlayer(for stream: CoreStream, videoId: String, libraryId: String? = nil, base: String?,
                           resolvedURL: URL? = nil) -> Bool {
+        guard stream.archive == nil else { return false }
         let object = stateData("meta_details").flatMap {
             (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any]
         } ?? [:]

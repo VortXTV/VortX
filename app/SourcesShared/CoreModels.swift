@@ -1699,6 +1699,16 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     let servers: [String]?
     let fileMustInclude: String?
 
+    /// Display evidence only. No locator or pattern survives decoding or grants playback.
+    struct Archive: Equatable, Sendable {
+        let ordinal: Int
+        let name: String
+        let description: String
+        let member: Int?
+        let lengths: [Int64?]
+    }
+    private(set) var archive: Archive? = nil
+
     /// Menu choices only. Never add these files to the player's network inputs when opening a stream.
     struct StreamSubtitle: Equatable, Sendable {
         let id: String
@@ -1790,6 +1800,7 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     var isCommunityJavaScriptProvider: Bool { vortxProvider?.hasPrefix("jsplugin:") == true }
 
     var id: String {
+        if let archive { return "archive:\(archive.ordinal):\(archive.name)" }
         if mediaServerSelectionID != nil, let url { return url }
         return UsenetStreamValidation.streamIdentity(url: url, externalURL: externalUrl, infoHash: infoHash, singular: nzbUrl, plural: nzbUrls) + "#" + (name ?? "") + (description ?? "")
     }
@@ -1864,6 +1875,7 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     /// Episode-aware playable URL. Direct, usenet, and YouTube sources keep their existing behavior. Raw
     /// episode torrents require an explicit file selector so a season-pack hash can never default to file 0.
     func playableURL(isEpisode: Bool) -> URL? {
+        guard archive == nil else { return nil }
         if let mediaServerPlaybackURL { return mediaServerPlaybackURL }
         if let url, let parsed = URL(string: url) {
             guard parsed.scheme?.lowercased() != "vortx-media" else { return nil }
@@ -1929,8 +1941,83 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
 extension CoreStream {
     private enum CodingKeys: String, CodingKey {
         case url, ytId, infoHash, fileIdx, sources, externalUrl, name, description, title, behaviorHints
-        case nzbUrl, nzbUrls, servers, fileMustInclude, vortxProvider
+        case nzbUrl, nzbUrls, servers, fileMustInclude, vortxProvider, vortx
+        case rarUrls, zipUrls, sevenZipUrls = "7zipUrls", tgzUrls, tarUrls
         case subtitles, headers, requestHeaders, proxyHeaders, drm, drmInfo, license, licenseUrl
+    }
+
+    private static let archiveKeys: [(CodingKeys, String)] = [
+        (.rarUrls, "RAR"), (.zipUrls, "ZIP"), (.sevenZipUrls, "7z"), (.tgzUrls, "TGZ"), (.tarUrls, "TAR")
+    ]
+
+    /// Home previews read only these two fields. Unrelated release metadata may be malformed.
+    struct Trailer: Decodable, Sendable {
+        let ytId: String?
+        let url: String?
+
+        init(from decoder: Decoder) throws {
+            let row = try decoder.container(keyedBy: CodingKeys.self)
+            let blocked = archiveKeys.contains { row.contains($0.0) }
+            ytId = blocked ? nil : try? row.decode(String.self, forKey: .ytId)
+            url = blocked ? nil : try? row.decode(String.self, forKey: .url)
+        }
+    }
+
+    static func declaresArchive(_ raw: [String: Any]) -> Bool {
+        archiveKeys.contains { raw[$0.0.rawValue] != nil }
+    }
+
+    private static func volumeLengths(_ row: KeyedDecodingContainer<CodingKeys>, key: CodingKeys) throws -> [Int64?]? {
+        var parts = try row.nestedUnkeyedContainer(forKey: key)
+        guard !parts.isAtEnd else { return nil }
+        var budget = 65536, total: Int64 = 0
+        var seen = Set<Data>(), lengths = [Int64?]()
+        while !parts.isAtEnd {
+            guard lengths.count < 128 else { return nil }
+            var part = try parts.nestedUnkeyedContainer()
+            let handle = try part.decode(String.self)
+            guard !handle.isEmpty, handle.utf8.count <= min(8192, budget),
+                  handle == handle.trimmingCharacters(in: .whitespacesAndNewlines),
+                  handle.rangeOfCharacter(from: .controlCharacters) == nil,
+                  seen.insert(Data(handle.utf8)).inserted else { return nil }
+            budget -= handle.utf8.count
+            let length = part.isAtEnd ? nil : try part.decodeIfPresent(Int64.self)
+            guard part.isAtEnd else { return nil }
+            if let length {
+                guard length > 0, total <= Int64.max - length else { return nil }
+                total += length
+            }
+            lengths.append(length)
+        }
+        return lengths
+    }
+
+    private static func archiveNotice(_ row: KeyedDecodingContainer<CodingKeys>, ordinal: Int) -> Archive? {
+        // Key presence, including null or malformed values, takes priority over all other routes.
+        let kinds = archiveKeys.filter { row.contains($0.0) }
+        guard let (key, format) = kinds.first else { return nil }
+        func present(_ key: CodingKeys) -> Bool { row.contains(key) && (try? row.decodeNil(forKey: key)) != true }
+        let lengths = try? volumeLengths(row, key: key)
+        let member = (try? row.decode(UInt16.self, forKey: .fileIdx)).map(Int.init)
+        let hints = try? row.nestedContainer(keyedBy: CodingKeys.self, forKey: .behaviorHints)
+        let provider = try? hints?.nestedContainer(keyedBy: CodingKeys.self, forKey: .vortx)
+        let conflictingIndex = provider?.contains(.fileIdx) == true && (try? provider?.decodeNil(forKey: .fileIdx)) != true &&
+            (member == nil || (try? provider?.decode(Int.self, forKey: .fileIdx)) != member)
+        let routes: [CodingKeys] = [.url, .ytId, .infoHash, .externalUrl, .nzbUrl, .nzbUrls]
+        let reason: String
+        if kinds.count > 1 || routes.contains(where: present) || conflictingIndex {
+            reason = "The source gives conflicting archive details."
+        } else if lengths == nil {
+            reason = "The archive parts are missing or invalid."
+        } else if (present(.fileIdx) && member == nil) || (present(.fileMustInclude) &&
+            (try? row.nestedUnkeyedContainer(forKey: .fileMustInclude).isAtEnd) != true) {
+            reason = "The requested archive filter or file number is unsupported."
+        } else {
+            reason = key == .rarUrls || key == .sevenZipUrls
+                ? "This player cannot open archive members." : "This archive format is unsupported."
+        }
+        return Archive(ordinal: ordinal, name: "\(format) archive", description: "Unavailable · \(reason)",
+                       member: member, lengths: lengths ?? [])
     }
 
     /// Many add-ons (Debridio, Torrentio-style debrid add-ons) still put the file name, size and seeders
@@ -1939,6 +2026,24 @@ extension CoreStream {
     /// source list showed only the add-on's short name, like "Debridio 1080p".
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let notice = Self.archiveNotice(container, ordinal: decoder.codingPath.last?.intValue ?? 0) {
+            archive = notice
+            name = notice.name
+            description = notice.description
+            url = nil
+            ytId = nil
+            infoHash = nil
+            fileIdx = nil
+            sources = nil
+            externalUrl = nil
+            behaviorHints = nil
+            nzbUrl = nil
+            nzbUrls = nil
+            servers = nil
+            fileMustInclude = nil
+            vortxProvider = nil
+            return
+        }
         url = try container.decodeIfPresent(String.self, forKey: .url)
         ytId = try container.decodeIfPresent(String.self, forKey: .ytId)
         infoHash = try container.decodeIfPresent(String.self, forKey: .infoHash)
