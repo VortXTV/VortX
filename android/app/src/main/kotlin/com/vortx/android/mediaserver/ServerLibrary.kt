@@ -35,6 +35,7 @@ internal class ServerRow(
     val shelves: List<ServerShelf> = emptyList(),
     val endsAt: Instant? = null,
     val replay: RecordingReplay? = null,
+    val openLabel: String = "Open",
 )
 
 internal class ServerLibrary(
@@ -84,7 +85,7 @@ internal class ServerLibrary(
 
     val shelves = when (config.kind) {
         MediaServerKind.PLEX -> listOf(
-            shelf("Libraries", read = ::plexSections),
+            shelf("Libraries") { offset -> plexSections(offset) },
             shelf("DVR schedule", read = ::plexSchedule),
         )
         MediaServerKind.JELLYFIN, MediaServerKind.EMBY -> buildList {
@@ -389,7 +390,8 @@ internal class ServerLibrary(
         val format = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withZone(zone)
         val rows = (first until limit).mapNotNull { index ->
             val request = items.optJSONObject(index) ?: return@mapNotNull null
-            if (request.opt("status") != "scheduled" || number(request, "mediaSubscriptionID") == null) return@mapNotNull null
+            if (request.opt("status") != "scheduled") return@mapNotNull null
+            val subscription = number(request, "mediaSubscriptionID") ?: return@mapNotNull null
             val item = request.optJSONObject("Metadata") ?: return@mapNotNull null
             val title = text(item, "title") ?: return@mapNotNull null
             val media = item.optJSONArray("Media")?.takeIf { it.length() == 1 }?.optJSONObject(0) ?: return@mapNotNull null
@@ -401,18 +403,47 @@ internal class ServerLibrary(
             if (end <= start || start <= now()) return@mapNotNull null
             val channel = text(media, "channelIdentifier")?.serverText(config.apiKey)
             val interval = listOf(start, end).joinToString(" to ") { "${format.format(it)} ${zone.rules.getOffset(it)}" }
+            val kind = when (item.opt("type")) {
+                "episode" -> "show"
+                "movie" -> "movie"
+                else -> null
+            }
+            val folders = if (kind == null) emptyList() else listOf(shelf("Recording library") { page ->
+                plexRecordingLibrary(subscription, start, kind, page)
+            })
             ServerRow(listOfNotNull(text(item, "grandparentTitle"), title).joinToString(" · "),
-                listOfNotNull("Scheduled", channel, interval).joinToString(" · "), endsAt = start)
+                listOfNotNull("Scheduled", channel, interval).joinToString(" · "), shelves = folders,
+                endsAt = start, openLabel = "Open recording library")
         }
         return ServerPage(rows, next, "No upcoming recordings confirmed on this page.",
-            "Upcoming recordings only. For saved programmes, open the movie or TV library selected in Plex.")
+            "Upcoming recordings only. Each recording library also contains ordinary titles.")
     }
 
-    private suspend fun plexSections(offset: Int): ServerPage {
+    /** Resolve the destination only on tap. A rule cannot grant access to a library by itself. */
+    private suspend fun plexRecordingLibrary(subscription: Long, start: Instant, kind: String, offset: Int): ServerPage {
+        val unavailable = ServerPage(emptyList(), null, "Plex did not confirm this recording library.")
+        if (now() >= start) return unavailable
+        val data = try {
+            plex("/media/subscriptions/$subscription", 0, schedule = true)
+        } catch (_: MediaServerProviderException.Denied) {
+            return unavailable
+        }
+        val rule = plexArray(data, "MediaSubscription").takeIf { it.length() == 1 }?.optJSONObject(0)
+            ?: return unavailable
+        if (number(rule, "key") != subscription || now() >= start) return unavailable
+        val section = number(rule, "targetLibrarySectionID") ?: return unavailable
+        val page = plexSections(offset, section, kind)
+        return if (now() >= start) unavailable else page
+    }
+
+    private suspend fun plexSections(offset: Int, destination: Long? = null, expectedKind: String? = null): ServerPage {
         val data = plex("/library/sections", offset)
         val sections = plexArray(data, "Directory")
         val next = nextOffset(sections, offset, data, "offset", "totalSize")
+        val target = if (destination == null) null else (0 until sections.length()).mapNotNull { sections.optJSONObject(it) }
+            .singleOrNull { number(it, "key") == destination }
         val rows = entries(sections) { item ->
+            if (destination != null && (item !== target || item.opt("type") != expectedKind)) return@entries null
             val section = number(item, "key") ?: return@entries null
             val kind = item.opt("type") as? String ?: return@entries null
             if (kind != "movie" && kind != "show") return@entries null
@@ -422,7 +453,8 @@ internal class ServerLibrary(
                 shelf("Collections") { start -> plexCollections(section, kind, start) },
             ))
         }
-        return ServerPage(rows, next)
+        return if (destination == null) ServerPage(rows, next)
+            else ServerPage(rows, next, "No matching recording library on this page.")
     }
 
     private suspend fun plexCollections(section: Long, kind: String, offset: Int): ServerPage {
@@ -471,7 +503,8 @@ internal class ServerLibrary(
                 number(item, "grandparentRatingKey") != show || !matchesSection(item, section) ||
                 (!data.has("librarySectionID") && !item.has("librarySectionID"))) return@entries null
             val title = text(item, "title") ?: return@entries null
-            val season = number(item, "parentIndex")
+            // Season zero is valid for specials. Section, show and episode keys stay strictly positive.
+            val season = if (item.opt("parentIndex")?.toString() == "0") 0L else number(item, "parentIndex")
             val episode = number(item, "index")
             val label = if (season != null && episode != null) "S$season · E$episode" else "Episode"
             ServerRow(title, details(label, item, "year"), text(item, "summary", 600))

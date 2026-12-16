@@ -1,6 +1,7 @@
 package com.vortx.android.mediaserver
 
 import com.vortx.android.model.MediaType
+import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import okhttp3.Dns
@@ -21,6 +22,7 @@ class ServerLibraryTest {
 
     private class Fixture {
         var active = true
+        var now = Instant.parse("2026-12-16T08:00:00Z")
         var status = 200
         var body = ""
         var afterSend: () -> Unit = {}
@@ -38,7 +40,7 @@ class ServerLibraryTest {
         val http = MediaServerHttp(client)
 
         fun library(config: MediaServerConfig) = ServerLibrary(config, "client", { active },
-            { refused.add(it) }, http)
+            { refused.add(it) }, http, now = { now })
     }
 
     @Test fun recentHomeSeedsRequireAnExplicitMatchingServerTypeBeforeEnrichment() = runBlocking {
@@ -130,7 +132,7 @@ class ServerLibraryTest {
         val library = f.library(config(MediaServerKind.PLEX))
         val schedule = library.shelves.single { it.label == "DVR schedule" }
         assertTrue(f.requests.isEmpty())
-        val starts = java.time.Instant.now().plusSeconds(3600).epochSecond
+        val starts = f.now.plusSeconds(3600).epochSecond
         val ends = starts + 1200
         val media = """{"beginsAt":$starts,"endsAt":"$ends","channelIdentifier":"004","protocol":"livetv",
             "Part":[{"key":"https://other.invalid/untrusted"}]}"""
@@ -146,7 +148,7 @@ class ServerLibraryTest {
         assertTrue("Weather" in row.title && "Storm" in row.title)
         assertTrue("004" in row.detail && "other.invalid" !in row.detail)
         assertEquals(starts, row.endsAt?.epochSecond)
-        assertTrue(row.shelves.isEmpty())
+        assertEquals("Recording library", row.shelves.single().label)
         assertNull(row.replay)
         assertNull(result.next)
         val request = f.requests.single()
@@ -163,6 +165,57 @@ class ServerLibraryTest {
         f.body = """{"MediaContainer":{"size":1,"offset":0,"totalSize":2,"MediaGrabOperation":[$operation]}}"""
         assertEquals(1, schedule.page(0).next)
         assertTrue(runCatching { schedule.page(1) }.isFailure)
+    }
+
+    @Test fun plexRecordingLibraryNeedsTheSelectedRuleAndAnIndependentPermittedSection() = runBlocking {
+        val f = Fixture()
+        val library = f.library(config(MediaServerKind.PLEX))
+        val starts = f.now.plusSeconds(3600)
+        f.body = """{"MediaContainer":{"size":1,"MediaGrabOperation":[{"mediaSubscriptionID":"42","status":"scheduled",
+            "Metadata":{"type":"episode","title":"Rain","Media":[{"protocol":"livetv",
+            "beginsAt":${starts.epochSecond},"endsAt":${starts.plusSeconds(600).epochSecond}}]}}]}}"""
+        val programme = library.shelves.last().page(0).rows.single()
+        val destination = programme.shelves.single()
+        assertEquals(1, f.requests.size)
+        assertNull(programme.replay)
+        val rule = """{"MediaContainer":{"size":1,"MediaSubscription":[{"key":"42","targetLibrarySectionID":3}]}}"""
+        val allowed = """{"MediaContainer":{"size":2,"Directory":[{"key":"8","type":"show","title":"Other"},
+            {"key":"3","type":"show","title":"Saved TV"}]}}"""
+        var currentRule = rule
+        var sections = allowed
+        f.afterSend = {
+            f.body = when (f.requests.last().url.encodedPath) {
+                "/subpath/media/subscriptions/42" -> currentRule
+                "/subpath/library/sections" -> sections
+                else -> error("Unexpected request")
+            }
+        }
+        val rows = destination.page(0).rows
+        assertEquals("Saved TV", rows.single().title)
+        assertNull(rows.single().replay)
+        assertEquals(listOf("Titles", "Collections"), rows.single().shelves.map { it.label })
+        assertEquals(3, f.requests.size)
+        for (invalid in listOf(rule.replace("42","43"), rule.replace("ID\":3","ID\":0"),
+            rule.replace("ID\":3","ID\":\"../private\""))) {
+            currentRule = invalid
+            val before = f.requests.size
+            assertTrue(destination.page(0).rows.isEmpty())
+            assertEquals(before + 1, f.requests.size)
+        }
+        currentRule = rule
+        for (unrelated in listOf(allowed.replace("\"3\"","\"4\""), allowed.replace("show","movie"),
+            allowed.replace("\"8\"","\"3\""))) {
+            sections = unrelated
+            assertTrue(destination.page(0).rows.isEmpty())
+        }
+        f.status = 403
+        assertTrue(destination.page(0).rows.isEmpty())
+        assertTrue(library.current() && f.refused.isEmpty())
+        f.status = 200
+        val before = f.requests.size
+        f.afterSend = { f.now = starts; f.body = rule }
+        repeat(2) { assertTrue(destination.page(0).rows.isEmpty()) }
+        assertEquals(before + 1, f.requests.size)
     }
 
     @Test fun plexDvrRefusalsStayScopedAndRetiredReadersCannotSurfaceScheduleData() = runBlocking {
@@ -216,6 +269,9 @@ class ServerLibraryTest {
         assertEquals("3", f.requests.last().header("X-Plex-Container-Start"))
         f.body = """{"MediaContainer":{"size":1,"Metadata":[${episode.replace("librarySectionID", "unverified")} ]}}"""
         assertTrue(episodes.page(0).rows.isEmpty())
+        val special = episode.replace("parentIndex\":1","parentIndex\":0")
+        f.body = """{"MediaContainer":{"size":2,"Metadata":[$special,${special.replace("73","0")}]}}"""
+        assertEquals("S0 · E2", episodes.page(0).rows.single().detail)
     }
 
     @Test fun plexTitlesUseHeaderPaginationAndRejectMismatchedSections() = runBlocking {
