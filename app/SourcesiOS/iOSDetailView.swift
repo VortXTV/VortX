@@ -4503,7 +4503,10 @@ struct iOSDetailView: View {
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: stream.isTorrent, sourceStream: stream,
                                             enginePreference: enginePreference ?? launchEnginePreference,
-                                            liveNavigation: stream.isTorrent ? nil : liveChannelPage?.navigation(type: type, id: m.id)))
+                                            liveNavigation: stream.isTorrent ? nil : liveChannelPage?.navigation(
+                                                type: type, id: m.id, schedule: LiveProgrammeSchedule.capture(
+                                                    type: type, id: m.id, origin: SourceOrigin.current(
+                                                        for: stream, clicked: nil, groups: sourceList.groups)))))
     }
 
     // MARK: Series season selector + episode cards

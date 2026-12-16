@@ -22,7 +22,7 @@ trap 'rm -rf "$dir"' EXIT
 shared=(
   "$dir/support.swift" app/Tests/ForYouViewStubs.swift app/Tests/NetworkShareViewStubs.swift app/Tests/LiveGuideViewStubs.swift
   app/Tests/LiveViewStubs.swift app/SourcesShared/ValueChangeObservation.swift
-  app/SourcesShared/LiveGuide.swift app/SourcesShared/LiveGuideGrid.swift
+  app/SourcesShared/LiveGuide.swift app/SourcesShared/LiveGuideGrid.swift app/SourcesShared/LiveProgrammePlayback.swift
   app/SourcesShared/LiveTVPreferences.swift app/SourcesShared/LiveTVControls.swift
 )
 check() {
@@ -82,6 +82,10 @@ const tvPlayer = read('app/SourcesTV/TVPlayerView.swift');
 check(phonePlayer.indexOf('private func liveChannelButton(') < phonePlayer.indexOf('private var touchHeader: PlayerTouchHeader'),
       'the shared live channel button must be declared outside the touch-only header');
 for (const [name, player] of [['Apple TV', tvPlayer], ['iPhone, iPad and Mac', phonePlayer]]) {
+  const seek = slice(player, 'private func seekLiveProgramme(', '\n    }');
+  check(player.includes('seekLiveProgramme(offer)') && seek.includes('await offer.seek') &&
+        seek.includes('return liveProgrammeOffer') && seek.includes('activeLoadToken == offer.mount.load'),
+        name + ' revalidates a dated live seek and handles only its own mount');
   const step = slice(player, 'private func openLiveChannel(', '\n    }');
   check(step.includes('stillOwnsCurrentContext(core: core)') && step.includes('!ProfileStore.shared.needsPicker'),
         name + ' rechecks playback ownership and profile access');
@@ -95,7 +99,8 @@ check(tvPlayer.includes('navigation.steps.previous') && tvPlayer.includes('navig
       read('app/SourcesTV/RootTabView.swift').includes('liveNavigation: req.liveNavigation'),
       'TV settings expose the neighbours of the launched channel only');
 for (const file of ['app/SourcesiOS/iOSDetailView.swift', 'app/SourcesTV/DetailView.swift']) {
-  check(read(file).includes('liveChannelPage?.navigation('), file + ' passes the Live page route on explicit playback');
+  check(read(file).includes('liveChannelPage?.navigation(') && read(file).includes('LiveProgrammeSchedule.capture('),
+        file + ' passes the Live page and selected guide schedule on explicit playback');
 }
 for (const file of ['app/SourcesiOS/iOSLiveView.swift', 'app/SourcesTV/LiveView.swift', 'app/SourcesTV/TVLiveGuideView.swift']) {
   check(read(file).includes('LiveChannelPage('), file + ' keeps the selected station on its own navigation stack');

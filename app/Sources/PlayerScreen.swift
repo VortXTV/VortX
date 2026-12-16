@@ -3046,6 +3046,8 @@ struct PlayerScreen: View {
     private let autoRetryBackoff = 1.2
     // The active stream (changes on a manual source switch or an automatic failover hop), seeded from
     // the launch url/headers in onAppear so the first load is unchanged.
+    @State private var delayedLiveMount: LiveProgrammePlayback.Mount?
+    @State private var liveSeekPending = false
     @State private var curURL: URL?
     @State private var curHeaders: [String: String]?
     @State private var curIsTorrent = false
@@ -11280,6 +11282,35 @@ struct PlayerScreen: View {
         }
     }
 
+    private var liveProgrammeOffer: LiveProgrammePlayback? {
+        guard ownsLivePresentation(), isLive, !castOwnsPlayback, watchPartyPanelModel == nil,
+              !isTrailer, downloadedPlayback == nil, !ProfileStore.shared.needsPicker,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        return LiveProgrammePlayback(navigation: liveNavigation, player: coordinator.player as? AVPlayerEngineController,
+                                     meta: curMeta, source: curSourceStream, initial: initialSourceStream,
+                                     url: curURL, delayed: delayedLiveMount)
+    }
+
+    private func seekLiveProgramme(_ offer: LiveProgrammePlayback) {
+        guard !liveSeekPending, panel == .playerSettings, acceptsPlayerCommand(withPanel: true) else { return }
+        liveSeekPending = true
+        Task { @MainActor in
+            defer { liveSeekPending = false }
+            let accepted = await offer.seek {
+                guard panel == .playerSettings, acceptsPlayerCommand(withPanel: true) else { return nil }
+                return liveProgrammeOffer
+            }
+            guard panel == .playerSettings, ownsLivePresentation(), liveNavigation?.isCurrent == true,
+                  coordinator.player?.activeLoadToken == offer.mount.load else { return }
+            if accepted {
+                delayedLiveMount = offer.programme == nil ? nil : offer.mount
+                close()
+            } else {
+                showEngineNotice(String(localized: "The live window changed or seeking is unavailable."))
+            }
+        }
+    }
+
     private func openLiveChannel(_ station: LiveGuideChannel) {
         guard let navigation = liveNavigation, ownsLivePresentation(), acceptsPlayerCommand(),
               !ProfileStore.shared.needsPicker, playbackMutationTarget.stillOwnsCurrentContext(core: core),
@@ -14756,6 +14787,13 @@ struct PlayerScreen: View {
             }
         case .playerSettings:
             var rows: [Row] = []
+            if isLive, !isTrailer, watchPartyPanelModel == nil {
+                if let offer = liveProgrammeOffer {
+                    rows.append(Row(label: offer.label, detail: offer.programme?.title ?? "") { seekLiveProgramme(offer) })
+                } else {
+                    rows.append(Row(label: String(localized: "Programme restart unavailable for this source"), isEnabled: false))
+                }
+            }
             if !isTrailer {
                 rows.append(Row(label: "Playback queue", detail: "\(PlaybackTitleQueue.shared.count)  ›") { openPanel(.queue) })
             }

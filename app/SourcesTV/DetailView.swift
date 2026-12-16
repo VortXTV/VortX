@@ -5239,7 +5239,11 @@ struct CoreStreamList: View {
                                             startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
                                             playbackQueueToken: playbackQueueToken,
                                             liveNavigation: stream.isTorrent ? nil : meta.flatMap {
-                                                liveChannelPage?.navigation(type: $0.type, id: $0.libraryId)
+                                                liveChannelPage?.navigation(
+                                                    type: $0.type, id: $0.libraryId,
+                                                    schedule: LiveProgrammeSchedule.capture(
+                                                        type: $0.type, id: $0.libraryId,
+                                                        origin: admittedSourceOrigin(for: stream, clicked: sourceOrigin)))
                                             })
     }
 

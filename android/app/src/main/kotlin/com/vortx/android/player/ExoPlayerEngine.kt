@@ -26,6 +26,10 @@ import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.hls.HlsManifest
+import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
+import com.vortx.android.engine.ArchiveReplayPolicy
+import com.vortx.android.iptv.LiveProgrammeAccess
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DataSource
@@ -163,6 +167,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     /// The binge final transport of the current load: the playable whose captured final URL Media3 opened, and
     /// the one-shot reopen of its add-on link ([PreparedTransportFallback]).
     private var transportOrigin: Playable? = null
+    private var liveMount: ArchiveReplayPolicy.Mount? = null
     private val transportFallback = PreparedTransportFallback<Any>()
     private val alignmentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var alignmentJob: Job? = null
@@ -772,6 +777,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             else PlaybackStartupEvidence.AWAITING
         _state.value = freshPlayerStateForLoad().copy(isPaused = !playWhenReady, startupEvidence = presentation)
         lastPlayable = playable
+        liveMount = if (playable.isLive && playable.liveProgramme != null) ArchiveReplayPolicy.Mount() else null
         // A fresh stream starts with no chapters; the ID3 frames for the new file repopulate the store.
         chapterStore.clear()
 
@@ -954,6 +960,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         serverInterrupted = true
         val interrupted = _state.value.withServerInterruption()
         lastPlayable = null
+        liveMount = null
         pendingSidecar = null
         subtitleSelections.beginSource()
         player.pause()
@@ -964,6 +971,34 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null
         metadataInputs.fail()
         _state.value = interrupted.copy(sessionAudioPreset = SessionAudioPresetState())
+    }
+
+    /** A dated, single clear HLS window on the actual reader. Never extrapolate from a VOD duration. */
+    internal fun liveWindow(playable: Playable): LiveProgrammeAccess.Window? {
+        val mounted = lastPlayable ?: return null
+        val mount = liveMount ?: return null
+        val access = playable.liveProgramme ?: return null
+        val load = embeddedReferenceLoad ?: return null
+        if (!canControlPlayback() || !playable.isLive || playable.isTrailer || !playable.providerIsCurrent() ||
+            mounted.liveProgramme !== access || mounted.mountIdentity !== playable.mountIdentity ||
+            !access.current(playable.watchPartyVideoId, playable.url, playable.headers) ||
+            player.playbackState != Player.STATE_READY || player.isPlayingAd || player.currentMediaItemIndex != 0 ||
+            !player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) return null
+        val timeline = player.currentTimeline
+        if (timeline.windowCount != 1 || timeline.periodCount != 1) return null
+        val window = timeline.getWindow(0, Timeline.Window())
+        val config = window.mediaItem.localConfiguration ?: return null
+        if (!window.isLive || !window.isDynamic || !window.isSeekable || config.tag !== load ||
+            config.uri.toString() != playable.url || config.drmConfiguration != null) return null
+        val playlist = (window.manifest as? HlsManifest)?.mediaPlaylist ?: return null
+        fun clear(segment: HlsMediaPlaylist.SegmentBase): Boolean = segment.relativeDiscontinuitySequence == 0 &&
+            !segment.hasGapTag && segment.drmInitData == null && segment.fullSegmentEncryptionKeyUri == null &&
+            segment.initializationSegment?.drmInitData == null && segment.initializationSegment?.fullSegmentEncryptionKeyUri == null
+        if (playlist.hasEndTag || !playlist.hasProgramDateTime || playlist.protectionSchemes != null ||
+            playlist.segments.isEmpty() || playlist.segments.any { !clear(it) || !it.parts.all(::clear) } ||
+            !playlist.trailingParts.all(::clear) || window.windowStartTimeMs != playlist.startTimeUs / 1000L) return null
+        return access.window(mount, window.windowStartTimeMs, playlist.endTimeUs / 1000L, System.currentTimeMillis(),
+            window.durationMs, window.defaultPositionMs)
     }
 
     private fun canControlPlayback() = originalPlaybackOwner?.isActive == true &&

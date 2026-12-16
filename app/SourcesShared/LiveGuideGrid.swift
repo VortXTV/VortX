@@ -55,7 +55,7 @@ struct LiveChannelDestination {
     let id: String
     let selection: Binding<LiveGuideChannel?>
 
-    @MainActor func navigation(type: String, id: String) -> LiveChannelNavigation? {
+    @MainActor func navigation(type: String, id: String, schedule: LiveProgrammeSchedule? = nil) -> LiveChannelNavigation? {
         guard type == self.type, id == self.id else { return nil }
         let core = CoreBridge.shared
         let owner = PlaybackMutationTarget.capture(core: core)
@@ -64,9 +64,10 @@ struct LiveChannelDestination {
               ProfileStore.shared.active?.isKids == false, !ProfileStore.shared.needsPicker,
               owner.stillOwnsCurrentContext(core: core),
               let steps = LiveGuidePolicy.channelSteps(in: LiveGuideChannel.channels(from: core.liveBoardRows),
-                                                      type: type, id: id) else { return nil }
+                                                      type: type, id: id, includingSingle: schedule != nil) else { return nil }
         let navigation = LiveChannelNavigation(steps: steps, registry: registry, owner: owner,
-                                               original: selection.wrappedValue, selection: selection)
+                                               original: selection.wrappedValue, selection: selection,
+                                               schedule: schedule?.base == steps.current.addonBase ? schedule : nil)
         return navigation.isCurrent ? navigation : nil
     }
 }
@@ -77,6 +78,8 @@ struct LiveChannelNavigation {
     let owner: PlaybackMutationTarget
     let original: LiveGuideChannel?
     let selection: Binding<LiveGuideChannel?>
+
+    var schedule: LiveProgrammeSchedule? = nil
 
     /// An add-on replacement can rotate authority before the corresponding board update arrives.
     @MainActor var isCurrent: Bool {

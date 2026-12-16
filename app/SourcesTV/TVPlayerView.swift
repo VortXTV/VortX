@@ -985,6 +985,8 @@ struct TVPlayerView: View {
     @State private var skipFetchTask: Task<Void, Never>?
     // Current episode (changes when switching via Next/Prev/Episodes or auto-advance). Seeded from
     // the passed url/title/meta in onAppear so the first load is unchanged.
+    @State private var delayedLiveMount: LiveProgrammePlayback.Mount?
+    @State private var liveSeekPending = false
     @State private var curURL: URL?
     @State private var curHeaders: [String: String]?   // the playing stream's required HTTP headers
     @State private var curTitle: String = ""
@@ -5088,6 +5090,35 @@ struct TVPlayerView: View {
         withAnimation { showOptions = false }
     }
 
+    private var liveProgrammeOffer: LiveProgrammePlayback? {
+        guard ownsLivePresentation(), !leftPlayback, isCurrentLiveStream, watchPartyModel == nil,
+              !isTrailer, downloadedPlayback == nil, !ProfileStore.shared.needsPicker,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        return LiveProgrammePlayback(navigation: liveNavigation, player: coordinator.player as? AVPlayerEngineController,
+                                     meta: curMeta, source: curSourceStream, initial: initialSourceStream,
+                                     url: curURL, delayed: delayedLiveMount)
+    }
+
+    private func seekLiveProgramme(_ offer: LiveProgrammePlayback) {
+        guard !liveSeekPending, showOptions, panelKind == .playerSettings, acceptsPlayerCommand(withPanel: true) else { return }
+        liveSeekPending = true
+        Task { @MainActor in
+            defer { liveSeekPending = false }
+            let accepted = await offer.seek {
+                guard showOptions, panelKind == .playerSettings, acceptsPlayerCommand(withPanel: true) else { return nil }
+                return liveProgrammeOffer
+            }
+            guard showOptions, panelKind == .playerSettings, ownsLivePresentation(), liveNavigation?.isCurrent == true,
+                  coordinator.player?.activeLoadToken == offer.mount.load else { return }
+            if accepted {
+                delayedLiveMount = offer.programme == nil ? nil : offer.mount
+                closePanel()
+            } else {
+                showEngineNote(String(localized: "The live window changed or seeking is unavailable."))
+            }
+        }
+    }
+
     private func openLiveChannel(_ station: LiveGuideChannel) {
         guard let navigation = liveNavigation, ownsLivePresentation(), !leftPlayback,
               showOptions, panelKind == .playerSettings, acceptsPlayerCommand(withPanel: true),
@@ -5102,7 +5133,15 @@ struct TVPlayerView: View {
 
     private func playerSettingsRows() -> [OptionRow] {
         var rows: [OptionRow] = []
-        if isCurrentLiveStream, let navigation = liveNavigation, navigation.isCurrent, watchPartyModel == nil {
+        if isCurrentLiveStream, !isTrailer, watchPartyModel == nil {
+            if let offer = liveProgrammeOffer {
+                rows.append(OptionRow(label: offer.label, detail: offer.programme?.title ?? "") { seekLiveProgramme(offer) })
+            } else {
+                rows.append(OptionRow(label: String(localized: "Programme restart unavailable for this source"), isEnabled: false))
+            }
+        }
+        if isCurrentLiveStream, let navigation = liveNavigation, navigation.isCurrent, watchPartyModel == nil,
+           navigation.steps.previous != nil || navigation.steps.next != nil {
             rows.append(OptionRow(label: String(localized: "Live TV · Choose source"), isHeader: true))
             if let previous = navigation.steps.previous {
                 rows.append(OptionRow(label: String(localized: "Previous channel"), detail: previous.name) { openLiveChannel(previous) })

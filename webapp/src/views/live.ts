@@ -8,7 +8,7 @@ import { activeProfileId, onProfilesChange } from "../lib/profiles";
 import { hashFor, parseRoute } from "../lib/router";
 import {
   LiveChannelNumbers, LiveLibraryPolicy, LiveNumberEntry, LivePrefs, LiveReminderPolicy, onLiveMemoryPurged,
-  cells, channelsFrom, guideWindow, isLiveType, isOn, keyOf, marks, metaUrl, programmes, segments, shiftedWindow,
+  cells, channelsFrom, guideWindow, isLiveType, isOn, keyOf, marks, metaUrl, programmes, restartProgramme, segments, shiftedWindow,
 } from "../lib/liveGuide";
 import type { LiveChannelLookup, LiveGuideChannel, LiveGuideProgramme, LiveGuideWindow, LiveNumberState, LiveStorage } from "../lib/liveGuide";
 
@@ -23,7 +23,7 @@ const SCHEDULE_FRESH_MS = 15 * 60_000;
 const MAX_LOADS = 4;
 const BANNER_TICK_MS = 15_000;
 
-type Schedule = { state: "loading" } | { state: "loaded"; list: LiveGuideProgramme[]; at: number } | { state: "none"; at: number };
+type Schedule = { state: "loading" } | { state: "loaded"; list: LiveGuideProgramme[]; attributed: boolean; at: number } | { state: "none"; at: number };
 
 let prefs: LivePrefs | null = null;
 let channels: LiveGuideChannel[] = [];
@@ -128,7 +128,7 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
   const visible = channels.filter(c => typeof c.type === "string" && isLiveType(c.type) && typeof c.id === "string" && c.id.trim() &&
     (view !== "guide" || !favouritesOnly || memory().isFavourite(keyOf(c))));
   const index = visible.findIndex(c => c.type === type && c.id === id);
-  if (index < 0 || visible.length < 2) return;
+  if (index < 0) return;
   let retired = false;
   const current = () => {
     const route = parseRoute();
@@ -137,7 +137,7 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
     return !retired;
   };
   if (!current()) return;
-  return step => {
+  const lookup: LiveChannelLookup = step => {
     const target = visible[index + step];
     if (!target || !current()) return;
     const schedule = schedules.get(target);
@@ -152,6 +152,15 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
       openChannel(target);
     } };
   };
+  const station = visible[index];
+  lookup.programme = (source, now) => {
+    if (!current() || !source || station.addonBase !== source ||
+        !["tv", "channel", "channels", "linear", "iptv", "live"].includes(type.toLowerCase())) return;
+    const schedule = schedules.get(station);
+    if (schedule?.state !== "loaded" || !schedule.attributed || now < schedule.at || now - schedule.at >= SCHEDULE_FRESH_MS) return null;
+    return restartProgramme(schedule.list, id, now) ?? null;
+  };
+  return lookup;
 }
 
 function wire(root: HTMLElement): void {
@@ -374,7 +383,11 @@ async function loadSchedule(channel: LiveGuideChannel): Promise<Schedule> {
     if (!response.ok) return { state: "none", at };
     const data = (await response.json()) as { meta?: MetaItem };
     const list = programmes(data?.meta?.videos);
-    return list.length ? { state: "loaded", list, at } : { state: "none", at };
+    const meta = data?.meta;
+    const attributed = meta?.id === channel.id && meta.type === channel.type && list.length === meta.videos?.length &&
+      meta.videos.every(v => typeof v.id === "string" && !!v.id && typeof v.released === "string" &&
+        /T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(v.released));
+    return list.length ? { state: "loaded", list, attributed, at } : { state: "none", at };
   } catch {
     return { state: "none", at };
   } finally {

@@ -24,6 +24,68 @@ const MINUTE = 60_000;
 const NOW = 1_800_000_000_000;
 const channel = (id, name, type = "tv", addonBase = "https://a.example/manifest.json") => ({ id, type, name, addonBase });
 
+test("restart needs an exact programme and the current provider's DVR range", () => {
+  const slot = { id: "ev", title: "News", start: NOW, end: NOW + 60 * MINUTE };
+  const next = { ...slot, id: "next", start: slot.end, end: slot.end + MINUTE };
+  const now = NOW + 10 * MINUTE;
+  const pick = (list, time = now) => guide.restartProgramme(list, "station", time);
+  assert.equal(pick([slot, next]), slot);
+  assert.equal(pick(programmes([
+    { id: "one", title: "News", released: "2027-01-15T13:30:00+05:30" },
+    { id: "two", title: "Sport", released: "2027-01-15T09:00:00Z" },
+  ]))?.start, NOW, "offsets are parsed as absolute instants");
+  assert.equal(pick([slot]), undefined);
+  assert.equal(pick([slot, next, slot]), undefined);
+  assert.equal(pick([{...slot, id:"station"}, next]), undefined);
+  assert.equal(pick([slot, next], slot.end), undefined);
+  const seek = (from, to, at = now) => guide.restartOffset(slot, from, to, at);
+  assert.equal(seek(NOW - MINUTE, now - 5000), 60);
+  assert.equal(seek(NOW, now - 30000), 0);
+  assert.equal(seek(NOW + 1, now), undefined);
+  assert.equal(seek(NOW, now + 1), undefined);
+  assert.equal(seek(NOW, now - 30001), undefined);
+  assert.equal(seek(NOW, slot.end, slot.end), undefined);
+  assert.equal(seek(NOW, NaN), undefined);
+});
+
+test("DVR requires a continuous live clock, keeps the media offset and rejects a stale click", () => {
+  const slot = { id: "ev", title: "News", start: NOW, end: NOW + 60 * MINUTE };
+  const now = NOW + 600_000;
+  const fragments = [
+    { start: 111, duration: 300, cc: 1, programDateTime: NOW - 10_000 },
+    { start: 411, duration: 300, cc: 1, programDateTime: NOW + 290_000 },
+  ];
+  const video = { readyState: 4, currentTime: 704, seekable: { length: 1, start: () => 111, end: () => 711 } };
+  const hls = { latestLevelDetails: { live: true, fragments }, liveSyncPosition: 705 };
+  const read = () => guide.liveDVR(video, hls, slot, now);
+  assert.deepEqual(read(), { restart: 121, live: 705 });
+  video.remote = { state: "connecting" };
+  assert.equal(read(), undefined, "do not seek while a receiver is taking playback");
+  video.remote = { state: "disconnected" };
+  video.webkitCurrentPlaybackTargetIsWireless = true;
+  assert.equal(read(), undefined);
+  video.webkitCurrentPlaybackTargetIsWireless = false;
+  fragments[0].cc = 0;
+  assert.equal(read(), undefined);
+  fragments[0].cc = 1;
+  fragments[0].encrypted = true;
+  assert.equal(read(), undefined);
+  fragments[0].encrypted = false;
+  hls.latestLevelDetails.live = false;
+  assert.equal(read(), undefined);
+  hls.latestLevelDetails.live = true;
+  video.seekable.start = () => 135;
+  assert.deepEqual(read(), { restart: undefined, live: 705 });
+  video.seekable.length = 2;
+  assert.equal(read(), undefined);
+  video.seekable.length = 1;
+  video.duration = Infinity;
+  video.getStartDate = () => new Date(NOW - 121_000);
+  assert.deepEqual(guide.liveDVR(video, null, slot, now), { restart: undefined, live: 708 });
+  video.getStartDate = () => new Date(NaN);
+  assert.equal(guide.liveDVR(video, null, slot, now), undefined);
+});
+
 class MemoryStorage {
   constructor() { this.values = new Map(); }
   getItem(key) { return this.values.has(key) ? this.values.get(key) : null; }

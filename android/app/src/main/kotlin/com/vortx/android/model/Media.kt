@@ -821,6 +821,7 @@ data class Playable(
     /** Timing reads only. Never persisted or used for progress, tracking or contributions. */
     @Transient val skipIdentity: com.vortx.android.skip.MountedSkipIdentity? = null,
     @Transient val torrentObservation: com.vortx.android.engine.LocalTorrentObservation? = null,
+    @Transient val liveProgramme: com.vortx.android.iptv.LiveProgrammeAccess? = null,
 ) {
     internal fun providerIsCurrent(): Boolean = runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)
 

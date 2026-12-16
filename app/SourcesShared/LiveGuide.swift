@@ -31,6 +31,12 @@ struct LiveGuideCell: Identifiable, Equatable, Sendable {
     var id: String { programme.id }
 }
 
+/// Captured from the same resource as the selected stream. Never persist the provider address.
+struct LiveProgrammeSchedule {
+    let base: String
+    let rows: [LiveGuideProgramme]
+}
+
 enum LiveGuidePolicy {
     /// A programme without a following one is assumed to run this long.
     static let defaultLength: TimeInterval = 3600
@@ -139,6 +145,44 @@ enum LiveGuidePolicy {
         (programmes.first { $0.isOn(at: instant) }, programmes.first { $0.start > instant })
     }
 
+    /// A guide's last, estimated hour is for display only. Restart needs a unique occurrence
+    /// and an independently dated following slot on the same provider's channel.
+    static func restartProgramme(in rows: [LiveGuideProgramme], channelID: String, at now: Date) -> LiveGuideProgramme? {
+        let active = rows.filter { $0.isOn(at: now) }
+        guard active.count == 1, let show = active.first, !show.id.isEmpty, show.id != channelID,
+              show.id.lowercased() != "null", show.id == show.id.trimmingCharacters(in: .whitespacesAndNewlines),
+              rows.filter({ $0.id == show.id }).count == 1,
+              show.start.timeIntervalSince1970 > 0, show.start.timeIntervalSince1970.rounded() == show.start.timeIntervalSince1970,
+              show.end.timeIntervalSince1970.rounded() == show.end.timeIntervalSince1970,
+              rows.filter({ $0.start == show.end }).count == 1 else { return nil }
+        return show
+    }
+
+    /// The provider's dated, continuously seekable range must still include the first second.
+    /// A wall clock or a guide entry on its own never implies access to earlier media.
+    static func restartOffset(for show: LiveGuideProgramme, from first: Date, to edge: Date, now: Date) -> TimeInterval? {
+        guard show.isOn(at: now), first.timeIntervalSince1970 > 0, first <= show.start,
+              edge.timeIntervalSince(show.start) >= 1, (0...30).contains(now.timeIntervalSince(edge)) else { return nil }
+        return show.start.timeIntervalSince(first)
+    }
+
+    /// Convert the player's dated media clock to a window of programme dates. A seek back to
+    /// the live presentation uses the provider's recommended latency, never the unbuffered edge.
+    struct SeekWindow {
+        let first: Date
+        let edge: Date
+        let live: Date
+
+        init?(start: Double, position: Double, end: Double, date: Date, recommendedDelay: Double, now: Date) {
+            guard start.isFinite, end.isFinite, end > start, start <= position, position <= end else { return nil }
+            first = date.addingTimeInterval(start - position)
+            edge = date.addingTimeInterval(end - position)
+            guard first.timeIntervalSince1970 > 0, (0...30).contains(now.timeIntervalSince(edge)) else { return nil }
+            let delay = recommendedDelay.isFinite && recommendedDelay > 0 ? recommendedDelay : 3
+            live = edge.addingTimeInterval(-min(delay, (end - start) / 2))
+        }
+    }
+
     /// Capture both neighbours once, in guide order. A changed provider or a reordered row
     /// must never turn a press on the visible station into a request for a different one.
     struct ChannelSteps: Equatable {
@@ -153,7 +197,8 @@ enum LiveGuidePolicy {
         }
     }
 
-    static func channelSteps(in channels: [LiveGuideChannel], type: String, id: String) -> ChannelSteps? {
+    static func channelSteps(in channels: [LiveGuideChannel], type: String, id: String,
+                             includingSingle: Bool = false) -> ChannelSteps? {
         // The live board may also include events, sports and mixed catalogues. Only
         // explicitly linear stations can be the start or destination of a channel change.
         func station(_ item: LiveGuideChannel) -> Bool {
@@ -173,7 +218,7 @@ enum LiveGuidePolicy {
               station(channels[index]), unambiguous(channels[index]) != nil else { return nil }
         let previous = channels[..<index].last(where: station).flatMap(unambiguous)
         let next = channels[(index + 1)...].first(where: station).flatMap(unambiguous)
-        guard previous != nil || next != nil else { return nil }
+        guard previous != nil || next != nil || includingSingle else { return nil }
         return ChannelSteps(current: channels[index], previous: previous, next: next)
     }
 

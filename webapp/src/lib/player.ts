@@ -9,7 +9,7 @@ import { seriesSubtitles } from "./seriesSubtitles";
 import type { SourceRowFacts } from "./streamRanking";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
 import type { ControllerInputEvent } from "./gamepad";
-import { isLiveType, type LiveChannelLookup } from "./liveGuide";
+import { isLiveType, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import type { SpeedMemory } from "./playbackSpeed";
 import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
@@ -70,6 +70,7 @@ export interface PlayOptions {
   /** Live or scheduled metadata can describe a finite window on a series or movie. */
   live?: boolean;
   liveChannel?: LiveChannelLookup;
+  liveProgramme?: (url: string, now: number) => LiveGuideProgramme | null | undefined;
   subtitles?: Promise<SubtitleTrack[]>;
   subtitleEpisode?: SubtitleEpisode;
   seriesSubtitleCurrent?: () => boolean;
@@ -518,6 +519,12 @@ async function mountAndLoad(
     autoSkipMemory: sessionAutoSkipMemory,
     speedMemory: sessionSpeed,
     live: opts.live || isLiveType(opts.item?.type),
+    liveProgramme: opts.liveProgramme && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
+      !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined && isHls(url) && /^https:\/\//i.test(url)
+      ? now => !dismissLower && episodeAdvance !== "requested" && ownsPlay() &&
+          (hls ? hls.media === vid && hls.url === url : vid.src === url && (!vid.currentSrc || vid.currentSrc === url))
+          ? opts.liveProgramme?.(url, now) : undefined
+      : undefined,
     liveChannel: opts.liveChannel && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
       !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined
       ? step => !dismissLower && episodeAdvance !== "requested" && ownsPlay() ? opts.liveChannel?.(step) : undefined

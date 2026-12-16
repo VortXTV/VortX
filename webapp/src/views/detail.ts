@@ -1947,7 +1947,15 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   // Start playback SYNCHRONOUSLY inside the click's user-activation window: any `await` between the click and
   // play() (e.g. fetching skip segments) consumes the gesture, so the browser rejects unmuted autoplay and
   // the player falls back to a muted start - the "no sound" bug. So we launch play() with no pre-play await.
+  const providers = liveProgramme ? groupsAtPlay?.filter(group => group.streams.includes(stream)) : undefined;
+  const provider = providers?.length === 1 ? providers[0].transportUrl : undefined;
   const playing = play(stream.url, title, {
+    liveProgramme: provider && owner?.liveChannel?.programme && meta && owner.id === meta.id && owner.type === meta.type &&
+      !kids && !episode && how === "viewer" && resumeAt === undefined && startSeconds === undefined
+      ? (url, now) => current() && url === stream.url && owner.meta === meta && owner.groups === groupsAtPlay &&
+          !owner.streamsLoading && owner.sourcesCurrent?.() && owner.listingCurrent?.()
+          ? owner.liveChannel?.programme?.(provider, now) : undefined
+      : undefined,
     live: liveProgramme,
     liveChannel: owner?.liveChannel && meta && owner.id === meta.id && owner.type === meta.type &&
       liveProgramme && !kids && !episode && how === "viewer" && resumeAt === undefined && startSeconds === undefined

@@ -1,5 +1,6 @@
 package com.vortx.android.iptv
 
+import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.model.Catalog
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -39,6 +40,55 @@ data class LiveGuideProgramme(
     val stationKey: String? = occurrence?.station,
 ) {
     fun isOn(nowMs: Long): Boolean = nowMs in startMs until endMs
+}
+
+/** One direct channel source and its approved schedule. Never persisted or included in diagnostics. */
+class LiveProgrammeAccess internal constructor(
+    internal val channel: String,
+    private val url: String,
+    private val headers: Map<String, String>,
+    private val schedule: List<LiveGuideProgramme>,
+    private val policy: ArchiveReplayPolicy,
+) {
+    internal fun current(id: String?, location: String, requestHeaders: Map<String, String>) =
+        id == channel && location == url && requestHeaders == headers && policy.current()
+
+    private fun showing(now: Long) = LiveGuidePolicy.restartProgramme(schedule, now)
+
+    internal inner class Window(
+        val mount: ArchiveReplayPolicy.Mount,
+        val first: Long,
+        val edge: Long,
+        val now: Long,
+        val livePosition: Long,
+        val show: LiveGuideProgramme?,
+    ) {
+        private val access = this@LiveProgrammeAccess
+
+        fun approve(): Boolean = show != null && access.approve(show, mount, first, edge, now)
+
+        /** A rolling window changes the media offset even when the programme is unchanged. */
+        fun target(offered: Window, returnLive: Boolean): Long? {
+            if (offered.mount !== mount || offered.access !== access || !policy.current() ||
+                now - offered.now !in 0L..30_000L || edge < offered.edge || first < offered.first) return null
+            if (returnLive) return livePosition
+            return show?.takeIf { it === offered.show }?.let { it.startMs - first }
+        }
+    }
+
+    internal fun window(mount: ArchiveReplayPolicy.Mount, first: Long, edge: Long, now: Long,
+                        duration: Long, livePosition: Long): Window? {
+        // The playlist timestamps and duration independently truncate microseconds to milliseconds.
+        if (first <= 0L || edge <= first || now < edge || now - edge > 30_000L ||
+            duration !in (edge - first - 1)..(edge - first) || livePosition !in 0L until duration ||
+            duration - livePosition > 30_000L) return null
+        val show = showing(now)?.takeIf { it.startMs >= first && it.startMs < edge / 1000L * 1000L }
+        return Window(mount, first, edge, now, livePosition, show)
+    }
+
+    private fun approve(show: LiveGuideProgramme, mount: ArchiveReplayPolicy.Mount, first: Long, edge: Long, now: Long): Boolean =
+        showing(now) === show && policy.Selection(show.startMs, show.endMs)
+            .approveStartOver(mount, first, edge, now, clearOriginal = true)
 }
 
 data class LiveGuideWindow(val startMs: Long, val endMs: Long) {
@@ -91,6 +141,15 @@ object LiveGuidePolicy {
                 occurrence = occurrence, stationKey = station?.stationKey,
             )
         }
+    }
+
+    /** Neither an estimated final hour nor a second provider's boundary identifies an airing. */
+    fun restartProgramme(rows: List<LiveGuideProgramme>, now: Long): LiveGuideProgramme? {
+        val show = rows.singleOrNull { it.isOn(now) } ?: return null
+        val station = show.occurrence?.station ?: return null
+        if (show.startMs <= 0L || show.startMs % 1000L != 0L || show.endMs % 1000L != 0L ||
+            rows.singleOrNull { it.startMs == show.endMs }?.stationKey != station) return null
+        return show
     }
 
     /** Look only at the visible station's loaded schedule, even when browsing another time window. */

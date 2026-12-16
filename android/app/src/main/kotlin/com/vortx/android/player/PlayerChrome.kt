@@ -289,6 +289,8 @@ internal fun PlayerChrome(
     queueCount: Int = 0,
     onShowQueue: (() -> Unit)? = null,
     liveChannels: List<LivePlayerChannel> = emptyList(),
+    liveRestartLabel: String? = null,
+    onLiveRestart: (() -> Unit)? = null,
     onLiveChannel: (LivePlayerChannel) -> Unit = {},
     jellyfinProgress: JellyfinProgressChoice? = null,
     jellyfinText: JellyfinTextChoice? = null,
@@ -1237,6 +1239,12 @@ internal fun PlayerChrome(
                         add(SheetOption(stringResource(R.string.jf_progress_check), false, showChevron = true,
                             detail = stringResource(R.string.jf_progress_read_only), dismissOnPick = false,
                             onPick = jellyfinProgressPick(controlSheet, progressOffer, progressScope, ::openMoreSubsheet)))
+                    }
+                    if (playable.isLive) {
+                        add(SheetOption(liveRestartLabel ?: "Programme restart unavailable for this source", false,
+                            enabled = onLiveRestart != null, dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE) onLiveRestart?.invoke()
+                            }))
                     }
                     liveChannels.forEach { channel ->
                         val title = if (channel.forward) R.string.live_channel_up else R.string.live_channel_down

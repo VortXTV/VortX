@@ -847,6 +847,13 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
   const detail = document.body.appendChild(document.createElement("section"));
   t.after(() => { globalThis.fetch = original; location.hash = originalHash; detail.remove(); });
   globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/meta/tv/centre") && location.hash === "#/live") {
+      const start = Math.floor(Date.now() / 1000) * 1000;
+      return Response.json({ meta:{ id:"centre", type:"tv", videos:[
+        { id:"news", title:"Headlines", released:new Date(start - 60000).toISOString() },
+        { id:"weather", title:"Weather", released:new Date(start + 60000).toISOString() },
+      ] } });
+    }
     if (String(url).includes("/meta/tv/next%2Fone")) {
       requests.push(["guide", "schedule"]);
       return Response.json({ meta:{ videos:[
@@ -879,12 +886,18 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
   const lookup = liveChannelLookup("tv","centre");
   assert.equal(lookup(-1)?.label, "First");
   assert.equal(lookup(1)?.label, "Next <one> · Now Noon bulletin · Next Forecast");
+  assert.equal(lookup.programme(C.transportUrl, Date.now())?.id, "news");
+  assert.equal(lookup.programme(A.transportUrl, Date.now()), undefined, "another installation has no grant");
+  streamReply = id => Response.json({streams:id === "charlie" ? [{name:"News", url:"https://media.invalid/news.m3u8"}] : []});
   customMeta = { type:"tv", id:"centre", name:"Current" };
   globalThis.episodePlays = [];
   await openDetail(detail,base,"tv","centre",null,lookup);
   await tick(); await tick();
   await handleDetailClick(detail.querySelector('[data-action="play-best"]'));
   const channel = episodePlays[0].liveChannel;
+  const programme = episodePlays[0].liveProgramme;
+  assert.equal(programme("https://media.invalid/news.m3u8", Date.now())?.id, "news");
+  assert.equal(programme("https://media.invalid/other.m3u8", Date.now()), undefined, "alternate URL has no authority");
   const before = requests.slice();
   assert.equal(channel(1).label,"Next <one> · Now Noon bulletin · Next Forecast");
   assert.deepEqual(requests,before,"looking at a channel makes no requests");
@@ -892,15 +905,17 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
   try {
     Date.now = () => clock() + 16 * 60_000;
     assert.equal(channel(1).label, "Next <one>", "expired schedule is omitted");
+    assert.equal(programme("https://media.invalid/news.m3u8", Date.now()), null, "stale guide is display only");
     channel(1).open();
   } finally { Date.now = clock; }
   assert.equal(location.hash,"#/detail/tv/next%2Fone");
   assert.equal(channel(-1), undefined, "the retired route cannot dispatch again");
+  assert.equal(programme("https://media.invalid/news.m3u8", Date.now()), undefined);
   assert.equal(episodePlays.length, 1, "the viewer still chooses a source");
   assert.deepEqual(requests,before);
   const last = liveChannelLookup("tv","next/one");
   assert.equal(last(1),undefined,"no wrap");
-  assert.equal(last(-1)?.label,"Current");
+  assert.equal(last(-1)?.label,"Current · Now Headlines · Next Weather");
   const pending = last(-1);
   window.dispatchEvent(new Event("vortx:profile-changed"));
   pending.open();

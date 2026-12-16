@@ -16,7 +16,7 @@ registerHooks({ resolve(name, context, next) {
 } });
 let realm = 0;
 const rateKeys = () => [...localStorage.values].filter(([key]) => key.startsWith("vortx.web.playback-rate."));
-async function fixture(t, account) {
+async function fixture(t, account, nativeHLS = false) {
   const timers = new Map();
   let id = 0;
   globalThis.HTMLElement = class extends EventTarget {};
@@ -26,7 +26,7 @@ async function fixture(t, account) {
       duration: NaN, currentTime: 0, videoWidth: 1280, videoHeight: 720, readyState: 4,
       ended: false, paused: true, muted: false, volume: 1, playbackRate: 1, textTracks: [], buffered: { length: 0 },
       play() { this.paused = false; this.dispatchEvent(new FakeEvent("play")); return Promise.resolve(); },
-      pause() { this.paused = true; }, load() {}, canPlayType() { return ""; },
+      pause() { this.paused = true; }, load() {}, canPlayType() { return nativeHLS ? "probably" : ""; },
     });
   }
   Object.assign(globalThis, {
@@ -592,6 +592,53 @@ test("H holds the configured speed only for an active picture and never saves th
   assert.equal(press(), false);
   assert.equal(live.playbackRate, 1);
   assert.deepEqual(rateKeys(), saved);
+});
+
+test("live settings seek the admitted programme, return to live, and reject changed grants", async t => {
+  const ui = await fixture(t, undefined, true);
+  const old = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userAgent: "iPhone Safari" } });
+  t.after(() => old ? Object.defineProperty(globalThis, "navigator", old) : delete globalThis.navigator);
+  const origin = Math.floor(Date.now() / 1000) * 1000 - 200000;
+  const show = { id: "news", title: "News <img>", start: origin + 60000, end: origin + 300000 };
+  let active = show;
+  const url = "https://media.invalid/news.m3u8";
+  await ui.player.play(url, "Channel", {
+    live: true, item: { id: "station", resumeId: "station", type: "tv", name: "News" },
+    liveProgramme: source => source === url ? active : undefined,
+    liveChannel: () => undefined,
+  });
+  const video = ui.video();
+  let first = 10;
+  Object.assign(video, { duration: Infinity, currentTime: 190, getStartDate: () => new Date(origin),
+    seekable: { length: 1, start: () => first, end: () => 195 } });
+  video.dispatchEvent(new FakeEvent("loadedmetadata"));
+  video.dispatchEvent(new FakeEvent("playing"));
+  const restart = () => ui.open().querySelector('[data-action="player-live-restart"]');
+  assert.ok(restart());
+  assert.equal(restart().querySelector("img"), null);
+  restart().click();
+  assert.equal(video.currentTime, 60);
+  active = null;
+  ui.open().querySelector('[data-action="player-live-edge"]').click();
+  assert.equal(video.currentTime, 192, "still able to return after the programme has ended");
+  active = show;
+  const stale = restart();
+  first = 61;
+  stale.click();
+  assert.equal(video.currentTime, 192, "the beginning has left the window");
+  first = 10;
+  ui.closeMenu();
+  const changed = restart();
+  video.src = "https://media.invalid/replaced.m3u8";
+  changed.click();
+  assert.equal(video.currentTime, 192, "the mounted URL must still match");
+  video.src = url;
+  ui.closeMenu();
+  const retired = restart();
+  active = undefined;
+  retired.click();
+  assert.equal(video.currentTime, 192, "retired viewer or source");
 });
 
 test("only current live playback admits a channel press, with menus, focus and retired nodes fenced", async t => {

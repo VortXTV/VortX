@@ -36,6 +36,40 @@ enum LiveGuideTests {
         check("on-air is start-inclusive, end-exclusive",
               programmes[0].isOn(at: base) && !programmes[0].isOn(at: base.addingTimeInterval(3600)))
 
+        let showing = programmes[0]
+        let now = base.addingTimeInterval(600)
+        let from = base.addingTimeInterval(-60)
+        let edge = now.addingTimeInterval(-9)
+        func restart(_ rows: [LiveGuideProgramme], at time: Date = now) -> LiveGuideProgramme? {
+            LiveGuidePolicy.restartProgramme(in: rows, channelID: "ch", at: time)
+        }
+        let offsetSlots = LiveGuidePolicy.programmes(from: [
+            .init(id: "east", title: "News", name: nil, released: "2027-01-15T13:30:00+05:30", overview: nil),
+            .init(id: "next", title: "Sport", name: nil, released: "2027-01-15T09:00:00Z", overview: nil),
+        ])
+        check("an offset change keeps the provider clock", restart(offsetSlots)?.start == base)
+        check("only a unique bounded event can restart", restart(programmes) == showing &&
+              restart([showing]) == nil && restart(programmes + [showing]) == nil)
+        check("the programme changes at the exact boundary", restart(programmes, at: showing.end) == programmes[1])
+        func target(_ first: Date, _ last: Date, _ time: Date = now) -> Double? {
+            LiveGuidePolicy.restartOffset(for: showing, from: first, to: last, now: time)
+        }
+        check("seek the programme, not the start of the buffer", target(from, edge) == 60 && target(base, edge) == 0)
+        check("no restart beyond the time window or with an old clock",
+              target(base.addingTimeInterval(1), edge) == nil && target(from, now.addingTimeInterval(1)) == nil &&
+              target(from, now.addingTimeInterval(-31)) == nil && target(from, base) == nil &&
+              target(from, showing.end, showing.end) == nil && target(from, now.addingTimeInterval(-30)) == 60)
+        func dvr(start: Double = 50, position: Double = 700, end: Double = 701, delay: Double = 9)
+        -> LiveGuidePolicy.SeekWindow? {
+            LiveGuidePolicy.SeekWindow(start: start, position: position, end: end, date: now.addingTimeInterval(-10),
+                                       recommendedDelay: delay, now: now)
+        }
+        check("map the programme clock from the current media time, including a nonzero window start",
+              dvr()?.first == from && dvr()?.edge == edge && dvr()?.live == now.addingTimeInterval(-18))
+        check("a default live latency stays inside the window", dvr(delay: .nan)?.live == now.addingTimeInterval(-12))
+        check("unusable, rolling or impossible media times do not authorise a seek",
+              dvr(position: 702) == nil && dvr(end: .infinity) == nil && dvr(start: .nan) == nil &&
+              dvr(end: 711) == nil && dvr(start: 700, end: 700) == nil)
         let preview = LiveGuidePolicy.nowAndNext(programmes, at: base.addingTimeInterval(3600))
         check("the preview follows the programme boundary even when viewing another time",
               preview.current == programmes[1] && preview.next == programmes[2])
@@ -73,6 +107,9 @@ enum LiveGuideTests {
               LiveGuidePolicy.metaURL(for: channel)?.absoluteString == "https://iptv.vortx.tv/c/slug/meta/tv/vortx-iptv:ab%2Fc%20d.json")
         check("a non-manifest add-on address has no guide",
               LiveGuidePolicy.metaURL(for: LiveGuideChannel(id: "x", type: "tv", name: "x", logo: nil, addonBase: "https://a.example/")) == nil)
+        check("a single station can offer restart without a fictional neighbour",
+              LiveGuidePolicy.channelSteps(in: [channel], type: "tv", id: channel.id) == nil &&
+              LiveGuidePolicy.channelSteps(in: [channel], type: "tv", id: channel.id, includingSingle: true)?.current == channel)
         let channels = LiveGuidePolicy.channels(from: [
             (base: "https://a/manifest.json", items: [(id: "1", type: "tv", name: "One", logo: nil), (id: "2", type: "tv", name: "Two", logo: nil)]),
             (base: "https://b/manifest.json", items: [(id: "1", type: "tv", name: "One again", logo: nil), (id: "1", type: "channel", name: "Other type", logo: nil)]),

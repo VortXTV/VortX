@@ -6,6 +6,7 @@ import com.vortx.android.mediaserver.serverSegmentReader
 import com.vortx.android.mediaserver.ServerSegmentReader
 
 import android.app.Activity
+import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.iptv.LivePlayerChannel
 import com.vortx.android.iptv.isGuideChannel
 import android.content.ActivityNotFoundException
@@ -3212,6 +3213,47 @@ fun PlayerScreen(
         builtEngine === engine && engineHolder.get() === engine &&
         !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
 
+    val restartScope = rememberCoroutineScope()
+    var delayedMount by remember(playbackSessionKey, engine) {
+        mutableStateOf<ArchiveReplayPolicy.Mount?>(null)
+    }
+    var restartPending by remember(playbackSessionKey, engine) { mutableStateOf(false) }
+    fun permitsLiveSeek() = controlSheet.value == ControlSheet.MORE && currentPlayable.isLive &&
+        !pip.isInPip && !controlsLocked && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && evidenceActive() &&
+        sourceSwitchState.playable === currentPlayable && !castManager.state.value.isConnected
+    val liveEngine = engine as? ExoPlayerEngine
+    val liveWindow = if (permitsLiveSeek()) liveEngine?.liveWindow(currentPlayable) else null
+    val returnLive = liveWindow != null && delayedMount === liveWindow.mount
+    val liveShow = liveWindow?.show
+    val restartLive: (() -> Unit)? = if (liveEngine == null || liveWindow == null ||
+        (!returnLive && liveShow == null) || restartPending) null else ({
+        if (!restartPending && permitsLiveSeek()) {
+            restartPending = true
+            restartScope.launch {
+                try {
+                    val approved = returnLive || withContext(Dispatchers.IO) { liveWindow.approve() }
+                    if (permitsLiveSeek()) {
+                        val applied = approved && withCurrentSubtitleOwner {
+                            val fresh = liveEngine.liveWindow(currentPlayable)
+                            val target = fresh?.target(liveWindow, returnLive)
+                            if (target == null || !permitsLiveSeek() || (delayedMount === liveWindow.mount) != returnLive) false
+                            else {
+                                seekLocalTo(target)
+                                delayedMount = if (returnLive) null else liveWindow.mount
+                                controlSheet.value = ControlSheet.NONE
+                                true
+                            }
+                        }
+                        if (!applied && permitsLiveSeek()) android.widget.Toast.makeText(context,
+                            "This source cannot restart the programme now.", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                } finally {
+                    restartPending = false
+                }
+            }
+        }
+    })
     val playingRow = sourceSwitchState.currentSource
     if (trackViewer != null && playingRow != null && currentPlayable.torrentObservation != null &&
         !awaitingQuality && evidenceActive()) {
@@ -3751,6 +3793,13 @@ fun PlayerScreen(
             inheritedAudio = admission.intent ?: admission.preferred,
             queueCount = queueCount,
             onShowQueue = onShowQueue,
+            liveRestartLabel = when {
+                restartPending -> "Checking programme access…"
+                returnLive -> "Return to live"
+                liveShow != null -> "Restart programme · " + liveShow.title
+                else -> null
+            },
+            onLiveRestart = restartLive,
             liveChannels = if (liveChannels.isEmpty() || !evidenceActive() || pip.isInPip || controlsLocked)
                 emptyList() else liveChannels.filter { currentPlayable.isGuideChannel(it.from) },
             onLiveChannel = { channel ->

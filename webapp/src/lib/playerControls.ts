@@ -1,7 +1,7 @@
 import type Hls from "hls.js";
 import { animationScale } from "./animationScale";
 import { mountReceiver, type ReceiverSource } from "./playerReceiver";
-import type { LiveChannelLookup } from "./liveGuide";
+import { liveDVR, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import { icon } from "./icons";
 import { sourceBadgeSummary } from "./sourceBadges";
 import type { SourceRowFacts } from "./streamRanking";
@@ -116,6 +116,7 @@ export interface PlayerControlsCtx {
   speedMemory?: SpeedMemory;
   live?: boolean;
   liveChannel?: LiveChannelLookup;
+  liveProgramme?: (now: number) => LiveGuideProgramme | null | undefined;
   animationSource?: () => Hls | null;
   sourcePresentation?: () => SourceRowFacts | null;
   momentSource?: MomentSource;
@@ -853,6 +854,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   window.addEventListener?.("vortx:addons-changed", checkSource);
   window.addEventListener?.("vortx:profile-changed", checkSource);
+  let restarted = false;
+  let offered: LiveGuideProgramme | null | undefined;
+  const livePosition = (now: number, programme: LiveGuideProgramme | null | undefined) =>
+    programme !== undefined && !disposed && ctx.live && !sourceRetired && stage.isConnected && !document.hidden &&
+      (ctx.canSeek?.() ?? true) && video.isConnected !== false ? liveDVR(video, hls, programme, now) : undefined;
   const buildSettingsMenu = () => {
     const focused = focusedItem(settingsMenu);
     const sections: string[] = [];
@@ -860,6 +866,19 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (source) {
       sections.push(`<div class="pl-source-details"><div class="pl-menu-h">Reported source</div>
         <div class="sb-sample">${sourceBadgeSummary(getSettings(), source)}</div></div>`);
+    }
+    if (ctx.live && (ctx.liveProgramme || ctx.liveChannel)) {
+      const now = Date.now();
+      offered = ctx.liveProgramme?.(now);
+      const position = livePosition(now, offered);
+      if (restarted && position) {
+        sections.push('<button class="pl-menu-item" role="menuitem" data-action="player-live-edge">Return to live</button>');
+      } else if (position?.restart !== undefined && offered) {
+        sections.push('<button class="pl-menu-item" role="menuitem" data-action="player-live-restart">Restart programme · ' +
+          escapeHtml(offered.title) + '</button>');
+      } else {
+        sections.push('<div class="pl-menu-h">Programme restart unavailable for this source</div>');
+      }
     }
     shownMoments = moments?.() ?? null;
     if (shownMoments) {
@@ -1166,7 +1185,28 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const value = btn.dataset.value ?? "";
     // A keyboard or remote activation is a click with no pointer detail.
     if (action && timing.click(action, value, (e as MouseEvent).detail > 0)) return;
-    if (action === "player-moment-add" || action === "player-moment-seek" || action === "player-moment-remove") {
+    if (action === "player-live-edge" || action === "player-live-restart") {
+      if (disposed || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
+      const now = Date.now();
+      const programme = ctx.liveProgramme?.(now);
+      const position = livePosition(now, programme);
+      const back = action === "player-live-edge";
+      const target = back && restarted ? position?.live :
+        !back && programme && programme === offered ? position?.restart : undefined;
+      if (target === undefined) {
+        buildSettingsMenu();
+        flash("This live window has changed.");
+        return;
+      }
+      try {
+        video.currentTime = target;
+        restarted = !back;
+        closeMenus();
+        $("pl-settings-btn")?.focus();
+      } catch {
+        flash("This source cannot seek there.");
+      }
+    } else if (action === "player-moment-add" || action === "player-moment-seek" || action === "player-moment-remove") {
       if (disposed || !shownMoments || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
       const kind = action === "player-moment-add" ? "add" : action === "player-moment-remove" ? "remove" : "seek";
       const success = shownMoments.act(kind, Number(value));

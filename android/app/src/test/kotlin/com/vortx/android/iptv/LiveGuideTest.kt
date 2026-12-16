@@ -1,5 +1,6 @@
 package com.vortx.android.iptv
 
+import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
@@ -19,6 +20,117 @@ class LiveGuideTest {
     private val base = 1_800_000_000_000L   // 2027-01-15T08:00:00Z
     private fun iso(minutes: Long) = java.time.Instant.ofEpochMilli(base + minutes * 60_000).toString()
     private fun video(id: String, title: String, released: String) = JSONObject().put("id", id).put("title", title).put("released", released)
+
+    @Test fun mountedWindowCannotMoveASelectionAcrossLoadsOwnersOrProgrammes() {
+        val station = LiveGuideChannel("station", "tv", "News", null, "https://a.example/manifest.json")
+        val rows = LiveGuidePolicy.programmes(JSONArray(listOf(video("one", "News", iso(0)),
+            video("two", "Sport", iso(60)), video("three", "Later", iso(90)))), station)
+        var owner = true
+        var approvals = 0
+        val policy = ArchiveReplayPolicy("owner", { owner }) { query ->
+            approvals++
+            JSONObject().put("kind", "archive_replay").put("version", 1)
+                .put("recordingRef", query.getLong("mountedSeekableRef"))
+                .put("startMs", query.getLong("selectedStartMs"))
+                .put("endMs", query.getLong("archiveEndMs") / 1000 * 1000)
+        }
+        val url = "https://a.example/live.m3u8"
+        val access = LiveProgrammeAccess("station", url, emptyMap(), rows, policy)
+        val mount = ArchiveReplayPolicy.Mount()
+        val other = ArchiveReplayPolicy.Mount()
+        val now = base + 600_000L
+        fun window(load: ArchiveReplayPolicy.Mount = mount,
+                   first: Long = base - 60_000L, time: Long = now, edge: Long = time - 5_000L) =
+            access.window(load, first, edge, time, edge - first, edge - first - 6_000L)
+        assertTrue(access.current("station", url, emptyMap()))
+        assertFalse(access.current("other", url, emptyMap()))
+        assertFalse(access.current("station", url, mapOf("a" to "b")))
+        assertFalse(access.current("station", url + "changed", emptyMap()))
+        val offered = requireNotNull(window())
+        assertEquals(0, approvals)
+        assertTrue(offered.approve())
+        assertEquals(1, approvals)
+        assertEquals(59_000L, window(first = base - 59_000L)!!.target(offered, false))
+        assertNull(window(other)!!.target(offered, false))
+        assertNull(window(first = base + 1)!!.target(offered, false))
+        assertNull(window(time = now + 30_001L)!!.target(offered, false))
+        assertNull(window(edge = now - 30_001L))
+        assertNull(window(edge = now + 1))
+        val lastSecond = requireNotNull(window(time = rows[0].endMs - 1))
+        val next = requireNotNull(window(time = rows[0].endMs))
+        assertNull(next.target(lastSecond, false))
+        assertEquals(next.livePosition, next.target(lastSecond, true))
+        owner = false
+        assertFalse(access.current("station", url, emptyMap()))
+        assertNull(next.target(lastSecond, true))
+        assertFalse(offered.approve())
+        assertEquals(1, approvals)
+    }
+
+    @Test fun aCompletedRecordingKeepsItsOriginalContractAndCannotRestartLive() {
+        val end = base + 3_600_000L
+        var approvals = 0
+        val policy = ArchiveReplayPolicy("owner", { true }) { query ->
+            approvals++
+            assertFalse(query.has("action"))
+            assertFalse(query.has("mountedSeekableRef"))
+            JSONObject().put("kind", "archive_replay").put("version", 1)
+                .put("recordingRef", query.getLong("recordingRef")).put("startMs", base).put("endMs", end)
+        }
+        val choice = policy.Selection(base, end)
+        assertFalse(choice.approve(base, end, end - 1, 0, explicitReplay = true, clearOriginal = true))
+        assertTrue(choice.approve(base, end, end, 0, explicitReplay = true, clearOriginal = true))
+        assertFalse(choice.approveStartOver(ArchiveReplayPolicy.Mount(), base, end, end, clearOriginal = true))
+        assertEquals(1, approvals)
+    }
+
+    @Test fun restartNeedsProviderBoundAiringAndFreshNativeApproval() {
+        val station = LiveGuideChannel("station", "tv", "News", null, "https://a.example/manifest.json")
+        val rows = LiveGuidePolicy.programmes(JSONArray(listOf(video("one", "News", iso(0)),
+            video("two", "Sport", iso(60)), video("three", "Later", iso(90)))), station)
+        val now = base + 600_000L
+        val offsets = LiveGuidePolicy.programmes(JSONArray(listOf(video("east", "News", "2027-01-15T13:30:00+05:30"),
+            video("next", "Sport", "2027-01-15T09:00:00Z"))), station)
+        assertEquals(base, LiveGuidePolicy.restartProgramme(offsets, now)?.startMs)
+        assertEquals(rows[0], LiveGuidePolicy.restartProgramme(rows, now))
+        assertEquals(rows[1], LiveGuidePolicy.restartProgramme(rows, rows[0].endMs))
+        assertNull(LiveGuidePolicy.restartProgramme(rows.take(1), now))
+        assertNull(LiveGuidePolicy.restartProgramme(rows + rows[0], now))
+        assertNull(LiveGuidePolicy.restartProgramme(programmes, now))
+        var current = true
+        var malformed = false
+        var retire = false
+        val requests = mutableListOf<JSONObject>()
+        val policy = ArchiveReplayPolicy("owner", { current }) { query ->
+            requests += query
+            if (retire) current = false
+            JSONObject().put("kind", "archive_replay").put("version", 1)
+                .put("recordingRef", query.getLong("recordingRef"))
+                .put("startMs", base).put("endMs", if (malformed) rows[0].endMs else query.getLong("archiveEndMs") / 1000 * 1000)
+        }
+        val selection = policy.Selection(rows[0].startMs, rows[0].endMs)
+        val mount = ArchiveReplayPolicy.Mount()
+        fun approved(first: Long, last: Long, time: Long = now) =
+            selection.approveStartOver(mount, first, last, time, clearOriginal = true)
+        assertTrue(approved(base - 20_000, now - 1_599))
+        assertEquals("start_over", requests.single().getString("action"))
+        assertEquals(mount.reference, requests.single().getLong("recordingRef"))
+        assertEquals(mount.reference, requests.single().getLong("mountedSeekableRef"))
+        assertFalse(requests.single().toString().contains("a.example"))
+        assertFalse(approved(base + 1, now))
+        assertFalse(approved(base, now + 1))
+        assertFalse(approved(base, now - 30_001))
+        assertFalse(approved(base, rows[0].endMs, rows[0].endMs))
+        assertFalse(selection.approveStartOver(mount, base, now, now, clearOriginal = false))
+        assertEquals(1, requests.size)
+        malformed = true
+        assertFalse(approved(base, now))
+        malformed = false
+        retire = true
+        assertFalse(approved(base, now))
+        assertFalse(approved(base, now))
+        assertEquals(3, requests.size)
+    }
 
     private val programmes = LiveGuidePolicy.programmes(JSONArray(listOf(
         video("ev2", "Evening News", iso(90)),

@@ -10,6 +10,7 @@
 // profile uses the same key in every account, so sign-out and another account adopting the browser forget it all
 // (account.ts), and a deleted profile's memory goes with it (profiles.ts).
 
+import type Hls from "hls.js";
 import type { MetaItem, Video } from "./types";
 
 /** Add-ons label live content in several ways; exact tokens, any case (Apple `LiveTypes`). */
@@ -31,7 +32,10 @@ export interface LiveGuideChannel {
 }
 
 /** A lookup presents only a label and a guarded route action. It never prepares a stream. */
-export type LiveChannelLookup = (step: -1 | 1) => { label: string; open(): void } | undefined;
+export interface LiveChannelLookup {
+  (step: -1 | 1): { label: string; open(): void } | undefined;
+  programme?: (source: string, now: number) => LiveGuideProgramme | null | undefined;
+}
 
 export interface LiveGuideProgramme {
   id: string;
@@ -70,6 +74,64 @@ export function keyOf(channel: { type: string; id: string }): string {
 
 export function isOn(programme: LiveGuideProgramme, now: number): boolean {
   return programme.start <= now && now < programme.end;
+}
+
+/** The last programme's estimated length never authorises a restart. */
+export function restartProgramme(list: LiveGuideProgramme[], channelID: string, now: number): LiveGuideProgramme | undefined {
+  const current = list.filter(row => isOn(row, now));
+  const show = current[0];
+  if (current.length !== 1 || typeof show.id !== "string" || !show.id || show.id.trim() !== show.id ||
+      show.id === channelID || show.id.toLowerCase() === "null" || show.start <= 0 || show.start % 1000 !== 0 ||
+      show.end % 1000 !== 0 || list.filter(row => row.id === show.id).length !== 1 ||
+      list.filter(row => row.start === show.end).length !== 1) return;
+  return show;
+}
+
+export function restartOffset(show: LiveGuideProgramme, first: number, edge: number, now: number): number | undefined {
+  if (![first, edge, now].every(Number.isFinite) || !isOn(show, now) || first <= 0 || first > show.start ||
+      edge - show.start < 1000 || now < edge || now - edge > 30_000) return;
+  return (show.start - first) / 1000;
+}
+
+/** Read only the media element that already has access. A playlist time alone cannot prove a seek. */
+export function liveDVR(video: HTMLVideoElement, hls: Hls | null, show: LiveGuideProgramme | null, now: number):
+  { restart: number | undefined; live: number } | undefined {
+  const ranges = video.seekable;
+  if (video.readyState < 2 || video.seeking || video.ended || video.error || video.mediaKeys ||
+      (video.remote && video.remote.state !== "disconnected") ||
+      (video as HTMLVideoElement & { webkitCurrentPlaybackTargetIsWireless?: boolean }).webkitCurrentPlaybackTargetIsWireless ||
+      ranges?.length !== 1) return;
+  let first = ranges.start(0);
+  let edge = ranges.end(0);
+  let origin: number;
+  if (hls) {
+    const details = hls.latestLevelDetails;
+    if (!details?.live || !details.fragments.length) return;
+    const head = details.fragments[0];
+    if (head.programDateTime == null) return;
+    origin = head.programDateTime - head.start * 1000;
+    let cursor = head.start;
+    for (const fragment of details.fragments) {
+      if (fragment.cc !== head.cc || fragment.gap || fragment.encrypted || fragment.programDateTime == null ||
+          !Number.isFinite(fragment.programDateTime) || !(fragment.duration > 0) ||
+          Math.abs(fragment.start - cursor) > 0.1 ||
+          Math.abs(fragment.programDateTime - origin - fragment.start * 1000) > 100) return;
+      cursor = fragment.start + fragment.duration;
+    }
+    first = Math.max(first, head.start);
+    edge = Math.min(edge, cursor);
+  } else {
+    const start = (video as HTMLVideoElement & { getStartDate?(): Date }).getStartDate?.();
+    if (video.duration !== Infinity || !start) return;
+    origin = start.getTime();
+  }
+  const last = origin + edge * 1000;
+  const live = hls?.liveSyncPosition ?? edge - 3;
+  if (![origin, first, edge, now, live, video.currentTime].every(Number.isFinite) ||
+      first < 0 || live < first || live >= edge || now < last || now - last > 30_000 ||
+      video.currentTime < first || video.currentTime > edge) return;
+  const offset = show ? restartOffset(show, origin + first * 1000, last, now) : undefined;
+  return { restart: offset === undefined ? undefined : first + offset, live };
 }
 
 /** Unique channels from each live catalog's items, in catalog order. */
