@@ -81,9 +81,12 @@ object SeriesSubtitleContinuity {
 
     /** Only a previously listed add-on may fill this gap. Never use this to request community captions. */
     internal fun installedDialogueLanguages(
-        external: External, subtitles: List<PlayerTrack>, preferences: TrackPreferences,
+        external: External, audio: List<PlayerTrack>, subtitles: List<PlayerTrack>, preferences: TrackPreferences,
+        matchAudioSub: Boolean = false,
     ): List<String>? {
-        if (external != External.Policy || preferences.forcedPolicy != TrackPreferences.ForcedPolicy.ALWAYS) return null
+        // Evaluate the existing audio policy without treating a signs-only track as dialogue.
+        if (external != External.Policy ||
+            !TrackSelector.wantsExternalSubtitle(audio, emptyList(), preferences, matchAudioSub = matchAudioSub)) return null
         val matches = subtitles.filter { track ->
             !TrackSelector.isRejected(track, preferences.rejectTerms) &&
                 preferences.subtitleLanguages.any { TrackSelector.matches(track.lang, it) }

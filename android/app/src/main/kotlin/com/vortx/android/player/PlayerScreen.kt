@@ -2742,7 +2742,7 @@ fun PlayerScreen(
         // This exception belongs to the installed inventory only. Pool lookup and selection retain the original policy.
         fun installedDialogue() = SeriesSubtitleContinuity.installedDialogueLanguages(
             subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).external,
-            latestState.subtitleTracks, trackPreferences)
+            latestState.audioTracks, latestState.subtitleTracks, trackPreferences, matchAudioSub)
         val languages = external ?: if (useRanking) installedDialogue() else null
         if (languages == null) {
             trackSelectionPhases = trackSelectionPhases.recordAddonAttempt()

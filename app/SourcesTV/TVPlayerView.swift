@@ -10298,7 +10298,7 @@ struct TVPlayerView: View {
             policyLanguages: prefs.subtitleLanguages)
         let installedOnly = external == nil
         guard let languages = external ?? SeriesSubtitleContinuity.installedDialogueLanguages(
-            decision.external, subtitles: subtitleTracks, preferences: prefs) else {
+            decision.external, audio: audioTracks, subtitles: subtitleTracks, preferences: prefs) else {
             autoAddonSubTried = true
             return
         }

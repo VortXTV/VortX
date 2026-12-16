@@ -61,10 +61,11 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         }
         ProfileStore.shared.activeID = profileA
 
+        let englishAudio = [audio(10, "en", selected: true)]
         let signsOnly = [sub(201, "eng", "Signs", forced: true)]
         let dialoguePolicy = prefs(.always, subtitles: ["en", "fr"])
         let installedLanguages = SeriesSubtitleContinuity.installedDialogueLanguages(
-            .policy, subtitles: signsOnly, preferences: dialoguePolicy)
+            .policy, audio: englishAudio, subtitles: signsOnly, preferences: dialoguePolicy)
         let existing = installedLanguages.flatMap { languages in
             AutomaticCaptionChoice(languages: languages,
                 labels: [("eng", "English_FORCED"), ("en", "Commentary"), ("fr", "Dialogue")],
@@ -72,26 +73,35 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         }
         check("forced signs admit existing dialogue without making the language eligible for a pool lookup",
               existing?.eligibleFallback(2) == 2 && existing?.eligibleFallback(0) == nil &&
-              !TrackSelector.wantsExternalSubtitle(audio: [audio(10, "en")], subtitles: signsOnly, preferences: dialoguePolicy))
+              !TrackSelector.wantsExternalSubtitle(audio: englishAudio, subtitles: signsOnly, preferences: dialoguePolicy))
         check("a forced title is a whole token",
-              SeriesSubtitleContinuity.installedDialogueLanguages(.policy,
+              SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
                   subtitles: [sub(202, "en", "English_FORCED")], preferences: dialoguePolicy) != nil &&
-              SeriesSubtitleContinuity.installedDialogueLanguages(.policy,
+              SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
                   subtitles: [sub(203, "en", "Unforced")], preferences: dialoguePolicy) == nil)
         for tracks in [[], [sub(204, "de", forced: true)], signsOnly + [sub(205, "fr")]] {
             check("only matching signs without an embedded dialogue alternative permit the exception",
-                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, subtitles: tracks,
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio, subtitles: tracks,
                       preferences: dialoguePolicy) == nil)
         }
         for fallback in [SubtitleLoadDecision.ExternalFallback.none, .language("en")] {
             check("never replace a series or provider decision",
-                  SeriesSubtitleContinuity.installedDialogueLanguages(fallback, subtitles: signsOnly,
+                  SeriesSubtitleContinuity.installedDialogueLanguages(fallback, audio: englishAudio, subtitles: signsOnly,
                       preferences: dialoguePolicy) == nil)
         }
         for policy in [TrackPreferences.ForcedPolicy.off, .forced] {
-            check("no installed exception in Off or forced-only mode",
-                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, subtitles: signsOnly,
+            check("Off and forced-only stay in force with preferred audio",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio, subtitles: signsOnly,
                       preferences: prefs(policy)) == nil)
+            let foreign = prefs(policy, subtitles: ["tr"], audio: ["tr"])
+            let signs = [sub(206, "tur", "Signs", forced: true)]
+            check("fallback audio leaves Turkish dialogue eligible only for the installed list",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
+                      subtitles: signs, preferences: foreign) == ["tr"] &&
+                  !TrackSelector.wantsExternalSubtitle(audio: englishAudio, subtitles: signs, preferences: foreign))
+            check("a remembered Off stays off even with foreign audio",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.none, audio: englishAudio,
+                      subtitles: signs, preferences: foreign) == nil)
         }
 
         let offers = [sub(1, "zh-Hans", "First"), sub(2, "zh-Hant", "Part.Forced"),
