@@ -10950,6 +10950,7 @@ struct TVPlayerView: View {
               let load = player.activeLoadToken else { return }
         bindSubtitleTiming()
         let subtitleKey = SubtitleTimingCoordinator.addonKey(url: sub.url)
+        let restoringForced = automatic && AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced)
         let target = playbackMutationTarget
         guard target.stillOwnsCurrentContext(core: core) else {
             if !automatic {
@@ -10990,7 +10991,8 @@ struct TVPlayerView: View {
             selectsRequestedFile: true)
         subtitlePresentationEpoch = presentation.id
         subtitleAlignmentPresentation = presentation
-        subtitlePoolRequests.invalidate()
+        if restoringForced { subtitlePoolRequests.invalidateSelection() }
+        else { subtitlePoolRequests.invalidate() }
         if !automatic { suppressRapidBufferingRecovery(reason: "user external subtitle") }
         subtitleLoadingURL = sub.url
         refreshAddonSubtitleRows()
@@ -11036,8 +11038,10 @@ struct TVPlayerView: View {
                         done(result.succeeded)
                         if case .selectedWithoutAlignment = result {
                             self.addedSubURLs.insert(sub.url)
-                            self.subtitlePoolRequests.invalidate()
-                            self.fetchPooledSubtitles()
+                            if !restoringForced {
+                                self.subtitlePoolRequests.invalidate()
+                                self.fetchPooledSubtitles()
+                            }
                         }
                         // Successful UI completion does not revoke the source permit held by the engine.
                         if firstRun, !automatic, let message = result.failureMessage {
@@ -11057,7 +11061,8 @@ struct TVPlayerView: View {
                 let prepare = self.subtitleTimingPreparedMount(player: player, title: sub.displayTitle, lang: sub.lang,
                                                                permits: permits)
                 let candidates: SubtitleCandidateProvider = {
-                    SubtitleTimingGates.candidates(failedKey: subtitleKey, language: sub.lang, addon: self.addonSubs,
+                    guard !restoringForced else { return [] }
+                    return SubtitleTimingGates.candidates(failedKey: subtitleKey, language: sub.lang, addon: self.addonSubs,
                         pooled: self.pooledSubs, communityContentKey: self.communityContentKey, player: player, load: load)
                 }
                 self.subtitleTiming.didMount(subtitleKey: subtitleKey, kind: .addon,

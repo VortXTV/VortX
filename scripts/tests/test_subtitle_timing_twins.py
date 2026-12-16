@@ -463,6 +463,16 @@ class QuietCandidateCheckTest(unittest.TestCase):
     def lacks(self, needle, text, message=None):
         self.assertFalse(needle in text, message or f"present: {needle}")
 
+    def test_restoring_forced_files_keeps_the_existing_listing_and_does_not_check_other_files(self):
+        for path in (IOS, TV):
+            pick = declaration(read(path), "private func selectAddonSubtitle(")
+            self.has("let restoringForced = automatic && AutomaticCaptionChoice.isForced(", pick)
+            self.has("if restoringForced { subtitlePoolRequests.invalidateSelection() }", pick)
+            self.has("guard !restoringForced else { return [] }", pick)
+            refresh = declaration(pick, "if !restoringForced {")
+            self.has("self.fetchPooledSubtitles()", refresh)
+            self.lacks("fetchPooledSubtitles()", without(pick, refresh))
+
     def test_both_players_wire_the_check_the_same_way(self):
         for name, text in (("PlayerScreen.swift", read(IOS)), ("TVPlayerView.swift", read(TV))):
             self.has(COORDINATOR_MADE, text, f"{name}: the coordinator holds the check with the diagnostic sink")

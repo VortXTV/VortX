@@ -1171,6 +1171,20 @@ struct SubtitlePoolConsentContractTests {
         expect(!staleExternalReleased && sameURLDownloads.ownsExternal(replacementExternalID),
                "same-URL stale player-add A cannot clear active player-add B")
 
+        var listing = SubtitlePoolClient.RequestOwnership()
+        let fetch = listing.beginFetch(dedupeKey: contentKey)!
+        let selected = listing.beginDownload()
+        listing.invalidateSelection()
+        expect(!listing.ownsDownload(selected) && listing.ownsFetch(fetch),
+               "retiring a subtitle download preserves the active index")
+        listing.finishFetch(fetch, published: true)
+        let second = listing.beginDownload()
+        let external = listing.beginExternal(after: second)!
+        listing.invalidateSelection()
+        let duplicate = listing.beginFetch(dedupeKey: contentKey)
+        expect(!listing.ownsExternal(external) && duplicate == nil,
+               "retiring an external selection preserves a published index")
+
         var resetOwnership = SubtitlePoolClient.RequestOwnership()
         let resetFetchID = resetOwnership.beginFetch(dedupeKey: "\(contentKey)#rip")!
         let resetDownloadID = resetOwnership.beginDownload()

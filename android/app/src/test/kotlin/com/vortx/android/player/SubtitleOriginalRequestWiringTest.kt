@@ -6,6 +6,15 @@ import org.junit.Test
 
 /** Real maintained host-source joins, not Android/Compose/Media3/JNI execution. */
 class SubtitleOriginalRequestWiringTest {
+    @Test fun automaticForcedRestoreDoesNotQueryAdditionalTimingCandidates() {
+        val screen = source("main", "PlayerScreen.kt")
+        assertTrue(screen.contains("mountAddonSubtitle(sub, original, restoredForced = installation != null)"))
+        assertTrue(screen.contains("subtitleTimingFiles[key] = SubtitleTimingFile(sub, permitsUse, ownFile, restoredForced)"))
+        val candidates = screen.substringAfter("override fun candidateSources(failedKey:")
+            .substringBefore("return SubtitleCandidateFallback.Sources(")
+        assertTrue(candidates.contains("subtitleTimingFiles[failedKey]?.restoredForced == true) return null"))
+    }
+
     @Test fun poolOriginalRequestIsCreatedBeforeIoAndCannotBeRecapturedAtCompletion() {
         val screen = source("main", "PlayerScreen.kt")
         val pool = screen.substringAfter("fun selectPooledSubtitle(")

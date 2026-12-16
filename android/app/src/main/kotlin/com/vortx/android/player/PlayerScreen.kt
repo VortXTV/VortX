@@ -2223,7 +2223,8 @@ fun PlayerScreen(
     // restores the viewer's timing, mounts the raw file, and the attempt's verdict arrives on the player's
     // event flow for this request. Nothing here reads the selection's result for timing.
     fun mountAddonSubtitle(sub: AddonSubtitle, original: PlayerSubtitleSelection,
-        permitsUse: () -> Boolean = { true }, viewerFile: ViewerSubtitleFile.Result.Loaded? = null): Job? {
+        permitsUse: () -> Boolean = { true }, viewerFile: ViewerSubtitleFile.Result.Loaded? = null,
+        restoredForced: Boolean = false): Job? {
         if (!permitsUse() || !withCurrentSubtitleOwner { engine.isSubtitleSelectionCurrent(original) }) return null
         cancelAddonSubtitlePreparation()
         // Three admitted kinds: an installed add-on's file, a community file's local copy, and the viewer's own
@@ -2247,7 +2248,7 @@ fun PlayerScreen(
         val localDownload = ownFile != null && engine is DownloadCaptionRenderer &&
             currentPlayable.downloadedPlaybackAdmission != null
         val privateOverlay = localDownload && engine !is ExoPlayerEngine
-        if (!privateOverlay) subtitleTimingFiles[key] = SubtitleTimingFile(sub, permitsUse, ownFile)
+        if (!privateOverlay) subtitleTimingFiles[key] = SubtitleTimingFile(sub, permitsUse, ownFile, restoredForced)
         val preparationCancelled = AtomicBoolean(false)
         val preparation = subtitlePoolScope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -2545,7 +2546,7 @@ fun PlayerScreen(
             // under the same sign-in and consent gate.
             override fun candidateSources(failedKey: String): SubtitleCandidateFallback.Sources? {
                 val owner = originalPlaybackOwner ?: return null
-                if (!admits()) return null
+                if (!admits() || subtitleTimingFiles[failedKey]?.restoredForced == true) return null
                 val readEpoch = pooledPublicationEpoch?.takeIf { epoch -> admitCurrentPoolEngine(epoch) { true } }
                 return SubtitleCandidateFallback.Sources(
                     addon = addonSubtitles,
@@ -2795,7 +2796,7 @@ fun PlayerScreen(
         // Reserve before mounting: the engine publishes a new inventory for the sidecar, which recomposes
         // this effect. The reservation prevents a second automatic overlay for the same loaded engine.
         trackSelectionPhases = trackSelectionPhases.recordAddonSelection()
-        mountAddonSubtitle(sub, original)
+        mountAddonSubtitle(sub, original, restoredForced = installation != null)
     }
 
     // Tier 2 follows settled native/add-on decisions. Reserve once, but do not key the
@@ -4903,6 +4904,8 @@ internal class SubtitleTimingFile(
     val sub: AddonSubtitle,
     val permitsUse: () -> Boolean,
     val own: ViewerSubtitleFile.Result.Loaded? = null,
+    /** A forced restore is limited to this installed file, including after a failed timing check. */
+    val restoredForced: Boolean = false,
 )
 
 /** An own file in the player's external subtitle slot: its key and unfetchable identity, no language, no name. */
