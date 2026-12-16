@@ -978,3 +978,15 @@ test("a persistently failing source cannot strand a healthy Search cursor", asyn
     assert.match(actions.textContent, /Retry/);
   } finally { globalThis.fetch = fetch; }
 });
+
+test("Search will not issue a partial request to a catalogue that also requires genre", async () => {
+  const { searchableRefs } = await import("./addon.ts");
+  const primary = make("required");
+  const fallback = make("eligible");
+  const catalogue = primary.manifest.catalogs[0];
+  catalogue.extraRequired = ["search", "genre"];
+  assert.deepEqual(searchableRefs([primary, fallback], ["movie"]).map(ref => ref.addon), [fallback]);
+  delete catalogue.extraRequired;
+  catalogue.extra = [{ name: "genre", isRequired: true }];
+  assert.deepEqual(searchableRefs([primary, fallback], ["movie"]).map(ref => ref.addon), [fallback]);
+});

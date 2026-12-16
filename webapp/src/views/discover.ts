@@ -150,8 +150,9 @@ export async function selectDiscoverCatalog(key: string): Promise<void> {
 }
 
 /** Append the selected catalog's next page (the Load more click handler). */
-export async function loadMoreDiscover(): Promise<void> {
+export async function loadMoreDiscover(action?: HTMLElement): Promise<void> {
   const state = cat;
+  if (action && !document.getElementById("discover-more-wrap")?.contains(action)) return;
   if (!state) return;
   const fresh = await state.pages.read(state.current);
   if (state !== cat || state.token !== reqToken || state.grid !== document.getElementById("discover-grid")) return;

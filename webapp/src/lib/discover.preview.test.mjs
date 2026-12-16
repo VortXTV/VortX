@@ -103,6 +103,14 @@ afterEach(() => {
   document.activeElement = document.body;
 });
 
+test("a retired Discover button cannot advance the new selection", async () => {
+  await setup();
+  const retired = document.getElementById("discover-more-wrap").querySelector("button");
+  await setup();
+  await loadMoreDiscover(retired);
+  assert.equal(requests.length, 1);
+});
+
 test("Discover retries an identical offset, keeps typed overlaps, and retires a reordered repeat", async () => {
   const b = { ...film, id: "b" }, series = { ...film, type: "series" };
   await setup([film, null, b, film]);

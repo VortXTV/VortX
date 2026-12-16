@@ -297,7 +297,7 @@ function wireGlobalClicks(): void {
     if (hit?.action === "discover-more") {
       // The Discover "Load more" control: append the selected catalog's next page.
       ev.preventDefault();
-      void loadMoreDiscover();
+      void loadMoreDiscover(hit.node);
       return;
     }
     if (hit?.action === "discover-catalog") {

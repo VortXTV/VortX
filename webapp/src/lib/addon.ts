@@ -356,7 +356,9 @@ function searchableCatalog(addons: Addon[], type: string): CatalogRef | undefine
       if (def.type !== type) continue;
       const supportsSearch =
         (def.extra ?? []).some((e) => e.name === "search") || (def.extraSupported ?? []).includes("search");
-      if (supportsSearch) return { addon, def };
+      if (!supportsSearch || def.extra?.some(extra => extra.isRequired && extra.name !== "search") ||
+          def.extraRequired?.some(name => name !== "search")) continue;
+      return { addon, def };
     }
   }
   return undefined;
