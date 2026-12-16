@@ -12,7 +12,8 @@ facade=app/SourcesShared/VortxNativeCoreFacade.swift
   echo 'import Foundation'
   echo 'import CryptoKit'
   sed -n '/^@MainActor private struct AddonCardOrder {/,/^}$/p' "$view"
-  sed -n '/^@MainActor private enum IPTVPlaylistRemoval {/,/^}$/p' app/SourcesShared/IPTVSettingsView.swift
+  sed -n '/^@MainActor private enum IPTVPlaylistAdmission {/,/^}$/p' app/SourcesShared/IPTVSettingsView.swift
+  sed -n '/^enum AddonInstallOutcome:/,/^}$/p' app/SourcesShared/AddonPairingReducer.swift
   sed -n '/^enum IPTVKind:/,/^}$/p; /^struct IPTVPlaylist:/,/^}$/p' app/SourcesShared/IPTVPlaylistStore.swift
   sed -n '/^indirect enum VortxJSON:/,/^}$/p' app/SourcesShared/VortxResourceBridge.swift
   echo 'enum VortxNativeProfiles {'

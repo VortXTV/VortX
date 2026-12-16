@@ -211,15 +211,8 @@ struct IPTVSettingsView: View {
             case .failure(let err):
                 errorMessage = err.errorDescription
             case .success(let reg):
-                guard IPTVPlaylistRemoval.matches(slug: reg.slug, url: reg.manifestURL),
-                      !store.playlists.contains(where: { $0.id == reg.slug }) else {
-                    errorMessage = "This playlist could not be matched to a new registration."
-                    return
-                }
-                // Install the returned manifest as a normal add-on. installAddon runs the SSRF AddonURLGuard,
-                // which passes since iptv.vortx.tv is a public origin. A failure here surfaces to the user and
-                // the playlist is not recorded (so a failed install is not left dangling in the list).
-                if let installError = await core.installAddon(urlString: reg.manifestURL) {
+                if let installError = await IPTVPlaylistAdmission.install(slug: reg.slug, url: reg.manifestURL,
+                                                                          core: core, store: store) {
                     errorMessage = installError
                     return
                 }
@@ -244,7 +237,7 @@ struct IPTVSettingsView: View {
         removingSlug = playlist.id
         Task { @MainActor in
             defer { removingSlug = nil }
-            if !(await IPTVPlaylistRemoval.remove(playlist, target: target, core: core, store: store)) {
+            if !(await IPTVPlaylistAdmission.remove(playlist, target: target, core: core, store: store)) {
                 errorMessage = "Couldn’t confirm the removal. Open Main to review the saved playlists."
             }
         }
@@ -262,7 +255,18 @@ struct IPTVSettingsView: View {
 
 /// The playlist store is shared across profiles. A local row cannot authorise a worker
 /// revocation by itself. Require the installed descriptor and Main's committed removal.
-@MainActor private enum IPTVPlaylistRemoval {
+@MainActor private enum IPTVPlaylistAdmission {
+    static func install(slug: String, url: String, core: CoreBridge, store: IPTVPlaylistStore) async -> String? {
+        guard matches(slug: slug, url: url), !store.playlists.contains(where: { $0.id == slug }) else {
+            return "This playlist could not be matched to a new registration."
+        }
+        switch await core.installAddonConfirmed(urlString: url, requireExactIdentity: true) {
+        case .installed: return nil
+        case .alreadyInstalled: return "This add-on is already installed. Its existing settings were kept."
+        case .failed(_, let message): return message
+        }
+    }
+
     static func matches(slug: String, url: String) -> Bool {
         guard !slug.isEmpty, slug != ".", slug != "..",
               slug.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.~".contains($0)) }) else { return false }

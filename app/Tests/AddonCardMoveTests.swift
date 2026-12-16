@@ -144,6 +144,13 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     func uninstallAddon(_ addon: CoreDescriptor, presented: NativeAddonEditTarget) {
         _ = dispatchNativeRemoval(addon, target: presented)
     }
+    var confirmation: AddonInstallOutcome = .installed
+    var installedURLs: [String] = []
+    func installAddonConfirmed(urlString: String, requireExactIdentity: Bool) async -> AddonInstallOutcome {
+        precondition(requireExactIdentity)
+        installedURLs.append(urlString)
+        return confirmation
+    }
     func capturePublicationToken() -> UUID { generation }
     func addonMutationStillAllowed(_ token: UUID) -> Bool { available && generation == token }
     var rawAddonsByUrl: [String: [String: Any]] {
@@ -417,12 +424,27 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let store = IPTVPlaylistStore()
         let playlist = IPTVPlaylist(id: "feed_1", name: "Channels", kind: .m3u,
                                     transportUrl: "https://iptv.vortx.tv/c/feed_1/manifest.json", createdAt: Date())
+        func register() async -> String? {
+            await IPTVPlaylistAdmission.install(slug: playlist.id, url: playlist.transportUrl, core: core, store: store)
+        }
+        core.confirmation = .alreadyInstalled
+        let duplicateRegistration = await register()
+        precondition(duplicateRegistration != nil)
+        core.confirmation = .failed(retryable: false, message: "Redirected")
+        let redirected = await register()
+        precondition(redirected == "Redirected")
+        core.confirmation = .installed
+        let freshRegistration = await register()
+        precondition(freshRegistration == nil)
+        store.playlists = [playlist]
+        let duplicatePlaylist = await register()
+        precondition(duplicatePlaylist != nil && core.installedURLs == Array(repeating: playlist.transportUrl, count: 3))
         let disabled = CoreDescriptor(transportUrl: playlist.transportUrl, disabled: true)
         func removePlaylist(_ item: IPTVPlaylist = playlist) async -> Bool {
             core.addonsForManagement = [disabled]
             facade.acknowledge(main, account: "local_only", addons: "own", rows: [disabled])
             store.playlists = [item]
-            return await IPTVPlaylistRemoval.remove(item, target: core.captureNativeAddonEditTarget()!, core: core, store: store)
+            return await IPTVPlaylistAdmission.remove(item, target: core.captureNativeAddonEditTarget()!, core: core, store: store)
         }
         let wrong = IPTVPlaylist(id: "feed_2", name: "Channels", kind: .m3u, transportUrl: playlist.transportUrl, createdAt: Date())
         facade.onRemoval = didRemove
@@ -442,9 +464,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let removedPlaylist = await removePlaylist()
         precondition(removedPlaylist && IPTVConverterClient.revoked == ["feed_1", "feed_1"] && store.playlists.isEmpty)
         let view = try String(contentsOfFile: "app/SourcesShared/IPTVSettingsView.swift", encoding: .utf8)
-        precondition(view.contains("IPTVPlaylistRemoval.remove(playlist, target: target"))
+        precondition(!view.contains("core.installAddon(urlString: reg.manifestURL)"),
+                     "An already installed slug is not a new playlist installation")
+        precondition(view.contains("IPTVPlaylistAdmission.remove(playlist, target: target"))
+        precondition(view.contains("IPTVPlaylistAdmission.install(slug: reg.slug, url: reg.manifestURL"))
         precondition(view.components(separatedBy: "IPTVConverterClient.revoke(").count == 2)
         let bridge = try String(contentsOfFile: "app/SourcesShared/CoreBridge.swift", encoding: .utf8)
+        precondition(bridge.contains("if !requireExactIdentity, let cached = takeCachedManifest(normalized)"))
+        precondition(bridge.contains("if requireExactIdentity && (normalized != urlString || finalURL.absoluteString != urlString)"))
         precondition(bridge.contains("if editing { action[\"expectedRegistry\"] = target.generation.uuidString }"))
         let source = try String(contentsOfFile: "app/SourcesShared/AddonsView.swift", encoding: .utf8)
         for token in ["ForEach(cards.rows)", ".contextMenu", ".accessibilityActions", "Label(\"Move Up\"",

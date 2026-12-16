@@ -2190,7 +2190,8 @@ final class CoreBridge: ObservableObject {
     /// descriptor is protected/configuration-required or its distinct target already exists.
     @MainActor
     func installAddonConfirmed(urlString: String, replacingExisting: Bool = false,
-                               replacingDescriptor: CoreDescriptor? = nil) async -> AddonInstallOutcome {
+                               replacingDescriptor: CoreDescriptor? = nil,
+                               requireExactIdentity: Bool = false) async -> AddonInstallOutcome {
         let mutationToken = capturePublicationToken()
         let mutationCredential = CredentialScopeRegistry.shared.capture()
         guard addonMutationStillAllowed(mutationToken) else {
@@ -2223,7 +2224,7 @@ final class CoreBridge: ObservableObject {
         if replacingExisting || replacingDescriptor != nil {
             manifestPreviewCache.removeValue(forKey: normalized)
         }
-        if let cached = takeCachedManifest(normalized) {
+        if !requireExactIdentity, let cached = takeCachedManifest(normalized) {
             manifest = cached.manifest
             identity = cached.canonicalURL
         } else {
@@ -2236,6 +2237,11 @@ final class CoreBridge: ObservableObject {
             case .failure(let rejection):
                 return .failed(retryable: Self.isRetryable(rejection), message: rejection.message)
             case .success(let (data, finalURL)):
+                // Converter credentials belong to one registered playlist. A redirect must
+                // never install a different add-on while the local record keeps the old URL.
+                if requireExactIdentity && (normalized != urlString || finalURL.absoluteString != urlString) {
+                    return .failed(retryable: false, message: "The playlist returned a different add-on address.")
+                }
                 // Secondary net: a manifest URL that 3xx-redirects to a /configure page, or returns an HTML
                 // page instead of a JSON manifest, is the same dead-instance trap. Guide the user to configure
                 // rather than installing a dead copy (or falling through to a generic parse error).
