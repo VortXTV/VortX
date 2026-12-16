@@ -100,6 +100,20 @@ enum SeriesSubtitleContinuity {
         }
     }
 
+    /// Only a previously listed add-on may fill this gap. This is never a request for a community lookup.
+    static func installedDialogueLanguages(_ fallback: SubtitleLoadDecision.ExternalFallback,
+                                           subtitles: [MPVTrack], preferences: TrackPreferences) -> [String]? {
+        guard fallback == .policy, preferences.forcedPolicy == .always else { return nil }
+        let matches = subtitles.filter { track in
+            track.isSelectable && !TrackSelector.isRejected(track, preferences.rejectTerms) &&
+                preferences.subtitleLanguages.contains { TrackSelector.matches(track.lang, $0) }
+        }
+        guard !matches.isEmpty, matches.allSatisfy({ track in
+            track.forced || track.title.lowercased().split { !$0.isLetter && !$0.isNumber }.contains("forced")
+        }) else { return nil }
+        return preferences.subtitleLanguages
+    }
+
     /// A track in the remembered language of the remembered kind (forced or full). Prefers a title the reject
     /// terms allow, but the only matching track is still used: the viewer chose it last episode.
     private static func rememberedTrack(_ tracks: [MPVTrack], language: String, forced: Bool,

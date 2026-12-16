@@ -1,5 +1,6 @@
 package com.vortx.android.player
 
+import com.vortx.android.model.TrackPreferences
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -9,6 +10,31 @@ class AutomaticCaptionChoiceTest {
 
     private val offers = listOf(offer("zh-Hans", "First"), offer("zh-Hant", "Part.Forced"),
         offer("zh-Hant", "Full"), offer("zh-Hant", "Dialogue.SDH"), offer("en", "English"))
+
+    @Test fun onlyForcedSignsCanAdmitAlreadyListedDialogueWithoutEnablingThePool() {
+        val signs = listOf(PlayerTrack(1, "Signs", "eng", forced = true))
+        val policy = TrackPreferences(listOf("en"), listOf("en", "fr"), TrackPreferences.ForcedPolicy.ALWAYS,
+            listOf("commentary"))
+        val standard = SeriesSubtitleContinuity.External.Policy
+        val languages = requireNotNull(SeriesSubtitleContinuity.installedDialogueLanguages(standard, signs, policy))
+        val files = listOf(offer("eng", "English_FORCED"), offer("en", "Commentary"), offer("fr", "Dialogue"))
+        assertSame(files.last(), AutomaticCaptionChoice.choose(files, files.first(), languages, false, policy.rejectTerms) {
+            """{"kind":"subtitles","selected":{"track_index":0}}"""
+        })
+        assertFalse(TrackSelector.wantsExternalSubtitle(listOf(PlayerTrack(2, "Audio", "en")), signs, policy))
+        assertNotNull(SeriesSubtitleContinuity.installedDialogueLanguages(standard,
+            listOf(PlayerTrack(1, "English_FORCED", "en")), policy))
+        for (tracks in listOf(emptyList(), listOf(PlayerTrack(1, "Unforced", "en")),
+            listOf(PlayerTrack(1, "Signs", "de", forced = true)), signs + PlayerTrack(3, "Dialogue", "fr"))) {
+            assertNull(SeriesSubtitleContinuity.installedDialogueLanguages(standard, tracks, policy))
+        }
+        for (memory in listOf(SeriesSubtitleContinuity.External.None, SeriesSubtitleContinuity.External.Language("en"))) {
+            assertNull(SeriesSubtitleContinuity.installedDialogueLanguages(memory, signs, policy))
+        }
+        for (mode in listOf(TrackPreferences.ForcedPolicy.OFF, TrackPreferences.ForcedPolicy.FORCED)) {
+            assertNull(SeriesSubtitleContinuity.installedDialogueLanguages(standard, signs, policy.copy(forcedPolicy = mode)))
+        }
+    }
 
     @Test fun recognizedAliasesKeepTheirExactLanguageWithoutGuessingFromTheFirstTwoLetters() {
         for ((three, two) in listOf("tam" to "ta", "tel" to "te", "guj" to "gu", "jav" to "jv", "eng" to "en")) {

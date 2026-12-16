@@ -79,6 +79,22 @@ object SeriesSubtitleContinuity {
             External.Policy -> if (policyWants()) policyLanguages else null
         }
 
+    /** Only a previously listed add-on may fill this gap. Never use this to request community captions. */
+    internal fun installedDialogueLanguages(
+        external: External, subtitles: List<PlayerTrack>, preferences: TrackPreferences,
+    ): List<String>? {
+        if (external != External.Policy || preferences.forcedPolicy != TrackPreferences.ForcedPolicy.ALWAYS) return null
+        val matches = subtitles.filter { track ->
+            !TrackSelector.isRejected(track, preferences.rejectTerms) &&
+                preferences.subtitleLanguages.any { TrackSelector.matches(track.lang, it) }
+        }
+        return preferences.subtitleLanguages.takeIf {
+            matches.isNotEmpty() && matches.all { it.forced || forcedLabel.containsMatchIn(it.title) }
+        }
+    }
+
+    private val forcedLabel = Regex("(?:^|[^\\p{L}\\p{N}])forced(?:$|[^\\p{L}\\p{N}])", RegexOption.IGNORE_CASE)
+
     /** A track of the remembered kind in the remembered language; the only such track is used even if rejected. */
     private fun rememberedTrack(tracks: List<PlayerTrack>, language: String, forced: Boolean,
                                 reject: List<String>): PlayerTrack? {

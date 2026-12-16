@@ -2733,16 +2733,21 @@ fun PlayerScreen(
         if (addonSubtitles.isEmpty() || !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty())) {
             return@LaunchedEffect
         }
-        val languages = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
-        if (languages == null) {
-            trackSelectionPhases = trackSelectionPhases.recordAddonAttempt()
-            return@LaunchedEffect
-        }
         val inventory = addonSubtitles
         val useRanking = RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true) &&
             !currentPlayable.isLive && !currentPlayable.isTrailer && !isLocalSession &&
             currentPlayable.downloadedPlaybackAdmission == null && inventory.all { it.originalInstalledBase != null } &&
             trackViewer != null && trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication))
+        val external = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
+        // This exception belongs to the installed inventory only. Pool lookup and selection retain the original policy.
+        fun installedDialogue() = SeriesSubtitleContinuity.installedDialogueLanguages(
+            subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).external,
+            latestState.subtitleTracks, trackPreferences)
+        val languages = external ?: if (useRanking) installedDialogue() else null
+        if (languages == null) {
+            trackSelectionPhases = trackSelectionPhases.recordAddonAttempt()
+            return@LaunchedEffect
+        }
         val original = engine.captureSubtitleSelection() ?: return@LaunchedEffect
         val sub = if (useRanking) {
             val settings = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
@@ -2760,12 +2765,14 @@ fun PlayerScreen(
                 inventory !== addonSubtitles || before.audioTracks != latestState.audioTracks ||
                 before.subtitleTracks != latestState.subtitleTracks ||
                 !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty()) ||
-                automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks) != languages) {
+                automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks) != external ||
+                (external == null && installedDialogue() != languages)) {
                 return@LaunchedEffect
             }
             if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true)) {
                 chosen ?: return@LaunchedEffect
             } else {
+                if (external == null) return@LaunchedEffect
                 AutomaticCaptionChoice.choose(listOf(fallback), fallback, languages, trackPreferences.preferSdh,
                     trackPreferences.rejectTerms) ?: return@LaunchedEffect
             }

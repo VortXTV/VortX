@@ -13384,13 +13384,17 @@ struct PlayerScreen: View {
         let prefs = TrackPreferences.current
         // The series memory overrides the policy here too: a remembered Off never fetches, and a remembered
         // language this file lacks is fetched in exactly that language even where the policy would veto it.
-        guard let languages = SeriesSubtitleContinuity.externalLanguages(
-            subtitleLoadDecision(prefs).external,
+        let decision = subtitleLoadDecision(prefs)
+        let external = SeriesSubtitleContinuity.externalLanguages(
+            decision.external,
             policyWants: {
                 TrackSelector.wantsExternalSubtitle(audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
                                                     preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
             },
-            policyLanguages: prefs.subtitleLanguages) else {
+            policyLanguages: prefs.subtitleLanguages)
+        let installedOnly = external == nil
+        guard let languages = external ?? SeriesSubtitleContinuity.installedDialogueLanguages(
+            decision.external, subtitles: subtitleTracks, preferences: prefs) else {
             autoAddonSubTried = true
             return
         }
@@ -13402,11 +13406,12 @@ struct PlayerScreen: View {
                let owner = addonSubsOwner,
                let player = coordinator.player, let revision = player.subtitleAlignmentRevision {
                 let request = UUID(), epoch = subtitlePresentationEpoch, inventory = addonSubs
-                let decision = subtitleLoadDecision(prefs), audio = audioTracks, subtitles = subtitleTracks
+                let audio = audioTracks, subtitles = subtitleTracks
                 automaticCaptionRequest = request
-                let started = PlayerAutomaticCaptionChoice.begin(offers: inventory, fallback: sub,
-                    languages: languages, preferences: prefs, target: owner.target, core: core) { chosen in
+                let apply: @MainActor (AddonSubtitle) -> Void = { chosen in
                     guard automaticCaptionRequest == request, !isTrailer, !effectivelyLive, downloadedPlayback == nil,
+                          !installedOnly || (PlayerAutomaticCaptionChoice.enabled && pendingSubtitleReapply == nil &&
+                              PlayerAutomaticCaptionChoice.currentViewer(owner.target, core: core)),
                           !playbackExited, viewerSubtitleFileRead == nil, appliedAutoTracks,
                           owner.target == playbackMutationTarget, addonSubsOwner == owner,
                           addonSubsLoadLifetime?.isCurrent != false, !userPickedSubtitle, !autoAddonSubTried,
@@ -13418,11 +13423,15 @@ struct PlayerScreen: View {
                           LegacyWatchOwnership.applicationEpochIsCurrent(owner.applicationEpoch) else { return }
                     selectAddonSubtitle(chosen, automatic: true)
                 }
-                if started { return }
+                if PlayerAutomaticCaptionChoice.begin(offers: inventory, fallback: sub,
+                    languages: languages, preferences: prefs, target: owner.target, core: core, completion: apply) { return }
+                if installedOnly { apply(sub) }
             }
+            guard !installedOnly else { return }
             selectAddonSubtitle(sub, automatic: true)
             return
         }
+        guard !installedOnly else { return }
         // Tier 2 - community-pooled subtitles, when no add-on had the chain language. Same tolerant match.
         let pooledPick = TrackSelector.preferredSubtitle(in: pooledSubs, languages: languages, language: \.lang)
         if let sub = pooledPick {
