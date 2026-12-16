@@ -231,7 +231,7 @@ struct DebridPlaybackRef: Sendable, Equatable {
 /// to the UI and interpreted ONLY by the owning provider's resolver (`resolveLibraryItem`): each provider
 /// stores what its own resolve leg needs (a torrent+file id, a link to unlock, or an already-direct link).
 struct DebridLibraryItem: Sendable, Identifiable, Equatable {
-    /// Stable, provider-scoped id for SwiftUI: "<service.rawValue>:<providerId>".
+    /// Stable, provider-scoped row identity. Keep direct links out of UI identifiers.
     let id: String
     let service: DebridService
     let name: String
@@ -259,6 +259,108 @@ struct DebridLibraryItem: Sendable, Identifiable, Equatable {
             target.stillOwnsCurrentContext(core: CoreBridge.shared)
         }
     }
+    struct Folder: Identifiable, Sendable, Equatable {
+        let id: String
+        let name: String
+    }
+
+    /// One read-only provider reply. The transfer ids include unfinished jobs.
+    struct Batch: Sendable {
+        let items: [DebridLibraryItem]
+        let rawCount: Int
+        var transferIDs: [String] = []
+        var more = false
+        var folders: [Folder] = []
+        var folderID: String?
+    }
+
+    enum Step: Sendable, Equatable { case start, next, enter(Folder), parent }
+
+    struct Page: Sendable, Identifiable {
+        enum Problem: Sendable { case interrupted, signIn, incomplete }
+        let service: DebridService
+        let listing: Listing
+        var id: String { service.rawValue }
+        private(set) var items: [DebridLibraryItem] = []
+        private(set) var folders: [Folder] = []
+        private(set) var path: [Folder] = []
+        private(set) var rawCount = 0
+        private(set) var more = false
+        private(set) var problem: Problem?
+        private(set) var retry: Step?
+        private var root: String?
+        private var seen = Set<String>()
+        private var budget = DebridFile.InventoryBudget()
+
+        init(service: DebridService, listing: Listing) {
+            self.service = service
+            self.listing = listing
+        }
+
+        /// Validate the requested navigation against the current listing before any network work.
+        func destination(_ step: Step) -> [Folder]? {
+            switch step {
+            case .start: return rawCount == 0 && path.isEmpty ? [] : nil
+            case .next: return service == .realDebrid && more ? [] : nil
+            case .enter(let folder):
+                guard service == .premiumize, folders.contains(folder) else { return nil }
+                return path + [folder]
+            case .parent: return path.isEmpty ? nil : Array(path.dropLast())
+            }
+        }
+
+        func failed(_ step: Step, error: Error) -> Self {
+            var page = self
+            page.problem = (error as? DebridError) == .invalidKey ? .signIn : .interrupted
+            page.retry = page.problem == .signIn ? nil : step
+            return page
+        }
+
+        /// Append only on a successful continuation. Folder navigation replaces one section.
+        func applying(_ batch: Batch, at destination: [Folder], append: Bool) -> Self {
+            var page = append ? self : Self(service: service, listing: listing)
+            page.path = destination
+            page.root = destination.isEmpty ? batch.folderID : root
+            page.retry = nil
+            page.problem = nil
+            let limit = DebridFile.InventoryBudget.maximumRows
+            guard batch.rawCount <= limit - page.rawCount,
+                  !batch.more || batch.rawCount > 0 else { return incomplete() }
+            if service == .realDebrid {
+                let count = page.seen.count
+                page.seen.formUnion(batch.transferIDs)
+                if append && batch.rawCount > 0 && page.seen.count == count { return incomplete() }
+            }
+            page.rawCount += batch.rawCount
+            page.more = batch.more && page.rawCount < limit
+            if batch.more && !page.more { page.problem = .incomplete }
+            for folder in batch.folders {
+                guard folder.id != page.root, destination.count < 32,
+                      !destination.contains(where: { $0.id == folder.id }) else {
+                    page.problem = .incomplete
+                    continue
+                }
+                guard page.budget.admit(folder.name, folder.id) else { return incomplete() }
+                page.folders.append(folder)
+            }
+            var shown = Set(page.items.map(\.id))
+            for var row in batch.items where shown.insert(row.id).inserted {
+                guard page.budget.admit(row.name, row.providerId) else { return incomplete() }
+                row.listing = listing
+                page.items.append(row)
+            }
+            return page
+        }
+
+        private func incomplete() -> Self {
+            var page = self
+            page.problem = .incomplete
+            page.more = false
+            page.retry = nil
+            return page
+        }
+    }
+
     var listing: Listing?
     struct TorrentSelection: Sendable, Equatable {
         let hash: String
@@ -297,7 +399,7 @@ protocol DebridResolving: Actor {
 
     /// List what is ALREADY in this provider's cloud (finished torrents / stored files), each carrying
     /// enough to resolve to a direct URL on demand. Powers the browsable debrid library. Default: none.
-    func listCloudLibrary() async throws -> [DebridLibraryItem]
+    func listCloudLibrary(offset: Int, folder: String?) async throws -> DebridLibraryItem.Batch
 
     /// Resolve one previously-listed `DebridLibraryItem` to a direct, streamable URL through this provider.
     /// Default: unsupported (throws), so a provider that has not implemented browsing stays inert.
@@ -319,7 +421,7 @@ extension DebridResolving {
 
     /// Default: a provider that has not implemented cloud browsing surfaces nothing (never throws, so the
     /// coordinator's fail-soft aggregate simply skips it).
-    func listCloudLibrary() async throws -> [DebridLibraryItem] { [] }
+    func listCloudLibrary(offset: Int, folder: String?) async throws -> DebridLibraryItem.Batch { .init(items: [], rawCount: 0) }
 
     /// Default: browsing not supported for this provider.
     func resolveLibraryItem(_ item: DebridLibraryItem) async throws -> URL { throw DebridError.noMatchingFile }
@@ -454,6 +556,12 @@ enum DebridResolve {
     /// Content-Length can be absent or describe compressed bytes. Bound the delivered bytes too.
     static func decodeProvider<T: Decodable>(_ session: URLSession, _ req: URLRequest,
                                               isolation: isolated (any Actor)? = #isolation) async throws -> T {
+        let result: (T, Int?) = try await decodePage(session, req, emptyArrayOn204: false, isolation: isolation)
+        return result.0
+    }
+
+    static func decodePage<T: Decodable>(_ session: URLSession, _ req: URLRequest, emptyArrayOn204: Bool,
+                                         isolation: isolated (any Actor)? = #isolation) async throws -> (T, Int?) {
         try await InstalledServiceRequest.check()
         let (bytes, response) = try await session.bytes(for: req, delegate: nil)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -473,7 +581,9 @@ enum DebridResolve {
             bytes.task.cancel()
             throw error
         }
-        do { return try JSONDecoder().decode(T.self, from: data) }
+        if code == 204 && data.isEmpty && emptyArrayOn204 { data = Data("[]".utf8) }
+        let total = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Total-Count").flatMap(Int.init)
+        do { return (try JSONDecoder().decode(T.self, from: data), total) }
         catch let error as DebridError { throw error }
         catch { throw DebridError.providerError("decode: \(error.localizedDescription)") }
     }
@@ -3368,12 +3478,12 @@ extension TorBoxResolver {
         return total
     }
 
-    func listCloudLibrary() async throws -> [DebridLibraryItem] {
-        guard let url = URL(string: "\(Self.base)/mylist?bypass_cache=true") else { return [] }
+    func listCloudLibrary(offset: Int, folder: String?) async throws -> DebridLibraryItem.Batch {
+        guard let url = URL(string: "\(Self.base)/mylist?bypass_cache=true") else { throw DebridError.notReady }
         let env: Envelope<[LibraryRow]> = try await get(url)
-        guard env.success, let rows = env.data else { return [] }
+        guard env.success, let rows = env.data else { throw DebridError.notReady }
         let counts = rows.reduce(into: [Int: Int]()) { $0[$1.transfer.id, default: 0] += 1 }
-        return rows.compactMap { row -> DebridLibraryItem? in
+        let items = rows.compactMap { row -> DebridLibraryItem? in
             let transfer = row.transfer
             guard transfer.id > 0, counts[transfer.id] == 1, transfer.ready,
                   let hash = transfer.hash, hash.utf8.count == 40,
@@ -3393,6 +3503,7 @@ extension TorBoxResolver {
                 restrictedLink: nil,
                 directLink: nil)
         }
+        return .init(items: items, rawCount: rows.count)
     }
 
     func resolveLibraryItem(_ item: DebridLibraryItem) async throws -> URL {
@@ -3415,9 +3526,20 @@ extension RealDebridResolver {
         let added: String?
     }
 
-    func listCloudLibrary() async throws -> [DebridLibraryItem] {
-        let rows: [TorrentRow] = try await get("\(Self.base)/torrents?limit=200")
-        return rows.compactMap { r -> DebridLibraryItem? in
+    func listCloudLibrary(offset: Int, folder: String?) async throws -> DebridLibraryItem.Batch {
+        let limit = min(200, DebridFile.InventoryBudget.maximumRows - offset)
+        guard limit > 0, let url = URL(string: "\(Self.base)/torrents?limit=\(limit)&offset=\(offset)") else {
+            throw DebridError.noMatchingFile
+        }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        let (rows, total): ([TorrentRow], Int?) = try await DebridResolve.decodePage(session, request, emptyArrayOn204: true)
+        guard rows.count <= limit, rows.allSatisfy({ row in
+            (1...256).contains(row.id.utf8.count) && row.id.utf8.allSatisfy { byte in
+                (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) || byte == 45 || byte == 95
+            }
+        }) else { throw DebridError.noMatchingFile }
+        let items = rows.compactMap { r -> DebridLibraryItem? in
             guard (r.status ?? "") == "downloaded" else { return nil }
             return DebridLibraryItem(
                 id: "\(service.rawValue):\(r.id)",
@@ -3430,6 +3552,8 @@ extension RealDebridResolver {
                 restrictedLink: nil,
                 directLink: nil)
         }
+        let more = total.map { offset + rows.count < $0 } ?? (rows.count == limit)
+        return .init(items: items, rawCount: rows.count, transferIDs: rows.map(\.id), more: more)
     }
 
     func resolveLibraryItem(_ item: DebridLibraryItem) async throws -> URL {
@@ -3448,6 +3572,7 @@ extension RealDebridResolver {
         guard let pick = DebridResolve.pickFile(dfiles, episode: nil), links.indices.contains(pick.id) else {
             throw DebridError.noMatchingFile
         }
+        try await DebridResolve.validateContinuation()
         let un: Unrestrict = try await form("\(Self.base)/unrestrict/link", ["link": links[pick.id]])
         return try await DebridPublicURLPolicy.playbackURL(from: un.download, failure: DebridError.providerError("no download url"))
     }
@@ -3472,10 +3597,10 @@ extension AllDebridResolver {
         }
     }
 
-    func listCloudLibrary() async throws -> [DebridLibraryItem] {
+    func listCloudLibrary(offset: Int, folder: String?) async throws -> DebridLibraryItem.Batch {
         let env: StatusListEnv = try await get(authed("/magnet/status", []))
-        guard env.status == "success" else { return [] }
-        return (env.data?.magnets ?? []).compactMap { m -> DebridLibraryItem? in
+        guard env.status == "success", let magnets = env.data?.magnets else { throw DebridError.notReady }
+        let items = magnets.compactMap { m -> DebridLibraryItem? in
             guard m.statusCode == 4 else { return nil }   // 4 = Ready
             let links = m.links ?? []
             let dfiles = links.enumerated().map { idx, l -> DebridFile in
@@ -3485,17 +3610,29 @@ extension AllDebridResolver {
             guard let pick = DebridResolve.pickFile(dfiles, episode: nil), links.indices.contains(pick.id) else { return nil }
             let name = (m.filename?.isEmpty == false) ? m.filename!
                 : (pick.shortName.isEmpty ? "Untitled" : pick.shortName)
+            // A provider can omit the aggregate or supply an unrepresentable sum.
+            var total: Int64 = 0
+            if m.size == nil {
+                for link in links {
+                    let bytes = link.size ?? 0
+                    guard bytes >= 0, bytes <= Int64.max - total else { total = 0; break }
+                    total += bytes
+                }
+            }
+            let magnet = m.id.flatMap { $0 > 0 ? "magnet:\($0)" : nil }
+            let id = magnet ?? "link:" + Data(SHA256.hash(data: Data(links[pick.id].link.utf8))).base64EncodedString()
             return DebridLibraryItem(
-                id: "\(service.rawValue):\(m.id ?? 0)",
+                id: "\(service.rawValue):\(id)",
                 service: service,
                 name: name,
-                size: m.size ?? links.reduce(Int64(0)) { $0 + ($1.size ?? 0) },
+                size: m.size ?? total,
                 added: m.uploadDate.map { Date(timeIntervalSince1970: TimeInterval($0)) },
                 providerId: String(m.id ?? 0),
                 torrent: nil,
                 restrictedLink: links[pick.id].link,
                 directLink: nil)
         }
+        return .init(items: items, rawCount: magnets.count)
     }
 
     func resolveLibraryItem(_ item: DebridLibraryItem) async throws -> URL {
@@ -3507,9 +3644,10 @@ extension AllDebridResolver {
 }
 
 extension PremiumizeResolver {
-    /// `/folder/list` (root): the cloud files, each already carrying a direct `stream_link` / `link`.
+    /// `/folder/list` returns one directory with the cloud files, each already carrying a direct `stream_link` / `link`.
     private struct FolderList: Decodable {
         let status: String
+        let folder_id: String?
         let content: [Entry]?
         struct Entry: Decodable {
             let id: String?
@@ -3519,6 +3657,14 @@ extension PremiumizeResolver {
             let createdAt: Int?
             let link: String?
             let streamLink: String?
+            var keys: Set<String> {
+                var keys = Set<String>()
+                if let id, !id.isEmpty { keys.insert("id:" + id) }
+                for value in [link, streamLink].compactMap({ $0 }) where !value.isEmpty {
+                    keys.insert("url:" + value.prefix { $0 != "#" })
+                }
+                return keys
+            }
             enum CodingKeys: String, CodingKey {
                 case id, name, type, size, link
                 case createdAt = "created_at"
@@ -3527,19 +3673,39 @@ extension PremiumizeResolver {
         }
     }
 
-    func listCloudLibrary() async throws -> [DebridLibraryItem] {
-        let list: FolderList = try await getFolderList("/folder/list")
-        guard list.status == "success" else { return [] }
-        return (list.content ?? []).compactMap { e -> DebridLibraryItem? in
-            guard (e.type ?? "") == "file" else { return nil }   // skip subfolders (root browse only)
-            guard let direct = e.streamLink ?? e.link, !direct.isEmpty else { return nil }
+    func listCloudLibrary(offset: Int, folder: String?) async throws -> DebridLibraryItem.Batch {
+        var components = URLComponents(string: Self.base + "/folder/list")
+        var query = [URLQueryItem(name: "apikey", value: apiKey)]
+        if let folder { query.append(.init(name: "id", value: folder)) }
+        components?.queryItems = query
+        let encoded = components?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        components?.percentEncodedQuery = encoded
+        guard let url = components?.url else { throw DebridError.noMatchingFile }
+        let list: FolderList = try await DebridHTTP.decode(session, URLRequest(url: url))
+        guard list.status == "success", let contents = list.content,
+              contents.count <= DebridFile.InventoryBudget.maximumRows,
+              folder == nil || list.folder_id == folder else { throw DebridError.noMatchingFile }
+        var seen = Set<String>(), duplicates = Set<String>()
+        for entry in contents {
+            for key in entry.keys where !seen.insert(key).inserted { duplicates.insert(key) }
+        }
+        var folders: [DebridLibraryItem.Folder] = []
+        let items = contents.compactMap { e -> DebridLibraryItem? in
+            guard duplicates.isDisjoint(with: e.keys) else { return nil }
             let name = (e.name?.isEmpty == false) ? e.name! : "Untitled"
+            if e.type == "folder" {
+                if let id = e.id, !id.isEmpty { folders.append(.init(id: id, name: name)) }
+                return nil
+            }
+            guard e.type == "file", let direct = e.streamLink ?? e.link, !direct.isEmpty else { return nil }
             // Video files only: reuse DebridFile.isVideo (extension / mimetype heuristic).
             let looksVideo = DebridFile(id: 0, name: name, shortName: (name as NSString).lastPathComponent,
                                         size: 0, mimetype: nil).isVideo
             guard looksVideo || e.streamLink != nil else { return nil }
+            let id = e.id.flatMap { $0.isEmpty ? nil : "file:" + $0 }
+                ?? "link:" + Data(SHA256.hash(data: Data(direct.utf8))).base64EncodedString()
             return DebridLibraryItem(
-                id: "\(service.rawValue):\(e.id ?? direct)",
+                id: "\(service.rawValue):\(id)",
                 service: service,
                 name: name,
                 size: e.size ?? 0,
@@ -3549,18 +3715,12 @@ extension PremiumizeResolver {
                 restrictedLink: nil,
                 directLink: direct)
         }
+        return .init(items: items, rawCount: contents.count, folders: folders, folderID: list.folder_id)
     }
 
     func resolveLibraryItem(_ item: DebridLibraryItem) async throws -> URL {
         guard let s = item.directLink else { throw DebridError.providerError("no link") }
         return try await DebridPublicURLPolicy.playbackURL(from: s, failure: DebridError.providerError("no link"))
-    }
-
-    /// GET with the apikey query (folder/list is a GET), reusing the shared decode contract.
-    private func getFolderList<T: Decodable>(_ path: String) async throws -> T {
-        var c = URLComponents(string: Self.base + path)
-        c?.queryItems = [URLQueryItem(name: "apikey", value: apiKey)]
-        return try await DebridHTTP.decode(session, URLRequest(url: c?.url ?? URL(string: Self.base)!))
     }
 }
 
@@ -3604,39 +3764,47 @@ extension DebridCoordinator {
         return matches.filter(eligible)
     }
 
-    /// Every configured provider's cloud library, keyed by service, queried CONCURRENTLY (the resolvers are
-    /// actors). FAIL-SOFT: with no key the map is empty; a provider that errors or is empty simply does not
-    /// appear (its `try?` collapses to no entry), so the browse UI hides that section rather than erroring.
-    func cloudLibrary() async -> [DebridService: [DebridLibraryItem]] {
+    /// Load one page per configured service. A provider failure never hides the other listings.
+    func cloudLibrary() async -> [DebridService: DebridLibraryItem.Page] {
         let listing = await DebridLibraryItem.Listing.capture()
         await warmIfNeeded()
-        // A key change publishes on the main actor before the queued coordinator reload.
         if latestCredentialRevision < listing.revision, await listing.isCurrent {
             await reload(snapshot: DebridKeys.shared.credentialSnapshot)
         }
         guard await accepts(listing), !resolvers.isEmpty else { return [:] }
-        let result = await withTaskGroup(of: (DebridService, [DebridLibraryItem]).self) { group in
-            for (service, resolver) in resolvers {
+        let result = await withTaskGroup(of: DebridLibraryItem.Page?.self) { group in
+            for service in resolvers.keys {
                 group.addTask {
-                    let items: [DebridLibraryItem] = (try? await self.runProvider(
-                        capture: listing.owner,
-                        revision: listing.revision
-                    ) {
-                        guard await self.accepts(listing) else { throw DebridError.sessionChanged }
-                        return try await resolver.listCloudLibrary()
-                    }) ?? []
-                    return (service, items.map { item in
-                        var row = item
-                        row.listing = listing
-                        return row
-                    })
+                    await self.browseCloud(.init(service: service, listing: listing), .start)
                 }
             }
-            var out: [DebridService: [DebridLibraryItem]] = [:]
-            for await (service, items) in group where !items.isEmpty { out[service] = items }
+            var out: [DebridService: DebridLibraryItem.Page] = [:]
+            for await result in group {
+                guard let page = result, page.more || page.problem != nil ||
+                        !page.items.isEmpty || !page.folders.isEmpty else { continue }
+                out[page.service] = page
+            }
             return out
         }
         return await accepts(listing) ? result : [:]
+    }
+
+    func browseCloud(_ page: DebridLibraryItem.Page, _ step: DebridLibraryItem.Step) async -> DebridLibraryItem.Page? {
+        let listing = page.listing
+        guard let path = page.destination(step), await accepts(listing),
+              let resolver = resolvers[page.service] else { return nil }
+        let offset = step == .next ? page.rawCount : 0
+        do {
+            let result = try await runProvider(capture: listing.owner, revision: listing.revision) {
+                guard await self.accepts(listing) else { throw DebridError.sessionChanged }
+                let batch = try await resolver.listCloudLibrary(offset: offset, folder: path.last?.id)
+                try Task.checkCancellation()
+                return page.applying(batch, at: path, append: step == .next)
+            }
+            return await accepts(listing) ? result : nil
+        } catch {
+            return await accepts(listing) ? page.failed(step, error: error) : nil
+        }
     }
 
     /// Resolve a chosen library item to a direct, streamable URL through its own provider's resolver.

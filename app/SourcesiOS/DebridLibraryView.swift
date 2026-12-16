@@ -11,9 +11,8 @@ import SwiftUI
 /// injects app-wide. Search reaches it with a plain
 /// `NavigationLink { DebridLibraryView() }`, with no duplicate provider or credential plumbing.
 ///
-/// Fail-soft throughout: a provider with no key is simply absent; a provider that errors or returns nothing
-/// hides its section; a resolve that fails shows an inline notice, never a crash. This UI runs on iOS,
-/// macOS, and tvOS. The content is shared while each platform keeps its established player presentation.
+/// An interrupted page leaves the provider's last confirmed files available. The same browser
+/// serves iOS, macOS and tvOS while each keeps its own player presentation.
 struct DebridLibraryView: View {
     #if os(tvOS)
     @EnvironmentObject private var presenter: PlayerPresenter
@@ -32,7 +31,7 @@ struct DebridLibraryView: View {
     var body: some View {
         let listing = DebridLibraryItem.Listing.capture()
         ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Space.lg) {
+            LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
                 header
                 content(for: model.phase, listing: listing)
             }
@@ -47,10 +46,11 @@ struct DebridLibraryView: View {
             await model.loadIfNeeded(hasKey: debrid.hasAnyKey)
         }
         .onDisappear {
+            model.cancelBrowsing()
             playTask?.cancel()
             playTask = nil
         }
-        .refreshable { await model.reload(hasKey: debrid.hasAnyKey) }
+        .refreshable { if model.resolvingID == nil { await model.reload(hasKey: debrid.hasAnyKey) } }
         #if !os(tvOS)
         .iOSPlayerCover($launch, account: account, core: core)
         #endif
@@ -81,7 +81,7 @@ struct DebridLibraryView: View {
         CircleIconButton(systemName: "arrow.clockwise", diameter: Theme.Control.circleChrome) {
             Task { await model.reload(hasKey: debrid.hasAnyKey) }
         }
-        .disabled(model.phase == .loading || !debrid.hasAnyKey)
+        .disabled(model.phase == .loading || model.resolvingID != nil || !debrid.hasAnyKey)
         .opacity(model.phase == .loading ? 0.5 : 1)
         .accessibilityLabel("Refresh library")
     }
@@ -105,8 +105,8 @@ struct DebridLibraryView: View {
         }
     }
 
-    private var sections: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.lg) {
+    @ViewBuilder private var sections: some View {
+        Group {
             if let error = model.resolveError {
                 inlineNotice(error)
             }
@@ -116,26 +116,68 @@ struct DebridLibraryView: View {
         }
     }
 
-    private func providerSection(_ section: DebridLibrarySection) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+    @ViewBuilder private func providerSection(_ section: DebridLibrarySection) -> some View {
+        let page = section.page
+        let loading = model.browsing[page.service] != nil
+        Section {
+            if let current = page.path.last {
+                browseButton(current.name, icon: "chevron.backward", section: section, step: .parent)
+                    .accessibilityLabel("Back from \(current.name)")
+            }
+            ForEach(page.folders) { folder in
+                browseButton(folder.name, icon: "folder", section: section, step: .enter(folder))
+            }
+            ForEach(page.items) { item in
+                row(item, in: section)
+            }
+            if loading {
+                ProgressView()
+            } else if let problem = page.problem {
+                switch problem {
+                case .interrupted: inlineNotice("Couldn't load this page. Your other files are still available.")
+                case .incomplete: inlineNotice("Only part of this library could be shown.")
+                case .signIn: inlineNotice("Check this provider's key in Settings to load more files.")
+                }
+                if let step = page.retry {
+                    browseButton("Try again", icon: "arrow.clockwise", section: section, step: step)
+                }
+            } else if page.more {
+                browseButton("Load more", icon: "chevron.down", section: section, step: .next)
+            } else if page.items.isEmpty && page.folders.isEmpty {
+                Text("No playable files here.").foregroundStyle(Theme.Palette.textSecondary)
+            }
+        } header: {
             HStack(spacing: Theme.Space.sm) {
-                Text(section.service.displayName).sectionTitleStyle()
-                Text("\(section.items.count)")
+                Text(page.service.displayName).sectionTitleStyle()
+                Text("\(page.items.count)")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
-            }
-            VStack(spacing: Theme.Space.sm) {
-                ForEach(section.items) { item in
-                    row(item)
-                }
             }
         }
     }
 
+    private func browseButton(_ title: String, icon: String, section: DebridLibrarySection,
+                              step: DebridLibraryItem.Step) -> some View {
+        Button { model.browse(section, step) } label: {
+            Label(title, systemImage: icon)
+                .lineLimit(2)
+                .padding(Theme.Space.md)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .vortxSettingsCard()
+        }
+        #if os(tvOS)
+        .vortxCardButton()
+        #else
+        .buttonStyle(.plain)
+        #endif
+        .disabled(model.browsing[section.page.service] != nil || model.resolvingID != nil)
+    }
+
     // MARK: Row
 
-    private func row(_ item: DebridLibraryItem) -> some View {
-        Button { play(item) } label: {
+    private func row(_ item: DebridLibraryItem, in section: DebridLibrarySection) -> some View {
+        Button { play(item, in: section) } label: {
             HStack(spacing: Theme.Space.md) {
                 leadingGlyph(for: item)
                 VStack(alignment: .leading, spacing: 4) {
@@ -162,7 +204,7 @@ struct DebridLibraryView: View {
         #else
         .buttonStyle(.plain)
         #endif
-        .disabled(model.resolvingID != nil)
+        .disabled(model.resolvingID != nil || model.browsing[item.service] != nil)
         .opacity(model.resolvingID != nil && model.resolvingID != item.id ? 0.5 : 1)
     }
 
@@ -236,20 +278,20 @@ struct DebridLibraryView: View {
 
     // MARK: Actions + formatting
 
-    private func play(_ item: DebridLibraryItem) {
+    private func play(_ item: DebridLibraryItem, in section: DebridLibrarySection) {
         // Hop to the main actor for the whole flow: the resolve awaits the DebridCoordinator actor, then the
         // published state (`resolvingID`, `resolveError`) and the view's `launch` binding are mutated back on
         // main. One resolve at a time; ignore taps while another is in flight.
-        guard model.resolvingID == nil else { return }
+        guard model.resolvingID == nil, model.isVisible(section) else { return }
         playTask?.cancel()
         playTask = Task { @MainActor in
-            guard item.listing?.isCurrent == true else { return }
+            guard item.listing?.isCurrent == true, model.isVisible(section) else { return }
             model.resolvingID = item.id
             model.resolveError = nil
             defer { model.resolvingID = nil }
             do {
                 let url = try await DebridCoordinator.shared.resolveLibraryItem(item)
-                guard item.listing?.isCurrent == true else { return }
+                guard item.listing?.isCurrent == true, model.isVisible(section) else { return }
                 // Paste-a-link style launch: a direct URL with no library item to record progress against.
                 #if os(tvOS)
                 presenter.request = PlaybackRequest(url: url, title: item.name)
@@ -257,7 +299,7 @@ struct DebridLibraryView: View {
                 launch = iOSPlayerLaunch(url: url, title: item.name, isTorrent: false)
                 #endif
             } catch {
-                guard item.listing?.isCurrent == true else { return }
+                guard item.listing?.isCurrent == true, model.isVisible(section) else { return }
                 model.resolveError = "Could not start \"\(item.name)\". The file may have expired from your cloud."
             }
         }
@@ -287,9 +329,9 @@ struct DebridLibraryView: View {
 
 /// One provider's slice of the browsable library, grouped for the sectioned list.
 private struct DebridLibrarySection: Identifiable {
-    let service: DebridService
-    let items: [DebridLibraryItem]
-    var id: String { service.rawValue }
+    let page: DebridLibraryItem.Page
+    let version = UUID()
+    var id: String { page.id }
 }
 
 // MARK: - View model
@@ -310,6 +352,31 @@ final class DebridLibraryModel: ObservableObject {
 
     private(set) var loadedFor: DebridLibraryItem.Listing?
     private var request = UUID()
+    @Published private(set) var browsing: [DebridService: Task<Void, Never>] = [:]
+
+    func cancelBrowsing() {
+        request = UUID()
+        for task in browsing.values { task.cancel() }
+        browsing = [:]
+    }
+
+    fileprivate func isVisible(_ section: DebridLibrarySection) -> Bool {
+        loadedFor == section.page.listing && section.page.listing.isCurrent &&
+            browsing[section.page.service] == nil && sections.contains { $0.version == section.version }
+    }
+
+    fileprivate func browse(_ section: DebridLibrarySection, _ step: DebridLibraryItem.Step) {
+        let page = section.page, generation = request
+        guard resolvingID == nil, isVisible(section) else { return }
+        browsing[page.service] = Task { [weak self] in
+            let result = await DebridCoordinator.shared.browseCloud(page, step)
+            guard let self, generation == self.request else { return }
+            self.browsing[page.service] = nil
+            guard let result, page.listing.isCurrent,
+                  let index = self.sections.firstIndex(where: { $0.version == section.version }) else { return }
+            self.sections[index] = .init(page: result)
+        }
+    }
 
     /// Tab re-entry may reuse rows for the same viewer and credential revision only.
     func loadIfNeeded(hasKey: Bool) async {
@@ -319,8 +386,8 @@ final class DebridLibraryModel: ObservableObject {
 
     /// (Re)read every configured provider's cloud library and group it in a deterministic provider order.
     func reload(hasKey: Bool) async {
-        let generation = UUID()
-        request = generation
+        cancelBrowsing()
+        let generation = request
         let listing = DebridLibraryItem.Listing.capture()
         loadedFor = nil
         sections = []
@@ -339,8 +406,8 @@ final class DebridLibraryModel: ObservableObject {
         loadedFor = listing
         // DebridService.allCases order keeps the sections stable (Real-Debrid first, TorBox last).
         sections = DebridService.allCases.compactMap { service -> DebridLibrarySection? in
-            guard let items = library[service], !items.isEmpty else { return nil }
-            return DebridLibrarySection(service: service, items: items)
+            guard let page = library[service], page.listing == listing else { return nil }
+            return DebridLibrarySection(page: page)
         }
         phase = .loaded
     }

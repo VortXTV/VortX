@@ -89,6 +89,15 @@ require(cloud.contains("presenter.request = PlaybackRequest(url: url, title: ite
         "Apple TV selection launches through PlayerPresenter")
 require(cloud.contains(".iOSPlayerCover($launch, account: account, core: core)"),
         "iOS and Mac selection retains the normal player cover")
+require(containsInOrder(cloud, ["guard item.listing?.isCurrent == true, model.isVisible(section)",
+                                "DebridCoordinator.shared.resolveLibraryItem(item)",
+                                "guard item.listing?.isCurrent == true, model.isVisible(section)",
+                                "presenter.request = PlaybackRequest"]),
+        "an old folder cannot start playback after navigation or refresh")
+require(cloud.contains("Load more") && cloud.contains("folder.name") && cloud.contains(".parent"),
+        "provider rows offer explicit paging, folders and a way back")
+require(cloud.contains("LazyVStack") && cloud.contains("model.cancelBrowsing()"),
+        "the library renders visible rows and retires page work on exit")
 require(cloud.contains(".vortxCardButton()"),
         "Apple TV cloud rows use visible custom focus treatment")
 

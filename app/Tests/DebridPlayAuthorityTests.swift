@@ -103,6 +103,10 @@ actor FixtureTransport {
                      badFile, ambiguous, auth, throttle, dropped, invisible, queued, missingHash, duplicate,
                      wrongEpisode, joinedWrongEpisode, mixedEpisode, staleBeforeSelect, staleBeforeLink, mismatchedSelection, wrongTransfer }
     var mode: Mode = .owned
+    private var inventory: (offset: Int?, folder: String?, body: Data, status: Int, total: Int?)?
+    func page(offset: Int? = nil, folder: String? = nil, body: String, status: Int = 200, total: Int? = nil) {
+        inventory = (offset, folder, Data(body.utf8), status, total)
+    }
     private var duplicateJSONKey = false
     func duplicateNextKey() { duplicateJSONKey = true }
     private var replaceAfterList = false
@@ -119,6 +123,7 @@ actor FixtureTransport {
 
     func reset(_ mode: Mode) {
         self.mode = mode
+        inventory = nil
         stop = Progress(totalUnitCount: 1)
         replaceAfterList = false
         duplicateJSONKey = false
@@ -173,6 +178,31 @@ actor FixtureTransport {
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         let url = request.url!
+        if let test = inventory {
+            inventory = nil
+            reads += 1
+            precondition(request.httpMethod == "GET" && request.httpBody == nil)
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
+            if let offset = test.offset {
+                precondition(url.host == "api.real-debrid.com" && url.path == "/rest/1.0/torrents")
+                precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture")
+                precondition(query.contains(.init(name: "limit", value: "200")))
+                precondition(query.contains(.init(name: "offset", value: String(offset))) || (query.count == 1 && offset == 0))
+            } else if url.host == "api.alldebrid.com" {
+                precondition(url.path == "/v4/magnet/status")
+            } else {
+                precondition(url.host == "www.premiumize.me" && url.path == "/api/folder/list")
+                precondition(query.contains(.init(name: "apikey", value: "fixture")))
+                precondition(query.count == (test.folder == nil ? 1 : 2))
+                precondition(query.first { $0.name == "id" }?.value == test.folder && url.query?.contains("+") != true)
+            }
+            if let action = beforeReturn {
+                beforeReturn = nil
+                await action()
+            }
+            let headers = test.total.map { ["X-Total-Count": String($0)] }
+            return (test.body, HTTPURLResponse(url: url, statusCode: test.status, httpVersion: nil, headerFields: headers)!)
+        }
         var status = 200
         var data: Any
         if url.host != "api.torbox.app" {
@@ -185,6 +215,10 @@ actor FixtureTransport {
                 data = [String: String]()
             case "job":
                 reads += 1
+                if let action = beforeReturn {
+                    beforeReturn = nil
+                    await action()
+                }
                 if [.combinedFiles, .alignedFiles, .moreLinks, .repeatedLink, .replacedListing].contains(mode) {
                     let selections: [[String: Any]] = [
                         ["id": 2, "path": "notes.txt", "bytes": 30, "selected": 0],
@@ -477,6 +511,15 @@ actor DebridCoordinator {
     func use(_ providers: [ProbeResolver]) {
         resolvers = Dictionary(uniqueKeysWithValues: providers.map { ($0.service, $0) })
     }
+    func browse(_ service: DebridService) {
+        if service == .realDebrid {
+            resolvers = [service: RealDebridResolver(apiKey: "fixture")]
+        } else if service == .allDebrid {
+            resolvers = [service: AllDebridResolver(apiKey: "fixture")]
+        } else {
+            resolvers = [service: PremiumizeResolver(apiKey: "fixture")]
+        }
+    }
     func nominateTorBoxElsewhere(_ hash: String) {
         resolvers[.realDebrid] = RealDebridResolver(apiKey: "fixture")
         confirmedProviders[hash] = .torBox
@@ -696,7 +739,161 @@ enum DebridPlayAuthorityTests {
         DebridKeys.shared.revision = 7
     }
 
+    static func testInventory() async {
+        let transport = FixtureTransport.shared
+        let coordinator = DebridCoordinator()
+        await coordinator.browse(.allDebrid)
+        await transport.page(body: """
+        {"status":"success","data":{"magnets":[{"id":3,"statusCode":4,"links":[
+            {"link":"one","filename":"Film.mkv","size":9223372036854775807},
+            {"link":"two","filename":"Notes.txt","size":100}
+        ]}]}}
+        """)
+        let unknownSize = await coordinator.cloudLibrary()[.allDebrid]
+        check(unknownSize?.items.first?.size == 0, "an unrepresentable aggregate file size does not trap")
+        await transport.page(body: """
+        {"status":"success","data":{"magnets":[
+            {"statusCode":4,"links":[{"link":"first","filename":"First.mkv","size":20}]},
+            {"statusCode":4,"links":[{"link":"second","filename":"Second.mkv","size":30}]},
+            {"id":4,"statusCode":4,"links":[{"link":"third","filename":"Third.mkv","size":40}]}
+        ]}}
+        """)
+        let unnamed = await coordinator.cloudLibrary()[.allDebrid]
+        check(unnamed?.items.map(\.name) == ["First.mkv", "Second.mkv", "Third.mkv"],
+              "distinct restricted links without magnet ids do not collide")
+        await transport.page(body: #"{"status":"error"}"#)
+        let adError = await coordinator.cloudLibrary()[.allDebrid]
+        check(adError?.items.isEmpty == true && adError?.problem == .interrupted, "a rejected list is not an empty library")
+        await coordinator.browse(.realDebrid)
+        await transport.reset(.cloud)
+        await transport.page(offset: 0, body: #"[{"id":"job","status":"downloading"}]"#, total: 2)
+        let filtered = await coordinator.cloudLibrary()
+        check(filtered[.realDebrid] != nil, "a filtered first page still offers the remaining transfers")
+        guard let first = filtered[.realDebrid], first.items.isEmpty, first.rawCount == 1, first.more else {
+            check(false, "advance past an unfinished transfer")
+            return
+        }
+        func jobs(_ ids: Range<Int>, status: String = "downloaded") -> String {
+            "[" + ids.map { #"{"id":"t\#($0)","filename":"\#($0).mkv","status":"\#(status)"}"# }.joined(separator: ",") + "]"
+        }
+        await transport.page(offset: 1, body: jobs(2..<3), total: 2)
+        let complete = await coordinator.browseCloud(first, .next)
+        check(complete?.items.first?.providerId == "t2" && complete?.more == false, "page offset counts all jobs")
+
+        await transport.page(offset: 0, body: jobs(0..<200))
+        guard let page1 = await coordinator.cloudLibrary()[.realDebrid] else { check(false, "first 200"); return }
+        await transport.page(offset: 200, body: jobs(0..<200))
+        let repeated = await coordinator.browseCloud(page1, .next)
+        check(repeated?.items.count == 200 && repeated?.problem == .incomplete && repeated?.more == false,
+              "a repeated page cannot loop or erase known rows")
+        await transport.page(offset: 200, body: "", status: 401)
+        let expired = await coordinator.browseCloud(page1, .next)
+        check(expired?.items.count == 200 && expired?.problem == .signIn && expired?.retry == nil,
+              "a later 401 keeps the files and flags the provider")
+        await transport.page(offset: 200, body: "", status: 503)
+        guard let partial = await coordinator.browseCloud(page1, .next), let retry = partial.retry else {
+            check(false, "offer retry")
+            return
+        }
+        check(partial.items.count == 200 && partial.rawCount == 200 && partial.problem == .interrupted,
+              "interruption leaves a retryable cursor and the previous rows")
+        await transport.page(offset: 200, body: jobs(199..<399), total: 402)
+        guard let page2 = await coordinator.browseCloud(partial, retry) else { check(false, "retry"); return }
+        await transport.page(offset: 400, body: jobs(399..<401), total: 402)
+        let last = await coordinator.browseCloud(page2, .next)
+        check(last?.items.map(\.providerId) == (0..<401).map { "t\($0)" } && last?.rawCount == 402 &&
+              last?.items.allSatisfy { $0.listing == page1.listing } == true && last?.more == false &&
+              last?.problem == nil, "401 eligible transfers in order across three overlapping pages")
+        await transport.page(offset: 200, body: "", status: 204)
+        let end = await coordinator.browseCloud(page1, .next)
+        check(end?.items.count == 200 && end?.problem == nil && end?.more == false, "204 ends an exact-sized list")
+        await transport.page(offset: 200, body: jobs(200..<401))
+        let oversized = await coordinator.browseCloud(page1, .next)
+        check(oversized?.items.count == 200 && oversized?.problem == .interrupted, "reject oversized replies")
+        let before = await transport.count()
+        DebridKeys.shared.revision += 1
+        let retired = await coordinator.browseCloud(page1, .next)
+        DebridKeys.shared.revision -= 1
+        let after = await transport.count()
+        check(retired == nil && before.reads == after.reads, "no read through an expired cloud selection")
+        await transport.page(offset: 200, body: jobs(200..<201))
+        await transport.retireOnResponse { ProfileStore.shared.activeID = UUID() }
+        let stale = await coordinator.browseCloud(page1, .next)
+        check(stale == nil, "never append after switching viewer in flight")
+
+        await transport.reset(.alignedFiles)
+        await transport.page(offset: 0, body: #"[{"id":"job","status":"downloaded"}]"#)
+        guard let item = await coordinator.cloudLibrary()[.realDebrid]?.items.first else {
+            check(false, "select a ready item")
+            return
+        }
+        await transport.retireOnResponse { DebridKeys.shared.revision += 1 }
+        let result = try? await coordinator.resolveLibraryItem(item)
+        let mutations = await transport.edits
+        check(result == nil && mutations.isEmpty, "a key change during info prevents the next link request")
+        DebridKeys.shared.revision = 7
+        await transport.reset(.cloud)
+        await coordinator.browse(.premiumize)
+        await transport.page(body: #"{"status":"success","folder_id":"root","content":[{"type":"folder","id":"tv+&","name":"TV"}]}"#)
+        let root = await coordinator.cloudLibrary()
+        check(root[.premiumize] != nil, "a folder-only root is browsable")
+        guard let directory = root[.premiumize], let folder = directory.folders.first else {
+            check(false, "find a child folder")
+            return
+        }
+        let pending = await transport.count()
+        let outside = await coordinator.browseCloud(directory, .enter(.init(id: "other", name: "TV")))
+        let invalidParent = await coordinator.browseCloud(directory, .parent)
+        let unchanged = await transport.count()
+        check(outside == nil && invalidParent == nil && pending.reads == unchanged.reads, "navigation stays inside this reply")
+        await transport.page(folder: folder.id, body: #"{"status":"success","folder_id":"wrong","content":[]}"#)
+        let wrong = await coordinator.browseCloud(directory, .enter(folder))
+        check(wrong?.problem == .interrupted && wrong?.folders == directory.folders && wrong?.path == [],
+              "a mismatched folder reply leaves the current folder intact")
+        let nested = """
+        {"status":"success","folder_id":"tv+&","content":[
+          {"type":"folder","id":"root","name":"root"},
+          {"type":"folder","id":"tv+&","name":"current"},
+          {"type":"folder","id":"next","name":"Season 2"},
+          {"type":"file","id":"v","name":"Feature.mkv","link":"https://fixture.invalid/v"},
+          {"type":"file","id":"n","name":"One.mkv","link":"https://fixture.invalid/a"},
+          {"type":"file","id":"m","name":"Two.mkv","stream_link":"https://fixture.invalid/a"}
+        ]}
+        """
+        await transport.page(folder: folder.id, body: nested)
+        guard let inside = await coordinator.browseCloud(directory, .enter(folder)), let next = inside.folders.first else {
+            check(false, "enter a child")
+            return
+        }
+        check(inside.path == [folder] && inside.items.map(\.providerId) == ["v"] &&
+              inside.folders.map(\.id) == ["next"] && inside.problem == .incomplete,
+              "folder navigation hides cycles and ambiguous links and keeps the valid siblings")
+        await transport.page(folder: next.id, body: #"{"status":"success","folder_id":"next","content":[]}"#)
+        guard let empty = await coordinator.browseCloud(inside, .enter(next)) else { check(false, "empty folder"); return }
+        await transport.page(folder: folder.id, body: nested)
+        let back = await coordinator.browseCloud(empty, .parent)
+        check(empty.items.isEmpty && empty.path.count == 2 && back?.path == [folder] && back?.items == inside.items,
+              "navigate back through an empty folder")
+        await transport.page(body: #"{"status":"success","folder_id":"root","content":[]}"#)
+        let atRoot = await coordinator.browseCloud(inside, .parent)
+        let reads = await transport.count()
+        await transport.page(body: """
+        {"status":"success","content":[
+            {"type":"file","id":"","name":"First.mkv","link":"https://fixture.invalid/a"},
+            {"type":"file","id":"","name":"Second.mkv","link":"https://fixture.invalid/b"},
+            {"type":"file","id":"https://fixture.invalid/a","name":"Third.mkv","link":"https://fixture.invalid/c"},
+            {"type":"file","id":"four","name":"Fourth.mkv","link":"https://fixture.invalid/d#begin"},
+            {"type":"file","id":"five","name":"Fifth.mkv","stream_link":"https://fixture.invalid/d#end"}
+        ]}
+        """)
+        let independent = await coordinator.cloudLibrary()[.premiumize]
+        check(independent?.items.map(\.name) == ["First.mkv", "Second.mkv", "Third.mkv"],
+              "blank ids use distinct keys and links differing only by fragment remain ambiguous")
+        check(atRoot?.path == [] && reads.creates == 0 && reads.links == 0, "return to root without a link or upload request")
+    }
+
     static func testCloudLibrary() async {
+        await testInventory()
         await testLibraryOrder()
         await testPublishedRevision()
         defer { DebridKeys.shared.revision = 7 }
@@ -708,15 +905,18 @@ enum DebridPlayAuthorityTests {
             await transport.reset(mode)
             let rows = await coordinator.cloudLibrary()
             let stats = await transport.count()
-            check(rows.isEmpty && stats.reads == 1 && stats.links == 0 && stats.creates == 0,
+            let hidden = mode == .cloudRejected
+                ? rows[.torBox]?.items.isEmpty == true && rows[.torBox]?.problem == .interrupted
+                : rows.isEmpty
+            check(hidden && stats.reads == 1 && stats.links == 0 && stats.creates == 0,
                   "cloud hides unusable entries and never redeems during browse \(mode)")
         }
         await transport.reset(.cloudOversize)
-        let large = await coordinator.cloudLibrary()[.torBox]?.first
+        let large = await coordinator.cloudLibrary()[.torBox]?.items.first
         check(large?.size == 0, "cloud omits an unrepresentable transfer total")
         for mode in [FixtureTransport.Mode.cloud, .cloudNoState, .cloudZeroFile] {
             await transport.reset(mode)
-            guard let item = await coordinator.cloudLibrary()[.torBox]?.first else {
+            guard let item = await coordinator.cloudLibrary()[.torBox]?.items.first else {
                 check(false, "missing ready cloud row \(mode)")
                 continue
             }
@@ -726,7 +926,7 @@ enum DebridPlayAuthorityTests {
                   "cloud confirms the selected transfer at play \(mode)")
         }
         await transport.reset(.cloud)
-        guard let item = await coordinator.cloudLibrary()[.torBox]?.first else {
+        guard let item = await coordinator.cloudLibrary()[.torBox]?.items.first else {
             check(false, "missing selected cloud row")
             return
         }
@@ -746,7 +946,7 @@ enum DebridPlayAuthorityTests {
         for change in ["viewer", "session", "key", "viewer during lookup", "key during lookup"] {
             await transport.reset(.cloud)
             let context = DebridCoordinator()
-            guard let active = await context.cloudLibrary()[.torBox]?.first else {
+            guard let active = await context.cloudLibrary()[.torBox]?.items.first else {
                 check(false, "missing listing before change")
                 continue
             }
@@ -771,10 +971,10 @@ enum DebridPlayAuthorityTests {
         let lagging = DebridCoordinator()
         DebridKeys.shared.revision += 1
         let fresh = await lagging.cloudLibrary()
-        check(fresh[.torBox]?.count == 1, "an immediate reload after changing keys does not cache an empty cloud")
+        check(fresh[.torBox]?.items.count == 1, "an immediate reload after changing keys does not cache an empty cloud")
         DebridKeys.shared.revision = 7
         await transport.reset(.cloud)
-        guard let current = await coordinator.cloudLibrary()[.torBox]?.first else {
+        guard let current = await coordinator.cloudLibrary()[.torBox]?.items.first else {
             check(false, "missing cloud row before cancellation")
             return
         }
@@ -787,7 +987,7 @@ enum DebridPlayAuthorityTests {
               "dismissal before selection does not make another request")
         for keyChange in [true, false] {
             await transport.reset(.cloud)
-            guard let active = await coordinator.cloudLibrary()[.torBox]?.first else {
+            guard let active = await coordinator.cloudLibrary()[.torBox]?.items.first else {
                 check(false, "missing cloud row before change")
                 continue
             }
@@ -1058,7 +1258,9 @@ enum DebridPlayAuthorityTests {
         for mode: FixtureTransport.Mode in [.combinedFiles, .alignedFiles, .moreLinks, .repeatedLink, .replacedListing] {
             await transport.reset(mode)
             let rd = RealDebridResolver(apiKey: "fixture")
-            let resolved = try? await rd.resolveLibraryItem(libraryItem)
+            let resolved = try? await DebridResolve.$continuingOwner.withValue({ true }) {
+                try await rd.resolveLibraryItem(libraryItem)
+            }
             let edits = await transport.edits
             let unrestrict = await transport.lastUnrestricted
             let allowed = mode == .alignedFiles
