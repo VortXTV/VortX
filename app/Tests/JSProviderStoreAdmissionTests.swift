@@ -1,3 +1,4 @@
+// Include VortxNativeBootstrapArchive.swift for the shared JSON admission check.
 // Standalone with the actual provider URL policy, manifest and store. Pass an empty scratch directory.
 import Foundation
 import CryptoKit
@@ -23,6 +24,7 @@ private enum JSProviderStoreAdmissionTests {
     private static var owner: JSProviderStore.Owner? = original
     private static var whileLoading: (@MainActor () async -> Void)?
     private static var name = "test"
+    private static var pending: JSProviderManifest?
 
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -32,7 +34,11 @@ private enum JSProviderStoreAdmissionTests {
         let digest = SHA256.hash(data: Data(source.utf8)).map { String(format: "%02x", $0) }.joined()
         let provider = JSInstalledProvider(id: "sample", name: "Sample", version: "1", supportedTypes: ["movie"],
                                            hasSettings: true, code: source, codeDigest: digest)
-        let store = JSProviderStore(defaults: defaults, cacheRoot: root, currentOwner: { owner }) { _, current in
+        let store = JSProviderStore(defaults: defaults, cacheRoot: root, currentOwner: { owner }) { _, current, validated in
+            if let pending {
+                validated(pending)
+                return .failure(.providerFetchFailed(id: "new", status: 503))
+            }
             let label = name
             let action = whileLoading
             whileLoading = nil
@@ -76,6 +82,35 @@ private enum JSProviderStoreAdmissionTests {
         store.removeAll()
         _ = await store.install(from: url)
         expect(store.settingsJSON(for: "sample") == "{}", "a removed manifest must not revive orphaned settings")
+        let currentRevision = store.epoch
+        RemoteConfig.enabled = false
+        NotificationCenter.default.post(name: RemoteConfig.didInstall, object: nil)
+        await Task.yield()
+        expect(store.epoch != currentRevision && store.enabledProviders.isEmpty, "a rollout withdrawal clears live contributions")
+        RemoteConfig.enabled = true
+        NotificationCenter.default.post(name: RemoteConfig.didInstall, object: nil)
+        await Task.yield()
+        let active = JSProviderManifest.Entry(id: "sample", name: "Sample", version: nil, supportedTypes: ["movie"],
+                                              filename: "sample.js", sha256: digest, enabled: true, hasSettings: true,
+                                              contentLanguage: nil, logo: nil)
+        let inactive = JSProviderManifest.Entry(id: "sample", name: "Sample", version: nil, supportedTypes: ["movie"],
+                                                filename: "sample.js", sha256: digest, enabled: false, hasSettings: true,
+                                                contentLanguage: nil, logo: nil)
+        let peer = JSProviderManifest.Entry(id: "new", name: "New", version: nil, supportedTypes: nil, filename: "new.js",
+                                            sha256: digest, enabled: true, hasSettings: nil, contentLanguage: nil, logo: nil)
+        pending = .init(name: nil, version: nil, scrapers: [active, peer])
+        _ = await store.install(from: url)
+        expect(store.enabledProviders == [provider], "a transient failure keeps unchanged permissions")
+        for entries in [[inactive, peer], [peer], []] {
+            pending = .init(name: nil, version: nil, scrapers: entries)
+            _ = await store.install(from: "https://other.example/manifest.json")
+            expect(store.enabledProviders == [provider], "a failed different manifest cannot revoke this grant")
+            _ = await store.install(from: url)
+            let reopened = JSProviderStore(defaults: defaults, cacheRoot: root, currentOwner: { owner })
+            expect(store.enabledProviders.isEmpty && reopened.enabledProviders.isEmpty, "verified withdrawal survives failed peers")
+            pending = nil
+            _ = await store.install(from: url)
+        }
         let cache = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)
         guard let index = (cache?.allObjects as? [URL])?.first(where: { $0.lastPathComponent == "index.json" }),
               let entries = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [[String: Any]],
@@ -105,6 +140,8 @@ struct CredentialScopeRegistry {
 }
 struct RemoteConfig {
     static let snapshot = Self()
-    func isFeatureOn(_ key: String, default: Bool) -> Bool { true }
+    static let didInstall = Notification.Name("fixtureConfigDidInstall")
+    @MainActor static var enabled = true
+    @MainActor func isFeatureOn(_ key: String, default: Bool) -> Bool { Self.enabled }
 }
 enum RemoteConfigDefaults { static let featureCommunityJSPlugins = false }

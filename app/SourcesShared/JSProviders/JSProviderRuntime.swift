@@ -114,7 +114,8 @@ private final class QuickJSHost: @unchecked Sendable {
               optionsJSON.utf8.count <= 32 * 1024, let url = URL(string: urlString), policy.isAllowed(url), reserveRequest(),
               let optionsData = optionsJSON.data(using: .utf8),
               let options = (try? JSONSerialization.jsonObject(with: optionsData)) as? [String: Any],
-              let request = safeRequest(url: url, options: options), awaitResolvedPolicy(for: url) else { return nil }
+              let request = safeRequest(url: url, options: options), awaitResolvedPolicy(for: url),
+              !control.isCancelled, Date() < deadline else { return nil }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = min(15, max(1, deadline.timeIntervalSinceNow))
         configuration.timeoutIntervalForResource = min(20, max(1, deadline.timeIntervalSinceNow))
@@ -124,6 +125,7 @@ private final class QuickJSHost: @unchecked Sendable {
         Task {
             defer { semaphore.signal() }
             do {
+                guard !control.isCancelled, Date() < deadline else { return }
                 let (bytes, response) = try await session.bytes(for: request)
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
                 var data = Data()

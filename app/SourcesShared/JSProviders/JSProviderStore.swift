@@ -37,6 +37,8 @@ final class JSProviderStore: ObservableObject {
     @Published private(set) var isInstalling = false
     private var installID: UUID?
     private var ownerSubscription: AnyCancellable?
+    private var rolloutSubscription: AnyCancellable?
+    private var previousRollout = false
     private var cached: (namespace: String, providers: [JSInstalledProvider])?
 
     var providers: [JSInstalledProvider] {
@@ -70,7 +72,8 @@ final class JSProviderStore: ObservableObject {
         func key(_ name: String) -> String { "\(name).\(namespace)" }
     }
 
-    typealias Loader = @MainActor (String, @escaping @MainActor @Sendable () -> Bool) async ->
+    typealias Loader = @MainActor (String, @escaping @MainActor @Sendable () -> Bool,
+                                    @escaping JSProviderManifestLoader.Validated) async ->
         Result<(manifestName: String?, providers: [JSInstalledProvider]), JSProviderManifestLoader.LoadError>
     private let defaults: UserDefaults
     private let currentOwner: @MainActor () -> Owner?
@@ -87,11 +90,21 @@ final class JSProviderStore: ObservableObject {
              let namespace = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
              return Owner(namespace: namespace, session: session, generation: account.generation)
          },
-         load: @escaping Loader = { raw, current in await JSProviderManifestLoader.install(from: raw, current: current) }) {
+         load: @escaping Loader = { raw, current, validated in
+             await JSProviderManifestLoader.install(from: raw, current: current, validated: validated)
+         }) {
         self.defaults = defaults
         self.currentOwner = currentOwner
         self.cacheRoot = cacheRoot
         self.load = load
+        previousRollout = rolloutEnabled
+        // RemoteConfig installs on the main actor. A later re-enable never resurrects an earlier run.
+        rolloutSubscription = NotificationCenter.default.publisher(for: RemoteConfig.didInstall)
+            .sink { [weak self] _ in
+                guard let self, self.rolloutEnabled != self.previousRollout else { return }
+                self.previousRollout = self.rolloutEnabled
+                self.revokePendingWork()
+            }
         ownerSubscription = NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)
             .sink { @Sendable [weak self] _ in
                 Task { @MainActor in self?.revokePendingWork() }
@@ -155,7 +168,11 @@ final class JSProviderStore: ObservableObject {
             guard let self else { return false }
             return !Task.isCancelled && self.installID == id && self.currentOwner() == owner && self.rolloutEnabled == rollout
         }
-        let result = await load(raw, current)
+        let result = await load(raw, current) { [weak self] manifest in
+            guard let self, current(), let approvedURL = JSProviderManifestLoader.manifestURL(from: self.manifestURLString),
+                  approvedURL == JSProviderManifestLoader.manifestURL(from: raw) else { return }
+            self.reconcile(manifest, owner: owner)
+        }
         guard current() else { return superseded }
         switch result {
         case let .success((name, installed)):
@@ -184,6 +201,25 @@ final class JSProviderStore: ObservableObject {
         case let .failure(error):
             return InstallSummary(repoName: nil, installed: 0, failed: true, message: Self.describe(error))
         }
+    }
+
+    // A validated registry can withdraw a script, narrow its scope, or replace its digest independently
+    // of download availability. Retire previous grants before requesting any replacement scripts.
+    private func reconcile(_ manifest: JSProviderManifest, owner: Owner) {
+        let previous = providers
+        let retained = previous.filter { old in
+            guard let entry = manifest.scrapers.first(where: { $0.id == old.id }), entry.isEnabled,
+                  entry.sha256.caseInsensitiveCompare(old.codeDigest) == .orderedSame,
+                  entry.supportsSettings == old.hasSettings else { return false }
+            return old.supportedTypes.allSatisfy { entry.supports(mediaType: $0) }
+        }
+        guard retained.count < previous.count else { return }
+        guard persist(retained, for: owner) else { removeAll(); return }
+        for old in previous where !retained.contains(where: { $0.id == old.id }) {
+            defaults.removeObject(forKey: settingsKey(old, owner: owner))
+        }
+        cached = (owner.namespace, retained)
+        epoch &+= 1
     }
 
     /// Re-fetch from the stored manifest URL (backend-first: providers auto-update with no app release). No-op
@@ -249,6 +285,7 @@ final class JSProviderStore: ObservableObject {
     private func loadCachedProviders(for owner: Owner) -> [JSInstalledProvider] {
         guard let dir = cacheDirectory(for: owner),
               let data = try? Data(contentsOf: dir.appendingPathComponent("index.json")),
+              (try? VortxNativeBootstrapArchive.requireUnambiguousJSON(data)) != nil,
               let index = try? JSONDecoder().decode([CachedIndexEntry].self, from: data),
               index.count <= JSProviderManifest.maximumEntries,
               Set(index.map(\.id)).count == index.count else { return [] }

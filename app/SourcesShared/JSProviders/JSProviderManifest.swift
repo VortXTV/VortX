@@ -190,10 +190,16 @@ enum JSProviderManifestLoader {
         case let .failed(status): return .failure(.manifestFetchFailed(status))
         case .tooLarge: return .failure(.manifestTooLarge)
         }
-        guard let manifest = try? JSONDecoder().decode(JSProviderManifest.self, from: data) else {
+        return decodeManifest(data, url: url)
+    }
+
+    static func decodeManifest(_ data: Data, url: URL) -> Result<(url: URL, manifest: JSProviderManifest), LoadError> {
+        guard data.count <= maximumManifestBytes,
+              (try? VortxNativeBootstrapArchive.requireUnambiguousJSON(data)) != nil,
+              let manifest = try? JSONDecoder().decode(JSProviderManifest.self, from: data) else {
             return .failure(.manifestDecodeFailed)
         }
-        guard !manifest.scrapers.isEmpty, manifest.scrapers.count <= JSProviderManifest.maximumEntries,
+        guard manifest.scrapers.count <= JSProviderManifest.maximumEntries,
               Set(manifest.scrapers.map(\.id)).count == manifest.scrapers.count,
               manifest.scrapers.allSatisfy(\.isSafeForInstallation) else {
             return .failure(.invalidEntries)
@@ -232,12 +238,16 @@ enum JSProviderManifestLoader {
 
     /// Fetch the manifest and every enabled provider's code, returning the installable set. Failed providers are
     /// skipped (fail-soft), so one bad entry does not sink the rest.
-    static func install(from raw: String, current: @MainActor @Sendable () -> Bool = { true }) async -> Result<(manifestName: String?, providers: [JSInstalledProvider]), LoadError> {
+    typealias Validated = @MainActor @Sendable (JSProviderManifest) -> Void
+
+    static func install(from raw: String, current: @MainActor @Sendable () -> Bool = { true },
+                        validated: @escaping Validated = { _ in }) async -> Result<(manifestName: String?, providers: [JSInstalledProvider]), LoadError> {
         let manifestResult = await fetchManifest(from: raw, current: current)
         guard case let .success((manifestURL, manifest)) = manifestResult else {
             if case let .failure(error) = manifestResult { return .failure(error) }
             return .failure(.manifestDecodeFailed)
         }
+        await validated(manifest)
         var installed: [JSInstalledProvider] = []
         var lastFailure: LoadError?
         for entry in manifest.scrapers where entry.isEnabled {

@@ -1,3 +1,4 @@
+// Include VortxNativeBootstrapArchive.swift for the shared JSON admission check.
 // Standalone with JSProviderSource.swift, JSProviderManifest.swift, JSProviderURLPolicy.swift and
 // SourceSettlementPolicy.swift. Only the source's injected callbacks run. No app account or JS runtime.
 import Foundation
