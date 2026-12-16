@@ -141,6 +141,7 @@ interface DetailState {
   // listed with a note until the viewer acts.
   bingeHeld: boolean;
   torrentRejected: boolean;
+  torrentCheck?: { controller: AbortController; path?: string; confirm?: () => Promise<void> };
 }
 
 /** Who started a play: the viewer (a press, a row, a variant) or the binge (the next episode on its own). */
@@ -176,6 +177,7 @@ export async function openDetail(
   dismissBadges = null;
   badgeSizes?.disconnect();
   // A second navigation to this title can subscribe before the old page detaches.
+  if (state) cancelTorrentCheck(state);
   const previous = state?.metadata;
   if (previous) queueMicrotask(() => previous.abort());
   addons = installed;
@@ -495,6 +497,7 @@ function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH)
 
 /** A new title or episode starts its source list unfiltered: the list filters and Show them last one visit. */
 function resetListSession(s: DetailState): void {
+  cancelTorrentCheck(s);
   s.torrentRejected = false;
   s.backups = undefined;
   s.separate = null;
@@ -596,6 +599,7 @@ async function showBackups(node: HTMLElement): Promise<boolean> {
 
 async function refreshStreams(): Promise<boolean> {
   if (!state || state.streamsLoading) return true;
+  cancelTorrentCheck(state);
   state.torrentRejected = false;
   const targetId = state.openEpisode?.id ?? state.id;
   await loadStreams(state.type, targetId);
@@ -604,6 +608,7 @@ async function refreshStreams(): Promise<boolean> {
 
 /** Tear down the Detail surface (called by the router when leaving the route). */
 export function closeDetail(): void {
+  if (state) cancelTorrentCheck(state);
   state?.metadata.abort();
   dismissBadges?.();
   dismissBadges = null;
@@ -627,6 +632,7 @@ function sourcesCurrent(owner: DetailState): boolean {
     hostEl?.querySelector("#rail-more")?.closest(".rail-section")?.remove();
   }
   if (owner.sourcesCurrent?.()) return true;
+  cancelTorrentCheck(owner);
   dismissBadges?.();
   dismissBadges = null;
   owner.sourcesCurrent = undefined;
@@ -667,6 +673,15 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   // Menu actions bubble through the same body listener, even if the menu
   // has already redrawn and detached the button.
   if (!hit || hit.action.startsWith("player-")) return false;
+  if (hit.action === "confirm-torrent-file") {
+    if (hostEl?.contains(hit.node)) await state.torrentCheck?.confirm?.();
+    return true;
+  }
+  cancelTorrentCheck(state);
+  if (hit.action === "cancel-torrent-file") {
+    renderFocusing({ action: "play-best" });
+    return true;
+  }
   if (hit.action === "find-episodes") return findEpisodes(hit.node);
   disarmLinkFocus(); // the viewer chose a control, so a link no longer moves focus
   // A rejected play must leave the current player's Next action live.
@@ -1172,6 +1187,16 @@ function refreshPrimaryWords(): void {
 /** A slim status line under the actions: the "no playable web source" explainer, or "still finding more". */
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
+  if (state.torrentCheck) {
+    const file = state.torrentCheck.path;
+    return `<div class="stream-note" data-torrent-check>
+      ${file ? `<p>Check the file before playing this episode</p>
+      <bdi dir="auto">${escapeHtml(file)}</bdi>
+      <button type="button" class="btn-primary" data-action="confirm-torrent-file">Play this file</button>`
+      : `<span role="status">Checking the episode file…</span>`}
+      <button type="button" class="btn-secondary" data-action="cancel-torrent-file">Cancel</button>
+    </div>`;
+  }
   if (state.torrentRejected) return `<p class="stream-note">${TORRENT_FILE_NOTE}</p>`;
   if (state.bingeHeld && !state.streamsLoading && !qualityHeld(groups)) {
     return `<p class="stream-note">${BINGE_HELD_NOTE}</p>`;
@@ -1801,9 +1826,68 @@ function closeTrailer(): void {
 
 // ---- Playback wiring ---------------------------------------------------------------------------
 
+function cancelTorrentCheck(owner: DetailState): void {
+  if (!owner.torrentCheck) return;
+  owner.torrentCheck.controller.abort();
+  owner.torrentCheck = undefined;
+  if (state === owner) hostEl?.querySelector("[data-torrent-check]")?.remove();
+}
+
+// Verify before spending the deep link or replacing the current player. A confirmation belongs
+// to the exact file, viewer and listing that rendered it, even across a slow native start.
+async function checkDesktopEpisode(owner: DetailState, stream: Stream,
+  file: NonNullable<ReturnType<typeof desktop.torrentFile>>, how: PlayHow): Promise<void> {
+  cancelTorrentCheck(owner);
+  const video = owner.openEpisode, meta = owner.meta, groups = owner.groups;
+  const reject = () => {
+    cancelTorrentCheck(owner);
+    if (how === "binge") return holdSources(owner, true);
+    owner.torrentRejected = true;
+    render();
+    announceOnPage(TORRENT_FILE_NOTE);
+  };
+  if (!video || !meta || !isSeries(owner.type) || meta.id !== owner.id || !isSeries(meta.type) ||
+      isSchedule(meta) || owner.liveEpisodes.has(video)) return reject();
+  const action = detailActionToken, token = currentPlayToken();
+  const identity = () => JSON.stringify([stream.infoHash, stream.fileIdx, stream.sources,
+    stream.name, stream.title, stream.behaviorHints?.filename, sourceRules(getSettings())]);
+  const original = identity();
+  const sameRow = () => state === owner && owner.openEpisode === video && owner.groups === groups &&
+    owner.meta === meta && groups.some(group => group.streams.includes(stream)) && owner.sourcesCurrent?.() &&
+    owner.listingCurrent?.() && (!owner.episodeChoice || owner.episodeChoice.current()) && identity() === original;
+  if (!sameRow()) return reject();
+  const check: NonNullable<DetailState["torrentCheck"]> = { controller: new AbortController() };
+  owner.torrentCheck = check;
+  owner.torrentRejected = false;
+  render();
+  const retained = () => {
+    if (owner.torrentCheck !== check) return false;
+    if (action === detailActionToken && token === currentPlayToken() && sameRow()) return true;
+    cancelTorrentCheck(owner);
+    return false;
+  };
+  const proof = await desktop.checkEpisodeFile(file, video, check.controller.signal, stream.behaviorHints?.filename);
+  if (!retained()) return;
+  if (!proof || (proof.needsChoice && how !== "viewer")) return reject();
+  const start = async () => {
+    if (!retained()) return;
+    if (!proof.permits(file, video.id)) return reject();
+    owner.torrentCheck = undefined;
+    hostEl?.querySelector("[data-torrent-check]")?.remove();
+    await playStream(stream, how, null, undefined, {
+      ...proof, permits: (next, id) => !!sameRow() && proof.permits(next, id),
+    });
+  };
+  if (!proof.needsChoice) return start();
+  check.path = proof.path;
+  check.confirm = start;
+  renderFocusing({ action: "confirm-torrent-file" });
+}
+
 /** A deliberate play always opens the chosen row. Automatic recovery and next-episode
  *  selection need separate evidence of continuity (see bingePick). */
-async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null, resumeAt?: number): Promise<void> {
+async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
+  checkedEpisode?: desktop.EpisodeFile): Promise<void> {
   const owner = state;
   const movie = torrentMovie(owner);
   const torrent = desktop.isDesktop() && isTorrent(stream);
@@ -1816,6 +1900,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     }
     return;
   }
+  if (file && !movie && owner && !checkedEpisode) return checkDesktopEpisode(owner, stream, file, how);
   if (how === "viewer") ++detailActionToken;
   else useLinkOffer(owner?.openEpisode?.id); // Rolling on discards a link's time only after admission.
   if (owner && how === "viewer") {
@@ -1851,6 +1936,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     const nativeMeta = owner?.meta;
     const token = currentPlayToken();
     await playNative(file, title, {
+      checkedEpisode,
       canControl: () => ownsSelection() && ownsProfile() && currentPlayToken() === token,
       startSeconds: how === "viewer" ? useLinkOffer(episode?.id ?? nativeMeta?.id) : undefined,
       item: nativeMeta

@@ -1,4 +1,4 @@
-import type { Stream } from "./types";
+import type { Stream, Video } from "./types";
 
 // The VortX desktop shell bridge. The desktop app (Tauri) loads this same web client and adds the two
 // things a browser cannot have: the VortX streaming server running in-process (so TORRENT sources play)
@@ -156,15 +156,17 @@ export function torrentUrl(stream: Stream, item?: TorrentItem): string | null {
   return owner && file ? fileUrl(owner.base, file) : null;
 }
 
-/** Start peer discovery with the injected trackers before playback. Best-effort: the file endpoint
- *  still finds peers without it, only more slowly. */
-async function prepareTorrent(base: string, file: TorrentFile): Promise<void> {
+/** Films only prime discovery. A requested episode must prove its selected file from this same response. */
+async function prepareTorrent(base: string, file: TorrentFile, check?: AbortSignal): Promise<unknown> {
   const hash = file.infoHash;
   const controller = new AbortController();
-  preparing = controller;
+  if (check?.aborted) return;
+  const abort = () => controller.abort();
+  if (check) check.addEventListener("abort", abort, { once: true });
+  else preparing = controller;
   const timeout = setTimeout(() => controller.abort(), 6000);
   try {
-    await fetch(`${base}/${hash}/create`, {
+    const response = await fetch(`${base}/${hash}/create`, {
       method: "POST", signal: controller.signal, credentials: "omit", redirect: "error",
       cache: "no-store", referrerPolicy: "no-referrer",
       headers: { "Content-Type": "application/json" },
@@ -173,12 +175,92 @@ async function prepareTorrent(base: string, file: TorrentFile): Promise<void> {
         peerSearch: { sources: trackerSources(hash, file.sources), min: 40, max: 150 },
       }),
     });
+    if (!check) return;
+    if (response.status !== 200 || response.redirected || response.url !== base + "/" + hash + "/create") {
+      void response.body?.cancel().catch(() => {});
+      return;
+    }
+    const limit = 1024 * 1024;
+    const reader = response.body?.getReader();
+    if (!reader) return;
+    try {
+      if (Number(response.headers.get("Content-Length")) > limit) return;
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      let bytes = 0, text = "";
+      while (!controller.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) return JSON.parse(text + decoder.decode());
+        bytes += value.byteLength;
+        if (bytes > limit) return;
+        text += decoder.decode(value, { stream: true });
+      }
+    } finally { void reader.cancel().catch(() => {}); }
   } catch {
-    // Discovery still starts from the file request.
+    // A failed check never starts an episode. A film can still start discovery from the file request.
   } finally {
+    check?.removeEventListener("abort", abort);
     clearTimeout(timeout);
     if (preparing === controller) preparing = undefined;
   }
+}
+
+export interface EpisodeFile {
+  path: string;
+  needsChoice: boolean;
+  permits(file: TorrentFile, videoId?: string): boolean;
+}
+
+/** The exact index is supplied by the source. Never search siblings for a better-looking name.
+ *  A directory or source label cannot prove a match, but contrary coordinates veto it. */
+function episodeName(path: string, season: number, episode: number): "match" | "choose" | null {
+  const leaf = path.slice(path.lastIndexOf("/") + 1);
+  if (!/\.(?:mp4|m4v|mkv|avi|mov|webm|mpg|mpeg|m2ts|ts|wmv|ogv)$/i.test(leaf) ||
+      /(?:^|[ ._/-])(?:sample|trailer|preview)(?:[ ._/-]|$)/i.test(path)) return null;
+  let confirmed = false;
+  for (const part of path.toLowerCase().split("/")) {
+    for (const m of part.matchAll(/(?:^|[^a-z0-9])(?:s(?:eason)?[ ._-]*(\d{1,3})[ ._-]*e(?:p(?:isode)?)?[ ._-]*(\d{1,4})|(\d{1,3})x(\d{1,4}))(?!\d)/g)) {
+      if (+(m[1] ?? m[3]) !== season || +(m[2] ?? m[4]) !== episode) return null;
+      const tail = part.slice(m.index + m[0].length).replace(/^v[1-9]\d*(?=$|[^a-z0-9])/, "");
+      if (/^[a-z0-9]/.test(tail)) return null;
+      if (!/^[ ._-]+(?:\d{3,4}[pi]|\d{3,4}x\d{3,4}|[48]k|(?:8|10|12)-?bit)\b/.test(tail) &&
+          /^(?:[ ._]+\d|[ ._]*(?:e(?:p(?:isode)?)?|[+&-]|and|to)[ ._-]*(?:e(?:p(?:isode)?)?[ ._-]*)?\d)/.test(tail)) return null;
+      if (part === leaf.toLowerCase()) confirmed = true;
+    }
+    for (const m of part.matchAll(/(?:^|[^a-z0-9])(?:s(?:eason)?[ ._-]*(\d{1,3})|e(?:p(?:isode)?)?[ ._-]*(\d{1,4}))(?!\d)/g)) {
+      if ((m[1] && +m[1] !== season) || (m[2] && +m[2] !== episode)) return null;
+    }
+  }
+  return confirmed ? "match" : "choose";
+}
+
+export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: AbortSignal,
+  declaredName?: string): Promise<EpisodeFile | null> {
+  const owner = currentServer();
+  const exact = torrentFile(file);
+  const { id, season, episode } = video;
+  if (!owner || !exact || !id || typeof season !== "number" || !Number.isSafeInteger(season) || season < 0 ||
+      typeof episode !== "number" || !Number.isSafeInteger(episode) || episode < 1) return null;
+  if (declaredName !== undefined && (typeof declaredName !== "string" || declaredName.length > 4096 ||
+      !episodeName(declaredName.replace(/\\/g, "/"), season, episode))) return null;
+  const { infoHash, fileIdx } = exact;
+  const result = await prepareTorrent(owner.base, exact, signal) as { infoHash?: unknown; files?: unknown } | undefined;
+  if (signal.aborted || owner !== currentServer() || typeof result?.infoHash !== "string" ||
+      result.infoHash.toLowerCase() !== infoHash || !Array.isArray(result.files)) return null;
+  const selected = result.files[fileIdx];
+  if (!selected || !Number.isSafeInteger(selected.length) || selected.length <= 0 ||
+      typeof selected.name !== "string" || !selected.name.trim() || /[\\/]/.test(selected.name)) return null;
+  if (("fileIdx" in selected && selected.fileIdx !== fileIdx) || ("index" in selected && selected.index !== fileIdx) ||
+      ("offset" in selected && (!Number.isSafeInteger(selected.offset) || selected.offset < 0 ||
+        !Number.isSafeInteger(selected.offset + selected.length)))) return null;
+  const path = selected.path === undefined ? selected.name : selected.path;
+  if (typeof path !== "string" || path.length > 4096 || /[\\\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(path) ||
+      path.split("/").some(part => !part.trim() || part === "." || part === "..") ||
+      path.slice(path.lastIndexOf("/") + 1) !== selected.name) return null;
+  const decision = episodeName(path, season, episode);
+  if (!decision) return null;
+  return { path, needsChoice: decision === "choose", permits: (next, videoId) =>
+    !signal.aborted && owner === currentServer() && next.infoHash === infoHash && next.fileIdx === fileIdx && videoId === id &&
+    video.id === id && video.season === season && video.episode === episode };
 }
 
 // ---- Native mpv sessions ----------------------------------------------------------------------------
@@ -218,16 +300,19 @@ export function nativePlaybackOwned(): boolean {
 
 /** Play a torrent stream in native mpv, optionally resuming at `startSeconds`. Resolves true once mpv owns
  *  playback, false when this request was superseded or the source cannot be played natively. */
-export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem): Promise<boolean> {
+export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem, checked?: EpisodeFile,
+  admitted: () => boolean = () => true): Promise<boolean> {
   const owner = currentServer();
   const file = torrentFile(stream, item);
   if (!owner || !file) return Promise.resolve(false);
+  const permitted = () => admitted() && (item?.type !== "series" || checked?.permits(file, item.resumeId) === true);
+  if (!permitted()) return Promise.resolve(false);
   const url = fileUrl(owner.base, file);
   preparing?.abort();
   const generation = ++requestedGeneration;
   pendingGeneration = generation;
   let started = false;
-  const current = () => generation === requestedGeneration && owner === currentServer();
+  const current = () => generation === requestedGeneration && owner === currentServer() && permitted();
   return queue(async () => {
     if (!current()) return;
     await stopNative(owner);
@@ -235,7 +320,7 @@ export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem
     activeServer = undefined;
     activeSession = undefined;
     if (!current()) return;
-    await prepareTorrent(owner.base, file);
+    if (!checked) await prepareTorrent(owner.base, file);
     if (!current()) return;
     const start = Number.isFinite(startSeconds) && startSeconds > 0 ? startSeconds : null;
     const session = await owner.invoke<unknown>("mpv_play", owner.versioned ? { url, start, contract: 1 } : { url, start });
