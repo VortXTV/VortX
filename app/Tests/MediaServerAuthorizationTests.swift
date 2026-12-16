@@ -754,6 +754,9 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         try await concurrent(record)
         try await play(record)
         try await editions(record)
+        #if SERVER_ORIGINAL_FIXTURES
+        try await ServerOriginalTests.run()
+        #endif
         print("PASS all \(checks) server checks")
     }
 }
