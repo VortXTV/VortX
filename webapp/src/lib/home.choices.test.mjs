@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Storage, deferred, session, seedOwned, storageEvent } from "./auth-adoption.fixtures.mjs";
-import { createFakeDom } from "./fixtures/fakeDom.mjs";
+import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
 
 const roster = [{ id: "owner", name: "Owner" }, { id: "other", name: "Other" }];
 const active = "vortx.web.activeProfile.v1";
@@ -721,4 +721,143 @@ test("a new opt-in in another tab cannot revive the previous grant's pending see
   window.dispatchEvent(Object.assign(new Event("storage"), { key: second.key }));
   await flush();
   assert.equal(f.requests.filter(url => url.includes("genre=")).length, 1, "only the fresh grant starts new work");
+});
+
+async function gestureBoard(reduced = false) {
+  const f = await setup(["one"]);
+  window.matchMedia = () => ({ matches: reduced });
+  f.replies.set("one", { metas: ["A", "B", "C"].map(id => item(id)) });
+  await f.load();
+  const host = f.el("featured");
+  const wheel = (deltaX, timeStamp, options = {}, target = host) =>
+    target.dispatchEvent(new FakeEvent("wheel", { bubbles: true, deltaX, deltaY: 0, deltaMode: 0, timeStamp, ...options }));
+  const point = (x, y, identifier = 1) => ({ clientX: x, clientY: y, identifier });
+  const touch = (type, touches, changedTouches = touches, target = host) =>
+    target.dispatchEvent(new FakeEvent(type, { bubbles: true, touches, changedTouches }));
+  const swipe = (dx, dy = 0, target = host) => {
+    touch("touchstart", [point(120, 30)], undefined, target);
+    touch("touchend", [], [point(120 + dx, 30 + dy)], target);
+  };
+  return { ...f, host, wheel, point, touch, swipe };
+}
+
+test("Featured wheel intent advances one local title per gesture and leaves scrolling and zoom alone", async () => {
+  const f = await gestureBoard();
+  assert.equal(f.hero(), "A");
+  for (const [at, options] of [[1, { deltaY: 110 }], [501, { deltaY: 90 }], [1001, { ctrlKey: true }],
+    [1501, { shiftKey: true }], [2001, { metaKey: true }]]) {
+    assert.equal(f.wheel(100, at, options), true);
+  }
+  assert.equal(f.hero(), "A");
+  f.wheel(16, 2501);
+  assert.equal(f.hero(), "A");
+  assert.equal(f.wheel(40, 2521), false);
+  assert.equal(f.hero(), "B");
+  for (let t = 2541; t <= 3001; t += 20) f.wheel(75, t);
+  assert.equal(f.hero(), "B", "momentum does not skip more titles");
+  f.wheel(4, 3501, { deltaMode: 1 });
+  assert.equal(f.hero(), "C");
+  f.wheel(-1, 4001, { deltaMode: 2 });
+  assert.equal(f.hero(), "B");
+  assert.equal(f.requests.length, 1);
+});
+
+test("Featured swipes leave zoom, vertical motion, cancelled touches and focused Play alone", async () => {
+  const f = await gestureBoard(true);
+  const { point, touch } = f;
+  assert.equal(f.timers.size, 0);
+  f.swipe(-12);
+  f.swipe(-95, 84);
+  f.swipe(-82, 130);
+  touch("touchstart", [point(10, 10)]);
+  touch("touchmove", [point(80, 10), point(70, 20, 2)]);
+  touch("touchend", [], [point(120, 10)]);
+  touch("touchstart", [point(10, 10)]);
+  touch("touchcancel", [], [point(100, 10)]);
+  touch("touchend", [], [point(120, 10)]);
+  touch("touchstart", [point(10, 10)]);
+  touch("touchmove", [point(10, 100)]);
+  touch("touchend", [], [point(120, 10)]);
+  const link = f.host.querySelector("a");
+  f.swipe(-120, 0, link);
+  link.focus();
+  f.swipe(-120);
+  f.wheel(100, 10);
+  assert.equal(f.hero(), "A");
+  assert.equal(f.host.querySelector("a"), link);
+  link.blur();
+  f.swipe(88, 10);
+  assert.equal(f.hero(), "C", "back wraps from the first title");
+  f.swipe(-81);
+  assert.equal(f.hero(), "A");
+  assert.equal(f.timers.size, 0, "reduced motion still allows manual moves");
+  assert.equal(f.requests.length, 1);
+});
+
+test("Featured retires stale fades, profile changes and old gesture listeners", async () => {
+  const f = await gestureBoard();
+  let fade;
+  window.setTimeout = fn => { fade = fn; return 101; };
+  f.advance();
+  assert.equal(typeof fade, "function");
+  f.swipe(81);
+  assert.equal(f.hero(), "C", "a gesture starts at the displayed title, even halfway through a fade");
+  fade();
+  assert.equal(f.hero(), "C");
+  f.advance();
+  const link = f.host.querySelector("a");
+  link.focus();
+  fade();
+  assert.equal(f.host.querySelector("a"), link);
+  link.blur();
+  f.local.values.set(active, "other");
+  f.swipe(-89);
+  f.wheel(92, 1);
+  assert.equal(f.hero(), "C", "a stale viewer cannot reveal another title");
+  f.board.mountFeatured([item("only")]);
+  f.swipe(-80);
+  assert.equal(f.wheel(100, 1000), true);
+  assert.equal(f.hero(), "only");
+  f.board.mountFeatured([item("A"), item("B"), item("C")]);
+  f.swipe(-95);
+  assert.equal(f.hero(), "B");
+  f.board.disposeFeatured();
+  f.swipe(95);
+  assert.equal(f.wheel(100, 2000), true);
+  assert.equal(f.hero(), "B");
+  assert.equal(f.timers.size, 0);
+});
+
+test("a touch in progress keeps the displayed title until release and can move it only once", async () => {
+  const f = await gestureBoard();
+  const tick = [...f.timers.values()][0];
+  f.touch("touchstart", [f.point(130, 22)]);
+  tick();
+  assert.equal(f.hero(), "A");
+  f.touch("touchend", [], [f.point(40, 22)]);
+  assert.equal(f.hero(), "B");
+  assert.equal(f.timers.size, 1);
+  f.touch("touchstart", [f.point(130, 22)]);
+  f.touch("touchend", [], [f.point(40, 22, 2)]);
+  assert.equal(f.hero(), "B");
+  f.host.dispatchEvent(new FakeEvent("mouseenter"));
+  f.swipe(90);
+  assert.equal(f.hero(), "A");
+  assert.equal(f.timers.size, 0);
+  f.host.dispatchEvent(new FakeEvent("mouseleave"));
+  assert.equal(f.timers.size, 1);
+});
+
+test("an externally replaced Featured slot retires its rotation without repainting the replacement", async () => {
+  const f = await gestureBoard();
+  const tick = [...f.timers.values()][0];
+  f.host.remove();
+  const replacement = document.createElement("section");
+  replacement.id = "featured";
+  replacement.textContent = "Other surface";
+  document.body.appendChild(replacement);
+  tick();
+  assert.equal(f.timers.size, 0);
+  f.swipe(-100);
+  assert.equal(replacement.textContent, "Other surface");
 });

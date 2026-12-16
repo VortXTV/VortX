@@ -805,3 +805,24 @@ test("same-tab logout hides the synopsis synchronously before any replacement ma
   assert.equal(requests.length, 1);
   await leaving;
 });
+
+test("Discover gestures stay with the current catalogue and yield to the open preview", async () => {
+  await setup([film, { ...film, name: "Next title", id: "tt124" }]);
+  const featured = document.getElementById("featured");
+  const title = () => featured.querySelector(".featured-title").textContent;
+  const scroll = timeStamp => featured.dispatchEvent(new FakeEvent("wheel", {
+    bubbles: true, deltaX: 85, deltaY: 2, deltaMode: 0, timeStamp,
+  }));
+  assert.equal(scroll(1), false);
+  assert.equal(title(), "Next title");
+  open();
+  assert.equal(scroll(1001), true);
+  assert.equal(title(), "Next title");
+  back().click();
+  assert.equal(scroll(2001), false);
+  assert.equal(title(), film.name);
+  location.hash = "#/discover/series";
+  assert.equal(scroll(3001), true);
+  assert.equal(title(), film.name);
+  assert.equal(requests.length, 1);
+});

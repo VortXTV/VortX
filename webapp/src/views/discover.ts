@@ -169,7 +169,7 @@ export async function loadMoreDiscover(action?: HTMLElement): Promise<void> {
   if (initial) grid.innerHTML = "";
   if (fresh.length) {
     appendCards(grid, fresh, state);
-    if (initial) mountFeatured(fresh.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5));
+    if (initial) mountFeatured(fresh.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5), state.current);
   } else if (initial) {
     grid.textContent = pages.failed ? "Could not load this catalog." : "No titles in this catalog yet.";
   }

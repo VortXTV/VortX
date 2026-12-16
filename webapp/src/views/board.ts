@@ -145,7 +145,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
   };
   if (!current()) { retire(); return; }
   order.layout?.bind(current, railTitle);
-  const board = personaliseBoard(metadata, refs, current, posterCard, mountFeatured, retire);
+  const board = personaliseBoard(metadata, refs, current, posterCard, pool => mountFeatured(pool, current), retire);
   releaseBoard = board.dispose;
   await Promise.all(
     refs.map(async (ref, i) => {
@@ -204,16 +204,12 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
 // A faithful port of the Apple `FeaturedHeroView`: a full-bleed `background` still with the dual scrim,
 // a logo-or-serif-title, the ★rating · year · runtime · genres meta row, a Play action, and a 3-line
 // synopsis (max-width 760, like the app). It rotates through a small pool of top items with an ambient
-// cross-fade, pausing on hover and when the tab is hidden; reduced-motion shows a single static item.
+// cross-fade. Reduced motion pauses rotation while manual gestures remain available.
 
 const HERO_ROTATE_MS = 6000; // matches FeaturedHeroModel's ~6s ambient rotation
 const HERO_FADE_MS = 280; // cross-fade out before swapping art + overlay, then fade back in
 
-let heroPool: MetaItem[] = [];
-let heroIndex = 0;
-let heroTimer: number | undefined;
-let heroFadeTimer: number | undefined;
-let heroGeneration = 0;
+let releaseFeatured: (() => void) | undefined;
 
 /** One featured item's billboard markup (art layer + scrim + bottom-left content block). */
 function featuredHero(item: MetaItem): string {
@@ -255,61 +251,140 @@ function featuredMeta(item: MetaItem): string {
   return `<div class="featured-meta">${star}${factSpan}</div>`;
 }
 
-/** Paint the featured hero from a pool of top items and start the ambient rotation. Shared by Home +
- *  Discover (both render a `#featured` slot; only one is in the DOM at a time). */
-export function mountFeatured(pool: MetaItem[]): void {
-  stopHeroTimer();
-  heroGeneration++;
+/** Paint the existing Home or Discover pool. A change of viewer, source or route retires this mount. */
+export function mountFeatured(pool: MetaItem[], current: () => boolean = () => true): void {
+  releaseFeatured?.();
+  releaseFeatured = undefined;
   const host = document.getElementById("featured");
   if (!host) return;
-  heroPool = pool;
   if (!pool.length) { host.innerHTML = ""; host.hidden = true; return; }
-  heroIndex = 0;
+  let index = 0;
   host.hidden = false;
-  host.innerHTML = featuredHero(pool[0]);
-  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (reduced || pool.length < 2) return;
-  host.addEventListener("focusin", stopHeroTimer);
-  host.addEventListener("focusout", startHeroTimer);
-  host.addEventListener("mouseenter", stopHeroTimer);
-  host.addEventListener("mouseleave", startHeroTimer);
-  startHeroTimer();
-}
+  host.innerHTML = featuredHero(pool[index]);
+  if (pool.length < 2) return;
 
-function startHeroTimer(): void {
-  stopHeroTimer();
-  if (heroPool.length < 2 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  const generation = heroGeneration;
-  const host = document.getElementById("featured");
-  heroTimer = window.setInterval(() => {
-    if (generation !== heroGeneration) return;
-    if (document.hidden || host?.contains?.(document.activeElement)) return;
-    if (!host || document.getElementById("featured") !== host || heroPool.length < 2) {
-      disposeFeatured();
+  const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let timer: number | undefined;
+  let fade: number | undefined;
+  let revision = 0;
+  let hovering = false;
+  let finger: Touch | undefined;
+  let retired = false;
+  const available = () => !retired && !document.hidden && !host.hidden &&
+    document.getElementById("featured") === host && !host.contains?.(document.activeElement) &&
+    !document.getElementById("discover-preview") && document.getElementById("player")?.getAttribute("aria-hidden") !== "false";
+  const paint = (step: number) => {
+    index = (index + step + pool.length) % pool.length;
+    host.innerHTML = featuredHero(pool[index]);
+  };
+  const pause = () => {
+    revision++;
+    if (timer !== undefined) window.clearInterval(timer);
+    if (fade !== undefined) window.clearTimeout(fade);
+    timer = fade = undefined;
+    host.classList.remove("is-swapping");
+  };
+  const resume = () => {
+    pause();
+    if (retired || hovering || finger || motion.matches) return;
+    const mine = revision;
+    timer = window.setInterval(() => {
+      if (mine !== revision) return;
+      if (document.getElementById("featured") !== host) {
+        releaseFeatured?.();
+        releaseFeatured = undefined;
+        return;
+      }
+      if (motion.matches || !available() || !current()) return;
+      host.classList.add("is-swapping");
+      fade = window.setTimeout(() => {
+        if (mine !== revision) return;
+        fade = undefined;
+        host.classList.remove("is-swapping");
+        // Focus may have entered Play while the old title was fading out.
+        if (!motion.matches && available() && current()) paint(1);
+      }, HERO_FADE_MS);
+    }, HERO_ROTATE_MS);
+  };
+  const enter = () => { hovering = true; pause(); };
+  const leave = () => { hovering = false; resume(); };
+  const manual = (step: number) => {
+    if (!available() || !current()) return false;
+    paint(step);
+    resume();
+    return true;
+  };
+  const interactive = (e: Event) => (e.target as HTMLElement | null)?.closest?.("a, button, input, [role=button]");
+
+  // A trackpad emits a burst, often with a long momentum tail. Let vertical scroll and zoom pass.
+  const distance = 48;
+  const sideways = (x: number, y: number) => Math.abs(x) > 1.5 * Math.abs(y);
+  let lastWheel = -Infinity, pixels = 0, consumed = false;
+  const wheel = (e: WheelEvent) => {
+    if (e.timeStamp - lastWheel > 250) { pixels = 0; consumed = false; }
+    lastWheel = e.timeStamp;
+    if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || interactive(e) ||
+        !available() || !sideways(e.deltaX, e.deltaY)) {
+      consumed = true;
       return;
     }
-    heroIndex = (heroIndex + 1) % heroPool.length;
-    const item = heroPool[heroIndex];
-    host.classList.add("is-swapping");
-    heroFadeTimer = window.setTimeout(() => {
-      if (generation !== heroGeneration || document.getElementById("featured") !== host) return;
-      heroFadeTimer = undefined;
-      host.innerHTML = featuredHero(item);
-      host.classList.remove("is-swapping");
-    }, HERO_FADE_MS);
-  }, HERO_ROTATE_MS);
-}
+    if (consumed) return;
+    pixels += e.deltaX * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? distance : 1);
+    if (Math.abs(pixels) < distance) return;
+    consumed = true;
+    if (manual(Math.sign(pixels))) e.preventDefault();
+  };
 
-function stopHeroTimer(): void {
-  if (heroTimer !== undefined) {
-    window.clearInterval(heroTimer);
-    heroTimer = undefined;
-  }
-  if (heroFadeTimer !== undefined) {
-    window.clearTimeout(heroFadeTimer);
-    heroFadeTimer = undefined;
-  }
-  document.getElementById("featured")?.classList.remove("is-swapping");
+  const cancel = () => {
+    if (!finger) return;
+    finger = undefined;
+    resume();
+  };
+  const start = (e: TouchEvent) => {
+    if (e.touches.length !== 1 || e.defaultPrevented || interactive(e) || !available()) return cancel();
+    finger = e.touches[0];
+    pause();
+  };
+  const move = (e: TouchEvent) => {
+    const point = e.touches[0];
+    if (!finger || e.touches.length !== 1 || point.identifier !== finger.identifier ||
+        (Math.abs(point.clientY - finger.clientY) > 10 &&
+         !sideways(point.clientX - finger.clientX, point.clientY - finger.clientY))) cancel();
+  };
+  const end = (e: TouchEvent) => {
+    const to = e.changedTouches[0];
+    if (!finger || e.defaultPrevented || e.touches.length || !to || to.identifier !== finger.identifier) return cancel();
+    const x = finger.clientX - to.clientX;
+    const sidewaysSwipe = Math.abs(x) >= distance && sideways(x, finger.clientY - to.clientY);
+    finger = undefined;
+    if (!sidewaysSwipe || !manual(Math.sign(x))) resume();
+  };
+  host.classList.add("featured-swipe");
+  host.addEventListener("focusin", pause);
+  host.addEventListener("focusout", resume);
+  host.addEventListener("mouseenter", enter);
+  host.addEventListener("mouseleave", leave);
+  host.addEventListener("wheel", wheel, { passive: false });
+  host.addEventListener("touchstart", start, { passive: true });
+  host.addEventListener("touchmove", move, { passive: true });
+  host.addEventListener("touchend", end, { passive: true });
+  host.addEventListener("touchcancel", cancel);
+  releaseFeatured = () => {
+    retired = true;
+    finger = undefined;
+    pause();
+    host.classList.remove("featured-swipe");
+    host.removeEventListener?.("focusin", pause);
+    host.removeEventListener?.("focusout", resume);
+    host.removeEventListener?.("mouseenter", enter);
+    host.removeEventListener?.("mouseleave", leave);
+    host.removeEventListener?.("wheel", wheel);
+    host.removeEventListener?.("touchstart", start);
+    host.removeEventListener?.("touchmove", move);
+    host.removeEventListener?.("touchend", end);
+    host.removeEventListener?.("touchcancel", cancel);
+  };
+  resume();
 }
 
 /** Stop the rotation and drop references. The router calls this before leaving Home so the interval
@@ -318,10 +393,8 @@ export function disposeFeatured(): void {
   boardGeneration++;
   releaseBoard?.();
   releaseBoard = undefined;
-  heroGeneration++;
-  stopHeroTimer();
-  heroPool = [];
-  heroIndex = 0;
+  releaseFeatured?.();
+  releaseFeatured = undefined;
 }
 
 // A detail hash encodes type and id separately. Duplicate cards share a key, movie/series

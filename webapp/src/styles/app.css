@@ -1642,6 +1642,7 @@ input:focus-visible {
   overflow: hidden;
   isolation: isolate;
 }
+.featured.featured-swipe { touch-action: pan-y pinch-zoom; }
 .featured[hidden] {
   display: none;
 }
