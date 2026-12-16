@@ -995,7 +995,7 @@ internal fun PlayerChrome(
                     // Their rows carry the timing state: selected while the subtitle is on screen and the
                     // "Fits this video" mark once its own check accepted it in this load (design S1, S4).
                     addonSubtitles.forEach { sub ->
-                        val key = SubtitleTimingMemory.addonSubtitleKey(sub.url)
+                        val key = StreamSubtitleChoices.timingKey(sub)
                         add(
                             SheetOption(
                                 label = "${sub.lang} · ${sub.displayTitle}",
@@ -1617,7 +1617,8 @@ internal fun PlayerChrome(
                             // The add-on subtitle on screen goes along, named as its row here; the player only
                             // receives it in the extras its own documentation names.
                             val chosen = addonSubtitles
-                                .firstOrNull { subtitleTiming.isActive(SubtitleTimingMemory.addonSubtitleKey(it.url)) }
+                                .firstOrNull { it.streamAttachment == null &&
+                                    subtitleTiming.isActive(SubtitleTimingMemory.addonSubtitleKey(it.url)) }
                                 ?.let { HandoffSubtitle(it.url, "${it.lang} · ${it.displayTitle}") }
                             PlayerHandoff.openInExternalPlayerForResult(context, playable, state.positionMs, subtitle = chosen) { request ->
                                 externalResults.launch(state.durationMs, current, onSeek) { key, deliver ->

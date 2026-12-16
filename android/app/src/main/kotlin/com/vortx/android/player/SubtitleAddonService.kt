@@ -24,6 +24,8 @@ data class AddonSubtitle(
     /** Actual final subtitle-index URL; resolution base only, never private-address authority. */
     val actualFinalIndexUri: String? = null,
     val forced: Boolean = false,
+    /** The original direct stream provided this file. It has no subtitle-index response. */
+    internal val streamAttachment: com.vortx.android.model.StreamSubtitle? = null,
 ) {
     val displayTitle: String get() = releaseName?.takeIf { it.isNotBlank() }
         ?.let { "$addonName · $it" } ?: addonName

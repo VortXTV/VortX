@@ -67,8 +67,10 @@ internal object AddonSubtitleFileClient {
         fun live() = runCatching { permitsUse() && !preparationCancelled() }.getOrDefault(false)
         if (!live()) return null
         val installed = subtitle.originalInstalledBase?.takeIf { it.isNotBlank() } ?: return null
-        // Require both provenance fields populated by the actual index service; index URI is not authority.
-        if (subtitle.actualFinalIndexUri?.toHttpUrlOrNull() == null) return null
+        // The selected stream or the actual index must have supplied the file, never a fabricated index URI.
+        if (subtitle.streamAttachment != null) {
+            if (!StreamSubtitleChoices.matchesFile(subtitle)) return null
+        } else if (subtitle.actualFinalIndexUri?.toHttpUrlOrNull() == null) return null
         val resource = subtitle.url.toHttpUrlOrNull() ?: return null
         val deadline = AddonSubtitleIndexTransport.deadlineAfterTimeout()
         val response = AddonSubtitleIndexTransport.getFile(

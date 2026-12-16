@@ -2015,6 +2015,7 @@ fun PlayerScreen(
         if (kind == null) seriesSubtitleMemory.recordOff(series)
         else seriesSubtitleMemory.recordOn(series, language, kind, forced, forcedInstallation)
     }
+    var streamSubtitles by remember(playbackSessionKey, engine) { mutableStateOf<List<AddonSubtitle>>(emptyList()) }
     var addonSubtitles by remember(playbackSessionKey, engine) { mutableStateOf<List<AddonSubtitle>>(emptyList()) }
     // The viewer's own subtitle files (design S6), in app memory only. They outlive an engine or source change of
     // the same title and are gone when the title or episode changes or the player closes; nothing is stored.
@@ -2233,7 +2234,8 @@ fun PlayerScreen(
         }
         val originalOwner = originalPlaybackOwner ?: return null
         val preparationPermitsUse: () -> Boolean = {
-            originalOwner.isActive && engine.isSubtitlePreparationCurrent(original)
+            originalOwner.isActive && engine.isSubtitlePreparationCurrent(original) &&
+                (sub.streamAttachment == null || permitsUse())
         }
         if (!preparationPermitsUse()) return null
         val source = AddonSubtitleFileClient.fetch(
@@ -2272,7 +2274,7 @@ fun PlayerScreen(
         val key = when {
             ownFile != null -> ownFile.subtitleKey
             syntheticPoolLocal -> SubtitleTimingMemory.poolSubtitleKey(sub.id.removePrefix("pool:"))
-            else -> SubtitleTimingMemory.addonSubtitleKey(sub.url)
+            else -> StreamSubtitleChoices.timingKey(sub)
         }
         key ?: return null
         val localDownload = ownFile != null && engine is DownloadCaptionRenderer &&
@@ -2521,13 +2523,14 @@ fun PlayerScreen(
             override suspend fun mountPrepared(key: String, base: SubtitleMountBase, srt: ByteArray?): PlayerSubtitleMountResult {
                 val bytes = srt ?: return PlayerSubtitleMountResult.FAILED
                 val file = subtitleTimingFiles[key] ?: return PlayerSubtitleMountResult.FAILED
-                if (!admits()) return PlayerSubtitleMountResult.SUPERSEDED
+                if (!admits() || (file.sub.streamAttachment != null && !file.permitsUse())) return PlayerSubtitleMountResult.SUPERSEDED
                 val request = engine.beginSubtitleSelection() ?: return PlayerSubtitleMountResult.SUPERSEDED
                 return engine.mountPreparedSubtitle(bytes, file.sub.lang, request, key, base)
             }
 
             override fun reselect(key: String, base: SubtitleMountBase): Boolean {
-                if (!admits()) return false
+                val file = subtitleTimingFiles[key]
+                if (!admits() || (file?.sub?.streamAttachment != null && !file.permitsUse())) return false
                 val request = engine.beginSubtitleSelection() ?: return false
                 return engine.reselectMountedSubtitle(key, base, request)
             }
@@ -2576,7 +2579,8 @@ fun PlayerScreen(
             // under the same sign-in and consent gate.
             override fun candidateSources(failedKey: String): SubtitleCandidateFallback.Sources? {
                 val owner = originalPlaybackOwner ?: return null
-                if (!admits() || subtitleTimingFiles[failedKey]?.restoredForced == true) return null
+                if (!admits() || subtitleTimingFiles[failedKey]?.restoredForced == true ||
+                    subtitleTimingFiles[failedKey]?.sub?.streamAttachment != null) return null
                 val readEpoch = pooledPublicationEpoch?.takeIf { epoch -> admitCurrentPoolEngine(epoch) { true } }
                 return SubtitleCandidateFallback.Sources(
                     addon = addonSubtitles,
@@ -2644,9 +2648,19 @@ fun PlayerScreen(
             val (type, videoId) = SubtitleAddonService.queryFor(ref) ?: return@LaunchedEffect
             val repo = (context.applicationContext as? VortXApplication)?.catalogRepository ?: return@LaunchedEffect
             if (!admitLookup { true }) return@LaunchedEffect
-            val sources = SubtitleAddonService.installedSources(repo.installedAddons().getOrNull().orEmpty())
-            if (sources.isEmpty() || !admitLookup { true }) return@LaunchedEffect
+            val installed = repo.installedAddons().getOrNull().orEmpty()
+            if (!admitLookup { true }) return@LaunchedEffect
+            val sources = SubtitleAddonService.installedSources(installed)
             val store = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
+            if (sourceSwitchState.currentSource?.streamSubtitles?.isNotEmpty() == true &&
+                com.vortx.android.profile.ProfileStore.sharedOrNull()?.active?.isKids == false) {
+                val attached = StreamSubtitleChoices.offered(sourceSwitchState, installed,
+                    context.getString(com.vortx.android.R.string.track_tag_forced))
+                val found = TrackSelector.keepingPreferredSubtitleLanguages(attached, store.subtitlesOnlyPreferred,
+                    store.current.subtitleLanguages, AddonSubtitle::lang)
+                admitLookup { streamSubtitles = found; true }
+            }
+            if (sources.isEmpty()) return@LaunchedEffect
             val lookupContext = currentCoroutineContext()
             SubtitleAddonService.discoverForPlayback(
                 sources, type, videoId, currentPlayable.subtitleMetadata,
@@ -4337,15 +4351,31 @@ fun PlayerScreen(
                 // Show the unlock pill once on engage so the viewer learns where unlock lives.
                 revealUnlockHint()
             },
-            addonSubtitles = addonSubtitles,
+            addonSubtitles = StreamSubtitleChoices.menu(streamSubtitles, addonSubtitles),
             onSelectAddonSubtitle = { sub ->
                 admitCaptionAction {
-                    if (sub !in addonSubtitles) return@admitCaptionAction false
+                    if (sub !in StreamSubtitleChoices.menu(streamSubtitles, addonSubtitles)) return@admitCaptionAction false
                     cancelAutomaticPoolSelection()
                     cancelAddonSubtitlePreparation()
                     showControls()
                     trackSelectionPhases = trackSelectionPhases.holdSubtitle()
                     val request = engine.beginSubtitleSelection() ?: return@admitCaptionAction false
+                    if (sub.streamAttachment != null) {
+                        val selected = sourceSwitchState
+                        subtitleCandidateScope.launch {
+                            val snapshot = subtitleApplication?.catalogRepository?.addonManagementSnapshot()?.getOrNull()
+                                ?: return@launch
+                            val permit = StreamSubtitleChoices.permit(sub, selected, snapshot, { sourceSwitchState }) {
+                                originalPlaybackOwner?.isActive == true && !playerExitRequested &&
+                                    com.vortx.android.profile.ProfileStore.sharedOrNull()?.active?.isKids == false &&
+                                    !castManager.state.value.isConnected
+                            } ?: return@launch
+                            if (permit() && admitCurrentSubtitleEngine { engine.isSubtitleSelectionCurrent(request) }) {
+                                mountAddonSubtitle(sub, request, permit)
+                            }
+                        }
+                        return@admitCaptionAction true
+                    }
                     val installation = AutomaticCaptionChoice.forcedInstallation(sub, subtitleSeriesKey)
                     val admitted = withCurrentSubtitleOwnerState {
                         rememberSeriesSubtitle(sub.lang, com.vortx.android.sources.SeriesSubtitleChoice.Kind.ADDON,

@@ -22,6 +22,7 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.model.continueWatchingEpisodeFromVideoIdentity
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.model.StreamSubtitle
 import com.vortx.android.profile.ContinueWatchingDedupe
 import org.json.JSONArray
 import org.json.JSONObject
@@ -683,10 +684,11 @@ internal object EngineState {
             if (streamId != null && entry.streamRequestId() != streamId) continue
             val request = entry.optJSONObject("request")
             val addon = addonName(request)
+            val transport = request?.opt("base") as? String
             val content = entry.readyArray("content") ?: continue
             val sources = mutableListOf<StreamSource>()
             for (s in 0 until content.length()) {
-                content.optJSONObject(s)?.let { sources += parseStream(it, addon) }
+                content.optJSONObject(s)?.let { sources += parseStream(it, addon, transport) }
             }
             if (sources.isNotEmpty()) {
                 // base = the add-on's transport URL, the stable identity the per-profile
@@ -1079,7 +1081,7 @@ internal object EngineState {
         return out
     }
 
-    private fun parseStream(obj: JSONObject, addon: String): StreamSource {
+    private fun parseStream(obj: JSONObject, addon: String, transport: String?): StreamSource {
         val url = obj.optStringOrNull("url")
         val infoHash = obj.optStringOrNull("infoHash")
         val externalUrl = obj.optStringOrNull("externalUrl")
@@ -1135,7 +1137,53 @@ internal object EngineState {
                 null
             },
             requestHeaders = parseProxyRequestHeaders(behaviorHints),
+            streamSubtitles = streamSubtitles(obj, transport, behaviorHints),
         ).withDeclaredIndex(if (obj.opt("infoHash") is String) obj.opt("fileIdx") else null)
+    }
+
+    private val subtitleLanguage = Regex("[a-zA-Z]{2,3}([-_][a-zA-Z0-9]{2,8}){0,3}")
+
+    private fun directCaptionUrl(raw: String?): java.net.URI? {
+        if (raw.isNullOrEmpty() || raw.length > 4096 || raw.toByteArray().size > 4096) return null
+        val url = runCatching { java.net.URI(raw) }.getOrNull() ?: return null
+        val host = url.host?.lowercase() ?: return null
+        if (!url.scheme.equals("https", true) || url.rawUserInfo != null || url.port != -1 ||
+            url.rawQuery != null || url.rawFragment != null || '.' !in host || !host.last().isLetter() ||
+            listOf(".localhost", ".local", ".internal", ".lan", ".home.arpa").any(host::endsWith)) return null
+        return url
+    }
+
+    /** Keep plain files supplied with this direct stream separate from preloaded and castable tracks. */
+    private fun streamSubtitles(stream: JSONObject, transport: String?, hints: JSONObject?): List<StreamSubtitle> {
+        val rows = stream.optJSONArray("subtitles") ?: return emptyList()
+        if (transport.isNullOrBlank() || hints?.has("proxyHeaders") == true ||
+            listOf("infoHash", "nzbUrl", "nzbUrls", "servers", "externalUrl", "ytId", "vortxProvider", "headers",
+                "requestHeaders", "proxyHeaders", "drm", "drmInfo", "license", "licenseUrl").any(stream::has)) return emptyList()
+        val media = directCaptionUrl(stream.opt("url") as? String) ?: return emptyList()
+        if (media.path.substringAfterLast('.').lowercase() !in setOf("mp4", "m4v", "mov", "mkv", "webm")) return emptyList()
+        val installation = StreamSubtitle.installation(transport)
+        val ids = mutableSetOf<String>()
+        val urls = mutableSetOf<String>()
+        val result = mutableListOf<StreamSubtitle>()
+        for (index in 0 until minOf(rows.length(), 512)) {
+            val row = rows.optJSONObject(index) ?: continue
+            if (row.has("headers") || row.has("requestHeaders") || row.has("proxyHeaders")) continue
+            val raw = row.opt("url") as? String ?: continue
+            val file = directCaptionUrl(raw) ?: continue
+            if (!media.host.equals(file.host, true) || media.path == file.path || file.path.substringAfterLast('/').isEmpty()) continue
+            val language = row.opt("lang") as? String ?: continue
+            if (language.length > 35 || !subtitleLanguage.matches(language)) continue
+            val id = row.opt("id") as? String ?: raw
+            if (id.isEmpty() || id.length > 4096 || id.toByteArray().size > 4096 || id in ids || raw in urls) continue
+            val label = sequenceOf("label", "name", "subtitleFileName").mapNotNull { row.opt(it) as? String }
+                .firstOrNull { text -> text.isNotBlank() && text.length <= 128 && text.toByteArray().size <= 128 &&
+                    text.none { it.isISOControl() || it in "/\\?@=" || it.category == CharCategory.FORMAT } }
+            ids.add(id)
+            urls.add(raw)
+            result.add(StreamSubtitle(id, raw, language, label, row.opt("forced") == true, installation))
+            if (result.size == 48) break
+        }
+        return result
     }
 
     /// Read the first authoritative NZB md5 marker from the stream's `sources` array. Torrent trackers

@@ -484,6 +484,23 @@ class SourceInstallation internal constructor(
     internal val serviceRoutes: com.vortx.android.usenet.AddonUsenetSelection? = null,
 )
 
+/** Menu-only metadata. Never a media input, a delivery header or a durable playback grant. */
+data class StreamSubtitle(
+    val id: String,
+    val url: String,
+    val lang: String,
+    val label: String?,
+    val forced: Boolean,
+    internal val installation: String,
+) {
+    override fun toString(): String = "StreamSubtitle(lang=$lang)"
+
+    internal companion object {
+        fun installation(base: String): String = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(base.toByteArray(Charsets.UTF_8)).toHexString()
+    }
+}
+
 /// A single playable source for a title, mirroring the engine's `CoreStream`. The UI shows
 /// [addon] (which add-on returned it), the human [title]/[description] the add-on wrote, and the
 /// [quality] tier the ranking derived. [isTorrent] flips the row icon and adds a TORRENT badge,
@@ -556,6 +573,7 @@ data class StreamSource(
     @Transient internal val serverDecoderRow: String? = null,
     // Issued only after a community script was admitted for this viewer and exact request.
     @Transient internal val communityJsAdmission: ((StreamSource) -> Boolean)? = null,
+    @Transient internal val streamSubtitles: List<StreamSubtitle> = emptyList(),
 ) {
     internal val hasServerDecoders: Boolean get() = isMediaServer && !nativePlaybackToken.isNullOrBlank() &&
         !vortxProvider.isNullOrBlank() && serverDecoderRow == id
