@@ -27,6 +27,7 @@ import Foundation
 @MainActor final class TorBoxSearchSource {
     @Published var streams: [String] = []
     @Published var settlementEpoch = 0
+    func retireSwarmCounts(_ hits: Set<String>) {}
 }
 
 @MainActor final class SourceIndexServeSource {
@@ -39,7 +40,16 @@ import Foundation
     @Published var settlementEpoch = 0
 }
 
+@MainActor final class DebridKeys: ObservableObject {
+    static let shared = DebridKeys()
+}
+
+enum DebridService {}
+struct DebridFile {}
+typealias FileHits = [String: (service: DebridService, files: [DebridFile])]
+
 @MainActor final class DebridCacheAwareness {
+    var observeFileHits: ((FileHits) -> Void)?
     @Published var cachedHashes: Set<String> = []
     @Published var cachedUsenetURLs: Set<String> = []
 }
@@ -69,6 +79,7 @@ import Foundation
     }
 
     private func projectQuickFilters() {}
+    private func observeFileHits(_ hits: FileHits) {}
 
     // PRODUCTION_BIND
 }
