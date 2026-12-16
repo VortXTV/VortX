@@ -147,6 +147,7 @@ export function trackerSources(hash: string, streamSources: readonly string[] | 
 
 const INFO_HASH = /^[0-9a-f]{40}$/;
 const MAX_FILE_INDEX = 0xffff_ffff;
+const MAX_PACK_FILES = 4096;
 
 type TorrentItem = { type: string; id: string; resumeId?: string };
 type TorrentIntent = { infoHash: string; sources?: string[] };
@@ -233,6 +234,35 @@ async function prepareTorrent(base: string, file: TorrentIntent, check?: AbortSi
 
 const TORRENT_MEDIA = /\.(?:mp4|m4v|mkv|avi|mov|webm|mpg|mpeg|m2ts|ts|wmv|ogv)$/i;
 
+// The array index is the server's file number, including artwork and empty rows.
+async function checkedFiles(owner: Server, intent: TorrentIntent, signal: AbortSignal) {
+  const result = await prepareTorrent(owner.base, intent, signal) as { infoHash?: unknown; files?: unknown } | undefined;
+  if (signal.aborted || owner !== currentServer() || typeof result?.infoHash !== "string" ||
+      result.infoHash.toLowerCase() !== intent.infoHash || !Array.isArray(result.files) ||
+      result.files.length > MAX_PACK_FILES || result.files.some((row, i) => row && typeof row === "object" &&
+        (("fileIdx" in row && row.fileIdx !== i) || ("index" in row && row.index !== i)))) return null;
+  return result.files;
+}
+
+function sampleMedia(path: string): boolean {
+  const leaf = path.slice(path.lastIndexOf("/") + 1).normalize("NFKC");
+  return /(?:^|[^\p{L}\p{N}])\p{Nd}*samples?(?:clip)?(?:\p{Nd}+[pi]?|nn)?(?![\p{L}\p{N}])/iu.test(leaf);
+}
+
+function mediaLabel(title?: string): string | undefined {
+  const label = typeof title === "string" ? title.split(/\r?\n/, 1)[0].trim() : "";
+  return TORRENT_MEDIA.test(label) ? label.replace(/\\/g, "/") : undefined;
+}
+
+// A renamed source is inconclusive. A name pointing at a different slot contradicts the index.
+function namesAnotherFile(files: readonly { name?: unknown; path?: unknown }[], index: number, hint?: string): boolean {
+  if (!hint) return false;
+  const path = hint.replace(/\\/g, "/"), leaf = path.slice(path.lastIndexOf("/") + 1);
+  const selected = files[index];
+  return path !== selected.name && path !== selected.path && files.some((row, i) =>
+    i !== index && (row?.path === path || (leaf !== selected.name && row?.name === leaf)));
+}
+
 export interface CheckedTorrentFile {
   index: number;
   length: number;
@@ -248,8 +278,8 @@ function episodeName(path: string, season: number, episode: number): "match" | "
   path = path.normalize("NFKC").replace(/[\p{Pd}−]/gu, "-");
   if (/\p{Nd}/u.test(path.replace(/\d/g, ""))) return null;
   const leaf = path.slice(path.lastIndexOf("/") + 1);
-  if (!TORRENT_MEDIA.test(leaf) ||
-      /(?:^|[ ._/-])(?:sample|trailer|preview)(?:[ ._/-]|$)/i.test(path)) return null;
+  if (!TORRENT_MEDIA.test(leaf) || sampleMedia(leaf) ||
+      /(?:^|[ ._/-])(?:trailer|preview)(?:[ ._/-]|$)/i.test(path)) return null;
   let confirmed = false;
   for (const part of path.toLowerCase().split("/")) {
     for (const m of part.matchAll(/(?:^|[^a-z0-9])(?:s(?:eason)?[ ._-]*(\d{1,3})[ ._-]*e(?:p(?:isode)?)?[ ._-]*(\d{1,4})|(\d{1,3})x(\d{1,4}))(?!\d)/g)) {
@@ -272,24 +302,20 @@ export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: 
   const owner = currentServer();
   const exact = torrentFile(file);
   const { id, season, episode } = video;
-  if (!owner || !exact || !id || typeof season !== "number" || !Number.isSafeInteger(season) || season < 0 ||
+  if (!owner || !exact || exact.fileIdx >= MAX_PACK_FILES || !id ||
+      typeof season !== "number" || !Number.isSafeInteger(season) || season < 0 ||
       typeof episode !== "number" || !Number.isSafeInteger(episode) || episode < 1) return null;
   if (declaredName !== undefined && (typeof declaredName !== "string" || declaredName.length > 4096 ||
       !episodeName(declaredName.replace(/\\/g, "/"), season, episode))) return null;
-  if (typeof title === "string") {
-    const label = title.split(/\r?\n/, 1)[0].trim();
-    if (TORRENT_MEDIA.test(label) &&
-        !episodeName(label, season, episode)) return null;
-  }
+  const label = mediaLabel(title);
+  if (label && !episodeName(label, season, episode)) return null;
   const { infoHash, fileIdx } = exact;
-  const result = await prepareTorrent(owner.base, exact, signal) as { infoHash?: unknown; files?: unknown } | undefined;
-  if (signal.aborted || owner !== currentServer() || typeof result?.infoHash !== "string" ||
-      result.infoHash.toLowerCase() !== infoHash || !Array.isArray(result.files)) return null;
-  const selected = result.files[fileIdx];
+  const files = await checkedFiles(owner, exact, signal);
+  if (!files || signal.aborted || owner !== currentServer()) return null;
+  const selected = files[fileIdx];
   if (!selected || !Number.isSafeInteger(selected.length) || selected.length <= 0 ||
       typeof selected.name !== "string" || !selected.name.trim() || /[\\/]/.test(selected.name)) return null;
-  if (result.files.some((row, i) => row && typeof row === "object" &&
-      (("fileIdx" in row && row.fileIdx !== i) || ("index" in row && row.index !== i)))) return null;
+  if (namesAnotherFile(files, fileIdx, declaredName) || namesAnotherFile(files, fileIdx, label)) return null;
   if ("offset" in selected && (!Number.isSafeInteger(selected.offset) || selected.offset < 0 ||
       !Number.isSafeInteger(selected.offset + selected.length))) return null;
   const path = selected.path === undefined ? selected.name : selected.path;
@@ -303,7 +329,8 @@ export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: 
     video.id === id && video.season === season && video.episode === episode };
 }
 
-const MOVIE_EXTRA = /(?:^|[^\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?|extras?|bonus)\d*(?![\p{L}\p{N}])|(?:^|[^a-z0-9])(?:s(?:eason)?[ ._\/-]*\d{1,3}[ ._\/-]*e(?:p(?:isode)?)?[ ._\/-]*\d{1,4}|\d{1,2}x\d{1,3})(?!\d)/iu;
+const MOVIE_EXTRA = /(?:^|[^\p{L}\p{N}])(?:trailers?|previews?|featurettes?|extras?|bonus)\d*(?![\p{L}\p{N}])/iu;
+const MOVIE_EPISODE = /(?:^|[^a-z0-9])(?:s(?:eason)?[ ._\/-]*\d{1,3}[ ._\/-]*e(?:p(?:isode)?)?[ ._\/-]*\d{1,4}|\d{1,2}x\d{1,3})(?!\d)/iu;
 
 // Expose presentation counts such as 2x4K to the quality check, not the episode matcher.
 function movieTags(value: string): string {
@@ -316,22 +343,26 @@ function movieHeight(text: string): string[] {
     ([, value]) => value === "4k" || value === "uhd" ? "2160" : value.replace(/^\d+[x×]|[pi]$/g, ""));
 }
 
-/** Only a viewer's unindexed movie needs this check. The server array is positional, including
- *  artwork, extras and empty files. Never compact it before capturing the file number. */
+/** Indexed movie rows can select an explicit extra, but never a sample or a sibling. */
 export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal: AbortSignal): Promise<CheckedTorrentFile[]> {
-  const owner = currentServer(), intent = torrentIntent(stream), id = movie.id;
-  if (!owner || !intent || "fileIdx" in stream || movie.type !== "movie" || typeof id !== "string" || !id.trim() ||
+  const owner = currentServer(), indexed = "fileIdx" in stream, id = movie.id;
+  const exact = indexed ? torrentFile(stream) : null;
+  const intent = indexed ? exact : torrentIntent(stream);
+  if (!owner || !intent || (exact && exact.fileIdx >= MAX_PACK_FILES) ||
+      movie.type !== "movie" || typeof id !== "string" || !id.trim() ||
       (movie.resumeId !== undefined && movie.resumeId !== id)) return [];
-  const { infoHash } = intent;
-  const result = await prepareTorrent(owner.base, intent, signal) as { infoHash?: unknown; files?: unknown } | undefined;
-  if (signal.aborted || owner !== currentServer() || typeof result?.infoHash !== "string" ||
-      result.infoHash.toLowerCase() !== infoHash || !Array.isArray(result.files) || result.files.length > 4096) return [];
-  const options: CheckedTorrentFile[] = [];
   const declared = stream.behaviorHints?.filename;
+  const label = mediaLabel(stream.title);
+  if (label && sampleMedia(label)) return [];
+  if (declared !== undefined && (typeof declared !== "string" || declared.length > 4096 ||
+      sampleMedia(declared.replace(/\\/g, "/")))) return [];
+  const { infoHash } = intent;
+  const files = await checkedFiles(owner, intent, signal);
+  if (!files || signal.aborted || owner !== currentServer()) return [];
+  const options: CheckedTorrentFile[] = [];
   const heights = [...new Set(movieHeight(movieTags([declared, stream.name, stream.title, stream.description].join("\n"))))];
-  for (const [index, row] of result.files.entries()) {
-    if (!row || typeof row !== "object" || ("fileIdx" in row && row.fileIdx !== index) ||
-        ("index" in row && row.index !== index) || !Number.isSafeInteger(row.length) || row.length < 0 ||
+  for (const [index, row] of files.entries()) {
+    if (!row || typeof row !== "object" || !Number.isSafeInteger(row.length) || row.length < 0 ||
         ("offset" in row && (!Number.isSafeInteger(row.offset) || row.offset < 0 ||
           !Number.isSafeInteger(row.offset + row.length)))) return [];
     const name = row.name, path = row.path === undefined ? name : row.path;
@@ -339,14 +370,19 @@ export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal
         /[\\\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(path) ||
         path.split("/").some(part => !part.trim() || /^[a-z]:/i.test(part) || part === "." || part === "..") ||
         path.slice(path.lastIndexOf("/") + 1) !== name) return [];
+    if (exact && index !== exact.fileIdx) continue;
+    if (!row.length || !TORRENT_MEDIA.test(name) || sampleMedia(name)) continue;
     const tags = movieTags(path);
-    if (!row.length || !TORRENT_MEDIA.test(name) || MOVIE_EXTRA.test(tags)) continue;
+    if (MOVIE_EPISODE.test(tags) || (!exact && MOVIE_EXTRA.test(tags))) continue;
+    if (exact && (namesAnotherFile(files, index, declared) || namesAnotherFile(files, index, label))) return [];
     if (options.length === 64) return [];
     const actual = [...new Set(movieHeight(tags))];
     options.push({ index, length: row.length, path: name, quality: actual.map(value => value + "p").join(" / "),
-      needsChoice: (!!declared && declared.replace(/\\/g, "/") !== path && declared !== name) ||
+      needsChoice: (!exact && /(?:^|\/)samples?\d*\//.test(tags)) ||
+        (!!declared && declared.replace(/\\/g, "/") !== path && declared !== name) ||
         new Set([...heights, ...actual]).size > 1,
-      permits: (next, videoId) => !signal.aborted && owner === currentServer() && !("fileIdx" in stream) &&
+      permits: (next, videoId) => !signal.aborted && owner === currentServer() &&
+        (exact ? Object.prototype.hasOwnProperty.call(stream, "fileIdx") && stream.fileIdx === index : !("fileIdx" in stream)) &&
         next.infoHash === infoHash && next.fileIdx === index && videoId === id && movie.id === id && movie.type === "movie" });
   }
   return options;

@@ -2096,7 +2096,7 @@ async function checkDesktopFile(owner: DetailState, stream: Stream,
   };
   const movie = torrentMovie(owner);
   if (!meta || meta.id !== owner.id || isSchedule(meta)) return reject();
-  if (movie ? (file || how !== "viewer" || movie.type !== "movie") :
+  if (movie ? (how !== "viewer" || movie.type !== "movie") :
       (!file || !video || !isSeries(owner.type) || !isSeries(meta.type) || owner.liveEpisodes.has(video))) return reject();
   const action = detailActionToken, token = currentPlayToken();
   const identity = () => JSON.stringify([meta.id, meta.type, !!torrentMovie(owner), "fileIdx" in stream,
@@ -2171,7 +2171,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     if (owner.backups) owner.backups.busy = false;
     render();
   }
-  if (torrent && owner && !checkedFile && (movie ? !("fileIdx" in stream) : file)) {
+  if (torrent && owner && !checkedFile && (movie || file)) {
     return checkDesktopFile(owner, stream, file, how);
   }
   if (torrent && !file) {

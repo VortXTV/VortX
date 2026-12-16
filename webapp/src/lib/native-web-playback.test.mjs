@@ -102,7 +102,7 @@ async function setup(hash, legacy = false) {
     assert.equal(init.redirect,"error");
     assert.equal(init.credentials,"omit");
     const number = Number(f.requests.at(-1)?.split(":").at(-1)) || 1;
-    const name = "Title.S01E" + String(number).padStart(2,"0") + ".mkv";
+    const name = f.requests.at(-1) === "tt5" ? "Film.mkv" : "Title.S01E" + String(number).padStart(2,"0") + ".mkv";
     const file = {name,path:"Season 1/"+name,length:1000,offset:0};
     const expected = {infoHash:torrent.infoHash,files:[{...file,path:"First/"+name},{...file,offset:1000}]};
     const response = f.manifest ? await f.manifest(expected, init.signal) : new Response(JSON.stringify(expected));
@@ -1248,6 +1248,151 @@ async function filmSource(...names) {
   return {f, files, row};
 }
 
+test("episode packs keep the selected edition through 100 file orders, even under sample-labelled folders", async () => {
+  const f = await setup(episodeLink);
+  const video = {id:"tt9:1:2", season:1, episode:2};
+  const signal = new AbortController().signal;
+  const target = "The.Sampler.S01E02.resampled.mkv", alternate = "Show.S01E02.720p.mkv";
+  const permutations = new Set();
+  for (let i = 0; i < 100; i++) {
+    const choices = [target, alternate, "Show.S01E02.SampleClip.mkv", "Show.S01E03.mkv", "Cover.png"];
+    const order = [];
+    let rank = i * 53 % 120;
+    while (choices.length) {
+      const n = choices.length;
+      order.push(...choices.splice(rank % n, 1));
+      rank = Math.floor(rank / n);
+    }
+    permutations.add(order.join("/"));
+    const pack = filmFiles(...order);
+    for (const [index, row] of pack.files.entries()) {
+      row.index = index;
+      row.path = (i % 2 ? "Sample Pack" : "sample") + "/Season 1/" + row.name;
+    }
+    f.manifest = () => Response.json(pack);
+    const selected = {...torrent, fileIdx:order.indexOf(target)};
+    const proof = await desktop.checkEpisodeFile(selected, video, signal, "Sample Pack/" + target);
+    assert.equal(proof?.index, selected.fileIdx);
+    assert.equal(proof.path, pack.files[selected.fileIdx].path);
+    assert.equal(proof.needsChoice, false);
+    assert.equal(proof.permits(selected, video.id), true);
+    assert.equal(proof.permits({...selected,fileIdx:order.indexOf(alternate)}, video.id), false);
+    assert.equal(await desktop.checkEpisodeFile(selected, video, signal, alternate), null);
+  }
+  assert.equal(permutations.size,100);
+  assert.deepEqual(f.starts, []);
+});
+
+test("movie and episode manifests enforce independent byte and file limits before selection", async () => {
+  const f = await setup(episodeLink);
+  const signal = new AbortController().signal;
+  const video = {id:"tt9:1:1",season:1,episode:1}, movie = {type:"movie",id:"tt5"};
+  for (const delta of [-1, 0, 1]) {
+    for (const kind of ["episode", "confirm", "movie", "indexed movie"]) {
+      const episode = kind === "episode" || kind === "confirm";
+      const name = kind === "episode" ? "S01E01.mkv" : "Feature.mkv";
+      const source = kind === "movie" ? unindexed : torrent;
+      const check = async () => episode
+        ? desktop.checkEpisodeFile(source, video, signal)
+        : (await desktop.checkMovieFiles(source, movie, signal))[0];
+      const files = filmFiles("cover.jpg",name);
+      files.files.length = 4096 + delta;
+      files.files.fill({name:"readme.txt",length:1},2);
+      f.manifest = () => Response.json(files);
+      const count = await check();
+      assert.equal(count?.index, delta > 0 ? undefined : 1, kind+" file count "+delta);
+      if (count) assert.equal(count.needsChoice, kind === "confirm");
+      const head = JSON.stringify({...filmFiles("cover.jpg",name),note:"é"});
+      const padded = head + " ".repeat(1024 * 1024 + delta - Buffer.byteLength(head));
+      f.manifest = () => new Response(padded);
+      assert.equal((await check())?.index, delta > 0 ? undefined : 1, kind+" UTF-8 bytes "+delta);
+    }
+  }
+  assert.deepEqual(f.urls, []);
+});
+
+test("an impossible file index is refused before either manifest request", async () => {
+  const f = await setup();
+  const signal = new AbortController().signal;
+  for (const fileIdx of [4096, 0xffff_ffff]) {
+    const file = {...torrent,fileIdx};
+    assert.equal(await desktop.checkEpisodeFile(file,{id:"tt9:1:1",season:1,episode:1},signal),null);
+    assert.deepEqual(await desktop.checkMovieFiles(file,{type:"movie",id:"tt5"},signal),[]);
+  }
+  assert.deepEqual(f.creates,[]);
+});
+
+for (const kind of ["episode", "movie", "indexed movie"]) {
+  test(kind+" excludes sample basenames before confirmation, launch or link consumption", async () => {
+    const f = await setup();
+    const source = kind === "movie" ? {...unindexed} : {...torrent};
+    f.rows = async () => rows(source);
+    const episode = kind === "episode";
+    await open(episode ? episodeLink : filmLink);
+    const stem = episode ? "Show.S01E01" : "Movie";
+    const samples = ["sample12", "01sample", "Samples", "SampleClip", "sample720p", "Ｓａｍｐｌｅ０１", "sampleNN"];
+    for (const token of samples) {
+      const pack = filmFiles(kind === "movie" ? "Cover.jpg" : stem+".mkv", stem+"."+token+".mkv");
+      f.manifest = () => Response.json(pack);
+      await press();
+      assert.deepEqual(f.starts, [],token);
+      assert.deepEqual(f.addresses, [],token);
+      assert.equal(f.detail.querySelector(filmChoice), null);
+      assert.equal(f.detail.querySelector('[data-action="confirm-torrent-file"]'),null);
+    }
+    const clean = filmFiles("Cover.jpg",stem+".The.Sampler.resampled.mkv");
+    clean.files[1].path = "Sample Pack/"+clean.files[1].name;
+    f.manifest = () => Response.json(clean);
+    await press();
+    assert.deepEqual(f.starts, [episode ? 94 : 6]);
+    assert.equal(f.creates.length, samples.length + 1);
+    assert.ok(f.urls[0].endsWith("/1"));
+  });
+}
+
+test("an indexed film checks the precise slot before changing playback, never substituting a sibling", async () => {
+  const {f,row,files} = await filmSource("Other.mkv","Feature.mkv");
+  row.fileIdx = 1;
+  for (const invalid of [
+    () => Response.json({...files,infoHash:"b".repeat(40)}),
+    () => Response.json(filmFiles("Feature.mkv")),
+    () => Response.json(filmFiles("Feature.mkv", "notes.txt")),
+    () => Response.json({...files,files:[{...files.files[0],fileIdx:1},files.files[1]]}),
+    () => Response.json(files,{status:206}),
+  ]) {
+    f.manifest = invalid;
+    await press();
+    assert.deepEqual(f.urls,[]);
+    assert.deepEqual(f.addresses,[]);
+    assert.equal(f.detail.querySelector(filmChoice),null);
+  }
+  f.manifest = () => Response.json(files);
+  row.behaviorHints = {filename:"Other.mkv"};
+  await press();
+  assert.equal(f.detail.querySelector(filmChoice),null);
+  assert.deepEqual(f.addresses,[]);
+  delete row.behaviorHints;
+  row.title = "Other.mkv\n1080p";
+  await press();
+  assert.deepEqual(f.urls,[]);
+  assert.deepEqual(f.addresses,[]);
+  delete row.title;
+  const gate = later();
+  f.manifest = async () => { await gate.promise; return Response.json(files); };
+  const pending = press();
+  await flush();
+  row.fileIdx = 0;
+  gate.release();
+  await pending;
+  assert.deepEqual(f.urls,[]);
+  assert.deepEqual(f.addresses,[]);
+  const before = f.creates.length;
+  await press();
+  assert.deepEqual(f.starts,[6]);
+  assert.equal(f.creates.length,before+1);
+  assert.ok(f.urls[0].endsWith("/0"));
+});
+
 test("a local movie uses its sole full video at the original index with one create and one resume", async () => {
   const {f} = await filmSource("sample.mkv", "movie.srt", "Film.1080p.mkv", "Title.Trailer.mp4");
   await press();
@@ -1282,7 +1427,7 @@ test("an unverified film never guesses zero or spends the viewer's time, and can
     () => Response.json(filmFiles("movie.srt")), () => Response.json(filmFiles("trailer-2.mp4")),
     () => Response.json({...filmFiles("Film.mkv"),infoHash:"b".repeat(40)}),
     ...[ {index:2},{fileIdx:"0"},{length:0},{length:0.1},{offset:-1},{path:"../Film.mkv"},
-         {path:"other.mkv"},{path:"sample/Film.mkv"},{path:"\u202e/Film.mkv"} ].map(change=>()=>{
+         {path:"other.mkv"},{path:"\u202e/Film.mkv"} ].map(change=>()=>{
       const m=filmFiles("Film.mkv"); Object.assign(m.files[0], change); return Response.json(m);
     }),
   ]) {
@@ -1294,6 +1439,17 @@ test("an unverified film never guesses zero or spends the viewer's time, and can
   }
   f.manifest=()=>Response.json(filmFiles("Film.mkv"));
   await press();
+  assert.deepEqual(f.starts,[6]);
+  assert.ok(f.urls[0].endsWith("/0"));
+});
+
+test("a dedicated sample directory alone cannot launch an unindexed movie", async()=>{
+  const {f,files}=await filmSource("Film.mkv");
+  files.files[0].path="sample/Film.mkv";
+  await press();
+  assert.deepEqual(f.starts,[]);
+  assert.deepEqual(f.addresses,[]);
+  await press(filmChoice);
   assert.deepEqual(f.starts,[6]);
   assert.ok(f.urls[0].endsWith("/0"));
 });
