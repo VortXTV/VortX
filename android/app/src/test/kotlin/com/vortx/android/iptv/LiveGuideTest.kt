@@ -4,8 +4,10 @@ import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject
@@ -202,7 +204,7 @@ class LiveGuideTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun `the loader fetches each schedule once and marks failures unavailable`() = runTest {
         val fetched = mutableListOf<String>()
-        val loader = LiveGuideLoader(this) { url ->
+        val loader = LiveGuideLoader(this, clock = { base }) { url ->
             fetched += url
             if (url.contains("/2.json")) null
             else JSONObject().put("meta", JSONObject().put("videos", JSONArray(listOf(video("p", "Show", iso(0)))))).toString()
@@ -221,13 +223,123 @@ class LiveGuideTest {
         assertEquals("a fresh schedule is not fetched again", 2, fetched.size)
     }
 
+    private val firstProvider = LiveGuideChannel("same", "tv", "One", null, "https://a.example/manifest.json")
+    private val otherProvider = firstProvider.copy(addonBase = "https://b.example/manifest.json")
+    private fun response(name: String) = JSONObject().put("meta", JSONObject()
+        .put("id", "same").put("type", "tv")
+        .put("videos", JSONArray(listOf(video("early", "Earlier", iso(0)), video("current", name, iso(10)))))).toString()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `a transient outage only cools the failed station after the request finishes`() = runTest {
+        var now = base
+        val reads = mutableListOf<String>()
+        val held = CompletableDeferred<Unit>()
+        val loader = LiveGuideLoader(this, clock = { now }) { url ->
+            val host = java.net.URI(url).host
+            reads += host
+            if (host == "a.example" && !held.isCompleted) {
+                held.await()
+                null
+            } else response(host)
+        }
+        fun ask() = repeat(12) { loader.request(firstProvider); loader.request(otherProvider) }
+        ask()
+        runCurrent()
+        now += 25_000
+        held.complete(Unit)
+        advanceUntilIdle()
+        now += 29_999
+        ask()
+        advanceUntilIdle()
+        assertEquals(listOf("a.example", "b.example"), reads)
+        assertEquals(LiveGuideLoader.Schedule.Unavailable, loader.schedules.value[firstProvider.stationKey])
+        now += 1
+        ask()
+        advanceUntilIdle()
+        assertEquals(listOf("a.example", "b.example", "a.example"), reads)
+        for (channel in listOf(firstProvider, otherProvider)) {
+            val loaded = loader.schedules.value[channel.stationKey] as LiveGuideLoader.Schedule.Loaded
+            assertEquals(java.net.URI(channel.addonBase).host, loaded.programmes.last().title)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `a failed refresh keeps only usable listings without reconciling stale reminders`() = runTest {
+        var now = base
+        var reads = 0
+        val reconciled = mutableListOf<String>()
+        val loader = LiveGuideLoader(this, clock = { now }, onLoaded = { _, rows -> reconciled += rows.last().title }) {
+            when (++reads) {
+                1 -> response("Original")
+                3 -> response("Yesterday").replace("2027-", "2026-")
+                4 -> response("Revised")
+                else -> throw java.io.IOException()
+            }
+        }
+        fun titles() = (loader.schedules.value[firstProvider.stationKey] as? LiveGuideLoader.Schedule.Loaded)
+            ?.programmes?.map { it.title }
+        loader.request(firstProvider)
+        advanceUntilIdle()
+        now = base + 15 * 60_000
+        repeat(12) { loader.request(firstProvider) }
+        assertEquals(listOf("Original"), titles())
+        advanceUntilIdle()
+        assertEquals(listOf("Original"), titles())
+        assertEquals(listOf("Original"), reconciled)
+        now += 30_000
+        loader.request(firstProvider)
+        advanceUntilIdle()
+        assertEquals(listOf("Original"), titles())
+        assertEquals(listOf("Original"), reconciled)
+        now += 30_000
+        loader.request(firstProvider)
+        advanceUntilIdle()
+        assertEquals("Revised", titles()?.last())
+        now = base + 70 * 60_000
+        loader.request(firstProvider)
+        advanceUntilIdle()
+        assertEquals(LiveGuideLoader.Schedule.Unavailable, loader.schedules.value[firstProvider.stationKey])
+        assertEquals(listOf("Original", "Revised"), reconciled)
+        assertEquals(5, reads)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `retiring a viewer discards pending results and queued URLs before a new viewer retries`() = runTest {
+        var active = true
+        var reads = 0
+        var publications = 0
+        val held = CompletableDeferred<Unit>()
+        val loader = LiveGuideLoader(this, current = { active }, onLoaded = { _, _ -> publications++ }) {
+            reads++
+            held.await()
+            response("Old")
+        }
+        repeat(7) { loader.request(firstProvider.copy(addonBase = "https://host$it.example/manifest.json")) }
+        runCurrent()
+        assertEquals(4, reads)
+        active = false
+        held.complete(Unit)
+        advanceUntilIdle()
+        loader.request(firstProvider)
+        advanceUntilIdle()
+        assertEquals(4, reads)
+        assertEquals(0, publications)
+        assertTrue(loader.schedules.value.isEmpty())
+        val replacement = LiveGuideLoader(this, clock = { base }) { reads++; response("New") }
+        replacement.request(firstProvider)
+        advanceUntilIdle()
+        assertEquals(5, reads)
+        assertEquals("New", (replacement.schedules.value[firstProvider.stationKey] as LiveGuideLoader.Schedule.Loaded)
+            .programmes.last().title)
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun `schedule identity requires the exact station and a unique real provider event`() = runTest {
         val first = LiveGuideChannel("same", "tv", "One", null, "https://a.example/private/manifest.json")
         val other = first.copy(addonBase = "https://b.example/manifest.json")
         val typed = first.copy(type = "channel")
         val schedules = mutableListOf<List<LiveGuideProgramme>>()
-        val loader = LiveGuideLoader(this, onLoaded = { _, items -> schedules += items }) { url ->
+        val loader = LiveGuideLoader(this, onLoaded = { _, items -> schedules += items }, clock = { base }) { url ->
             val meta = JSONObject().put("id", "same").put("type", if ("/channel/" in url) "channel" else "tv")
             val videos = JSONArray(listOf(video("private-event", "News", iso(0)),
                 video("repeat", "News", iso(30)), video("repeat", "News", iso(60)),
@@ -249,7 +361,7 @@ class LiveGuideTest {
         val channel = LiveGuideChannel("one", "tv", "One", null, "https://a.example/manifest.json")
         for (metadata in listOf(JSONObject(), JSONObject().put("type", "tv").put("id", "other"),
             JSONObject().put("type", "channel").put("id", "one"))) {
-            val loader = LiveGuideLoader(this) {
+            val loader = LiveGuideLoader(this, clock = { base }) {
                 JSONObject().put("meta", metadata.put("videos", JSONArray(listOf(video("ev", "Film", iso(10)))))).toString()
             }
             loader.request(channel)

@@ -127,7 +127,7 @@ internal fun rememberLiveGuideLoader(
 ): LiveGuideLoader = androidx.compose.runtime.key(channels, live, state.binding) {
     val scope = rememberCoroutineScope()
     remember {
-        LiveGuideLoader(scope, onLoaded = { channel, programmes ->
+        LiveGuideLoader(scope, current = { live.isCurrent(state) }, onLoaded = { channel, programmes ->
             live.reconcile(state, channel, programmes)
         })
     }

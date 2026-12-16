@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -254,6 +255,8 @@ object LiveGuidePolicy {
 class LiveGuideLoader(
     private val scope: CoroutineScope,
     private val onLoaded: (LiveGuideChannel, List<LiveGuideProgramme>) -> Unit = { _, _ -> },
+    private val current: () -> Boolean = { true },
+    private val clock: () -> Long = System::currentTimeMillis,
     private val fetch: suspend (String) -> String? = { url ->
         IPTVHttp.request("GET", url, timeoutMs = 15_000).takeIf { it.isSuccess }?.body
     },
@@ -266,23 +269,61 @@ class LiveGuideLoader(
 
     private val _schedules = MutableStateFlow<Map<String, Schedule>>(emptyMap())
     val schedules: StateFlow<Map<String, Schedule>> = _schedules.asStateFlow()
-    private val fetchedAt = HashMap<String, Long>()
+    private data class Attempt(val at: Long, val failed: Boolean)
+    private val attempts = HashMap<String, Attempt>()
+    private val pending = HashSet<String>()
     private val permits = Semaphore(MAX_CONCURRENT)
+    private var retired = false
 
-    fun request(channel: LiveGuideChannel, nowMs: Long = System.currentTimeMillis()) {
+    @Synchronized
+    fun request(channel: LiveGuideChannel, nowMs: Long = clock()) {
+        if (!admitted()) return
         val key = channel.stationKey
-        val current = _schedules.value[key]
-        if (current == Schedule.Loading) return
-        val at = synchronized(fetchedAt) { fetchedAt[key] }
-        if (current != null && at != null && nowMs - at in 0L until FRESH_FOR_MS) return
-        _schedules.update { it + (key to Schedule.Loading) }
-        scope.launch {
-            val schedule = permits.withPermit { load(channel) }
-            currentCoroutineContext().ensureActive()
-            synchronized(fetchedAt) { fetchedAt[key] = System.currentTimeMillis() }
-            if (schedule is Schedule.Loaded) onLoaded(channel, schedule.programmes)
-            _schedules.update { it + (key to schedule) }
+        val previous = attempts[key]
+        if (previous != null) {
+            val interval = if (previous.failed) RETRY_AFTER_MS else FRESH_FOR_MS
+            if (nowMs - previous.at in 0L until interval) return
         }
+        if (!pending.add(key)) return
+        val retained = if (previous != null && nowMs >= previous.at) unexpired(key, nowMs) else null
+        _schedules.update { it + (key to (retained ?: Schedule.Loading)) }
+        scope.launch {
+            val schedule = permits.withPermit {
+                if (!admitted()) return@launch
+                load(channel)
+            }
+            currentCoroutineContext().ensureActive()
+            publish(channel, schedule)
+        }.invokeOnCompletion {
+            synchronized(this@LiveGuideLoader) { pending.remove(key) }
+        }
+    }
+
+    @Synchronized
+    private fun admitted(): Boolean {
+        if (!retired && scope.isActive && current()) return true
+        retired = true
+        attempts.clear()
+        _schedules.value = emptyMap()
+        return false
+    }
+
+    private fun unexpired(key: String, now: Long) =
+        (_schedules.value[key] as? Schedule.Loaded)?.programmes?.filter { it.endMs > now }
+            ?.takeIf { it.isNotEmpty() }?.let { Schedule.Loaded(it) }
+
+    @Synchronized
+    private fun publish(channel: LiveGuideChannel, schedule: Schedule) {
+        if (!admitted()) return
+        val key = channel.stationKey
+        val finished = clock()
+        val fresh = (schedule as? Schedule.Loaded)?.takeIf { it.programmes.any { row -> row.endMs > finished } }
+        // Only a fresh schedule can move a reminder. Retained rows are for display.
+        if (fresh != null) onLoaded(channel, fresh.programmes)
+        if (!admitted()) return
+        attempts[key] = Attempt(finished, failed = fresh == null)
+        val visible = fresh ?: unexpired(key, finished) ?: Schedule.Unavailable
+        _schedules.update { it + (key to visible) }
     }
 
     private suspend fun load(channel: LiveGuideChannel): Schedule {
@@ -306,5 +347,6 @@ class LiveGuideLoader(
     private companion object {
         const val MAX_CONCURRENT = 4
         const val FRESH_FOR_MS = 15 * 60_000L
+        const val RETRY_AFTER_MS = 30_000L
     }
 }
