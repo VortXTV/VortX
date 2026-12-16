@@ -249,6 +249,11 @@ private enum PlaybackCompletionEvidenceTests {
                    source.contains("SkipTimeline(segments: [], protectedUntil: skipTimeline.protectedUntil)") &&
                    source.contains("invalidateSkipLookup(retiringSource: true)"),
                    "terminal scene guard survives a duration clear but cannot follow a source change: \(path)")
+            let retire = source.components(separatedBy: "private func retireUnusableSkipLookupDuration(")[1]
+                .components(separatedBy: "private func fetchSkipTimestamps(")[0]
+            let freeze = retire.range(of: "skipTimeline = skipTimeline.retiringDuration(pending: skipTimingPending)")
+            expect(freeze.map { $0.lowerBound < retire.range(of: "invalidateSkipLookup()")!.lowerBound } ?? false,
+                   "a final duration clear must freeze the hold before cancelling the refresh: \(path)")
             expect(rejection.contains("kind: .error") && rejection.contains("resumeOverride: position")
                    && !rejection.contains("suppressedResumeFloor") && !rejection.contains("markWatched"),
                    "early EOF uses error ownership and raw position, never a watched action: \(path)")

@@ -11802,6 +11802,7 @@ struct TVPlayerView: View {
         guard let loadToken, loadToken == coordinator.player?.activeLoadToken,
               pendingAdvance == nil, assetSanityAttempt.isAccepted(owner: loadToken),
               SkipLookupRequestOwner<PlayerLoadToken>.usableMilliseconds(durationSeconds) == nil else { return }
+        skipTimeline = skipTimeline.retiringDuration(pending: skipTimingPending)
         invalidateSkipLookup()
     }
 

@@ -308,6 +308,11 @@ struct SkipTimeline: Equatable {
     func holdsAdvance(at position: Double) -> Bool { position < protectedUntil }
     func terminalBoundary(pending: Bool) -> Double { pending ? .infinity : protectedUntil }
 
+    // A decoder can clear its clock between a duration correction and the final EOF event.
+    func retiringDuration(pending: Bool) -> Self {
+        Self(segments: [], protectedUntil: terminalBoundary(pending: pending))
+    }
+
     // The normal history path can mark a high progress sample watched even without an EOF.
     func permitsHistory(at position: Double, duration: Double, pending: Bool) -> Bool {
         position < duration * 0.9 || (!pending && !holdsAdvance(at: position))

@@ -157,6 +157,12 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
         check(refreshed.segments.isEmpty && refreshed.terminalBoundary(pending: true).isInfinite &&
               refreshed.terminalBoundary(pending: false) == 0,
               "a duration refresh retires all old targets while awaiting the latest story")
+        let cleared = refreshed.retiringDuration(pending: true).retiringDuration(pending: false)
+        check(cleared.segments.isEmpty && cleared.terminalBoundary(pending: false).isInfinite,
+              "a terminal clock reset during refresh preserves the effective hold without old buttons")
+        let settled = SegmentResolver.timeline([credits, longScene], duration: 100).retiringDuration(pending: false)
+        check(settled.segments.isEmpty && settled.protectedUntil == 100,
+              "an already settled closing clock retains only the confirmed story limit")
         let player = SkipTransitionPlayer()
         player.currentTime = 69
         player.duration = 100
