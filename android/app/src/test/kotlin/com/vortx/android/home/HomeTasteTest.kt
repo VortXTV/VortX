@@ -137,6 +137,23 @@ class HomeTasteTest {
         assertNull(hidden.second)
     }
 
+    @Test fun onlyAnAdmittedTitleCanNameTheRail() = runBlocking {
+        val seen = mutableListOf<String>()
+        val watched = BecauseYouWatchedModel {
+            seen += it.id
+            listOf(item("tt0000008"))
+        }
+        val wrong = item("tt0").copy(name = "Wrong")
+        val valid = item("tt0000003").copy(name = "Right")
+        val mixed = listOf(wrong, item("tt0000002").copy(type = MediaType.TV), valid)
+        val result = watched.refresh(mixed, emptyList())
+        assertEquals("Because you watched Right", result.rail?.title)
+        assertEquals(listOf(valid.id), seen)
+        val top = TopPicksModel { seen += it.id; listOf(item("tt0000008")) }
+        top.refresh(mixed, emptyList())
+        assertEquals(listOf(valid.id, valid.id), seen)
+    }
+
     @Test fun strictSelectionRejectsUntrustedSlots() {
         fun parse(raw: String) = HomeSuggestionSelection.decode(raw.toByteArray())
         val result = """{"rows":[{"slot":0,"items":[1,0]}]}"""

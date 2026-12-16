@@ -28,7 +28,7 @@ internal class TopPicksModel(
         val owner: String, val seeds: List<Pair<MediaType, String>>, val owned: Set<Pair<MediaType, String>>,
     )
     private var signature: Signature? = null
-    private var generation = 0L
+    @Volatile private var generation = 0L
     private var cachedItems: List<MetaItem> = emptyList()
 
     suspend fun refresh(
@@ -44,7 +44,7 @@ internal class TopPicksModel(
         val visibleBeforeRequest = cachedItems
         val history = continueWatching + library
         val seeds = history.asSequence()
-            .filter { it.id.startsWith("tt") }
+            .filter { HomeProjection.identity(it.type.id, it.id) != null }
             .distinctBy { it.type to it.id }
             .take(MAX_SEEDS)
             .toList()
@@ -128,13 +128,13 @@ internal object TopPicksClient {
         TMDBPersonClient.recommendations(seed.id, seed.type, current).map { id ->
             async {
                 metadataSlots.withPermit {
-                    if (HomeProjection.identity(seed.type.id, id) != null && current()) meta(seed.type, id) else null
+                    if (HomeProjection.identity(seed.type.id, id) != null && current()) meta(seed.type, id, current) else null
                 }
             }
         }.awaitAll().filterNotNull()
     }
 
-    private suspend fun meta(type: MediaType, id: String): MetaItem? = withContext(Dispatchers.IO) {
+    private suspend fun meta(type: MediaType, id: String, current: () -> Boolean): MetaItem? = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
             connection = (URL("$CINEMETA/meta/${type.id}/$id.json").openConnection() as HttpURLConnection).apply {
@@ -145,7 +145,7 @@ internal object TopPicksClient {
                 useCaches = true
                 setRequestProperty("accept", "application/json")
             }
-            if (connection.responseCode != 200) return@withContext null
+            if (!current() || connection.responseCode != 200) return@withContext null
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val meta = runCatching { JSONObject(text) }.getOrNull()?.optJSONObject("meta")
                 ?: return@withContext null

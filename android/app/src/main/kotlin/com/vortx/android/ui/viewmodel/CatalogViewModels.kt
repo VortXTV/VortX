@@ -282,6 +282,7 @@ class HomeViewModel internal constructor(
     private val homeSelection = HomeSuggestionSelection()
     private var suggestionPermit: HomeTaste.Permit? = null
     private var suggestionJob: Job? = null
+    private var suggestionHistory: List<MetaItem> = emptyList()
     private val releaseCalendar = ReleaseCalendarModel()
     private val releaseOwnerTracker = ReleaseCalendarOwnerTracker(currentReleaseBoundary())
     private val pendingContinueWatchingDismissals = linkedSetOf<ContinueWatchingDismissal>()
@@ -833,6 +834,7 @@ class HomeViewModel internal constructor(
     private fun currentSuggestions(): HomeTaste.Permit? {
         val prefs = railPreferences ?: return null
         val owner = renderedOwner ?: return null
+        if (pendingContinueWatchingDismissals.any { it.owner == owner }) return null
         val permit = prefs.taste.permit(owner, prefs.state.value.hidden) ?: return null
         return permit.takeIf { owner == repo.continueWatchingOwner() }
     }
@@ -840,6 +842,7 @@ class HomeViewModel internal constructor(
     private fun retireSuggestions() {
         suggestionJob?.cancel()
         suggestionPermit = null
+        suggestionHistory = emptyList()
         topPicks.clear()
         becauseYouWatched.clear()
         topPicksItems = emptyList()
@@ -855,13 +858,18 @@ class HomeViewModel internal constructor(
         if (permit == null) return
         suggestionPermit = permit
         val history = baseRows.firstOrNull { it.id == HomeRail.CONTINUE_CATALOG_ID }?.items.orEmpty()
+        suggestionHistory = history
         val ownerKey = personalizedOwnerKey(permit.owner)
         suggestionJob?.cancel()
         suggestionJob = scope.launch {
             // The captured epoch retires synchronously at every owner change. Avoid re-reading the
             // native session for every candidate while still checking it before and after the batch.
-            fun current() = isActive && suggestionPermit == permit && renderedOwner == permit.owner &&
-                railPreferences?.let { it.taste.permit(permit.owner, it.state.value.hidden) } == permit
+            // This predicate also runs at the actual IO boundary. Read thread-safe liveness only.
+            val prefs = railPreferences ?: return@launch
+            fun current() = isActive && permit.choice.viewer.epoch.isActive &&
+                prefs.taste.revision.value == permit.choice.revision &&
+                (HomeRail.TOP_PICKS !in prefs.state.value.hidden) == permit.top &&
+                (HomeRail.BECAUSE_YOU_WATCHED !in prefs.state.value.hidden) == permit.watched
             val library = loaded ?: repo.library().getOrNull()?.items
             if (!current()) return@launch
             if (library == null || currentSuggestions() != permit) {
@@ -917,6 +925,11 @@ class HomeViewModel internal constructor(
 
     private fun publishHome() {
         if (renderedOwner == null) return
+        // Revoke pending providers before painting a replacement base, even while Library is still loading.
+        if (suggestionPermit != null && (pendingContinueWatchingDismissals.isNotEmpty() ||
+                suggestionHistory != baseRows.firstOrNull { it.id == HomeRail.CONTINUE_CATALOG_ID }?.items.orEmpty())) {
+            retireSuggestions()
+        }
         val hasClientRows = continueWatchingStatus != null || topPicksItems.isNotEmpty() || becauseYouWatchedRail != null ||
             traktWatchlist.isNotEmpty() || traktContinueWatchingItems.isNotEmpty() || simklWatchlist.isNotEmpty() || mediaServerRails.isNotEmpty() ||
             importedRails.isNotEmpty() || upcomingEpisodes.isNotEmpty() || upcomingMovies.isNotEmpty() ||
@@ -977,6 +990,7 @@ class HomeViewModel internal constructor(
         val owner = renderedOwner ?: return
         val target = ContinueWatchingDismissal(owner, item.type, item.id)
         if (!pendingContinueWatchingDismissals.add(target)) return
+        retireSuggestions()
         val current = (_state.value as? UiState.Success)?.data
         if (current != null) {
             captureContinueWatchingRollback(current, target)?.let { continueWatchingRollbacks[target] = it }
@@ -1003,6 +1017,7 @@ class HomeViewModel internal constructor(
                 }
                 baseRows = withoutContinueWatchingItems(baseRows, setOf(target), owner)
                 publishHome()
+                refreshSuggestions()
             } else if (pendingContinueWatchingDismissals.remove(target)) {
                 latestAuthoritativeRows?.let { rows ->
                     baseRows = continueWatchingRollbacks.remove(target)
@@ -1010,6 +1025,7 @@ class HomeViewModel internal constructor(
                         ?: rows
                 }
                 publishHome()
+                refreshSuggestions()
             }
         }
     }

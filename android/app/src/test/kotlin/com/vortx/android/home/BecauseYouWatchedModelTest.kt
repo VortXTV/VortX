@@ -18,17 +18,17 @@ class BecauseYouWatchedModelTest {
     @Test
     fun `uses newest continue watching seed and merges recommendations round robin`() = runBlocking {
         val model = BecauseYouWatchedModel { seed ->
-            listOf(item("tt-owned"), item("tt-${seed.id}-a"), item("tt-shared"), item("tt-${seed.id}-b"))
+            listOf(item("tt0000100"), item("tt-${seed.id}-a"), item("tt-shared"), item("tt-${seed.id}-b"))
         }
 
         val result = model.refresh(
-            continueWatching = listOf(item("tt1", "Newest"), item("tt2", "Older")),
-            library = listOf(item("tt-owned")),
+            continueWatching = listOf(item("tt0000001", "Newest"), item("tt0000002", "Older")),
+            library = listOf(item("tt0000100")),
         )
 
         assertEquals("Because you watched Newest", result.rail?.title)
         assertEquals(
-            listOf("tt-tt1-a", "tt-tt2-a", "tt-tt-owned-a", "tt-shared", "tt-tt1-b", "tt-tt2-b", "tt-tt-owned-b"),
+            listOf("tt-tt0000001-a", "tt-tt0000002-a", "tt-tt0000100-a", "tt-shared", "tt-tt0000001-b", "tt-tt0000002-b", "tt-tt0000100-b"),
             result.rail?.items?.map(MetaItem::id),
         )
     }
@@ -36,10 +36,10 @@ class BecauseYouWatchedModelTest {
     @Test
     fun `unchanged history reuses cache without a second fetch`() = runBlocking {
         var calls = 0
-        val model = BecauseYouWatchedModel { calls += 1; listOf(item("tt9")) }
+        val model = BecauseYouWatchedModel { calls += 1; listOf(item("tt0000009")) }
 
-        assertTrue(model.refresh(listOf(item("tt1")), emptyList()).changed)
-        assertFalse(model.refresh(listOf(item("tt1")), emptyList()).changed)
+        assertTrue(model.refresh(listOf(item("tt0000001")), emptyList()).changed)
+        assertFalse(model.refresh(listOf(item("tt0000001")), emptyList()).changed)
         assertEquals(1, calls)
     }
 
@@ -50,12 +50,12 @@ class BecauseYouWatchedModelTest {
             events += "fetch:${seed.id}"
             listOf(item("tt-${seed.id}"))
         }
-        model.refresh(listOf(item("tt1")), emptyList())
+        model.refresh(listOf(item("tt0000001")), emptyList())
         events.clear()
 
-        model.refresh(listOf(item("tt2")), emptyList()) { events += "clear" }
+        model.refresh(listOf(item("tt0000002")), emptyList()) { events += "clear" }
 
-        assertEquals(listOf("clear", "fetch:tt2"), events)
+        assertEquals(listOf("clear", "fetch:tt0000002"), events)
     }
 
     @Test
@@ -63,7 +63,7 @@ class BecauseYouWatchedModelTest {
         val model = BecauseYouWatchedModel { throw CancellationException("stop") }
 
         assertThrows(CancellationException::class.java) {
-            runBlocking { model.refresh(listOf(item("tt1")), emptyList()) }
+            runBlocking { model.refresh(listOf(item("tt0000001")), emptyList()) }
         }
     }
 
@@ -76,19 +76,19 @@ class BecauseYouWatchedModelTest {
         }
 
         model.refresh(
-            continueWatching = listOf(item("tt-watched")),
-            library = listOf(item("tt-saved", watched = false, progress = 0f)),
+            continueWatching = listOf(item("tt0000105")),
+            library = listOf(item("tt0000104", watched = false, progress = 0f)),
         )
 
-        assertEquals(listOf("tt-watched"), seeds)
+        assertEquals(listOf("tt0000105"), seeds)
     }
 
     @Test
     fun `watch progress mutation invalidates the cached rail`() = runBlocking {
         var calls = 0
         val model = BecauseYouWatchedModel { calls += 1; listOf(item("tt-result")) }
-        val first = item("tt1", progress = 0.1f)
-        val second = item("tt1", progress = 0.2f)
+        val first = item("tt0000001", progress = 0.1f)
+        val second = item("tt0000001", progress = 0.2f)
 
         model.refresh(listOf(first), emptyList())
         model.refresh(listOf(second), emptyList())
@@ -100,22 +100,22 @@ class BecauseYouWatchedModelTest {
     fun `late response from an old owner cannot replace the newest owner rail`() = runBlocking {
         val oldOwnerGate = CompletableDeferred<Unit>()
         val model = BecauseYouWatchedModel { seed ->
-            if (seed.id == "tt-old") oldOwnerGate.await()
+            if (seed.id == "tt0000103") oldOwnerGate.await()
             listOf(item("tt-result-${seed.id}"))
         }
 
         val oldRequest = async {
-            model.refresh(listOf(item("tt-old")), emptyList(), ownerKey = "profile-a")
+            model.refresh(listOf(item("tt0000103")), emptyList(), ownerKey = "profile-a")
         }
         yield()
-        val newResult = model.refresh(listOf(item("tt-new")), emptyList(), ownerKey = "profile-b")
+        val newResult = model.refresh(listOf(item("tt0000102")), emptyList(), ownerKey = "profile-b")
         oldOwnerGate.complete(Unit)
         oldRequest.await()
 
-        assertEquals(listOf("tt-result-tt-new"), newResult.rail?.items?.map(MetaItem::id))
+        assertEquals(listOf("tt-result-tt0000102"), newResult.rail?.items?.map(MetaItem::id))
         assertEquals(
-            listOf("tt-result-tt-new"),
-            model.refresh(listOf(item("tt-new")), emptyList(), ownerKey = "profile-b").rail?.items?.map(MetaItem::id),
+            listOf("tt-result-tt0000102"),
+            model.refresh(listOf(item("tt0000102")), emptyList(), ownerKey = "profile-b").rail?.items?.map(MetaItem::id),
         )
     }
 
@@ -124,18 +124,18 @@ class BecauseYouWatchedModelTest {
         val oldOwnerGate = CompletableDeferred<Unit>()
         val events = mutableListOf<String>()
         val model = BecauseYouWatchedModel { seed ->
-            if (seed.id == "tt-old") oldOwnerGate.await()
+            if (seed.id == "tt0000103") oldOwnerGate.await()
             listOf(item("tt-result-${seed.id}"))
         }
 
         model.refresh(
-            continueWatching = listOf(item("tt-initial")),
+            continueWatching = listOf(item("tt0000101")),
             library = emptyList(),
             ownerKey = "same-profile|account-a",
         )
         val oldRequest = async {
             model.refresh(
-                continueWatching = listOf(item("tt-old")),
+                continueWatching = listOf(item("tt0000103")),
                 library = emptyList(),
                 ownerKey = "same-profile|account-a",
                 onInvalidated = { events += "history-clear" },
@@ -160,13 +160,13 @@ class BecauseYouWatchedModelTest {
 
     @Test
     fun `home helpers produce requested personalized ordering without duplicates`() {
-        val addon = Catalog("addon", "Popular", listOf(item("tt0")))
-        val top = withTopPicksRail(listOf(Catalog("continue", "Continue", listOf(item("tt1"))), addon), listOf(item("tt2")))
+        val addon = Catalog("addon", "Popular", listOf(item("tt0000000")))
+        val top = withTopPicksRail(listOf(Catalog("continue", "Continue", listOf(item("tt0000001"))), addon), listOf(item("tt0000002")))
         val because = withBecauseYouWatchedRail(
             top,
-            Catalog(BECAUSE_YOU_WATCHED_CATALOG_ID, "Because", listOf(item("tt3"))),
+            Catalog(BECAUSE_YOU_WATCHED_CATALOG_ID, "Because", listOf(item("tt0000003"))),
         )
-        val external = withExternalWatchlistRails(because, listOf(item("tt4")), listOf(item("tt5")))
+        val external = withExternalWatchlistRails(because, listOf(item("tt0000004")), listOf(item("tt0000005")))
 
         assertEquals(
             listOf(

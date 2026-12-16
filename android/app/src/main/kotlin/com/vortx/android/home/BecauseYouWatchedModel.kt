@@ -24,7 +24,7 @@ internal class BecauseYouWatchedModel(
     private data class Signature(val owner: String, val seeds: List<Seed>, val owned: Set<Pair<MediaType, String>>)
     private var signature: Signature? = null
     private var cachedRail: Catalog? = null
-    private var requestGeneration = 0L
+    @Volatile private var requestGeneration = 0L
     /** A profile UUID alone is not an ownership boundary: account/principal/history-slot changes can reuse it. */
     private var activeOwnerKey: String? = null
 
@@ -39,7 +39,8 @@ internal class BecauseYouWatchedModel(
         val history = continueWatching + library
         val seeds = history.asSequence()
             .filter(::hasWatchEvidence)
-            .filter { it.id.startsWith("tt") || normalizedTmdbID(it) != null }
+            .filter { it.type == MediaType.MOVIE || it.type == MediaType.SERIES }
+            .filter { HomeProjection.identity(it.type.id, it.id) != null || normalizedTmdbID(it) != null }
             .distinctBy { it.type to it.id }
             .take(MAX_SEEDS)
             .toList()
@@ -77,7 +78,7 @@ internal class BecauseYouWatchedModel(
         activeOwnerKey = ownerKey
 
         val resolvedSeeds = coroutineScope {
-            seeds.map { seed -> async { if (live()) resolveSeed(seed) else null } }.awaitAll().filterNotNull()
+            seeds.map { seed -> async { if (live()) resolveSeed(seed, ::live) else null } }.awaitAll().filterNotNull()
         }
         if (!live()) return retire()
         if (resolvedSeeds.isEmpty()) {
@@ -136,10 +137,11 @@ internal class BecauseYouWatchedModel(
         return replace(null, null)
     }
 
-    private suspend fun resolveSeed(seed: MetaItem): MetaItem? {
+    private suspend fun resolveSeed(seed: MetaItem, current: () -> Boolean): MetaItem? {
         if (seed.id.startsWith("tt")) return seed
         val resolverID = normalizedTmdbID(seed) ?: return null
-        val imdb = TMDBPersonClient.recommendationSeed(resolverID, seed.type) ?: return null
+        val imdb = TMDBPersonClient.recommendationSeed(resolverID, seed.type, current) ?: return null
+        if (HomeProjection.identity(seed.type.id, imdb) == null) return null
         return seed.copy(id = imdb)
     }
 
