@@ -3306,7 +3306,10 @@ extension DebridCoordinator {
             throw DebridError.sessionChanged
         }
         func eligible(_ file: CloudSourceFile) -> Bool {
-            attributed.contains(file.hash) || pick(confirmedProviders[file.hash])?.service == .torBox
+            // A global cache check can replace confirmedProviders on behalf of another screen.
+            // Without this list's attribution only a sole resolver gives a stable route.
+            attributed.contains(file.hash) ||
+                (resolvers.count == 1 && pick(confirmedProviders[file.hash])?.service == .torBox)
         }
         let inputs = requested.filter(eligible)
         guard !inputs.isEmpty else { return [] }

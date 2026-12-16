@@ -12,7 +12,10 @@ source_file=app/SourcesShared/DebridResolver.swift
   sed -n '/^    enum Failure: Error { case malformed, ambiguousCredentialCarrier/p; /^    private static func jsonUTF8View(/,/^    }/p; /^    private static func decodeJSON(/,/^    }/p; /^    static func requireUnambiguousJSON(/,/^    }/p; /^    private struct JSONMemberScanner {/,/^    }/p' app/SourcesShared/VortxNativeBootstrapArchive.swift
   printf '%s\n' '}'
   sed -n '/^actor DebridProviderTaskRegistry {/,/^}/p' app/SourcesShared/CredentialScope.swift
-  for type in 'enum DebridQuery' 'struct DebridFile' 'struct DebridEpisode' 'enum DebridError' \
+  printf '%s\n' 'extension SourceListModel {'
+  sed -n '/^    func libraryCheck(meta:/,/^    }/p' app/SourcesShared/SourceListModel.swift
+  printf '%s\n' '}'
+  for type in 'struct DebridProviderEvidence' 'struct DebridProviderSnapshot' 'enum DebridQuery' 'struct DebridFile' 'struct DebridEpisode' 'enum DebridError' \
               'struct DebridLibraryItem' 'enum DebridDate' 'protocol DebridResolving' 'extension DebridResolving' \
               'enum DebridSubmissionReceipt' 'enum DebridResolve' 'actor TorBoxResolver' 'extension TorBoxResolver' \
               'actor RealDebridResolver' 'actor AllDebridResolver' 'actor PremiumizeResolver' 'enum DebridForm' 'enum DebridHTTP' 'private extension Array'; do

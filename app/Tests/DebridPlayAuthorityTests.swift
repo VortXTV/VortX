@@ -40,6 +40,9 @@ struct CredentialScopeRegistry {
 @MainActor final class ProfileStore {
     static let shared = ProfileStore()
     var activeID: UUID? = UUID()
+    var needsPicker = false
+    struct Profile { let id: UUID; let isKids = false }
+    var active: Profile? { activeID.map { Profile(id: $0) } }
 }
 @MainActor final class CoreBridge {
     static let shared = CoreBridge()
@@ -58,7 +61,10 @@ enum DebridProbe {
 }
 
 enum DebridService: String, Sendable, CaseIterable { case torBox, realDebrid, allDebrid, premiumize, other }
+extension DebridService { var poolProviderTag: String { rawValue } }
 @MainActor final class DebridKeys {
+    var owner: CredentialScope { "fixture" }
+    func isConfigured(_ service: DebridService) -> Bool { service == .torBox }
     static let shared = DebridKeys()
     var revision: UInt64 = 7
     var credentialSnapshot: UInt64 { revision }
@@ -316,6 +322,7 @@ struct DebridPlaybackRef: Sendable {
     static var releases = 0
     static func retire() { valid = false }
     struct NativeOwner: Sendable {
+        let credential = CredentialScopeRegistry.shared.capture()
         func forUsenet() -> Self { self }
         func isCurrent() async -> Bool { await UsenetLocalResolver.valid }
     }
@@ -323,12 +330,53 @@ struct DebridPlaybackRef: Sendable {
 }
 enum StreamRanking { static func resolutionRank(_ stream: CoreStream) -> Int { stream.rank } }
 
+struct PlaybackMeta {
+    let type = "series", libraryId = "show", videoId = "show:1:2"
+    let season: Int? = 1, episode: Int? = 2
+}
+@MainActor final class DebridCacheAwareness {
+    var cachedHashes = Set<String>()
+    var cachedProviderByHash = [String: String]()
+    var tagsCurrent = true
+    var providerSnapshot: DebridProviderSnapshot {
+        .init(hashes: cachedHashes, tags: tagsCurrent ? cachedProviderByHash : [:],
+              revision: DebridKeys.shared.revision, owner: UsenetLocalResolver.captureNativeOwner())
+    }
+}
+@MainActor final class SourceListModel {
+    struct Context {
+        let metaId = "show", streamId: String? = "show:1:2", pin: String? = nil
+        let directLinksOnly = false, isKids = false
+    }
+    struct Row { let id: UUID; let stream: CoreStream }
+    struct Group { let id: String; let rows: [Row] }
+    struct PlaybackReceipt { let generation: Int, signature: Int }
+    let context = Context()
+    var generation = 1, quickFilters = 0, liveSignature = 1
+    var publishedSignature: Int? = 1, pendingSignature: Int?
+    var isSettled = true
+    var quickFilterProfileID = ProfileStore.shared.activeID
+    var quickFilterGroups: [Group] = []
+    var debridCache: DebridCacheAwareness? = DebridCacheAwareness()
+    func playbackReceipt(pin: String?) -> PlaybackReceipt? {
+        guard isSettled, pendingSignature == nil, liveSignature == publishedSignature else { return nil }
+        return .init(generation: generation, signature: liveSignature)
+    }
+    func playbackReceiptIsCurrent(_ receipt: PlaybackReceipt, pin: String?) -> Bool {
+        receipt.generation == generation && playbackReceipt(pin: pin)?.signature == receipt.signature
+    }
+}
+
 actor DebridCoordinator {
     static let shared = DebridCoordinator()
 
     var latestCredentialRevision: UInt64 = 7
     var generation: UInt64 = 1
-    let resolvers: [DebridService: any DebridResolving] = [.torBox: TorBoxResolver(apiKey: "fixture")]
+    var resolvers: [DebridService: any DebridResolving] = [.torBox: TorBoxResolver(apiKey: "fixture")]
+    func nominateTorBoxElsewhere(_ hash: String) {
+        resolvers[.realDebrid] = RealDebridResolver(apiKey: "fixture")
+        confirmedProviders[hash] = .torBox
+    }
     var confirmedProviders: [String: DebridService] = [:]
     func selectOtherService(_ hash: String) { confirmedProviders[hash] = .realDebrid }
     func changeOwner() { generation += 1 }
@@ -458,6 +506,24 @@ enum DebridPlayAuthorityTests {
         let provider = TorBoxResolver(apiKey: "fixture")
         let episode = DebridEpisode(season: 1, episode: 2)
         let transport = FixtureTransport.shared
+        let model = SourceListModel()
+        model.quickFilterGroups = [.init(id: "first", rows: [.init(id: first, stream: .init(infoHash: hash,
+            behaviorHints: .init(filename: filename, videoSize: 900)))])]
+        model.debridCache?.cachedHashes = [hash]
+        model.debridCache?.cachedProviderByHash = [hash: DebridService.torBox.rawValue]
+        await transport.reset(.cloud)
+        let checkOrder = model.libraryCheck(meta: PlaybackMeta(), isEpisode: true, filter: nil)
+        session.start(checkOrder)
+        for _ in 0..<100 where session.state == .checking { try? await Task.sleep(for: .milliseconds(2)) }
+        check(session.activeOrder?.ids == [first], "the displayed source list supplies a verified order")
+        model.liveSignature += 1
+        check(checkOrder?.isCurrent() == false && session.activeOrder == nil,
+              "a live contributor or preference change hides order before coalesced republication")
+        model.liveSignature -= 1
+        model.debridCache?.tagsCurrent = false
+        check(checkOrder?.isCurrent() == false && session.activeOrder == nil,
+              "stale provider ownership hides order even when raw tags remain")
+        session.clear()
         for mode in [FixtureTransport.Mode.cloud, .cloudReordered, .cloudEdited, .cloudCachedPartial,
                      .cloudDuplicateID, .cloudMissingFlag, .cloudDuplicateRow, .cloudArchive, .cloudQueued] {
             await transport.reset(mode)
@@ -491,6 +557,18 @@ enum DebridPlayAuthorityTests {
         let skippedStats = await transport.count()
         check(overflow == nil && skipped?.isEmpty == true && skippedStats.reads == 0,
               "oversized and differently routed batches cannot query the library")
+        let multiple = DebridCoordinator()
+        await multiple.nominateTorBoxElsewhere(proof.hash)
+        let unrelated = try? await multiple.compareLibraryFiles([proof], attributed: [], episode: episode,
+            listing: listing, current: { true })
+        let unbound = await transport.count()
+        check(unrelated?.isEmpty == true && unbound.reads == 0,
+              "another screen's provider nomination cannot authorize a library order")
+        await transport.reset(.cloud)
+        let bound = try? await multiple.compareLibraryFiles([proof], attributed: [proof.hash], episode: episode,
+            listing: listing, current: { true })
+        check(bound == [proof], "the source list's own TorBox attribution still permits comparison")
+        await transport.reset(.cloud)
         await transport.duplicateNextKey()
         let malformed = try? await provider.matchingLibraryFiles([proof], episode: episode, current: { true })
         let badStats = await transport.count()

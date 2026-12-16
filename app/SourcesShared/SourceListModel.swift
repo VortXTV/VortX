@@ -765,21 +765,18 @@ extension SourceListModel {
         let current: @MainActor @Sendable () -> Bool = { [weak self] in
             guard let self, let cache = self.debridCache, listing.isCurrent, !ProfileStore.shared.needsPicker,
                   ProfileStore.shared.active?.isKids == false, self.quickFilters == selection,
-                  self.generation == receipt.generation, self.pendingSignature == nil,
-                  self.publishedSignature == receipt.signature, self.isSettled else { return false }
-            return cache.cachedHashes == providers.hashes && cache.cachedProviderByHash == routes
-        }
-        let mayRead: @MainActor @Sendable () -> Bool = { [weak self] in
-            guard let self, current(), let cache = self.debridCache,
                   self.playbackReceiptIsCurrent(receipt, pin: self.context.pin) else { return false }
-            return cache.providerSnapshot.tags == providers.tags
+            // The published rows can lag a contributor or preference change. Use the same live
+            // receipt and credential-bound tags for reads, the final commit and every display.
+            return cache.cachedHashes == providers.hashes && cache.cachedProviderByHash == routes &&
+                cache.providerSnapshot.tags == providers.tags
         }
         return CloudSourceSession.Check(isCurrent: current) { [attributed] in
             guard !candidates.isEmpty else { return CloudSourceOrder(ids: []) }
             let matches = try await DebridCoordinator.shared.compareLibraryFiles(
                 candidates.map { $0.1 }, attributed: attributed, episode: episode, listing: listing) {
                     guard await providers.owner.isCurrent() else { return false }
-                    return await mayRead()
+                    return await current()
                 }
             return CloudSourceOrder(ids: Set(candidates.compactMap { matches.contains($0.1) ? $0.0 : nil }))
         }
