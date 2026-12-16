@@ -202,9 +202,17 @@ internal object MdbListUserLists {
                 break
             }
             entries += page.entries
-            if (entries.size >= bounded || quota?.remaining == 0) break
-            val next = page.nextCursor ?: break
-            if (page.hasMore == false || !seenCursors.add(next)) break
+            if (entries.size >= bounded || page.hasMore == false) break
+            val next = page.nextCursor
+            if (next == null && page.hasMore != true) break
+            if (quota?.remaining == 0) {
+                partialFailure = MdbListFailure.DAILY_LIMIT
+                break
+            }
+            if (next == null || !seenCursors.add(next) || requests == MAX_PAGES) {
+                partialFailure = MdbListFailure.BAD_RESPONSE
+                break
+            }
             cursor = next
         }
         return MdbListResult.Success(MdbListItemsResult(entries.take(bounded), quota, requests, partialFailure))
@@ -393,6 +401,23 @@ internal object MdbListUserLists {
         val chosen = stored.toSet()
         val seen = hashSetOf<Int>()
         return available.filter { it in chosen && seen.add(it) }.take(MAX_SHOWN_LISTS)
+    }
+
+    fun viewerScope(account: String, profile: String): String =
+        MessageDigest.getInstance("SHA-256").digest("viewer:$account:$profile".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    /** One device-local map. The scope contains only the account and profile, never a provider credential. */
+    fun choices(raw: String?, viewer: String?): List<Int> {
+        if (viewer == null) return emptyList()
+        if (raw?.trim()?.startsWith("[") == true) return decodeShownLists(raw)
+        return decodeShownLists(runCatching { JSONObject(raw.orEmpty()).optJSONArray(viewer)?.toString() }.getOrNull())
+    }
+
+    fun updatingChoices(raw: String?, viewer: String, ids: List<Int>): String {
+        val scopes = runCatching { JSONObject(raw.orEmpty()) }.getOrElse { JSONObject() }
+        if (ids.isEmpty()) scopes.remove(viewer) else scopes.put(viewer, JSONArray(encodeShownLists(ids)))
+        return if (scopes.length() == 0) "[]" else scopes.toString()
     }
 
     // Copy

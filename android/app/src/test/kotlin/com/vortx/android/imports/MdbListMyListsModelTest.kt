@@ -36,11 +36,13 @@ class MdbListMyListsModelTest {
         val requests = mutableListOf<String>()
         val published = mutableListOf<List<ImportedListCatalog>>()
         val revision = MutableStateFlow(0L)
+        val roster = MutableStateFlow<String?>("owner")
         var now = 1_000_000L
         val model = MdbListMyListsModel(
             prefs = prefs,
             readKey = { key },
             isKids = { kids },
+            viewer = { prefs.getString(ProfileStore.ACTIVE_PROFILE_KEY, null) ?: roster.value },
             transport = { url -> requests += url; responder(url) },
             resolve = { entries -> entries.mapNotNull { it.imdbId }.map { MetaItem(it, MediaType.MOVIE, it) } },
             publish = { published += it },
@@ -121,7 +123,52 @@ class MdbListMyListsModelTest {
         harness.revision.value = 1
         advanceUntilIdle()
         assertTrue("rows read with the old key are dropped first", harness.published[publishedBefore].isEmpty())
+        assertTrue("the new account must opt in before a read", harness.rows.isEmpty())
+        assertTrue(harness.model.state.value.shownIds.isEmpty())
+        assertEquals(3, harness.paths.size)
+    }
+
+    @Test fun `only a current picker result can be selected`() = runTest {
+        val harness = Harness(this)
+        harness.model.start(harness.revision)
+        harness.model.loadForPicker()
+        advanceUntilIdle()
+        harness.model.setShown(404, true)
+        advanceUntilIdle()
+        assertTrue(harness.model.state.value.shownIds.isEmpty())
+        harness.model.setShown(101, true)
+        advanceUntilIdle()
+        assertEquals(listOf(101), harness.model.state.value.shownIds)
+        assertEquals("Weekend films", harness.rows.single().title)
+        val before = harness.paths
+        harness.model.setShown(101, true)
+        advanceUntilIdle()
+        assertEquals(before, harness.paths)
+        harness.kids = true
+        harness.prefs.edit().putBoolean(ProfileStore.ACTIVE_KIDS_KEY, true).apply()
+        advanceUntilIdle()
+        harness.model.setShown(102, true)
+        advanceUntilIdle()
+        assertEquals(emptyList<Int>(), harness.model.state.value.shownIds)
+        assertTrue(harness.rows.isEmpty())
+        assertEquals(before, harness.paths)
+    }
+
+    @Test fun `a refused credentials response clears private picker names and selections`() = runTest {
+        var revoked = false
+        val harness = Harness(this, shown = listOf(101)) { url ->
+            if (revoked) MdbListHttpResponse(403, emptyMap(), "") else fixtureResponse(url)
+        }
+        harness.model.start(harness.revision)
+        advanceUntilIdle()
         assertEquals(1, harness.rows.size)
+        revoked = true
+        harness.model.refreshNow()
+        advanceUntilIdle()
+        assertTrue(harness.model.state.value.lists.isEmpty())
+        assertTrue(harness.model.state.value.shownIds.isEmpty())
+        assertTrue(harness.rows.isEmpty())
+        assertEquals(MdbListMyListsState.Phase.Failed(MdbListFailure.FORBIDDEN), harness.model.state.value.phase)
     }
 
     @Test fun `hiding a list drops its row with no request and is remembered`() = runTest {
@@ -134,6 +181,46 @@ class MdbListMyListsModelTest {
         assertEquals(before, harness.requests.size)
         assertTrue(harness.rows.isEmpty())
         assertEquals("[]", harness.prefs.getString(MdbListUserLists.SHOWN_LISTS_KEY, null))
+    }
+
+    @Test fun `a partial refresh never replaces a full live row`() = runTest {
+        for (failure in listOf(MdbListFailure.DAILY_LIMIT, MdbListFailure.BAD_RESPONSE, MdbListFailure.UNAVAILABLE)) {
+            var partial = false
+            val harness = Harness(this, shown = listOf(101)) { url ->
+                val page = fixtureResponse(url)
+                when {
+                    !partial || !url.contains("/items") -> page
+                    failure == MdbListFailure.DAILY_LIMIT -> MdbListHttpResponse(
+                        200, mapOf("X-RateLimit-Remaining" to "0"), page.body)
+                    failure == MdbListFailure.BAD_RESPONSE -> fixtureResponse(url.substringBefore('?'))
+                    url.contains("cursor=") -> MdbListHttpResponse(503, emptyMap(), "")
+                    else -> page
+                }
+            }
+            harness.model.start(harness.revision)
+            advanceUntilIdle()
+            val previous = harness.rows.single().items
+            partial = true
+            harness.model.refreshNow()
+            advanceUntilIdle()
+            assertEquals(failure, harness.model.state.value.rowFailure)
+            assertEquals(previous, harness.rows.single().items)
+        }
+    }
+
+    @Test fun `a changed key cannot start the next cursor or publish earlier titles`() = runTest {
+        lateinit var harness: Harness
+        harness = Harness(this, shown = listOf(101)) { url ->
+            if (url.contains("/items")) {
+                harness.key = "OTHER"
+                harness.revision.value = 1
+            }
+            fixtureResponse(url)
+        }
+        harness.model.start(harness.revision)
+        advanceUntilIdle()
+        assertEquals(listOf("/lists/user", "/lists/101/items"), harness.paths)
+        assertTrue(harness.published.all { it.isEmpty() })
     }
 
     @Test fun `the daily limit stops further list reads and keeps the message`() = runTest {
@@ -212,8 +299,7 @@ class MdbListMyListsModelTest {
         advanceUntilIdle()
         assertEquals(stale, harness.model.state.value.shownIds)
         fail = false
-        harness.key = "OTHER"
-        harness.revision.value = 1
+        harness.model.loadForPicker()
         advanceUntilIdle()
         assertEquals(10, harness.model.state.value.remainingSlots)
         assertEquals("[]", harness.prefs.getString(MdbListUserLists.SHOWN_LISTS_KEY, null))
@@ -243,6 +329,24 @@ class MdbListMyListsModelTest {
         assertEquals(emptyList<String>(), harness.paths)
     }
 
+    @Test fun `a native roster change without a preference write retires the old owner`() = runTest {
+        val harness = Harness(this, shown = listOf(101))
+        harness.model.start(harness.revision, harness.roster)
+        advanceUntilIdle()
+        assertEquals(1, harness.rows.size)
+        val before = harness.paths
+        harness.roster.value = null
+        advanceUntilIdle()
+        assertTrue(harness.rows.isEmpty())
+        harness.roster.value = "another owner"
+        advanceUntilIdle()
+        assertTrue(harness.model.state.value.shownIds.isEmpty())
+        assertEquals(before, harness.paths)
+        harness.roster.value = "owner"
+        advanceUntilIdle()
+        assertEquals(1, harness.rows.size)
+    }
+
     @Test fun `a profile switch with the same key and nothing chosen sends nothing`() = runTest {
         val harness = Harness(this)
         harness.model.start(harness.revision)
@@ -264,6 +368,11 @@ class MdbListMyListsModelTest {
         harness.prefs.edit().putString(ProfileStore.ACTIVE_PROFILE_KEY, "second").apply()
         advanceUntilIdle()
         assertEquals(afterLaunch, harness.paths)
+        assertTrue(harness.rows.isEmpty())
+        assertTrue(harness.model.state.value.shownIds.isEmpty())
+        harness.prefs.edit().remove(ProfileStore.ACTIVE_PROFILE_KEY).apply()
+        advanceUntilIdle()
+        assertEquals(listOf(101), harness.model.state.value.shownIds)
         assertEquals(1, harness.rows.size)
     }
 

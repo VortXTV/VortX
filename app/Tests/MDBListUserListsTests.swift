@@ -281,6 +281,23 @@ private enum MDBListUserListsTests {
             expect(model.rowFailure == .dailyLimit && model.quota?.remaining == 0, "an exhausted quota is visible")
             expect(ImportedCatalogs.shared.published.count == (atList ? 0 : 1), "the last allowed response is used")
         }
+        let lastAllowed = MDBListHTTPResponse(status: 200, headers: ["X-RateLimit-Remaining": "0"], body: pages[0].body)
+        for (partial, failure) in [([lastAllowed], MDBListFailure.dailyLimit),
+                                   ([pages[0], pages[0]], .badResponse), ([pages[0], response(errors[4])], .unavailable)] {
+            defaults.set("[101]", forKey: MDBListUserLists.shownListsKey)
+            let transport = FixtureTransport([response(my)] + pages + [response(my)] + partial)
+            let model = MDBListMyListsModel(transport: transport, defaults: defaults)
+            model.refreshNow()
+            await settled(model)
+            let complete = ImportedCatalogs.shared.published.first?.items.map(\.imdbID)
+            model.refreshNow()
+            for _ in 0..<1000 where transport.requests.count < 4 + partial.count || !model.loadingRows.isEmpty {
+                await Task.yield()
+            }
+            expect(model.rowFailure == failure, "a partial refresh reports its cause")
+            expect(complete?.count == expectedEntries.count && ImportedCatalogs.shared.published.first?.items.map(\.imdbID) == complete,
+                   "a partial refresh keeps the last complete row")
+        }
         let stale = Array(901...910)
         defaults.set(MDBListUserLists.encodeShownLists(stale), forKey: MDBListUserLists.shownListsKey)
         let model = MDBListMyListsModel(transport: FixtureTransport([response(errors[4]), response(my)]), defaults: defaults)
@@ -292,6 +309,52 @@ private enum MDBListUserListsTests {
         await settled(model, afterFailure: true)
         expect(model.remainingSlots == 10, "successful key switch releases stale slots")
         expect(defaults.string(forKey: MDBListUserLists.shownListsKey) == "[]", "removed selections stay removed")
+        ApiKeys.shared.mdblist = "KEY"
+        let firstProfile = ProfileStore.shared.activeID
+        let scopedTransport = FixtureTransport([response(my), pages[0], pages[1], response(errors[3])])
+        let scoped = MDBListMyListsModel(transport: scopedTransport, defaults: defaults)
+        scoped.loadForPicker()
+        await settled(scoped)
+        scoped.setShown(404, true)
+        expect(scoped.shownIDs.isEmpty, "a stale or unknown picker selection is refused")
+        scoped.setShown(101, true)
+        for _ in 0..<1000 where ImportedCatalogs.shared.published.isEmpty { await Task.yield() }
+        expect(scoped.shownIDs == [101] && ImportedCatalogs.shared.published.count == 1, "a chosen list paints its own row")
+        ProfileStore.shared.activeID = UUID()
+        let other = MDBListMyListsModel(transport: FixtureTransport([]), defaults: defaults)
+        expect(other.shownIDs.isEmpty, "a second profile must opt in even with the same key")
+        ProfileStore.shared.activeID = firstProfile
+        let restored = MDBListMyListsModel(transport: FixtureTransport([]), defaults: defaults)
+        expect(restored.shownIDs == [101], "returning to the same profile restores its choices")
+        scoped.refreshNow()
+        for _ in 0..<1000 {
+            await Task.yield()
+            if case .failed = scoped.phase { break }
+        }
+        expect(scoped.lists.isEmpty && scoped.shownIDs.isEmpty && ImportedCatalogs.shared.published.isEmpty,
+               "a refused key clears private list names, choices and art")
+        ProfileStore.shared.kids = true
+        scoped.setShown(101, true)
+        expect(scoped.shownIDs.isEmpty, "a stale tap on Kids cannot opt into a list")
+        ProfileStore.shared.kids = false
+
+        defaults.set("[101]", forKey: MDBListUserLists.shownListsKey)
+        let switching = FixtureTransport([response(my)] + pages + [response(my)] + pages)
+        let active = MDBListMyListsModel(transport: switching, defaults: defaults)
+        active.start()
+        await settled(active)
+        expect(ImportedCatalogs.shared.published.count == 1, "an admitted adult has their own row")
+        ProfileStore.shared.pickedThisLaunch = false
+        for _ in 0..<1000 where !active.lists.isEmpty { await Task.yield() }
+        expect(active.lists.isEmpty && ImportedCatalogs.shared.published.isEmpty,
+               "the picker retires the old viewer before a new selection")
+        ProfileStore.shared.pickedThisLaunch = true
+        for _ in 0..<1000 where ImportedCatalogs.shared.published.isEmpty { await Task.yield() }
+        expect(ImportedCatalogs.shared.published.count == 1, "the same adult can return to their rows")
+        ProfileStore.shared.kids = true
+        for _ in 0..<1000 where !active.lists.isEmpty { await Task.yield() }
+        expect(active.lists.isEmpty && active.shownIDs.isEmpty && ImportedCatalogs.shared.published.isEmpty,
+               "changing the same profile to Kids clears the screen")
         #endif
 
         // The key only ever goes to the MDBList API host.
