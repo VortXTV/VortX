@@ -254,8 +254,8 @@ enum StreamRanking {
         (.dvdRip, #"dvd[ ._-]?rip"#),
         (.tvRip, "tvrip|satrip|pdtv"),
         // A bare Web in a title carries no class. Keep a standalone tag, a service
-        // tag and a WEB after the height, optionally followed by a file size.
-        (.webDL, #"^\s*web\s*$|amzn[ ._-]web|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?:[\s·]+[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b)?\s*$"#)
+        // tag or a WEB next to a height, codec, container or size.
+        (.webDL, #"^\s*web\s*$|amzn[ ._-]web|[gm]i?b\s+web\s*$|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?=\s*$|[\s._-]+(?:aac|eac3|ac3|dts|ddp?|[xh]26[45]|av1|hevc|atmos|hdr10\+?|dv|mkv|mp4|avi|mov|ts|m2ts|webm)(?![a-z0-9])|[\s·]+[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b(?![a-z0-9]|\s*\/))"#)
     ].map { ($0, regex(boundedPattern($1))) }
 
     static func sourceGrade(_ text: String) -> SourceGrade? {

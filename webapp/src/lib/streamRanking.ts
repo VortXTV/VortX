@@ -696,8 +696,8 @@ const DISC_RIP_RE = boundedPattern("b[dr][ ._-]?rip");
 const WEB_DOWNLOAD_RE = boundedPattern("web[ ._-]?(?:dl|hd|cap)");
 const WEB_RIP_RE = boundedPattern("web[ ._-]?rip");
 // A title can contain Web. Keep a standalone label, a service tag or a tag
-// following the height, with an optional trailing file size.
-const WEB_RE = /(?<![a-z0-9])(?:^\s*web\s*$|amzn[ ._-]web|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?:[\s·]+[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b)?\s*$)(?![a-z0-9])/;
+// following a height, with an optional codec, container or file size.
+const WEB_RE = /(?<![a-z0-9])(?:^\s*web\s*$|amzn[ ._-]web|[gm]i?b\s+web\s*$|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?=\s*$|[\s._-]+(?:aac|eac3|ac3|dts|ddp?|[xh]26[45]|av1|hevc|atmos|hdr10\+?|dv|mkv|mp4|avi|mov|ts|m2ts|webm)(?![a-z0-9])|[\s·]+[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b(?![a-z0-9]|\s*\/)))(?![a-z0-9])/;
 const HDTV_RE = boundedPattern("hdtv");
 const DVD_RIP_RE = boundedPattern("dvd[ ._-]?rip");
 

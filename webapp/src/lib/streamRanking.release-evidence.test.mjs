@@ -90,6 +90,17 @@ test("a WEB tag can precede a file size and HDRip alone does not add HDR", () =>
   assert.ok(ranking.flavorTags(stream("a", { text: "Film.1080p.HDRip.HDR10" })).includes("HDR10"));
 });
 
+test("file names keep the same WEB evidence for Watch, ranking, badges and variants", () => {
+  for (const [filename, height] of [["Film.1080p.WEB.mkv", "1080p"], ["720p.WEB.AAC-ÉCLAT\n1.9 GB", "720p"]]) {
+    const row = { url: "https://media.invalid/watch", behaviorHints: { filename } };
+    assert.equal(sourceOf(ranking.flavorTags(row)), "WEB", filename);
+    assert.equal(ranking.watchLabel(row), height + " · WEB", filename);
+    const options = ranking.variantOptions(ranking.rankedGroups(group([row])), height);
+    assert.ok(options[0].label.startsWith("WEB"), filename);
+    assert.equal(ranking.score(row), ranking.score({ ...row, behaviorHints: { filename: filename.replace(".mkv", "") } }), filename);
+  }
+});
+
 test("the picker retains the selected stream and shows the same range and source as Watch", () => {
   for (const [text, expected] of [["1080p DV BluRay", "Dolby Vision · BluRay"],
     ["The Web.2026.1080p HDTV", "Standard"], ["The.Web.2026.1080p.AMZN.WEB", "WEB"],

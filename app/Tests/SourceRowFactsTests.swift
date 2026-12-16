@@ -298,7 +298,9 @@ private func checkReleaseBoundaries(_ failures: inout Failures) throws {
         failures.check(title, "not a release class", StreamRanking.releaseFlavor(direct(title)), "")
     }
     for label in ["WEB", "1080p WEB", "Film.1080p.AMZN.WEB.x264", "1080p.web",
-                  "1080p WEB 1.8 GiB", "Film.1080p.WEB 760MB", "720p WEB · 2 GB"] {
+                  "1080p WEB 1.8 GiB", "Film.1080p.WEB 760MB", "720p WEB · 2 GB",
+                  "Film.1080p.WEB.mkv", "720p.WEB.AAC-ÉCLAT\n1.9 GB",
+                  "1080p WEB 4 GB English", "1080 GB WEB", "1080 2.50 GiB WEB"] {
         failures.check(label, "web release", StreamRanking.releaseFlavor(direct(label)), "WEB")
     }
     for label in ["720 × 404", "720 x 404", "720×404", "720x404"] {

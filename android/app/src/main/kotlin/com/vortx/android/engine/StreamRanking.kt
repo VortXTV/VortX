@@ -323,9 +323,9 @@ object StreamRanking {
         else -> null
     }
 
-    // A terminal WEB after a height may also have the selected file's size.
+    // A WEB tag after the height may precede a codec, container or file size.
     private val bareWeb = Regex(
-        """(?<![a-z0-9])(?:^\s*web\s*$|amzn[ ._-]web|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?:[\s·]+[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b)?\s*$)(?![a-z0-9])""",
+        """(?<![a-z0-9])(?:^\s*web\s*$|amzn[ ._-]web|[gm]i?b\s+web\s*$|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?=\s*$|[\s._-]+(?:aac|eac3|ac3|dts|ddp?|[xh]26[45]|av1|hevc|atmos|hdr10\+?|dv|mkv|mp4|avi|mov|ts|m2ts|webm)(?![a-z0-9])|[\s·]+[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b(?![a-z0-9]|\s*\/)))(?![a-z0-9])""",
     )
 
     private fun sourceGrade(text: String): Int? = releaseClass(text)?.score
