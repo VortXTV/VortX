@@ -678,6 +678,17 @@ object SourceIndexClient {
         return built
     }
 
+    /** A pool observation describes a whole torrent. Only its display fields may vary.
+     * A detached row carrying an add-on selector, playback token or cache grant is not a pool row. */
+    internal fun isPooledTorrent(row: StreamSource): Boolean {
+        val hash = row.infoHash ?: return false
+        // Ranking uses the ID prefix as its playable handle. It must name this very hash.
+        return CANONICAL_INFOHASH.matches(hash) && row.id.substringBefore('#') == hash && row == StreamSource(
+            id = row.id, addon = GROUP_ADDON, title = row.title, description = row.description,
+            quality = row.quality, isTorrent = true, infoHash = hash,
+        )
+    }
+
     private fun makeTorrent(name: String, description: String, infoHash: String): StreamSource = StreamSource(
         id = "$infoHash#$name#$description",
         addon = GROUP_ADDON,
@@ -999,9 +1010,8 @@ class SourceIndexServeSource private constructor(
             val seen = HashSet<String>()
             val own = ArrayList<StreamSource>()
             for (s in extra) {
-                val hash = s.infoHash ?: continue
-                if (!CANONICAL_INFOHASH.matches(hash)) continue
-                val key = "t:$hash"
+                if (!SourceIndexClient.isPooledTorrent(s)) continue
+                val key = "t:${s.infoHash}"
                 if (seen.add(key)) own.add(s)
             }
             if (own.isEmpty()) return groups

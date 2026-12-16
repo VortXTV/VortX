@@ -1,8 +1,10 @@
 package com.vortx.android.engine
 
+import com.vortx.android.model.MediaType
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.singularity.SourceIndexClient
+import com.vortx.android.singularity.SourceIndexLifecycle
 import com.vortx.android.singularity.SourceIndexServeSource
 import org.json.JSONArray
 import org.json.JSONObject
@@ -67,6 +69,51 @@ class SourceIndexPooledAdmissionBoundaryTest {
         assertSame(ownNzb, merged.first().streams[1])
         assertEquals("Singularity", merged.last().addon)
         assertEquals(hash, merged.last().streams.single().infoHash)
+    }
+
+    @Test fun `a detached pool hash never authorizes an extra selector or provider transport`() {
+        val row = SourceIndexClient.streams(listOf(pooled("torrent", hash))).single()
+        val target = NativeSourceIndexTarget(MediaType.MOVIE, "tt1234567", null, "tt1234567")
+        val lease = requireNotNull(SourceIndexLifecycle.issue({ true }, { null }))
+        try {
+            for (detached in listOf(
+                row.copy(id = "0123456789012345678901234567890123456789#same label"),
+                row.copy(fileIdx = 1), row.copy(fileMustInclude = "another"), row.copy(isTorrent = false),
+                row.copy(url = "https://media.example/other"), row.copy(ytId = "other"),
+                row.copy(nzbUrls = listOf("https://indexer.example/other.nzb")),
+                row.copy(externalUrl = "https://media.example/other"), row.copy(isMediaServer = true),
+                row.copy(vortxProvider = "other"), row.copy(requestHeaders = mapOf("Referer" to "other")),
+                row.copy(communityJsTransport = true), row.copy(nativePlaybackToken = "other"),
+                row.copy(accountConfirmedCacheRevision = 4L),
+            )) {
+                val inputs = listOf(detached, row)
+                assertEquals(listOf(row), SourceIndexServeSource.merge(inputs, emptyList()).single().streams)
+                val result = NativeSourceIndexResult(target, lease, inputs)
+                assertEquals(listOf(row), result.groups().single().streams)
+                assertEquals(null, result.binding(detached))
+            }
+        } finally { lease.close() }
+    }
+
+    @Test fun `aggregate observations cannot grant a file selector cache badge or a retired account`() {
+        val observation = JSONObject().put("issuer", "fixture").put("observedAt", 1).put("fileIdx", 5)
+        val descriptor = JSONObject().put("kind", "torrent").put("id", hash).put("corroboration", 3)
+            .put("cached", true).put("providers", JSONArray().put("rd")).put("fileIdx", 5)
+            .put("observations", JSONArray().put(observation).put(observation).put(observation))
+        val row = SourceIndexClient.streams(SourceIndexClient.parsePooled(
+            JSONObject().put("sources", JSONArray().put(descriptor)).toString(),
+        )).single()
+        assertEquals(null, row.fileIdx)
+        assertEquals(null, row.accountConfirmedCacheRevision)
+        val lease = requireNotNull(SourceIndexLifecycle.issue({ true }, { null }))
+        val target = NativeSourceIndexTarget(MediaType.MOVIE, "tt1234567", null, "tt1234567")
+        val result = NativeSourceIndexResult(target, lease, listOf(row))
+        val binding = requireNotNull(result.binding(row))
+        assertTrue(binding.accepts(row, target))
+        assertTrue(!binding.accepts(row.copy(fileIdx = 1), target))
+        lease.close()
+        assertTrue(!binding.accepts(row, target))
+        assertTrue(result.groups().isEmpty())
     }
 
     @Test fun `serve query selects torrents before the server result limit`() {
