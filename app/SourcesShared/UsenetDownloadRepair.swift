@@ -19,6 +19,9 @@ actor UsenetDownloadRepair {
     private let factory: @Sendable () -> Control?
     private var busy = false
     private var uncertain: Control?
+    #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+    private var admission: UUID?
+    #endif
 
     init(factory: @escaping @Sendable () -> Control?) { self.factory = factory }
 
@@ -88,7 +91,7 @@ actor UsenetDownloadRepair {
         await operate(current: current) { _, _ in true } == true
     }
 
-    private func operate<T: Sendable>(current: @escaping Current,
+    private func operate<T: Sendable>(current: @escaping Current, servers: [String] = [],
                                       work: (Control, Control.Owner) async throws -> T) async -> T? {
         guard !busy, !Task.isCancelled, current() else { return nil }
         busy = true
@@ -97,6 +100,24 @@ actor UsenetDownloadRepair {
             do { try await pending.retryFailedStop(ifPending: true); uncertain = nil }
             catch { return nil }
         }
+        #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+        // A failed stop owns its login until a later retry succeeds, even after
+        // cancellation or loss of the viewer. Capability probes need no account.
+        if let previous = admission {
+            UsenetNodeClient.MacAdmission.shared.end(previous)
+            admission = nil
+        }
+        if !servers.isEmpty {
+            guard let ticket = UsenetNodeClient.MacAdmission.shared.begin(.repair, servers: servers) else { return nil }
+            admission = ticket
+        }
+        defer {
+            if uncertain == nil, let ticket = admission {
+                UsenetNodeClient.MacAdmission.shared.end(ticket)
+                admission = nil
+            }
+        }
+        #endif
         guard let control = factory() else { return nil }
         let owner: Control.Owner
         do { owner = try await control.startRecovery(isCurrent: current) }
@@ -139,7 +160,7 @@ actor UsenetDownloadRepair {
             payload["episode"] = ["season": episode.season, "episode": episode.episode]
         }
         guard payload.count > 3, let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
-        return await operate(current: current) { control, owner in
+        return await operate(current: current, servers: servers) { control, owner in
             let created = try await control.create(owner, route: .saved, request: body, requestedBytes: 0, freeBytes: nil,
                                                    routeDeadline: .now.advanced(by: .seconds(35)),
                                                    retainLease: true, isCurrent: current)

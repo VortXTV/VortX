@@ -49,7 +49,9 @@ enum AppleDownloadRepairTests {
             case "remove": return json(["kind": mode == "remove" ? "unknown" : "removed"])
             case "cancel": return json(["kind": "cancelled"])
             case "retire": return json(["kind": "retired"])
-            case "stop": return json(["kind": mode == "stop" ? "unknown" : "stopped"])
+            case "stop":
+                let failed = mode == "stop" || (mode == "retry" && calls.filter { $0 == "stop" }.count <= 2)
+                return json(["kind": failed ? "unknown" : "stopped"])
             default: preconditionFailure("unexpected operation")
             }
         }
@@ -198,6 +200,128 @@ enum AppleDownloadRepairTests {
         }
     }
 
+    #if os(macOS)
+    // Exercise the child control route without a listener or a provider.
+    private final class Child: URLProtocol, @unchecked Sendable {
+        static let creates = OSAllocatedUnfairLock(initialState: 0)
+        static let acknowledge = OSAllocatedUnfairLock(initialState: true)
+        static let delayed = OSAllocatedUnfairLock(initialState: false)
+        static let resume = DispatchSemaphore(value: 0)
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func stopLoading() {}
+        override func startLoading() {
+            let url = request.url!
+            let status: Int, data: Data
+            switch url.lastPathComponent {
+            case "capabilities":
+                status = 200
+                data = Data(#"{"version":1,"raw":true,"multipartYenc":true,"checksumsRequired":true,"operationCancellation":true,"operationIdFormat":"uuid","archives":["rar4-store","rar5-store","7z-copy"],"selection":{"fileIdx":true,"fileMustInclude":true,"episode":true,"fileIdxOrder":"nzb-media-or-archive-entry-order","regexSyntax":"bare-or-js-ims"}}"#.utf8)
+            case "create":
+                Self.creates.withLock { $0 += 1 }
+                status = 200
+                data = Data(#"{"key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.utf8)
+            case "cancel":
+                if Self.delayed.withLock({ $0 }) {
+                    precondition(Self.resume.wait(timeout: .now() + 10) == .success)
+                }
+                status = Self.acknowledge.withLock { $0 } ? 204 : 500
+                data = Data()
+            default: preconditionFailure("unexpected child operation")
+            }
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    private static func admissionChecks() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Child.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let login = "nntps://login:x@news.invalid:563/1"
+        let alias = "nntps://%6Cogin:changed@NEWS.invalid.:443/6"
+        let other = "nntps://other:x@news.invalid:563/1"
+        func child(_ servers: [String]) async throws -> UsenetNodeClient.OperationLease {
+            let stream = try await UsenetNodeClient.createStream(
+                base: "http://127.0.0.1:11470", nzbURLs: ["https://index.invalid/nzb"],
+                servers: servers, session: session, timeout: 3, ownerIsCurrent: { true })
+            return stream.lease!
+        }
+        @Sendable func attempt(_ servers: [String], _ fake: Fake = Fake("healthy"),
+                               read: @escaping UsenetDownloadRepair.Reader = { _, _ in nil }) async -> [String] {
+            let recovery = UsenetDownloadRepair { ProtectedNzbControl(recovery: fake.repair, call: fake.control) }
+            _ = await recovery.repair(link: "https://index.invalid/file", servers: servers,
+                                      selection: .init(fileIdx: 3), digest: fake.digest, read: read,
+                                      disk: { (nil, 4000) }, current: { true })
+            return fake.calls
+        }
+        let first = try await child([login])
+        let second = try await child([alias])
+        let overlapping = await attempt([other, login])
+        precondition(overlapping.isEmpty, "repair started in a second process for an active child login")
+        let independent = await attempt([other])
+        precondition(independent.contains("submit"))
+        first.close()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        let stillHeld = await attempt([login])
+        precondition(stillHeld.isEmpty, "same login with another password, limit, host spelling or port escaped")
+        Child.delayed.withLock { $0 = true }
+        second.close()
+        let duringCleanup = await attempt([login])
+        precondition(duringCleanup.isEmpty, "closing a stream released its account before child retirement")
+        Child.resume.signal()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        Child.delayed.withLock { $0 = false }
+        let free = await attempt([alias])
+        precondition(free.contains("submit"))
+
+        let busy = Fake("success")
+        let resume = DispatchSemaphore(value: 0)
+        let task = Task.detached {
+            await attempt([login], busy) { _, _ in
+                busy.record("reading")
+                precondition(resume.wait(timeout: .now() + 10) == .success)
+                return nil
+            }
+        }
+        let timeout = ContinuousClock.now.advanced(by: .seconds(5))
+        while !busy.calls.contains("reading") && .now < timeout { try await Task.sleep(for: .milliseconds(5)) }
+        precondition(busy.calls.contains("reading"))
+        let count = Child.creates.withLock { $0 }
+        let refused = try? await child([other, alias])
+        precondition(refused == nil && Child.creates.withLock { $0 } == count, "child created before repair stopped")
+        let unrelated = try await child([other])
+        unrelated.close()
+        resume.signal()
+        _ = await task.value
+        await UsenetNodeClient.OperationLease.settleCancels()
+        let again = try await child([login])
+        Child.acknowledge.withLock { $0 = false }
+        again.close()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        Child.acknowledge.withLock { $0 = true }
+        let unconfirmed = await attempt([login])
+        precondition(unconfirmed.isEmpty, "lost cancellation acknowledgement freed an active login")
+        let retry = Fake("retry")
+        let service = UsenetDownloadRepair { ProtectedNzbControl(recovery: retry.repair, call: retry.control) }
+        _ = await service.repair(link: "https://index.invalid/file", servers: [other],
+                                 selection: .init(fileIdx: 3), digest: retry.digest, read: { _, _ in nil },
+                                 disk: { (nil, 4000) }, current: { true })
+        precondition(retry.calls.filter { $0 == "stop" }.count == 2)
+        let blocked = try? await child([other])
+        precondition(blocked == nil, "unknown repair stop freed an active login")
+        let available = await service.available(current: { true })
+        precondition(available)
+        let restored = try await child([other])
+        restored.close()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        print("PASS Mac child and repair exclusion by provider login, partial overlap, both start orders and uncertain stops")
+    }
+    #endif
+
     static func run() async throws {
         await sessionChecks()
         if ProcessInfo.processInfo.arguments.contains("-stremiox-no-server") {
@@ -205,6 +329,9 @@ enum AppleDownloadRepairTests {
             return
         }
         await selectionChecks()
+        #if os(macOS)
+        try await admissionChecks()
+        #endif
         precondition(!UsenetDownloadRepair.validSelection(.init()))
         precondition(!UsenetDownloadRepair.validSelection(.init(fileIdx: -1)))
         precondition(!UsenetDownloadRepair.validSelection(.init(fileMustInclude: "  ")))
