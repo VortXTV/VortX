@@ -770,17 +770,17 @@ class TorBoxUsenetWaitTest {
     // ---- the one fallback download ----
 
     @Test
-    fun onlyAnAcknowledgedCreateSpendsTheOneFallbackDownload() {
-        val scope = "owner-${UUID.randomUUID()}"
-        assertTrue(UsenetFallbackCreates.claim(scope, "key-a", "nzb-a"))
-        assertFalse("a pending claim still blocks a second", UsenetFallbackCreates.claim(scope, "key-a", "nzb-a"))
-        UsenetFallbackCreates.release(scope, "key-a", "nzb-a")
-        assertTrue("a released claim may be made again", UsenetFallbackCreates.claim(scope, "key-a", "nzb-a"))
-        UsenetFallbackCreates.spend(scope, "key-a", "nzb-a")
-        UsenetFallbackCreates.release(scope, "key-a", "nzb-a")
-        assertFalse("a spent claim stays spent", UsenetFallbackCreates.claim(scope, "key-a", "nzb-a"))
-        UsenetFallbackCreates.spend(scope, "key-a", "nzb-b")
-        assertTrue("spending without a claim changes nothing", UsenetFallbackCreates.claim(scope, "key-a", "nzb-b"))
+    fun anIssuedCreateSpendsTheOneFallbackDownloadEvenWithoutAReply() {
+        val credential = fixture.keys.credentialSnapshot(DebridService.TOR_BOX)
+        val pending = checkNotNull(UsenetFallbackCreates.claim(credential, fixture.hash))
+        assertNull("a pending claim still blocks a second", UsenetFallbackCreates.claim(credential, fixture.hash))
+        pending.release()
+        val issued = checkNotNull(UsenetFallbackCreates.claim(credential, fixture.hash))
+        assertTrue(issued.spend())
+        issued.release()
+        assertNull("a spent claim stays spent", UsenetFallbackCreates.claim(credential, fixture.hash))
+        assertFalse("a released claim cannot spend anything", pending.spend())
+        checkNotNull(UsenetFallbackCreates.claim(credential, "nzb-b")).release()
     }
 
     @Test

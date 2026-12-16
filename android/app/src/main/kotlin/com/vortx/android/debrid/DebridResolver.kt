@@ -3,6 +3,7 @@ package com.vortx.android.debrid
 import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.engine.SourceDecisions
 import com.vortx.android.usenet.AddonUsenetSelection
+import com.vortx.android.usenet.UsenetFallbackCreates
 import kotlin.coroutines.EmptyCoroutineContext
 import android.util.Log
 import com.vortx.android.integrations.ProviderSubmissionReceipt
@@ -1136,16 +1137,19 @@ internal class DebridResolver(
          */
         wait: TorBoxUsenetWait? = null,
         addonSelection: AddonUsenetSelection? = null,
-        /** Runs once TorBox acknowledged a create, so a caller can spend the one fallback download it claimed. */
+        /** Acknowledgement is separate from the one-use limit spent before submission. */
         onCreateAcknowledged: () -> Unit = {},
-        onCreateIssued: () -> Unit = {},
+        fallbackClaim: UsenetFallbackCreates.Claim? = null,
     ): String = withContext(Dispatchers.IO + ProviderCredential(DebridService.TOR_BOX,
         keys.credentialSnapshot(DebridService.TOR_BOX)) + (addonSelection ?: EmptyCoroutineContext)) {
         if (addonSelection?.admitsCloud() == false) throw DebridException.OwnerChanged
         if (wait?.token?.isStopped == true) throw DebridException.WaitStoppedBeforeJob
         val owner = expectedOwner ?: keys.ownerToken() ?: throw DebridException.NoKey
         if (!keys.isCurrent(owner)) throw DebridException.OwnerChanged
-        val apiKey = keys.key(DebridService.TOR_BOX, owner)
+        val credential = currentCoroutineContext()[ProviderCredential]?.snapshot ?: throw DebridException.OwnerChanged
+        if (credential.owner != owner || fallbackClaim?.matches(credential, knownHash?.lowercase() ?: nzbUrl) == false)
+            throw DebridException.OwnerChanged
+        val apiKey = credential.key
         if (apiKey.isEmpty()) throw DebridException.NoKey
         val base = usenetBase
         val hash = knownHash?.lowercase() ?: usenetIdentifier(nzbUrl)
@@ -1176,7 +1180,7 @@ internal class DebridResolver(
                         episode, fileIdx, fileMustInclude)
                     val created = requestForOwner(owner) {
                         if (wait?.token?.isStopped == true) throw DebridException.WaitStoppedBeforeJob
-                        onCreateIssued()
+                        if (fallbackClaim?.spend() == false) throw DebridException.OwnerChanged
                         postJson(
                             "$base/createusenetdownload",
                             apiKey,

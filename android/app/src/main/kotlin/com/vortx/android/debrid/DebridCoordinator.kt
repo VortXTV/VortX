@@ -465,6 +465,10 @@ internal class DebridCoordinator(
                     releaseMemory.rememberProtected(it, memoryGeneration, candidate.usenetUrls, releaseAttempts.reports, opened)
                 }
             }
+            // Keep the account selected before trying local providers, without retaining its key.
+            val torBoxRevision = if (routes.permitsCloudNzb) keys.credentialSnapshot(DebridService.TOR_BOX)
+                .takeIf { it.owner == owner && it.key.isNotBlank() && it.revision >= 0 }?.revision else null
+            var fallbackClaim: UsenetFallbackCreates.Claim? = null
             val routed = try {
                 NativeNzbRouting.resolve(
                     mirrors = candidate.usenetUrls,
@@ -472,7 +476,7 @@ internal class DebridCoordinator(
                     savedServers = saved,
                     savedLoginBlock = loginBlock,
                     confirmedCached = confirmedUsenetURLs,
-                    torBoxConfigured = routes.permitsCloudNzb && keys.isConfigured(DebridService.TOR_BOX, owner),
+                    torBoxConfigured = torBoxRevision != null,
                     allLocalRoutes = allLocalRoutes,
                     timeoutMs = usenetRouteTimeoutMs(usenetWait),
                     isCurrent = current,
@@ -502,19 +506,22 @@ internal class DebridCoordinator(
                         try {
                             resolver.resolveUsenet(url, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx,
                                 episode, owner, allowCreate = allowCreate, wait = usenetWait, addonSelection = selection,
-                                onCreateIssued = { UsenetFallbackCreates.spend(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url) })
+                                fallbackClaim = fallbackClaim)
                         } catch (notCached: DebridResolver.DebridException.NotCached) {
                             // No TorBox job and none may start: the route reports the own providers' failure instead.
                             if (allowCreate) throw notCached else null
                         }
                     },
                     claimFallbackCreate = { url ->
-                        fullSet && permitsUsenetFallbackCreate &&
-                            UsenetFallbackCreates.claim(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
+                        if (fullSet && permitsUsenetFallbackCreate) {
+                            val credential = keys.credentialSnapshot(DebridService.TOR_BOX)
+                            if (credential.owner != owner || credential.revision != torBoxRevision || !current())
+                                throw DebridResolver.DebridException.OwnerChanged
+                            fallbackClaim = UsenetFallbackCreates.claim(credential, candidate.usenetKnownHash?.lowercase() ?: url)
+                        }
+                        fallbackClaim != null
                     },
-                    releaseFallbackCreate = { url ->
-                        UsenetFallbackCreates.release(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
-                    },
+                    releaseFallbackCreate = { fallbackClaim?.release() },
                 )
             } catch (cancel: CancellationException) {
                 throw cancel
