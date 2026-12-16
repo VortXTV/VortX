@@ -97,7 +97,8 @@ enum SourceQuickFilterPolicy {
         var search: SourceSearch.Query = .empty
         var comparison: Comparison?
         var swarm = Swarm()
-        var isActive: Bool { swarm.active || comparison != nil || confirmedCacheOnly || range != nil || codec != nil || search.isActive }
+        var isActive: Bool { swarm.active || comparison != nil || confirmedCacheOnly || requiresReportedTags }
+        var requiresReportedTags: Bool { range != nil || codec != nil || search.isActive }
         /// Editing or clearing the field leaves the current chips in place.
         func searching(_ text: String) -> Self {
             var next = self
@@ -226,14 +227,16 @@ enum SourceQuickFilterPolicy {
         func nextWaitingExpiry(now: Date) -> Date? {
             waitingExpiries.first { $0 > now && $0.timeIntervalSince(now) <= Swarm.lifetime }
         }
+        private let includesReportedTags: Bool
         static let empty = Index(groups: [], reportedTags: { _ in [] })
 
         /// Called once in SourceListModel's existing detached rebuild, never from a View body.
         /// Reuse IDs by full record before filtering/sorting, including across changed ranking order.
         /// `searchLabel` is the row's quality label for search ("Other" adds nothing). The search words are
         /// not built here: see `SearchWords`.
-        init(groups: [CoreStreamSourceGroup], previous: Index? = nil, reportedTags: (CoreStream) -> [String],
-             searchLabel: @escaping @Sendable (CoreStream) -> String = { _ in "Other" }) {
+        init(groups: [CoreStreamSourceGroup], previous: Index? = nil, includeReportedTags: Bool = true,
+             reportedTags: (CoreStream) -> [String], searchLabel: @escaping @Sendable (CoreStream) -> String = { _ in "Other" }) {
+            self.includesReportedTags = includeReportedTags
             let priorWords = previous?.searchWords.reusable() ?? [:]
             var keptWords: [UUID: SourceSearch.Document] = [:]
             var priorIDs: [RecordKey: [UUID]] = [:]
@@ -259,7 +262,7 @@ enum SourceQuickFilterPolicy {
                     let id = occurrence < previous.count ? previous[occurrence] : UUID()
                     // The same record keeps its identity, so it keeps its search words too.
                     if occurrence < previous.count, let words = priorWords[id] { keptWords[id] = words }
-                    let reported = reportedTags(stream)
+                    let reported = includeReportedTags ? reportedTags(stream) : []
                     let tags = Set(reported)
                     var ranges = Set(Range.allCases.filter { $0 != .unknown && tags.contains($0.rawValue) })
                     var codecs = Set(Codec.allCases.filter { $0 != .unknown && tags.contains($0.rawValue) })
@@ -276,6 +279,35 @@ enum SourceQuickFilterPolicy {
             self.searchWords = SearchWords(label: searchLabel, kept: keptWords)
         }
 
+        /// Untouched and cache-only lists need exact rows, but no bulk tag parsing. Never
+        /// interpret a missing scan as a reported Unknown or show unfiltered search results.
+        fileprivate func needsPreparation(_ selection: Selection) -> Bool {
+            !groups.isEmpty && ((!includesReportedTags && selection.requiresReportedTags)
+                || (selection.search.isActive && !searchWords.isReady))
+        }
+
+        /// A snapshot owns one word store, including for identical re-ranks of the same title.
+        func matches(_ other: Index) -> Bool { searchWords === other.searchWords }
+
+        private init(copying source: Index) {
+            groups = source.groups
+            waitingExpiries = source.waitingExpiries
+            includesReportedTags = source.includesReportedTags
+            searchWords = SearchWords(label: source.searchWords.label, kept: source.searchWords.reusable())
+        }
+
+        /// Called off-main on first use. Work on a fresh store so the visible list never waits
+        /// for a scan under its lock. A search following a chip reuses that chip's parsed rows.
+        func prepared(for selection: Selection, reportedTags: (CoreStream) -> [String]) -> Index? {
+            guard !Task.isCancelled else { return nil }
+            let ready = includesReportedTags ? Index(copying: self) :
+                Index(groups: groups.map(\.group), previous: self,
+                      reportedTags: { Task.isCancelled ? [] : reportedTags($0) }, searchLabel: searchWords.label)
+            guard !Task.isCancelled else { return nil }
+            if selection.search.isActive { ready.prepareSearch() }
+            return Task.isCancelled ? nil : ready
+        }
+
         /// Builds every row's search words now. The rank rebuild calls it off the main actor while a search
         /// is typed, so the projection on the main actor only reads them.
         func prepareSearch() {
@@ -285,6 +317,7 @@ enum SourceQuickFilterPolicy {
         func project(_ selection: Selection, cachedHashes: Set<String>, cachedUsenetURLs: Set<String>,
                      now: Date = Date()) -> [Group] {
             guard selection.isActive else { return groups }
+            guard includesReportedTags || !selection.requiresReportedTags else { return [] }
             let words = selection.search.isActive ? searchWords.documents(for: groups) : [:]
             return groups.compactMap { group in
                 let rows = group.rows.filter { row in
@@ -312,7 +345,8 @@ enum SourceQuickFilterPolicy {
     /// detached rebuild reading this index as its previous one can reach at the same time.
     private final class SearchWords: @unchecked Sendable {
         private let lock = NSLock()
-        private let label: @Sendable (CoreStream) -> String
+        let label: @Sendable (CoreStream) -> String
+        var isReady: Bool { lock.withLock { complete } }
         private var words: [UUID: SourceSearch.Document]
         private var complete = false
 
@@ -331,6 +365,7 @@ enum SourceQuickFilterPolicy {
                 if !complete {
                     for group in groups {
                         for row in group.rows where words[row.id] == nil {
+                            guard !Task.isCancelled else { return [:] }
                             words[row.id] = SourceSearch.document(addon: row.addon, stream: row.stream,
                                                                   qualityLabel: label(row.stream), tags: row.tags)
                         }
@@ -346,12 +381,15 @@ enum SourceQuickFilterPolicy {
     struct Session: Sendable {
         private(set) var index = Index.empty
         private(set) var selection = Selection()
+        private(set) var awaitingRefresh = false
+        var isPreparing: Bool { awaitingRefresh || index.needsPreparation(selection) }
         private(set) var groups: [Group] = []
         /// A reset (new title, profile or account scope) starts from `restoring`: the remembered chips when
         /// Remember filters is on, otherwise nothing. A search never survives a reset.
         mutating func install(_ index: Index, resetSelection: Bool, restoring: Selection = .init(),
                               cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) {
             self.index = index
+            awaitingRefresh = false
             if resetSelection { selection = restoring.pills }
             refresh(cachedHashes: cachedHashes, cachedUsenetURLs: cachedUsenetURLs)
         }
@@ -360,7 +398,14 @@ enum SourceQuickFilterPolicy {
             refresh(cachedHashes: cachedHashes, cachedUsenetURLs: cachedUsenetURLs)
         }
         mutating func refresh(cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) {
+            guard !isPreparing else { groups = []; return }
             groups = index.project(selection, cachedHashes: cachedHashes, cachedUsenetURLs: cachedUsenetURLs)
+        }
+        /// A same-title Re-find preserves the query and reusable record IDs, but no
+        /// previous row may return through a late scan or cache event.
+        mutating func beginRefresh() {
+            awaitingRefresh = true
+            groups = []
         }
         mutating func invalidate() { self = Session() }
         func displayed(scopeIsCurrent: Bool, cacheIsCurrent: Bool) -> [Group] {

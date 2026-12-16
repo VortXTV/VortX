@@ -4121,7 +4121,9 @@ struct CoreStreamList: View {
                                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        if visibleCount == 0 {
+                        if sourceList.preparingQuickFilters {
+                            ProgressView("Finding sources…")
+                        } else if visibleCount == 0 {
                             Text("No sources match these list filters.")
                                 .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                             Button("Reset list filters") {

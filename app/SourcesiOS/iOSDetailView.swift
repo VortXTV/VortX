@@ -3084,6 +3084,7 @@ struct iOSDetailView: View {
             isSuspended: suspended,
             refind: refindEnabled ? { refindMovieSources() } : nil,
             quickFilters: sourceList.quickFilters,
+            preparingQuickFilters: sourceList.preparingQuickFilters,
             onQuickFiltersChange: { sourceList.setQuickFilters($0) }
         )
         // Equatable gate: unrelated detail re-renders (progress ticks, hero state) skip re-diffing the
@@ -4464,6 +4465,7 @@ struct iOSDetailView: View {
             isSuspended: suspended,
             refind: refindEnabled ? { refindMovieSources() } : nil,
             quickFilters: sourceList.quickFilters,
+            preparingQuickFilters: sourceList.preparingQuickFilters,
             onQuickFiltersChange: { sourceList.setQuickFilters($0) }
         )
         .equatable()   // see sourceSection: skip re-diffing the list on unrelated re-renders
@@ -6546,6 +6548,7 @@ struct iOSEpisodeStreams: View {
             isSuspended: presentation != nil,
             refind: refindEnabled ? { refindEpisodeSources() } : nil,
             quickFilters: sourceList.quickFilters,
+            preparingQuickFilters: sourceList.preparingQuickFilters,
             onQuickFiltersChange: { sourceList.setQuickFilters($0) }
         )
         // Equatable gate: unrelated episode re-renders skip re-diffing the ranked list (the
@@ -8001,6 +8004,7 @@ struct iOSSourceList: View {
     /// `core.refindSources`, and `sourceList.beginRefresh()`); this component only surfaces the control.
     var refind: (() -> Void)? = nil
     var quickFilters = SourceQuickFilterPolicy.Selection()
+    var preparingQuickFilters = false
     var onQuickFiltersChange: (@MainActor (SourceQuickFilterPolicy.Selection) -> Void)? = nil
 
     #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
@@ -8359,7 +8363,9 @@ struct iOSSourceList: View {
                         SourceQuickFilterHelp()
                     }
                     sortBar
-                    if visibleGroups.isEmpty {
+                    if preparingQuickFilters {
+                        ProgressView("Finding sources…")
+                    } else if visibleGroups.isEmpty {
                         Text("No sources match these list filters.")
                             .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                         Button("Reset list filters") {
@@ -9043,6 +9049,7 @@ extension iOSSourceList: @MainActor Equatable {
             && lhs.sourceRows == rhs.sourceRows
             && lhs.libraryModel === rhs.libraryModel
             && lhs.quickFilters == rhs.quickFilters
+            && lhs.preparingQuickFilters == rhs.preparingQuickFilters
     }
 }
 

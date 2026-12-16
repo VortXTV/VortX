@@ -80,6 +80,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     @Published var sessionAudioLanguages: [String]? = nil
     /// Transient list projection only. It never changes ranking, best, settlement or playback receipts.
     @Published private var quickFilterSession = SourceQuickFilterPolicy.Session()
+    private var quickFilterWork: Task<Void, Never>?
+    var preparingQuickFilters: Bool { quickFilterSession.isPreparing }
     private var quickFilterIdentity: OutputIdentity?
     private var waitingExpiryTask: Task<Void, Never>?
     private var quickFilterProfileID: UUID?
@@ -97,6 +99,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let snapshot = debridCache?.confirmedCacheSnapshot
         quickFilterCacheCapture = snapshot?.capture
         quickFilterSession.select(selection, cachedHashes: snapshot?.hashes ?? [], cachedUsenetURLs: snapshot?.usenetURLs ?? [])
+        prepareQuickFiltersIfNeeded()
         // Remember filters (off by default): the chips, never the search, for this profile on this device.
         // Typing in the search changes no chip, so it writes nothing.
         if chipsChanged { SourceQuickFilterMemory.remember(selection, profile: quickFilterProfileID) }
@@ -106,6 +109,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let snapshot = debridCache?.confirmedCacheSnapshot
         quickFilterCacheCapture = snapshot?.capture
         quickFilterSession.refresh(cachedHashes: snapshot?.hashes ?? [], cachedUsenetURLs: snapshot?.usenetURLs ?? [])
+        prepareQuickFiltersIfNeeded()
     }
 
     private func installQuickFilterIndex(_ index: SourceQuickFilterPolicy.Index) {
@@ -120,10 +124,13 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // A new title, profile or account scope starts from the remembered chips when Remember filters is
         // on, otherwise from none. The search always starts empty.
         let restoring = reset ? SourceQuickFilterMemory.restored(profile: profileID) : .init()
+        quickFilterWork?.cancel()
+        quickFilterWork = nil
         let now = Date()
         quickFilterSession.install(index, resetSelection: reset, restoring: restoring,
             cachedHashes: snapshot?.hashes ?? [], cachedUsenetURLs: snapshot?.usenetURLs ?? [])
         scheduleWaitingExpiry(after: now)
+        prepareQuickFiltersIfNeeded()
     }
 
     // One wake-up per response batch. Expiry only reprojects this list, even after the
@@ -142,6 +149,58 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             self.projectQuickFilters()
             self.scheduleWaitingExpiry(after: now)
         }
+    }
+
+    /// A first chip or typed search may arrive while the same title is still gathering
+    /// sources. Share one scan across keystrokes, then project the latest choice and proof.
+    private func prepareQuickFiltersIfNeeded() {
+        guard preparingQuickFilters, !quickFilterSession.awaitingRefresh else {
+            quickFilterWork?.cancel()
+            quickFilterWork = nil
+            return
+        }
+        guard quickFilterWork == nil else { return }
+        let input = quickFilterSession.index
+        let selection = quickFilters
+        // Cache publication may update the session's capture while this job is in flight.
+        let capture = quickFilterCacheCapture
+        quickFilterWork = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let prepared = input.prepared(for: selection, reportedTags: StreamRanking.flavorTags) else { return }
+            await self?.finishQuickFilters(prepared, from: input, capture: capture)
+        }
+    }
+
+    private func finishQuickFilters(_ prepared: SourceQuickFilterPolicy.Index, from input: SourceQuickFilterPolicy.Index,
+                                    capture: CredentialScopeRegistry.Capture?) {
+        guard !Task.isCancelled, input.matches(quickFilterSession.index) else { return }
+        quickFilterWork = nil
+        let snapshot = debridCache?.confirmedCacheSnapshot
+        guard quickFilterIdentity == publishedIdentity, publishedIdentity == outputIdentity(for: context),
+              quickFilterProfileID == ProfileStore.shared.activeID,
+              capture == quickFilterCacheCapture, capture == snapshot?.capture else {
+            retireQuickFilters()
+            return
+        }
+        quickFilterSession.install(prepared, resetSelection: false,
+            cachedHashes: snapshot?.hashes ?? [], cachedUsenetURLs: snapshot?.usenetURLs ?? [])
+        // A search can start during a chip scan. Build only its missing words in that case.
+        prepareQuickFiltersIfNeeded()
+    }
+
+    private func retireQuickFilters() {
+        waitingExpiryTask?.cancel()
+        waitingExpiryTask = nil
+        quickFilterWork?.cancel()
+        quickFilterWork = nil
+        quickFilterSession.invalidate()
+        quickFilterIdentity = nil
+        quickFilterProfileID = nil
+        quickFilterCacheCapture = nil
+    }
+
+    deinit {
+        quickFilterWork?.cancel()
+        waitingExpiryTask?.cancel()
     }
 
     var groups: [CoreStreamSourceGroup] {
@@ -445,6 +504,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             pendingSignature = nil
             publishedSignature = nil
             publishedSettlement = .waiting
+            retireQuickFilters()
             resetSettlementDeadline(for: pageIdentity(for: next))
         }
         trigger.send()
@@ -458,6 +518,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     /// settlement deadline for the CURRENT identity. The engine's Unload -> Load then empties and refills the
     /// ranked rows through the normal `streamsEpoch` path.
     func beginRefresh() {
+        quickFilterWork?.cancel()
+        quickFilterWork = nil
+        quickFilterSession.beginRefresh()
         generation &+= 1
         pendingSignature = nil
         publishedSignature = nil
@@ -563,11 +626,14 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         pendingSignature = signature
         generation &+= 1
         let gen = generation
-        let previousQuickFilterIndex = quickFilterIdentity == outputIdentity(for: ctx)
-            && quickFilterProfileID == ProfileStore.shared.activeID ? quickFilterSession.index : .empty
-        // A typed search stays through a same-title rebuild, so the rebuild builds the new list's search words
-        // off the main actor. With no search typed they wait for the first keystroke.
-        let quickFilterSearchTyped = quickFilterSession.selection.search.isActive
+        let retainsQuickFilters = quickFilterIdentity == outputIdentity(for: ctx)
+            && quickFilterProfileID == ProfileStore.shared.activeID
+            && quickFilterCacheCapture.map { CredentialScopeRegistry.shared.isCurrent($0) } == true
+        let previousQuickFilterIndex = retainsQuickFilters ? quickFilterSession.index : .empty
+        // Keep active chips and typed search ready on the worker during same-title rebuilds.
+        // A retired viewer's query must never delay a different title or profile.
+        let quickFilterSearchTyped = retainsQuickFilters && quickFilterSession.selection.search.isActive
+        let includeReportedTags = retainsQuickFilters && quickFilterSession.selection.requiresReportedTags
 
         // Immutable snapshot on the main actor; everything below is value types.
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
@@ -728,7 +794,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             let sample = comparison
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
-                reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
+                includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
             if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }
 
             // Freeze the weak actor reference before the nested Sendable hop;
@@ -822,12 +888,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         publishedSignature = nil
         publishedIdentity = nil
         publishedGroups = []
-        waitingExpiryTask?.cancel()
-        waitingExpiryTask = nil
-        quickFilterSession.invalidate()
-        quickFilterIdentity = nil
-        quickFilterProfileID = nil
-        quickFilterCacheCapture = nil
+        retireQuickFilters()
         publishedBest = nil
         publishedTiers = []
         publishedResolutionOptions = []
