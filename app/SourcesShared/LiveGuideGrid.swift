@@ -142,9 +142,10 @@ struct LiveChannelDestination {
               owner.stillOwnsCurrentContext(core: core),
               let steps = LiveGuidePolicy.channelSteps(in: LiveGuideChannel.channels(from: core.liveBoardRows),
                                                       type: type, id: id, stationKey: channel.stationKey,
-                                                      includingSingle: schedule != nil) else { return nil }
+                                                      includingSingle: true) else { return nil }
         let navigation = LiveChannelNavigation(steps: steps, registry: registry, owner: owner,
                                                original: selection.wrappedValue, selection: selection,
+                                               visit: LiveTVPreferences.shared.beginPlayback(steps.current),
                                                schedule: schedule?.base == steps.current.addonBase ? schedule : nil)
         return navigation.isCurrent ? navigation : nil
     }
@@ -157,7 +158,15 @@ struct LiveChannelNavigation {
     let original: LiveGuideChannel?
     let selection: Binding<LiveGuideChannel?>
 
+    let visit: LiveTVPreferences.Visit
     var schedule: LiveProgrammeSchedule? = nil
+
+    @MainActor func confirmPlayback(_ meta: PlaybackMeta?) {
+        guard let meta, isCurrent,
+              LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: steps.current)
+                .contains(steps.current), isCurrent else { return }
+        LiveTVPreferences.shared.confirmPlayback(visit, type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId)
+    }
 
     /// An add-on replacement can rotate authority before the corresponding board update arrives.
     @MainActor var isCurrent: Bool {
@@ -171,12 +180,10 @@ struct LiveChannelNavigation {
     /// The destination is the normal source picker. There is no speculative stream lookup
     /// and the previous stream is torn down before the new detail page is selected.
     @MainActor func open(_ station: LiveGuideChannel, leave: () -> Void) -> Bool {
-        let live = LiveTVPreferences.shared
         guard isCurrent, steps.permits(station, in: LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows)),
               isCurrent else { return false }
         leave()
         guard isCurrent else { return false }
-        live.recordOpened(station)
         selection.wrappedValue = station
         return true
     }
@@ -269,13 +276,11 @@ private struct ViewerGuideGrid: View {
         .onDisappear { model.suspendReads() }
     }
 
-    /// Opening a channel from the guide, by programme, number or the previous-channel chip, also files it in
-    /// the profile's recent channels.
+    /// Programme, number and Previous all go to source selection before a visit can count.
     private var open: (LiveGuideChannel) -> Void {
         let access = LiveStationAccess()
         return { channel in
             guard access.accepts(channel) else { return }
-            live.recordOpened(channel)
             onOpen(channel)
         }
     }

@@ -5010,6 +5010,10 @@ struct PlayerScreen: View {
                     directAVNoFrameRecovery = nil
                     firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime
                     RecentPlayback.shared.record(.started, screen: playbackGateToken)
+                    if isLive, !playbackExited, !castOwnsPlayback, !isTrailer, downloadedPlayback == nil,
+                       ownsLivePresentation(), coordinator.player?.activeLoadToken == event.loadToken {
+                        liveNavigation?.confirmPlayback(curMeta)
+                    }
                     midPlayFailureResume = nil   // a mount that is playing owns its own position again
                     // Deferred libmpv resume seek: the pipeline is now warm (first frame rendered), so this lands
                     // as an ordinary scrub instead of the cold pre-first-frame seek that wedged video output.

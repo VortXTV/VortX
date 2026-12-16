@@ -2856,6 +2856,10 @@ struct TVPlayerView: View {
                     libmpvStartupNudgeIssued = false
                     firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime
                     RecentPlayback.shared.record(.started, screen: progressUploadHoldToken)
+                    if isCurrentLiveStream, !leftPlayback, !isTrailer, downloadedPlayback == nil,
+                       ownsLivePresentation(), coordinator.player?.activeLoadToken == event.loadToken {
+                        liveNavigation?.confirmPlayback(curMeta ?? meta)
+                    }
                     // Deferred libmpv resume seek: the pipeline is now warm (first frame rendered), so this lands
                     // as an ordinary scrub instead of the cold pre-first-frame seek that wedged video output.
                     // AVPlayer never stashes one (its resume is a pre-mount remux origin), so this is a no-op there.

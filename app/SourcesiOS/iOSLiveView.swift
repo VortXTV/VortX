@@ -8,7 +8,7 @@ import SwiftUI
 /// player's live-tuned path. The TV guide (`iOSLiveGuideView`) shows the same channels against time.
 ///
 /// Above the add-on rows sit the profile's own: Favourites (in the order they were added) and Recent channels
-/// (the last ten opened), with a chip that flips back to the previous channel. A reminder that falls due shows
+/// (the last ten played), with a chip that flips back to the previous channel. A reminder that falls due shows
 /// as a banner at the top. Touch and hold a channel (right click on a Mac) to add or remove the favourite.
 ///
 /// Empty state: when no installed add-on exposes a live catalog there are no live rows, so the screen
@@ -109,13 +109,11 @@ struct iOSLiveView: View {
     }
 
     /// Open the channel's detail page (which engages the Live branch via its `type`). Unlike the
-    /// poster surfaces there is no featured hero to pin to, so a tap always pushes detail. The channel
-    /// joins the profile's recent channels.
+    /// poster surfaces there is no featured hero to pin to, so a tap always pushes detail.
     private var handleTap: (LiveStationBoard.Listing) -> Void {
         let access = LiveStationAccess()
         return { item in
             guard access.accepts(item.channel) else { return }
-            live.recordOpened(item.channel)
             path.append(Destination(item: .from(meta: item.meta),
                 choice: LiveStationChoice(channel: item.channel, access: access)))
         }

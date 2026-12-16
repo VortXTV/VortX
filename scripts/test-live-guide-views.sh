@@ -62,14 +62,13 @@ check(!/dismissReminder\(reminder\)\s*onWatch\(reminder\)/.test(banner), 'Watch 
 for (const file of ['app/SourcesTV/LiveView.swift', 'app/SourcesTV/TVLiveGuideView.swift',
                     'app/SourcesiOS/iOSLiveView.swift', 'app/SourcesiOS/iOSLiveGuideView.swift']) {
   const text = read(file);
+  check(!text.includes('.recordOpened('), file + ' leaves station history untouched until playback');
   check(text.includes('LiveReminderBanner(canWatch:'), `${file} tells the banner which channels can open`);
   const watch = slice(text, 'private func watch(_ reminder: LiveReminder) {', '\n    }\n');
   check(watch.includes('.watchReminder(reminder'), `${file} opens the channel before the reminder is used up`);
 }
 
-// The Previous chip on Apple TV pushes a value that stays put. Opening the previous channel files it in the
-// recents, which makes the other channel the previous one; a link whose page is built from the previous channel
-// would then swap the page it pushed for the channel the viewer just left.
+// Previous pushes a stable value even when playback subsequently reorders the rail.
 const tv = read('app/SourcesTV/LiveView.swift');
 const previous = slice(slice(tv, '    private func chips(_ board: LiveStationBoard) -> some View {', '\n    }\n'), 'if let key = live.previousKey', '.accessibilityLabel(');
 check(!previous.includes('NavigationLink'), 'the Previous chip is not a link built from the previous channel');
@@ -82,6 +81,10 @@ const tvPlayer = read('app/SourcesTV/TVPlayerView.swift');
 check(phonePlayer.indexOf('private func liveChannelButton(') < phonePlayer.indexOf('private var touchHeader: PlayerTouchHeader'),
       'the shared live channel button must be declared outside the touch-only header');
 for (const [name, player] of [['Apple TV', tvPlayer], ['iPhone, iPad and Mac', phonePlayer]]) {
+  const first = slice(player, 'if ApplePlaybackStartPolicy.hasStarted(', 'if let t = pendingLibmpvResumeSeek');
+  check(first.includes('ownsLivePresentation()') && first.includes('activeLoadToken == event.loadToken') &&
+        first.includes('liveNavigation?.confirmPlayback(') && first.includes('!isTrailer') &&
+        first.includes('downloadedPlayback == nil'), name + ' records the launched station only on its own first frame');
   const seek = slice(player, 'private func seekLiveProgramme(', '\n    }');
   check(player.includes('seekLiveProgramme(offer)') && seek.includes('await offer.seek') &&
         seek.includes('return liveProgrammeOffer') && seek.includes('activeLoadToken == offer.mount.load'),
@@ -116,7 +119,8 @@ check(ios.includes('playLiveStream(stream, url: url, sourceOrigin: origin, engin
       livePlay.includes('SourceOrigin.current(for: stream, clicked: clicked, groups: sourceList.groups)') &&
       livePlay.includes('clicked == nil || origin != nil') && livePlay.includes('wasExplicitPick: clicked != nil') &&
       livePlay.includes('primePlayback(stream, origin: boundOrigin)') &&
-      ios.includes('core.loadEnginePlayer(for: stream, sourceGroupID: sourceGroupID)'),
+      ios.includes('guard let current = SourceOrigin.current(for: stream, clicked: origin, groups: sourceList.groups)') &&
+      ios.includes('core.loadEnginePlayer(for: stream, sourceGroupID: current.id)'),
       'an explicit Live row keeps its exact add-on through the player request, including embedded streams');
 check(grid.includes('access.accepts(channel)') && grid.includes('selection.wrappedValue == original') &&
       grid.includes('channel.legacyKey == nil') && grid.includes('origin == channel.addonBase'),
@@ -136,8 +140,11 @@ const navigation = slice(grid, 'struct LiveChannelNavigation {', '\n}\n');
 check(grid.includes('let registry = core.nativeRegistryBinding') && grid.includes('let owner = PlaybackMutationTarget.capture(core: core)') &&
       navigation.includes('core.nativeRegistryBinding == registry') && navigation.includes('owner.stillOwnsCurrentContext(core: core)'),
       'the native lineup, account and selected viewer must match the launch');
-check(/steps\.permits\([\s\S]*?isCurrent else \{ return false \}\s+leave\(\)\s+guard isCurrent else \{ return false \}\s+live\.recordOpened/.test(navigation),
+check(/steps\.permits\([\s\S]*?isCurrent else \{ return false \}\s+leave\(\)\s+guard isCurrent else \{ return false \}\s+selection\.wrappedValue = station/.test(navigation),
       'station selection checks the same live authority before and after player teardown');
+check(!grid.includes('.recordOpened(') && grid.includes('includingSingle: true') &&
+      navigation.includes('liveBoardRows, matching:') && navigation.includes('shared.confirmPlayback('),
+      'a single station can confirm only while the original listing is still present');
 check(grid.includes('ForEach(shown, id: \\.key)') && grid.includes('.id(channel)') && grid.includes('model.schedules[channel]') &&
       read('app/SourcesShared/LiveGuide.swift').includes('schedules: [LiveGuideChannel: Schedule]'),
       'channels sharing an id have distinct rows and provider schedules');

@@ -14,7 +14,7 @@ extension LiveGuideChannel {
 }
 
 enum LiveTVLibraryPolicy {
-    /// How many recently opened channels are remembered.
+    /// How many recently played stations are remembered.
     static let recentLimit = 10
     /// A ceiling so a runaway list never bloats the defaults; far above any real favourites list.
     static let favouriteLimit = 500
@@ -30,7 +30,7 @@ enum LiveTVLibraryPolicy {
         Array(([key] + recents.filter { $0 != key }).prefix(recentLimit))
     }
 
-    /// The channel opened before the latest one, which is what a previous-channel button flips back to.
+    /// The channel played before the latest one, which is what a previous-channel button flips back to.
     static func previous(in recents: [String]) -> String? {
         recents.count >= 2 ? recents[1] : nil
     }
@@ -244,6 +244,12 @@ final class LiveTVPreferences: ObservableObject {
     /// Each list is saved under `<key>.<profile id>`; the account boundary forgets every profile's by these.
     static let profileKeyPrefixes = [favouritesKey, recentsKey, remindersKey].map { $0 + "." }
 
+    struct Visit {
+        fileprivate let id = UUID()
+        fileprivate let channel: LiveGuideChannel
+    }
+
+    private var pendingVisit: UUID?
     private(set) var binding = UUID()
     @Published private(set) var profileID: String
     @Published private(set) var favourites: [String] = []
@@ -294,8 +300,19 @@ final class LiveTVPreferences: ObservableObject {
         return channel.key
     }
 
-    func recordOpened(_ channel: LiveGuideChannel) {
-        recordOpened(channel.key, replacing: channel.legacyKey)
+    /// Only the latest player launch may publish its first output. Playback retries share this visit.
+    func beginPlayback(_ channel: LiveGuideChannel) -> Visit {
+        let visit = Visit(channel: channel)
+        pendingVisit = visit.id
+        return visit
+    }
+
+    func confirmPlayback(_ visit: Visit, type: String, libraryID: String, videoID: String) {
+        let station = visit.channel
+        guard pendingVisit == visit.id, station.isLinearStation, station.type == type,
+              station.id == libraryID, libraryID == videoID else { return }
+        pendingVisit = nil
+        recordOpened(station.key, replacing: station.legacyKey)
     }
 
     func recordOpened(_ key: String, replacing legacy: String? = nil) {
@@ -334,6 +351,7 @@ final class LiveTVPreferences: ObservableObject {
     private func key(_ base: String) -> String { "\(base).\(profileID)" }
 
     private func load(now: Date) {
+        pendingVisit = nil
         binding = UUID()
         favourites = strings(under: Self.favouritesKey)
         recents = Array(strings(under: Self.recentsKey).prefix(LiveTVLibraryPolicy.recentLimit))

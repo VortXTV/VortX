@@ -26,6 +26,7 @@ enum LiveTVPreferencesTests {
         numbers()
         reminders()
         store()
+        playback()
         if failures > 0 { print("\n\(failures) check(s) failed"); exit(1) }
         print("\nAll Live TV memory checks passed")
     }
@@ -179,6 +180,47 @@ enum LiveTVPreferencesTests {
         check("reminders store start and end as whole seconds", json.contains("\"start\":1800001800") && json.contains("\"end\":1800005400"))
         check("stored reminders read back", LiveReminderPolicy.decode(encoded) == [soon])
         check("unreadable reminder data reads as none", LiveReminderPolicy.decode(Data("nope".utf8)).isEmpty && LiveReminderPolicy.decode(nil).isEmpty)
+    }
+
+    static func playback() {
+        let storage = MemoryStorage()
+        let prefs = LiveTVPreferences(storage: storage, profileID: "A")
+        let a = channel("a", "News")
+        let b = channel("b", "Sport")
+        func confirm(_ visit: LiveTVPreferences.Visit, _ channel: LiveGuideChannel) {
+            prefs.confirmPlayback(visit, type: channel.type, libraryID: channel.id, videoID: channel.id)
+        }
+        let cancelled = prefs.beginPlayback(a)
+        check("choosing a source does not record a visit", prefs.recents.isEmpty && storage.values.isEmpty)
+        let current = prefs.beginPlayback(b)
+        confirm(cancelled, a)
+        confirm(current, a)
+        prefs.confirmPlayback(current, type: b.type, libraryID: b.id, videoID: "recording")
+        prefs.confirmPlayback(current, type: "movie", libraryID: b.id, videoID: b.id)
+        check("superseded, mismatched and on-demand callbacks are inert", prefs.recents.isEmpty)
+        confirm(current, b)
+        check("a confirmed station is restored from its opaque key",
+              LiveTVPreferences(storage: storage, profileID: "A").recents == [b.stationKey])
+        prefs.recordOpened("tv|a")
+        confirm(prefs.beginPlayback(a), a)
+        confirm(current, b)
+        check("a legacy alias migrates and late frames leave previous stable",
+              prefs.recents == [a.stationKey, b.stationKey] && prefs.previousKey == b.stationKey)
+        confirm(prefs.beginPlayback(b), b)
+        confirm(prefs.beginPlayback(b), b)
+        let other = channel("a", "Cup", type: "sport")
+        confirm(prefs.beginPlayback(other), other)
+        check("repeat playback deduplicates and events stay out", prefs.recents == [b.stationKey, a.stationKey])
+        let old = prefs.beginPlayback(a)
+        prefs.bind(profileID: "B")
+        confirm(old, a)
+        check("a frame from another viewer cannot write", prefs.recents.isEmpty)
+        prefs.bind(profileID: "A")
+        confirm(old, a)
+        let erased = prefs.beginPlayback(a)
+        prefs.reload()
+        confirm(erased, a)
+        check("profile round trips and reload retire pending visits", prefs.previousKey == a.stationKey)
     }
 
     static func store() {

@@ -10,7 +10,7 @@ import SwiftUI
 /// same channels against time, from the schedules their add-ons publish.
 ///
 /// Above the add-on rows sit the profile's own: Favourites (in the order they were added) and Recent channels
-/// (the last ten opened), with a chip that flips back to the previous channel. A reminder that falls due shows
+/// (the last ten played), with a chip that flips back to the previous channel. A reminder that falls due shows
 /// as a banner at the top. Hold Select on a channel to add or remove the favourite.
 ///
 /// Empty state: when no installed add-on exposes a live catalog there are no live rows, so the screen
@@ -80,8 +80,7 @@ struct LiveView: View {
                 Label("TV guide", systemImage: "calendar")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
-            // A button that pushes the channel by value: the recents change as it opens, and a link built from the
-            // previous channel would follow them to the other one.
+            // Keep the selected value stable when playback reorders the rail.
             if let key = live.previousKey, let previous = board.byKey[key] {
                 let open = self.open
                 Button { open(previous) } label: {
@@ -117,13 +116,11 @@ struct LiveView: View {
         open(meta)
     }
 
-    /// Files the channel in the recent channels, then pushes its live page through `opened`, a value that does not
-    /// change when the recents do.
+    /// Push a stable channel value so playback can reorder the rail without changing the page.
     private var open: (LiveStationBoard.Listing) -> Void {
         let access = LiveStationAccess()
         return { item in
             guard access.accepts(item.channel) else { return }
-            live.recordOpened(item.channel)
             opened = LiveStationChoice(channel: item.channel, access: access)
         }
     }
@@ -178,7 +175,7 @@ struct CoreChannelRowView: View {
 /// box-art, so a `fit` on a surface beats a `fill` crop. Navigates to the standard `DetailView`, which
 /// engages the Live branch via the channel's `type`; crafted focus (scale + ember glow + lift) comes from
 /// `CardFocusStyle`, the same component the poster cards use, so the row matches the rest of the app.
-/// Opening it files the channel in the profile's recent channels; holding Select adds or removes the favourite.
+/// Holding Select adds or removes the favourite.
 struct ChannelTile: View {
     let meta: CoreMeta
     let channel: LiveGuideChannel

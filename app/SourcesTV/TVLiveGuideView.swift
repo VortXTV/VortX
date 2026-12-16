@@ -34,7 +34,6 @@ struct TVLiveGuideView: View {
         guard let channel = live.watchReminder(reminder, resolve: { key in
             channels.first { $0.matches(key) && access.accepts($0) }
         }) else { return }
-        live.recordOpened(channel)
         opened = LiveStationChoice(channel: channel, access: access)
     }
 }
