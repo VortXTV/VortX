@@ -489,10 +489,10 @@ enum TopShelfSnapshot {
         }
 
         /// Called on the extension's validated rows. tvOS can evict a cached poster
-        /// independently of the wide image. Only recheck disk when there is a fallback.
+        /// independently of the wide image. A title can still open without artwork.
         var rowArtwork: RowArtwork? {
             if let poster, let url = URL(string: poster) {
-                if !url.isFileURL || wide == nil || entryType(of: url.resolvingSymlinksInPath()) == .typeRegular {
+                if !url.isFileURL || entryType(of: url.resolvingSymlinksInPath()) == .typeRegular {
                     return .poster(url)
                 }
             }

@@ -1977,6 +1977,12 @@ do {
     check(rowArt(poster: livePoster.absoluteString, wide: real.absoluteString) == .poster(livePoster),
           "a local poster still present takes precedence over wide artwork")
     try FileManager.default.removeItem(at: livePoster)
+    check(rowArt(poster: livePoster.absoluteString, wide: nil) == nil,
+          "a purged local poster has no row image when no wide art was stored")
+    check(rowArt(poster: livePoster.absoluteString, wide: "https://fixture.invalid/unsafe.jpg") == nil,
+          "a rejected wide image cannot restore a purged local poster")
+    check(rowArt(poster: remotePoster.absoluteString, wide: nil) == .poster(remotePoster),
+          "public posters need no local image")
     for lost in [nil, livePoster.absoluteString, "http://fixture.invalid/not-safe.jpg"] {
         check(rowArt(poster: lost, wide: real.absoluteString) == .landscape(real),
               "a missing, purged or rejected poster falls back to the validated wide file")

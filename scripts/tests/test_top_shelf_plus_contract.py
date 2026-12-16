@@ -1060,8 +1060,10 @@ def rendering_contract(provider: str) -> None:
     poster = block(code, SECTIONED_ITEM)
     if not mentions(slot, "setImageURL") or not mentions(slot, "wide") or mentions(slot, "poster"):
         raise ValueError("a spotlight item does not take its image from the wide file alone")
-    for mapping in ("switch item.rowArtwork", "case let .poster(url):", "case let .landscape(url):",
-                    "shelf.imageShape = .poster", "shelf.imageShape = .hdtv", "case nil:"):
+    for mapping in ("switch item.rowArtwork",
+                    "case let .poster(url): shelf.imageShape = .poster image = url",
+                    "case let .landscape(url): shelf.imageShape = .hdtv image = url",
+                    "case nil: image = nil"):
         if squeeze(poster).count(mapping) != 1:
             raise ValueError("sectioned rows must use the validated artwork and its matching shape")
     for scale in ("screenScale1x", "screenScale2x"):
@@ -1244,6 +1246,19 @@ def _() -> None:
     provider = read(PROVIDER)
     rejects(rendering_contract, changed(provider, "shelf.imageShape = .hdtv", "shelf.imageShape = .poster"))
     rejects(rendering_contract, changed(provider, "switch item.rowArtwork", "switch item.wide"))
+
+
+@check("a swap between poster and landscape shapes is refused")
+def _() -> None:
+    provider = changed(read(PROVIDER), "shelf.imageShape = .poster", "shelf.imageShape = .replacement")
+    provider = changed(provider, "shelf.imageShape = .hdtv", "shelf.imageShape = .poster")
+    rejects(rendering_contract, changed(provider, "shelf.imageShape = .replacement", "shelf.imageShape = .hdtv"))
+
+
+@check("a landscape branch that loses the chosen image is refused")
+def _() -> None:
+    assignment = "shelf.imageShape = .hdtv\n            image = url"
+    rejects(rendering_contract, changed(read(PROVIDER), assignment, assignment.replace("image = url", "image = nil")))
 
 
 @check("a spotlight item that shows a poster, or falls back to one, is refused")
