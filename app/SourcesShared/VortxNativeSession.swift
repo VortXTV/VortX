@@ -2779,11 +2779,39 @@ actor VortxNativeSession {
         }
     }
 
-    func resumeSeconds(id: String, profileID: String) throws -> Double {
+    struct ServerEdition: Sendable {
+        let digest: String
+        let offset, duration, updated: UInt64
+    }
+
+    func resumeSeconds(id: String, profileID: String, edition: ServerEdition? = nil) throws -> Double {
         guard try presentationState()["activeProfileId"] == .string(profileID) else { throw VortxNativeError.superseded }
-        let query = VortxJSON.object(["kind": .string("resume_point"), "id": .string(id)])
+        let query: VortxJSON
+        if let edition {
+            guard !id.isEmpty, edition.digest.utf8.count == 64,
+                  edition.digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }), edition.offset > 0,
+                  edition.offset < edition.duration, edition.updated > 0 else { throw VortxNativeError.invalidResponse }
+            query = .object(["kind": .string("edition_resume"), "version": .integer(1),
+                "profileId": .string(profileID), "id": .string(id),
+                "selectedEdition": .string(edition.digest), "recordedEdition": .string(edition.digest),
+                "offsetMs": .unsigned(edition.offset), "durationMs": .unsigned(edition.duration),
+                "updatedAt": .unsigned(edition.updated)])
+        } else { query = .object(["kind": .string("resume_point"), "id": .string(id)]) }
         let result = try ownerHistory != nil ? ownerHistoryResolve(query)
             : lease.withActive { try runtime.resolve(String(decoding: JSONEncoder().encode(query), as: UTF8.self)) }
+        if let edition {
+            // Codable accepts integral floats. The edition contract requires integer JSON tokens.
+            func number(_ value: Any?) -> UInt64? {
+                guard let value = value as? NSNumber, CFGetTypeID(value) == CFNumberGetTypeID(),
+                      !CFNumberIsFloatType(value) else { return nil }
+                return UInt64(value.stringValue)
+            }
+            guard let fields = try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any],
+                  fields.count == 3, fields["kind"] as? String == "edition_resume",
+                  number(fields["version"]) == 1, number(fields["offsetMs"]) == edition.offset
+            else { throw VortxNativeError.invalidResponse }
+            return Double(edition.offset) / 1000
+        }
         let response = try JSONDecoder().decode(VortxJSON.self, from: Data(result.utf8))
         guard response["kind"] == .string("resume_point") else { throw VortxNativeError.invalidResponse }
         if response["resume"] == .null { return 0 }

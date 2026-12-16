@@ -83,6 +83,25 @@ class ServerEditionResumeTest {
         })
     }
 
+    @Test fun anIdenticalRowOnAReplacementOriginOrCredentialCannotClaimAReceipt() {
+        for (config in listOf(fixture.config.copy(baseUrl = "https://other.invalid"),
+            fixture.config.copy(urls = listOf("https://other.invalid")),
+            fixture.config.copy(apiKey = "replacement"))) {
+            assertNotEquals(selected.editionDigest, fixture.selection(config).editionDigest)
+        }
+    }
+
+    @Test fun aSinglePlexPartUsesItsBoundServerGrantEvenWithoutAJellyfinUser() {
+        val server = fixture.config.copy(kind = MediaServerKind.PLEX, userId = "")
+        val hit = fixture.hit.copy(kind = server.kind, editionId = "17", partId = "18", mediaSourceId = null)
+        val file = fixture.selection(server, hit).editionDigest
+        assertNotNull(file)
+        assertNotEquals(file, fixture.selection(server.copy(apiKey = "replacement"), hit).editionDigest)
+        assertNotEquals(file, fixture.selection(server, hit.copy(partId = "19")).editionDigest)
+        assertNull(fixture.selection(server, hit.copy(partCount = 2)).editionDigest)
+        assertNull(fixture.selection(server.copy(apiKey = ""), hit).editionDigest)
+    }
+
     @Test fun noCrossEditionViewerProfileFileOrSourceReuse() {
         for (other in listOf(fixture.selection(fixture.config.copy(userId = "user-b")),
             fixture.selection(hit = fixture.hit.copy(sizeBytes = 18000000)),
@@ -213,7 +232,7 @@ class ServerEditionResumeTest {
         val session = ServerEditionTrial()
         var mounted = true
         val permission: (String?) -> Boolean = { mounted && (it == null || it == owner.profileID) }
-        gate = ServerEditionResume(session::access) { true }
+        gate = ServerEditionResume(session::access, { true })
         fun on() = assertTrue(session.change(session.state.value, permission))
         fun off() = assertTrue(session.change(session.state.value, null))
         fun noReceipt() = assertEquals(0L, gate.selected(owner, context, selected) { throw AssertionError("Retired receipt reached the engine") })
@@ -247,6 +266,53 @@ class ServerEditionResumeTest {
         assertNull(session.access(owner.profileID))
         on()
         noReceipt()
+    }
+
+    @Test fun deviceConsentAndProofAreScopedAndNeverReusedAfterRevocation() {
+        val directory = java.nio.file.Files.createTempDirectory(File("build").toPath(), "edition-").toFile()
+        try {
+            val account = owner.scope.accountID
+            val profile = owner.profileID
+            var history = ServerEditionHistory(directory)
+            fun fresh() = ServerEditionResume({ null }, { true }) { history }
+            gate = fresh()
+            record()
+            assertTrue(directory.listFiles()!!.isEmpty())
+            assertTrue(history.change(account, profile, null, true))
+            record()
+            val bytes = directory.listFiles()!!.single().readText()
+            for (value in listOf("fixture-secret", "server.invalid", "fixture.mkv", "user-a", "account-a",
+                "owner", "tt123456", fixture.config.id.toString(), selected.editionDigest!!)) {
+                assertFalse(bytes.contains(value))
+            }
+            history = ServerEditionHistory(directory)
+            gate = fresh()
+            assertNull(history.grant("another", profile))
+            assertNull(history.grant(account, "another"))
+            val again = owner.copy(revision = 10)
+            val reopened = context.copy(nativeSessionRevision = 10)
+            assertEquals(20001L, gate.selected(again, reopened, fixture.selection()) { reply() })
+            for (other in listOf(fixture.selection(hit = fixture.hit.copy(itemVersion = "changed")),
+                fixture.selection(fixture.config.copy(apiKey = "new")),
+                fixture.selection(hit = fixture.hit.copy(durationTicks = 123)))) {
+                assertEquals(0L, gate.selected(again, reopened, other) { fail("Wrong file"); reply() })
+            }
+            assertEquals(0L, gate.selected(again, reopened.copy(videoId = "another"), fixture.selection()) {
+                fail("Wrong episode"); reply()
+            })
+            val grant = requireNotNull(history.grant(account, profile))
+            assertEquals(0L, gate.selected(again, reopened, fixture.selection()) {
+                assertTrue(history.change(account, profile, grant, false))
+                assertTrue(history.change(account, profile, null, true))
+                assertFalse(history.change(account, profile, grant, false))
+                reply()
+            })
+            assertNull(gate.beforeReport(reopened) { fail("Retired grant"); point })
+            gate = fresh()
+            assertEquals(0L, gate.selected(again, reopened, fixture.selection()) { fail("Reenabled"); reply() })
+            directory.listFiles()!!.single().writeText(bytes.dropLast(1))
+            assertNull(ServerEditionHistory(directory).grant(account, profile))
+        } finally { directory.deleteRecursively() }
     }
 
     @Test fun bothSettingsHostsReachTheOrdinaryNativeResolverWithoutChangingRemoteSettings() {

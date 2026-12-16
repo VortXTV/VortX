@@ -1359,6 +1359,7 @@ internal class NativeCatalogRepository(
         val selections = if (eligible && context.isCurrent())
             lookup(detail.id, episode?.season, episode?.episode, detail.name, detail.releaseInfo?.take(4)?.toIntOrNull())
         else emptyList()
+        if (selections.isNotEmpty()) editionResume.prepare(context.read.owner)
         check(context.isCurrent()) { "Media server owner changed" }
         sourceUpdates(context, servers = selections, serverEpisode = episode).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
@@ -2283,7 +2284,7 @@ internal class NativeCatalogRepository(
                 dispatchWatched(session, read, detail, if (movie) null else listOf(context.videoId), true, guard = ::guard)
                 // An explicit import wins over already queued ticks for this token, never the next play.
                 mount.importedWatch = true
-                editionResume.clear()
+                editionResume.completed(context)
             }
             review
         } }
@@ -2366,6 +2367,8 @@ internal class NativeCatalogRepository(
                     editionResume.afterReport(current.context, before, report, positionMs, durationMs) {
                         nativeSession.resolve(it, current.owner)
                     }
+                } else {
+                    editionResume.completed(current.context)
                 }
                 // The kernel alone decides completion. A prior watch plus a partial/zero terminal
                 // report is not a new durable finish from this playback session.
@@ -2452,6 +2455,21 @@ internal class NativeCatalogRepository(
         }
     }
 
+    /** Only a unique, visible, currently bound file may replace a ranked server row. */
+    internal fun preferredServerCopy(proposed: StreamSource, episode: Episode?, rows: List<StreamSource>): StreamSource? {
+        val context = synchronized(this) { foregroundSources } ?: return null
+        val target = context.serverBinding(proposed, episode) ?: return null
+        val candidates = rows.mapNotNull { row ->
+            val binding = context.serverBinding(row, episode) ?: return@mapNotNull null
+            val server = binding.server ?: return@mapNotNull null
+            if (!server.accepts(row) { context.stillPublished(row, binding) }) return@mapNotNull null
+            row to server
+        }
+        if (candidates.none { it.first == proposed }) return null
+        val index = editionResume.preferred(target.owner, target.context, candidates.map { it.second }) ?: return null
+        return candidates[index].first
+    }
+
     /** Read the native owner once off the UI thread. The list never receives a playable or a grant. */
     internal fun currentServerCopies(contentId: String, episode: Episode?, rows: List<StreamSource>): Set<StreamSource> {
         val context = synchronized(this) { foregroundSources } ?: return emptySet()
@@ -2488,6 +2506,10 @@ internal class NativeCatalogRepository(
         check(episode == null || episode.id == binding.context.videoId) { "Native episode selection changed" }
         if (binding.server != null) {
             val target = binding.context
+            if (!permitsUsenetFallbackCreate && !download) {
+                val rows = synchronized(this) { context?.latestGroups.orEmpty().flatMap { it.streams }.filter { it.isMediaServer } }
+                check(preferredServerCopy(source, episode, rows) == source) { "Choose a server version to play." }
+            }
             check((target.type == MediaType.SERIES.id) == (episode != null) &&
                 target.season == episode?.season && target.episode == episode?.episode) {
                 "Server episode changed. Reload sources."

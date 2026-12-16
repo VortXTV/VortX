@@ -16,6 +16,7 @@ import Foundation
 actor PlexProvider: MediaServerProviding {
     nonisolated let kind: MediaServerKind = .plex
     private let token: String
+    private let userId: String
     private let serverId: UUID
     private let serverName: String
     private let urls: [String]
@@ -29,6 +30,7 @@ actor PlexProvider: MediaServerProviding {
             .compactMap { MediaServerResolve.normalizedBase($0) }
         guard !candidates.isEmpty else { return nil }
         self.token = config.apiKey
+        self.userId = config.userId
         self.serverId = config.id
         self.serverName = MediaServerResolve.label(config.displayName, token: config.apiKey) ?? "Plex"
         self.urls = candidates
@@ -136,11 +138,11 @@ actor PlexProvider: MediaServerProviding {
     private struct Part: Decodable {
         let id: Identifier?
         let key, file, container: String?
-        let size: Int64?
+        let size, duration: Int64?
         let accessible, exists: Bool?
         let stream: [Track]?
         enum CodingKeys: String, CodingKey {
-            case id, key, file, container, size, accessible, exists, stream = "Stream"
+            case id, key, file, container, size, duration, accessible, exists, stream = "Stream"
         }
     }
     private struct Track: Decodable {
@@ -218,7 +220,7 @@ actor PlexProvider: MediaServerProviding {
         guard let base = workingBase, !media.id.raw.contains(token),
               let parts = media.part, parts.count == 1, let part = parts.first,
               part.accessible != false, part.exists != false, (part.size ?? 1) > 0,
-              (media.duration ?? 0) >= 0, (media.bitrate ?? 0) >= 0,
+              (media.duration ?? 0) >= 0, (part.duration ?? 0) >= 0, (media.bitrate ?? 0) >= 0,
               MediaServerResolve.usableContainer(media.container),
               MediaServerResolve.usableContainer(part.container),
               MediaServerResolve.usableContainer(part.file.map { ($0 as NSString).pathExtension }),
@@ -248,9 +250,10 @@ actor PlexProvider: MediaServerProviding {
             resolution: resolution, streamURL: url, serverId: serverId, serverName: serverName,
             sizeBytes: part.size, fileName: MediaServerResolve.label(part.file.map { ($0 as NSString).lastPathComponent }, token: token),
             editionID: media.id.raw, editionName: MediaServerResolve.label(item.editionTitle, token: token),
-            durationMS: media.duration.flatMap { $0 > 0 ? $0 : nil }, externalSubtitleCount: subtitles,
+            durationMS: (part.duration ?? media.duration).flatMap { $0 > 0 ? $0 : nil }, externalSubtitleCount: subtitles,
             formatDetails: MediaServerResolve.format(width: media.width, height: media.height,
                 range: range, profile: profile, bitrate: bps?.partialValue, subtitles: subtitles, token: token))
+            .boundEdition(token: token, user: userId, part: String(partNumber), version: nil)
     }
 
     private func streamURL(base: String, partKey: String) -> URL? {

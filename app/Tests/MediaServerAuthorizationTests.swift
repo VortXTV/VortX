@@ -95,6 +95,14 @@ struct CoreStream {
     let vortxProvider: String?
 }
 
+// The separate playback ledger harness exercises the device opt-in.
+struct ServerEditionPlayback {
+    static let shared = Self()
+    let available = false
+    func enabled(_ owner: MediaServerOwner) -> Bool { false }
+    func setEnabled(_ enabled: Bool, for owner: MediaServerOwner) -> Bool { false }
+}
+
 // Only the app's theme and optional QR decoration are replaced for the Settings typecheck.
 enum Theme {
     enum Palette {
@@ -573,6 +581,10 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         check(first.map(\.editionID) == ["v1", "v2"] && omitted, "unavailable first copy leaves both versions")
         guard let cinema = first.first, let route = cinema.playbackRoute,
               let linked = CommunityStreamGateway.shared.linkedFileForFixture(route) else { throw URLError(.badURL) }
+        check(cinema.editionDigest?.count == 64 && first[1].editionDigest == nil,
+              "a missing file size or duration cannot establish a resume proof")
+        let changedRevision = await load(item([a], extra: #","Etag":"revision-2""#))
+        check(changedRevision.0.first?.editionDigest != cinema.editionDigest, "server revision changes the file witness")
         check(cinema.resolution == 1080 && cinema.formatDetails.contains("HLG") &&
               cinema.formatDetails.contains("Main 10") && cinema.sizeBytes == 9876543 &&
               cinema.durationMS == 7200000 && cinema.externalSubtitleCount == 1,
@@ -661,6 +673,12 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
             check(result.0.map(\.editionID) == ["12"] && result.1,
                   "a standalone alias of a split part is withheld even when the split copy is invalid")
         }
+        let timed = one.replacingOccurrences(of: #""size":500"#, with: #""size":500,"duration":61000"#)
+        let timedHit = await load(plex([timed]))
+        let replaced = await load(plex([timed.replacingOccurrences(of: "/51/1/", with: "/51/2/")]))
+        check(timedHit.0.first?.editionDigest?.count == 64 && timedHit.0.first?.durationMS == 61000 &&
+              timedHit.0.first?.editionDigest != replaced.0.first?.editionDigest,
+              "Plex binds the actual part duration and exact replacement path")
         let (copies, ignored) = await load(plex([split, two, one]))
         check(copies.map(\.editionID) == ["11", "12"] && ignored &&
               copies[0].streamURL.path.hasSuffix("/51/1/file.mkv") &&

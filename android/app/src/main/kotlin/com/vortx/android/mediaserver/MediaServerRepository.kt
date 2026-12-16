@@ -1,6 +1,7 @@
 package com.vortx.android.mediaserver
 
 import android.content.Context
+import com.vortx.android.engine.ServerEditionHistory
 import android.content.SharedPreferences
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
@@ -100,9 +101,15 @@ object MediaServerRepository {
     private val _refused = MutableStateFlow<Map<UUID, Int>>(emptyMap())
     internal val refused = _refused.asStateFlow()
 
+    @Volatile internal var editionHistory: ServerEditionHistory? = null
+        private set
+
     // Installation identity is independent of the server grants. Never adopt a legacy grant
     // merely because the next person opening this device has a valid VortX session.
     fun init(context: Context) = synchronized(this) {
+        if (editionHistory == null) {
+            editionHistory = ServerEditionHistory(java.io.File(context.applicationContext.noBackupFilesDir, "server-editions"))
+        }
         application = context.applicationContext as? com.vortx.android.VortXApplication
         if (metaPrefs == null) metaPrefs = context.applicationContext.getSharedPreferences(META_PREFS, Context.MODE_PRIVATE)
         if (tokenStore == null) {

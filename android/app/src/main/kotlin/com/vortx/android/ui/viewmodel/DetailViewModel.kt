@@ -3580,7 +3580,7 @@ class DetailViewModel(
             // The coalescer may still hold its pre-invalidation best until the raw-input rebuild lands.
             if (sourcePublicationBridge.isRevoked(request)) state.copy(best = null) else state
         }
-        return bestSourceForCurrentRequest(assembled, request, groups) { currentGroups ->
+        val ranked = bestSourceForCurrentRequest(assembled, request, groups) { currentGroups ->
             currentGroups.takeIf { it.isNotEmpty() }?.let {
                 StreamRanking.best(
                     currentGroups,
@@ -3591,7 +3591,11 @@ class DetailViewModel(
                     prefs = lastCtx?.prefs ?: StreamRanking.reading(),
                 )
             }
-        }
+        } ?: return null
+        if (!ranked.isMediaServer) return ranked
+        val native = repo as? NativeCatalogRepository ?: return ranked
+        return native.preferredServerCopy(ranked, currentModelEpisode(),
+            groups.flatMap { it.streams }.filter { it.isMediaServer })
     }
 
     /// The engine resume position (ms) for the source about to play: the saved library `timeOffset` when

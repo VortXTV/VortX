@@ -4938,7 +4938,9 @@ struct CoreStreamList: View {
             sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
-        if !explicitSourceChoice, mediaServers.needsVersionChoice(best) {
+        guard let best = ServerEditionPlayback.shared.automatic(best, candidates: groups.flatMap(\.streams),
+            meta: meta, explicit: explicitSourceChoice, needsChoice: mediaServers.needsVersionChoice(best)),
+            mediaServers.admits(best, for: mediaServerTarget) else {
             sourcePlaybackMessage = String(localized: "Choose a server version from Sources.")
             return
         }
@@ -5207,6 +5209,13 @@ struct CoreStreamList: View {
             sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
+        var serverStart: Double?
+        if stream.mediaServerPlaybackURL != nil, !fromStart, startProposal.seconds == nil {
+            serverStart = await ServerEditionPlayback.shared.offset(stream, meta: meta)
+            guard !Task.isCancelled, targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt),
+                  mediaServers.admits(stream, for: mediaServerTarget, url: url),
+                  sourceOrigin == nil || admittedSourceOrigin(for: stream, clicked: sourceOrigin) != nil else { return }
+        }
         guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         let engineVideoID = bindEngine(to: stream, sourceOrigin: sourceOrigin)
         guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
@@ -5229,14 +5238,14 @@ struct CoreStreamList: View {
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             headers: stream.requestHeaders,
                                             initialEnginePreference: enginePreference ?? launchEnginePreference,
-                                            sourceStream: stream,
+                                            sourceStream: ServerEditionPlayback.shared.launch(stream, meta: meta),
                                             sourceAddon: sourceOrigin?.addon,
                                             sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             debridProviders: providers,
                                             enginePlayerVideoId: engineVideoID,
                                             wasExplicitPick: explicit,
                                             startFromZero: fromStart,
-                                            startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
+                                            startAtSeconds: admittedStart.seconds ?? serverStart, trackerResume: trackerResume,
                                             playbackQueueToken: playbackQueueToken,
                                             liveNavigation: stream.isTorrent ? nil : meta.flatMap {
                                                 liveChannelPage?.navigation(

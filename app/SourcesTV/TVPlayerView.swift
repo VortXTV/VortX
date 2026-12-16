@@ -2412,7 +2412,7 @@ struct TVPlayerView: View {
         let playingVideoID: String? = curMeta?.videoId
         let engineOwnsEpisode: Bool = enginePlayerVideoId == playingVideoID
         if terminalRewindGate.permitsExitProgressFlush,
-           assetSanityAccepted, !isCurrentLiveStream, engineOwnsEpisode, clearsResumeFloor {
+           assetSanityAccepted, !isCurrentLiveStream, engineOwnsEpisode, clearsResumeFloor, curSourceStream?.mediaServerResumeID == nil {
             core.reportProgress(timeSeconds: position, durationSeconds: historyDuration,
                                 target: playbackMutationTarget)   // flush final position (never for live)
         }
@@ -2684,7 +2684,7 @@ struct TVPlayerView: View {
                     if assetSanityAttempt.isAccepted(owner: loadToken),
                        let position = admittedProgressPosition(currentTime, owner: loadToken),
                        let historyDuration = automaticHistoryDuration(owner: loadToken),
-                       !isCurrentLiveStream, enginePlayerVideoId == curMeta?.videoId,
+                       !isCurrentLiveStream, enginePlayerVideoId == curMeta?.videoId, curSourceStream?.mediaServerResumeID == nil,
                        suppressedResumeFloor == nil || position >= (suppressedResumeFloor ?? 0) {
                         core.reportProgress(timeSeconds: position, durationSeconds: historyDuration,
                                             target: playbackMutationTarget)
@@ -2971,7 +2971,7 @@ struct TVPlayerView: View {
                     // lands) rather than clobbering the previous episode's position with a fresh mtime.
                     // Same floor as saveProgress: a remux replay that restarted at 0 (suppressed resume) must
                     // not regress the ENGINE library's resume point either, until playback passes it.
-                    if enginePlayerVideoId == curMeta?.videoId,
+                    if enginePlayerVideoId == curMeta?.videoId, curSourceStream?.mediaServerResumeID == nil,
                        suppressedResumeFloor == nil || d >= (suppressedResumeFloor ?? 0) {
                         core.reportProgress(timeSeconds: d, durationSeconds: historyDuration,
                                             target: playbackMutationTarget)   // engine progress
@@ -5710,6 +5710,9 @@ struct TVPlayerView: View {
                               addon: String? = nil, selectedBase: String? = nil,
                               preservingSubtitleChoice: SubtitleChoice? = nil,
                               preservingAudioChoice: PlayerRecoveryAudioChoice? = nil) -> Bool {
+        let edition = ServerEditionPlayback.shared.switching(from: curSourceStream, to: stream, route: newURL,
+            target: playbackMutationTarget, explicit: userInitiated || pendingAdvance != nil)
+        guard edition != .refuse else { return false }
         if userInitiated { WatchPartyLobby.shared.sources.manualPick(videoID: curMeta?.videoId) }
         guard newURL != curURL else {
             if let pending = pendingAdvance, !pending.issued,
@@ -5759,7 +5762,7 @@ struct TVPlayerView: View {
             currentFloor: unresolvedResumeTarget.map { max(suppressedResumeFloor ?? 0, $0) } ?? suppressedResumeFloor,
             previousMedia: previousMedia, nextMedia: nextMedia
         )
-        let resume = unresolvedResumeTarget != nil
+        let resume = edition == .restart ? 0 : unresolvedResumeTarget != nil
             ? (confirmedCarry ?? 0)
             : (resumeOverride ?? (hasStartedPlaying ? currentTime : (resumeSeconds ?? 0)))
         // Is `resume` a LIVE PLAY HEAD rather than a stored library offset? Captured HERE, before the reset
@@ -5767,7 +5770,7 @@ struct TVPlayerView: View {
         // failure spawns (which cleared `hasStartedPlaying` before calling, so only the marker still says so).
         // Carried into `resumeIsMidPlayRecovery` after the reset so maybeResume keeps a near-the-credits
         // position instead of restarting the title.
-        let carriedPlayHead = hasStartedPlaying || resumeIsMidPlayRecovery
+        let carriedPlayHead = edition != .restart && (hasStartedPlaying || resumeIsMidPlayRecovery)
         // A source switch DURING a pending advance (the auto-hop lane when the incoming episode's first
         // source is dead) swaps WHICH FILE will first-frame, not which episode: keep the pending record
         // pointed at the live URL (and issued - this loads synchronously below) so the first-frame commit
@@ -5828,13 +5831,13 @@ struct TVPlayerView: View {
             preservingSubtitleChoice: preservingSubtitleChoice,
             preservingAudioChoice: preservingAudioChoice
         )
-        if let carryFloor {
+        if edition != .restart, let carryFloor {
             suppressedResumeFloor = carryFloor
             lastSaved = max(lastSaved, carryFloor)
         }
         curURL = newURL
         curDebridRef = debridRef
-        curSourceStream = stream
+        curSourceStream = ServerEditionPlayback.shared.launch(stream, meta: pendingAdvance?.meta ?? target ?? curMeta)
         mountedInstallation = selectedBase.flatMap {
             PlaybackInstallation.token(for: $0, profile: ProfileStore.shared.activeID?.uuidString ?? "")
         }
@@ -5873,6 +5876,7 @@ struct TVPlayerView: View {
             lastLocalTrickplayCapture = -1000
             configureCommunityTrickplayProvisional()
         }
+        if edition == .restart { currentTime = 0; duration = 0; lastSaved = -1 }
         resumeSeconds = resume
         resumeIsMidPlayRecovery = carriedPlayHead
         if let target {
@@ -14364,9 +14368,11 @@ struct TVPlayerView: View {
             if position < floor { return }
             suppressedResumeFloor = nil
         }
+        let edition = ServerEditionPlayback.shared.progress(curSourceStream, route: curURL ?? url, meta: m,
+            target: playbackMutationTarget, position: position, duration: historyDuration)
         Task {
             await account.saveProgress(for: m, positionSeconds: position, durationSeconds: historyDuration,
-                                       target: playbackMutationTarget)
+                                       target: playbackMutationTarget, edition: edition)
             if thenSyncEngine { await MainActor.run { core.syncLibraryNow() } }
         }
     }
@@ -14502,6 +14508,8 @@ struct TVPlayerView: View {
         // episode's position to the engine with a fresh mtime.
         if isAetherEngineActive {
             pendingAetherSeekProgressOwner = coordinator.player?.activeLoadToken
+        } else if curSourceStream?.mediaServerResumeID != nil {
+            saveProgress(at: scrubTarget)
         } else if assetSanityAttempt.isAccepted(owner: coordinator.player?.activeLoadToken),
            let historyDuration = automaticHistoryDuration(owner: coordinator.player?.activeLoadToken),
            !isCurrentLiveStream, historyDuration > 0, enginePlayerVideoId == curMeta?.videoId,

@@ -160,7 +160,7 @@ final class MediaServerSource: ObservableObject {
             }
             self.inFlightKey = nil
             self.task = nil
-            let built = Self.buildGroups(from: hits.filter { current.allows($0.serverId) })
+            let built = Self.buildGroups(from: hits.filter { current.allows($0.serverId) }, revision: current.revision)
             if unavailable { self.omitted.insert(fetchKey) }
             self.cache[fetchKey] = built
             self.groups = built
@@ -204,7 +204,7 @@ final class MediaServerSource: ObservableObject {
     // MARK: Mapping (pure, off-main-safe)
 
     /// One `CoreStreamSourceGroup` per server from the hits. `nonisolated` so it can run off the main actor.
-    private nonisolated static func buildGroups(from hits: [MediaServerHit]) -> [CoreStreamSourceGroup] {
+    private nonisolated static func buildGroups(from hits: [MediaServerHit], revision: UUID) -> [CoreStreamSourceGroup] {
         var seen = Set<UUID>()
         let order = hits.map(\.serverId).filter { seen.insert($0).inserted }
         let byServer = Dictionary(grouping: hits, by: \.serverId)
@@ -220,7 +220,7 @@ final class MediaServerSource: ObservableObject {
                 var labels = [name]
                 if copies.count > 1 { labels.append(String(localized: "Version \(index + 1)")) }
                 if let cut = hit.editionName { labels.append(cut) }
-                return synthetic(from: hit, label: labels.joined(separator: " · "))
+                return synthetic(from: hit, label: labels.joined(separator: " · "), revision: revision)
             }
             guard !streams.isEmpty else { return nil }
             return CoreStreamSourceGroup(id: "mediaserver:\(id.uuidString)", addon: name, streams: streams)
@@ -229,7 +229,7 @@ final class MediaServerSource: ObservableObject {
 
     /// Map a hit to a synthetic `CoreStream` via JSON round-trip (mirrors `TorBoxSearch.make`, so it tracks the
     /// struct's optional field set with no manual memberwise init). Sets the `vortxProvider` provenance marker.
-    private nonisolated static func synthetic(from hit: MediaServerHit, label: String) -> CoreStream? {
+    private nonisolated static func synthetic(from hit: MediaServerHit, label: String, revision: UUID) -> CoreStream? {
         var descParts = ["Direct Play"]
         if let f = hit.fileName, !f.isEmpty { descParts.append(f) }
         if let c = hit.container, !c.isEmpty { descParts.append(c) }
@@ -253,6 +253,8 @@ final class MediaServerSource: ObservableObject {
         guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
         guard var stream = try? JSONDecoder().decode(CoreStream.self, from: data) else { return nil }
         stream.mediaServerSelectionID = UUID()
+        stream.mediaServerEditionDigest = hit.editionDigest
+        stream.mediaServerGrantRevision = revision
         stream.mediaServerLinkedFile = hit.playbackRoute != nil
         stream.mediaServerPlaybackURL = hit.playbackRoute ?? hit.streamURL
         return stream

@@ -21,6 +21,8 @@ struct CoreStream: Codable, Equatable, Sendable {
     var mediaServerPlaybackURL: URL?
     var mediaServerSelectionID: UUID?
     var mediaServerLinkedFile: Bool?
+    var mediaServerEditionDigest: String?
+    var mediaServerGrantRevision: UUID?
 }
 
 struct CommunityStreamGateway: Sendable {
@@ -45,6 +47,7 @@ struct MediaServerHit: Sendable, Equatable {
     var playbackRoute: URL?
     var editionKey = "jellyfin|movie|one"
     var editionName: String?
+    var editionDigest: String?
     var formatDetails: [String] = []
 }
 
@@ -259,9 +262,11 @@ struct MediaServerIdentityBoundaryTests {
         let original = MediaServerCoordinator.shared.hits[0]
         var cinema = original
         cinema.editionName = "Cinema"
+        cinema.editionDigest = String(repeating: "a", count: 64)
         cinema.formatDetails = ["1920×800", "HLG"]
         var longer = original
         longer.editionName = "Extended"
+        longer.editionDigest = String(repeating: "b", count: 64)
         longer.editionKey = "jellyfin|movie|two"
         longer.playbackRoute = URL(string: "http://127.0.0.1:18000/jellyfin/another-ticket")!
         let sibling = MediaServerHit(serverId: UUID(), serverName: cinema.serverName,
@@ -273,6 +278,11 @@ struct MediaServerIdentityBoundaryTests {
         let first = cuts.groups.flatMap(\.streams)
         expect(first.count == 3 && Set(first.compactMap(\.url)).count == 3 && Set(cuts.groups.map(\.addon)).count == 2,
                "identical server names and paths still give distinct servers and cuts")
+        expect(first[0].mediaServerEditionDigest == cinema.editionDigest &&
+               first[1].mediaServerEditionDigest == longer.editionDigest &&
+               first[1].mediaServerGrantRevision == MediaServerOwner.current?.revision &&
+               first[2].mediaServerEditionDigest == nil,
+               "only the selected file carries its exact edition and current grant to the player")
         expect(first[0].name?.contains("Cinema") == true && first[0].description?.contains("HLG") == true &&
                first[1].name?.contains("Extended") == true && first[1].url?.contains("ticket") == false &&
                first[1].mediaServerPlaybackURL == longer.playbackRoute && cuts.needsVersionChoice(first[1]),

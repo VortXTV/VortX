@@ -3831,7 +3831,8 @@ struct iOSDetailView: View {
     private func proposedResume(
         _ pm: PlaybackMeta,
         fromStart: Bool,
-        resumeSuggestion: AcceptedTrackerResume?
+        resumeSuggestion: AcceptedTrackerResume?,
+        source: CoreStream? = nil
     ) async -> AccountBoundResumeProposal<TraktSessionID> {
         if let resumeSuggestion {
             return resumeSuggestion.proposal
@@ -3854,8 +3855,12 @@ struct iOSDetailView: View {
                 requiresUnconsumedInitial: true
             )
         }
+        let seconds: Double
+        if let source, source.mediaServerPlaybackURL != nil {
+            seconds = await ServerEditionPlayback.shared.offset(source, meta: pm)
+        } else { seconds = await resume(pm) }
         return AccountBoundResumeProposal(
-            seconds: await resume(pm),
+            seconds: seconds,
             expectedSessionID: nil,
             consumesInitial: false
         )
@@ -3895,7 +3900,9 @@ struct iOSDetailView: View {
             moviePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
-        if !explicitSourceChoice, mediaServers.needsVersionChoice(stream) {
+        guard let stream = ServerEditionPlayback.shared.automatic(stream, candidates: sourceList.groups.flatMap(\.streams),
+            meta: moviePlaybackMeta, explicit: explicitSourceChoice, needsChoice: mediaServers.needsVersionChoice(stream)),
+            mediaServers.admits(stream, for: mediaServerTarget) else {
             moviePlaybackMessage = String(localized: "Choose a server version from Sources.")
             return
         }
@@ -4066,7 +4073,7 @@ struct iOSDetailView: View {
         let resumeProposal = await proposedResume(
             pm,
             fromStart: fromStart,
-            resumeSuggestion: resumeSuggestion
+            resumeSuggestion: resumeSuggestion, source: stream
         )
         if let quickWatchScope {
             guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
@@ -4088,7 +4095,7 @@ struct iOSDetailView: View {
                                             qualityText: StreamRanking.signature(stream),
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: prime && stream.isTorrent, debridRef: ref,
-                                            sourceStream: stream,
+                                            sourceStream: ServerEditionPlayback.shared.launch(stream, meta: pm),
                                             enginePreference: launchEnginePreference,
                                             playbackQueueToken: playbackQueueToken))
     }
@@ -4216,7 +4223,7 @@ struct iOSDetailView: View {
         let resumeProposal = await proposedResume(
             pm,
             fromStart: false,
-            resumeSuggestion: nil
+            resumeSuggestion: nil, source: stream
         )
         guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
         // A wait that finished while something else is playing keeps its Play now offer on the row.
@@ -4247,7 +4254,7 @@ struct iOSDetailView: View {
                                             qualityText: StreamRanking.signature(stream),
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: prime && stream.isTorrent, debridRef: ref,
-                                            sourceStream: stream,
+                                            sourceStream: ServerEditionPlayback.shared.launch(stream, meta: pm),
                                             sourceAddon: sourceOrigin?.addon,
                                             sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             enginePreference: enginePreference ?? launchEnginePreference,
@@ -6826,7 +6833,7 @@ struct iOSEpisodeStreams: View {
                               name: meta.name, poster: target.thumbnail ?? meta.poster,
                               season: target.season, episode: target.episode)
         guard offeredPlaybackIsCurrent(pm) else { return }
-        let resumeProposal = await proposedResume(pm)
+        let resumeProposal = await proposedResume(pm, source: stream)
         guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
         guard partyLaunch?.isCurrent != false, presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
@@ -6860,7 +6867,7 @@ struct iOSEpisodeStreams: View {
                                             qualityText: StreamRanking.signature(stream),
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: isTorrent, debridRef: ref,
-                                            sourceStream: stream,
+                                            sourceStream: ServerEditionPlayback.shared.launch(stream, meta: pm),
                                             sourceAddon: sourceOrigin?.addon,
                                             sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             enginePlayerVideoId: engineVideoID,
@@ -6886,7 +6893,11 @@ struct iOSEpisodeStreams: View {
             episodePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
-        if !explicitSourceChoice, mediaServers.needsVersionChoice(labeledBest) {
+        let episodeMeta = PlaybackMeta(libraryId: meta.id, videoId: target.id, type: "series",
+            name: meta.name, poster: target.thumbnail ?? meta.poster, season: target.season, episode: target.episode)
+        guard let labeledBest = ServerEditionPlayback.shared.automatic(labeledBest, candidates: candidates,
+            meta: episodeMeta, explicit: explicitSourceChoice, needsChoice: mediaServers.needsVersionChoice(labeledBest)),
+            mediaServers.admits(labeledBest, for: mediaServerTarget) else {
             episodePlaybackMessage = String(localized: "Choose a server version from Sources.")
             return
         }
@@ -7095,7 +7106,8 @@ struct iOSEpisodeStreams: View {
 
     private func proposedResume(
         _ pm: PlaybackMeta,
-        localFallback: Double? = nil
+        localFallback: Double? = nil,
+        source: CoreStream? = nil
     ) async -> AccountBoundResumeProposal<TraktSessionID> {
         if initialTraktNextEpisodeOffer != nil {
             return AccountBoundResumeProposal(seconds: nil, expectedSessionID: nil, consumesInitial: false)
@@ -7114,7 +7126,9 @@ struct iOSEpisodeStreams: View {
             )
         }
         let seconds: Double
-        if let localFallback {
+        if let source, source.mediaServerPlaybackURL != nil {
+            seconds = await ServerEditionPlayback.shared.offset(source, meta: pm)
+        } else if let localFallback {
             seconds = localFallback
         } else {
             seconds = await localResume(pm)

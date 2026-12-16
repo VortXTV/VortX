@@ -3,7 +3,8 @@ package com.vortx.android.mediaserver
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
-import java.security.MessageDigest
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import java.util.UUID
 import org.json.JSONArray
 import okhttp3.Call
@@ -33,16 +34,20 @@ internal class MediaServerSelection(
 
     /** Row identity alone cannot prove an unchanged timeline after a file replacement or user change. */
     internal val editionDigest: String? by lazy {
-        if (config.id != hit.serverId || config.kind != hit.kind || config.userId.isBlank() ||
+        if (config.id != hit.serverId || config.kind != hit.kind || config.baseUrl.isBlank() || config.apiKey.isBlank() ||
+            (hit.kind != MediaServerKind.PLEX && config.userId.isBlank()) ||
             hit.itemId.isBlank() || hit.editionId.isNullOrBlank() || hit.partId.isNullOrBlank() ||
             hit.partCount != 1 || (hit.sizeBytes ?: 0L) <= 0L || (hit.durationMs ?: 0L) <= 0L ||
             (hit.kind != MediaServerKind.PLEX && (hit.mediaSourceId != hit.editionId || hit.partId != hit.editionId))) {
             null
         } else {
-            val identity = JSONArray(listOf("server-edition-v1", config.id.toString(), config.kind.wire,
-                config.userId, hit.type, hit.itemId, hit.editionId, hit.partId, hit.sizeBytes, hit.durationMs,
+            val identity = JSONArray(listOf("server-edition-v2", config.id.toString(), config.kind.wire,
+                config.baseUrl, JSONArray(config.urls), config.userId, hit.streamUrl.substringBefore('?'),
+                hit.type, hit.itemId, hit.editionId, hit.partId, hit.sizeBytes, hit.durationMs, hit.durationTicks,
                 hit.itemVersion, hit.container, serverFileLabel(hit.fileName)))
-            MessageDigest.getInstance("SHA-256").digest(identity.toString().toByteArray(Charsets.UTF_8))
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(config.apiKey.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            mac.doFinal(identity.toString().toByteArray(Charsets.UTF_8))
                 .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
         }
     }

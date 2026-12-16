@@ -589,11 +589,11 @@ final class StremioAccount: ObservableObject {
     /// other client's data is clobbered; creates a minimal item only if it's new to the library.
     /// Overlay profiles write to their own private synced history and never touch the account library.
     func saveProgress(for meta: PlaybackMeta, positionSeconds: Double, durationSeconds: Double,
-                      target: PlaybackMutationTarget? = nil) async {
+                      target: PlaybackMutationTarget? = nil, edition: VortxNativeCoreFacade.EditionProgress? = nil) async {
         let target = target ?? PlaybackMutationTarget.capture(core: CoreBridge.shared)
         guard target.stillOwnsCurrentContext(core: CoreBridge.shared) else { return }
         if CoreBridge.shared.usesNativeProfileState {
-            CoreBridge.shared.reportNativeProgress(for: meta, positionSeconds: positionSeconds, durationSeconds: durationSeconds, target: target)
+            CoreBridge.shared.reportNativeProgress(for: meta, positionSeconds: positionSeconds, durationSeconds: durationSeconds, target: target, edition: edition)
             return
         }
         if let profileID = target.overlayProfileID {

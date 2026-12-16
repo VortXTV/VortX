@@ -1673,6 +1673,9 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     var mediaServerPlaybackURL: URL?
     var mediaServerSelectionID: UUID?
     var mediaServerLinkedFile: Bool?
+    var mediaServerEditionDigest: String?
+    var mediaServerGrantRevision: UUID?
+    var mediaServerResumeID: UUID?
 
     /// Community JavaScript results must use the guarded routing contract before any direct URL reaches a
     /// player, download, subtitle, or warm path. Other stream classes preserve their established routing.

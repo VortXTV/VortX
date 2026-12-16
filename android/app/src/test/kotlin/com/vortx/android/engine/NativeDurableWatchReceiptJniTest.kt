@@ -279,6 +279,52 @@ class NativeDurableWatchReceiptJniTest {
         }
     }
 
+    @Test fun durableEditionReopensWithTheExactVisibleRowAndEnginePoint() = runBlocking {
+        val expected = System.getenv("VORTX_EXPECT_EDITION_RESUME") == "1"
+        val directory = Files.createTempDirectory(File("build").toPath(), "edition-").toFile()
+        val store = Store()
+        val fixture = EditionFixture()
+        fun repository(session: VortxNativeSession): NativeCatalogRepository {
+            val history = ServerEditionHistory(directory)
+            return NativeCatalogRepository(editionResume = ServerEditionResume({ null }, { true }) { history }) { session }
+        }
+        try {
+            assertTrue(ServerEditionHistory(directory).change(scope.accountID, "owner", null, true))
+            open(store).use { session ->
+                val repo = repository(session)
+                val first = fixture.play(repo)
+                try {
+                    assertEquals(0L, first.startPositionMs)
+                    val token = repo.beginPlaybackSession(first.playbackContext, repo.continueWatchingOwner()).getOrThrow()
+                    repo.endPlaybackSession(token, 20001, 100000).getOrThrow()
+                } finally { first.playbackLease?.close() }
+            }
+            open(store).use { session ->
+                val repo = repository(session)
+                val other = fixture.selection(hit = fixture.hit.copy(editionId = "two", partId = "two",
+                    mediaSourceId = "two", streamUrl = fixture.hit.streamUrl.replace("=one", "=two")))
+                val original = fixture.selection()
+                var rows = emptyList<StreamSource>()
+                repo.mediaServerStreams(MetaDetail("tt123456", MediaType.MOVIE, "Fixture"), null) { _, _, _, _, _ ->
+                    listOf(other, original)
+                }.collect { update -> rows = update.groups.flatMap { it.streams }.filter { it.isMediaServer } }
+                val selected = rows.single { it.id == original.row.id }
+                val alternative = rows.single { it.id == other.row.id }
+                assertEquals(selected, repo.preferredServerCopy(alternative, null, rows))
+                assertNull(repo.preferredServerCopy(alternative, null, listOf(alternative)))
+                assertNull(repo.preferredServerCopy(selected, null, listOf(selected, selected)))
+                assertTrue(repo.resolve(alternative, null).isFailure)
+                val again = repo.resolve(selected, null).getOrThrow()
+                try { assertEquals(if (expected) 20001L else 0L, again.startPositionMs) }
+                finally { again.playbackLease?.close() }
+                val switch = repo.resolveExplicitPick(alternative, null).getOrThrow()
+                try { assertEquals(0L, switch.startPositionMs) } finally { switch.playbackLease?.close() }
+                fixture.current = false
+                assertNull(repo.preferredServerCopy(selected, null, rows))
+            }
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun editionResumeUsesTheReviewedLocalEngineWithoutServerTraffic() = runBlocking {
         val expected = System.getenv("VORTX_EXPECT_EDITION_RESUME") ?: "0"
         require(expected == "0" || expected == "1") { "Expected edition capability must be 0 or 1" }

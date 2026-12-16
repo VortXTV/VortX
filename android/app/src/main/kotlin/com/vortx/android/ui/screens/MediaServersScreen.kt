@@ -48,6 +48,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.engine.ServerEditionHistory
 import com.vortx.android.engine.ServerEditionTrial
 import com.vortx.android.mediaserver.serverProfileEligible
 import com.vortx.android.player.PlaybackOwnerEpoch
@@ -78,7 +79,9 @@ import com.vortx.android.ui.theme.vortxGlassRow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -173,8 +176,8 @@ private fun MediaServersContent(viewer: ServerSettingsViewer?, boundary: Long, o
                 Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger))
             }
 
-            if (adding == null && servers.any { !it.needsReauth && it.id !in refused }) {
-                ServerEditionSwitch(viewer, boundary)
+            if (adding == null) {
+                ServerEditionSwitch(viewer, boundary, servers.any { !it.needsReauth && it.id !in refused })
             }
 
             servers.forEach { record ->
@@ -246,19 +249,69 @@ private fun serverEditionPermission(
 }
 
 @Composable
-private fun ServerEditionSwitch(viewer: ServerSettingsViewer, boundary: Long) {
+private fun ServerEditionSwitch(viewer: ServerSettingsViewer, boundary: Long, hasServer: Boolean) {
     val app = LocalContext.current.applicationContext as? VortXApplication ?: return
-    val mount = ProfileStore.sharedOrNull()?.pickerRoster?.value?.mount ?: return
+    val roster = ProfileStore.sharedOrNull()?.pickerRoster?.value ?: return
+    val mount = roster.mount
     val permission = remember(viewer, boundary, mount) {
         serverEditionPermission(app, viewer, boundary, WeakReference(mount))
     }
     val trial = ServerEditionTrial.local
     // Capture the rendered identity. A queued click must not read a newer choice from the delegate.
     val expected = trial.state.collectAsState().value
-    val checked = trial.checked(expected)
-    val enabled = expected.available && permission(null)
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    fun current() = scope.isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+        viewer.current() && permission(roster.activeID) && trial.state.value === expected
+    val history = MediaServerRepository.editionHistory
+    val account = remember(roster) { runCatching { "account.${UUID.fromString(roster.account.id)}" }.getOrNull() }
+    var busy by remember(permission, roster) { mutableStateOf(history != null && account != null) }
+    var grant by remember(permission, roster) { mutableStateOf<ServerEditionHistory.Grant?>(null) }
+    var failed by remember(permission, roster) { mutableStateOf(false) }
+    if (history != null && account != null) {
+        LaunchedEffect(permission, roster) {
+            grant = withContext(Dispatchers.IO) { history.grant(account, roster.activeID) }
+            busy = false
+        }
+        val rendered = grant
+        if (!hasServer && rendered == null) return
+        ServerEditionRow(
+            "Remember server versions on this device",
+            if (failed) "Couldn’t update this setting. Try again."
+            else "Save this profile’s chosen file and resume point across app restarts. Turning this off clears them.",
+            checked = rendered != null,
+            enabled = !busy && (expected.available || rendered != null) && permission(roster.activeID),
+        ) { next ->
+            if (!busy && current() && (expected.available || !next)) {
+                busy = true
+                scope.launch {
+                    failed = !withContext(Dispatchers.IO) {
+                        history.change(account, roster.activeID, rendered, next) {
+                            scope.isActive && permission(roster.activeID) && trial.state.value === expected
+                        }
+                    }
+                    if (!failed && next) trial.change(expected, null)
+                    grant = withContext(Dispatchers.IO) { history.grant(account, roster.activeID) }
+                    busy = false
+                }
+            }
+        }
+    }
+    if (grant == null && hasServer) {
+        ServerEditionRow(
+            stringResource(R.string.server_edition_resume_title),
+            stringResource(if (expected.available) R.string.server_edition_resume_detail
+                else R.string.server_edition_resume_unavailable),
+            checked = trial.checked(expected), enabled = !busy && expected.available && permission(null),
+        ) { next ->
+            if (!busy && current()) trial.change(expected, if (next) permission else null)
+        }
+    }
+}
+
+@Composable
+private fun ServerEditionRow(title: String, detail: String, checked: Boolean, enabled: Boolean,
+                             onCheckedChange: (Boolean) -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val colors = VortXTheme.colors
     Row(
@@ -267,23 +320,14 @@ private fun ServerEditionSwitch(viewer: ServerSettingsViewer, boundary: Long) {
             .onFocusChanged { focused = it.isFocused }
             .vortxGlassRow(focused = focused)
             .then(if (focused) Modifier.border(2.dp, colors.accent, VortXShapes.card) else Modifier)
-            .toggleable(value = checked, enabled = enabled, role = Role.Switch) { next ->
-                if (scope.isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
-                    viewer.current() && permission(null)) {
-                    trial.change(expected, if (next) permission else null)
-                }
-            }
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(VortXTheme.spacing.md),
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(stringResource(R.string.server_edition_resume_title), style = VortXTheme.type.cardTitle)
-            Text(
-                stringResource(if (expected.available) R.string.server_edition_resume_detail
-                    else R.string.server_edition_resume_unavailable),
-                style = VortXTheme.type.label.copy(color = colors.textSecondary),
-            )
+            Text(title, style = VortXTheme.type.cardTitle)
+            Text(detail, style = VortXTheme.type.label.copy(color = colors.textSecondary))
         }
         Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }

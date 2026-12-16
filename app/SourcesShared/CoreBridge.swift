@@ -414,15 +414,16 @@ final class CoreBridge: ObservableObject {
         }
     }
     @MainActor
-    func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget) async -> Double {
+    func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget,
+                             edition: VortxNativeSession.ServerEdition? = nil) async -> Double {
         guard let (facade, profile) = nativePlaybackBinding(target), case .native(let binding?) = target, let epoch = binding.accountGeneration else { return 0 }
         let id = meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId
-        guard let value = try? await facade.resumeSeconds(id: id, profileID: profile.uuidString, expectedAccountGeneration: epoch),
+        guard let value = try? await facade.resumeSeconds(id: id, profileID: profile.uuidString, expectedAccountGeneration: epoch, edition: edition),
               nativePlaybackBinding(target)?.0 === facade else { return 0 }
         return value
     }
     func reportNativeProgress(for meta: PlaybackMeta, positionSeconds: Double, durationSeconds: Double,
-                              target: PlaybackMutationTarget) {
+                              target: PlaybackMutationTarget, edition: VortxNativeCoreFacade.EditionProgress? = nil) {
         guard let (facade, profile) = nativePlaybackBinding(target),
               case .native(let binding?) = target, let epoch = binding.accountGeneration else {
             DiagnosticsLog.log("native-playback", "operation=report_progress result=rejected reason=owner_or_profile_unavailable"); return
@@ -443,7 +444,7 @@ final class CoreBridge: ObservableObject {
                                           "durationMs": .unsigned(UInt64(durationSeconds * 1000)),
                                           "metadata": .object(["type": .string(meta.type), "poster": meta.poster.map(VortxJSON.string) ?? .null])]
         if case .episode(let videoID) = identity { action["videoId"] = .string(videoID) }
-        let accepted = facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch)
+        let accepted = facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch, edition: edition)
         DiagnosticsLog.log("native-playback", "operation=report_progress admitted=\(accepted) positionMs=\(UInt64(positionSeconds * 1000)) durationMs=\(UInt64(durationSeconds * 1000)) episode=\(isEpisodic)")
     }
     private func nativeWatchedIntent(id: String, videoID: String? = nil, name: String, type: String,

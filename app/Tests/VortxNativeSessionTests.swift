@@ -56,6 +56,17 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
             query["watchedTitles"] = ["watched-movie": 2]
             query["resumeById"] = ["opaque-video": ["offsetMs": 120001, "durationMs": 1200001, "updatedAt": 1700000000], "finished": NSNull()]
         }
+        if query["kind"] as? String == "edition_resume" {
+            guard query["profileId"] as? String == "owner", query["selectedEdition"] as? String == query["recordedEdition"] as? String,
+                  query["updatedAt"] as? UInt64 == 1700000000, query["durationMs"] as? UInt64 == 100000 else { return nil }
+            switch query["id"] as? String {
+            case "movie": return #"{"kind":"edition_resume","version":1,"offsetMs":20001}"#
+            case "stale": return #"{"kind":"edition_resume","version":1,"offsetMs":20002}"#
+            case "floating": return #"{"kind":"edition_resume","version":1.0,"offsetMs":20001.0}"#
+            case "malformed": return #"{"kind":"edition_resume","version":1,"offsetMs":20001,"extra":1}"#
+            default: return nil
+            }
+        }
         if query["kind"] as? String == "resume_point" { query["resume"] = ["offsetMs": 3001, "durationMs": 100000, "updatedAt": 1700000000] }
         return String(decoding: try! JSONSerialization.data(withJSONObject: query), as: UTF8.self)
     }
@@ -1203,6 +1214,42 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         print("Hydration preservation: derived additions accepted; deletion, name/duration changes, null/missing contexts and changed native authority rejected")
     }
 #if canImport(VortxEngine) && VORTX_ENGINE_STATE_BRIDGE
+    static func liveEditionResumeTests() async throws {
+        let profile = "10000000-0000-0000-0000-000000000124"
+        let scope = VortxAccountScope(account: "synthetic-edition", ownerProfileID: profile)
+        let store = SessionStore()
+        let initial = try VortxNativeSession(scope: scope, ownerName: "Owner", abi: VortxCABI(), store: store,
+                                             transport: SessionTransport(), allowNewAccount: true)
+        let facade = try await VortxNativeCoreFacade.create(session: initial, registry: [], changed: { _ in })
+        let writes = MutationCounter()
+        let progress = VortxNativeCoreFacade.EditionProgress(id: "tt123456") { before, after in
+            check(before == nil || before == .null)
+            check(after?["offsetMs"] == .integer(20001) && after?["durationMs"] == .integer(100000))
+            check((after?["updatedAt"]?.projectedUInt64 ?? 0) > 0)
+            writes.increment()
+        }
+        let action: VortxJSON = .object(["type": .string("report_progress"), "metaId": .string("tt123456"),
+            "name": .string("Fixture"), "positionMs": .integer(20001), "durationMs": .integer(100000),
+            "metadata": .object(["type": .string("movie")])])
+        check(facade.dispatchForProfile(action, profileID: profile, expectedAccountGeneration: facade.accountGeneration,
+                                        edition: progress))
+        await facade.settleNativeMutations()
+        check(writes.value == 1)
+        let point = try await initial.playbackProjection()["resumeById"]?["tt123456"]
+        let stamp = try point!["updatedAt"]!.decode(UInt64.self)
+        await facade.shutdown()
+        let reopened = try VortxNativeSession(scope: scope, ownerName: "Owner", abi: VortxCABI(), store: store,
+                                              transport: SessionTransport())
+        let proof = VortxNativeSession.ServerEdition(digest: String(repeating: "e", count: 64),
+                                                     offset: 20001, duration: 100000, updated: stamp)
+        check(try await reopened.resumeSeconds(id: "tt123456", profileID: profile, edition: proof) == 20.001)
+        let stale = VortxNativeSession.ServerEdition(digest: proof.digest, offset: proof.offset, duration: proof.duration,
+                                                     updated: stamp + 1)
+        check((try? await reopened.resumeSeconds(id: "tt123456", profileID: profile, edition: stale)) == nil)
+        await reopened.close()
+        print("PASS native progress acknowledgement, checkpoint reopen, exact server edition and stale timestamp rejection")
+    }
+
     static func liveHydrationPreservationTests() throws {
         let scope = VortxAccountScope(account: "synthetic-live-hydration", ownerProfileID: "10000000-0000-0000-0000-000000000123")
         let runtime = try VortxNativeRuntime(abi: VortxCABI(), ownerID: scope.ownerProfileID, ownerName: "Synthetic")
@@ -1280,11 +1327,14 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         let laneSession = try VortxNativeSession(scope: .init(account: "progress-lanes", ownerProfileID: "owner"), ownerName: "Owner",
                                                  abi: laneABI, store: SessionStore(), transport: SessionTransport(), allowNewAccount: true)
         let facade = try await VortxNativeCoreFacade.create(session: laneSession, registry: [], changed: { _ in })
+        let editionACKs = MutationCounter()
         func report(_ meta: String, _ video: String?, _ ms: UInt64) -> Bool {
             var action: [String: VortxJSON] = ["type": .string("report_progress"), "metaId": .string(meta), "name": .string(meta),
                                                "positionMs": .unsigned(ms), "durationMs": .unsigned(3_600_000)]
             if let video { action["videoId"] = .string(video) }
-            return facade.dispatchForProfile(.object(action), profileID: "owner", expectedAccountGeneration: facade.accountGeneration)
+            let edition = VortxNativeCoreFacade.EditionProgress(id: video ?? meta) { _, _ in editionACKs.increment() }
+            return facade.dispatchForProfile(.object(action), profileID: "owner", expectedAccountGeneration: facade.accountGeneration,
+                                             edition: edition)
         }
         let base = laneABI.progressDispatches
         check(report("tt1", nil, 60_000) && report("tt1", "tt1", 60_400))                  // both lanes of one movie tick
@@ -1309,6 +1359,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
                                         profileID: "owner", expectedAccountGeneration: facade.accountGeneration))
         check(report("tt2", "tt2:1:1", 65_000)); await facade.settleNativeMutations()
         check(laneABI.progressDispatches == base + 4)                                      // a watched change lets it through
+        check(editionACKs.value == 4) // only actual engine publications may mint an edition receipt
         await facade.shutdown()
         print("Native progress writes: duplicate lane dropped, 30 s coalescing, immediate non-progress writes, flush and failure passed")
     }
@@ -1550,6 +1601,11 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
     }
 
     static func main() async throws {
+#if canImport(VortxEngine) && VORTX_ENGINE_STATE_BRIDGE
+        if CommandLine.arguments.contains("--server-edition") {
+            try await liveEditionResumeTests(); return
+        }
+#endif
         if CommandLine.arguments.contains("--website-roster-checkpoint") {
             try await websiteRosterCheckpointTests(); return
         }
@@ -1987,6 +2043,15 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(facade.cachedResumeSeconds(id: "finished") == 0)
         check(facade.cachedResumeSeconds(id: "unknown") == nil)
         check(try await facade.resumeSeconds(id: "unknown", profileID: "owner", expectedAccountGeneration: facade.accountGeneration) == 3.001)
+        let edition = VortxNativeSession.ServerEdition(digest: String(repeating: "a", count: 64),
+            offset: 20001, duration: 100000, updated: 1700000000)
+        check(try await facade.resumeSeconds(id: "movie", profileID: "owner",
+            expectedAccountGeneration: facade.accountGeneration, edition: edition) == 20.001)
+        for id in ["stale", "malformed", "floating", "unsupported"] {
+            let offset = try? await facade.resumeSeconds(id: id, profileID: "owner",
+                expectedAccountGeneration: facade.accountGeneration, edition: edition)
+            check(offset == nil)
+        }
         transitionStore.blockNextWrite()
         check(facade.dispatch(data: Data(#"{"action":"Vortx","args":{"type":"switch_profile","id":"kid"}}"#.utf8), field: nil))
         await withCheckedContinuation { done in DispatchQueue.global().async { precondition(transitionStore.entered.wait(timeout: .now() + 5) == .success); done.resume() } }

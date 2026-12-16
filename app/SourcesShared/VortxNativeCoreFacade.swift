@@ -300,9 +300,15 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     private var ownerHistoryActive = false
     private var ownerHistoryACKGeneration = UUID()
     var hasOwnerHistorySession: Bool { lock.withLock { ownerHistoryActive && !closed } }
+    struct EditionProgress: Sendable {
+        let id: String
+        let acknowledged: @Sendable (VortxJSON?, VortxJSON?) -> Void
+    }
+
     private struct HeldOwnerProgress {
         let raw: String
         let binding: WatchlistBinding
+        let edition: EditionProgress?
     }
     private var heldOwnerProgress: HeldOwnerProgress?
     private var lastOwnerProgressCommit: TimeInterval?
@@ -358,19 +364,22 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             return Double(offset) / 1000
         }
     }
-    func resumeSeconds(id: String, profileID: String, expectedAccountGeneration: UUID) async throws -> Double {
+    func resumeSeconds(id: String, profileID: String, expectedAccountGeneration: UUID,
+                       edition: VortxNativeSession.ServerEdition? = nil) async throws -> Double {
         let accepted = lock.withLock { !closed && accountEpoch == expectedAccountGeneration && pendingProfileTransitions == 0 && values["native_state"]?["activeProfileId"] == .string(profileID) }
         guard accepted else { throw VortxNativeError.superseded }
-        let seconds = try await session.resumeSeconds(id: id, profileID: profileID)
+        let seconds = try await session.resumeSeconds(id: id, profileID: profileID, edition: edition)
         guard lock.withLock({ !closed && accountEpoch == expectedAccountGeneration && pendingProfileTransitions == 0 && values["native_state"]?["activeProfileId"] == .string(profileID) }) else { throw VortxNativeError.superseded }
         return seconds
     }
-    func dispatchForProfile(_ action: VortxJSON, profileID: String, expectedAccountGeneration: UUID) -> Bool {
+    func dispatchForProfile(_ action: VortxJSON, profileID: String, expectedAccountGeneration: UUID,
+                            edition: EditionProgress? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard !closed, accountEpoch == expectedAccountGeneration, pendingProfileTransitions == 0, values["native_state"]?["activeProfileId"] == .string(profileID),
               let type = string(action["type"]), ["report_progress", "mark_watched", "reset_watched", "remove_from_continue_watching"].contains(type),
               let bytes = try? JSONEncoder().encode(action) else { return fail("stale_profile_intent") }
-        return enqueueMutation(type: type, raw: String(decoding: bytes, as: UTF8.self))
+        return enqueueMutation(type: type, raw: String(decoding: bytes, as: UTF8.self),
+                               edition: type == "report_progress" ? edition : nil)
     }
     func dispatchCaptured(data: Data, field: String?, expectedAccountGeneration: UUID) -> Bool {
         lock.withLock {
@@ -968,7 +977,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                                  sourceAuthority: (any VortxMutationAuthority)? = nil, authenticatedSourceArchive: Data? = nil,
                                  fifoMember: VortxNativeFIFOAdmission.Member? = nil, forceProfileTransition: Bool = false,
                                  forceSubtitleOwnerTransition: Bool = false,
-                                 forceProgress: Bool = false,
+                                 forceProgress: Bool = false, edition: EditionProgress? = nil,
                                  ownerOperation: (@Sendable () async throws -> Void)? = nil,
                                  completion: (@Sendable (Result<VortxJSON, Error>) -> Void)? = nil,
                                  hostRemoteRaw: Data? = nil) -> Bool {
@@ -986,7 +995,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
            completion == nil, fifoMember == nil, sourceAuthority == nil,
            let binding = watchlistBinding, let last = lastOwnerProgressCommit,
            ProcessInfo.processInfo.systemUptime - last < VortxNativeSession.progressCommitInterval {
-            heldOwnerProgress = HeldOwnerProgress(raw: raw, binding: binding)
+            heldOwnerProgress = HeldOwnerProgress(raw: raw, binding: binding, edition: edition)
             return true // retained intent only; no native mutation/publication/ACK
         }
         if type != "report_progress", !flushHeldOwnerProgress() { return false }
@@ -1043,6 +1052,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                     _ = self.fail("stale_native_mutation")
                     completion?(.failure(VortxNativeError.superseded))
                     return
+                }
+                let priorPoint = edition.flatMap { callback in
+                    self.lock.withLock { self.playback?["resumeById"]?[callback.id] }
                 }
                 if let ownerOperation { try await ownerOperation() }
                 else {
@@ -1134,6 +1146,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 if profileTransition { self.lock.withLock { self.pendingProfileTransitions -= 1; self.releaseSyncMerge(syncMerge) }; transitionReleased = true }
                 if let publication { self.stageChanged(publication.changed, receipt: publication.receipt) }
                 guard publication != nil, let document = state["nativeSync"] else { throw VortxNativeError.closed }
+                if let edition { edition.acknowledged(priorPoint, playback["resumeById"]?[edition.id]) }
                 if ["report_progress", "mark_watched", "reset_watched"].contains(type) {
                     let count = playback["continueWatching"]?.array?.count ?? 0
                     let saved = publication?.fields["library"]?["catalog"]?.array?.count ?? 0
@@ -1229,7 +1242,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             admission: { [weak self] in
                 guard let self else { return false }
                 return self.lock.withLock { self.watchlistBinding == held.binding }
-            }, forceProgress: true)
+            }, forceProgress: true, edition: held.edition)
         if !accepted { heldOwnerProgress = held }
         return accepted
     }

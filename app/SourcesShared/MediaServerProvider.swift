@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Combine
 
 /// Native in-client MEDIA-SERVER resolution: turn an IMDb id (or title+year) into a DIRECT, streamable
@@ -83,6 +84,27 @@ struct MediaServerHit: Sendable, Equatable {
     let durationMS: Int64?
     let externalSubtitleCount: Int
     let formatDetails: [String]
+    var editionDigest: String?
+
+    /// Both providers have already rejected split and ambiguous parts. The credential binds the
+    /// remaining file to this particular grant, including servers without a separate user id.
+    func boundEdition(token: String, user: String, part: String, version: String?) -> Self {
+        guard !token.isEmpty, !part.isEmpty, !itemId.isEmpty, !editionID.isEmpty,
+              kind == .plex || !user.isEmpty, let sizeBytes, sizeBytes > 0,
+              let durationMS, durationMS > 0,
+              var location = URLComponents(url: streamURL, resolvingAgainstBaseURL: false) else { return self }
+        location.query = nil
+        location.fragment = nil
+        guard let path = location.string else { return self }
+        let fields: [String?] = ["server-file-v1", serverId.uuidString, kind.rawValue, user, path,
+            type, itemId, editionID, part, String(sizeBytes), String(durationMS), fileName, container, version]
+        guard let bytes = try? JSONEncoder().encode(fields) else { return self }
+        var copy = self
+        copy.editionDigest = HMAC<SHA256>.authenticationCode(for: bytes, using: SymmetricKey(data: Data(token.utf8)))
+            .map { String(format: "%02x", $0) }.joined()
+        return copy
+    }
+
     var editionKey: String { "\(kind.rawValue)|\(itemId)|\(editionID)" }
 }
 
@@ -293,11 +315,12 @@ actor JellyfinProvider: MediaServerProviding {
         let videoType: String?
         let isPlaceHolder: Bool?
         let playAccess: String?
+        let etag: String?
         enum CodingKeys: String, CodingKey {
             case id = "Id", name = "Name", type = "Type"
             case parentIndexNumber = "ParentIndexNumber", indexNumber = "IndexNumber", seriesID = "SeriesId"
             case providerIds = "ProviderIds", mediaSources = "MediaSources", year = "ProductionYear"
-            case partCount = "PartCount", videoType = "VideoType", isPlaceHolder = "IsPlaceHolder", playAccess = "PlayAccess"
+            case partCount = "PartCount", videoType = "VideoType", isPlaceHolder = "IsPlaceHolder", playAccess = "PlayAccess", etag = "Etag"
         }
 
         /// A provider id by key, case-insensitively ("Imdb"/"Tmdb" are canonical; be lenient).
@@ -481,6 +504,7 @@ actor JellyfinProvider: MediaServerProviding {
             formatDetails: MediaServerResolve.format(width: video?.width, height: video?.height,
                 range: video?.rangeType ?? video?.range, profile: video?.profile, bitrate: source.bitrate,
                 subtitles: subtitles, token: apiKey))
+            .boundEdition(token: apiKey, user: userId, part: id, version: item.etag)
     }
 
     /// The Jellyfin locator carries no credential, including before route registration.

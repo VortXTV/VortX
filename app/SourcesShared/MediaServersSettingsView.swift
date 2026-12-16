@@ -22,6 +22,8 @@ private struct MSAccountSettings: View {
     @ObservedObject var store: MediaServerStore
     @State private var adding: MediaServerKind?
     @State private var syncLogins = MediaServerStore.shared.syncLogins
+    @State private var rememberEditions = false
+    @State private var editionSaveFailed = false
 
     var body: some View {
         ScrollView {
@@ -41,6 +43,25 @@ private struct MSAccountSettings: View {
                     Toggle("Sync server logins to my VortX account", isOn: $syncLogins)
                         .tint(Theme.Palette.accent)
                         .onValueChange(of: syncLogins) { if owner == MediaServerOwner.current { store.syncLogins = $0 } }
+
+                    if ServerEditionPlayback.shared.enabled(owner) ||
+                        (ServerEditionPlayback.shared.available && store.servers.contains(where: { !$0.needsReauth })) {
+                        Toggle("Remember server versions on this device", isOn: Binding(
+                            get: { rememberEditions },
+                            set: { next in
+                                guard owner == MediaServerOwner.current else { return }
+                                editionSaveFailed = !ServerEditionPlayback.shared.setEnabled(next, for: owner)
+                                rememberEditions = ServerEditionPlayback.shared.enabled(owner)
+                            }))
+                            .tint(Theme.Palette.accent)
+                            .onAppear { rememberEditions = ServerEditionPlayback.shared.enabled(owner) }
+                        Text("Resume the exact file after restarting VortX. If it changes, choose a version again. Turning this off clears saved versions for this profile.")
+                            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        if editionSaveFailed {
+                            Text("Couldn’t save the version preference. Try again.")
+                                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger)
+                        }
+                    }
 
                     ForEach(store.servers) { record in
                         MSServerCard(record: record) { if owner == MediaServerOwner.current { store.remove(id: record.id) } }

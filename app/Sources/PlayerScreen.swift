@@ -9375,6 +9375,9 @@ struct PlayerScreen: View {
                               preparedRemux: VortXPreparedRemuxAttachment? = nil,
                               expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
                               finalTransport: URL? = nil) -> Bool {
+        let edition = ServerEditionPlayback.shared.switching(from: curSourceStream, to: stream, route: newURL,
+            target: playbackMutationTarget, explicit: explicitPick || pendingAdvance != nil)
+        guard edition != .refuse else { return false }
         if userInitiated { WatchPartyLobby.shared.sources.manualPick(videoID: curMeta?.videoId) }
         if skipDBPreviewing, pendingAdvance == nil { stopSkipDBPreview() }
         if userInitiated, loadFailed {
@@ -9427,7 +9430,7 @@ struct PlayerScreen: View {
         // `midPlayFailureResume` carries the play head of a source that died MID-PLAY, whose handler had to
         // clear `hasStartedPlaying` before the recovery ladder would admit. Without it a switch taken from
         // that state (the viewer picking another source off the error overlay) would restart the episode.
-        let resume = resumeOverride ?? retryResumeTarget()
+        let resume = edition == .restart ? 0 : (resumeOverride ?? retryResumeTarget())
         let carryFloor = DeferredResumeSeekReconciliationPolicy.persistenceFloorForSourceReplacement(
             currentFloor: suppressedResumeFloor, previousMedia: resumeMediaIdentity(curMeta),
             nextMedia: resumeMediaIdentity(pendingAdvance?.meta ?? curMeta)
@@ -9485,13 +9488,13 @@ struct PlayerScreen: View {
         resetRuntimeForIssuedSourceSwitch(
             userInitiated: userInitiated, explicitPick: explicitPick
         )
-        if let carryFloor {
+        if edition != .restart, let carryFloor {
             suppressedResumeFloor = carryFloor
             lastReported = max(lastReported, carryFloor)
         }
         curURL = newURL
         curHeaders = nextHeaders
-        curSourceStream = stream
+        curSourceStream = ServerEditionPlayback.shared.launch(stream, meta: pendingAdvance?.meta ?? curMeta)
         mountedInstallation = engineAddonBaseOverride.flatMap {
             PlaybackInstallation.token(for: $0, profile: ProfileStore.shared.activeID?.uuidString ?? "")
         }
@@ -9525,7 +9528,7 @@ struct PlayerScreen: View {
         if pendingAdvance == nil { curDebridRef = debridRef }
         curHint = nextHint
         if let oldHash, oldHash != stream.infoHash?.lowercased() { closeTorrent(hash: oldHash) }
-        if resumeOverride != nil { currentTime = 0; duration = 0 }
+        if resumeOverride != nil || edition == .restart { currentTime = 0; duration = 0 }
         invalidateLocalTrickplayCapture()
         if pendingAdvance == nil {
             scrubThumbnails.configure(localCacheKey: trickplayLocalCacheKey)
@@ -11619,7 +11622,7 @@ struct PlayerScreen: View {
             if isAetherEngineActive {
                 pendingAetherSeekProgressOwner = coordinator.player?.activeLoadToken
             } else {
-                if engineWritesOpen { onSeek(0, historyDuration, playbackMutationTarget) }
+                if engineWritesOpen, curSourceStream?.mediaServerResumeID == nil { onSeek(0, historyDuration, playbackMutationTarget) }
                 lastReported = 0
                 saveAccountProgress(0)
             }
@@ -11696,7 +11699,7 @@ struct PlayerScreen: View {
                         if isAetherEngineActive {
                             pendingAetherSeekProgressOwner = coordinator.player?.activeLoadToken
                         } else {
-                            if engineWritesOpen { onSeek(0, historyDuration, playbackMutationTarget) }
+                            if engineWritesOpen, curSourceStream?.mediaServerResumeID == nil { onSeek(0, historyDuration, playbackMutationTarget) }
                             lastReported = 0
                             saveAccountProgress(0)
                         }
@@ -15614,7 +15617,9 @@ struct PlayerScreen: View {
             if position < floor { return }
             suppressedResumeFloor = nil
         }
-        if engineWritesOpen { onProgress(position, historyDuration, playbackMutationTarget) }
+        // The explicit file report below carries the edition witness. Sending TimeChanged first
+        // would coalesce that report into a title-only progress tick.
+        if engineWritesOpen, curSourceStream?.mediaServerResumeID == nil { onProgress(position, historyDuration, playbackMutationTarget) }
         saveAccountProgress(position, acceptedOwner: integrityOwner, castDurationSeconds: castDurationSeconds)
     }
 
@@ -15640,7 +15645,7 @@ struct PlayerScreen: View {
             if target < floor { return }
             suppressedResumeFloor = nil
         }
-        if engineWritesOpen { onSeek(target, historyDuration, playbackMutationTarget) }
+        if engineWritesOpen, curSourceStream?.mediaServerResumeID == nil { onSeek(target, historyDuration, playbackMutationTarget) }
         lastReported = target
         saveAccountProgress(target)
     }
@@ -15677,8 +15682,10 @@ struct PlayerScreen: View {
         guard let position = (castDurationSeconds != nil ? Optional(position) : admittedProgressPosition(position, owner: integrityOwner)) else { return }
         guard !hasUncommittedIssuedMedia, !persistenceBlockedForExit else { return }
         guard let m = curMeta else { return }
+        let edition = ServerEditionPlayback.shared.progress(curSourceStream, route: curURL ?? url, meta: m,
+            target: playbackMutationTarget, position: position, duration: historyDuration)
         Task { await account.saveProgress(for: m, positionSeconds: position, durationSeconds: historyDuration,
-                                          target: playbackMutationTarget) }
+                                          target: playbackMutationTarget, edition: edition) }
     }
 
     /// Snapshot the viewer's CURRENT explicit subtitle selection so a following engine switch can re-apply it
