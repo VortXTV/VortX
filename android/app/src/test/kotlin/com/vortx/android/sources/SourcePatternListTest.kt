@@ -2,10 +2,13 @@ package com.vortx.android.sources
 
 import android.content.SharedPreferences
 import com.vortx.android.backup.SettingsBackup
+import com.vortx.android.engine.NativeAccountCoordinator
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.sync.NativePlaylistProfileGateway
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.lang.reflect.Proxy
 import org.junit.Assert.*
@@ -68,7 +71,7 @@ class SourcePatternListTest {
         assertTrue(StreamRanking.passesUserFilters(sample, rank))
         assertFalse(StreamRanking.passesUserFilters(sample, rank.copy(isKids = true)))
         assertEquals(StreamRanking.score(sample, rank.copy(patterns = empty)) - 20_000, StreamRanking.score(sample, rank))
-        assertTrue(StreamRanking.pickReason(sample, rank).orEmpty().contains("ranked down"))
+        assertTrue(StreamRanking.pickReason(sample, rank).orEmpty().contains("ranked down by your Avoid list"))
         assertFalse(StreamRanking.pickReason(sample, rank).orEmpty().contains("h.265"))
         // A refreshed response can reuse the handle while changing the title.
         val refreshed = sample.copy(title = "Movie")
@@ -138,6 +141,29 @@ class SourcePatternListTest {
         assertFalse(store.toggleException(original, empty, "av1"))
         assertEquals(local, store.read(original))
         assertEquals(listOf("remux"), ignored.terms)
+        val target = object : NativePlaylistProfileGateway.Target {
+            override val accountId = "account"
+            override val profileId = "owner"
+            override val receiptOwner = object : NativePlaylistProfileGateway.ReceiptOwner {}
+        }
+        val shared = requireNotNull(SourcePatternList.shared("v1\nremux"))
+        val capture = NativeAccountCoordinator.PatternCapture(target,
+            NativeAccountCoordinator.PatternRevision("writer", 1, shared))
+        val projection = MutableStateFlow(SourcePatternSync.Snapshot(original, capture, false, 1))
+        assertFalse(store.rankingPatterns(false, projection).matches("remux"))
+        assertTrue(store.rankingPatterns(true, projection).matches("remux"))
+        val childProjection = MutableStateFlow(SourcePatternSync.Snapshot(original, capture, true, 1))
+        assertTrue(store.rankingPatterns(false, childProjection).matches("remux"))
+        val exceptKey = values.keys.single { it.endsWith(".patternSync.except") }
+        for (unknown in listOf("v2\nremux", "corrupt")) {
+            values[exceptKey] = unknown
+            assertTrue(store.rankingPatterns(true, projection).matches("remux"))
+            assertTrue(store.rankingPatterns(false, projection).matches("remux"))
+            assertNull(store.exceptions(original))
+            assertFalse(store.toggleException(original, empty, "remux"))
+            assertEquals(unknown, values[exceptKey])
+        }
+        values[exceptKey] = requireNotNull(ignored.wire)
         for (setting in values.keys.filter { it.contains(".patternSync") }) {
             assertFalse(SettingsBackup.isSyncable(setting))
             assertTrue(SourceSettingsRevision.affectsSourceResults(setting))

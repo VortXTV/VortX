@@ -101,7 +101,7 @@ private fun SharedPatternSettings(
         if (!enabled) return@SettingsSection
         val current = projected?.takeIf { it.viewer == viewer && !it.kids }
         val exceptions = remember(viewer, revision) { store.exceptions(viewer) }
-        if (current == null || exceptions == null) {
+        if (current == null) {
             Text("The shared list is unavailable. Try again after this profile finishes syncing.")
             TextButton(onClick = SourcePatternSync::requestRefresh) { Text("Try again") }
         } else key(current.generation) {
@@ -115,7 +115,7 @@ private fun SharedPatternEditor(
     app: VortXApplication,
     store: SourcePatternStore,
     current: SourcePatternSync.Snapshot,
-    exceptions: SourcePatternList,
+    exceptions: SourcePatternList?,
 ) {
     val scope = rememberCoroutineScope()
     val saved = current.capture.revision.list
@@ -135,7 +135,9 @@ private fun SharedPatternEditor(
         val next = preview
         if (original == null) {
             GlassButton(onClick = ::edit) { Text(if (saved.active) "Edit shared terms" else "Add shared terms") }
-            for (term in saved.terms + (exceptions.terms - saved.terms.toSet())) {
+            if (exceptions == null) {
+                Text("This device can’t read its local exceptions. All shared terms apply until the exceptions can be read.")
+            } else for (term in saved.terms + (exceptions.terms - saved.terms.toSet())) {
                 ToggleRow(
                     label = term,
                     detail = if (term in saved.terms) "Use on this device" else "No longer shared",

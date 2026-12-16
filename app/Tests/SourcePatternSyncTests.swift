@@ -15,6 +15,13 @@ struct SourcePatternSyncTests {
         let deletion = try SourcePatternTerms.decode(nil)
         precondition(deletion.terms.isEmpty && deletion.wire == nil)
         let hidden = try SourcePatternTerms.parse("remux\nweb-dl")
+        precondition(SourcePatternTerms.localExceptions(nil) == .empty)
+        precondition(SourcePatternTerms.localExceptions(hidden.wire) == hidden)
+        for unknown in ["v2\nremux" as Any, "invalid" as Any, [1] as Any] {
+            let mask = SourcePatternTerms.localExceptions(unknown)
+            precondition(mask == nil)
+            precondition(first.active(except: mask ?? .empty, enabled: true, kids: true) == first.terms)
+        }
         precondition(first.active(except: hidden, enabled: false).isEmpty)
         precondition(first.active(except: hidden, enabled: true) == ["h.265", "+dual-audio"])
         let changed = try SourcePatternTerms.parse("web-dl\nuhd")

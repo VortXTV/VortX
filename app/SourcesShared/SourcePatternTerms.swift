@@ -47,6 +47,13 @@ struct SourcePatternTerms: Equatable, Sendable {
         return result
     }
 
+    /// Missing is editable. An incompatible local value must survive without masking shared terms.
+    static func localExceptions(_ raw: Any?) -> Self? {
+        guard let raw else { return .empty }
+        guard let string = raw as? String else { return nil }
+        return try? decode(string)
+    }
+
     func toggling(_ term: String) throws -> Self {
         if terms.contains(term) { return Self(terms: terms.filter { $0 != term }) }
         let candidate = try Self.parse(term)

@@ -14,7 +14,7 @@ final class SourcePatternStore: ObservableObject {
         let key: String
         let kids: Bool
         let enabled: Bool
-        let exceptions: SourcePatternTerms
+        let exceptions: SourcePatternTerms?
         let baseline: VortxJSON?
         let saved: SourcePatternTerms?
     }
@@ -62,7 +62,7 @@ final class SourcePatternStore: ObservableObject {
         let key = "vortx.streams.sourceLimits.patternSync." + owner.profile.uuidString + "." + digest.map { String(format: "%02x", $0) }.joined()
         let defaults = UserDefaults.standard
         let enabled = defaults.bool(forKey: key)
-        let exceptions = (try? SourcePatternTerms.decode(defaults.string(forKey: key + ".except"))) ?? .empty
+        let exceptions = SourcePatternTerms.localExceptions(defaults.object(forKey: key + ".except"))
         var baseline: VortxJSON?
         var saved: SourcePatternTerms?
         if enabled {
@@ -80,7 +80,7 @@ final class SourcePatternStore: ObservableObject {
         let id = state.flatMap { $0.enabled == enabled ? $0.id : nil } ?? UUID()
         state = State(id: id, owner: owner, key: key, kids: profile.isKids, enabled: enabled,
                       exceptions: exceptions, baseline: baseline, saved: saved)
-        let active = saved?.active(except: exceptions, enabled: enabled, kids: profile.isKids) ?? []
+        let active = saved?.active(except: exceptions ?? .empty, enabled: enabled, kids: profile.isKids) ?? []
         SourcePreferences.shared.publishPatternTerms(active)
     }
 
@@ -98,12 +98,13 @@ final class SourcePatternStore: ObservableObject {
     }
 
     func toggleException(_ term: String, original: State) throws {
-        guard current(original), original.enabled, state?.exceptions == original.exceptions,
-              state?.baseline == original.baseline,
-              original.saved?.terms.contains(term) == true || original.exceptions.terms.contains(term) else {
+        guard current(original), original.enabled, let local = original.exceptions,
+              state?.exceptions == local, state?.baseline == original.baseline,
+              SourcePatternTerms.localExceptions(UserDefaults.standard.object(forKey: original.key + ".except")) == local,
+              original.saved?.terms.contains(term) == true || local.terms.contains(term) else {
             throw SourcePatternTerms.Failure.changed
         }
-        let exceptions = try original.exceptions.toggling(term)
+        let exceptions = try local.toggling(term)
         UserDefaults.standard.set(exceptions.wire, forKey: original.key + ".except")
         refresh()
     }

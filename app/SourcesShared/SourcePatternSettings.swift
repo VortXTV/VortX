@@ -86,12 +86,14 @@ struct SourcePatternSettings: View {
                     Button("Cancel") { self.original = nil; message = nil }
                 } else {
                     Button(saved.terms.isEmpty ? "Add shared Avoid terms" : "Edit shared Avoid terms") { edit() }
-                    if !saved.terms.isEmpty || !state.exceptions.terms.isEmpty {
+                    if state.exceptions == nil {
+                        Text("This device can’t read its local exceptions. All shared terms apply until the exceptions can be read.")
+                    } else if let exceptions = state.exceptions, !saved.terms.isEmpty || !exceptions.terms.isEmpty {
                         Text("Use on this device")
-                        ForEach(saved.terms + state.exceptions.terms.filter { !saved.terms.contains($0) }, id: \.self) { term in
+                        ForEach(saved.terms + exceptions.terms.filter { !saved.terms.contains($0) }, id: \.self) { term in
                             let present = saved.terms.contains(term)
                             Toggle(present ? term : "\(term) (no longer shared)", isOn: Binding(
-                                get: { !state.exceptions.terms.contains(term) },
+                                get: { !exceptions.terms.contains(term) },
                                 set: { _ in
                                     do { try store.toggleException(term, original: state); message = nil }
                                     catch { message = "Check this list or remove an exception first. The limit is 32." }

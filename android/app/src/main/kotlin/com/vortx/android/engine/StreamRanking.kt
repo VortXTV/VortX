@@ -738,7 +738,7 @@ object StreamRanking {
         prefs.preferTerms.firstOrNull { t.contains(it) }?.let { why += "preferred: $it" }
         if (prefs.avoidBehavior == "rank") {
             if (!prefs.useAddonOrder && prefs.patterns.matches(t)) {
-                why += "ranked down by your imported list"
+                why += "ranked down by your Avoid list"
             } else if (prefs.keywordsAreRegex) {
                 prefs.excludeRegex?.let { if (it.containsMatchIn(t)) why += "ranked down" }
             } else {

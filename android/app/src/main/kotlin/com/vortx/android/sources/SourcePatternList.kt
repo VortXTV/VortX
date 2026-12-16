@@ -1,8 +1,9 @@
 package com.vortx.android.sources
 
 import android.content.SharedPreferences
-import java.text.Normalizer
 import com.vortx.android.sync.NativeSettingsFence
+import java.text.Normalizer
+import kotlinx.coroutines.flow.StateFlow
 
 internal const val SHARED_PATTERN_FIELD = "sources.avoid.v1"
 
@@ -166,18 +167,23 @@ internal class SourcePatternStore(
             put(viewer, viewer.syncKey + ".except", next.wire) && exceptions(viewer) == next
         }
 
-    fun rankingPatterns(kids: Boolean): SourcePatternList {
+    fun rankingPatterns(
+        kids: Boolean,
+        projection: StateFlow<SourcePatternSync.Snapshot?> = SourcePatternSync.state,
+    ): SourcePatternList {
         val viewer = current() ?: return SourcePatternList.EMPTY
         // Compute the viewer digest only at entry and exit, never per term or preference.
         val local = localList(viewer) ?: SourcePatternList.EMPTY
         val snapshot = if (optedIn(viewer)) {
             SourcePatternSync.observe(viewer)
-            SourcePatternSync.state.value?.takeIf { it.viewer == viewer }
+            projection.value?.takeIf { it.viewer == viewer }
         } else null
-        val ignored = if (snapshot == null) null else localExceptions(viewer)
+        // A future or damaged local mask stays read-only. It cannot disable the shared list.
+        val ignored = if (snapshot == null || kids || snapshot.kids) SourcePatternList.EMPTY
+            else localExceptions(viewer) ?: SourcePatternList.EMPTY
         if (viewer != current()) return SourcePatternList.EMPTY
-        val latest = SourcePatternSync.state.value
-        if (snapshot == null || ignored == null || latest?.viewer != viewer ||
+        val latest = projection.value
+        if (snapshot == null || latest?.viewer != viewer ||
             latest.generation != snapshot.generation || !optedIn(viewer)) return local
         return local.withShared(latest.capture.revision.list, ignored, kids || latest.kids)
     }
