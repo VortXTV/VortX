@@ -175,9 +175,13 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
             # The old subtitle Reset row stepped back by the whole delay; the audio delay keeps its own Reset row.
             self.assertFalse_in("adjustSubDelay(-", text, f"{name}: the old subtitle Reset row")
             self.assertTrue_in("SubtitleTimingContract.H_TIMING.text", text, f"{name}: the subtitle header reads Timing")
-        # The audio delay keeps its own Sync header on both surfaces.
-        self.assertTrue_in('Row(label: String(localized: "Sync"), isHeader: true)', self.ios)
-        self.assertTrue_in('OptionRow(label: String(localized: "Sync"), isHeader: true)', self.tv)
+        # Each player uses the audio control's title. A setter-only engine can report only the request.
+        for surface, row in ((self.ios, "Row"), (self.tv, "OptionRow")):
+            control = declaration(surface, "if let edit = PlayerAudioDelayControl(")
+            self.assertTrue_in(f"append({row}(label: edit.title, isHeader: true))", control)
+        title = declaration(read(ROOT / "app/Sources/Player/PlayerAudioDelayControl.swift"), "var title: String {")
+        self.assertTrue_in('if original is AetherEngineController { return String(localized: "Requested audio delay") }', title)
+        self.assertTrue_in('return String(localized: "Sync")', title)
 
     def test_tv_renderer_draws_status_rows_without_capitals_or_focus(self):
         row = declaration(self.tv, "private struct OptionRow: Identifiable {")
