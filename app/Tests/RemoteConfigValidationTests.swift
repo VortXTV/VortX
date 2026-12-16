@@ -254,6 +254,14 @@ struct RemoteConfigValidationTests {
             }
         }
 
+        let torrentKey = "torrentSession"
+        expect(!ResolvedConfig.baked.isFeatureOn(torrentKey, default: false), "selected-file queries start off")
+        for value in ["true", "false", "null", "1", #""true""#, "[]", "{}"] {
+            let config = resolved(#"{"features":{"torrentSession":\#(value),"plainRemux":false}}"#)
+            expect(config.isFeatureOn(torrentKey, default: false) == (value == "true") &&
+                   !config.isFeatureOn("plainRemux", default: true), "torrentSession requires true and preserves other switches")
+        }
+
         // ---- The PlayerEngineRouter two-probe idiom, across all three states ----
         // It distinguishes an explicitly-set false from an absent key by comparing two probes. That idiom is
         // correct and had to keep working once the keys began decoding: before the fix its "present" branch

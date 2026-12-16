@@ -83,8 +83,8 @@ struct TorrentWarmup: Sendable {
             publish(observation.line)
             guard current(), !Task.isCancelled else { return .retired }
             if observation.warm { return .warm }
-            // Older servers and nonzero resumes have no verified range at the play head.
-            // Re-open the same mount on a timer within the player's existing two-round limit.
+            // Stats cannot drive piece demand after the original reader stops. A valid
+            // but incomplete sample can re-open the mount within the two-round limit.
             if observation.needsTimedRetry && Date() >= retryAfter { return .retry }
             await pause()
         }
@@ -101,7 +101,6 @@ struct TorrentWarmup: Sendable {
         let compact = object["transferVersion"] != nil
         let version = integer("transferVersion")
         var warm = false
-        var needsTimedRetry = true
         var transfer: [String] = []
         if version == 2 {
             guard selected, selectedRequest != nil, integer("fileIdx") == UInt64(fileIdx),
@@ -112,7 +111,6 @@ struct TorrentWarmup: Sendable {
             let complete = bytes == size
             guard !complete || prefix == min(size, 8_388_608) else { return .waiting }
             warm = complete || (fromStart && prefix >= min(size, 3_000_001))
-            needsTimedRetry = !fromStart && bytes > 0
             transfer.append("\(Self.quantity(Double(bytes))) in selected file")
             transfer.append("\(Self.quantity(Double(prefix))) from start")
         } else {
@@ -134,7 +132,7 @@ struct TorrentWarmup: Sendable {
         guard !counts.isEmpty || !transfer.isEmpty else { return .waiting }
         let title = (["Torrent"] + counts).joined(separator: " · ")
         let line = title + (transfer.isEmpty ? "" : "\n" + transfer.joined(separator: " · "))
-        return Sample(line: line, warm: warm, needsTimedRetry: needsTimedRetry)
+        return Sample(line: line, warm: warm, needsTimedRetry: !warm)
     }
 
     private static func quantity(_ bytes: Double) -> String {

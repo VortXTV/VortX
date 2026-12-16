@@ -136,6 +136,12 @@ enum TorrentWarmupTests {
             return aggregate
         }, pause: { preconditionFailure() })
         precondition(older == .retry)
+        for incomplete in [sibling, selected("1048576"), selected("0", downloaded: "4000000")] {
+            let stalled = await poll.run(retryAfter: .distantPast, selectedEnabled: { true }, current: { true },
+                publish: { _ in }, read: { _ in incomplete },
+                pause: { preconditionFailure("sampling alone cannot fetch the next missing piece") })
+            precondition(stalled == .retry, "re-open a demand-driven reader without marking the file warm")
+        }
         var seek = false
         let resumed = await poll.run(retryAfter: .distantPast, selectedEnabled: { true }, fromStart: { !seek },
             current: { true }, publish: { _ in }, read: { _ in seek = true; return ready }, pause: { preconditionFailure() })
