@@ -103,12 +103,15 @@ function continueWatchingRail(): string {
 }
 
 /** Keep directional focus only if the old paging action still owns it at settlement. */
-export function updatePageAction(wrap: HTMLElement, html: string, grid: HTMLElement, appended: number): void {
-  const focused = document.activeElement && document.activeElement === wrap.querySelector("button");
+export function updatePageAction(wrap: HTMLElement, html: string, grid: HTMLElement, appended: number, action?: HTMLElement): void {
+  const focused = Array.from(wrap.querySelectorAll("button")).find(button => button === document.activeElement);
   wrap.innerHTML = html;
   if (!focused) return;
   const cards = grid.querySelectorAll<HTMLElement>("a.poster");
-  const target = appended ? cards[cards.length - appended] : wrap.querySelector("button") ?? cards[cards.length - 1];
+  const same = Array.from(wrap.querySelectorAll("button")).find(button => button.dataset.action === focused.dataset.action);
+  const target = appended && (!action || action === focused)
+    ? cards[cards.length - appended]
+    : same ?? wrap.querySelector("button") ?? cards[cards.length - 1];
   target?.focus();
 }
 

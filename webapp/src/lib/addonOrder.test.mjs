@@ -937,7 +937,7 @@ test("Search tracks progress per source and only retries the failed offset", asy
     await loadSearch(base, "sample", false);
     await loadMoreSearch();
     assert.match(find("#search-more-wrap").textContent, /Retry/);
-    await loadMoreSearch();
+    await loadMoreSearch(true);
     await loadMoreSearch();
     await loadMoreSearch();
     assert.equal(find("#search-grid").querySelectorAll("a").length, 3);
@@ -945,5 +945,36 @@ test("Search tracks progress per source and only retries the failed offset", asy
     assert.deepEqual(calls.filter(r => r[0] === "alpha").map(r => r[1]),
       ["search=sample.json", "search=sample&skip=2.json", "search=sample&skip=2.json", "search=sample&skip=4.json"]);
     assert.equal(calls.length, 7);
+  } finally { globalThis.fetch = fetch; }
+});
+
+test("a persistently failing source cannot strand a healthy Search cursor", async () => {
+  arrange();
+  renderSearchShell(host, "sample");
+  const fetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async url => {
+    const key = new URL(url).hostname.split(".")[0];
+    calls.push([key, new URL(url).pathname.split("/").pop()]);
+    if (key === "bravo") return new Response("", { status: 503 });
+    const id = new URL(url).pathname.includes("skip=1") ? "second" : "first";
+    return Response.json({ metas: key === "alpha" ? [{ id, type: "movie", name: id }] : [] });
+  };
+  try {
+    await loadSearch(base, "sample", false);
+    const actions = find("#search-more-wrap");
+    assert.match(actions.textContent, /Retry/);
+    assert.match(actions.textContent, /Load more/);
+    const retry = actions.querySelector('[data-action="search-retry"]');
+    retry.focus();
+    await loadMoreSearch(true, retry);
+    assert.equal(document.activeElement, actions.querySelector('[data-action="search-retry"]'));
+    assert.deepEqual(calls.slice(3), [["bravo", "search=sample.json"]]);
+    await loadMoreSearch(false, actions.querySelector('[data-action="search-more"]'));
+    assert.equal(find("#search-grid").querySelectorAll("a").length, 2);
+    assert.deepEqual(calls.slice(4), [["alpha", "search=sample&skip=1.json"]]);
+    await loadMoreSearch(true, retry);
+    assert.equal(calls.length, 5, "a retired retry control cannot send another request");
+    assert.match(actions.textContent, /Retry/);
   } finally { globalThis.fetch = fetch; }
 });

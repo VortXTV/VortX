@@ -53,20 +53,21 @@ function searchOrder(addons: Addon[]) {
   return { ...order, refs };
 }
 
-/** Fetch the next page from every not-yet-exhausted searchable catalog; return only the fresh metas. */
-async function fetchPage(p: SearchPaging): Promise<MetaItem[]> {
-  const retry = p.refs.some(page => page.failed);
-  const active = p.refs.filter(page => !page.done && (!retry || page.failed));
+/** Keep healthy cursors independent of an unavailable catalog and its pending offset. */
+async function fetchPage(p: SearchPaging, retry: boolean): Promise<MetaItem[]> {
+  const active = p.refs.filter(page => !page.done && page.failed === retry);
   const results = await Promise.all(active.map(page => page.read(p.current)));
   if (!p.current()) return [];
   return distinctTitles(results.flatMap(items => items ?? []), p.seen);
 }
 
-/** A "Load more" button while any searchable catalog still has pages; empty once all are exhausted. */
 function moreButton(p: SearchPaging): string {
-  return p.refs.some((r) => !r.done)
-    ? `<button class="chip search-more" data-action="search-more">${p.refs.some(page => page.failed) ? "Retry" : "Load more"}</button>`
-    : "";
+  const more = p.refs.some(page => !page.done && !page.failed);
+  const retry = p.refs.some(page => page.failed);
+  return [
+    more ? '<button class="chip search-more" data-action="search-more">Load more</button>' : "",
+    retry ? '<button class="chip search-more" data-action="search-retry">Retry</button>' : "",
+  ].filter(Boolean).join(" ");
 }
 
 /** Run the search and STREAM merged results in as each catalog responds (fast add-ons like Cinemeta
@@ -134,11 +135,12 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
 }
 
 /** Append the next page across the active query's catalogs (the Load more click handler). */
-export async function loadMoreSearch(): Promise<void> {
+export async function loadMoreSearch(retry = false, action?: HTMLElement): Promise<void> {
   const p = paging;
+  if (action && !document.getElementById("search-more-wrap")?.contains(action)) return;
   if (!p || p.loading || p.token !== searchReqToken || document.getElementById("search-grid") !== p.grid || !p.current()) return;
   p.loading = true;
-  const fresh = await fetchPage(p);
+  const fresh = await fetchPage(p, retry);
   p.loading = false;
   if (p !== paging || p.token !== searchReqToken || !p.current()) return; // a new query superseded this page
   if (document.getElementById("search-grid") !== p.grid) return;
@@ -149,7 +151,7 @@ export async function loadMoreSearch(): Promise<void> {
     p.grid.textContent = "No results.";
   }
   const wrap = document.getElementById("search-more-wrap");
-  if (wrap) updatePageAction(wrap, moreButton(p), p.grid, fresh.length);
+  if (wrap) updatePageAction(wrap, moreButton(p), p.grid, fresh.length, action);
 }
 
 // --- As-you-type suggestions --------------------------------------------------------------------

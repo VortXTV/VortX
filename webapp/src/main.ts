@@ -307,10 +307,9 @@ function wireGlobalClicks(): void {
       if (key) void selectDiscoverCatalog(key);
       return;
     }
-    if (hit?.action === "search-more") {
-      // The Search "Load more" control: append the next page across the active query's catalogs.
+    if (hit?.action === "search-more" || hit?.action === "search-retry") {
       ev.preventDefault();
-      void loadMoreSearch();
+      void loadMoreSearch(hit.action === "search-retry", hit.node);
       return;
     }
     if (hit?.action === "nav-home") {
