@@ -37,6 +37,15 @@ struct NativeBadgeRecord: Equatable, Sendable {
         values = SourceBadgePatch(settings: raw)
     }
 
+    // The snapshot read after a mutation can already include a different device's edit.
+    // A queued colour pick may continue only after we see our exact expected result.
+    func confirms(_ previous: Self, change: SourceBadgePatch) -> Bool {
+        id == previous.id && revision > previous.revision &&
+            values.style == (change.style ?? previous.values.style) &&
+            values.seen == (change.seen ?? previous.values.seen) &&
+            values.tints == (change.tints ?? previous.values.tints)
+    }
+
     func action(_ change: SourceBadgePatch) -> VortxJSON? {
         guard !change.isEmpty else { return nil }
         var edits = [VortxJSON]()

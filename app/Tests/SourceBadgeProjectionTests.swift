@@ -47,11 +47,11 @@ enum PlaybackMutationTarget: Equatable, Sendable {
     static let shared = CoreBridge()
     var actions = [VortxJSON]()
     var held: (@Sendable () -> Bool)?
-    func saveNativeSourceBadges(_ action: VortxJSON, expected: NativeBadgeRecord, target: PlaybackMutationTarget,
+    func saveNativeSourceBadges(_ change: SourceBadgePatch, expected: NativeBadgeRecord, target: PlaybackMutationTarget,
                                 current: @escaping @Sendable () -> Bool) async throws {
         precondition(current())
         held = current
-        actions.append(action)
+        actions.append(expected.action(change)!)
     }
 }
 
@@ -71,10 +71,13 @@ enum PlaybackMutationTarget: Equatable, Sendable {
         store.accepted = target
         let bridge = NativeBadgeProjection(defaults: defaults)
         let idString = id.uuidString
-        let state = VortxJSON.object(["activeProfileId": .string(idString), "roster": .object(["profiles": .object([
-            idString: .object(["id": .string(idString), "rev": .integer(1), "deleted": .bool(false),
-                               "parental": .object(["kids": .bool(false)]), "settings": .object(["badgeStyle": .string("plain")])])
-        ])])])
+        func snapshot(_ revision: Int64, _ style: String) -> VortxJSON {
+            .object(["activeProfileId": .string(idString), "roster": .object(["profiles": .object([
+                idString: .object(["id": .string(idString), "rev": .integer(revision), "deleted": .bool(false),
+                                   "parental": .object(["kids": .bool(false)]), "settings": .object(["badgeStyle": .string(style)])])
+            ])])])
+        }
+        let state = snapshot(1, "plain")
         func local() -> SourceBadgeChoice { .read(viewer.key, defaults: defaults) }
         bridge.publish(state: state, target: target)
         precondition(local().style == "plain" && CoreBridge.shared.actions.isEmpty)
@@ -110,18 +113,36 @@ enum PlaybackMutationTarget: Equatable, Sendable {
         try await Task.sleep(for: .milliseconds(300))
         precondition(CoreBridge.shared.actions.count == 1 && local() == original)
         bridge.choose(last, from: local(), viewer: viewer, basis: bridge.basis)
-        let newer = VortxJSON.object(["activeProfileId": .string(idString), "roster": .object(["profiles": .object([
-            idString: .object(["id": .string(idString), "rev": .integer(2), "deleted": .bool(false),
-                               "parental": .object(["kids": .bool(false)]), "settings": .object(["badgeStyle": .string("tinted")])])
-        ])])])
+        let newer = snapshot(2, "tinted")
         bridge.publish(state: newer, target: target)
         try await Task.sleep(for: .milliseconds(300))
         precondition(CoreBridge.shared.actions.count == 1 && local().style == "tinted",
                      "A concurrent revision must retire an unsent edit")
+        let predecessor = bridge.basis!.record
+        var follow = local()
+        follow.answer("plain")
+        bridge.choose(follow, from: local(), viewer: viewer, basis: bridge.basis)
+        // A remote edit lands between our write and the next roster read.
+        bridge.publish(state: snapshot(3, "classic"), target: target,
+                       acknowledging: (predecessor, SourceBadgePatch(settings: ["badgeStyle": "plain"])))
+        try await Task.sleep(for: .milliseconds(300))
+        precondition(CoreBridge.shared.actions.count == 1 && local().style == "classic",
+                     "A conflicting post-commit snapshot must retire the pending edit")
+        let confirmed = bridge.basis!.record
+        var colour = local()
+        colour.tints = ["audio": "#FFEE22"]
+        bridge.choose(colour, from: local(), viewer: viewer, basis: bridge.basis)
+        bridge.publish(state: snapshot(4, "tinted"), target: target,
+                       acknowledging: (confirmed, SourceBadgePatch(settings: ["badgeStyle": "tinted"])))
+        try await Task.sleep(for: .milliseconds(300))
+        precondition(local().style == "tinted" && local().tints == colour.tints && CoreBridge.shared.actions.count == 2)
+        let followUp = CoreBridge.shared.actions[1]["edits"]?.array
+        precondition(followUp?.count == 1 && followUp?.first?["field"] == .string("badgeTints"))
+        last.answer("plain")
         bridge.choose(last, from: local(), viewer: viewer, basis: bridge.basis)
         RemoteConfig.allow.withLock { $0 = false }
         try await Task.sleep(for: .milliseconds(300))
-        precondition(CoreBridge.shared.actions.count == 1 && local() == last)
+        precondition(CoreBridge.shared.actions.count == 2 && local() == last)
         print("PASS selected adult, sparse projection, colour coalescing, stale picker, changed account, child, force-off")
     }
 }

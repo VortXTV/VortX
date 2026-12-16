@@ -57,14 +57,17 @@ import os
         observe(profiles.$pickedThisLaunch)
     }
 
-    func publish(state: VortxJSON, target: PlaybackMutationTarget, acknowledging previous: NativeBadgeRecord? = nil) {
+    func publish(state: VortxJSON, target: PlaybackMutationTarget,
+                 acknowledging receipt: (previous: NativeBadgeRecord, change: SourceBadgePatch)? = nil) {
         if Self.enabled, case .native(let binding?) = target, case .account = binding.credential.scope,
            let record = NativeBadgeRecord(state: state, id: binding.profileID.uuidString) {
             candidate = (target, record)
         } else {
             candidate = nil
         }
-        reconcile(acknowledging: previous)
+        if let receipt, candidate?.1.confirms(receipt.previous, change: receipt.change) == true {
+            reconcile(acknowledging: receipt.previous)
+        } else { reconcile() }
     }
 
     func reconcile(acknowledging previous: NativeBadgeRecord? = nil) {
@@ -125,13 +128,14 @@ import os
             guard let edit = pending else { return }
             pending = nil
             let expected = edit.basis
+            let change = SourceBadgePatch(from: edit.previous, to: edit.next)
             let profiles = ProfileStore.shared
             guard expected == basis, Self.enabled, expected.viewer == profiles.sourceBadgeViewer,
                   !profiles.needsPicker, profiles.active?.isKids == false, profiles.nativePreferenceProjectionMatches(expected.target),
                   SourceBadgeChoice.read(expected.viewer.key, defaults: defaults) == edit.next,
-                  let action = expected.record.action(.init(from: edit.previous, to: edit.next)) else { continue }
+                  !change.isEmpty else { continue }
             do {
-                try await CoreBridge.shared.saveNativeSourceBadges(action, expected: expected.record, target: expected.target) { [generation] in
+                try await CoreBridge.shared.saveNativeSourceBadges(change, expected: expected.record, target: expected.target) { [generation] in
                     generation.withLock { $0 == expected.generation } && Self.enabled
                 }
             } catch {
