@@ -245,30 +245,52 @@ import Foundation
         var handoff = GoogleCastPlaybackPolicy()
         let waiting = offer(approved, tracks: [audio, publicTrack], active: [13])
         let confirmed = offer(approved, tracks: [audio, publicTrack], active: [13, 16])
+        func step(_ action: Captions.Action, at uptime: Double, local: Double = 1, remote: Double = 1,
+                  paused: Bool = true, receiverPaused: Bool = true) -> GoogleCastPlaybackPolicy.InitialCaptionStep {
+            handoff.initialCaptionStep(action, localPosition: local, localPaused: paused,
+                receiverPosition: remote, receiverPaused: receiverPaused, at: uptime)
+        }
         handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
-        check("a playable video without the requested track keeps playback local",
-              !handoff.acceptsInitialCaption(waiting, at: 104) && handoff.initialCaptionDeadline == 114)
+        check("a staged video without the requested track keeps playback local",
+              step(waiting, at: 104) == .wait && handoff.initialCaptionDeadline == 114)
+        check("a receiver that starts unapproved audio is stopped",
+              step(waiting, at: 104, paused: false, receiverPaused: false) == .reject)
         handoff.suspend(at: 105)
+        check("a suspended receiver cannot release Play", step(confirmed, at: 106, paused: false) == .reject)
         handoff.resume()
         check("reconnect and repeated incomplete statuses cannot extend the first confirmation window",
-              !handoff.acceptsInitialCaption(.off, at: 111) &&
-              !handoff.acceptsInitialCaption(offer(), at: 113) && handoff.initialCaptionDeadline == 114 &&
-              !handoff.acceptsInitialCaption(confirmed, at: 114))
+              step(.off, at: 111) == .wait && step(offer(), at: 113) == .wait &&
+              handoff.initialCaptionDeadline == 114 && step(confirmed, at: 114) == .reject)
         handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
         check("a late first status cannot extend the load timeout",
-              !handoff.acceptsInitialCaption(waiting, at: 159) && handoff.initialCaptionDeadline == 160 &&
-              !handoff.acceptsInitialCaption(confirmed, at: 160))
+              step(waiting, at: 159) == .wait && handoff.initialCaptionDeadline == 160 &&
+              step(confirmed, at: 160) == .reject)
         handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
         check("an exact track echo completes handoff once and allows later receiver changes",
-              !handoff.acceptsInitialCaption(waiting, at: 101) &&
-              handoff.acceptsInitialCaption(confirmed, at: 110.99) && handoff.initialCaptionDeadline == nil &&
-              handoff.acceptsInitialCaption(.off, at: 180))
+              step(waiting, at: 101) == .wait && step(confirmed, at: 110.99) == .transfer &&
+              handoff.initialCaptionDeadline == nil && step(.off, at: 180) == .transfer)
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("play once from the viewer's current point, then require aligned playing evidence",
+              step(confirmed, at: 106, local: 7, paused: false) == .align(position: 7, paused: false) &&
+              step(confirmed, at: 107, local: 8, paused: false) == .wait &&
+              step(confirmed, at: 108, local: 9, remote: 9, paused: false, receiverPaused: false) == .transfer)
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("a moved paused playhead is aligned without starting audio",
+              step(confirmed, at: 103, local: 4) == .align(position: 4, paused: true) &&
+              step(confirmed, at: 104, local: 4) == .wait && step(confirmed, at: 105, local: 4, remote: 4) == .transfer)
+        handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 100)
+        check("a late Play cannot override pause, wrong progress or lost captions",
+              step(confirmed, at: 103, paused: false) == .align(position: 1, paused: false) &&
+              step(confirmed, at: 104) == .reject &&
+              step(confirmed, at: 104, remote: 9, paused: false, receiverPaused: false) == .reject &&
+              step(waiting, at: 104, paused: false, receiverPaused: false) == .reject)
         handoff.begin(owner: owner, position: 1, duration: 50, sharingCaption: true, at: 180)
         handoff.retire()
-        check("retirement discards the pending caption", handoff.initialCaptionDeadline == nil)
+        check("retirement discards the pending caption", handoff.initialCaptionDeadline == nil &&
+              step(confirmed, at: 181, paused: false) == .reject)
         handoff.begin(owner: other, position: 1, duration: 50)
         check("video-only approval and manual receiver offers do not require track confirmation",
-              handoff.acceptsInitialCaption(waiting, at: 200) && handoff.acceptsInitialCaption(offer(), at: 200))
+              step(waiting, at: 200) == .transfer && step(offer(), at: 200) == .transfer)
         for active in [[13], [13, 11]] {
             check("a selection changed during connection cannot publish an old offer or active claim",
                   offer(active: active, current: .off) == .off &&

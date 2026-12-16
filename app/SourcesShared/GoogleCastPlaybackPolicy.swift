@@ -13,6 +13,7 @@ struct GoogleCastPlaybackPolicy {
     private(set) var suspended = false
     private(set) var reconnectDeadline: TimeInterval?
     private(set) var initialCaptionDeadline: TimeInterval?
+    private(set) var initialCaptionPaused: Bool?
     private var resumedSession: AnyObject?
     private var resumedClient: AnyObject?
 
@@ -35,19 +36,36 @@ struct GoogleCastPlaybackPolicy {
         pauseGeneration = 0
         acknowledgedPauseGeneration = nil
         initialCaptionDeadline = sharingCaption ? uptime + GoogleCastStartPolicy.loadTimeout : nil
+        initialCaptionPaused = nil
         resume()
     }
-    /// Only for a matching playable receipt. Track information may lag the first video status.
-    /// Once confirmed, captions are the receiver's choice for the rest of this load.
-    mutating func acceptsInitialCaption(_ action: GoogleCastCaptionPolicy.Action, at uptime: TimeInterval) -> Bool {
-        guard let deadline = initialCaptionDeadline else { return true }
-        guard uptime < deadline else { return false }
-        guard action == .active else {
-            initialCaptionDeadline = min(deadline, uptime + 10)
-            return false
+    enum InitialCaptionStep: Equatable {
+        case wait, align(position: Double, paused: Bool), transfer, reject
+    }
+    /// The receiver loads shared text paused. Once it confirms the track, align once with the
+    /// moving local playhead. A request ACK alone cannot retire local playback.
+    mutating func initialCaptionStep(_ action: GoogleCastCaptionPolicy.Action, localPosition: Double,
+                                     localPaused: Bool, receiverPosition: Double, receiverPaused: Bool,
+                                     at uptime: TimeInterval) -> InitialCaptionStep {
+        guard owner != nil, !suspended else { return .reject }
+        guard let deadline = initialCaptionDeadline else { return .transfer }
+        guard uptime < deadline, (0...604800).contains(localPosition) else { return .reject }
+        initialCaptionDeadline = min(deadline, uptime + 10)
+        let aligned = (0...604800).contains(receiverPosition) && abs(localPosition - receiverPosition) <= 1
+        if let initialCaptionPaused {
+            guard initialCaptionPaused == localPaused, action == .active else { return .reject }
+            guard receiverPaused == localPaused, aligned else { return receiverPaused ? .wait : .reject }
+        } else {
+            guard receiverPaused else { return .reject }
+            guard action == .active else { return .wait }
+            if !localPaused || !aligned {
+                initialCaptionPaused = localPaused
+                return .align(position: localPosition, paused: localPaused)
+            }
         }
         initialCaptionDeadline = nil
-        return true
+        initialCaptionPaused = nil
+        return .transfer
     }
     @discardableResult mutating func requestPaused(_ paused: Bool) -> UInt64 {
         pauseGeneration &+= 1
@@ -113,6 +131,7 @@ struct GoogleCastPlaybackPolicy {
     mutating func retire() {
         owner = nil; pendingSeek = nil; pendingPaused = nil; acknowledgedPauseGeneration = nil
         initialCaptionDeadline = nil
+        initialCaptionPaused = nil
         resume()
     }
 }
