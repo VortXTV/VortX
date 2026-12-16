@@ -3396,23 +3396,30 @@ fun PlayerScreen(
                                 read = { id -> if (selected != null) engine.readAudioOutput(changedAt, id) else null },
                             )
                             if (sheet == ControlSheet.INFO && current()) {
+                                val panel = diagnosticsView.display
                                 val details = samplePlaybackInfo(
-                                    active = ::playbackInfoActive, state = playerState, current = { engine.state.value },
+                                    active = { playbackInfoActive() && diagnosticsView.display === panel },
+                                    state = playerState, current = { engine.state.value },
                                     claims = claims, sound = observed,
                                     display = {
-                                        diagnosticsView.display?.takeIf { it.isValid }?.mode?.let {
+                                        panel?.takeIf { it.isValid }?.mode?.let {
                                             displayModeLabel(it.physicalWidth, it.physicalHeight, it.refreshRate)
                                         }
                                     },
                                     stats = engine::playbackStats,
+                                    displayRatio = {
+                                        if (android.os.Build.VERSION.SDK_INT >= 34 && panel != null && panel.isValid) {
+                                            runCatching { if (panel.isHdrSdrRatioAvailable) panel.hdrSdrRatio else null }.getOrNull()
+                                        } else null
+                                    },
                                 )
                                 rows = when {
                                     serverFile == null -> details
                                     details.isEmpty() || !current() || engine !is ExoPlayerEngine -> emptyList()
                                     else -> {
-                                        val compatibility = engine.serverFileInfo(serverFile, playerState, observed,
-                                            diagnosticsView.display)
-                                        if (compatibility.isNotEmpty() && current() && playbackInfoActive())
+                                        val compatibility = engine.serverFileInfo(serverFile, playerState, observed, panel)
+                                        if (compatibility.isNotEmpty() && current() && playbackInfoActive() &&
+                                            diagnosticsView.display === panel)
                                             compatibility + details else emptyList()
                                     }
                                 }

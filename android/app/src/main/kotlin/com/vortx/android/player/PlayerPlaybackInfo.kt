@@ -82,6 +82,7 @@ internal fun samplePlaybackInfo(
     sound: SoundPanelFacts,
     display: () -> String?,
     stats: () -> List<Pair<String, String>>,
+    displayRatio: () -> Float? = { null },
 ): List<Pair<String, String>> {
     fun valid(): Boolean {
         if (!active()) return false
@@ -95,9 +96,11 @@ internal fun samplePlaybackInfo(
     val audioSelected = state.matchesDecodedAudio()
     val output = if (audioSelected) sound else SoundPanelFacts()
     val mode: String?
+    val ratio: Float?
     val readings: List<Pair<String, String>>
     try {
         mode = display()
+        ratio = if (mode == null) null else displayRatio()?.takeIf { it.isFinite() && it >= 1f }
         // Both engines may retain track lists and counters while retiring a load's metadata.
         readings = if (audioSelected || (data.width > 0 && data.height > 0)) stats() else emptyList()
     } catch (cancelled: CancellationException) {
@@ -114,6 +117,8 @@ internal fun samplePlaybackInfo(
         add("Video input" to listOfNotNull(size, data.dynamicRange.description()).joinToString(" · ").ifEmpty { UNKNOWN })
         data.filterOutputRange?.let { add("Video after filters" to (it.description() ?: UNKNOWN)) }
         add("Display mode" to (mode ?: UNKNOWN))
+        // Current display brightness headroom can also be driven by another surface.
+        if (ratio != null) add("Display HDR/SDR ratio" to String.format(Locale.US, "%.2f×", ratio))
         // File signalling does not measure output, processing of an enhancement layer or actual mapping.
         add("Display HDR output" to UNKNOWN)
         val vision = data.dolbyVision?.takeIf { size != null }
@@ -128,12 +133,24 @@ internal fun samplePlaybackInfo(
         }
         add("Dolby Vision layer" to layers)
         if (vision != null) {
+            if (vision.base == true && vision.profile == 8) {
+                when (vision.baseCompatibilityId) {
+                    1 -> add("Dolby Vision base layer" to "HDR10 compatible · declared")
+                    4 -> add("Dolby Vision base layer" to "HLG compatible · declared")
+                }
+            }
             if (vision.enhancement == true) add("Enhancement type (MEL/FEL)" to UNKNOWN)
             add("Dolby Vision RPU metadata" to when (vision.rpu) {
                 true -> "Declared in track configuration"
                 false -> "Not declared in track configuration"
                 null -> UNKNOWN
             })
+            if (vision.rpu == true) {
+                when (vision.metadataCompression) {
+                    1 -> add("RPU compression" to "Limited · declared")
+                    3 -> add("RPU compression" to "Extended · declared")
+                }
+            }
         }
         add("Dolby Vision content mapping" to UNKNOWN)
         val codec = when (data.audioCodec?.lowercase(Locale.ROOT)) {

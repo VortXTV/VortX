@@ -210,7 +210,8 @@ class PlayerPlaybackInfoTest {
             "sourceSwitchState.sessionKey == playbackSessionKey", "engineHolder.get() === engine",
             "builtEngine === engine", "!castOwned", "!playerExitRequested", "ControlSheet.INFO",
             "ControlSheet.AUDIO_SETTINGS")) assertTrue(term, term in guards)
-        assertTrue("active = ::playbackInfoActive" in screen && "samplePlaybackInfo(" in screen)
+        assertTrue("active = { playbackInfoActive() && diagnosticsView.display === panel }" in screen && "samplePlaybackInfo(" in screen)
+        assertTrue("panel.isHdrSdrRatioAvailable" in screen && "panel.hdrSdrRatio" in screen)
         assertTrue("if (soundPanelActive() && engine.audioOutputModeAvailable" in screen)
         val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
             .substringAfter("val observed = if (metadataRead == null)").substringBefore("val admitted =")
