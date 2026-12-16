@@ -4,6 +4,7 @@ import Foundation
 struct DownloadRecord: Equatable {
     let id = UUID()
     var remoteURL = ""
+    var isTorrent = false
     var heldForOwner: Bool?
     var macDownloadLocationID: UUID?
     var bytesDone: Int64 = 200
@@ -41,11 +42,16 @@ struct AVURLAsset {
 final class ButtonHost {
     struct Source {
         struct Lease { let isClosed: Bool }
-        struct Owner { let isCurrent: Bool }
-        let lease: Lease
+        struct Owner {
+            let isCurrent: Bool
+            func ownsPeer(_ url: URL) -> Bool { isCurrent }
+        }
+        let url: URL
+        let lease: Lease?
         let owner: Owner
     }
     static let nativeSourceMarker = "native"
+    static let peerSourceMarker = "peer"
     var store: ButtonHost { self }
     var current: DownloadRecord?
     var resumeData: [UUID: Data] = [:]

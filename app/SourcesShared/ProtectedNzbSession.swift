@@ -74,6 +74,7 @@ final class ProtectedNzbSession: @unchecked Sendable {
     }
 
     var port: Int? { state.withLock { $0.port } }
+    var mediaPublication: UUID? { state.withLock { $0.failed || $0.port == nil ? nil : $0.launch } }
     var status: String {
         let (port, binding, failed) = state.withLock { ($0.port, $0.binding, $0.failed) }
         if failed { return "Native streaming unavailable." }

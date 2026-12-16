@@ -165,6 +165,7 @@ enum VortxNativeServer {
     private static let publishLock = NSLock()
     nonisolated(unsafe) private static var _port: Int?
     nonisolated(unsafe) private static var _baseURL: String?
+    nonisolated(unsafe) private static var _downloadPublication: UUID?
     nonisolated(unsafe) private static var _failure: String?
 
     /// The ACTUAL bound port while the engine server runs, else nil. Ephemeral (port 0 bind), so
@@ -185,10 +186,20 @@ enum VortxNativeServer {
         publishLock.lock(); defer { publishLock.unlock() }
         return _baseURL
     }
+    /// A listener lifetime, independent of whether the OS reuses the same port after backgrounding.
+    static var nativeDownloadPublication: UUID? {
+        #if os(iOS) || os(tvOS) || VORTX_PROTECTED_CONTROL_TEST
+        if let protectedSession { return protectedSession.mediaPublication }
+        #endif
+        publishLock.lock(); defer { publishLock.unlock() }
+        return _downloadPublication
+    }
+
     private static func publish(port: Int?, baseURL: String?) {
         publishLock.lock()
         _port = port
         _baseURL = baseURL
+        _downloadPublication = port == nil ? nil : UUID()
         publishLock.unlock()
     }
 
@@ -297,6 +308,7 @@ enum VortxNativeServer {
     // Engine server not linked in this target (the Lite build): every entry point is an inert no-op so call sites compile unchanged.
     static var publishedPort: Int? { nil }
     static var publishedBaseURL: String? { nil }
+    static var nativeDownloadPublication: UUID? { nil }
     static var statusDescription: String { "Native streaming is not available in this build." }
     static func startIfNeeded() {}
     static func stop() {}

@@ -237,7 +237,7 @@ check(ordered(finished, [
   'self.store.update(id: id) { $0.state = .paused }',
   'self.clearTask(id: id)',
   'return',
-  'if let source = self.nativeSources[id]',
+  'if let record = self.store.record(id: id), self.sourceExpired(for: record)',
 ]) && count(finished, 'case .') === 4,
   'bytes the system finishes for a removed record, another account\'s record, one whose account is away, or one nobody named during a launch that could not read the owner are deleted before anything else reads them');
 const discard = slice(manager, '    private func discardUnrecordedFile(_ file: URL) {', '\n    }\n');

@@ -236,6 +236,7 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
     }
 
     private let request: URLRequest
+    private let followsRedirects: Bool
     private let directory: URL
     private let locationID: UUID
     private let filename: String
@@ -258,10 +259,12 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
         directory: URL,
         locationID: UUID,
         filename: String,
+        followsRedirects: Bool = true,
         progress: @escaping @Sendable (Int64, Int64) -> Void,
         completion: @escaping @Sendable (Result<StagedFile, Failure>) -> Void
     ) {
         self.request = request
+        self.followsRedirects = followsRedirects
         self.directory = directory
         self.locationID = locationID
         self.filename = filename
@@ -357,7 +360,8 @@ final class MacExternalDownloadTransfer: NSObject, URLSessionDataDelegate, @unch
         // Let Foundation supply the redirect request (including its credential handling).
         // Only HTTP(S) responses are useful to this byte transport.
         let scheme = request.url?.scheme?.lowercased()
-        completionHandler(self.session === session && !finished && (scheme == "http" || scheme == "https") ? request : nil)
+        completionHandler(followsRedirects && self.session === session && !finished &&
+                          (scheme == "http" || scheme == "https") ? request : nil)
     }
 
     func urlSession(

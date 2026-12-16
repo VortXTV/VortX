@@ -91,7 +91,7 @@ enum NodeServer {
         var exitCode: Int32?
         var process: Process?
         var nativePortReceipt: String?
-        var nativePublication: (process: Process, receipt: String)?
+        var nativePublication: (process: Process, receipt: String, id: UUID)?
         var nativeBoundPort: Int?
         var nativeReceiptReadAt: TimeInterval = -1
         var shutdownRequested = false
@@ -229,10 +229,15 @@ enum NodeServer {
         return "http://127.0.0.1:\(port)"
     }
 
+    /// Even if a child binds its predecessor's port, it cannot own the old download queue.
+    static var nativeDownloadPublication: UUID? {
+        runtime.withLock { $0.shutdownRequested ? nil : $0.nativePublication?.id }
+    }
+
     private static func publishNativeProcess(_ process: Process?, receipt: String? = nil) {
         let previous = runtime.withLock { state in
             let previous = state.nativePublication
-            if let process, let receipt { state.nativePublication = (process, receipt) }
+            if let process, let receipt { state.nativePublication = (process, receipt, UUID()) }
             else { state.nativePublication = nil }
             state.nativeBoundPort = nil
             state.nativeReceiptReadAt = -1
