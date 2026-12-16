@@ -132,7 +132,7 @@ type TorrentFile = { infoHash: string; fileIdx: number; sources?: string[] };
  *  means file zero only for a positively identified film. A malformed field never means absent. */
 export function torrentFile(stream: Stream, item?: TorrentItem): TorrentFile | null {
   const hash = stream.infoHash;
-  if (stream.url || !currentServer() || typeof hash !== "string" || !INFO_HASH.test(hash.toLowerCase())) return null;
+  if (stream.url || stream.ytId || stream.externalUrl || !currentServer() || typeof hash !== "string" || !INFO_HASH.test(hash.toLowerCase())) return null;
   let index: number | undefined;
   if (Object.prototype.hasOwnProperty.call(stream, "fileIdx")) {
     index = stream.fileIdx;
@@ -204,6 +204,8 @@ async function prepareTorrent(base: string, file: TorrentFile, check?: AbortSign
   }
 }
 
+const EPISODE_MEDIA = /\.(?:mp4|m4v|mkv|avi|mov|webm|mpg|mpeg|m2ts|ts|wmv|ogv)$/i;
+
 export interface EpisodeFile {
   path: string;
   needsChoice: boolean;
@@ -213,8 +215,10 @@ export interface EpisodeFile {
 /** The exact index is supplied by the source. Never search siblings for a better-looking name.
  *  A directory or source label cannot prove a match, but contrary coordinates veto it. */
 function episodeName(path: string, season: number, episode: number): "match" | "choose" | null {
+  path = path.normalize("NFKC").replace(/[\p{Pd}−]/gu, "-");
+  if (/\p{Nd}/u.test(path.replace(/\d/g, ""))) return null;
   const leaf = path.slice(path.lastIndexOf("/") + 1);
-  if (!/\.(?:mp4|m4v|mkv|avi|mov|webm|mpg|mpeg|m2ts|ts|wmv|ogv)$/i.test(leaf) ||
+  if (!EPISODE_MEDIA.test(leaf) ||
       /(?:^|[ ._/-])(?:sample|trailer|preview)(?:[ ._/-]|$)/i.test(path)) return null;
   let confirmed = false;
   for (const part of path.toLowerCase().split("/")) {
@@ -223,7 +227,7 @@ function episodeName(path: string, season: number, episode: number): "match" | "
       const tail = part.slice(m.index + m[0].length).replace(/^v[1-9]\d*(?=$|[^a-z0-9])/, "");
       if (/^[a-z0-9]/.test(tail)) return null;
       if (!/^[ ._-]+(?:\d{3,4}[pi]|\d{3,4}x\d{3,4}|[48]k|(?:8|10|12)-?bit)\b/.test(tail) &&
-          /^(?:[ ._]+\d|[ ._]*(?:e(?:p(?:isode)?)?|[+&-]|and|to)[ ._-]*(?:e(?:p(?:isode)?)?[ ._-]*)?\d)/.test(tail)) return null;
+          /^(?:[ ._]+\d|[ ._]*(?:e(?:p(?:isode)?)?|[+&,~-]|and|to)[ ._-]*(?:e(?:p(?:isode)?)?[ ._-]*)?\d)/.test(tail)) return null;
       if (part === leaf.toLowerCase()) confirmed = true;
     }
     for (const m of part.matchAll(/(?:^|[^a-z0-9])(?:s(?:eason)?[ ._-]*(\d{1,3})|e(?:p(?:isode)?)?[ ._-]*(\d{1,4}))(?!\d)/g)) {
@@ -234,7 +238,7 @@ function episodeName(path: string, season: number, episode: number): "match" | "
 }
 
 export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: AbortSignal,
-  declaredName?: string): Promise<EpisodeFile | null> {
+  declaredName?: string, title?: string): Promise<EpisodeFile | null> {
   const owner = currentServer();
   const exact = torrentFile(file);
   const { id, season, episode } = video;
@@ -242,6 +246,11 @@ export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: 
       typeof episode !== "number" || !Number.isSafeInteger(episode) || episode < 1) return null;
   if (declaredName !== undefined && (typeof declaredName !== "string" || declaredName.length > 4096 ||
       !episodeName(declaredName.replace(/\\/g, "/"), season, episode))) return null;
+  if (typeof title === "string") {
+    const label = title.split(/\r?\n/, 1)[0].trim();
+    if (EPISODE_MEDIA.test(label) &&
+        !episodeName(label, season, episode)) return null;
+  }
   const { infoHash, fileIdx } = exact;
   const result = await prepareTorrent(owner.base, exact, signal) as { infoHash?: unknown; files?: unknown } | undefined;
   if (signal.aborted || owner !== currentServer() || typeof result?.infoHash !== "string" ||
@@ -249,12 +258,13 @@ export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: 
   const selected = result.files[fileIdx];
   if (!selected || !Number.isSafeInteger(selected.length) || selected.length <= 0 ||
       typeof selected.name !== "string" || !selected.name.trim() || /[\\/]/.test(selected.name)) return null;
-  if (("fileIdx" in selected && selected.fileIdx !== fileIdx) || ("index" in selected && selected.index !== fileIdx) ||
-      ("offset" in selected && (!Number.isSafeInteger(selected.offset) || selected.offset < 0 ||
-        !Number.isSafeInteger(selected.offset + selected.length)))) return null;
+  if (result.files.some((row, i) => row && typeof row === "object" &&
+      (("fileIdx" in row && row.fileIdx !== i) || ("index" in row && row.index !== i)))) return null;
+  if ("offset" in selected && (!Number.isSafeInteger(selected.offset) || selected.offset < 0 ||
+      !Number.isSafeInteger(selected.offset + selected.length))) return null;
   const path = selected.path === undefined ? selected.name : selected.path;
   if (typeof path !== "string" || path.length > 4096 || /[\\\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(path) ||
-      path.split("/").some(part => !part.trim() || part === "." || part === "..") ||
+      path.split("/").some(part => !part.trim() || /^[a-z]:/i.test(part) || part === "." || part === "..") ||
       path.slice(path.lastIndexOf("/") + 1) !== selected.name) return null;
   const decision = episodeName(path, season, episode);
   if (!decision) return null;

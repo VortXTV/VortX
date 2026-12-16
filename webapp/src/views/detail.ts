@@ -1849,8 +1849,8 @@ async function checkDesktopEpisode(owner: DetailState, stream: Stream,
   if (!video || !meta || !isSeries(owner.type) || meta.id !== owner.id || !isSeries(meta.type) ||
       isSchedule(meta) || owner.liveEpisodes.has(video)) return reject();
   const action = detailActionToken, token = currentPlayToken();
-  const identity = () => JSON.stringify([stream.infoHash, stream.fileIdx, stream.sources,
-    stream.name, stream.title, stream.behaviorHints?.filename, sourceRules(getSettings())]);
+  const identity = () => JSON.stringify([stream.infoHash, stream.fileIdx, stream.sources, stream.url, stream.ytId,
+    stream.externalUrl, stream.name, stream.title, stream.description, stream.behaviorHints, sourceRules(getSettings())]);
   const original = identity();
   const sameRow = () => state === owner && owner.openEpisode === video && owner.groups === groups &&
     owner.meta === meta && groups.some(group => group.streams.includes(stream)) && owner.sourcesCurrent?.() &&
@@ -1866,7 +1866,7 @@ async function checkDesktopEpisode(owner: DetailState, stream: Stream,
     cancelTorrentCheck(owner);
     return false;
   };
-  const proof = await desktop.checkEpisodeFile(file, video, check.controller.signal, stream.behaviorHints?.filename);
+  const proof = await desktop.checkEpisodeFile(file, video, check.controller.signal, stream.behaviorHints?.filename, stream.title);
   if (!retained()) return;
   if (!proof || (proof.needsChoice && how !== "viewer")) return reject();
   const start = async () => {

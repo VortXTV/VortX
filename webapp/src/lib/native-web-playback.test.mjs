@@ -335,6 +335,38 @@ test("explicit file hints, identity and range contradictions never admit a local
   assert.deepEqual(f.starts, [94]);
 });
 
+test("a listing cannot switch transports during a manifest check or contradict the selected episode", async () => {
+  const f = await setup(episodeLink);
+  const source = {...torrent};
+  f.rows = async () => rows(source);
+  await open(episodeLink);
+  for (const field of ["url", "ytId", "externalUrl"]) {
+    f.manifest = m => { source[field] = direct.url; return new Response(JSON.stringify(m)); };
+    await press();
+    delete source[field];
+    assert.deepEqual(f.web,[]);
+    assert.deepEqual(f.starts,[]);
+  }
+  f.manifest = null;
+  source.title = "Title.S04E16.mkv";
+  await press();
+  assert.deepEqual(f.starts,[]);
+  delete source.title;
+  for (const change of [
+    m => {m.files[0].index = 1;},
+    m => {m.files[1].path = "C:/Season 1/" + m.files[1].name;},
+    ...[",02", "–02", "+E０２", "~02", "+E٠٢"].map(extra => m => {
+      m.files[1].path = m.files[1].name = "Title.S01E01"+extra+".mkv";
+    }),
+  ]) {
+    f.manifest = m => {change(m); return new Response(JSON.stringify(m));};
+    await press();
+    assert.deepEqual(f.starts,[]);
+    assert.equal(f.detail.querySelector('[data-action="confirm-torrent-file"]'), null);
+  }
+  assert.deepEqual(f.addresses,[]);
+});
+
 test("a superseded edition cannot start after waiting for a queued native stop", async () => {
   const f = await setup(episodeLink);
   const source = {...torrent};
