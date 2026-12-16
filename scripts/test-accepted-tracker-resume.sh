@@ -20,8 +20,13 @@ for page in [tv, touch]:
     assert "trackerPlaybackTask?.cancel()" in page and "trackerPlaybackTask = nil" in page
 routes = tv[tv.index("private func playBestResolving("):tv.index("private var launchPlayerLabel:")]
 assert routes.count("let engineVideoID = bindEngine(") == 4
-for before in routes.split("let engineVideoID = bindEngine(")[:-1]:
-    assert before.rstrip().endswith("guard trackerChoiceIsCurrent(trackerResume) else { return }")
+before_bind = [part.rstrip().splitlines()[-1].strip() for part in routes.split("let engineVideoID = bindEngine(")[:-1]]
+assert before_bind == [
+    "guard trackerChoiceIsCurrent(trackerResume) else { return }",
+    "guard trackerChoiceIsCurrent(trackerResume) else { return }",
+    "guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }",
+    "guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }",
+]
 movie = touch[touch.index("private func playMovie("):touch.index("/// #95: play a source-list TRAILER row")]
 for route in movie.split("core.loadEnginePlayer(for:")[:-1]:
     assert "trackerChoiceIsCurrent()" in route.rsplit("await ", 1)[-1]
