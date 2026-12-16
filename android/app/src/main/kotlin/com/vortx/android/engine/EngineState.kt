@@ -965,6 +965,8 @@ internal object EngineState {
                 title = v.optStringOrNull("title") ?: "Episode ${v.optInt("episode", i + 1)}",
                 season = v.optInt("season", 0),
                 episode = v.optInt("episode", 0),
+                hasExplicitSeason = v.opt("season")?.toString()?.toIntOrNull() != null,
+                hasExplicitEpisode = v.opt("episode")?.toString()?.toIntOrNull() != null,
                 overview = v.optStringOrNull("overview"),
                 thumbnail = v.optStringOrNull("thumbnail"),
                 released = v.optStringOrNull("released"),

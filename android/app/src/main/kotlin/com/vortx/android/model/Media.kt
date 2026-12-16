@@ -244,6 +244,9 @@ data class Episode(
     val overview: String? = null,
     val thumbnail: String? = null,
     val released: String? = null,
+    /** Keep missing catalogue coordinates distinct from the display defaults of zero. */
+    val hasExplicitSeason: Boolean = true,
+    val hasExplicitEpisode: Boolean = true,
 ) {
     /// The [released] string parsed as an instant (non-breaking -- display still uses the raw string).
     /// Live/EPG schedules carry an ISO-8601 timestamp here; `OffsetDateTime.parse` handles both the
@@ -815,6 +818,8 @@ data class Playable(
     /// Opaque, in-memory proof for the provider file accepted by this player. Not logged or synced.
     val providerRenewal: com.vortx.android.debrid.ProviderRenewal? = null,
     private val providerAdmission: (() -> Boolean)? = null,
+    /** Timing reads only. Never persisted or used for progress, tracking or contributions. */
+    @Transient val skipIdentity: com.vortx.android.skip.MountedSkipIdentity? = null,
     @Transient val torrentObservation: com.vortx.android.engine.LocalTorrentObservation? = null,
 ) {
     internal fun providerIsCurrent(): Boolean = runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)

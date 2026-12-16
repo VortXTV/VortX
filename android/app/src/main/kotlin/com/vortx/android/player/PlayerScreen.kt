@@ -162,6 +162,7 @@ import com.vortx.android.skip.SegmentCandidate
 import com.vortx.android.skip.SkipSegment
 import com.vortx.android.skip.SkipSegments
 import com.vortx.android.skip.SkipTimestampService
+import com.vortx.android.skip.mountedSkipIdentity
 import com.vortx.android.trickplay.CommunityTrickplay
 import com.vortx.android.trickplay.TrickplaySession
 import com.vortx.android.ui.theme.vortxGlassProminent
@@ -2692,22 +2693,35 @@ fun PlayerScreen(
 
     // Keep the existing title lookup and editor independent. Server evidence never enters the
     // shared cache, submit form or provider requests, including when the title has no IMDb mapping.
-    var titleMarkers by remember(playbackSessionKey) { mutableStateOf<List<SegmentCandidate>>(emptyList()) }
-    var skipLookupComplete by remember(playbackSessionKey) { mutableStateOf(false) }
-    LaunchedEffect(playbackSessionKey, playerState.durationMs > 0L) {
-        val ref = currentPlayable.mediaRef
-        val imdb = ref?.imdb
-        val durationMs = latestState.durationMs
-        if (imdb.isNullOrEmpty() || durationMs <= 0L) return@LaunchedEffect
-        SkipTimestampService.init(context.applicationContext)
-        val durationSec = durationMs / 1000.0
-        val candidates = SkipTimestampService.candidates(
-            metaId = imdb,
-            season = ref.season,
-            episode = ref.episode,
-            durationSeconds = durationSec,
-            confirmedSpecial = com.vortx.android.player.extras.skipSubmissionSeason(currentPlayable) == 0,
-        )
+    val skipTitle = remember(playbackSessionKey) { currentPlayable.mountedSkipIdentity() }
+    val markerDuration = playerState.durationMs
+    var titleMarkers by remember(playbackSessionKey, engine, markerDuration) {
+        mutableStateOf<List<SegmentCandidate>>(emptyList())
+    }
+    var skipLookupComplete by remember(playbackSessionKey, engine, markerDuration) { mutableStateOf(false) }
+    val mayReadTitle = markerDuration > 0L && builtEngine === engine &&
+        (currentPlayable.downloadedPlaybackAdmission == null || downloadedFileMounted) &&
+        !playerExitRequested && !sourceSwitchState.isSwitching && !playerState.hasEnded && !effectiveError && !castOwned
+    LaunchedEffect(playbackSessionKey, engine, markerDuration, mayReadTitle) {
+        if (!mayReadTitle || skipLookupComplete || skipTitle == null) return@LaunchedEffect
+        val mounted = sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId) ?: return@LaunchedEffect
+        fun current(): Boolean {
+            val state = engine.state.value
+            return mounted() && sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
+                engineHolder.get() === engine && state.durationMs == markerDuration && !state.hasEnded && !state.hasError &&
+                currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+                withCurrentSubtitleOwnerState { true }
+        }
+        val candidates = skipTitle.loadIfCurrent(::current) { ref ->
+            SkipTimestampService.init(context.applicationContext)
+            SkipTimestampService.candidates(
+                metaId = ref.metaId,
+                season = ref.season,
+                episode = ref.episode,
+                durationSeconds = markerDuration / 1000.0,
+                confirmedSpecial = com.vortx.android.player.extras.skipSubmissionSeason(currentPlayable) == 0,
+            )
+        } ?: return@LaunchedEffect
         titleMarkers = candidates
         skipLookupComplete = true
     }

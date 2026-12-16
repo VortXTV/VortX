@@ -13,9 +13,8 @@ import java.security.MessageDigest
 
 /// Layer 2: crowd-sourced skip timestamps merging our own keyless skip.vortx.tv worker (primary, VortX
 /// edge-signed) with TheIntroDB (theintrodb.org), SkipDB (skipdb.tv), the user's optional custom mirror,
-/// and AniSkip (anime). Looked up by the IMDB id the app already has from Cinemeta (+ season/episode for
-/// series, nothing for movies); reads are anonymous. Results, and misses, cache to disk so an episode costs
-/// one request per provider, not one per play. Kotlin port of the Apple `SkipTimestampService`.
+/// and AniSkip (anime). The mounted title and episode determine which providers can be queried.
+/// Tracking and submission identities remain separate from these anonymous timestamp reads.
 ///
 /// [init] wires the disk cache + config (idempotent). The player calls it before [candidates]; the store is
 /// consulted through nullable guards, so an un-inited call still works (network only, no caching).
@@ -41,12 +40,21 @@ object SkipTimestampService {
     /// The store, for [SkipDBClient.invalidateCache] to purge the VortX entry after a submit.
     internal fun storeOrNull(): SkipTimestampStore? = store
 
+    /** A qualifier can confirm mounted coordinates. It can never supply missing episode metadata. */
+    internal fun title(raw: String, season: Int?, episode: Int?): String? {
+        if (raw.length > 48) return null
+        val id = if (raw.startsWith("tt")) raw.substringBefore(':') else raw.split(':').take(2).joinToString(":")
+        if (!supports(id)) return null
+        if (raw == id) return id
+        if (episode == null || episode <= 0) return null
+        if (season != null && raw == "$id:$season:$episode") return id
+        return id.takeIf { AniSkipService.supports(it) && raw == "$id:$episode" }
+    }
+
     /// All skip candidates for a title, merging skip.vortx.tv (primary, keyless) with the chosen crowd
     /// source(s), the user's optional custom provider, and AniSkip. The VortX worker already aggregates
     /// SkipDB plus capture-on-miss server-side, so it leads; the others stay as fallback. [metaId] is the
-    /// Stremio meta id (a `tt…` id from the player's resolved media ref, or a `kitsu:`/`mal:` anime id):
-    /// each provider self-guards, so a `tt` id no-ops AniSkip and an anime id no-ops the imdb-keyed legs,
-    /// exactly as the single Apple `imdbId` parameter does. Mirrors Apple `SkipTimestampService.candidates`.
+    /// current title id. Anime titles bypass every IMDb-only provider, including the configured mirror.
     suspend fun candidates(
         metaId: String,
         season: Int?,
@@ -54,6 +62,14 @@ object SkipTimestampService {
         durationSeconds: Double,
         confirmedSpecial: Boolean = false,
     ): List<SegmentCandidate> = coroutineScope {
+        if (metaId.startsWith("mal:") || metaId.startsWith("kitsu:")) {
+            val id = title(metaId, season, episode) ?: return@coroutineScope emptyList()
+            return@coroutineScope AniSkipService.candidates(id, episode, durationSeconds)
+        }
+        if (!metaId.startsWith("tt")) {
+            if (SkipConfig.provider == "skipdb") return@coroutineScope emptyList()
+            return@coroutineScope theIntroDB(metaId, season, episode, durationSeconds)
+        }
         // The mounted ID can prove an omitted season zero. Correct only the existing SkipDB query.
         val communitySeason = season ?: 0.takeIf { confirmedSpecial && episode != null }
         val vortx = async { vortxSkip(metaId, season, episode, durationSeconds) }
