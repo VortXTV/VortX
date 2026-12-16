@@ -5,19 +5,24 @@ import Foundation
 struct TrackerViewer: Equatable, Sendable {
     let target: PlaybackMutationTarget
     let profileID: UUID
+    private let permission: TrackerPermission?
     @TaskLocal static var origin: TrackerViewer?
     @TaskLocal static var removal: TrackerCheckInReceipt?
 
-    @MainActor static func capture() -> Self? {
+    @MainActor static func capture(_ key: String? = nil) -> Self? {
         let store = ProfileStore.shared
         guard !store.needsPicker, let profile = store.active, profile.usesEngineHistory, !profile.isKids else { return nil }
         let target = PlaybackMutationTarget.capture(core: .shared)
         guard case .native(let binding?) = target, binding.profileID == profile.id,
               store.nativePreferenceProjectionMatches(target) else { return nil }
-        return Self(target: target, profileID: profile.id)
+        return Self(target: target, profileID: profile.id, permission: key.map(TrackerPermission.init))
     }
 
-    @MainActor func isCurrent() -> Bool { !Task.isCancelled && Self.capture() == self }
+    func scoped(to key: String) -> Self {
+        Self(target: target, profileID: profileID, permission: TrackerPermission(key))
+    }
+
+    @MainActor func isCurrent() -> Bool { !Task.isCancelled && Self.capture(permission?.key) == self }
 
     /// Only a saved watch with its original profile and the same provider session can resume after relaunch.
     @MainActor static func traktWrite(path: String, method: String = "POST") throws -> Self? {
@@ -26,7 +31,8 @@ struct TrackerViewer: Equatable, Sendable {
         if checkIn && method == "DELETE" && removal?.valid() != true {
             throw TraktAuthError.sessionChanged
         }
-        guard let viewer = capture(), !Task.isCancelled,
+        let key = checkIn ? ExternalSyncToggle.traktCheckin : ExternalSyncToggle.traktScrobble
+        guard let viewer = capture(key), !Task.isCancelled,
               checkIn ? ExternalSyncToggle.isOn(ExternalSyncToggle.traktCheckin, default: false)
                       : ExternalSyncToggle.isOn(ExternalSyncToggle.traktScrobble)
         else { throw TraktAuthError.sessionChanged }

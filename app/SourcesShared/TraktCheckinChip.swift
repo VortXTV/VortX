@@ -13,6 +13,8 @@ import SwiftUI
 /// It never fires by itself. In-app playback is already covered end to end by the scrobble path, which
 /// owns every play VortX can observe; this exists only for the plays it cannot.
 struct TraktCheckinChip: View {
+    let expectedID: String
+    let expectedType: String
     /// Season + episode of the episode to check into. Series only: Trakt checks into an EPISODE, never a
     /// whole show, so a series page passes the same episode its Play button would start, and the chip
     /// hides when none has resolved. Movies pass nil.
@@ -37,7 +39,8 @@ struct TraktCheckinChip: View {
     @State private var showError = false
 
     var body: some View {
-        if enabled, TraktAuth.storedSessionID != nil, let meta = core.metaDetails?.meta {
+        if enabled, TraktAuth.storedSessionID != nil, let meta = core.metaDetails?.meta,
+           meta.id == expectedID, meta.type == expectedType {
             let isSeries = EpisodePlaybackIdentity.usesSeriesLifecycle(type: meta.type)
             let key = TraktCheckinModel.key(id: meta.id, season: season, episode: episode)
             if TraktCheckinModel.canOffer(isSeries: isSeries, season: season, episode: episode),
@@ -83,6 +86,10 @@ struct TraktCheckinChip: View {
         return "Trakt already shows you as watching something else until \(until.formatted(date: .omitted, time: .shortened)). Checking in here will stop that."
     }
 
+    private var stillDisplayed: Bool {
+        core.metaDetails?.meta?.id == expectedID && core.metaDetails?.meta?.type == expectedType
+    }
+
     private func retire() {
         request?.cancel()
         request = nil
@@ -94,7 +101,7 @@ struct TraktCheckinChip: View {
 
     private func act(_ meta: CoreMetaItem, isSeries: Bool, active: TrackerCheckInReceipt?, displayed: TraktCheckinModel.Confirmation) {
         request = Task {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, stillDisplayed else { return }
             if let active {
                 await model.cancelActive(confirmation: displayed, receipt: active)
                 return
@@ -109,7 +116,7 @@ struct TraktCheckinChip: View {
         guard shown.confirmation == displayed, prompt?.receipt == shown.receipt else { return }
         prompt = nil
         request = Task {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, stillDisplayed else { return }
             let outcome = await model.replaceActive(confirmation: displayed, receipt: shown.receipt, id: meta.id,
                                                     isSeries: isSeries, season: season, episode: episode)
             handle(outcome, displayed: displayed)

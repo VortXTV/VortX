@@ -49,6 +49,7 @@ final class ScrobbleCoordinator: Sendable {
         /// only the affected owner, so a later event from an account-A playback can never adopt account B.
         var sessionOwnership = PlaybackScrobbleSessionOwnership<TraktSessionID, SIMKLSessionID>()
         var viewer: TrackerViewer?
+        var playbackViewers: [String: TrackerViewer] = [:]
         var startSent = false
         var stopSent = false
         var traktCompleted = false
@@ -89,6 +90,10 @@ final class ScrobbleCoordinator: Sendable {
             )
             if isFreshPlayback {
                 state.viewer = viewer
+                state.playbackViewers = [
+                    "trakt": viewer.scoped(to: ExternalSyncToggle.traktScrobble),
+                    "simkl": viewer.scoped(to: ExternalSyncToggle.simklScrobble)
+                ]
                 state.startSent = false; state.stopSent = false
                 state.traktCompleted = false; state.simklCompleted = false
             }
@@ -143,18 +148,18 @@ final class ScrobbleCoordinator: Sendable {
     /// only), never a bogus completion.
     @MainActor func playbackStopped(_ meta: PlaybackMeta, position: Double, duration: Double, sessionToken: String) {
         guard let providerSessions = attachSession(meta, token: sessionToken) else { return }
+        // EOF ends this play even if a watched callback already recorded completion.
+        let completed = storage.withLock { state in
+            state.stopSent = true
+            return state.traktCompleted
+        }
+        guard !completed else { return }
         let sample = TrackerSample(.stop, position: position, duration: duration)
         if sample.watched {
             recordCompletion(meta, providerSessions: providerSessions, sample: sample)
             return
         }
         // Sub-completion exit: save a resume/pause point once (live scrobble only).
-        let alreadyStopped = storage.withLock { state in
-            let alreadyStopped = state.stopSent || state.traktCompleted
-            state.stopSent = true
-            return alreadyStopped
-        }
-        guard !alreadyStopped else { return }
         dispatchLifecycle(
             meta,
             progress: sample.progress, sample: sample,
@@ -317,7 +322,8 @@ final class ScrobbleCoordinator: Sendable {
         ) async -> Void
     ) {
         guard TraktAuth.isConfigured || SIMKLAuth.isConfigured else { return }
-        guard let viewer = storage.withLock({ $0.viewer }),
+        let (owner, playbackViewers) = storage.withLock { ($0.viewer, $0.playbackViewers) }
+        guard let viewer = owner,
               providerSessions.traktSessionID != nil || providerSessions.simklSessionID != nil else { return }
         let context = dispatchContext(meta, providerSessions: providerSessions)
         lifecycleQueue.enqueue {
@@ -328,7 +334,7 @@ final class ScrobbleCoordinator: Sendable {
                 submitted = decision.watched ? 100 : decision.progress
             }
             await TrackerViewer.$origin.withValue(viewer) {
-                await Self.performDispatch(context, progress: submitted, op)
+                await Self.performDispatch(context, progress: submitted, playbackViewers: playbackViewers, op)
             }
         }
     }
@@ -336,6 +342,7 @@ final class ScrobbleCoordinator: Sendable {
     private static func performDispatch(
         _ context: DispatchContext,
         progress: Double,
+        playbackViewers: [String: TrackerViewer]? = nil,
         _ op: @escaping @Sendable (
             ExternalMediaRef,
             ExternalScrobbleProvider,
@@ -347,6 +354,7 @@ final class ScrobbleCoordinator: Sendable {
         // catalog play. Collect the connected providers here so `op` runs against exactly those.
         var connected: [(ExternalScrobbleProvider, ExternalProviderSession)] = []
         for provider in ExternalScrobbleRegistry.providers {
+            if let playbackViewers, await playbackViewers[provider.id]?.isCurrent() != true { continue }
             if provider.id == "trakt" {
                 guard let captured = context.traktSessionID,
                       TraktAuth.storedSessionID == captured else { continue }
@@ -376,7 +384,11 @@ final class ScrobbleCoordinator: Sendable {
         if let viewer = TrackerViewer.origin, !(await viewer.isCurrent()) { return }
         await withTaskGroup(of: Void.self) { group in
             for (provider, session) in connected {
-                group.addTask { await op(ref, provider, session) }
+                group.addTask {
+                    guard let playbackViewers else { return await op(ref, provider, session) }
+                    guard let viewer = playbackViewers[provider.id], await viewer.isCurrent() else { return }
+                    await TrackerViewer.$origin.withValue(viewer) { await op(ref, provider, session) }
+                }
             }
         }
     }

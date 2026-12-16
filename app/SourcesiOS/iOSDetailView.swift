@@ -2529,7 +2529,7 @@ struct iOSDetailView: View {
                 // "I'm watching this" on Trakt, for a cinema or someone else's TV. A series checks into an
                 // EPISODE, so it passes the same episode the Play button above would start; the chip hides
                 // itself when none has resolved, since a whole show cannot be checked into.
-                TraktCheckinChip(season: primary?.video.season, episode: primary?.video.episode)
+                TraktCheckinChip(expectedID: metaRequestID, expectedType: effectiveType, season: primary?.video.season, episode: primary?.video.episode)
                 if let meta, let candidate = PlaybackTitleQueuePolicy.Candidate(
                     contentID: meta.id, type: effectiveType, title: meta.name
                 ) { PlaybackTitleQueueButton(candidate: candidate, onInteraction: { randomPickPlayIntent?.revoke() }) }
@@ -2968,7 +2968,7 @@ struct iOSDetailView: View {
                 ratingChip
                 // "I'm watching this" on Trakt, for a cinema or someone else's TV. A movie checks in whole,
                 // so there is no episode to pass.
-                TraktCheckinChip()
+                TraktCheckinChip(expectedID: metaRequestID, expectedType: effectiveType)
                 shareChip
             }
             // #16: why the recommended source was auto-picked - the rank decision the per-row tags don't show.

@@ -1833,7 +1833,7 @@ struct DetailView: View {
                             // into an EPISODE, so it passes the same episode the Play button above would start;
                             // a movie has none and passes nil. Hidden unless Trakt is connected and the action
                             // was turned on, so this costs a movie page nothing by default.
-                            TraktCheckinChip(season: primaryEpisode?.season, episode: primaryEpisode?.episode)
+                            TraktCheckinChip(expectedID: metaRequestID, expectedType: effectiveType, season: primaryEpisode?.season, episode: primaryEpisode?.episode)
                         }
                     }
                 }

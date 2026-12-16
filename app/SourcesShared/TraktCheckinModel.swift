@@ -29,7 +29,7 @@ final class TraktCheckinModel: ObservableObject {
     private var conflict: (confirmation: Confirmation, receipt: TrackerCheckInReceipt, item: TraktScrobbleItem)?
 
     static func confirmation(key: String) -> Confirmation? {
-        guard let viewer = TrackerViewer.capture(), let session = TraktAuth.storedSessionID else { return nil }
+        guard let viewer = TrackerViewer.capture(ExternalSyncToggle.traktCheckin), let session = TraktAuth.storedSessionID else { return nil }
         return Confirmation(viewer: viewer, session: session, item: key)
     }
 
@@ -78,7 +78,7 @@ final class TraktCheckinModel: ObservableObject {
     /// True when `key` is the item this instance currently believes it is checked into.
     func isActive(_ key: String) -> Bool {
         guard let sessionID = TraktAuth.storedSessionID else { return false }
-        guard let viewer = TrackerViewer.capture() else { return false }
+        guard let viewer = TrackerViewer.capture(ExternalSyncToggle.traktCheckin) else { return false }
         return active?.sessionID == sessionID && active?.key == key && active?.viewer == viewer
             && active?.receipt.valid() == true
     }
@@ -95,7 +95,7 @@ final class TraktCheckinModel: ObservableObject {
     static func canOffer(isSeries: Bool, season: Int?, episode: Int?) -> Bool {
         guard TraktAuth.isConfigured else { return false }                      // dormant with no build creds
         guard ExternalSyncToggle.isOn(traktCheckinKey, default: false) else { return false }
-        guard TrackerViewer.capture() != nil else { return false }
+        guard TrackerViewer.capture(ExternalSyncToggle.traktCheckin) != nil else { return false }
         return TrackerTitle.valid(isSeries: isSeries, season: season, episode: episode)
     }
 
@@ -113,7 +113,7 @@ final class TraktCheckinModel: ObservableObject {
     func checkIn(confirmation: Confirmation, id: String, isSeries: Bool, season: Int?, episode: Int?, title: String?) async -> TraktCheckinOutcome {
         guard Self.canOffer(isSeries: isSeries, season: season, episode: episode) else { return .unavailable }
         guard let sessionID = TraktAuth.storedSessionID,
-              confirmation.matches(viewer: TrackerViewer.capture(), session: sessionID,
+              confirmation.matches(viewer: TrackerViewer.capture(ExternalSyncToggle.traktCheckin), session: sessionID,
                                    item: Self.key(id: id, season: season, episode: episode))
         else { return .unavailable }
         guard !working, !Task.isCancelled else { return .unavailable }
@@ -134,7 +134,7 @@ final class TraktCheckinModel: ObservableObject {
     func replaceActive(confirmation: Confirmation, receipt: TrackerCheckInReceipt, id: String, isSeries: Bool, season: Int?, episode: Int?) async -> TraktCheckinOutcome {
         guard Self.canOffer(isSeries: isSeries, season: season, episode: episode) else { return .unavailable }
         guard let sessionID = TraktAuth.storedSessionID,
-              confirmation.matches(viewer: TrackerViewer.capture(), session: sessionID,
+              confirmation.matches(viewer: TrackerViewer.capture(ExternalSyncToggle.traktCheckin), session: sessionID,
                                    item: Self.key(id: id, season: season, episode: episode))
         else { return .unavailable }
         guard !working, !Task.isCancelled, let conflict, conflict.confirmation == confirmation,
@@ -165,7 +165,7 @@ final class TraktCheckinModel: ObservableObject {
         guard TraktAuth.isConfigured, ExternalSyncToggle.isOn(Self.traktCheckinKey, default: false),
               let sessionID = TraktAuth.storedSessionID, let activeKey = active?.key,
               active?.viewer == confirmation.viewer, active?.receipt == receipt, receipt.valid(), !Task.isCancelled,
-              confirmation.matches(viewer: TrackerViewer.capture(), session: sessionID, item: activeKey) else { return false }
+              confirmation.matches(viewer: TrackerViewer.capture(ExternalSyncToggle.traktCheckin), session: sessionID, item: activeKey) else { return false }
         guard active?.sessionID == sessionID else {
             active = nil
             return false
