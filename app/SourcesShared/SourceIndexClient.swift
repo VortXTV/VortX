@@ -258,21 +258,12 @@ final class SourceIndexLifecycleScope {
 /// TWO halves, both 100% fail-soft (any miss / error / offline is a silent no-op; nothing ever blocks or slows
 /// playback or a screen):
 ///
-///   1. HOARD (default ON, anonymous): whenever the app assembles a title's stream results from its add-ons /
-///      debrid / usenet / torrent sources, it reports the source DESCRIPTORS -- NOT the media, NOT any account
-///      token or user id. Every link kind is contributed as a re-resolvable FACT (DEC-260723-D1):
-///      { kind, id, quality, sizeBytes, seeders?, provider? } where kind is torrent (id = 40-hex infohash),
-///      http (id = a credential-stripped public link), or usenet (id = a credential-stripped nzb link). A
-///      debrid-resolved row contributes the underlying torrent HASH (+ an optional provider fact), never the
-///      personal, expiring CDN link. Fire-and-forget, batched, deduped by (kind, id).
+///   1. HOARD: share only the torrent identities the apps can reconstruct. Send the canonical
+///      hash, quality, size, optional seeder count and optional confirmed provider fact. Direct
+///      playback links and NZBs stay on this device, including when they look public.
 ///
-///   2. SERVE (opt-in): when the user turns the Singularity toggle ON AND is signed in, the detail / stream
-///      screen reads the corroborated pooled sources for ALL kinds and MERGES them into the stream list. Rows
-///      are filtered by what the REQUESTER can consume: torrent rows are shown to everyone (self-verifying,
-///      resolved via the requester's OWN debrid cache-check), http rows are shown as public direct links, and
-///      usenet rows are shown ONLY when the requester has a usenet-capable service. No user's personal link or
-///      credential is ever replayed to another user. Empty on any miss; signed-out disables the read entirely
-///      (hard login gate, matching the worker).
+///   2. SERVE: when signed in with Singularity enabled, request only torrent rows. Each viewer
+///      resolves the selected hash with their own providers. A miss leaves local sources intact.
 ///
 /// GIVE-TO-GET: every method is additionally gated on `MoatConsent.contributeAndConsume`. If the user has
 /// opted out of the anonymized-data pool, this client neither contributes nor consumes.
@@ -283,15 +274,14 @@ enum SourceIndexClient {
 
     // MARK: - Public models
 
-    /// The three wire kinds, matching the worker contract: a torrent infohash, a public http(s) direct link,
-    /// and a usenet nzb link. Every kind re-resolves through the REQUESTER's OWN debrid / usenet account; no
-    /// personal link or credential is ever pooled (see the descriptor path and the client-side strip).
+    /// Keep all historical wire kinds for decoding and local migration.
+    /// Only torrents are eligible for new contributions.
     enum Kind: String { case torrent, http, usenet }
 
     /// One anonymized source descriptor for the HOARD upload. Carries ONLY public, non-personal fields.
     struct Descriptor: Encodable, Sendable {
         let kind: String
-        let id: String            // torrent: 40-hex infohash. http/usenet: the credential-stripped public link.
+        let id: String            // Canonical 40-hex infohash for upload.
         let quality: String       // e.g. "4K", "1080p", "Other" (from StreamRanking.qualityLabel)
         let sizeBytes: Int64      // 0 when the add-on advertised no size
         let seeders: Int?         // torrent only, when advertised
@@ -490,19 +480,8 @@ enum SourceIndexClient {
 
     // MARK: - Descriptor extraction (pure; no user data)
 
-    /// Build the anonymized descriptor set for a title's assembled source groups. Uses `StreamRanking` as the
-    /// single source of truth for quality / size / classification, so the pool's view matches the app's. Skips
-    /// YouTube trailers. Deduped by (kind, id).
-    ///
-    /// PER-USER RESOLVE (DEC-260723-D1): EVERY link kind is contributed as a re-resolvable FACT: a torrent
-    /// infohash, a public http(s) direct link, or a usenet nzb link. `providerByHash` optionally tags a torrent
-    /// with the debrid provider THIS device confirmed had it cached (a media fact, never a user identity).
-    ///
-    /// PRIVACY: a debrid-resolved `url` produced FROM a hash is never sent as an http link -- the underlying
-    /// torrent hash + provider tag is contributed instead (hash-first precedence below), because a personal
-    /// debrid CDN link is user-bound and expires. A genuine public http(s) link (no recoverable hash) is
-    /// contributed only after the client-side credential strip. No account token, user id, or filename crosses
-    /// this boundary.
+    /// Prefer the declared hash, then an exact dht: entry. Never scan URLs, tracker paths
+    /// or free-form labels for an identity. Rank only the first occurrence of each usable hash.
     static func descriptors(from groups: [CoreStreamSourceGroup],
                             providerByHash: [String: String] = [:]) -> [Descriptor] {
         var seen = Set<String>()
@@ -511,9 +490,18 @@ enum SourceIndexClient {
             guard !Task.isCancelled else { return [] }
             for stream in group.streams where !stream.isYouTubeTrailer {
                 guard !Task.isCancelled else { return [] }
-                guard let d = descriptor(for: stream, providerByHash: providerByHash) else { continue }
-                guard seen.insert(d.kind + "|" + d.id).inserted else { continue }
-                out.append(d)
+                let declaredHash = SourceIndexContract.normalizeInfoHash(stream.infoHash)
+                    ?? stream.sources?.lazy.compactMap({ SourceIndexContract.infoHashFromSourceEntry($0) }).first
+                guard let hash = declaredHash, seen.insert(hash).inserted else { continue }
+                let sizeGB = StreamRanking.sizeForSort(stream)
+                let sizeBytes = sizeGB.isFinite && sizeGB > 0
+                    ? Int64(min(Double(SourceIndexContract.maxSafeSizeBytes), (sizeGB * 1_073_741_824).rounded())) : 0
+                let seeders = StreamRanking.seedersForSort(stream)
+                out.append(Descriptor(
+                    kind: Kind.torrent.rawValue, id: hash, quality: StreamRanking.qualityLabel(stream),
+                    sizeBytes: sizeBytes, seeders: seeders >= 0 ? seeders : nil,
+                    provider: SourceIndexContract.normalizeProviderTag(providerByHash[hash])
+                ))
             }
         }
         return out
@@ -536,67 +524,6 @@ enum SourceIndexClient {
             hash &*= 1_099_511_628_211
         }
         return String(format: "%016llx", hash)
-    }
-
-    /// One descriptor for one stream, or nil when it carries no poolable public identity.
-    private static func descriptor(for stream: CoreStream, providerByHash: [String: String] = [:]) -> Descriptor? {
-        let sizeGB = StreamRanking.sizeForSort(stream)               // GB (0 when unknown)
-        let sizeBytes = sizeGB > 0 ? Int64((sizeGB * 1024 * 1024 * 1024).rounded()) : 0
-        let quality = StreamRanking.qualityLabel(stream)
-
-        // TORRENT (hash-first, most authoritative). A resolved torrent may also carry a personal URL; only its
-        // public infohash crosses this boundary. A DEBRID-mode add-on returns a resolved `url` row with NO
-        // `infoHash`; the public 40-hex then lives only in `sources` as the documented `dht:<40hex>` entry.
-        // The resolved `url` is DELIBERATELY not scanned as a torrent: it carries a personal debrid token.
-        //
-        // PRECEDENCE IS SEMANTIC, most-authoritative first. The explicit `infoHash` field IS the identity;
-        // `dht:<40hex>` is the one exactly-specified place a debrid row republishes it. Hash-first is also what
-        // makes a debrid-resolved row contribute the underlying HASH (+ provider tag) rather than the ephemeral
-        // personal CDN link: when a hash is recoverable, the `url` is never considered as an http descriptor.
-        // EXACT-SCHEMA ONLY (`infoHashFromSourceEntry` requires a whole-token match), so a private tracker
-        // passkey embedded in a `tracker:` URL is never mistaken for an infohash (REQ-260721-05).
-        let declaredHash = SourceIndexContract.normalizeInfoHash(stream.infoHash)
-            ?? stream.sources?.lazy.compactMap({ SourceIndexContract.infoHashFromSourceEntry($0) }).first
-        if let hash = declaredHash {
-            let seeders = StreamRanking.seedersForSort(stream)
-            return Descriptor(kind: Kind.torrent.rawValue, id: hash, quality: quality,
-                              sizeBytes: sizeBytes, seeders: seeders >= 0 ? seeders : nil,
-                              provider: SourceIndexContract.normalizeProviderTag(providerByHash[hash]))
-        }
-
-        // HTTP (genuine public direct link only). A `url` on a stream that shows TORRENT LINEAGE (a `dht:` or
-        // `tracker:` sources marker, or a hash-shaped bingeGroup token) is a debrid-RESOLVED personal CDN link:
-        // it is user-bound and expires, so contributing it is useless + risky, and its underlying hash was
-        // either recovered above (via `dht:`) or is unrecoverable (only a tracker passkey / bingeGroup token,
-        // which must NEVER be pooled). So the http path fires ONLY for a stream with no torrent lineage at all,
-        // i.e. a real public direct link. The client-side strip then drops any credential/config material
-        // BEFORE the network boundary; the worker re-screens.
-        if let rawURL = stream.url, !rawURL.isEmpty, !hasTorrentLineage(stream),
-           let stripped = SourceIndexContract.normalizePooledNonTorrentID(kind: Kind.http.rawValue, raw: rawURL) {
-            return Descriptor(kind: Kind.http.rawValue, id: stripped, quality: quality,
-                              sizeBytes: sizeBytes, seeders: nil)
-        }
-
-        // USENET (nzb link, no direct url). Contribute the credential-stripped public nzb link so a requester
-        // with a usenet-capable service can resolve it through their OWN account.
-        if let rawNZB = stream.nzbUrl, !rawNZB.isEmpty,
-           let stripped = SourceIndexContract.normalizePooledNonTorrentID(kind: Kind.usenet.rawValue, raw: rawNZB) {
-            return Descriptor(kind: Kind.usenet.rawValue, id: stripped, quality: quality,
-                              sizeBytes: sizeBytes, seeders: nil)
-        }
-
-        return nil
-    }
-
-    /// Whether a stream carries TORRENT/DEBRID lineage, meaning any `url` it holds is a debrid-resolved personal
-    /// link (never poolable as http) rather than a genuine public direct link. Lineage = a `dht:`/`tracker:`
-    /// entry in `sources`, or a 40-hex-shaped token in the unconstrained `bingeGroup`. Deliberately conservative:
-    /// a debrid CDN link is excluded from the http path even when the strip would not catch its signed path.
-    private static func hasTorrentLineage(_ stream: CoreStream) -> Bool {
-        if (stream.sources ?? []).contains(where: { $0.hasPrefix("dht:") || $0.hasPrefix("tracker:") }) { return true }
-        if let bingeGroup = stream.behaviorHints?.bingeGroup,
-           bingeGroup.range(of: #"[0-9a-fA-F]{40}"#, options: .regularExpression) != nil { return true }
-        return false
     }
 
     // MARK: - HOARD: POST /sources/contribute (signed, fire-and-forget)
@@ -808,38 +735,22 @@ enum SourceIndexClient {
         return acceptedByProcess ? .acceptedByProcess : .deferred
     }
 
-    /// Revalidate and normalize arbitrary descriptor values immediately before upload, deduped by (kind, id).
-    /// This is the final confidentiality boundary used by both the POST path and deterministic tests. Each kind
-    /// re-runs its own canonicalizer here so a caller that built a `Descriptor` by hand (bypassing
-    /// `descriptors(from:)`) still cannot push a non-canonical torrent hash or a credential-bearing http/usenet
-    /// link across the boundary. seeders and the provider tag are torrent-only signals.
+    /// Recheck even hand-built descriptors before reserving capacity or encoding a request.
     static func uploadableDescriptors(_ descriptors: [Descriptor]) -> [Descriptor] {
         var seen: Set<String> = []
         return descriptors.compactMap { descriptor in
-            let quality = SourceIndexContract.normalizeQuality(descriptor.quality)
-            let sizeBytes = min(max(0, descriptor.sizeBytes), SourceIndexContract.maxSafeSizeBytes)
-            switch descriptor.kind {
-            case Kind.torrent.rawValue:
-                guard let hash = SourceIndexContract.normalizeInfoHash(descriptor.id),
-                      seen.insert(Kind.torrent.rawValue + "|" + hash).inserted else { return nil }
-                return Descriptor(
-                    kind: Kind.torrent.rawValue, id: hash, quality: quality, sizeBytes: sizeBytes,
-                    seeders: descriptor.seeders.flatMap {
-                        (0...SourceIndexContract.maxSeeders).contains($0) ? $0 : nil
-                    },
-                    provider: SourceIndexContract.normalizeProviderTag(descriptor.provider)
-                )
-            case Kind.http.rawValue, Kind.usenet.rawValue:
-                guard let id = SourceIndexContract.normalizePooledNonTorrentID(kind: descriptor.kind, raw: descriptor.id),
-                      seen.insert(descriptor.kind + "|" + id).inserted else { return nil }
-                return Descriptor(
-                    kind: descriptor.kind, id: id, quality: quality, sizeBytes: sizeBytes,
-                    seeders: nil,
-                    provider: SourceIndexContract.normalizeProviderTag(descriptor.provider)
-                )
-            default:
-                return nil
-            }
+            guard descriptor.kind == Kind.torrent.rawValue,
+                  let hash = SourceIndexContract.normalizeInfoHash(descriptor.id),
+                  seen.insert(hash).inserted else { return nil }
+            return Descriptor(
+                kind: Kind.torrent.rawValue, id: hash,
+                quality: SourceIndexContract.normalizeQuality(descriptor.quality),
+                sizeBytes: min(max(0, descriptor.sizeBytes), SourceIndexContract.maxSafeSizeBytes),
+                seeders: descriptor.seeders.flatMap {
+                    (0...SourceIndexContract.maxSeeders).contains($0) ? $0 : nil
+                },
+                provider: SourceIndexContract.normalizeProviderTag(descriptor.provider)
+            )
         }
     }
 
@@ -1403,24 +1314,14 @@ enum SourceIndexClient {
         }
     }
 
-    /// Whether an id is already in its canonical pooled form for its kind, used by the upload coordinator's
-    /// at-most-once reservation. Torrent requires the exact stored 40-hex; http/usenet require only that the
-    /// client-side strip accepts the value (idempotency quirks of URL re-serialization must not silently drop a
-    /// legitimate contribution, and the dedup key is the id string either way).
+    /// Only an exact stored hash may reserve a contribution receipt.
     static func isCanonicalPoolID(kind: String, id: String) -> Bool {
-        switch kind {
-        case Kind.torrent.rawValue:
-            return SourceIndexContract.canonicalStoredInfoHash(id) == id
-        case Kind.http.rawValue, Kind.usenet.rawValue:
-            return SourceIndexContract.normalizePooledNonTorrentID(kind: kind, raw: id) != nil
-        default:
-            return false
-        }
+        kind == Kind.torrent.rawValue && SourceIndexContract.canonicalStoredInfoHash(id) == id
     }
 
     /// Pure SERVE request builder shared with standalone tests. Invalid title keys return nil before telemetry
-    /// or network work. Filter on the worker before paging so unsupported URL/NZB kinds do not consume
-    /// torrent-only client work. The cursor is opaque and may never replace the baked request origin.
+    /// or network work. Ask only for torrents. A page can be empty while later matches remain.
+    /// The cursor is opaque and may never replace the baked request origin.
     static func serveURL(contentID: String, cursor: String? = nil) -> URL? {
         if let cursor, !SourceIndexContract.isValidServeCursor(cursor) { return nil }
         guard SourceIndexContract.canonicalContentID(contentID) == contentID,
