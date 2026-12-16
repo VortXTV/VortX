@@ -82,7 +82,9 @@ class PlayerChromeOverflowPolicyTest {
         val header = chrome.substringAfter("if (controlsVisible) Column(")
             .substringBefore("Row(horizontalArrangement")
 
-        assertTrue(header.contains("contentDescription = \"Back\""))
+        assertTrue(header.contains("contentDescription = stringResource(R.string.player_close_back)"))
+        assertTrue(source("src/main/res/values/strings_player_spoken.xml")
+            .contains("<string name=\"player_close_back\">Back</string>"))
         assertTrue(header.contains("sourcesDescription"))
         assertTrue(header.contains("\"Audio and output settings\""))
         assertTrue(header.contains("\"Subtitles\""))

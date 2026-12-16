@@ -21,10 +21,19 @@ class SubtitleAppearanceWiringTest {
 
     @Test fun settingsReachBothNativeViewsAndFullRenderer() {
         val exo = main("player/ExoPlayerEngine")
-        assertTrue("Media3 native and external", "listOfNotNull(playerView?.subtitleView, ownedSubtitleView)" in exo &&
-            "setBottomPaddingFraction(" in exo && "style.adjustments.bold" in exo)
+        val apply = exo.substringAfter("override fun applySubtitleStyle() {", "").substringBefore("\n    }")
+        val layout = exo.substringAfter("private fun placeCaptions() {", "").substringBefore("\n    }")
+        val renderer = main("player/DownloadCaptionRenderer")
+        assertTrue("Media3 native and external", "listOfNotNull(playerView?.subtitleView, ownedSubtitleView)" in apply &&
+            "val caption = style.asMedia3Style()" in apply && "view.setStyle(caption)" in apply &&
+            "placeCaptions()" in apply && "listOfNotNull(native.subtitleView, ownedSubtitleView)" in layout &&
+            "view.setBottomPaddingFraction(placement.bottomPadding)" in layout &&
+            "fun SubtitleStyle.asMedia3Style()" in renderer && "if (adjustments.bold) Typeface.DEFAULT_BOLD" in renderer)
         val full = read("full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt")
-        assertTrue("Full mount and live", full.split("SubtitleStyle.current(appContext).mpvOptions()").size == 3)
+        val live = full.substringAfter("override fun applySubtitleStyle() {", "").substringBefore("\n    }")
+        assertTrue("Full mount and live", "SubtitleStyle.current(appContext).mpvOptions()" in full.substringBefore(live) &&
+            "val style = SubtitleStyle.current(appContext)" in live && "downloadedCaptions.restyle(style)" in live &&
+            "for ((name, value) in style.mpvOptions())" in live && "mpv.setPropertyString(name, value)" in live)
         val style = main("player/PlayerSettings")
         assertTrue("Full position, text and box", listOf("sub-pos", "sub-bold", "sub-border-style").all { it in style })
     }
