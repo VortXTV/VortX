@@ -233,6 +233,43 @@ enum MobileProbe {
     }
 }
 
+/// The harness supplies the two real Info guards and the coordinator's load-token check.
+@MainActor final class GapHostFixture {
+    enum Phase { case active, inactive }
+    enum Panel { case info }
+    struct Advance { let issued: Bool }
+    var panel: Panel? = .info
+    var watchPartyScenePhase: Phase = .active
+    var showStats = true, playbackExited = false, leftPlayback = false
+    var loadFailed = false, castOwnsPlayback = false
+    var pendingAdvance: Advance?
+    var committedLoadToken: PlayerLoadToken? = 1
+    let coordinator = SurfaceFixture()
+    var curURL: URL?
+    var curDebridRef: DebridPlaybackRef?
+
+    func verify(_ ref: DebridPlaybackRef) {
+        curURL = ref.url
+        curDebridRef = ref
+        coordinator.player = TestEngine()
+        coordinator.nativePlaybackLease = ref.nativeUsenetLease
+        func expect(_ count: Int?) {
+            precondition(handheldMissingParts == count && tvMissingParts == count)
+        }
+        expect(3)
+        committedLoadToken = 2; expect(nil); committedLoadToken = 1
+        pendingAdvance = .init(issued: true); expect(nil); pendingAdvance = nil
+        curURL = ref.url.appendingPathComponent("different"); expect(nil); curURL = ref.url
+        coordinator.nativePlaybackLease = nil; expect(nil); coordinator.nativePlaybackLease = ref.nativeUsenetLease
+        watchPartyScenePhase = .inactive; expect(nil); watchPartyScenePhase = .active
+        showStats = false; panel = nil; expect(nil); showStats = true; panel = .info
+        castOwnsPlayback = true; precondition(handheldMissingParts == nil); castOwnsPlayback = false
+        loadFailed = true; expect(nil); loadFailed = false
+        expect(3)
+        leftPlayback = true; playbackExited = true; expect(nil)
+    }
+}
+
 @main @MainActor
 enum EmbeddedNzbIntegration {
     static func waitFor(_ ready: () -> Bool) async throws {
@@ -290,7 +327,20 @@ enum EmbeddedNzbIntegration {
             if version == "1" { precondition(MobileProbe.snapshot.budgets.last == 30_000) }
             precondition(MobileProbe.snapshot.requestedHealth && warnings().count == 1)
             precondition(warnings()[0].contains(bytes) == (version == "1"), "gap requires exact v1")
-            normal?.nativeUsenetLease?.close()
+            guard let normal, let mounted = normal.nativeUsenetLease,
+                  mounted.selectedMissingParts(for: normal.url) == 3 else {
+                print("FAIL selected gaps did not reach the mounted playback source")
+                exit(1)
+            }
+            let commands = MobileProbe.snapshot.routes.count
+            GapHostFixture().verify(normal)
+            precondition(mounted.selectedMissingParts(for: normal.url.appendingPathComponent("other")) == nil)
+            RemoteConfig.segment.withLock { $0 = false }
+            precondition(mounted.selectedMissingParts(for: normal.url) == nil)
+            RemoteConfig.segment.withLock { $0 = true }
+            precondition(MobileProbe.snapshot.routes.count == commands)
+            mounted.close()
+            precondition(mounted.selectedMissingParts(for: normal.url) == nil)
             let before = MobileProbe.snapshot.routes.count
             resetWarnings()
             let opened = await mixed.resolvedPlaybackRef(for: local, permitsUsenetFallbackCreate: true)
@@ -324,19 +374,31 @@ enum EmbeddedNzbIntegration {
                     MobileProbe.state.withLock { $0.gap = "8"; $0.structural = report }
                     let held = await ordinary.resolvedPlaybackRef(for: local)
                     precondition(held != nil && warnings().isEmpty, "nested health contract remains exact")
+                    precondition(held.flatMap { $0.nativeUsenetLease?.selectedMissingParts(for: $0.url) } == nil)
                     held?.nativeUsenetLease?.close()
                 }
                 RemoteConfig.segment.withLock { $0 = false }
                 MobileProbe.state.withLock { $0.structural = #"{"missingParts":3}"# }
                 let off = await ordinary.resolvedPlaybackRef(for: local)
                 precondition(off != nil && !MobileProbe.snapshot.requestedHealth && warnings().isEmpty)
+                precondition(off.flatMap { $0.nativeUsenetLease?.selectedMissingParts(for: $0.url) } == nil)
                 off?.nativeUsenetLease?.close()
                 RemoteConfig.segment.withLock { $0 = true }
                 await UsenetNodeClient.OperationLease.settleCancels()
+                let beforeEdit = await ordinary.resolvedPlaybackRef(for: local)!
+                precondition(beforeEdit.nativeUsenetLease?.selectedMissingParts(for: beforeEdit.url) == 3)
+                UsenetLocalResolver.providersChanged()
+                precondition(beforeEdit.nativeUsenetLease?.selectedMissingParts(for: beforeEdit.url) == nil)
+                beforeEdit.nativeUsenetLease?.close()
+                let beforeViewer = await ordinary.resolvedPlaybackRef(for: local)!
+                precondition(beforeViewer.nativeUsenetLease?.selectedMissingParts(for: beforeViewer.url) == 3)
+                resetWarnings()
                 MobileProbe.state.withLock { $0.held = ""; $0.pause = "submit" }
                 let late = Task { await ordinary.resolvedPlaybackRef(for: local) }
                 try await waitFor { MobileProbe.snapshot.held == "submit" }
                 LegacyWatchOwnership.epoch.withLock { $0 = UUID() }
+                precondition(beforeViewer.nativeUsenetLease?.selectedMissingParts(for: beforeViewer.url) == nil)
+                beforeViewer.nativeUsenetLease?.close()
                 MobileProbe.resume.signal()
                 let retired = await late.value
                 precondition(retired == nil && warnings().isEmpty, "retired owner published segment evidence")
@@ -350,6 +412,8 @@ enum EmbeddedNzbIntegration {
         }
         RemoteConfig.segment.withLock { $0 = false }
         print("PASS saved account restrictions, protected capability versions and selected gap evidence")
+        print("PASS selected gaps follow only the admitted URL, feature, live viewer and provider without another create")
+        print("PASS both Info hosts reject a replaced load, advance, wrong lease, hidden panel, background, failure and exit")
     }
 
     static func backupChecks(saved: UsenetProviderServer, addon: FixtureStream) async throws {
@@ -839,6 +903,19 @@ enum EmbeddedNzbIntegration {
             precondition(after == before, "a legacy tap outlived its provider list")
             let unguarded = UsenetLocalResolver.captureNativeOwner()
             let guarded = unguarded.forUsenet()
+            precondition(guarded.displayCurrent?() == true)
+            ProfileStore.shared.needsPicker = true
+            ProfileStore.shared.needsPicker = false
+            let next = UsenetLocalResolver.captureNativeOwner().forUsenet()
+            precondition(next.displayCurrent?() == true)
+            ProfileStore.shared.active?.isKids = true
+            ProfileStore.shared.active?.isKids = false
+            let stillPlayable = await guarded.isCurrent()
+            guard stillPlayable, guarded.displayCurrent?() == false, next.displayCurrent?() == false else {
+                FileHandle.standardError.write(Data("FAIL legacy advisory survived a picker or child transition\n".utf8))
+                exit(1)
+            }
+            print("PASS picker and same-ID child changes retire legacy advisories without changing playback")
             precondition(UsenetProviderStore.save(.init(servers: [saved]), ownerCapture: capture))
             let unaffected = await unguarded.isCurrent()
             let revoked = await guarded.isCurrent()

@@ -173,26 +173,24 @@ enum UsenetNodeClient {
         let enabled: @Sendable () -> Bool
         let warn: @Sendable (Int) -> Void
         var warnBytes: (@Sendable (Int, Int64) -> Void)?
-
-        private static func integer(_ field: Any?) -> Int? {
-            guard let value = field as? NSNumber, CFGetTypeID(value) == CFNumberGetTypeID(),
-                  !CFNumberIsFloatType(value) else { return nil }
-            return value as? Int
-        }
+        var displayCurrent: (@MainActor @Sendable () -> Bool)?
 
         func supported(by data: Data) -> Bool {
-            guard enabled(), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            guard enabled(), data.count <= 2 * 1024 * 1024, let object = try? OwnerHistoryExactJSON.Object(data)
                 else { return false }
-            return Self.integer(object["segmentHealth"]) == 1
+            return object["segmentHealth"] == Data("1".utf8)
         }
 
-        static func warning(in object: [String: Any], key: String) -> Int? {
+        static func warning(in data: Data, key: String) -> Int? {
             // The versioned response uses a 16-byte hex key. Older opaque keys still play.
             guard key.utf8.count == 32, key.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-                  object["error"] == nil, let report = object["segmentHealth"] as? [String: Any],
-                  report.count == 1, let count = integer(report["missingParts"]), (1...Int(Int32.max)).contains(count)
+                  data.count <= 2 * 1024 * 1024, let object = try? OwnerHistoryExactJSON.Object(data),
+                  object["error"] == nil, let field = object["segmentHealth"],
+                  let report = try? OwnerHistoryExactJSON.Object(field), report.fields.count == 1,
+                  let raw = report["missingParts"], raw.count <= 10, raw.allSatisfy({ (48...57).contains($0) }),
+                  let count = Int32(String(decoding: raw, as: UTF8.self)), count > 0
                 else { return nil }
-            return count
+            return Int(count)
         }
     }
 
@@ -550,6 +548,21 @@ enum UsenetNodeClient {
         private let lock = NSLock()
         private var closed = false
         private var mediaURL: URL?
+        private var selectedGap: (url: URL, count: Int, current: @MainActor @Sendable () -> Bool)?
+
+        /// This hint belongs to the exact open, never to a source row, post or later selection.
+        fileprivate func rememberGap(_ count: Int, for url: URL, health: SegmentHealth) {
+            guard let displayCurrent = health.displayCurrent else { return }
+            let enabled = health.enabled
+            lock.withLock {
+                if !closed { selectedGap = (url, count, { enabled() && displayCurrent() }) }
+            }
+        }
+
+        @MainActor func selectedMissingParts(for url: URL) -> Int? {
+            guard let gap = lock.withLock({ selectedGap }), gap.url == url, gap.current(), !isClosed else { return nil }
+            return gap.count
+        }
 
         /// A matching loopback address alone says nothing about who launched a
         /// stream. Keep only the issued media URL in its original in-memory lease.
@@ -678,6 +691,7 @@ enum UsenetNodeClient {
                 guard !closed else { return nil }
                 Self.registry.beginCancel(id)
                 closed = true
+                selectedGap = nil
                 monitor?.cancel()
                 monitor = nil
                 let observers = closeObservers
@@ -993,9 +1007,10 @@ enum UsenetNodeClient {
         guard let streamURL = URL(string: "\(origin.appendingPathComponent("nzb/stream").absoluteString)?key=\(encodedKey)") else {
             throw ClientError.badResponse
         }
-        if let segmentHealth, let count = SegmentHealth.warning(in: object, key: key) {
+        if let segmentHealth, let count = SegmentHealth.warning(in: data, key: key) {
             try await lease.validateOwner()
             if segmentHealth.enabled(), !Task.isCancelled, !lease.isClosed, ContinuousClock.now < deadline {
+                lease.rememberGap(count, for: streamURL, health: segmentHealth)
                 if let selectedGapBytes, let warnBytes = segmentHealth.warnBytes {
                     warnBytes(count, selectedGapBytes)
                 } else {

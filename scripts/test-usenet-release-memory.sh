@@ -86,7 +86,7 @@ printf '%s\n' 'Usenet release memory, report and vocabulary'
 grep -Fq 'memory.engineAnswersStale(nzbURLs: nzbURLs, generation: asked)' "$release_dir/resolver.swift"
 if grep -q 'recordDead' "$release_dir/resolver.swift"; then echo 'The resolver records dead from a report' >&2; exit 1; fi
 nice -n 15 xcrun swiftc "${swift_flags[@]}" \
-  app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift \
+  app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/OwnerHistoryExactJSON.swift \
   app/SourcesShared/UsenetReleaseMemory.swift app/SourcesShared/UsenetRoutingPolicy.swift \
   "$release_dir/resolver.swift" app/Tests/UsenetReleaseMemoryTests.swift -o "$release_dir/memory"
 run_check 'the usenet release memory checks' "$release_dir/memory"
@@ -135,7 +135,7 @@ printf '%s\n' 'PASS: the forget in settings calls UsenetReleaseOutcomes.forgetOn
 
 printf '%s\n' 'Usenet outcome contract (the engine samples in scripts/fixtures/usenet-release-outcomes-v1.json)'
 nice -n 15 xcrun swiftc "${swift_flags[@]}" \
-  app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift \
+  app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/OwnerHistoryExactJSON.swift \
   app/SourcesShared/UsenetReleaseMemory.swift app/SourcesShared/UsenetReleaseOutcomes.swift \
   app/Tests/UsenetOutcomeContractTests.swift -o "$release_dir/contract"
 run_check 'the usenet outcome contract checks' "$release_dir/contract"

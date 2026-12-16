@@ -3737,7 +3737,9 @@ fun PlayerScreen(
                                     },
                                 )
                                 rows = when {
-                                    serverFile == null -> details
+                                    serverFile == null -> selectedFilePlaybackInfo(details, currentPlayable) {
+                                        current() && playbackInfoActive() && sourceSwitchState.playable === currentPlayable
+                                    }
                                     !current() || !playbackInfoActive() || engine !is ExoPlayerEngine -> emptyList()
                                     serverRead is com.vortx.android.mediaserver.JellyfinVideoRoute ->
                                         listOf(context.getString(R.string.jf_video_provider) to
@@ -4409,7 +4411,12 @@ fun PlayerScreen(
                 }
             },
             // Recheck ownership before handing the current sample to either host.
-            playbackInfo = { if (playbackInfoActive()) infoRows else emptyList() },
+            playbackInfo = {
+                selectedFilePlaybackInfo(infoRows, currentPlayable) {
+                    playbackInfoActive() && sourceSwitchState.playable === currentPlayable &&
+                        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                }
+            },
             serverVideoChoices = serverVideoChoices,
             serverStereoTrack = {
                 if (serverFile?.editionHandle == null || serverRead == null || controlSheet.value != ControlSheet.AUDIO ||

@@ -12,13 +12,13 @@ swift_flags=(-parse-as-library -swift-version 6 -strict-concurrency=complete -wa
   -module-cache-path "$transport_test_dir/module-cache")
 printf '%s\n' 'Native transport policy and client'
 nice -n 15 xcrun swiftc "${swift_flags[@]}" \
-  app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift \
+  app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/OwnerHistoryExactJSON.swift \
   app/Tests/NativeTransportTests.swift -o "$transport_test_dir/transport"
 "$transport_test_dir/transport"
 python3 test/native-transport-redirect.py "$transport_test_dir/transport"
 printf '%s\n' 'Native client wire integration'
 nice -n 15 xcrun swiftc "${swift_flags[@]}" \
-  app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift \
+  app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/OwnerHistoryExactJSON.swift \
   app/Tests/UsenetNodeClientIntegrationTests.swift -o "$transport_test_dir/native-client"
 "$transport_test_dir/native-client"
 printf '%s\n' 'Mac native-only bootstrap'

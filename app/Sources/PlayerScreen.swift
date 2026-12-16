@@ -14574,6 +14574,14 @@ struct PlayerScreen: View {
 
     // MARK: - Selection sheet (panels)
 
+    private var selectedMissingParts: Int? {
+        guard panel == .info, watchPartyScenePhase == .active, !playbackExited, !loadFailed, !castOwnsPlayback,
+              pendingAdvance?.issued != true, callbackBelongsToCommittedMedia(committedLoadToken),
+              let media = curURL, curDebridRef?.url == media, let lease = curDebridRef?.nativeUsenetLease,
+              coordinator.nativePlaybackLease === lease else { return nil }
+        return lease.selectedMissingParts(for: media)
+    }
+
     private func selectionSheet(_ p: Panel) -> some View {
         ZStack(alignment: .bottom) {
             VortXModalShield().ignoresSafeArea().onTapGesture { close() }
@@ -14603,6 +14611,11 @@ struct PlayerScreen: View {
                 } else {
                     ScrollView {
                         VStack(spacing: 0) {
+                            if p == .info, curDebridRef?.nativeUsenetLease != nil {
+                                UsenetMediaGapRow { selectedMissingParts }
+                                    .padding(.horizontal)
+                                    .foregroundStyle(.white)
+                            }
                             ForEach(panelRows) { row in
                                 panelRow(row)
                             }

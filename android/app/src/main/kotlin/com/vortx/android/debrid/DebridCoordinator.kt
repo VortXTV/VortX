@@ -20,6 +20,7 @@ import com.vortx.android.usenet.ProtectedNzbRuntime
 import com.vortx.android.usenet.ProtectedNzbCommands
 import com.vortx.android.usenet.NativeNzbRouting
 import com.vortx.android.usenet.NativeNzbTransport
+import com.vortx.android.usenet.NzbPlaybackLifetime
 import com.vortx.android.usenet.UsenetFallbackCreates
 import com.vortx.android.usenet.UsenetLoginBlock
 import com.vortx.android.usenet.UsenetReleaseMemory
@@ -430,7 +431,10 @@ internal class DebridCoordinator(
             val current = { playbackIsCurrent() && playbackLifetimeIsCurrent() && credentialsCurrent() &&
                 (protectedRuntime == null || (epoch != null && PlaybackOwnerEpoch.isCurrent(epoch) &&
                     pinned.get()?.valid() != false)) }
-            val playbackCurrent = { playbackLifetimeIsCurrent() && credentialsCurrent() }
+            val retained = (playbackLifetimeIsCurrent as? NzbPlaybackLifetime)?.retained
+            val playbackCurrent = NzbPlaybackLifetime({ playbackLifetimeIsCurrent() && credentialsCurrent() }) {
+                retained?.invoke() == true && credentialsCurrent()
+            }
             // What each own-provider attempt heard about the release, for this device's release memory.
             val releaseMemory = UsenetReleaseMemory.installed()
             val memoryGeneration = releaseMemory?.engineGeneration

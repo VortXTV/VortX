@@ -284,6 +284,6 @@ nice -n 15 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=c
 shasum -a 256 app/Sources/Player/MPVMetalViewController.swift app/Sources/Player/MPVTLSOptions.swift \
     app/Sources/Player/CacheShedPolicy.swift app/Sources/PlayerScreen.swift app/SourcesTV/TVPlayerView.swift \
     app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift app/SourcesShared/CoreModels.swift \
-    app/SourcesShared/UsenetNodeClient.swift \
+    app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/OwnerHistoryExactJSON.swift \
     app/Tests/ApplePlaybackProfileLifecycleTests.swift "$test_dir/Generated.swift" \
     scripts/test-apple-playback-profile-lifecycle.sh

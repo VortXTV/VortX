@@ -142,6 +142,25 @@ enum UsenetProviderStore {
     }
 }
 
+/// A paused player may have no clock ticks. Recheck ownership while Info is on screen,
+/// without retaining the report in the cached source rows or changing any controls.
+struct UsenetMediaGapRow: View {
+    let currentCount: @MainActor () -> Int?
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            if let count = currentCount() {
+                HStack(spacing: 12) {
+                    Text("Missing parts")
+                    Spacer(minLength: 8)
+                    Text(verbatim: String(count)).monospacedDigit()
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+}
+
 // MARK: - Local NNTP resolver
 
 /// Turns a bare-NZB source into a loopback stream URL by driving the embedded streaming server's dormant
@@ -287,23 +306,28 @@ enum UsenetLocalResolver {
         #endif
         fileprivate var providers: UUID?
         fileprivate var limitsViewer: String?
+        fileprivate(set) var displayCurrent: (@MainActor @Sendable () -> Bool)?
 
         func forUsenet() -> Self {
             guard let providers else { return self }
-            let failure: @Sendable () async -> String? = {
-                if let stale = await failedCheck() { return stale }
+            let providerFailure: @MainActor @Sendable () -> String? = {
                 #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
                 if viewerFence?() == false { return "profile" }
                 if providerFence?() == false { return "provider_revision" }
-                if let limitsViewer, await VortxNativeServer.limitsViewer(credential) != limitsViewer { return "profile" }
+                if let limitsViewer, VortxNativeServer.limitsViewer(credential) != limitsViewer { return "profile" }
                 #endif
-                return await UsenetLocalResolver.providerRevision == providers ? nil : "provider_revision"
+                return UsenetLocalResolver.providerRevision == providers ? nil : "provider_revision"
             }
+            let failure: @Sendable () async -> String? = {
+                if let stale = await failedCheck() { return stale }
+                return await providerFailure()
+            }
+            let current: @MainActor @Sendable () -> Bool = { displayCurrent?() == true && providerFailure() == nil }
             #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
             return Self(credential: credential, isCurrent: { await failure() == nil },
-                        failedCheck: failure, admission: admission, limitsViewer: limitsViewer)
+                        failedCheck: failure, admission: admission, limitsViewer: limitsViewer, displayCurrent: current)
             #else
-            return Self(credential: credential, isCurrent: { await failure() == nil }, failedCheck: failure)
+            return Self(credential: credential, isCurrent: { await failure() == nil }, failedCheck: failure, displayCurrent: current)
             #endif
         }
 
@@ -326,6 +350,13 @@ enum UsenetLocalResolver {
         let credential = CredentialScopeRegistry.shared.capture()
         let failure = nativeOwnerFailure(capture: credential)
         let coherent = CredentialScopeRegistry.shared.isCurrent(credential)
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        // A round trip through the picker may retain the same profile ID. On legacy
+        // routes the fence retires only the display proof, never a playable stream.
+        let viewer = UsenetViewerFence.capture() ?? { false }
+        #else
+        let viewer: @Sendable () -> Bool = { false }
+        #endif
         let captured = NativeOwner(credential: credential,
                            isCurrent: {
                                guard coherent else { return false }
@@ -334,13 +365,12 @@ enum UsenetLocalResolver {
                            failedCheck: {
                                guard coherent else { return "credential" }
                                return await failure()
-                           }, providers: providerRevision)
+                           }, providers: providerRevision, displayCurrent: { coherent && viewer() && failure() == nil })
         #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
         var owner = captured
         guard let session = VortxNativeServer.protectedSession else { return captured }
         owner.limitsViewer = VortxNativeServer.limitsViewer(credential)
         owner.providerFence = session.providerFence()
-        let viewer = UsenetViewerFence.capture() ?? { false }
         owner.viewerFence = viewer
         if coherent, let epoch = LegacyWatchOwnership.captureApplicationEpoch(),
            let witness = CoreBridge.shared.captureNativePlaybackReadCapability(.capture(core: CoreBridge.shared)) {
@@ -489,7 +519,7 @@ enum UsenetLocalResolver {
                         DiagnosticsLog.log("usenet", "Selected media may be incomplete. Missing parts=\(count)")
                     }, warnBytes: { count, bytes in
                         DiagnosticsLog.log("usenet", "Selected media may be incomplete. Missing parts=\(count), selected gap bytes=\(bytes)")
-                    }), complete: complete, ownerIsCurrent: playbackOwner
+                    }, displayCurrent: owner?.displayCurrent), complete: complete, ownerIsCurrent: playbackOwner
                 )
             }
             do {
@@ -578,7 +608,7 @@ enum UsenetLocalResolver {
 
     /// The same captured authority as `nativeOwnerCheck`, naming the first check that no longer holds.
     @MainActor
-    static func nativeOwnerFailure(capture: CredentialScopeRegistry.Capture) -> @Sendable () async -> String? {
+    static func nativeOwnerFailure(capture: CredentialScopeRegistry.Capture) -> @MainActor @Sendable () -> String? {
         let target = PlaybackMutationTarget.capture(core: CoreBridge.shared)
         let profileID = ProfileStore.shared.activeID
         return { @MainActor in

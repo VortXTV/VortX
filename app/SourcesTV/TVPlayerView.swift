@@ -3973,8 +3973,20 @@ struct TVPlayerView: View {
     }
 
     /// Live playback numbers, top-left, refreshed every second while visible.
+    private var selectedMissingParts: Int? {
+        guard showStats, watchPartyScenePhase == .active, !leftPlayback, !loadFailed,
+              pendingAdvance?.issued != true, callbackBelongsToCommittedMedia(committedLoadToken),
+              let media = curURL, curDebridRef?.url == media, let lease = curDebridRef?.nativeUsenetLease,
+              coordinator.nativePlaybackLease === lease else { return nil }
+        return lease.selectedMissingParts(for: media)
+    }
+
     private var statsOverlay: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if curDebridRef?.nativeUsenetLease != nil {
+                UsenetMediaGapRow { selectedMissingParts }
+                    .foregroundStyle(Theme.Palette.textPrimary)
+            }
             ForEach(statsRows, id: \.0) { row in
                 HStack(spacing: 12) {
                     Text(row.0).foregroundStyle(Theme.Palette.textTertiary)

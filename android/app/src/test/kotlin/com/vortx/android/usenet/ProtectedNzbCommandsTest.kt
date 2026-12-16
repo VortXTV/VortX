@@ -655,8 +655,31 @@ class ProtectedNzbCommandsTest {
                     """{"kind":"reply","status":200,"body":{"key":"$key","segmentHealth":$report$field}}"""
                 }
                 val source = DebridCoordinator.DebridCandidate(nzbUrls = trial.urls)
-                val result = runCatching { trial.coordinator(modes, control).resolvePlaybackRef(source) }
-                if (stale) assertTrue(result.isFailure) else requireNotNull(result.getOrThrow()).progressiveSession?.close()
+                var rendering: Thread? = null
+                var workerPolls = 0
+                val result = runCatching { trial.coordinator(modes, control).resolvePlaybackRef(source,
+                    playbackLifetimeIsCurrent = NzbPlaybackLifetime({
+                        if (Thread.currentThread() === rendering) workerPolls++
+                        true
+                    }) { true }) }
+                if (stale) assertTrue(result.isFailure) else {
+                    val ref = requireNotNull(result.getOrThrow())
+                    val lease = requireNotNull(ref.progressiveSession)
+                    try {
+                        val calls = f.payloads.size
+                        rendering = Thread.currentThread()
+                        assertEquals(if (expected == null) null else 3, lease.selectedNzbMissingParts(ref.url))
+                        assertEquals("Info must never poll the worker lifetime", 0, workerPolls)
+                        assertNull(lease.selectedNzbMissingParts(ref.url + "other"))
+                        trial.health = false
+                        assertNull(lease.selectedNzbMissingParts(ref.url))
+                        trial.health = true
+                        trial.revision++
+                        assertNull(lease.selectedNzbMissingParts(ref.url))
+                        assertEquals(calls, f.payloads.size)
+                    } finally { lease.close() }
+                    assertNull(lease.selectedNzbMissingParts(ref.url))
+                }
                 assertEquals(listOfNotNull(expected), trial.diagnostics)
             } finally { control.stop(); control.settle(); trial.scope.cancel() }
         }

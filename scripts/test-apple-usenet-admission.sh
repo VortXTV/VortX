@@ -66,6 +66,7 @@ sed 's/#if os(macOS)/#if USENET_ADMISSION_MAC/g' "$usenet_test_dir/availability-
   printf '%s\n' 'let resumingCloudJob = false'
   sed -n 's/^[[:space:]]*if !torBoxHasItCached, !resumingCloudJob, \((.*)\) {/    return !torBoxHasItCached \&\& !resumingCloudJob \&\& \1/p' app/SourcesShared/DebridResolver.swift
   printf '%s\n' '}'
+  printf '%s\n' 'enum UsenetViewerFence { static func capture() -> (@Sendable () -> Bool)? { nil } }'
   sed -n '/^enum UsenetLocalResolver {/,/^\/\/ MARK: - Settings screen/p' app/SourcesShared/UsenetProvider.swift | sed '$d'
 } > "$usenet_test_dir/production-methods.swift"
 for marker in 'struct CoreStream:' 'static func playableTorrentFileIndex(' 'static func firstPlayable(' \
@@ -90,7 +91,7 @@ for variant in mobile mac lite; do
     "$usenet_test_dir/availability.swift" "$usenet_test_dir/production-methods.swift" \
     app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/UsenetProviderConfiguration.swift \
     app/SourcesShared/UsenetRoutingPolicy.swift app/SourcesShared/NativeTransportPolicy.swift \
-    app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/UsenetReleaseMemory.swift \
+    app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/OwnerHistoryExactJSON.swift app/SourcesShared/UsenetReleaseMemory.swift \
     app/SourcesShared/UsenetReleaseOutcomes.swift \
     app/Tests/AppleNZBOwnerFixture.swift app/Tests/AppleUsenetAdmissionTests.swift \
     -o "$usenet_test_dir/$variant"

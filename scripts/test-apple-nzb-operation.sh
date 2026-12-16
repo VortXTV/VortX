@@ -41,6 +41,7 @@ else
   if [[ -n $warm_baseline ]]; then baseline_flag+=(-D NZB_WARM_CAPTURE_BASELINE); fi
   {
     printf '%s\n' 'import Foundation'
+    printf '%s\n' '#if !VORTX_PROTECTED_CONTROL_TEST' 'enum UsenetViewerFence { static func capture() -> (@Sendable () -> Bool)? { nil } }' '#endif'
     sed -n '/^enum UsenetLocalResolver {/,/^\/\/ MARK: - Settings screen/p' app/SourcesShared/UsenetProvider.swift | sed '$d'
     sed -n '/^struct DebridPlaybackRef: /,/^}/p' app/SourcesShared/DebridResolver.swift
     # Exercise the actual receipt code, backed only by the in-memory fixture.
@@ -222,6 +223,14 @@ if [[ $protected_test == 1 ]]; then
       'struct NoMultipart { func event(_ name: String, data: Any?, token: Int, on: any PlexMultipartDecoder) -> (String, Any?)? { fatalError("unexpected Plex event") } }' \
       '@MainActor class TestEngine: PlayerEngine { let activeLoadToken: Int? = 1; var nativeMediaAdmission: (@Sendable () -> Bool)? }' \
       'final class AVPlayerEngineController: TestEngine {}' 'final class MPVMetalViewController: TestEngine {}'
+    sed -n '/^struct UsenetMediaGapRow: View {$/,/^}/p' app/SourcesShared/UsenetProvider.swift
+    printf '%s\n' 'extension GapHostFixture {'
+    sed -n '/^    private func callbackBelongsToCommittedMedia(/,/^    }/p' app/Sources/PlayerScreen.swift
+    sed -n '/^    private var selectedMissingParts: Int? {$/,/^    }/p' app/Sources/PlayerScreen.swift \
+      | sed 's/private var selectedMissingParts/var handheldMissingParts/'
+    sed -n '/^    private var selectedMissingParts: Int? {$/,/^    }/p' app/SourcesTV/TVPlayerView.swift \
+      | sed 's/private var selectedMissingParts/var tvMissingParts/'
+    printf '%s\n' '}'
     printf '%s\n' '@MainActor final class DelayedMountFixture {' \
       'weak var nativePlaybackLease: UsenetNodeClient.OperationLease?' 'var playUrl: URL?' 'var loaded: URL?' \
       'var playStartOrigin: Double?' 'var playHeaders: [String: String]?' 'var playUrlLive = false' \
@@ -262,6 +271,6 @@ if [[ $protected_test == 1 ]]; then
   exit 0
 fi
 nice -n 15 xcrun swiftc "${swift_flags[@]}" "${baseline_flag[@]}" \
-  app/SourcesShared/NativeTransportPolicy.swift "$nzb_operation_dir/client.swift" \
+  app/SourcesShared/NativeTransportPolicy.swift "$nzb_operation_dir/client.swift" app/SourcesShared/OwnerHistoryExactJSON.swift \
   "$nzb_operation_dir/hooks.swift" "${additional_sources[@]}" app/Tests/AppleNZBOperationTests.swift -o "$nzb_operation_dir/operation"
 python3 test/apple-nzb-operation-http.py "$nzb_operation_dir/operation"

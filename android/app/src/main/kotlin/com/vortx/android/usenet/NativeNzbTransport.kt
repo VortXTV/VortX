@@ -44,6 +44,28 @@ internal class NativeNzbPlayback(val url: String, val lease: AutoCloseable, val 
     override fun toString(): String = "NativeNzbPlayback(<local lease>)"
 }
 
+/** Full playback polling is worker-only. A renderer needs a separately retained, in-memory proof. */
+internal class NzbPlaybackLifetime(worker: () -> Boolean, val retained: () -> Boolean) : () -> Boolean by worker
+
+/** Local to one successful open. Do not attach the report to a listing, a reusable key or history. */
+internal sealed class NzbMediaLease : AutoCloseable {
+    private class Gap(val url: String, val parts: Int, val current: () -> Boolean)
+    @Volatile private var gap: Gap? = null
+
+    fun rememberGap(url: String, count: Int, lifetime: (() -> Boolean)?, open: () -> Boolean) {
+        val retained = (lifetime as? NzbPlaybackLifetime)?.retained ?: return
+        if (count > 0 && gap == null) gap = Gap(url, count) { open() && retained() && open() }
+    }
+
+    fun missingParts(url: String): Int? {
+        val selected = gap?.takeIf { it.url == url } ?: return null
+        return selected.parts.takeIf { runCatching(selected.current).getOrDefault(false) }
+    }
+}
+
+internal fun AutoCloseable?.selectedNzbMissingParts(url: String): Int? =
+    (this as? NzbMediaLease)?.missingParts(url)
+
 /** Credential control is literal-loopback, proxy-free and redirect-free, including the capability probe. */
 internal class NativeNzbTransport(
     private val serverBase: suspend () -> String?,
@@ -179,6 +201,8 @@ internal class NativeNzbTransport(
                 val count = missingParts
                 if (count != null && segmentHealthEnabled() && admission() &&
                     currentCoroutineContext().isActive && operation?.isOpen == true) {
+                    val lease = operation
+                    lease.rememberGap(it.url, count, playbackIsCurrent) { lease.isOpen && segmentHealthEnabled() }
                     DiagnosticsLog.log("usenet", "selected_media missingParts=$count")
                 }
             }
@@ -249,7 +273,7 @@ internal class NativeNzbTransport(
      * its way to the engine ([settleOperationCancels]).
      */
     private inner class Operation(private val base: String, val id: String,
-        playbackIsCurrent: () -> Boolean) : AutoCloseable {
+        playbackIsCurrent: () -> Boolean) : NzbMediaLease() {
         private val closed = AtomicBoolean(false)
         val isOpen: Boolean get() = !closed.get()
         private val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.Default)

@@ -13,6 +13,7 @@ import com.vortx.android.model.StreamSource
 import com.vortx.android.model.SubtitleRequestMetadata
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.usenet.UsenetProviderStore
+import com.vortx.android.usenet.NzbPlaybackLifetime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -109,6 +110,17 @@ internal fun mediaAdmission(provider: (() -> Boolean)?, local: (() -> Boolean)?,
     return { provider?.invoke() != false && live() && local() }
 }
 
+/** The picker can reopen and select the same profile while a viewer keeps an old Info panel. */
+internal fun nzbPlaybackLifetime(worker: () -> Boolean, retained: (() -> Boolean)?,
+    profileAccess: () -> Any?): NzbPlaybackLifetime {
+    val viewer = PlaybackOwnerEpoch.capture()
+    val access = profileAccess()
+    return NzbPlaybackLifetime(worker) {
+        viewer != null && PlaybackOwnerEpoch.isCurrent(viewer) && access != null &&
+            profileAccess() === access && retained?.invoke() == true
+    }
+}
+
 internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackResolver {
     private val context = context.applicationContext
     private val keys by lazy { DebridKeys(this.context) }
@@ -158,6 +170,10 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
             direct != null -> direct
             source.isUsenet -> {
                 val target = source.usenetResolveTarget(episode)
+                val lifetime = playbackIsCurrent as? NativePlaybackLifetime
+                val nzbOwner = nzbPlaybackLifetime(playbackIsCurrent, lifetime?.let { it::retained }) {
+                    com.vortx.android.profile.ProfileStore.sharedOrNull()?.preparedPlaybackAccess
+                }
                 // The viewer's TorBox wait, handed down by the detail page; only a tapped source ever reads it.
                 val tappedWait = if (permitsUsenetFallbackCreate) currentCoroutineContext()[TorBoxUsenetWaitElement]?.wait else null
                 val result = try {
@@ -167,7 +183,7 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                         playbackIsCurrent = {
                             isCurrent() && (guarded == null || (epoch != null && PlaybackOwnerEpoch.isCurrent(epoch)))
                         }, usenetWait = tappedWait,
-                        playbackLifetimeIsCurrent = playbackIsCurrent,
+                        playbackLifetimeIsCurrent = nzbOwner,
                         permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (error: Exception) { throw usenetPlaybackFailure(error) }

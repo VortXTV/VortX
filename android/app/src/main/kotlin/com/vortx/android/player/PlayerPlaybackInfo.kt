@@ -2,7 +2,10 @@ package com.vortx.android.player
 
 import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
+import com.vortx.android.usenet.NzbMediaLease
+import com.vortx.android.usenet.selectedNzbMissingParts
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 
@@ -71,6 +74,22 @@ internal fun PlayerState.matchesDecodedAudio(): Boolean {
     return metadata.audioSelected && metadata.audioTrackId == track.id &&
         (inputLanguage == null || trackLanguage == null || inputLanguage == trackLanguage) &&
         (track.channels <= 0 || metadata.audioChannels <= 0 || track.channels == metadata.audioChannels)
+}
+
+private const val MISSING_PARTS = "Missing parts"
+
+/** Sample with Info so a paused screen updates even if decoder rows stay equal. Recheck on display. */
+internal fun selectedFilePlaybackInfo(
+    rows: List<Pair<String, String>>, playable: Playable, active: () -> Boolean,
+): List<Pair<String, String>> {
+    if (rows.isEmpty() || !active()) return emptyList()
+    val lease = playable.playbackLease as? NzbMediaLease
+    val missing = if (lease != null && playable.providerIsCurrent()) lease.selectedNzbMissingParts(playable.url) else null
+    if (!active()) return emptyList()
+    val prior = rows.first().takeIf { it.first == MISSING_PARTS }
+    if (prior?.second == missing?.toString()) return rows
+    val details = if (prior == null) rows else rows.drop(1)
+    return if (missing == null) details else listOf(MISSING_PARTS to missing.toString()) + details
 }
 
 /** Recheck the same physical mount and tracks around the live reads. Transport ticks alone are harmless. */

@@ -196,7 +196,7 @@ internal class ProtectedNzbRuntime(
         }
 
         /** Register before submit and retain until native removal or exact owner retirement. */
-        private inner class Operation(val live: () -> Boolean) : AutoCloseable {
+        private inner class Operation(val live: () -> Boolean) : NzbMediaLease() {
             private var lease: ProtectedNzbCommands.Lease? = null
             private var closed = false
             private var removing = false
@@ -294,6 +294,9 @@ internal class ProtectedNzbRuntime(
                 if (!allowed() || !operation.open()) throw NativeNzbRouting.ControlUnavailable()
                 currentCoroutineContext().ensureActive()
                 if (missingParts != null && healthEnabled() && allowed() && operation.open()) {
+                    operation.rememberGap(playback.url, missingParts, lifetime) {
+                        operation.open() && healthEnabled() && mediaCurrent() && permitted() && admitted()
+                    }
                     val bytes = gapBytes?.takeIf { readable() }?.let { " selectedGapBytes=$it" }.orEmpty()
                     logHealth("selected_media missingParts=$missingParts$bytes")
                 }
