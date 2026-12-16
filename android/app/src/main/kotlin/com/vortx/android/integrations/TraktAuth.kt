@@ -219,7 +219,9 @@ object TraktAuth {
                 current() && (checkInEpoch == null || currentSessionEpoch() == checkInEpoch) &&
                     !original.token.isExpired && currentStoredToken()?.lineage == original.lineage
             }, API_BASE + action.path, TraktSyncSupport.headers(original.token.accessToken),
-                if (action == TrackerCall.DELETE) null else body) ?: return@post null
+                if (action == TrackerCall.DELETE) null else body,
+                ready = if (manual) null else ({ !original.token.isExpired && current.approve() }),
+            ) ?: return@post null
             if (action == TrackerCall.CHECK_IN && response.status == 409) {
                 onConflict?.invoke(TraktCheckIn.Conflict.from(response.body))
             }

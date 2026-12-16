@@ -25,7 +25,7 @@ class PlaybackScrobblerTest {
         var result: suspend (TrackerCall) -> Int = { 201 }
         val route = TrackerRoute({ current }) { action, body, admitted ->
             beforeIo(action)
-            if (!admitted()) null else {
+            if (!admitted.approve() || !admitted()) null else {
                 sent += action to body
                 result(action)
             }
@@ -295,6 +295,36 @@ class PlaybackScrobblerTest {
         }
         assertEquals(listOf(TrackerCall.START), original.actions)
         assertTrue(watched.actions.isEmpty())
+    }
+
+    @Test fun providerRetirementAndRefreshOnlyRoutesCannotRunTheDecision() {
+        var account = 1
+        val events = mutableListOf<String>()
+        val retired = TrackerRoute({ true }) { _, _, current ->
+            check(current())
+            check(account == 2)
+            null
+        }
+        var refreshes = 0
+        val expired = TrackerRoute({ true }) { _, _, current ->
+            if (current()) refreshes++
+            null
+        }
+        runBlocking {
+            val trial: (JSONObject) -> com.vortx.android.engine.OHJson.Obj? = { input ->
+                events += input.getString("event")
+                null
+            }
+            val queued = PlaybackScrobbler(this, movie, retired, retired, trial = trial)
+            queued.start(at(0.0))
+            queued.pause(at(15.0))
+            queued.stop(at(90.0))
+            account = 2
+            val refresh = PlaybackScrobbler(this, movie, expired, null, trial = trial)
+            refresh.start(at(0.0))
+        }
+        assertEquals(1, refreshes)
+        assertEquals(emptyList<String>(), events)
     }
 
     @Test fun disabledOrRetiredRoutesNeverRunTheTrialAndDriftCannotAddHistory() {

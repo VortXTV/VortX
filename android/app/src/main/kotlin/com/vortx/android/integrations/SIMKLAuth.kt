@@ -149,13 +149,14 @@ object SIMKLAuth {
 
     internal fun playbackPost(account: SessionOwnerSnapshot.Account): PlaybackPost? {
         if (!isConfigured) return null
-        val snapshot = tokenMutations.snapshotForOwner(account) { tokenStore?.validToken() } ?: return null
-        val token = snapshot.value ?: return null
+        val snapshot = tokenMutations.snapshotForOwner(account) { tokenStore?.playbackToken() } ?: return null
+        val (token, valid) = snapshot.value ?: return null
         return post@ { action, body, current ->
             if (action != TrackerCall.HISTORY) return@post null
             ProviderMirrorTransport.postPlayback(snapshot.operation,
                 { current() && tokenStore?.validToken() == token },
-                "$API_BASE${action.path}?${requiredQuery()}", authHeaders(token), body)?.status
+                "$API_BASE${action.path}?${requiredQuery()}", authHeaders(token), body,
+                ready = { valid() && current.approve() })?.status
         }
     }
 
@@ -303,12 +304,20 @@ object SIMKLAuth {
 
         val isSignedIn: Boolean get() = connectionState == CredentialConnectionState.CONNECTED
 
-        fun validToken(): String? {
+        private fun confirmedValues(): Map<String, String?> {
             val snapshot = store.confirmedSnapshot(ACCESS_KEY, EXPIRY_KEY)
             if (snapshot.availability == PersistentCredentialAvailability.UNAVAILABLE) {
                 throw SIMKLException.SecureStorage
             }
-            return validStoredToken(snapshot.values)
+            return snapshot.values
+        }
+
+        fun validToken(): String? = validStoredToken(confirmedValues())
+
+        fun playbackToken(): Pair<String, () -> Boolean>? {
+            val values = confirmedValues()
+            val token = validStoredToken(values) ?: return null
+            return token to { validStoredToken(values) == token }
         }
 
         fun save(accessToken: String) {

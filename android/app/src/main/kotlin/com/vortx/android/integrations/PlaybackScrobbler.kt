@@ -13,7 +13,17 @@ internal enum class TrackerCall(val path: String) {
     CHECK_IN("/checkin"), DELETE("/checkin"), HISTORY("/sync/history"),
 }
 
-internal typealias PlaybackPost = suspend (TrackerCall, String, () -> Boolean) -> Int?
+internal typealias PlaybackPost = suspend (TrackerCall, String, PlaybackAdmission) -> Int?
+
+/** Only a live, attached provider can request a decision. Earlier checks (including refresh)
+ * and the final write still use the original, independent permission. */
+internal class PlaybackAdmission(
+    private val current: () -> Boolean,
+    private val decision: (() -> Boolean)?,
+) : () -> Boolean {
+    override fun invoke() = current()
+    fun approve() = decision == null || (current() && decision() && current())
+}
 
 /** One service, its original permission and its captured credential. A refusal has no status. */
 internal class TrackerRoute(
@@ -28,8 +38,11 @@ internal class TrackerRoute(
         false
     }
 
-    suspend fun send(action: TrackerCall, body: String, permit: () -> Boolean = { true }): Int? = try {
-        if (!current() || !permit()) null else post(action, body) { current() && permit() }?.takeIf { current() }
+    suspend fun send(
+        action: TrackerCall, body: String, decision: (() -> Boolean)? = null, permit: () -> Boolean = { true },
+    ): Int? = try {
+        val admission = PlaybackAdmission({ current() && permit() }, decision)
+        if (!admission()) null else post(action, body, admission)?.takeIf { current() }
     } catch (error: CancellationException) {
         throw error
     } catch (_: Exception) {
@@ -90,11 +103,11 @@ internal class PlaybackScrobbler(
         if (trakt != null) queue.enqueue(scope) {
             if (!trakt.admitted()) return@enqueue
             val body = ref.traktPayload().put("progress", point.percent).toString()
-            receipt(action, trakt.send(decision.action, body))
+            receipt(action, trakt.send(action, body, decision = { decision.action == action }))
         }
         // Only a confirmed final position counts. Crossing 80% then seeking back is not a watch.
         if (action == TrackerCall.STOP && point.watched && simkl != null) scope.launch {
-            if (!simkl.admitted() || !decision.watched) return@launch
+            if (!simkl.admitted()) return@launch
             val title = JSONObject().put("ids", ref.trackerIds())
             if (ref.isSeries) {
                 val episode = JSONObject().put("number", ref.episode)
@@ -102,7 +115,7 @@ internal class PlaybackScrobbler(
                 title.put("seasons", JSONArray().put(season))
             }
             val body = JSONObject().put(if (ref.isSeries) "shows" else "movies", JSONArray().put(title))
-            receipt(TrackerCall.HISTORY, simkl.send(TrackerCall.HISTORY, body.toString()))
+            receipt(TrackerCall.HISTORY, simkl.send(TrackerCall.HISTORY, body.toString(), decision = { decision.watched }))
         }
     }
 }

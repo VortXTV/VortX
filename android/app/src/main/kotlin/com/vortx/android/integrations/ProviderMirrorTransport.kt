@@ -226,6 +226,7 @@ internal object ProviderMirrorTransport {
         url: String,
         headers: Map<String, String>,
         body: String?,
+        ready: (() -> Boolean)? = null,
     ): IntegrationsHttp.Response? = com.vortx.android.security.AccountFileProviderWriters
         .withEffectfulWriter<IntegrationsHttp.Response?>(null) {
             val caller = currentCoroutineContext()
@@ -246,6 +247,12 @@ internal object ProviderMirrorTransport {
                 else client.newCall(Request.Builder().url(url).tag(FirstIo::class.java, gate)
                     .apply { headers.forEach { (name, value) -> header(name, value) } }.delete(null).build())
                 if (!operation.attachOutbound(ticket)) return@withEffectfulWriter null
+                // Attachment matched the original credential and released its locks. The first-I/O
+                // gate must still claim this ticket and check permission after any decision.
+                if (ready != null) {
+                    caller.ensureActive()
+                    if (!ready()) return@withEffectfulWriter null
+                }
                 awaitDrained<IntegrationsHttp.Response?>(call, null) { response ->
                     if (!ticket.isClaimedAndCurrent() || content?.wasSubmitted() == false || response.priorResponse != null ||
                         response.networkResponse == null || response.cacheResponse != null ||
