@@ -1046,7 +1046,7 @@ def rendering_contract(provider: str) -> None:
 
     Nothing that plays or claims a fact the shelf cannot vouch for is set: no video, media option, named
     attribute, duration or date. The provider reads no preference and opens no connection. A spotlight item
-    shows the wide image and never the poster, and a poster in rows never the wide image.
+    shows only wide images. Rows keep posters first and fit validated fallback art to its own shape.
     """
     code = scan(provider, keep_literals=False)
     for name in NEVER_SET + NEVER_USED:
@@ -1060,8 +1060,15 @@ def rendering_contract(provider: str) -> None:
     poster = block(code, SECTIONED_ITEM)
     if not mentions(slot, "setImageURL") or not mentions(slot, "wide") or mentions(slot, "poster"):
         raise ValueError("a spotlight item does not take its image from the wide file alone")
-    if not mentions(poster, "setImageURL") or not mentions(poster, "poster") or mentions(poster, "wide"):
-        raise ValueError("a poster in rows does not take its image from the poster alone")
+    for mapping in ("switch item.rowArtwork", "case let .poster(url):", "case let .landscape(url):",
+                    "shelf.imageShape = .poster", "shelf.imageShape = .hdtv", "case nil:"):
+        if squeeze(poster).count(mapping) != 1:
+            raise ValueError("sectioned rows must use the validated artwork and its matching shape")
+    for scale in ("screenScale1x", "screenScale2x"):
+        if squeeze(poster).count(f"shelf.setImageURL(url, for: .{scale})") != 1:
+            raise ValueError("each scale uses the selected row image")
+    if "item.wide" in poster or "item.poster" in poster:
+        raise ValueError("an unchecked row image bypassed the artwork decision")
 
 
 def actions_contract(provider: str) -> None:
@@ -1230,6 +1237,13 @@ def _() -> None:
     rejects(rendering_contract, changed(provider, STYLE, STYLE.replace(".details", ".actions")))
     second = "        _ = TVTopShelfCarouselContent(style: .actions, items: [])\n"
     rejects(rendering_contract, changed(provider, LOAD_START, LOAD_START + second))
+
+
+@check("landscape fallback must use row artwork and cannot masquerade as a poster")
+def _() -> None:
+    provider = read(PROVIDER)
+    rejects(rendering_contract, changed(provider, "shelf.imageShape = .hdtv", "shelf.imageShape = .poster"))
+    rejects(rendering_contract, changed(provider, "switch item.rowArtwork", "switch item.wide"))
 
 
 @check("a spotlight item that shows a poster, or falls back to one, is refused")

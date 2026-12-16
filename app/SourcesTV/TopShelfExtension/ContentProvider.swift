@@ -111,13 +111,19 @@ final class ContentProvider: TVTopShelfContentProvider {
         // and series from different catalogs may share an id without sharing a shelf identifier.
         let shelf = TVTopShelfSectionedItem(identifier: item.shelfIdentifier)
         shelf.title = item.title
-        shelf.imageShape = .poster   // 2:3, matching the portrait art the snapshot carries
-        shelf.playbackProgress = item.progress   // draws the resume stripe the rail shows in-app
-
-        if let poster = item.poster, let url = URL(string: poster) {
-            // The system picks the variant per screen scale. We publish ONE art URL: the source is a
-            // single fixed-size poster, so pointing both traits at it is honest, and claiming a
-            // distinct 2x asset we do not have would gain nothing.
+        shelf.playbackProgress = item.progress
+        let image: URL?
+        switch item.rowArtwork {
+        case let .poster(url):
+            shelf.imageShape = .poster
+            image = url
+        case let .landscape(url):
+            shelf.imageShape = .hdtv
+            image = url
+        case nil:
+            image = nil
+        }
+        if let url = image {
             shelf.setImageURL(url, for: .screenScale1x)
             shelf.setImageURL(url, for: .screenScale2x)
         }

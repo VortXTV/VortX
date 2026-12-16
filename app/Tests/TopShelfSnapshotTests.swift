@@ -1966,6 +1966,25 @@ do {
         check(shown(respelled.absoluteString, in: wideDirectory) == row(wide: respelled.absoluteString),
               "the same file reached through another spelling of the container path is still inside the folder")
     }
+    func rowArt(poster: String?, wide: String?) -> TopShelfSnapshot.RowArtwork? {
+        let item = row(wide: wide).replacingPoster(poster)
+        return TopShelfSnapshot.displayable(item, artworkDirectory: artworkDirectory, wideDirectory: wideDirectory)?.rowArtwork
+    }
+    let livePoster = try stored("local-poster.jpg", in: artworkDirectory)
+    let remotePoster = URL(string: "https://fixture.invalid/good.jpeg")!
+    check(rowArt(poster: remotePoster.absoluteString, wide: real.absoluteString) == .poster(remotePoster),
+          "a valid public poster remains the first choice in rows")
+    check(rowArt(poster: livePoster.absoluteString, wide: real.absoluteString) == .poster(livePoster),
+          "a local poster still present takes precedence over wide artwork")
+    try FileManager.default.removeItem(at: livePoster)
+    for lost in [nil, livePoster.absoluteString, "http://fixture.invalid/not-safe.jpg"] {
+        check(rowArt(poster: lost, wide: real.absoluteString) == .landscape(real),
+              "a missing, purged or rejected poster falls back to the validated wide file")
+    }
+    for (wide, name) in refused {
+        check(rowArt(poster: nil, wide: wide) == nil, "a missing poster cannot expose rejected wide art: " + name)
+    }
+    check(rowArt(poster: nil, wide: nil) == nil, "the original title and actions survive without an image")
     let richStored = richItem.replacingWide(real.absoluteString)
     check(TopShelfSnapshot.displayable(richStored.replacingPoster("http://fixture.invalid/poster.jpg"),
                                        artworkDirectory: artworkDirectory, wideDirectory: wideDirectory) == richStored.replacingPoster(nil),

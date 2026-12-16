@@ -458,6 +458,11 @@ enum TopShelfSnapshot {
 
     /// One shelf row, a Continue Watching entry or a recommended title, flattened to exactly what the
     /// Top Shelf can render and what a tap needs to route back into the app.
+    enum RowArtwork: Equatable, Sendable {
+        case poster(URL)
+        case landscape(URL)
+    }
+
     struct Item: Codable, Equatable, Sendable {
         /// The engine library id (an imdb `tt…` id for most titles), used as the item's stable
         /// Top Shelf identifier and as the deep link's `id`.
@@ -481,6 +486,18 @@ enum TopShelfSnapshot {
 
         private enum CodingKeys: String, CodingKey {
             case id, type, title, poster, progress, wide, context, summary, genre
+        }
+
+        /// Called on the extension's validated rows. tvOS can evict a cached poster
+        /// independently of the wide image. Only recheck disk when there is a fallback.
+        var rowArtwork: RowArtwork? {
+            if let poster, let url = URL(string: poster) {
+                if !url.isFileURL || wide == nil || entryType(of: url.resolvingSymlinksInPath()) == .typeRegular {
+                    return .poster(url)
+                }
+            }
+            guard let wide, let url = URL(string: wide), url.isFileURL else { return nil }
+            return .landscape(url)
         }
 
         /// The four fields added at version 1 default to nil, so a call that names only the original five
