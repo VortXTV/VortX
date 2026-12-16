@@ -579,6 +579,17 @@ internal suspend fun <T> resolvePlaybackChoice(
     resolve: suspend () -> T,
 ): T = if (isCurrent == null) resolve() else withProviderPlay(isCurrent = isCurrent) { resolve() }
 
+/** Only a live tap on a server row can choose a different cut without a remembered preference. */
+internal class PlayerSwitchChoice(source: StreamSource, automatic: Boolean, private val gesture: (() -> Boolean)?) {
+    private val explicit = source.isMediaServer && !automatic
+    fun current() = !explicit || gesture?.invoke() == true
+
+    suspend fun resolve(playAdmission: (() -> Boolean)?, dispatch: suspend (Boolean) -> Result<Playable>) =
+        resolvePlaybackChoice(playAdmission) {
+            if (current()) dispatch(explicit) else Result.failure(IllegalStateException("Choose a server version to play."))
+        }
+}
+
 internal suspend fun <T> ownerBoundResult(
     expectedOwner: DebridOwnerToken?,
     currentOwner: () -> DebridOwnerToken?,
@@ -2717,8 +2728,9 @@ class DetailViewModel(
             it.supplementalEpisodes.singleOrNull { row -> row.id == request.targetId }
                 ?: return Result.failure(IllegalStateException("Episode selection expired"))
         } ?: currentModelEpisode()
-        fun manualSelectionCurrent() = manualDetail == null || (request.targetId == _selectedEpisodeId.value &&
-            manualDetail.supplementalEpisodes.any { it == episode })
+        val choice = PlayerSwitchChoice(source, automatic, switchIsCurrent)
+        fun manualSelectionCurrent() = choice.current() && (manualDetail == null || (request.targetId == _selectedEpisodeId.value &&
+            manualDetail.supplementalEpisodes.any { it == episode }))
         val actionOwner = debridKeys.ownerToken()
         val ref = if (manualDetail == null) currentMediaRef() else null
         val skipIdentity = (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
@@ -2726,7 +2738,9 @@ class DetailViewModel(
             manualSelectionCurrent() && switchIsCurrent?.invoke() == true && sourceSwitchCommitGate.isValid() &&
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
         }
-        val result = resolvePlaybackChoice(playAdmission) { resolveForOwner(source, episode, actionOwner) }
+        val result = choice.resolve(playAdmission) { explicit ->
+            resolveForOwner(source, episode, actionOwner, explicitPick = explicit)
+        }
         if (
             !manualSelectionCurrent() || selection?.accepts(source) == false || !isActionOwnerCurrent(actionOwner) ||
             !sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
@@ -3525,7 +3539,7 @@ class DetailViewModel(
         source: StreamSource,
         episode: Episode?,
         owner: DebridOwnerToken?,
-        // True only for the source row the viewer tapped on the detail page.
+        // True for a tapped detail row or a confirmed server row in the player.
         explicitPick: Boolean = false,
         download: Boolean = false,
     ): Result<Playable> {

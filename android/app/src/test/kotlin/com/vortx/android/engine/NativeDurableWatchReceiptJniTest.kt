@@ -22,6 +22,7 @@ import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.PlayerState
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.sync.SessionOwnerSnapshot
+import com.vortx.android.ui.viewmodel.PlayerSwitchChoice
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -480,6 +481,56 @@ class NativeDurableWatchReceiptJniTest {
                 } finally { result.getOrNull()?.playbackLease?.close() }
             }
         } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun playerMayExplicitlySwitchToAnotherServerEditionWithRememberingOff() = runBlocking {
+        open(Store()).use { session ->
+            val repo = NativeCatalogRepository(editionResume = ServerEditionResume({ null }, { true }) { null }) { session }
+            val fixture = EditionFixture()
+            val other = fixture.selection(hit = fixture.hit.copy(editionId = "two", partId = "two",
+                mediaSourceId = "two", streamUrl = fixture.hit.streamUrl.replace("=one", "=two")))
+            var rows = emptyList<StreamSource>()
+            repo.mediaServerStreams(MetaDetail("tt123456", MediaType.MOVIE, "Fixture"), null) { _, _, _, _, _ ->
+                listOf(fixture.selection(), other)
+            }.collect { update -> rows = update.groups.flatMap { it.streams }.filter { it.isMediaServer } }
+            val row = rows.single { it.id == other.row.id }
+            assertNull(repo.preferredServerCopy(row, null, rows))
+            val outgoing = repo.resolveExplicitPick(rows.single { it != row }, null).getOrThrow()
+            try {
+                var current = true
+                val manual = PlayerSwitchChoice(row, false) { current }
+                val automatic = PlayerSwitchChoice(row, true) { true }
+                suspend fun select(choice: PlayerSwitchChoice) = choice.resolve(null) { explicit ->
+                    if (explicit) repo.resolveExplicitPick(row, null) else repo.resolve(row, null)
+                }
+                assertTrue(select(automatic).isFailure)
+                val incoming = select(manual).getOrThrow()
+                try {
+                    assertEquals(0L, incoming.startPositionMs)
+                    assertEquals(other.editionDigest, (incoming.playbackLease as MediaServerPlayback).editionHandle)
+                    assertTrue(outgoing.providerIsCurrent())
+                    current = false
+                    assertFalse(manual.current())
+                    assertTrue(manual.resolve(null) { error("Retired gesture dispatched") }.isFailure)
+                } finally { incoming.playbackLease?.close() }
+            } finally { outgoing.playbackLease?.close() }
+        }
+    }
+
+    @Test fun playerSwitchDoesNotGiveExplicitPickToFallbacksOrUnconfirmedServerTaps() = runBlocking {
+        val row = EditionFixture().selection().row
+        for (gesture in listOf(null, { false })) {
+            val expired = PlayerSwitchChoice(row, false, gesture)
+            assertFalse(expired.current())
+            assertTrue(expired.resolve(null) { error("No live tap") }.isFailure)
+        }
+        val ordinary = PlayerSwitchChoice(row.copy(isMediaServer = false), false) { true }
+        val automatic = PlayerSwitchChoice(row, true, null)
+        for (choice in listOf(ordinary, automatic)) {
+            var explicit: Boolean? = null
+            choice.resolve(null) { explicit = it; Result.failure(IllegalStateException()) }
+            assertEquals(false, explicit)
+        }
     }
 
     @Test fun editionResumeUsesTheReviewedLocalEngineWithoutServerTraffic() = runBlocking {
