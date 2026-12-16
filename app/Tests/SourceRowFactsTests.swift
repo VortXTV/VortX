@@ -311,6 +311,11 @@ private func checkSwarmPresentation(_ failures: inout Failures) {
         failures.check("expiry", String(age), facts.seeders, age == 119 ? "1,402 seeders" : nil)
     }
     failures.check("authored", "preserves title", StreamRanking.spokenSourceText("The Bad Seed 2018 👤 1402"), "The Bad Seed 2018")
+    let plural = StreamRanking.spokenSourceText("The Bad Seeds 2018 | 1.2k seeders | 3e2 seeds | Seeds 212 Peers 9")
+    failures.check("authored", "plural title", plural.contains("The Bad Seeds 2018"), true)
+    for claim in ["1.2k", "3e2", "212"] {
+        failures.check("authored", "count " + claim, plural.contains(claim), false)
+    }
     failures.check("authored", "no repeated claim", StreamRanking.spokenSourceText("4K • Seeders: 47").contains("47"), false)
     for claim in ["14 seeds", "Seeders:\u{a0}14", "14\u{a0}seeders", "👤\u{a0}14"] {
         failures.check("authored", claim, StreamRanking.spokenSourceText(claim).contains("14"), false)

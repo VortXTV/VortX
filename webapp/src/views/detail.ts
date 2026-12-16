@@ -1584,7 +1584,7 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
 
 // Preserve the release title and other provider text, without repeating unsupported swarm claims.
 function spokenSourceText(text: string): string {
-  return text.replace(/(?:👤️?[:\t\p{Zs}]*|\bseed(?:er)?s?[\t\p{Zs}]*:[\t\p{Zs}]*|\b(?:seeds|seeders)[\t\p{Zs}]+)[+-]?\d[\d,.\u202f]*(?:e[+-]?\d+|k)?|\b\d[\d,.\u202f]*[\t\p{Zs}]+(?:seeds|seeders?)\b/giu, " ");
+  return text.replace(/(?:👤️?[:\t\p{Zs}]*|\bseed(?:er)?s?[\t\p{Zs}]*:[\t\p{Zs}]*|\b(?:seeds|seeders)[\t\p{Zs}]+(?=\d+[\t\p{Zs}]*[|,\/]?[\t\p{Zs}]*(?:peers?|leech(?:ers|es)?)(?![a-z])))[+-]?\d[\d,.\u202f]*(?:e[+-]?\d+|k)?|\b\d[\d,.\u202f]*(?:e[+-]?\d+|k)?[\t\p{Zs}]+(?:seeds|seeders?)\b/giu, " ");
 }
 
 /** The row's screen reader label: what the row shows, in reading order, with formats spelled out. */

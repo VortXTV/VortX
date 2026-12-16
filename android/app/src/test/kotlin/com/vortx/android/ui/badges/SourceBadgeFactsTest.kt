@@ -42,6 +42,11 @@ class SourceBadgeFactsTest {
         val spoken = com.vortx.android.ui.components.sourceRowSpokenLabel("Provider", text, "4K, 19 seeders")
         assertTrue("The Bad Seed 2018" in spoken)
         assertTrue("19 seeders" in spoken)
+        val plural = com.vortx.android.ui.components.sourceRowSpokenLabel(
+            "Provider", "The Bad Seeds 2018 | 1.2k seeders | 3e2 seeds | Seeds 212 Peers 9", null,
+        )
+        assertTrue(plural, "The Bad Seeds 2018" in plural)
+        for (claim in listOf("1.2k", "3e2", "212")) assertFalse(plural, claim in plural)
         assertFalse("33" in spoken)
         assertFalse("👤" in spoken)
         for (claim in listOf("14 seeds", "Seeders:\u00a014", "14\u00a0seeders", "👤\u00a014")) {
