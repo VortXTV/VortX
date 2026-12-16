@@ -67,7 +67,7 @@ internal object AutomaticCaptionChoice {
             if (rejected.any { it.isNotEmpty() && !(sdh && it.equals("sdh", true)) && title.contains(it, true) }) {
                 return@mapIndexedNotNull null
             }
-            Candidate(index, tag, "forced" in tokens, sdh)
+            Candidate(index, tag, offer.forced || "forced" in tokens, sdh)
         }
         // Only full dialogue can select a variant. Move to the next preferred language if
         // the first has only forced or excluded titles.

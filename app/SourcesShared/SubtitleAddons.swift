@@ -15,6 +15,7 @@ struct AddonSubtitle: Identifiable, Equatable, Sendable {
     /// Original installed source endpoint; never inferred from the returned subtitle URL or redirect URL.
     let installedBaseURL: URL
     var releaseName: String? = nil
+    var forced = false
 
     var displayTitle: String {
         guard let releaseName, !releaseName.isEmpty else { return addonName }
@@ -41,14 +42,16 @@ enum SubtitleAddonService {
         let url: String?
         let lang: String?
         let subtitleFileName: String?
+        let forced: Bool
 
-        enum CodingKeys: String, CodingKey { case id, url, lang, subtitleFileName }
+        enum CodingKeys: String, CodingKey { case id, url, lang, subtitleFileName, forced }
         init(from decoder: Decoder) throws {
             let fields = try? decoder.container(keyedBy: CodingKeys.self)
             id = try? fields?.decode(String.self, forKey: .id)
             url = try? fields?.decode(String.self, forKey: .url)
             lang = try? fields?.decode(String.self, forKey: .lang)
             subtitleFileName = try? fields?.decode(String.self, forKey: .subtitleFileName)
+            forced = (try? fields?.decode(Bool.self, forKey: .forced)) == true
         }
     }
 
@@ -272,7 +275,7 @@ enum SubtitleAddonService {
                             remainingURLBytes -= bytes
                             subs.append(AddonSubtitle(id: sub.id ?? url, url: url,
                                 lang: sub.lang ?? "und", addonName: source.name,
-                                installedBaseURL: installedBaseURL, releaseName: sub.subtitleFileName))
+                                installedBaseURL: installedBaseURL, releaseName: sub.subtitleFileName, forced: sub.forced))
                         }
                         return (i, SourceOutcome(source: source, status: .success(subs)))
                     }

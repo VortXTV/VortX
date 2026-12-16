@@ -28,7 +28,8 @@ enum PlayerAutomaticCaptionChoice {
         // base-language fallback after rejecting its script, forced-only role or release label.
         let candidates = offers.count <= 128 ? offers : [fallback]
         guard let query = AutomaticCaptionChoice(languages: languages, labels: candidates.map { ($0.lang, $0.releaseName) },
-                                                 rejected: preferences.rejectTerms, canonical: TrackSelector.canonical)
+                                                 rejected: preferences.rejectTerms, explicitlyForced: { candidates[$0].forced },
+                                                 canonical: TrackSelector.canonical)
         else { return true }
         let safeFallback = candidates.firstIndex(of: fallback).flatMap(query.eligibleFallback)
         if candidates.count == 1 { return safeFallback == nil }

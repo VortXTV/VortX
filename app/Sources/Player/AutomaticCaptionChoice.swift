@@ -39,6 +39,7 @@ struct AutomaticCaptionChoice: Sendable {
     }
 
     init?(languages: [String], labels: [(language: String, title: String?)], rejected: [String],
+          explicitlyForced: (Int) -> Bool = { _ in false },
           canonical: (String) -> String) {
         guard (1...128).contains(labels.count), rejected.count <= 64, (1...32).contains(languages.count) else { return nil }
         func code(_ raw: String) -> String? {
@@ -56,7 +57,8 @@ struct AutomaticCaptionChoice: Sendable {
             guard let candidate = code(label.language), title.utf8.count <= 512,
                   !rejected.contains(where: { !$0.isEmpty && title.localizedCaseInsensitiveContains($0) })
             else { continue }
-            let forced = title.lowercased().split { !$0.isLetter && !$0.isNumber }.contains("forced")
+            let forced = explicitlyForced(index) ||
+                title.lowercased().split { !$0.isLetter && !$0.isNumber }.contains("forced")
             available.append((index, Track(id: String(format: "%03d", index), lang: candidate, forced: forced)))
         }
         for language in languages.compactMap(code) {

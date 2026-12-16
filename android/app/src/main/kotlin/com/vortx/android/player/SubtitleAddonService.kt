@@ -23,6 +23,7 @@ data class AddonSubtitle(
     val originalInstalledBase: String? = null,
     /** Actual final subtitle-index URL; resolution base only, never private-address authority. */
     val actualFinalIndexUri: String? = null,
+    val forced: Boolean = false,
 ) {
     val displayTitle: String get() = releaseName?.takeIf { it.isNotBlank() }
         ?.let { "$addonName · $it" } ?: addonName
@@ -190,6 +191,7 @@ object SubtitleAddonService {
                 releaseName = (sub.opt("subtitleFileName") as? String)?.takeIf { it.isNotBlank() },
                 originalInstalledBase = originalInstalledBase,
                 actualFinalIndexUri = actualFinalIndexUri,
+                forced = sub.opt("forced") == true,
             )
         }
         return out

@@ -74,6 +74,11 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         check("forced signs admit existing dialogue without making the language eligible for a pool lookup",
               existing?.eligibleFallback(2) == 2 && existing?.eligibleFallback(0) == nil &&
               !TrackSelector.wantsExternalSubtitle(audio: englishAudio, subtitles: signsOnly, preferences: dialoguePolicy))
+        let tagged = AutomaticCaptionChoice(languages: ["en", "fr"],
+            labels: [("en", "Signs.srt"), ("en", "English_FORCED"), ("fr", "Dialogue")],
+            rejected: [], explicitlyForced: { $0 == 0 }, canonical: TrackSelector.canonical)
+        check("a declared forced role and a filename token independently exclude an automatic file",
+              tagged?.eligibleFallback(0) == nil && tagged?.eligibleFallback(1) == nil && tagged?.eligibleFallback(2) == 2)
         check("a forced title is a whole token",
               SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
                   subtitles: [sub(202, "en", "English_FORCED")], preferences: dialoguePolicy) != nil &&
