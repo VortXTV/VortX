@@ -835,13 +835,13 @@ async function frameFixture(t) {
     if (tag === "a") el.click = () => saved.push([el.href, el.download]);
     return el;
   };
-  let current = true;
+  let current = true, clear = true;
   const play = async ({ live = false, url = "https://media.invalid/movie.mp4", owned = true } = {}) => {
-    current = true;
+    current = clear = true;
     await ui.player.play(url, "Movie", {
       item: { id: "movie", type: "movie", name: "Movie" }, live,
       momentSource: () => owned ? { identity: "item", current: () => current } : null,
-      receiverEligible: () => owned && current,
+      receiverEligible: () => owned && current && clear,
       continuity: { current: () => true, automatic: () => true, minimumHeight: null, minimumFloor: 0,
         choose() {}, measured() {}, audioChanged() {} },
     });
@@ -853,7 +853,7 @@ async function frameFixture(t) {
     return video;
   };
   const save = () => ui.find("#pl-snap").click();
-  return { ...ui, drawn, pending, saved, urls, revoked, play, save, revoke: () => { current = false; } };
+  return { ...ui, drawn, pending, saved, urls, revoked, play, save, revoke: () => { current = false; }, restrict: () => { clear = false; } };
 }
 
 test("Save frame exports only the clicked picture once, leaves playback alone and reports the actual result", async t => {
@@ -883,10 +883,33 @@ test("Save frame exports only the clicked picture once, leaves playback alone an
   assert.equal(ui.saved.length, 2, "the local live picture is still usable");
 });
 
+test("losing the row's clear transport withdraws a cached thumbnail even when the bookmark is still current", async t => {
+  const ui = await frameFixture(t);
+  const video = await ui.play();
+  const frame = ui.find("#pl-frame");
+  frame.getContext = () => ({ drawImage() {} });
+  const seek = ui.find("#pl-seek");
+  seek.getBoundingClientRect = () => ({ left: 0, width: video.duration });
+  const hover = () => seek.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, clientX: 72 }));
+  video.dispatchEvent(new FakeEvent("timeupdate"));
+  hover();
+  assert.equal(frame.hidden, false);
+  ui.restrict();
+  hover();
+  assert.equal(frame.hidden, true);
+  assert.equal(frame.width, 0);
+  video.currentTime = 300;
+  video.dispatchEvent(new FakeEvent("timeupdate"));
+  ui.save();
+  assert.equal(ui.drawn.length, 1, "only the original admitted cell was captured");
+  assert.equal(ui.pending.length, 0);
+});
+
 test("Save frame drops delayed PNGs across viewer, source, receiver, visibility and playback transitions", async t => {
   const ui = await frameFixture(t);
   for (const invalidate of [
     () => ui.revoke(),
+    () => ui.restrict(),
     video => { video.currentSrc = video.src = "https://media.invalid/replacement.mp4"; },
     video => video.dispatchEvent(new FakeEvent("loadstart")),
     video => video.dispatchEvent(new FakeEvent("seeking")),
@@ -930,6 +953,7 @@ test("Save frame cannot read a protected, unowned, unavailable or off-device pic
   await ui.play({ owned: false });
   ui.save();
   await ui.play({ url: "https://other.invalid/media.mp4" });
+  assert.equal(ui.find("#pl-snap").hidden, true, "no cross-origin readback on this player");
   ui.save();
   localStorage.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "first", name: "Viewer", kids: true }]));
   await ui.play();
@@ -940,7 +964,7 @@ test("Save frame cannot read a protected, unowned, unavailable or off-device pic
 test("Save frame requires a verified clear local HLS picture, including for live playback", async t => {
   const ui = await frameFixture(t);
   const url = "https://media.invalid/live.m3u8";
-  let stream, manifest = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=80000\nlow.m3u8";
+  let stream, managed = false, manifest = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=80000\nlow.m3u8";
   globalThis.TestAnimationHls = class {
     static isSupported() { return true; }
     static Events = { MANIFEST_LOADED: "master", KEY_LOADING: "key", AUDIO_TRACKS_UPDATED: "audio",
@@ -956,7 +980,7 @@ test("Save frame requires a verified clear local HLS picture, including for live
       this.handlers.get("master")?.("master", { sessionKeys: null, url, levels: this.levels, iframeVariants: [],
         networkDetails: { responseText: manifest } });
     }
-    attachMedia(video) { stream = this; this.media = video; video.src = "blob:https://media.invalid/source"; }
+    attachMedia(video) { stream = this; this.media = video; video.src = managed ? "" : "blob:https://media.invalid/source"; }
     destroy() {}
   };
   const video = await ui.play({ url, live: true });
@@ -977,4 +1001,8 @@ test("Save frame requires a verified clear local HLS picture, including for live
   await ui.play({ url, live: true });
   ui.save();
   assert.equal(ui.drawn.length, 2);
+  managed = true;
+  manifest = "#EXTM3U\nclear.ts";
+  await ui.play({ url, live: true });
+  assert.equal(ui.find("#pl-snap").hidden, true, "managed output has no directly attached blob");
 });

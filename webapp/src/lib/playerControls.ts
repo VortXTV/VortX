@@ -120,6 +120,7 @@ export interface PlayerControlsCtx {
   animationSource?: () => Hls | null;
   sourcePresentation?: () => SourceRowFacts | null;
   momentSource?: MomentSource;
+  canPreviewFrame?: () => boolean;
   canSaveFrame?: () => boolean;
   receiverSource?: ReceiverSource;
   /** Intro / outro segments for a Skip button (empty when none are known). */
@@ -341,10 +342,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const handle = $("pl-handle")!;
   const tip = $("pl-tip")!;
   const tipLabel = $("pl-tip-label")!;
-  const frameOwner = ctx.momentSource || ctx.canSaveFrame ? viewerLocal("saved-moments") : null;
-  const frames = frameOwner && ctx.momentSource && !ctx.live
+  const frameOwner = ctx.canPreviewFrame || ctx.canSaveFrame ? viewerLocal("saved-moments") : null;
+  const frames = frameOwner && ctx.momentSource && ctx.canPreviewFrame && !ctx.live
     ? scrubFrames(video, $<HTMLCanvasElement>("pl-frame")!, {
-      ...ctx.momentSource, current: () => frameOwner.current() && !!ctx.momentSource?.current(),
+      ...ctx.momentSource, current: () => frameOwner.current() && !!ctx.canPreviewFrame?.(),
     }) : undefined;
   const seekStatus = $("pl-seek-status")!;
   const settingsMenu = $("pl-menu-settings")!;
@@ -611,8 +612,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const receiver = mountReceiver(video, $<HTMLButtonElement>("pl-cast")!, ctx.receiverSource,
     () => canSeek() && scrubPointer === null && previewTime === null, () => flash("Receiver unavailable"));
   const frameSave = mountFrameSave(video, $<HTMLButtonElement>("pl-snap")!,
-    frameOwner && ctx.canSaveFrame ? () => canSeek() && scrubPointer === null && previewTime === null &&
-      frameOwner.current() && !!ctx.canSaveFrame?.() : undefined, message => flash(message));
+    frameOwner && ctx.canSaveFrame ? () => frameOwner.current() && !!ctx.canSaveFrame?.() : undefined,
+    () => canSeek() && scrubPointer === null && previewTime === null, message => flash(message));
   const refreshOutput = () => { frameSave?.cancel(); frames?.clear(); receiver.refresh(); };
   const offReceiver = onProfilesChange(refreshOutput);
 

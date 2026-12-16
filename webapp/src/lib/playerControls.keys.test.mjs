@@ -866,7 +866,8 @@ function withScrubFrames(run, { live = false, media = {}, admitted = true } = {}
   };
   const ui = mount({
     media: { src, currentSrc: src, isConnected: true, videoWidth: 1920, videoHeight: 1080, readyState: 4, ...media },
-    context: { live, momentSource: admitted ? { url: src, identity: ["item"], current: () => current } : undefined },
+    context: { live, momentSource: admitted ? { url: src, identity: ["item"], current: () => current } : undefined,
+      canPreviewFrame: () => admitted && current },
   });
   const frame = ui.host.querySelector("#pl-frame");
   if (frame) fakeCanvas(frame);

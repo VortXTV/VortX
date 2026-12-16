@@ -491,21 +491,22 @@ async function mountAndLoad(
   let attachedPicture = "";
   const file = item && !opts.live && !isLiveType(item.type) && !/\.(?:m3u8|mpd)(?:[?#]|$)/i.test(url)
     ? opts.momentSource?.(url) : null;
-  // A playlist needs positive evidence from the attached hls.js instance. For a direct
-  // picture, use the same listing checks as moments or the current live channel.
+  // Bookmarking a time does not authorise a picture. Require the same clear transport
+  // as a receiver on every use, plus the exact file when the source is on demand.
   const playlist = isHls(url);
   const channel = opts.live || (item && isLiveType(item.type));
-  const capture = guard && (file || ((channel || playlist) && opts.receiverEligible));
+  const capture = guard && opts.receiverEligible && (file || channel || playlist);
+  const clearPicture = () => ownsPlay() && credited() && playedHeight !== null &&
+    !!opts.receiverEligible?.(url) && (!file || file.current());
   controller = mountControls(host, vid, {
     title,
+    canPreviewFrame: capture && file ? clearPicture : undefined,
     canSaveFrame: capture ? () => {
-      if (!ownsPlay() || !credited() || playedHeight === null ||
-          !(file ? file.current() : opts.receiverEligible?.(url))) return false;
-      if (playlist) return !!clearStream && clearStream === hls && vid.src === attachedPicture &&
-        clearFrameRendition(clearStream, vid);
+      if (playlist) return !!clearStream && clearStream === hls && !!attachedPicture && vid.src === attachedPicture &&
+        clearPicture() && clearFrameRendition(clearStream, vid);
       const address = new URL(url);
       return /^https?:$/.test(address.protocol) && !/\.(?:m3u8|mpd)$/i.test(address.pathname) &&
-        vid.src === address.href && (address.origin === location.origin || vid.crossOrigin != null);
+        vid.src === address.href && (address.origin === location.origin || vid.crossOrigin != null) && clearPicture();
     } : undefined,
     momentSource: file && item ? {
       url, identity: [item.type, item.id, item.resumeId ?? item.id, opts.subtitleEpisode?.season ?? null,

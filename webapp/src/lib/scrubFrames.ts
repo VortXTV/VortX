@@ -113,11 +113,9 @@ function pictureOutput(video: HTMLVideoElement, clear: () => void) {
 /** Save only the picture selected by the viewer, never a later frame or a new source.
  *  PNG encoding is asynchronous. A retired button must not publish its result. */
 export function mountFrameSave(video: HTMLVideoElement, button: HTMLButtonElement,
-  admitted: (() => boolean) | undefined, flash: (message: string) => void) {
-  if (!admitted) {
-    button.hidden = button.disabled = true;
-    return;
-  }
+  admitted: (() => boolean) | undefined, interactive: () => boolean, flash: (message: string) => void) {
+  button.hidden = button.disabled = true;
+  if (!admitted) return;
   let pending: HTMLCanvasElement | undefined;
   function cancel() {
     if (pending) pending.width = 0;
@@ -127,9 +125,17 @@ export function mountFrameSave(video: HTMLVideoElement, button: HTMLButtonElemen
   const available = () => output.local() && button.isConnected && video.isConnected && !document.hidden &&
     document.pictureInPictureElement !== video && !video.error && !video.ended && !video.seeking &&
     video.readyState >= 2 && !video.srcObject && !!video.src && video.currentSrc === video.src && admitted();
+  // The player accepts its first measured picture later in the same event. Until then
+  // keep the action out of the tab order, including for native or managed playlists.
+  const offer = () => {
+    if (!button.hidden) return;
+    queueMicrotask(() => {
+      try { if (available()) button.hidden = button.disabled = false; } catch { /* No readable picture. */ }
+    });
+  };
   const failed = () => flash("Frame grab isn't available for this source");
   function save() {
-    if (pending) return;
+    if (pending || button.hidden || !interactive()) return;
     try {
       const { videoWidth: width, videoHeight: height, currentTime: time, currentSrc: source } = video;
       if (!available() || !Number.isFinite(time) || time < 0 || !Number.isSafeInteger(width) ||
@@ -145,7 +151,7 @@ export function mountFrameSave(video: HTMLVideoElement, button: HTMLButtonElemen
         if (canvas !== pending) return;
         cancel();
         try {
-          if (source !== video.currentSrc || !available()) return;
+          if (source !== video.currentSrc || !available() || !interactive()) return;
           if (!blob) return failed();
           const a = document.createElement("a");
           const url = URL.createObjectURL(blob);
@@ -168,8 +174,12 @@ export function mountFrameSave(video: HTMLVideoElement, button: HTMLButtonElemen
   document.addEventListener("visibilitychange", cancel);
   window.addEventListener?.("pagehide", cancel);
   button.addEventListener("click", save);
+  video.addEventListener("playing", offer);
+  video.addEventListener("seeked", offer);
   return { cancel, dispose() {
     cancel();
+    video.removeEventListener("playing", offer);
+    video.removeEventListener("seeked", offer);
     button.removeEventListener("click", save);
     for (const event of reset) video.removeEventListener(event, cancel);
     document.removeEventListener("visibilitychange", cancel);

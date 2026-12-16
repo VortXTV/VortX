@@ -66,10 +66,10 @@ async function fixture(t, account, existing) {
   };
   let requests = 0;
   async function play({ episode = 2, type = "series", duration = 1800, file = "a", base = "one",
-                        duplicate = false, playing = true, scheduled = false, height = 720, hints = {}, alias = false, title } = {}) {
+                        duplicate = false, playing = true, scheduled = false, height = 720, hints = {}, fields = {}, alias = false, title } = {}) {
     player.close();
     const url = "https://media.invalid/" + file + ".mp4?signature=private";
-    const stream = { name: "1080p", title, url, behaviorHints: { filename: file + ".mp4", ...hints } };
+    const stream = { name: "1080p", title, url, ...fields, behaviorHints: { filename: file + ".mp4", ...hints } };
     const videos = [1, 2].map(episode => ({ id: "tt9:1:" + episode, season: 1, episode, title: "Episode " + episode }));
     const meta = { type, id: "tt9", name: "Private title", videos: type === "series" ? videos : undefined };
     if (scheduled) meta.behaviorHints = { hasScheduledVideos: true };
@@ -336,4 +336,32 @@ test("holding Enter or Space on a moment cannot activate Save again after remova
   }
   assert.equal(keys().length, 0);
   assert.equal(document.activeElement.dispatchEvent(keydown("Enter")), true);
+});
+
+test("a current bookmark cannot give a protected or managed Detail row permission to use the picture", async t => {
+  const f = await fixture(t);
+  location.origin = "https://media.invalid";
+  let draws = 0;
+  const create = document.createElement.bind(document);
+  document.createElement = tag => {
+    const el = create(tag);
+    if (tag === "canvas") el.getContext = () => ({ drawImage() { draws++; } });
+    return el;
+  };
+  for (const row of [{ fields: { drm: {} } }, { fields: { proxyHeaders: {} } },
+    { hints: { proxyHints: {} } }, { hints: { drm: {} } }, { hints: { requestHeaders: {} } }]) {
+    const video = await f.play({ type: "movie", ...row });
+    const before = f.requests();
+    video.currentTime = 23;
+    video.dispatchEvent(new FakeEvent("timeupdate"));
+    assert.equal(draws, 0, JSON.stringify(row));
+    assert.equal(f.find("#pl-snap").hidden, true);
+    assert.ok(f.actions("add")[0], "position bookmarks remain available");
+    assert.equal(f.requests(), before);
+  }
+  const clear = await f.play({ type: "movie" });
+  clear.currentTime = 23;
+  clear.dispatchEvent(new FakeEvent("timeupdate"));
+  assert.equal(draws, 1);
+  assert.equal(f.find("#pl-snap").hidden, false);
 });
