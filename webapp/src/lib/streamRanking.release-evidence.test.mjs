@@ -126,6 +126,104 @@ test("nested formatter noise cannot contribute a height, release class or decode
   assert.equal(ranking.linkAvailability({ ...row, name: "[RD+] {", title: "x }" }), null);
 });
 
+test("the auto quality guard recognises counts with or without the emoji variation selector", () => {
+  for (const number of [480, 540, 576]) for (const icon of ["👤", "👤\uFE0F"]) {
+    const row = stream("a", { text: "1080p " + icon + ": " + number });
+    assert.equal(ranking.resolutionOf(row), 1080);
+    assert.equal(ranking.automaticQualityAllowed(row), true, row.name);
+    assert.equal(ranking.automaticQualityAllowed({ title: icon + ":\n" + number, name: "1080p" }), true);
+    assert.equal(ranking.automaticQualityAllowed({ title: icon, name: String(number) }), false);
+  }
+});
+
+test("an unsupported dimension cannot donate its width as a release height", () => {
+  for (const name of ["720 × 404", "720x404", "720 x404", "720 x 404", "576 X 320", "1080× 404"]) {
+    assert.equal(ranking.resolutionOf({ name }), null, name);
+    assert.equal(ranking.qualityLabel({ name }), "Other", name);
+  }
+  assert.equal(ranking.resolutionOf({ name: "1080 x264" }), 1080);
+  assert.equal(ranking.resolutionOf({ name: "720 x265" }), 720);
+});
+
+test("a warning inside a formatter still withdraws the cache bonus and inferred debrid type", () => {
+  const ready = stream("b", { text: "1080p English" });
+  for (const warning of ["uncached", "⏳", "⬇", "not ready", "not cached", "cache miss", "cached false",
+    "❌", "download", "pending", "[RD U]"]) {
+    const row = stream("a", { text: "2160p English {" + warning + "}" });
+    assert.equal(ranking.linkAvailability(row), null, warning);
+    assert.equal(ranking.continuityFacts(row), null, warning);
+    assert.equal(ranking.score(row), 4000, warning);
+    assert.equal(ranking.sourceTypeOf(row), "direct", warning);
+    assert.equal(ranking.flavorTags(row).includes("Cached"), false, warning);
+    assert.equal(ranking.rowFacts(row).showsCached, false, warning);
+    for (const pair of [[row, ready], [ready, row]]) {
+      const ranked = ranking.rankedGroups(group(pair));
+      assert.deepEqual(ranked[0].streams, [ready, row], warning);
+      assert.equal(ranking.best(ranked), ready, warning);
+      assert.equal(ranking.pickPreferred(ranked, 2160), ready, warning);
+    }
+  }
+  const debrid = stream("a", { text: "[RD+] 2160p English {uncached}" });
+  assert.equal(ranking.sourceTypeOf(debrid), "debrid", "a declared service keeps its installation identity");
+  assert.equal(ranking.score(debrid), 4000);
+  assert.equal(ranking.best(ranking.rankedGroups(group([debrid, ready]))), ready);
+  const torrent = { name: "2160p {⚡ cached [RD+]}", infoHash: "a".repeat(40) };
+  assert.equal(ranking.sourceTypeOf(torrent), "torrent");
+  assert.equal(ranking.flavorTags(torrent).includes("Cached"), false);
+  assert.equal(ranking.score(torrent), 4000);
+});
+
+test("parts of words cannot add HDR or Atmos to a release", () => {
+  const row = stream("a", { text: "Atmosphere.HDrifter.2026.1080p" });
+  assert.equal(ranking.score(row), ranking.score(stream("b", { text: "1080p" })));
+  assert.equal(ranking.watchLabel(row), "1080p");
+  assert.deepEqual(ranking.rowFacts(row).pills, []);
+  assert.deepEqual(ranking.applyStreamFilters(group([row]), { ...settings, hdrOnly: true })[0].streams, []);
+  assert.equal(ranking.variantOptions(ranking.rankedGroups(group([row])), "1080p")[0].label, "Standard");
+  const tagged = stream("a", { text: "Atmosphere.1080p.HDR10+.TrueHD.Atmos" });
+  assert.deepEqual(ranking.rowFacts(tagged).pills, ["HDR10+", "ATMOS"]);
+  assert.equal(ranking.score(tagged) - ranking.score(row), 150);
+});
+
+test("a negated format is local to that occurrence and cannot qualify as HDR", () => {
+  const plain = stream("b", { text: "Film.1080p.SDR" });
+  for (const label of ["No.DV", "not DV", "without_Dolby_Vision", "non-DOVI", "no HDR10+", "no Atmos"]) {
+    const row = stream("a", { text: plain.name + "." + label });
+    assert.equal(ranking.score(row), ranking.score(plain), label);
+    assert.equal(ranking.watchLabel(row), "1080p", label);
+    assert.deepEqual(ranking.rowFacts(row).pills, [], label);
+    assert.deepEqual(ranking.applyStreamFilters(group([row]), { ...settings, hdrOnly: true })[0].streams, [], label);
+  }
+  for (const label of ["No.DV.WEB-DL.DV", "without HDR10 · DV", "No.DV.HDR10"]) {
+    const row = stream("a", { text: plain.name + "." + label });
+    assert.deepEqual(ranking.applyStreamFilters(group([row]), { ...settings, hdrOnly: true })[0].streams, [row], label);
+    assert.equal(ranking.watchLabel(row).split(" · ")[1], label.endsWith("HDR10") ? "HDR" : "DV", label);
+  }
+});
+
+test("browser scores do not read a transfer rate or the tail of a grouped size as a tiny file", () => {
+  const row = label => stream("a", { text: "1920x1080 WEB-DL " + label });
+  const peer = stream("b", { text: "720p WEB-DL" });
+  for (const label of ["5 Mbps", "5 MB/s", "5 MiB/s", "1 Gbps", "1 GB / s", "5 MBps"]) {
+    assert.equal(ranking.score(row(label)), ranking.score(row("")), label);
+    assert.equal(ranking.sizeForSort(row(label)), 0, label);
+    assert.equal(ranking.rowFacts(row(label)).facts.some(x => /[GM]B$/.test(x)), false, label);
+  }
+  for (const label of ["1\u202f500 MB", "1\u00a0500 MiB", "1 500 MB", "1500 MiB"]) {
+    const sized = stream("a", { text: "1920x1080 " + label });
+    assert.equal(ranking.sizeForSort(sized), 1500 / 1024, label);
+    assert.ok(ranking.score(sized) > 0, label);
+    assert.deepEqual(ranking.applyStreamFilters(group([sized]), settings, { hideUnknownSize: true })[0].streams, [sized]);
+    for (const pair of [[peer, sized], [sized, peer]]) assert.equal(ranking.best(ranking.rankedGroups(group(pair))), sized);
+  }
+  for (const label of ["500 MiB", "5 Mbps 500 MB", "0.25 GiB", "599 MB"]) {
+    assert.ok(ranking.score(row(label)) < 0, label);
+  }
+  assert.ok(ranking.score(row("600 MiB")) > 0);
+  assert.ok(ranking.score(stream("a", { text: "1920x1080 500 MB" })) < 0);
+  assert.ok(ranking.score(stream("a", { text: "3840x2160 1\u202f500 MB" })) < 0);
+});
+
 test("a width is not a height, a measured number cannot upgrade a release, and real browser limits remain", () => {
   const rows = [stream("a", { text: "2160 x 1080 1440 seeds" }), stream("b", { text: "2560x1440" })];
   assert.deepEqual(ranking.applyStreamFilters(group(rows), { ...settings, maxQuality: 1080 })[0].streams, [rows[0]]);
