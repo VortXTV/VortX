@@ -36,8 +36,10 @@ internal class PlaybackProgressCache(
 }
 
 /** A resume position and playWhenReady can both arrive before the renderer. */
-internal fun PlayerState.hasPlaybackReceipt(): Boolean {
-    if (isBuffering || hasError || hasEnded || engineFallbackReason != null) return false
+internal fun PlayerState.hasPlaybackReceipt() = !isBuffering && hasPresentedSource()
+
+private fun PlayerState.hasPresentedSource(): Boolean {
+    if (hasError || hasEnded || engineFallbackReason != null) return false
     return when (startupEvidence) {
         PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME, PlaybackStartupEvidence.SAME_MEDIA_REMOUNT,
         PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK, PlaybackStartupEvidence.AUDIO_ONLY -> true
@@ -55,7 +57,7 @@ internal class PlayerProgressTimeline(
     private val admitted: () -> Boolean,
     private val valid: (Long, Long) -> Boolean,
     private val emit: (PlayerProgressSnapshot) -> Unit,
-    private val mountedState: (PlayerState) -> PlayerState? = { it },
+    private val mountedState: (() -> PlayerState?)? = null,
 ) {
     private var remote: PlayerProgressSnapshot? = null
     private var remoteActive = false
@@ -64,6 +66,9 @@ internal class PlayerProgressTimeline(
     private var closed = false
     private var lastPublished: PlayerProgressSnapshot? = null
     private var confirmedLocal: PlayerProgressSnapshot? = null
+    private var presented: PlayerState? = null
+    private var receiverReceipt: CastConfirmedProgress? = null
+    var tracker: Lazy<PlaybackScrobbler?>? = null
     private var resumeGeneration = 0L
     internal class LocalResumeTicket internal constructor(
         val owner: String, val engine: Any, val generation: Long, val baseline: Any, val targetMs: Long,
@@ -73,6 +78,7 @@ internal class PlayerProgressTimeline(
 
     fun remote(point: CastConfirmedProgress?, active: Boolean, resumePositionMs: Long?) {
         if (closed || point?.owner?.let { it != owner } == true) return
+        if (mountedState != null && mountedState() == null) return
         if (!active && point == null) {
             // An unconfirmed LOAD has no remote history to flush. Do not replay an earlier Cast
             // snapshot over resumed local history or erase its still-pending handback receipt.
@@ -88,11 +94,19 @@ internal class PlayerProgressTimeline(
         if (point != null) remote = PlayerProgressSnapshot(owner, point.positionMs, point.durationMs)
         remoteActive = active
         if (active) {
+            presented = null
             remoteProtected = true
             localResumeTicket = null
         } else if (remoteProtected && remote != null) awaitingLocalResume = resumePositionMs
         else if (remote == null) remoteProtected = false
         flushRemote()
+        // Suspension, buffering and unconfirmed seeks replay the same object for history only.
+        if (active && point != null && point !== receiverReceipt) {
+            receiverReceipt = point
+            val playing = point.playing ?: return
+            if (remote == lastPublished && mountedState?.invoke() != null)
+                track(playing, point.positionMs, point.durationMs)
+        }
     }
     private fun flushRemote() { remote?.let(::publish) }
     private fun publish(point: PlayerProgressSnapshot, confirmed: Boolean = false) {
@@ -117,10 +131,17 @@ internal class PlayerProgressTimeline(
             ticket.generation != resumeGeneration || ticket.owner != owner || mountedOwner != owner ||
             ticket.engine !== engine || sample === ticket.baseline || buffering || !admitted() ||
             !valid(positionMs, durationMs) || kotlin.math.abs(positionMs - ticket.targetMs) > 2_000L) return false
+        if (mountedState != null) {
+            val live = mountedState() ?: return false
+            if (!live.hasPlaybackReceipt() || live.durationMs != durationMs ||
+                kotlin.math.abs(live.positionMs - ticket.targetMs) > 2_000L) return false
+        }
         remoteProtected = false
         awaitingLocalResume = null
         localResumeTicket = null
         local(positionMs, durationMs)
+        // The player may already be unpaused. A matching seek need not change any Compose key.
+        updateTracker()
         return true
     }
     fun local(positionMs: Long, durationMs: Long, buffering: Boolean = false) {
@@ -136,20 +157,40 @@ internal class PlayerProgressTimeline(
     fun exit(state: PlayerState, playable: Playable, viewerExit: Boolean = false) {
         if (remoteProtected) return flushRemote()
         if (confirmedLocal != null || state.isRejectedPlayerEnd(playable)) return
-        val current = if (viewerExit) mountedState(state) ?: return else state
+        val current = if (viewerExit && mountedState != null) mountedState() ?: return else state
         if (current.isRejectedPlayerEnd(playable)) return
-        if (viewerExit && current.hasPlaybackReceipt()) finish(current.positionMs, current.durationMs)
+        if (viewerExit && (current.hasPlaybackReceipt() || sameRebuffer(current)))
+            finish(current.positionMs, current.durationMs)
         else local(current.positionMs, current.durationMs)
     }
 
-    /** Re-read the mounted engine before opening either tracker. A delayed UI event is only a trigger. */
-    fun updateTracker(observed: PlayerState, tracker: Lazy<PlaybackScrobbler?>) {
-        if (closed || originalPlaybackOwner?.isActive != true || !admitted()) return
-        val state = mountedState(observed) ?: return
-        if (!state.hasPlaybackReceipt() || !valid(state.positionMs, state.durationMs)) return
-        val point = TrackerPosition(state.positionMs, state.durationMs)
-        if (!state.isPaused) tracker.value?.start(point)
-        else if (tracker.isInitialized()) tracker.value?.pause(point)
+    /** A rebuffer may retain the exact point already presented. A different seek target cannot. */
+    private fun sameRebuffer(state: PlayerState): Boolean {
+        val prior = presented ?: return false
+        return state.isBuffering && state.hasPresentedSource() && state.startupEvidence == prior.startupEvidence &&
+            state.positionMs == prior.positionMs && state.durationMs == prior.durationMs
+    }
+
+    fun observePresentation(state: PlayerState, rejected: Boolean) {
+        if (closed || remoteProtected || rejected) presented = null
+        else if (state.hasPlaybackReceipt()) presented = state
+        else if (!sameRebuffer(state)) presented = null
+    }
+
+    /** A delayed UI event is only a trigger. Never start from a Cast-induced pause or the old local clock. */
+    fun updateTracker() {
+        if (closed || remoteProtected || remoteActive) return
+        val state = mountedState?.invoke() ?: return
+        if (!state.hasPlaybackReceipt()) return
+        track(!state.isPaused, state.positionMs, state.durationMs)
+    }
+
+    private fun track(playing: Boolean, positionMs: Long, durationMs: Long) {
+        val session = tracker ?: return
+        if (closed || originalPlaybackOwner?.isActive != true || !admitted() || !valid(positionMs, durationMs)) return
+        val point = TrackerPosition(positionMs, durationMs)
+        if (playing) session.value?.start(point)
+        else if (session.isInitialized()) session.value?.pause(point)
     }
 
     fun retryPositionMs(state: PlayerState, playable: Playable, admittedPositionMs: Long? = null): Long {

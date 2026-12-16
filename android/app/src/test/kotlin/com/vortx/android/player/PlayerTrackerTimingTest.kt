@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import com.vortx.android.cast.CastConfirmedProgress
+import com.vortx.android.cast.CastSessionCoordinator
 import com.vortx.android.integrations.PlaybackScrobbler
 import com.vortx.android.integrations.TrackerCall
 import com.vortx.android.integrations.TrackerRoute
@@ -8,6 +9,7 @@ import com.vortx.android.model.MediaRef
 import com.vortx.android.model.Playable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -30,6 +32,7 @@ class PlayerTrackerTimingTest {
 
     private inner class Session(scope: CoroutineScope) {
         val calls = mutableListOf<TrackerCall>()
+        val progress = mutableListOf<Pair<TrackerCall, Int>>()
         val original = PlayerPlaybackSessionKey(1, movie, 0)
         var key = original
         var engineMatches = true
@@ -39,13 +42,35 @@ class PlayerTrackerTimingTest {
         val timeline = PlayerProgressTimeline("mount", owner, { admitted },
             { position, duration -> canReportPlayerProgress(movie, position, duration) }, {},
             mountedState = { current.takeIf { original.ownsPlaybackReceipt(key, engineMatches) } })
-        private val route = TrackerRoute({ true }) { action, _, permit ->
-            if (permit.approve() && permit()) calls += action
+        private val route = TrackerRoute({ true }) { action, body, permit ->
+            if (permit.approve() && permit()) {
+                calls += action
+                if (action != TrackerCall.HISTORY) progress += action to JSONObject(body).getInt("progress")
+            }
             201
         }
         val tracker = lazy { PlaybackScrobbler(scope, MediaRef(false, tmdb = 7), route, route) }
-        fun tick(observed: PlayerState = current) = timeline.updateTracker(observed, tracker)
+        init { timeline.tracker = tracker }
+        fun tick(observed: PlayerState = current) {
+            timeline.observePresentation(observed, rejected = !admitted)
+            timeline.updateTracker()
+        }
+        val receiver = Any()
+        private val client = Any()
+        val cast = CastSessionCoordinator { timeline.remote(it.point, it.remoteActive, it.resumePositionMs) }
+        fun connect() {
+            cast.select("mount")
+            check(cast.chooseRoute("mount", "tv", 0))
+            cast.starting(receiver, "tv", 1)
+            val ticket = requireNotNull(cast.started(receiver, client, "tv", 2, receiver))
+            check(cast.begin(ticket, "load", 3, "https://fixture.invalid/cast"))
+        }
+        fun status(percent: Int, playing: Boolean = true, buffering: Boolean = false, receipt: String = "load") {
+            cast.freshStatus(requireNotNull(cast.binding), CastSessionCoordinator.Status(
+                receipt, percent * 10_000L, 1_000_000L, playing, !playing, buffering), 6)
+        }
         fun back(observed: PlayerState = current) {
+            cast.leavePlayer("mount")
             timeline.exit(observed, movie, viewerExit = true)
             timeline.close()
             if (tracker.isInitialized()) tracker.value.stop(timeline.scrobbleStopPoint(false))
@@ -125,6 +150,139 @@ class PlayerTrackerTimingTest {
                 else if (alreadyStarted) listOf(TrackerCall.START) else emptyList()
             assertEquals(expected, session.calls)
             assertTrue(session.timeline.scrobbleStopProgress(false) in listOf(null, 0.0))
+        }
+    }
+
+    @Test fun receiverCanStartBeforeTheLocalEngineAndKeepsItsOwnPosition() {
+        val s = runBlocking {
+            Session(this).apply {
+                tick()
+                connect()
+                status(90, receipt = "unrelated")
+                status(90, buffering = true)
+                status(40, playing = false)
+                assertFalse(tracker.isInitialized())
+                status(44)
+                status(44)
+                status(45, playing = false)
+                status(45, playing = false)
+                status(46)
+                status(85)
+                status(99, playing = false, buffering = true)
+                back()
+                back()
+            }
+        }
+        assertEquals(listOf(TrackerCall.START to 44, TrackerCall.PAUSE to 45, TrackerCall.START to 46,
+            TrackerCall.STOP to 85), s.progress)
+        assertEquals(1, s.calls.count { it == TrackerCall.HISTORY })
+    }
+
+    @Test fun unadmittedOrPausedOnlyReceiverNeverOpensTheTracker() {
+        for (change in listOf<Session.() -> Unit>({ owner.retire() }, { engineMatches = false },
+            { key = original.copy(revision = 1) }, { admitted = false }, { status(90, playing = false) })) {
+            val s = runBlocking {
+                Session(this).apply {
+                    tick()
+                    connect()
+                    change()
+                    if (cast.point == null) status(85)
+                    back()
+                }
+            }
+            assertFalse(s.tracker.isInitialized())
+            assertTrue(s.calls.isEmpty())
+        }
+    }
+
+    @Test fun handbackNeverRestartsAtTheOldLocalPositionAndWakesOnAcknowledgement() {
+        for (paused in listOf(false, true)) for (acknowledge in listOf(false, true)) {
+            val s = runBlocking {
+                Session(this).apply {
+                    current = resume.copy(positionMs = 100_000L,
+                        startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+                    tick()
+                    connect()
+                    status(11)
+                    current = current.copy(isPaused = true)
+                    tick()
+                    status(85, playing = !paused)
+                    cast.ended(receiver)
+                    val engine = Any()
+                    val ticket = requireNotNull(timeline.beginLocalResume(engine, current))
+                    current = current.copy(isPaused = false)
+                    tick()
+                    fun accept() = timeline.acknowledgeLocalResume(ticket, engine, "mount", current,
+                        current.positionMs, current.durationMs, current.isBuffering)
+                    assertFalse(accept())
+                    if (acknowledge) {
+                        current = current.copy(positionMs = 850_000L)
+                        assertTrue(accept())
+                    }
+                    back()
+                }
+            }
+            val expected = mutableListOf(TrackerCall.START to 10)
+            if (paused) {
+                expected += TrackerCall.PAUSE to 85
+                if (acknowledge) expected += TrackerCall.START to 85
+            }
+            expected += TrackerCall.STOP to 85
+            assertEquals("paused=$paused ack=$acknowledge", expected, s.progress)
+            assertEquals(1, s.calls.count { it == TrackerCall.HISTORY })
+        }
+    }
+
+    @Test fun staleReceiverUpdatesCannotPromoteAnOutgoingTracker() {
+        val s = runBlocking {
+            Session(this).apply {
+                tick()
+                connect()
+                status(11)
+                key = original.copy(revision = 1)
+                status(85)
+                back()
+            }
+        }
+        assertEquals(listOf(TrackerCall.START to 11, TrackerCall.STOP to 11), s.progress)
+        assertFalse(TrackerCall.HISTORY in s.calls)
+    }
+
+    @Test fun matchingPositionBeforeLocalStartupStillKeepsTheConfirmedReceiverClock() {
+        val s = runBlocking {
+            Session(this).apply {
+                tick()
+                connect()
+                status(85)
+                cast.ended(receiver)
+                val engine = Any()
+                val ticket = requireNotNull(timeline.beginLocalResume(engine, current))
+                current = current.copy(isPaused = true)
+                assertFalse(timeline.acknowledgeLocalResume(ticket, engine, "mount", current,
+                    current.positionMs, current.durationMs, current.isBuffering))
+                back()
+            }
+        }
+        assertEquals(listOf(TrackerCall.START to 85, TrackerCall.STOP to 85), s.progress)
+        assertEquals(1, s.calls.count { it == TrackerCall.HISTORY })
+    }
+
+    @Test fun backDuringARebufferCanOnlyKeepTheExactPresentedReceipt() {
+        val ready = resume.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+        val waiting = ready.copy(isBuffering = true)
+        for (last in listOf(waiting, waiting.copy(positionMs = 960_000), waiting.copy(durationMs = 990_000),
+            waiting.copy(startupEvidence = PlaybackStartupEvidence.AWAITING), waiting.copy(hasError = true))) {
+            val s = runBlocking {
+                Session(this).apply {
+                    current = ready
+                    tick()
+                    current = last
+                    tick()
+                    back()
+                }
+            }
+            assertEquals(if (last == waiting) 85 else 0, s.progress.last().second)
+            assertEquals(last == waiting, TrackerCall.HISTORY in s.calls)
         }
     }
 

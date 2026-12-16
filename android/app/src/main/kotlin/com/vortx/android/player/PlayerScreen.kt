@@ -5134,7 +5134,6 @@ private fun PlaybackScrobbleEffect(
     rejected: Boolean,
 ) {
     val app = LocalContext.current.applicationContext as? VortXApplication
-    val latestState by key(playbackSessionKey) { rememberUpdatedState(playerState) }
     val latestRejected by key(playbackSessionKey) { rememberUpdatedState(rejected) }
     // A missing credential is also a decision. A later pause, relink or disposal must never
     // open a new account for a play which started without that permission.
@@ -5145,14 +5144,17 @@ private fun PlaybackScrobbleEffect(
             else ScrobbleService.playback(app, viewer, ref, currentPlayable.playbackContext)
         }
     }
-    LaunchedEffect(playbackSessionKey, rejected, playerState.isPaused, playerState.hasPlaybackReceipt(),
-        playerState.durationMs > 0L && !isJunkDuration(playerState.durationMs, currentPlayable)) {
-        if (!rejected) progressTimeline.updateTracker(latestState, tracker)
-    }
     DisposableEffect(playbackSessionKey) {
+        progressTimeline.tracker = tracker
         onDispose {
+            progressTimeline.tracker = null
             if (tracker.isInitialized()) tracker.value?.stop(progressTimeline.scrobbleStopPoint(latestRejected))
         }
+    }
+    SideEffect { progressTimeline.observePresentation(playerState, rejected) }
+    LaunchedEffect(playbackSessionKey, rejected, playerState.isPaused, playerState.hasPlaybackReceipt(),
+        playerState.durationMs > 0L && !isJunkDuration(playerState.durationMs, currentPlayable)) {
+        if (!rejected) progressTimeline.updateTracker()
     }
 }
 
