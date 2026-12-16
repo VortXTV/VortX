@@ -3476,6 +3476,7 @@ struct PlayerScreen: View {
     /// The viewer chose AetherEngine for this playback, in Settings or the per-source menu. Latched at start
     /// (`aetherLatch`); a failure demotes to libmpv and a manual engine pick moves to the picked engine.
     private var useAetherEngine: Bool {
+        if (curURL ?? url).scheme == "vortx-plex" { return false }
         if aetherEngineFailed || manualEngineAVPlayer != nil || avToMPVHandoff != nil || avToMPVHandoffBlocked {
             return false
         }
@@ -3485,6 +3486,7 @@ struct PlayerScreen: View {
     /// The raw AetherEngine choice, consulted once to seed `aetherLatch`. Trailers and a yt-direct adaptive pair
     /// (its separate audio needs libmpv) never take it.
     private var routedToAether: Bool {
+        if (curURL ?? url).scheme == "vortx-plex" { return false }
         #if VORTX_AETHER_ENGINE
         guard downloadedPlayback?.record.isHLSOffline != true,
               !isTrailer, audioSidecarURL == nil, PlayerEngineRouter.aetherEngineAvailable else { return false }
@@ -3496,6 +3498,7 @@ struct PlayerScreen: View {
 
     /// The active source can be offered to the bundled runtime without a separate audio URL.
     private var canUseAetherEngine: Bool {
+        if (curURL ?? url).scheme == "vortx-plex" { return false }
         #if VORTX_AETHER_ENGINE
         return !isTrailer && ((curURL ?? url) != url || audioSidecarURL == nil)
             && PlayerEngineRouter.aetherEngineAvailable
@@ -4394,7 +4397,7 @@ struct PlayerScreen: View {
     ) -> EpisodicAssetSanityPolicy.Evidence {
         let player = coordinator.player
         let summary = player?.mediaSummary()
-        let engineDuration = player?.mediaDurationSeconds() ?? 0
+        let engineDuration = player?.editionDurationSeconds() ?? 0
         // Pending properties must not borrow the outgoing episode's duration, tracks, or metadata.
         let pending = pendingAdvance.flatMap { $0.issued && $0.loadToken == loadToken ? $0 : nil }
         let observedMetadata = pending?.meta ?? metadata ?? curMeta
@@ -5121,7 +5124,7 @@ struct PlayerScreen: View {
                     // those streams never saved a watch position. Poll the engine each (coalesced) tick
                     // until a real value lands and route it through the same handling as the event.
                     if completionEvidence.observedDuration(owner: event.loadToken) == nil, !effectivelyLive,
-                       let engineDur = coordinator.player?.mediaDurationSeconds(), engineDur.isFinite, engineDur > 0 {
+                       let engineDur = coordinator.player?.editionDurationSeconds(), engineDur.isFinite, engineDur > 0 {
                         handleProperty(MPVProperty.duration, engineDur, loadToken: event.loadToken)
                         guard callbackBelongsToCommittedMedia(event.loadToken), !loadFailed else { return }
                     }
@@ -5217,7 +5220,7 @@ struct PlayerScreen: View {
                     appliedInitialResume = true
                     let initialResume = assetSanityAttempt.owner.map { $0 == loadToken } == true ? assetSanityRequestedResume : trackerLaunchOffset
                     if initialResume.isFinite, initialResume >= d,
-                       coordinator.player?.ownsLoadResumeOrigin(seconds: initialResume) == true {
+                       coordinator.player?.ownsEditionResumeOrigin(seconds: initialResume) == true {
                         coordinator.player?.seek(to: 0) // preserve the existing out-of-range fresh-start rule
                     }
                     if initialResume.isFinite, initialResume > 0, initialResume < d {   // this exact load's requested origin
@@ -5225,7 +5228,7 @@ struct PlayerScreen: View {
                         // origin. Do not seek AVPlayer into a forward-only playlist after mount. Verify the
                         // achieved keyframe origin instead; only a genuinely unreachable request needs the
                         // progress floor and an unavailable notice.
-                        if coordinator.player?.ownsLoadResumeOrigin(seconds: initialResume) == true {
+                        if coordinator.player?.ownsEditionResumeOrigin(seconds: initialResume) == true {
                             // Aether consumed this origin before load. Protect the stored position until
                             // settled playback reaches it; do not replace its start with a second seek.
                             suppressedResumeFloor = max(suppressedResumeFloor ?? 0, initialResume)
@@ -5968,7 +5971,7 @@ struct PlayerScreen: View {
                 guard !Task.isCancelled else { return }
                 guard hasStartedPlaying else { continue }
                 guard let player = coordinator.player else { continue }
-                let now = player.playbackPositionSeconds
+                let now = player.editionPositionSeconds
                 let t = now > 0 ? now : currentTime
                 maybeCaptureLocalTrickplay(at: t)
             }
@@ -8214,7 +8217,9 @@ struct PlayerScreen: View {
         // old producer quiescent and misclassify the replacement MPV mount as a third attempt.
         loadTimeout?.cancel(); loadTimeout = nil
         let engineRequestedResume =
-            retiringAVPlayer.pendingRequestedSourcePositionSeconds
+            retiringAVPlayer.pendingRequestedSourcePositionSeconds.map { local in
+                retiringAVPlayer.multipartPlayback?.position(local) ?? local
+            }
         // Real DV-profile evidence from the outgoing AVPlayer's own remux parse (#148), captured for the
         // SAME reason as engineRequestedResume above: stop() below tears the remux session down, so this
         // MUST read before it. Feeds the fresh mpv mount's pre-probe colour fallback via the Coordinator
@@ -8896,7 +8901,7 @@ struct PlayerScreen: View {
             suppressedResumeFloor = max(suppressedResumeFloor ?? 0, floor)
             lastReported = max(lastReported, suppressedResumeFloor ?? floor)
         }
-        if coordinator.player?.ownsLoadResumeOrigin(seconds: ticket.targetSeconds) == true {
+        if coordinator.player?.ownsEditionResumeOrigin(seconds: ticket.targetSeconds) == true {
             // In-place Aether loads already received this exact origin in loadIntoPlayer.
             // Settlement, including a paused landing, still comes from the owned time event.
             _ = deferredResumeAttempt.complete(ticket)
@@ -8964,7 +8969,7 @@ struct PlayerScreen: View {
                 let decision = DeferredResumePolicy.decision(
                     targetSeconds: ticket.targetSeconds,
                     observedDurationSeconds: resumeDuration,
-                    engineDurationSeconds: coordinator.player?.mediaDurationSeconds() ?? 0,
+                    engineDurationSeconds: coordinator.player?.editionDurationSeconds() ?? 0,
                     deadlineReached: false,
                     allowShortResume: allowShortResume
                 )
@@ -9010,7 +9015,7 @@ struct PlayerScreen: View {
                   DeferredResumePolicy.decision(
                     targetSeconds: ticket.targetSeconds,
                     observedDurationSeconds: duration,
-                    engineDurationSeconds: coordinator.player?.mediaDurationSeconds() ?? 0,
+                    engineDurationSeconds: coordinator.player?.editionDurationSeconds() ?? 0,
                     deadlineReached: true,
                     allowShortResume: allowShortResume
                   ) == .clear else { return }
@@ -12787,7 +12792,7 @@ struct PlayerScreen: View {
         }
     }
     private func refreshSkipSegments() {
-        let chapters = coordinator.player?.chapters() ?? []
+        let chapters = coordinator.player?.editionChapters() ?? []
         chapterInventoryOwner = currentChapterInventoryOwner
         chapterInventoryCount = chapters.count
         let chapterCandidates = SkipSegments.chapterCandidates(chapters: chapters, duration: duration)
@@ -13013,7 +13018,7 @@ struct PlayerScreen: View {
     /// LB and RB: the previous or next chapter like a disc player, else the previous or next episode.
     private func controllerShoulder(_ direction: ControllerShoulder.Direction, isRepeat: Bool) -> Bool {
         guard !isRepeat, acceptsPlayerCommand(), !castOwnsPlayback else { return false }
-        let chapters = hasChapters ? (coordinator.player?.chapters() ?? []).map(\.start) : []
+        let chapters = hasChapters ? (coordinator.player?.editionChapters() ?? []).map(\.start) : []
         let previous = downloadedPlayback == nil && showsPreviousEpisodeControl
         let next = downloadedPlayback == nil && (showsNextEpisodeControl || hasNext)
         switch ControllerShoulder.resolve(direction: direction, position: currentTime, chapters: chapters,
@@ -13600,7 +13605,7 @@ struct PlayerScreen: View {
 
     /// The live position for the hand tools: the engine's own, else the last reported time.
     private var subtitleTimingPositionMs: Int64 {
-        let live = coordinator.player?.playbackPositionSeconds ?? 0
+        let live = coordinator.player?.editionPositionSeconds ?? 0
         return SubtitleTimingCoordinator.positionMs(seconds: live > 0 ? live : currentTime)
     }
 
@@ -14001,7 +14006,7 @@ struct PlayerScreen: View {
         if !force, key == subFingerprintKey, subFingerprint != nil { return }
         subFingerprintKey = key
         let fps = coordinator.player?.containerFrameRate() ?? 0
-        let dur = coordinator.player?.mediaDurationSeconds() ?? duration
+        let dur = coordinator.player?.editionDurationSeconds() ?? duration
         subFingerprint = SubtitleReleaseFingerprint.releaseFingerprint(
             frameRate: fps > 0 ? fps : nil,
             durationSecs: dur > 0 ? dur : nil,
@@ -14973,7 +14978,7 @@ struct PlayerScreen: View {
             }
             return rows   // the title block is always present, so the sheet is never empty
         case .chapters:
-            let chs = coordinator.player?.chapters() ?? []
+            let chs = coordinator.player?.editionChapters() ?? []
             if chs.isEmpty { return [Row(label: "No chapters", isHeader: true)] }
             // Current chapter = the last one starting at or before the play head; tapping seeks to its start.
             let currentIdx = chs.lastIndex { $0.start <= currentTime + 0.5 }

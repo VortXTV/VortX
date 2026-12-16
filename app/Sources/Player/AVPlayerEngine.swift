@@ -475,6 +475,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// The chrome's Coordinator. Property changes are pushed here with the same string keys the libmpv
     /// controller emits, so `handleProperty()` runs unchanged against either engine.
     weak var playDelegate: MPVPlayerDelegate?
+    var multipartPlayback: PlexMultipartPlayback?
+    private var nextEditionOrigin = 0.0
 
     private var item: AVPlayerItem?
     /// Monotonic exact-item ownership. Logical retries may intentionally reuse a load token, so queued
@@ -1388,6 +1390,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// initial AVPlayer attachment happens synchronously in `AVPlayerEngineView.makeHostView`, before any
     /// SwiftUI `onAppear` callback can safely retrofit the mount.
     func configureResumeOrigin(seconds: Double) {
+        nextEditionOrigin = seconds
         resumeConfiguration.configure(seconds: seconds)
     }
 
@@ -1458,6 +1461,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     @discardableResult
     func loadFile(_ url: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
+        let editionOrigin = nextEditionOrigin
+        nextEditionOrigin = 0
+        if url.scheme == "vortx-plex" {
+            resumeConfiguration.reset()
+            return PlexMultipartPlayback.load(url, on: self, origin: editionOrigin, live: live, headers: headers, sidecar: audioSidecar)
+        }
         // Optional donation is retired on intent, including a refused or same-token remount.
         retireSubtitleContributionLoad()
         // A same-logical-token remount still retires preparation made against the previous mount.
@@ -1558,6 +1567,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // The new logical request becomes active before any mount failure or observer can emit.
         invalidateLoadToken()
         activeLoadToken = issuedToken
+        multipartPlayback?.didLoad(url, token: issuedToken, on: self)
         nativePreflightState = AppleAVStartWatchdogPolicy.NativePreflightState()
         externalMountTask?.cancel()
         externalMountTask = nil
@@ -3065,6 +3075,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     func seek(to seconds: Double) {
+        if multipartPlayback?.seek(seconds, on: self) == true { return }
         seek(to: seconds, recoveryTicket: nil)
     }
 
@@ -3336,7 +3347,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }
         updateSubtitleOverlay(atClock: reported)   // re-check the cue now; the observer is only ~4 Hz
     }
-    func seek(by seconds: Double) { seek(to: playbackPositionSeconds + seconds) }
+    func seek(by seconds: Double) {
+        if multipartPlayback?.seek(seconds, on: self, relative: true) == true { return }
+        seek(to: playbackPositionSeconds + seconds)
+    }
 
     func setSpeed(_ speed: Double) {
         requestedRate = Float(speed)
@@ -3430,6 +3444,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     func stop() {
+        multipartPlayback?.close()
+        multipartPlayback = nil
         invalidateSeekRequests()
         invalidateLoadToken()
         eventOwnedRecoveryTask?.cancel()
@@ -6886,6 +6902,13 @@ private final class NativeSubtitleSelectionWitness {
     var isUnchanged: Bool { item.currentMediaSelection.selectedMediaOption(in: group) == option }
     /// The item's native subtitle is off.
     var isCleared: Bool { item.currentMediaSelection.selectedMediaOption(in: group) == nil }
+}
+
+extension AVPlayerEngineController: PlexMultipartDecoder {
+    func loadPlexPart(_ url: URL, origin: Double) -> PlayerLoadToken {
+        configureResumeOrigin(seconds: origin)
+        return loadFile(url, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+    }
 }
 
 #endif

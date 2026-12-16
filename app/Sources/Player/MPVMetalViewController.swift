@@ -814,6 +814,8 @@ final class MPVMetalViewController: PlatformViewController {
     /// Main-actor setup/UI alias; worker code borrows only through nativeContext.
     private var mpv: OpaquePointer!
     var playDelegate: MPVPlayerDelegate?
+    var multipartPlayback: PlexMultipartPlayback?
+    private var nextEditionOrigin = 0.0
     nonisolated let queue = DispatchQueue(label: "mpv", qos: .userInitiated)
     /// mpv loads asynchronously after `loadfile` returns. Bind logical request tokens through mpv's unique
     /// playlist-entry IDs instead of assuming START_FILE order. The same lock covers command registration
@@ -2317,6 +2319,8 @@ final class MPVMetalViewController: PlatformViewController {
     /// prevents it from firing into a deallocated controller (the crash on close), and
     /// destruction is serialized onto the event queue so it can't race `readEvents`.
     func stop() {
+        multipartPlayback?.close()
+        multipartPlayback = nil
         sessionAudioPreset = PlayerSessionAudioPresetState()
         seekEOFTerminalPark.reset()
         loadTokenLock.lock()
@@ -2409,6 +2413,7 @@ final class MPVMetalViewController: PlatformViewController {
     private let defaultUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
     func configureResumeOrigin(seconds: Double) {
+        nextEditionOrigin = seconds
         loadTokenLock.lock(); defer { loadTokenLock.unlock() }
         requestedFreshOrigin = seconds
         requestedFreshOriginGeneration &+= 1
@@ -2597,6 +2602,13 @@ final class MPVMetalViewController: PlatformViewController {
         audioSidecar: URL? = nil,
         reusing loadToken: PlayerLoadToken? = nil
     ) -> PlayerLoadToken {
+        let editionOrigin = nextEditionOrigin
+        nextEditionOrigin = 0
+        if url.scheme == "vortx-plex" {
+            let start = requestedLoadStartOrigin ?? editionOrigin
+            requestedLoadStartOrigin = nil
+            return PlexMultipartPlayback.load(url, on: self, origin: start, live: live, headers: headers, sidecar: audioSidecar)
+        }
         // Optional sharing fails closed on intent, even if the old primary load is later retained.
         native.retireContributionLoad()
         // A deferred trailer preparation is already a new intent, before its native load can start.
@@ -3024,6 +3036,7 @@ final class MPVMetalViewController: PlatformViewController {
         }
         #endif
         loadTokenLock.unlock()
+        multipartPlayback?.didLoad(url, token: issuedToken, on: self)
         if narratesLoad {
             DiagnosticsLog.log("player", PlayerLoadDiagnostics.issuedLine(
                 token: issuedToken.diagnosticLabel, entryID: entryID,
@@ -4411,6 +4424,7 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func seek(to seconds: Double) {
+        if multipartPlayback?.seek(seconds, on: self) == true { return }
         retirePendingTrailerPreparation()
         cancelCacheReanchorForExplicitSeek()
         supersedeSeekEOFRecoveryForExplicitSeek()
@@ -4455,6 +4469,7 @@ final class MPVMetalViewController: PlatformViewController {
     /// completes.  A stored resume must be allowed to fail independently of presentation, so it issues
     /// the same mpv command without adopting that manual-scrub cache hold/watchdog transaction.
     func seekForResume(to seconds: Double) {
+        if multipartPlayback?.seek(seconds, on: self, resume: true) == true { return }
         retirePendingTrailerPreparation()
         cancelCacheReanchorForExplicitSeek()
         supersedeSeekEOFRecoveryForExplicitSeek()
@@ -4542,6 +4557,7 @@ final class MPVMetalViewController: PlatformViewController {
     /// Relative seek (e.g. -10 / +10), used by the tvOS remote's left/right. Apply the same cache-window
     /// decision as an absolute scrub: a ten-second backward hop can exceed the small back buffer.
     func seek(by seconds: Double) {
+        if multipartPlayback?.seek(seconds, on: self, relative: true) == true { return }
         retirePendingTrailerPreparation()
         cancelCacheReanchorForExplicitSeek()
         supersedeSeekEOFRecoveryForExplicitSeek()
@@ -8159,5 +8175,13 @@ private final class MPVPrefetchCommands: MPVPrefetchCommandSink {
             for pointer in cargs { if let pointer { free(UnsafeMutablePointer(mutating: pointer)) } }
         }
         return body(&cargs)
+    }
+}
+
+extension MPVMetalViewController: PlexMultipartDecoder {
+    func loadPlexPart(_ url: URL, origin: Double) -> PlayerLoadToken {
+        configureResumeOrigin(seconds: origin)
+        configureLoadStartOrigin(seconds: origin)
+        return loadFile(url, headers: nil, live: false, audioSidecar: nil, reusing: nil)
     }
 }

@@ -1715,6 +1715,7 @@ struct TVPlayerView: View {
 
     /// The viewer chose AetherEngine for this playback, in Settings or the per-source menu.
     private var useAetherEngine: Bool {
+        if (curURL ?? url).scheme == "vortx-plex" { return false }
         if forceMPV || aetherEngineFailed || manualEngineAVPlayer != nil
             || avToMPVHandoff != nil || avToMPVHandoffBlocked { return false }
         return aetherLatch ?? routedToAether
@@ -1722,6 +1723,7 @@ struct TVPlayerView: View {
 
     /// The raw AetherEngine choice, consulted once to seed `aetherLatch`.
     private var routedToAether: Bool {
+        if (curURL ?? url).scheme == "vortx-plex" { return false }
         #if VORTX_AETHER_ENGINE
         guard PlayerEngineRouter.aetherEngineAvailable else { return false }
         return (initialEnginePreference ?? PlayerEngineRouter.currentOverride) == .aether
@@ -1731,6 +1733,7 @@ struct TVPlayerView: View {
     }
 
     private var canUseAetherEngine: Bool {
+        if (curURL ?? url).scheme == "vortx-plex" { return false }
         #if VORTX_AETHER_ENGINE
         return !forceMPV && !isTrailer && ((curURL ?? url) != url || audioSidecarURL == nil)
             && PlayerEngineRouter.aetherEngineAvailable
@@ -1931,6 +1934,7 @@ struct TVPlayerView: View {
                       audioSidecar: mpvSurfacePlayback.audioSidecar,
                       isDolbyVision: mpvSurfacePlayback.isDolbyVision)
                 .live(mpvSurfacePlayback.live)
+                .startOrigin(mpvSurfacePlayback.url.scheme == "vortx-plex" ? (avSurfaceResumeOrigin ?? resumeSeconds) : nil)
                 .initiallyPaused(enginePauseForSurface(engine: .libmpv))
                 .onPropertyChange { _, name, data, token in handleProperty(name, data, loadToken: token) }
                 .onAppear {
@@ -2058,7 +2062,7 @@ struct TVPlayerView: View {
     ) -> EpisodicAssetSanityPolicy.Evidence {
         let player = coordinator.player
         let summary = player?.mediaSummary()
-        let engineDuration = player?.mediaDurationSeconds() ?? 0
+        let engineDuration = player?.editionDurationSeconds() ?? 0
         // Pending properties must not borrow the outgoing episode's duration, tracks, or metadata.
         let pending = pendingAdvance.flatMap { $0.issued && $0.loadToken == loadToken ? $0 : nil }
         let observedMetadata = pending?.meta ?? metadata ?? curMeta
@@ -2957,7 +2961,7 @@ struct TVPlayerView: View {
                 // engine returns 0 here (it delivers its duration event reliably), so this is mpv-only.
                 if completionEvidence.observedDuration(owner: event.loadToken) == nil,
                    !isCurrentLiveStream,
-                   let engineDur = coordinator.player?.mediaDurationSeconds(), engineDur.isFinite, engineDur > 0 {
+                   let engineDur = coordinator.player?.editionDurationSeconds(), engineDur.isFinite, engineDur > 0 {
                     handleProperty(MPVProperty.duration, engineDur, loadToken: event.loadToken)
                     guard event.loadToken == coordinator.player?.activeLoadToken else { return }
                 }
@@ -3510,7 +3514,7 @@ struct TVPlayerView: View {
     private func controllerShoulder(_ direction: ControllerShoulder.Direction, isRepeat: Bool) {
         guard !isRepeat, acceptsPlayerCommand() else { return }
         let episodes = downloadedPlayback == nil ? episodeControlAvailability : (previous: false, next: false)
-        let chapters = isSeekable && hasChapters ? (coordinator.player?.chapters() ?? []).map(\.start) : []
+        let chapters = isSeekable && hasChapters ? (coordinator.player?.editionChapters() ?? []).map(\.start) : []
         switch ControllerShoulder.resolve(direction: direction, position: currentTime, chapters: chapters,
                                           hasPreviousEpisode: episodes.previous, hasNextEpisode: episodes.next,
                                           isLive: isCurrentLiveStream) {
@@ -4570,7 +4574,7 @@ struct TVPlayerView: View {
             }
             return rows
         case .chapters:
-            let chs = coordinator.player?.chapters() ?? []
+            let chs = coordinator.player?.editionChapters() ?? []
             if chs.isEmpty { return [OptionRow(label: "No chapters", isHeader: true)] }
             // Current chapter = the last one starting at or before the play head; selecting seeks to it.
             let currentIdx = chs.lastIndex { $0.start <= currentTime + 0.5 }
@@ -8047,7 +8051,9 @@ struct TVPlayerView: View {
         libmpvResumeWatchdog?.cancel(); libmpvResumeWatchdog = nil   // fresh mount incoming: retire any deferred-resume safety net
         clearPostFrameResumeSeekWatchdog()
         let engineRequestedResume =
-            retiringAVPlayer.pendingRequestedSourcePositionSeconds
+            retiringAVPlayer.pendingRequestedSourcePositionSeconds.map { local in
+                retiringAVPlayer.multipartPlayback?.position(local) ?? local
+            }
         // Real DV-profile evidence from the outgoing AVPlayer's own remux parse (#148), captured for the
         // SAME reason as engineRequestedResume above: stop() below tears the remux session down, so this
         // MUST read before it. Feeds the fresh mpv mount's pre-probe colour fallback via the Coordinator
@@ -8742,7 +8748,7 @@ struct TVPlayerView: View {
                 // Recovery is not a viewer scrub. The normal relative seek now arms an out-of-window
                 // cache hold too; use the no-hold resume command at the latest confirmed position instead.
                 libmpvStartupNudgeIssued = true
-                if let position = coordinator.player?.playbackPositionSeconds,
+                if let position = coordinator.player?.editionPositionSeconds,
                    position.isFinite, position >= 0 {
                     coordinator.player?.seekForResume(to: position + 0.1)
                 }
@@ -10376,7 +10382,7 @@ struct TVPlayerView: View {
 
     /// The live position for the hand tools: the engine's own, else the last reported time.
     private var subtitleTimingPositionMs: Int64 {
-        let live = coordinator.player?.playbackPositionSeconds ?? 0
+        let live = coordinator.player?.editionPositionSeconds ?? 0
         return SubtitleTimingCoordinator.positionMs(seconds: live > 0 ? live : currentTime)
     }
 
@@ -10830,7 +10836,7 @@ struct TVPlayerView: View {
         if !force, key == subFingerprintKey, subFingerprint != nil { return }
         subFingerprintKey = key
         let fps = coordinator.player?.containerFrameRate() ?? 0
-        let dur = coordinator.player?.mediaDurationSeconds() ?? duration
+        let dur = coordinator.player?.editionDurationSeconds() ?? duration
         subFingerprint = SubtitleReleaseFingerprint.releaseFingerprint(
             frameRate: fps > 0 ? fps : nil,
             durationSecs: dur > 0 ? dur : nil,
@@ -11322,7 +11328,7 @@ struct TVPlayerView: View {
     /// Re-resolve skip spans from every available layer (named chapters + crowd timestamps), once the
     /// file's duration is known. The resolver's sanity guards keep any one bad span from mis-skipping.
     private func refreshSkipSegments() {
-        let chapters = coordinator.player?.chapters() ?? []
+        let chapters = coordinator.player?.editionChapters() ?? []
         chapterCount = chapters.count   // the Chapters button reads this instead of re-fetching per body pass
         let chapterCandidates = SkipSegments.chapterCandidates(chapters: chapters, duration: duration)
         skipSegments = SegmentResolver.resolve(chapterCandidates + apiSkipCandidates, duration: duration)
@@ -14280,7 +14286,7 @@ struct TVPlayerView: View {
             target: r, duration: duration, ownedTarget: localNNTPShortResume?.target,
             ownerMatches: localNNTPShortResume?.owner == coordinator.player?.activeLoadToken)
         guard r > 5 || shortResumeAdmitted, midPlayRecovery || r < duration - 10 else {
-            if coordinator.player?.ownsLoadResumeOrigin(seconds: r) == true {
+            if coordinator.player?.ownsEditionResumeOrigin(seconds: r) == true {
                 coordinator.player?.seek(to: 0) // keep the fresh-play trivial/near-end rule
             }
             DiagnosticsLog.log(
@@ -14289,7 +14295,7 @@ struct TVPlayerView: View {
             )
             return
         }   // ignore trivial / (fresh-play) near-end positions
-        if coordinator.player?.ownsLoadResumeOrigin(seconds: r) == true {
+        if coordinator.player?.ownsEditionResumeOrigin(seconds: r) == true {
             if r >= duration { coordinator.player?.seek(to: 0); return }
             // The mount already received this origin; do not replace its initial positioning.
             suppressedResumeFloor = max(suppressedResumeFloor ?? 0, r)
@@ -15038,7 +15044,7 @@ struct TVPlayerView: View {
                 guard !Task.isCancelled else { return }
                 guard hasStartedPlaying else { continue }
                 guard let player = coordinator.player else { continue }
-                let now = player.playbackPositionSeconds
+                let now = player.editionPositionSeconds
                 let t = now > 0 ? now : currentTime
                 maybeCaptureLocalTrickplay(at: t)
             }
