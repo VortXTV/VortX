@@ -15,14 +15,14 @@ enum TMDBClient {
               await current() else { return [] }
         let key = ApiKeys.effectiveTMDBKey()
         let media = (type == "series") ? "tv" : "movie"
-        guard let found = await get("/find/\(imdbID)?external_source=imdb_id&api_key=\(key)"),
+        guard let found = await get("/find/\(imdbID)?external_source=imdb_id&api_key=\(key)", current: current),
               let matches = found[media == "tv" ? "tv_results" : "movie_results"] as? [[String: Any]],
               matches.count == 1, let first = matches.first,
               first["media_type"] == nil || first["media_type"] as? String == media,
               let tmdbID = HomeProjection.providerID(first["id"]), !Task.isCancelled, await current()
         else { return [] }
         let srcLang = first["original_language"] as? String
-        guard let recs = await get("/\(media)/\(tmdbID)/recommendations?api_key=\(key)"),
+        guard let recs = await get("/\(media)/\(tmdbID)/recommendations?api_key=\(key)", current: current),
               let results = recs["results"] as? [[String: Any]] else { return [] }
         // Stable sort: same-original-language first, otherwise keep TMDB's popularity order.
         let ranked = results.enumerated().sorted { a, b in
@@ -37,7 +37,7 @@ enum TMDBClient {
             for (i, id) in ids.enumerated() {
                 group.addTask {
                     guard !Task.isCancelled, await current(),
-                          let ext = await get("/\(media)/\(id)/external_ids?api_key=\(key)"),
+                          let ext = await get("/\(media)/\(id)/external_ids?api_key=\(key)", current: current),
                           HomeProjection.providerID(ext["id"]) == id,
                           let imdb = ext["imdb_id"] as? String,
                           HomeProjection.identity(type: type, id: imdb) != nil else { return nil }
@@ -1660,8 +1660,9 @@ enum TMDBClient {
     ///                          path on this route; if the edge is unreachable we fall back to TMDB direct
     ///                          with the bundled key (the path still carries it) so the hub degrades, never
     ///                          dies. `path` is "/...?api_key=<effective>&...".
-    private static func get(_ path: String, publicCatalog: Bool = false) async -> [String: Any]? {
-        if case .ok(let obj) = await getResult(path, publicCatalog: publicCatalog) { return obj }
+    private static func get(_ path: String, publicCatalog: Bool = false,
+                            current: (@MainActor @Sendable () -> Bool)? = nil) async -> [String: Any]? {
+        if case .ok(let obj) = await getResult(path, publicCatalog: publicCatalog, current: current) { return obj }
         return nil
     }
 
@@ -1701,29 +1702,30 @@ enum TMDBClient {
 
     /// For public metadata, try the custom key directly, then try the keyless VortX catalog edge
     /// on failure. A successful empty result is still authoritative. Other paths keep direct routing.
-    static func getResult(_ path: String, publicCatalog: Bool = false) async -> FetchResult {
+    static func getResult(_ path: String, publicCatalog: Bool = false,
+                          current: (@MainActor @Sendable () -> Bool)? = nil) async -> FetchResult {
         let session = publicCatalog ? catalogSession : URLSession.shared
         let customKey = ApiKeys.tmdbKey()
         let directURL = publicCatalog ? catalogDirectURL(forPath: path, customKey: customKey) : URL(string: host + path)
         if let customKey {
             guard publicCatalog, let edge = edgeURL(forPath: path) else {
-                return await fetchResult(directURL, sign: false, session: session)
+                return await fetchResult(directURL, sign: false, session: session, current: current)
             }
             let key = SHA256.hash(data: Data(customKey.utf8))
             if await catalogDirectBackoff.prefersEdge(for: key) {
-                let alternate = await fetchResult(edge, sign: true, session: session)
+                let alternate = await fetchResult(edge, sign: true, session: session, current: current)
                 if case .ok = alternate { return alternate }
-                let direct = await fetchResult(directURL, sign: false, session: session)
+                let direct = await fetchResult(directURL, sign: false, session: session, current: current)
                 if case .ok = direct { await catalogDirectBackoff.recordDirectRecovery(for: key) }
                 return direct
             }
-            let direct = await fetchResult(directURL, sign: false, session: session)
+            let direct = await fetchResult(directURL, sign: false, session: session, current: current)
             guard !Task.isCancelled else { return direct }
             guard case .failure(let error) = direct else {
                 await catalogDirectBackoff.recordDirectRecovery(for: key)
                 return direct
             }
-            let alternate = await fetchResult(edge, sign: true, session: session)
+            let alternate = await fetchResult(edge, sign: true, session: session, current: current)
             if case .ok = alternate {
                 if shouldBackOffCatalogDirect(after: error) { await catalogDirectBackoff.recordEdgeRecovery(for: key) }
                 return alternate
@@ -1731,11 +1733,11 @@ enum TMDBClient {
             return direct
         }
         if let edgeURL = edgeURL(forPath: path) {
-            let edge = await fetchResult(edgeURL, sign: true, session: session)
+            let edge = await fetchResult(edgeURL, sign: true, session: session, current: current)
             if case .ok = edge { return edge }
             if Task.isCancelled { return edge }
         }
-        return await fetchResult(directURL, sign: false, session: session)
+        return await fetchResult(directURL, sign: false, session: session, current: current)
     }
 
     private static func shouldBackOffCatalogDirect(after error: FetchError) -> Bool {
@@ -1776,10 +1778,13 @@ enum TMDBClient {
     /// GET + decode JSON to a TYPED result: `.ok` on a 200 with a JSON object, else `.failure` classifying
     /// WHY (a thrown request -> transport, HTTP 429 -> rateLimited, other non-200 -> http, a 200 whose body
     /// is not a JSON object -> parse). Signs the edge host exactly like `fetchJSON`.
-    private static func fetchResult(_ url: URL?, sign: Bool, session: URLSession = .shared) async -> FetchResult {
+    private static func fetchResult(_ url: URL?, sign: Bool, session: URLSession = .shared,
+                                    current: (@MainActor @Sendable () -> Bool)? = nil) async -> FetchResult {
         guard !Task.isCancelled, let url else { return .failure(.transport) }
         var req = URLRequest(url: url)
         if sign { VortXEdgeAuth.sign(&req) }
+        // A slow edge failure may outlive a key or profile. Recheck before every direct retry too.
+        guard !Task.isCancelled, await current?() != false else { return .failure(.transport) }
         do {
             let (data, resp) = try await session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -1812,7 +1817,7 @@ enum TMDBClient {
         // /find -> tv 57911 -> external_ids -> tt0069576.
         var shape = DetailMetaRecoveryPolicy.catalogIDShape(cid)
         if case .kitsu(let kitsuID) = shape {
-            guard let mapped = await kitsuMappedShape(forKitsuID: kitsuID) else { return nil }
+            guard let mapped = await kitsuMappedShape(forKitsuID: kitsuID, current: recommendation) else { return nil }
             guard !Task.isCancelled, await recommendation?() != false else { return nil }
             shape = mapped
         }
@@ -1830,7 +1835,7 @@ enum TMDBClient {
             guard let match = await tmdbMatch(
                 forTVDBID: tvdbID,
                 mediaOrder: mediaOrder,
-                key: key, strict: strict
+                key: key, current: recommendation
             ) else { return nil }
             tmdbID = match.id
             if !strict { mediaOrder = [match.media, match.media == .tv ? .movie : .tv] }
@@ -1842,7 +1847,7 @@ enum TMDBClient {
 
         for media in mediaOrder {
             guard !Task.isCancelled, await recommendation?() != false else { return nil }
-            if let ext = await get("/\(media.rawValue)/\(tmdbID)/external_ids?api_key=\(key)"),
+            if let ext = await get("/\(media.rawValue)/\(tmdbID)/external_ids?api_key=\(key)", current: recommendation),
                !strict || HomeProjection.providerID(ext["id"]) == tmdbID,
                let imdb = ext["imdb_id"] as? String, imdb.hasPrefix("tt") {
                 return imdb
@@ -1859,7 +1864,7 @@ enum TMDBClient {
     /// Fail-soft in every branch: an unmapped anime, a 404, or a network error yields nil and recovery ends
     /// exactly where it does today, so this can only ever add resolutions.
     private static func kitsuMappedShape(
-        forKitsuID kitsuID: Int
+        forKitsuID kitsuID: Int, current: (@MainActor @Sendable () -> Bool)?
     ) async -> DetailMetaRecoveryPolicy.CatalogIDShape? {
         // JSON:API paginates, and its DEFAULT page size is 10. A popular title carries more mapping rows than
         // that (every tracker site plus per-season entries), and the imdb/tmdb/thetvdb rows are not guaranteed
@@ -1875,7 +1880,8 @@ enum TMDBClient {
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
         request.setValue("application/vnd.api+json", forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard !Task.isCancelled, await current?() != false,
+              let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rows = obj["data"] as? [[String: Any]] else { return nil }
@@ -1909,10 +1915,11 @@ enum TMDBClient {
     private static func tmdbMatch(
         forTVDBID tvdbID: Int,
         mediaOrder: [DetailMetaRecoveryPolicy.TMDBMedia],
-        key: String, strict: Bool
+        key: String, current: (@MainActor @Sendable () -> Bool)?
     ) async -> (id: Int, media: DetailMetaRecoveryPolicy.TMDBMedia)? {
+        let strict = current != nil
         guard let result = await get(
-            "/find/\(tvdbID)?external_source=tvdb_id&api_key=\(key)"
+            "/find/\(tvdbID)?external_source=tvdb_id&api_key=\(key)", current: current
         ) else { return nil }
 
         for media in mediaOrder {

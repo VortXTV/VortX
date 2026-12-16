@@ -1,4 +1,5 @@
 // Standalone fixture. Every provider, account and preference suite here is isolated from the app.
+import Combine
 import Foundation
 
 @MainActor final class CoreBridge {
@@ -32,19 +33,34 @@ enum PlaybackMutationTarget: Equatable {
 @MainActor final class ProfileStore {
     struct Profile { var id = UUID(); var isKids = false }
     static let shared = ProfileStore()
-    var active: Profile? = Profile()
-    var needsPicker = false
+    @Published var activeID: UUID?
+    @Published var profiles: [Profile] = []
+    @Published var pickedThisLaunch = true
+    var active: Profile? = Profile() {
+        didSet {
+            activeID = active?.id
+            profiles = active.map { [$0] } ?? []
+        }
+    }
+    var needsPicker: Bool {
+        get { !pickedThisLaunch }
+        set { pickedThisLaunch = !newValue }
+    }
     static func activeIsKids() -> Bool { shared.active?.isKids == true }
 }
 
-enum HomeRail { case topPicks, becauseYouWatched, forYou }
+enum HomeRail: String { case topPicks, becauseYouWatched, forYou }
 @MainActor final class HomeRailPreferences {
     static let shared = HomeRailPreferences()
-    var hidden: Set<HomeRail> = []
-    func isHidden(_ rail: HomeRail) -> Bool { hidden.contains(rail) }
+    @Published var hidden: Set<String> = []
+    func isHidden(_ rail: HomeRail) -> Bool { hidden.contains(rail.rawValue) }
 }
 
-enum ApiKeys { static func tmdbKey() -> String? { "fixture" } }
+@MainActor final class ApiKeys {
+    static let shared = ApiKeys()
+    @Published var tmdb = "fixture"
+    static func tmdbKey() -> String? { shared.tmdb.isEmpty ? nil : shared.tmdb }
+}
 struct MetaPreview: Equatable, Sendable {
     let id: String
     let type: String
@@ -86,6 +102,7 @@ enum DetailMetaRecoveryPolicy {
         guard current() else { return [] }
         calls += 1
         if hold { await withCheckedContinuation { held = $0 } }
+        if imdbID == "tt5555555" { return [MetaPreview(id: "tt1111111", type: "movie", name: "Owned")] }
         return items
     }
 }
@@ -134,8 +151,27 @@ enum SourcePolicy {
         let suggestions = taste.visible(top: top.items, watched: watched.rail, interests: [AddonClient.items[1]],
                                        order: [.becauseYouWatched, .topPicks])
         precondition(suggestions.top.isEmpty && suggestions.watched?.items.first?.name == "Three")
+        let deduplicated = taste.visible(top: [AddonClient.items[0]], watched: watched.rail, interests: [],
+                                         order: [.topPicks, .becauseYouWatched])
+        precondition(deduplicated.watched?.title == "Because You Watched", "the named seed's card was dropped")
         precondition(top.currentItems(profileID: profile.id, ownerKey: "wrong").isEmpty)
         precondition(watched.currentRail(profileID: profile.id, ownerKey: "wrong") == nil)
+        func rejectRetired(_ name: String, mutation: () -> Void) {
+            let stamp = taste.permit(.topPicks, profile: profile.id)!
+            mutation()
+            precondition(!stamp.current(), "Replay of retired " + name)
+        }
+        rejectRetired("visibility") {
+            HomeRailPreferences.shared.hidden = [HomeRail.topPicks.rawValue]
+            HomeRailPreferences.shared.hidden = []
+        }
+        rejectRetired("key") { ApiKeys.shared.tmdb = ""; ApiKeys.shared.tmdb = "fixture" }
+        rejectRetired("picker") { profiles.needsPicker = true; profiles.needsPicker = false }
+        rejectRetired("kids") { profiles.active?.isKids = true; profiles.active = profile }
+        let earlier = CoreCWItem(id: "tt5555555", name: "Wrong")
+        watched.refresh(profileID: profile.id, cw: [earlier, source], library: [], ownerKey: "a", usesEngineHistory: false)
+        await wait { watched.rail != nil }
+        precondition(watched.rail?.title == "Because you watched Title", "first seed had no admissible suggestions")
         let another = ProfileStore.Profile()
         profiles.active = another
         taste.setEnabled(true, for: viewer)
@@ -155,7 +191,7 @@ enum SourcePolicy {
         profiles.needsPicker = true
         precondition(taste.viewer == nil)
         profiles.needsPicker = false
-        HomeRailPreferences.shared.hidden = [.becauseYouWatched]
+        HomeRailPreferences.shared.hidden = [HomeRail.becauseYouWatched.rawValue]
         AddonClient.hold = true
         let previous = AddonClient.calls
         refresh()
@@ -168,7 +204,19 @@ enum SourcePolicy {
         for _ in 0..<100 { await Task.yield() }
         precondition(watched.rail == nil && top.items.isEmpty)
         taste.setEnabled(true, for: viewer)
-        HomeRailPreferences.shared.hidden = [.topPicks]
+        AddonClient.hold = true
+        refresh()
+        await wait { AddonClient.held != nil }
+        ApiKeys.shared.tmdb = ""
+        ApiKeys.shared.tmdb = "fixture"
+        AddonClient.held?.resume()
+        AddonClient.held = nil
+        AddonClient.hold = false
+        for _ in 0..<100 { await Task.yield() }
+        precondition(top.items.isEmpty, "restoring a key admitted a stale reply")
+        refresh()
+        await wait { top.items.count == 2 }
+        HomeRailPreferences.shared.hidden = [HomeRail.topPicks.rawValue]
         refresh()
         await wait { watched.rail != nil }
         precondition(top.items.isEmpty)

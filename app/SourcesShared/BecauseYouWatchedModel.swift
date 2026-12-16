@@ -117,11 +117,11 @@ final class BecauseYouWatchedModel: ObservableObject {
             .map { $0.type + ":" + $0.id })
         loadTask = Task { [seeds, owned, signature, generation, admissionGeneration, profileID, ownerKey] in
             let built = await Self.build(seeds: seeds, owned: owned, permit: permit)
-            guard !Task.isCancelled, permit.current(),
-                  self.requestGeneration == generation,
-                  self.historyAdmission.isCurrent(admissionGeneration) else { return }
-
+            guard self.requestGeneration == generation else { return }
             self.inFlightSignature = nil
+            self.loadTask = nil
+            guard !Task.isCancelled, permit.current(),
+                  self.historyAdmission.isCurrent(admissionGeneration) else { return }
             guard let built else {
                 // A transient network/provider failure must not replace a valid rail with an error/empty
                 // result. The next input mutation retries because the successful signature was not saved.
@@ -295,18 +295,20 @@ final class BecauseYouWatchedModel: ObservableObject {
         let seedIDs = Set(resolved.map { $0.seed.type + ":" + $0.imdbID })
         var merged: [MetaPreview] = []
         var added = Set<String>()
+        var primary: Seed?
         let maxDepth = perSeed.map(\.count).max() ?? 0
         outer: for depth in 0..<maxDepth {
-            for bucket in perSeed where depth < bucket.count {
+            for (index, bucket) in perSeed.enumerated() where depth < bucket.count {
                 let preview = bucket[depth]
                 guard let identity = HomeProjection.identity(type: preview.type, id: preview.id),
                       !owned.contains(identity), !seedIDs.contains(identity),
                       added.insert(identity).inserted else { continue }
+                if primary == nil { primary = resolved[index].seed }
                 merged.append(preview)
                 if merged.count >= maxItems { break outer }
             }
         }
-        guard !merged.isEmpty, let primary = resolved.first?.seed else { return nil }
+        guard !merged.isEmpty, let primary else { return nil }
 
         let title = String(localized: "Because you watched \(primary.name)")
         return CuratedCollection(

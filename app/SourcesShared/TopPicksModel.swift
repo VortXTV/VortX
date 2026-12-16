@@ -94,11 +94,12 @@ final class TopPicksModel: ObservableObject {
         loadTask?.cancel()
         inFlightSignature = signature
         loadTask = Task { [weak self] in
-            let recommendations = await Self.fetch(seeds: Array(seeds), owned: owned, permit: permit)
-            guard let self, !Task.isCancelled, self.requestGeneration == generation, permit.current(),
-                  CredentialScopeRegistry.shared.isCurrent(owner), ApiKeys.tmdbKey() == key else { return }
+            let recommendations = await Self.fetch(seeds: Array(seeds), owned: owned, permit: permit, key: key)
+            guard let self, self.requestGeneration == generation else { return }
             self.inFlightSignature = nil
             self.loadTask = nil
+            guard !Task.isCancelled, permit.current(),
+                  CredentialScopeRegistry.shared.isCurrent(owner), ApiKeys.tmdbKey() == key else { return }
             // Keep the rail when results arrive; on an empty fetch (flaky network) leave whatever we
             // already had rather than blanking a populated rail, but clear the signature so the next
             // refresh retries.
@@ -133,11 +134,14 @@ final class TopPicksModel: ObservableObject {
     /// Fetch "more like this" for every seed in parallel, then merge preserving seed order (a recommend
     /// from the most-recent title outranks one from an older title), de-duplicate, drop owned titles, and
     /// cap. Network child tasks run concurrently; the bounded merge remains on this model's main actor.
-    private static func fetch(seeds: [(id: String, type: String)], owned: Set<String>, permit: HomeTaste.Permit) async -> [MetaPreview] {
+    private static func fetch(seeds: [(id: String, type: String)], owned: Set<String>,
+                              permit: HomeTaste.Permit, key: String) async -> [MetaPreview] {
         let perSeed: [[MetaPreview]] = await withTaskGroup(of: (Int, [MetaPreview]).self) { group in
             for (index, seed) in seeds.enumerated() {
                 group.addTask {
-                    (index, await AddonClient.tmdbSimilar(type: seed.type, imdbID: seed.id, current: { permit.current() }))
+                    (index, await AddonClient.tmdbSimilar(type: seed.type, imdbID: seed.id, current: {
+                        permit.current() && ApiKeys.shared.tmdb == key
+                    }))
                 }
             }
             var buckets = [[MetaPreview]](repeating: [], count: seeds.count)

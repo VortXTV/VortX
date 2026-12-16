@@ -9,6 +9,24 @@ import Foundation
     @Published private(set) var revision = 0
     private var cached: (input: [HomeProjection.Row], trial: Bool, result: [HomeProjection.Selection])?
 
+    private var observations = Set<AnyCancellable>()
+
+    private init() {
+        // A short picker, key or visibility change can begin and end within one view update.
+        // Retire the old grant synchronously, even when the final value is unchanged.
+        func observe<P: Publisher>(_ publisher: P) where P.Failure == Never {
+            publisher.dropFirst().sink { [weak self] _ in self?.revision &+= 1 }.store(in: &observations)
+        }
+        let profiles = ProfileStore.shared
+        observe(profiles.$activeID.removeDuplicates())
+        observe(profiles.$pickedThisLaunch)
+        observe(profiles.$profiles.map { $0.filter(\.isKids).map(\.id) }.removeDuplicates())
+        observe(HomeRailPreferences.shared.$hidden.map {
+            $0.intersection([HomeRail.topPicks.rawValue, HomeRail.becauseYouWatched.rawValue])
+        }.removeDuplicates())
+        observe(ApiKeys.shared.$tmdb.map { SHA256.hash(data: Data($0.utf8)) }.removeDuplicates())
+    }
+
     struct Viewer: Equatable {
         fileprivate let profile: UUID
         fileprivate let target: PlaybackMutationTarget
@@ -81,7 +99,9 @@ import Foundation
             if row.slot == (watchedFirst ? 1 : 0) {
                 visible.top = row.items.map { top[$0] }
             } else if let watched {
-                visible.watched = CuratedCollection(id: watched.id, title: watched.title,
+                // The first card is the one tied to the named seed. An earlier row may have taken it.
+                let title = row.items.contains(0) ? watched.title : String(localized: "Because You Watched")
+                visible.watched = CuratedCollection(id: watched.id, title: title,
                                                     items: row.items.map { watched.items[$0] })
             }
         }
