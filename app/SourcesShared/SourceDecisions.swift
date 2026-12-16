@@ -61,6 +61,32 @@ enum SourceDecisions {
         }
     }
 
+    /// Optional diagnostic on provider-confirmed files. Keep repeated observations of a file under
+    /// the same local number. The result has no effect on publication, playback or contributor work.
+    static func observe(_ rows: [(String, Int)], pending: Bool, deadline: Bool) -> String? {
+        guard settlementEnabled, (1...4096).contains(rows.count) else { return nil }
+        var keys: [String: Int] = [:]
+        var facts: [[String: Any]] = []
+        for (key, height) in rows {
+            guard !key.isEmpty, (0...4320).contains(height) else { return nil }
+            let ordinal = keys[key] ?? (keys.count + 1)
+            keys[key] = ordinal
+            facts.append(["file": ordinal, "height": height, "cached": true])
+        }
+        let expected = !pending ? "complete" : deadline ? "deadline" : "wait"
+        guard let bytes = SourcePolicy.resolve(action: "settle", input: [
+            "current": true, "pending": pending, "deadline": deadline,
+            "floor": 1080, "minimum": 3, "facts": facts
+        ])?["result"], let result = try? OwnerHistoryExactJSON.Object(bytes),
+              result.fields.count == 3, (try? result.text("settlement")) == expected,
+              let raw = result["raw"], raw == Data("true".utf8) || raw == Data("false".utf8),
+              let observed = try? result.text("observation"),
+              observed == (deadline ? "deadline" : "waiting") ||
+                (!deadline && !pending && observed == "sufficient"),
+              settlementEnabled else { return nil }
+        return "cache readiness raw=\(String(decoding: raw, as: UTF8.self)) distinct=\(observed)"
+    }
+
     /// No labels or handles cross the boundary. Check the complete reply before moving a single row.
     static func order(scores: [Int], groupLengths: [Int]) -> [Int]? {
         guard orderingEnabled, (2...4096).contains(scores.count),

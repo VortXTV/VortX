@@ -66,6 +66,32 @@ internal object SourceDecisions {
         return answer.takeIf { it == "complete" && !pending || it == "deadline" && deadline && pending }
     }
 
+    /** Provider-confirmed files only. This comparison never changes publication or playback. */
+    fun observe(rows: List<Pair<String, Int>>, pending: Boolean, deadline: Boolean): String? {
+        if (!settlementEnabled || rows.size !in 1..4096) return null
+        val keys = HashMap<String, Int>()
+        val facts = JSONArray()
+        for ((key, height) in rows) {
+            if (key.isEmpty() || height !in 0..4320) return null
+            val ordinal = keys.getOrPut(key) { keys.size + 1 }
+            facts.put(JSONObject().put("file", ordinal).put("height", height).put("cached", true))
+        }
+        val expected = if (!pending) "complete" else if (deadline) "deadline" else "wait"
+        val reply = SourcePolicy.resolve("settle", JSONObject().put("current", true)
+            .put("pending", pending).put("deadline", deadline)
+            .put("floor", 1080).put("minimum", 3).put("facts", facts)) ?: return null
+        return runCatching {
+            val result = reply.obj("result")
+            require(result.keys == setOf("settlement", "raw", "observation") && result.text("settlement") == expected)
+            val raw = result.raw("raw").decodeToString()
+            require(raw == "true" || raw == "false")
+            val observed = result.text("observation")
+            require(observed == (if (deadline) "deadline" else "waiting") ||
+                (!deadline && !pending && observed == "sufficient"))
+            "cache readiness raw=$raw distinct=$observed"
+        }.getOrNull()?.takeIf { settlementEnabled }
+    }
+
     /** A strict stable sequence of exactly the requested length is a permutation of that group. */
     fun order(scores: List<Int>, groupLengths: List<Int>): List<Int>? {
         if (!orderingEnabled || scores.size !in 2..4096 || groupLengths.any { it !in 0..scores.size }) return null
