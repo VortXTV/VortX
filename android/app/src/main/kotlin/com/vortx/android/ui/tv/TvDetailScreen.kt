@@ -455,6 +455,7 @@ private fun TvDetailContent(
     val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision, playedTracks)
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
     com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
+    com.vortx.android.ui.components.ServerDownloadConfirmation(viewModel)
     val recovery by viewModel.recovery.collectAsStateWithLifecycle()
     recovery?.let { prompt ->
         key(prompt) {

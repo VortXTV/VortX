@@ -251,52 +251,13 @@ fun DetailScreen(
     val mutationError by viewModel.mutationError.collectAsStateWithLifecycle()
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
     com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
-    val serverDownload by viewModel.serverDownload.collectAsStateWithLifecycle()
+    com.vortx.android.ui.components.ServerDownloadConfirmation(viewModel)
     val recovery by viewModel.recovery.collectAsStateWithLifecycle()
     recovery?.let { prompt ->
         key(prompt) {
             RecoveryDialog(prompt, { if (viewModel.recovery.value === prompt) viewModel.dismissRecovery() }) { original, parity, digest ->
                 viewModel.confirmRecovery(prompt, original, parity, digest)
             }
-        }
-    }
-    DisposableEffect(viewModel) {
-        onDispose { viewModel.dismissServerDownload() }
-    }
-    serverDownload?.let { prompt ->
-        LaunchedEffect(prompt) {
-            while (prompt.current()) kotlinx.coroutines.delay(500)
-            if (viewModel.serverDownload.value === prompt) viewModel.dismissServerDownload()
-        }
-        if (prompt.current()) {
-            val row = prompt.offer.row
-            val partial = prompt.partial > 0
-            androidx.compose.material3.AlertDialog(
-                onDismissRequest = viewModel::dismissServerDownload,
-                title = { Text(if (partial) "Continue saving this original?" else "Save the original file?") },
-                text = {
-                    Text(buildString {
-                        append(row.displayTitle)
-                        append("\n${com.vortx.android.downloads.DownloadStore.formatBytes(row.bytesTotal)} · ")
-                        append(row.qualityText ?: prompt.offer.grant.file.container.uppercase())
-                        append("\nOnly embedded tracks are saved. The server checks download permission again.")
-                        if (partial) append("\nRestarting replaces this partial download from the beginning.")
-                    })
-                },
-                confirmButton = {
-                    androidx.compose.material3.TextButton(
-                        onClick = { viewModel.confirmServerDownload(prompt, resume = prompt.canResume) },
-                    ) { Text(if (prompt.canResume) "Resume" else if (partial) "Restart" else "Save") }
-                },
-                dismissButton = {
-                    Row {
-                        if (prompt.canResume) androidx.compose.material3.TextButton(
-                            onClick = { viewModel.confirmServerDownload(prompt, resume = false) },
-                        ) { Text("Restart") }
-                        androidx.compose.material3.TextButton(onClick = viewModel::dismissServerDownload) { Text("Cancel") }
-                    }
-                },
-            )
         }
     }
     val pinUi by viewModel.pinUi.collectAsStateWithLifecycle()

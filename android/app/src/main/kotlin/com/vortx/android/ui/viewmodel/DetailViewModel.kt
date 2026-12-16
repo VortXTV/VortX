@@ -870,7 +870,8 @@ class DetailViewModel(
         val partial: Long,
         val current: () -> Boolean,
     ) {
-        val canResume = partial in 1 until offer.row.bytesTotal && offer.row.representationETag != null
+        val canResume = offer.grant.file.plex == null && partial in 1 until offer.row.bytesTotal &&
+            offer.row.representationETag != null
     }
     private val _serverDownload = MutableStateFlow<ServerDownloadPrompt?>(null)
     internal val serverDownload = _serverDownload.asStateFlow()
@@ -1004,13 +1005,6 @@ class DetailViewModel(
     }
 
     private fun offerServerDownload(source: StreamSource) {
-        val tv = (app.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) ==
-            android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
-            app.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
-        if (tv) {
-            _downloadNotice.value = "Server sources support playback only on TV."
-            return
-        }
         val detail = (_meta.value as? UiState.Success)?.data ?: return
         val request = sourceRequestFence.currentToken() ?: return
         if (detail.id != metaId || detail.type != type || detail.hasEpisodeChoices) return
