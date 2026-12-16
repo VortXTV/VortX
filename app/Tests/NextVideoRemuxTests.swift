@@ -16,9 +16,42 @@ enum StreamRanking {
     static var enabled = true
     static func shouldPlainRemux(url: URL) -> Bool { enabled && url.pathExtension.lowercased() == "mkv" }
 }
+@MainActor enum DirectMovieOutput { static var airPlayActive = false }
 @MainActor final class Controller {
     struct Player { var isExternalPlaybackActive = false }
     var player = Player()
+    struct Picture { var isActive = false; var isTransitioning = false; var isPictureInPictureActive = false }
+    var pipState = Picture()
+    var pipController: Picture?
+    struct AVURLAsset { let url: URL }
+    final class AVPlayerItem { var asset: Any? }
+    struct Receipt {
+        let movie, transport: URL
+        func ownsDirectMovie(source: URL, transport: URL) -> Bool {
+            source == movie && transport == self.transport
+        }
+    }
+    struct Latch { var hasEmitted = false }
+    let item = AVPlayerItem()
+    var terminalLatch = Latch()
+    var didStart = false, fatalErrorEmitted = false, isRemuxMounted = false
+    var lastLoadURL: URL?, lastLoadHeaders: [String: String]?, lastLoadLive = false
+    var nativeMediaAdmission: (() -> Bool)?
+    var mountedNextVideo: Receipt?
+    var remounts: [URL] = []
+    func owns(_ candidate: AVPlayerItem, loadToken: PlayerLoadToken) -> Bool {
+        candidate === item && loadToken == 7
+    }
+    func loadFile(_ original: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
+                  reusing token: PlayerLoadToken) -> PlayerLoadToken {
+        precondition(token == 7 && headers == nil && !live && audioSidecar == nil)
+        remounts.append(original)
+        mountedNextVideo = nil
+        return token
+    }
+    func route(_ token: Int = 7, stale: Bool = false) {
+        reconcileMovieOutput(stale ? AVPlayerItem() : item, loadToken: token)
+    }
     /* ROUTING */
 }
 
@@ -78,20 +111,75 @@ final class RetryHost {
         let ordinary = CoreStream()
         precondition(av.acceptsBufferedVideo(source, stream: ordinary))
         precondition(!av.acceptsBufferedVideo(source, stream: CoreStream(dv: true)))
-        precondition(!av.acceptsBufferedVideo(source.deletingPathExtension().appendingPathExtension("mp4"), stream: ordinary))
+        let movie = source.deletingPathExtension().appendingPathExtension("MP4")
+        precondition(av.acceptsBufferedVideo(movie, stream: ordinary), "plain MP4 must reach the six-minute opening")
+        precondition(!av.acceptsBufferedVideo(movie, stream: CoreStream(dv: true)))
+        for other in ["m3u8", "mpd", "m4v", "mov", "mp3", "jpg"] {
+            precondition(!av.acceptsBufferedVideo(source.deletingPathExtension().appendingPathExtension(other), stream: ordinary))
+        }
         VortXRemuxHLSServer.deliveryEnabled = false
         precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
+        precondition(!av.acceptsBufferedVideo(movie, stream: ordinary))
         VortXRemuxHLSServer.deliveryEnabled = true
         PlayerEngineRouter.enabled = false
         precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
         PlayerEngineRouter.enabled = true
         VortXExternalEngine.shared.mountPlan = .external
         precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
+        precondition(!av.acceptsBufferedVideo(movie, stream: ordinary))
         VortXExternalEngine.shared.mountPlan = .onDevice
         av.player.isExternalPlaybackActive = true
         precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
+        precondition(!av.acceptsBufferedVideo(movie, stream: ordinary))
         av.player.isExternalPlaybackActive = false
         precondition(av.acceptsBufferedVideo(source, stream: ordinary))
+        av.pipState.isActive = true
+        precondition(!av.acceptsBufferedVideo(movie, stream: ordinary))
+        av.pipState = .init(isTransitioning: true)
+        precondition(!av.acceptsBufferedVideo(movie, stream: ordinary))
+        av.pipState = .init()
+        av.pipController = .init(isPictureInPictureActive: true)
+        precondition(!av.acceptsBufferedVideo(movie, stream: ordinary))
+        av.pipController = nil
+        let local = URL(string: "http://127.0.0.1:1234/buffered/movie")!
+        av.lastLoadURL = movie
+        av.item.asset = Controller.AVURLAsset(url: local)
+        av.mountedNextVideo = .init(movie: movie, transport: local)
+        av.route()
+        DirectMovieOutput.airPlayActive = true
+        precondition(!av.acceptsBufferedVideo(movie, stream: ordinary), "AirPlay needs the remote movie URL")
+        av.route()
+        av.didStart = true
+        av.route(6)
+        av.route(stale: true)
+        av.nativeMediaAdmission = { false }
+        av.route()
+        av.nativeMediaAdmission = nil
+        av.lastLoadURL = source
+        av.route()
+        av.lastLoadURL = movie
+        av.item.asset = Controller.AVURLAsset(url: source)
+        av.route()
+        av.item.asset = Controller.AVURLAsset(url: local)
+        av.terminalLatch.hasEmitted = true
+        av.route()
+        av.terminalLatch.hasEmitted = false
+        av.fatalErrorEmitted = true
+        av.route()
+        av.fatalErrorEmitted = false
+        av.isRemuxMounted = true
+        av.route()
+        av.isRemuxMounted = false
+        DirectMovieOutput.airPlayActive = false
+        av.route()
+        precondition(av.remounts.isEmpty)
+        DirectMovieOutput.airPlayActive = true
+        av.route()
+        av.route()
+        precondition(av.remounts == [movie], "one same-token handoff solely to the admitted remote movie")
+        DirectMovieOutput.airPlayActive = false
+        precondition(!av.acceptsBufferedVideo(URL(string: "http://addon.example/movie.mp4")!, stream: ordinary))
+        precondition(av.acceptsBufferedVideo(movie, stream: ordinary))
         print("AVPlayer next video route passed")
     }
 }

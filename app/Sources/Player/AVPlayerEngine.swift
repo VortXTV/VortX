@@ -12,6 +12,17 @@ import os
 import UIKit
 #endif
 
+@MainActor private enum DirectMovieOutput {
+    static var airPlayActive: Bool {
+        #if os(iOS) || os(tvOS)
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+        #else
+        // macOS mirrors the display at system level without handing a receiver the asset URL.
+        false
+        #endif
+    }
+}
+
 private enum AVSubtitleRequestRetirementCause: Equatable {
     case successor, ownerRevoked, uncertainNativeCommit, cancelledNativeCommit, engineTeardown
 }
@@ -846,6 +857,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private static let remuxSubtitleInventoryRefreshInterval: Duration = .milliseconds(500)
     private var remuxSubtitleInventoryRefreshTask: Task<Void, Never>?
     private var observations: [NSKeyValueObservation] = []
+    private var movieRouteObservation: AnyCancellable?
     private var pipController: AVPictureInPictureController?
     private var pipDelegate: AVPlayerPiPDelegateBridge?
     private var pipObservations: [NSKeyValueObservation] = []
@@ -1007,8 +1019,26 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     func acceptsBufferedVideo(_ source: URL, stream: CoreStream) -> Bool {
-        canMountBufferedVideo && PlayerEngineRouter.shouldPlainRemux(url: source)
-            && !StreamRanking.isDolbyVision(StreamRanking.signature(stream))
+        guard !StreamRanking.isDolbyVision(StreamRanking.signature(stream)) else { return false }
+        return PlayerEngineRouter.shouldPlainRemux(url: source) ? canMountBufferedVideo : canMountDirectMovie(source)
+    }
+
+    private func canMountDirectMovie(_ source: URL) -> Bool {
+        source.scheme?.lowercased() == "https" && source.pathExtension.lowercased() == "mp4"
+            && !pipState.isActive && !pipState.isTransitioning && pipController?.isPictureInPictureActive != true
+            && canMountBufferedVideo && !DirectMovieOutput.airPlayActive
+    }
+
+    // A receiver cannot fetch a loopback URL. Switch only on a real route
+    // change, never just because the picker opened. The same-token recovery
+    // path carries position, pending seek, pause, rate and track selections.
+    private func reconcileMovieOutput(_ observedItem: AVPlayerItem, loadToken: PlayerLoadToken) {
+        guard let mountedNextVideo, !isRemuxMounted, didStart, !fatalErrorEmitted, !terminalLatch.hasEmitted,
+              owns(observedItem, loadToken: loadToken), nativeMediaAdmission?() != false,
+              let original = lastLoadURL, let asset = observedItem.asset as? AVURLAsset,
+              mountedNextVideo.ownsDirectMovie(source: original, transport: asset.url),
+              DirectMovieOutput.airPlayActive else { return }
+        _ = loadFile(original, headers: lastLoadHeaders, live: lastLoadLive, audioSidecar: nil, reusing: loadToken)
     }
 
     /// One transport-only next load candidate. The caller must configure the exact owner immediately before
@@ -1804,6 +1834,17 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             failRemuxMount(url: url, wantsPlainRemux: wantsPlainRemux,
                            loadToken: issuedToken, generation: issuedGeneration)
             return issuedToken
+        } else if !contentIsDolbyVision, !sameLogicalRequest, preparedCandidate == nil,
+                  let local = buffered?.takeForDirectMovie(
+                    source: url, headers: headers, live: live, audioSidecar: audioSidecar,
+                    localMount: canMountDirectMovie(url) && RemoteConfig.snapshot.isFeatureOn(
+                        PreparedTransportPolicy.remoteConfigKey, default: PreparedTransportPolicy.bakedDefault)) {
+            // Only the asset reads the local ranges. Keep the source URL for metadata,
+            // resume and the existing one-shot fallback on a failed opening.
+            mountedNextVideo = buffered
+            newAsset = AVURLAsset(url: local, options: [
+                AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+            ])
         } else {
             let safeHeaders = StreamRequestHeaderPolicy.sanitized(headers)
             let options = safeHeaders.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": safeHeaders]
@@ -1970,7 +2011,6 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         player.automaticallyWaitsToMinimizeStalling =
             VortXRemuxForwardBufferPolicy.automaticallyWaitsToMinimizeStalling(
                 mount: forwardBufferMount)
-        player.allowsExternalPlayback = true   // AirPlay
         DiagnosticsLog.log("avplayer", "load host=\(url.host ?? "?") scheme=\(url.scheme ?? "?") ext=\(url.pathExtension) headers=\(headers?.count ?? 0) live=\(live)")
         #if os(tvOS)
         if contentIsDolbyVision && !isRemuxMounted {
@@ -2005,9 +2045,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation) else { return }
         videoOutput = output
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation) else { return }
+        // During PiP the prior item can stay attached until replacement.
+        // Keep external delivery off until no local movie URL is mounted.
+        let localMovie = mountedNextVideo != nil && !isRemuxMounted
+        if localMovie { player.allowsExternalPlayback = false }
         replaceContributionPlayerItem(with: newItem)
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation),
               player.currentItem === newItem else { return }
+        if !localMovie { player.allowsExternalPlayback = true }
         publishSubtitleContributionLoad(for: loadToken)
         nativePreflightState.didAttach(
             generation: generation, uptime: ProcessInfo.processInfo.systemUptime)
@@ -2250,7 +2295,6 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         player.automaticallyWaitsToMinimizeStalling =
             VortXRemuxForwardBufferPolicy.automaticallyWaitsToMinimizeStalling(
                 mount: .remoteRemux)
-        player.allowsExternalPlayback = true
         DiagnosticsLog.log(
             "avplayer",
             "external-remux mount host=\(mount.playlistURL.host ?? "?") retainsTimeline=\(mount.retainsFullTimeline) generation=\(generation)")
@@ -3446,7 +3490,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // output (including rewritten Profile 7) is a different producer.
         guard !isRemuxMounted, TVPictureInPictureInput.supports(lastLoadURL),
               let asset = item?.asset as? AVURLAsset else { return false }
+        // A verified movie uses its own byte gateway, independent of the
+        // background-suspended streaming server. Never trust a local URL alone.
         return TVPictureInPictureInput.supports(asset.url)
+            || mountedNextVideo?.ownsDirectMovie(source: lastLoadURL, transport: asset.url) == true
     }
 
     var tvPictureInPictureState: AVPlayerPictureInPictureState? {
@@ -5483,6 +5530,17 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func observe(_ item: AVPlayerItem, loadToken: PlayerLoadToken) {
+        #if os(iOS) || os(tvOS)
+        if mountedNextVideo != nil, !isRemuxMounted {
+            movieRouteObservation = NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+                .sink { [weak self, weak item] _ in
+                    Task { @MainActor [weak self, weak item] in
+                        guard let item else { return }
+                        self?.reconcileMovieOutput(item, loadToken: loadToken)
+                    }
+                }
+        }
+        #endif
         #if os(tvOS)
         if owns(item, loadToken: loadToken) { reconcileTVPictureInPicture() }
         #endif
@@ -5944,6 +6002,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 // video track's format description once per DV-flagged load so the next diagnostics export
                 // names WHAT VideoToolbox refused (fourcc / coded dimensions / dvcC-dvvC presence / enabled).
                 if isRemuxMounted || contentIsDolbyVision { logDVVideoTrackDiagnostics(item) }
+                // An output change during initial loading predates the ready item.
+                reconcileMovieOutput(item, loadToken: loadToken)
             }
         case .failed:
             // Identity guard (#76 rework): a status Task enqueued for the OLD item can deliver after the
@@ -6878,6 +6938,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func teardownObservers() {
+        movieRouteObservation = nil
         replacementReadyDeadlineTask?.cancel()
         replacementReadyDeadlineTask = nil
         retireBadgeMetadata()

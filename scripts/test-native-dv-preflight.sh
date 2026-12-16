@@ -48,7 +48,7 @@ fi
       "$preflight_test_dir/engine.swift" | sed 's/private func /func /'
   fi
   sed -n '/    func invalidateLoadToken() {/,/^    }/p' "$preflight_test_dir/engine.swift" \
-    | sed '/^[[:space:]]*#if os(tvOS)/d; /^[[:space:]]*#endif/d'
+    | sed '/^[[:space:]]*#if os(tvOS)/,/^[[:space:]]*#endif/{ /^[[:space:]]*#/d; }'
   sed -n '/    private func pendingLoadIsCurrent(/,/    \/\/ MARK: - External engine mode/p' \
     "$preflight_test_dir/engine.swift" \
     | sed '$d; /^[[:space:]]*#if os(tvOS)/d; /^[[:space:]]*#endif/d; s/private func /func /'

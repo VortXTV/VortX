@@ -7,13 +7,18 @@ import os
 final class NextVideoInput {
     private let source: URL
     fileprivate let url: URL
+    private let directMP4: Bool
     private(set) var adopted = false
-
+    private var directMount = false
+    private var current: (@MainActor () -> Bool)?
     private var mayClaim: (@MainActor (NextVideoInput) -> Bool)?
 
-    fileprivate init(source: URL, url: URL, mayClaim: @escaping @MainActor (NextVideoInput) -> Bool) {
+    fileprivate init(source: URL, url: URL, directMP4: Bool, current: @escaping @MainActor () -> Bool,
+                     mayClaim: @escaping @MainActor (NextVideoInput) -> Bool) {
         self.source = source
         self.url = url
+        self.directMP4 = directMP4
+        self.current = current
         self.mayClaim = mayClaim
     }
 
@@ -29,6 +34,19 @@ final class NextVideoInput {
         return claim(source: source, headers: headers, live: live, audioSidecar: audioSidecar)
     }
 
+    func takeForDirectMovie(source: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
+                            localMount: Bool) -> URL? {
+        guard localMount, directMP4,
+              let transport = claim(source: source, headers: headers, live: live, audioSidecar: audioSidecar)
+        else { return nil }
+        directMount = true
+        return transport
+    }
+
+    func ownsDirectMovie(source: URL?, transport: URL) -> Bool {
+        directMount && source == self.source && transport == url && current?() == true
+    }
+
     private func claim(source: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?) -> URL? {
         guard !adopted, source == self.source, headers?.isEmpty ?? true, !live, audioSidecar == nil else { return nil }
         // An engine may still hold this object after a newer opening or profile took over.
@@ -42,6 +60,7 @@ final class NextVideoInput {
     // A seek or audio change can remount inside AVPlayer without going through the screen.
     func retire() {
         mayClaim = nil
+        current = nil
         #if !CINEMA_UI_SMOKE_RENDERER
         if adopted { CommunityStreamGateway.shared.retireBufferedFile(url) }
         #endif
@@ -126,6 +145,13 @@ final class NextVideoBuffer: Sendable {
     private struct File: Equatable, Sendable {
         let length: Int
         let validator: String?
+        let mediaType: String
+
+        // Range replies can alternate between a specific type and octet-stream.
+        // The file identity for joins and renewal remains the validator plus length.
+        static func == (lhs: File, rhs: File) -> Bool {
+            lhs.length == rhs.length && lhs.validator == rhs.validator
+        }
 
         // Use a strong entity tag, or a modification time sufficiently older
         // than the server's Date to account for clock skew (RFC 9110, 8.8.2.2).
@@ -178,6 +204,7 @@ final class NextVideoBuffer: Sendable {
             guard field == "bytes \(requested.lowerBound)-\(end - 1)/\(size)",
                   headers["content-length"] == String(end - requested.lowerBound) else { throw Refusal.invalid }
             length = size
+            mediaType = type
             validator = Self.condition(headers)
             // One complete response never needs to be joined to another.
             guard validator != nil || (requested.lowerBound == 0 && end == size) else { throw Refusal.invalid }
@@ -189,17 +216,64 @@ final class NextVideoBuffer: Sendable {
     private let file: File
     private let start: Data
     private let end: Data
+    fileprivate let directMP4: Bool
     private let stream: Stream?
     private let available = OSAllocatedUnfairLock(initialState: true)
     var byteCount: Int { start.count + end.count }
 
-    private init(delivery: URL, file: File, start: Data, end: Data, stream: Stream?) {
+    private init(source: URL, delivery: URL, file: File, start: Data, end: Data, stream: Stream?) {
         self.delivery = delivery
         self.expires = Self.deliveryExpiry(delivery)
         self.file = file
         self.start = start
         self.end = end
+        self.directMP4 = source.pathExtension.lowercased() == "mp4"
+            && (file.mediaType == "video/mp4" || file.mediaType == "application/octet-stream")
+            && Self.hasMovieBoxes(start: start, end: end, length: file.length)
         self.stream = stream
+    }
+
+    // The local URL has no extension. Only advertise MP4 after checking a movie brand,
+    // index and media in the bytes we already hold. Jump over payloads by box size,
+    // never fetch extra headers and let the original URL handle anything ambiguous.
+    private static func hasMovieBoxes(start: Data, end: Data, length: Int) -> Bool {
+        var offset = 0, movie = false, media = false
+        for _ in 0..<64 {
+            let data: Data
+            let index: Int
+            if offset < start.count {
+                data = start
+                index = offset
+            } else {
+                data = end
+                index = offset - (length - end.count)
+            }
+            guard index >= 0, index <= data.count - 8 else { return false }
+            let box = String(decoding: data[(index + 4)..<(index + 8)], as: UTF8.self)
+            var size = data[index..<(index + 4)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            if size == 1 {
+                guard index <= data.count - 16 else { return false }
+                size = data[(index + 8)..<(index + 16)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                guard size > 16 else { return false }
+            }
+            guard size >= 8, size <= UInt64(length - offset) else { return false }
+            if offset == 0 {
+                guard box == "ftyp", size >= 16, size % 4 == 0, start.count >= 16 else { return false }
+                let brand = String(decoding: start[8..<12], as: UTF8.self)
+                guard ["isom", "mp41", "mp42", "iso2", "iso3", "iso4", "iso5", "iso6", "avc1", "M4V "].contains(brand)
+                else { return false }
+            } else if box == "moov" {
+                guard !movie, size > 16 else { return false }
+                movie = true
+            } else if box == "mdat" {
+                media = size > 8
+            } else if box == "moof" || box == "ftyp" || box == "pssh" {
+                return false
+            }
+            offset += Int(size)
+            if offset == length { return movie && media }
+        }
+        return false
     }
 
     // A redirect may resolve to a signed CDN link with a shorter lifetime
@@ -356,7 +430,7 @@ final class NextVideoBuffer: Sendable {
                 end = try await read(url, range: tailOffset..<file.length, expectedSize: expectedSize,
                                      expected: file, stream: stream, current: current).1
             }
-            return NextVideoBuffer(delivery: url, file: file, start: start, end: end, stream: stream)
+            return NextVideoBuffer(source: source, delivery: url, file: file, start: start, end: end, stream: stream)
         }
         throw Refusal.invalid
     }
@@ -410,7 +484,7 @@ final class NextVideoBuffer: Sendable {
             ]))
             return
         }
-        var headers = ["content-type": "application/octet-stream", "content-length": String(range.count),
+        var headers = ["content-type": directMP4 ? "video/mp4" : "application/octet-stream", "content-length": String(range.count),
                        "accept-ranges": "bytes", "cache-control": "no-store"]
         if field != nil { headers["content-range"] = "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(file.length)" }
         try await head(.init(statusCode: field == nil ? 200 : 206, headers: headers))
@@ -620,7 +694,10 @@ final class NextVideoPreloader {
         discardOpening()
         let current = ready.current
         guard let url = try? ready.video.mount(on: .shared, current: { await current() }) else { return nil }
-        opening = NextVideoInput(source: source, url: url) { [weak self] candidate in
+        opening = NextVideoInput(source: source, url: url, directMP4: ready.video.directMP4, current: { [weak self] in
+            guard let self, opening?.url == url || active == url else { return false }
+            return current()
+        }) { [weak self] candidate in
             guard let self else { return false }
             return opening === candidate && fresh(ready)
         }

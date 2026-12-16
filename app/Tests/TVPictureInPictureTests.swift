@@ -47,6 +47,13 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
     }
 }
 @MainActor private final class AVPlayerEngineController: TestPlayer {
+    struct Receipt {
+        let source, local: URL
+        func ownsDirectMovie(source: URL?, transport: URL) -> Bool {
+            source == self.source && transport == local
+        }
+    }
+    var mountedNextVideo: Receipt?
     struct Latch { var hasEmitted = false }
     let player = AVPlayer(), control = Control()
     var item: AVPlayerItem?
@@ -79,6 +86,12 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
 }
 
 @MainActor private final class Panel {
+    struct RecentPlayback {
+        enum Event { case load }
+        static let shared = RecentPlayback()
+        func record(_ event: Event, screen: UUID) {}
+    }
+    let progressUploadHoldToken = UUID()
     struct OptionRow {
         let accessibilityID: String
         let label: String
@@ -159,6 +172,16 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
         check("an unknown AVPlayer producer is ineligible", menu.row == nil)
         item.asset = AVURLAsset(url: URL(string: "http://[::1]:1234/stream")!)
         check("a local redirected asset is ineligible", menu.row == nil)
+        let original = URL(string: "https://example.invalid/episode.mp4")!
+        let local = URL(string: "http://127.0.0.1:1234/buffered/movie")!
+        player.lastLoadURL = original
+        player.mountedNextVideo = .init(source: original, local: local)
+        check("an unrelated loopback cannot inherit the receipt", menu.row == nil)
+        item.asset = AVURLAsset(url: local)
+        check("an owned buffered movie retains TV PiP", menu.row != nil)
+        player.lastLoadURL = menu.url
+        check("the same transport cannot present for a different movie", menu.row == nil)
+        player.mountedNextVideo = nil
         item.asset = AVURLAsset(url: menu.url)
         player.isRemuxMounted = true
         check("app remux output cannot start TV PiP", menu.row == nil)

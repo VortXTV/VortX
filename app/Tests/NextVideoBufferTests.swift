@@ -461,6 +461,65 @@ private enum NextVideoBufferTests {
         gateway.stop()
     }
 
+    @MainActor private static func directMovies() async throws {
+        let movie = URL(string: "https://addon.example/next.MP4")!
+        let key = NextVideoPreloader.Key(episode: "episode-2", generation: 7, source: movie)
+        let brand = Data([0,0,0,16]) + Data("ftypisom".utf8) + Data(count: 4)
+        let media = Data([0,0,0,16]) + Data("mdat".utf8) + Data(count: 8)
+        let index = Data([0,0,0,20]) + Data("moov".utf8) + Data(count: 12)
+        let fragment = Data([0,0,0,8]) + Data("moof".utf8)
+        let video = brand + media + index
+        var unknown = brand
+        unknown.replaceSubrange(8..<12, with: "avif".utf8)
+        let cases: [(Data, String, Bool)] = [
+            (video, "video/mp4", true), (brand + index + media, "application/octet-stream", true),
+            (video, "video/x-matroska", false), (content, "video/mp4", false),
+            (unknown + index + media, "video/mp4", false), (brand + media, "video/mp4", false),
+            (video + index, "video/mp4", false), (video + fragment, "video/mp4", false),
+            (video + Data([0,0,0,255]), "video/mp4", false)
+        ]
+        for (bytes, type, valid) in cases {
+            let viewer = Viewer()
+            let slot = NextVideoPreloader(prepare: { url, size, current in
+                try await NextVideoBuffer.load(source: url, expectedSize: size, stream: { request, head, body in
+                    precondition(request.url == movie && request.headers["Range"] == "bytes=0-8388607")
+                    try await head(.init(statusCode: 206, headers: [
+                        "content-type": type, "content-length": String(bytes.count),
+                        "content-range": "bytes 0-\(bytes.count - 1)/\(bytes.count)"
+                    ]))
+                    try await body(bytes)
+                }, current: current)
+            })
+            defer { slot.stop() }
+            slot.update(key, position: 640, duration: 1000, eligible: true, expectedSize: Int64(bytes.count),
+                        allow: { true }, current: { viewer.valid })
+            for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
+            guard let local = slot.open(slot.take(key), episode: key.episode, source: key.source),
+                  let input = slot.openingInput(matching: local) else { check(false, "missing movie receipt"); continue }
+            func take(_ url: URL = movie, headers: [String:String]? = nil, live: Bool = false,
+                      sidecar: URL? = nil, device: Bool = true) -> URL? {
+                input.takeForDirectMovie(source: url, headers: headers, live: live, audioSidecar: sidecar, localMount: device)
+            }
+            check(!input.ownsDirectMovie(source: movie, transport: local), "an offer alone cannot enable PiP")
+            check(take(target) == nil && take(headers: ["X-User": "test"]) == nil && take(live: true) == nil &&
+                  take(sidecar: target) == nil && take(device: false) == nil, "direct movie metadata must match")
+            check(take() == (valid ? local : nil) && input.adopted == valid, "movie format and index verified")
+            guard valid else { continue }
+            slot.didLoad(local)
+            let (received, response) = try await URLSession.shared.data(from: local)
+            check(response.mimeType == "video/mp4" && received == bytes, "AVPlayer receives typed movie data")
+            check(take() == nil && input.ownsDirectMovie(source: movie, transport: local), "exact receipt is one-use")
+            check(!input.ownsDirectMovie(source: target, transport: local) &&
+                  !input.ownsDirectMovie(source: movie, transport: target), "neither end can be substituted")
+            viewer.valid = false
+            check(!input.ownsDirectMovie(source: movie, transport: local), "retired viewer cannot change outputs")
+            viewer.valid = true
+            input.retire()
+            check(!input.ownsDirectMovie(source: movie, transport: local) && input.adopted, "retired mount loses output authority")
+            check(try await get(local, "0-1").1 == 404, "direct movie released on replacement")
+        }
+    }
+
     @MainActor private static func competingReads() async throws {
         let origin = Origin(), gateway = CommunityStreamGateway.shared
         let video = try await load(origin)
@@ -642,6 +701,7 @@ private enum NextVideoBufferTests {
         let retired = try await get(local, "0-8")
         check(retired.1 == 404, "explicit removal")
         try await edgeCases()
+        try await directMovies()
         try await competingReads()
         try await sessions()
         try await socketDeadlines()
