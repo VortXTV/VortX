@@ -3465,6 +3465,60 @@ final class CoreBridge: ObservableObject {
         return assembleStreamGroups(details, streamId: nil) + indexerGroups(for: details, streamID: nil)
     }
 
+    /// Management rows may be waiting for a just-replaced inventory to publish.
+    @MainActor private func installedDebridGeneration() -> UUID? {
+        guard let profile = ProfileStore.shared.activeID, !ProfileStore.shared.needsPicker,
+              let facade = nativeFacade, let registry = facade.registryBinding,
+              registry.profileID == profile.uuidString,
+              facade.addonOrderIsCurrent(addonsForManagement.map(\.transportUrl), registry: registry) else { return nil }
+        return registry.generation
+    }
+
+    /// A playback record carries a digest, never its transport URL. Only an exact live
+    /// installation in this account and profile may issue a replacement provider link.
+    @MainActor func restoredDebridID(slot: String?, service: DebridService) -> UUID? {
+        let credential = CredentialScopeRegistry.shared.capture()
+        guard let profile = ProfileStore.shared.activeID, let generation = installedDebridGeneration() else {
+            return InstalledDebridAccess.unresolved
+        }
+        for addon in addonsForManagement where addon.providesStreams || addon.providesMeta {
+            let key = InstalledDebridAccess.slot(namespace: credential.namespace, profile: profile,
+                                                 transport: addon.transportUrl)
+            if slot == key {
+                return installedDebridChoice(for: addon.transportUrl, generation: generation)?.id ?? InstalledDebridAccess.unresolved
+            }
+            // A legacy record has no source proof. Never use it to bypass an explicit restriction.
+            if slot == nil, !InstalledDebridAccess.shared.permitsLegacy(key, service: service) {
+                return InstalledDebridAccess.unresolved
+            }
+        }
+        return slot == nil ? nil : InstalledDebridAccess.unresolved
+    }
+
+    @MainActor func installedDebridChoice(for transport: String) -> InstalledDebridAccess.Selection? {
+        guard let generation = installedDebridGeneration() else { return nil }
+        return installedDebridChoice(for: transport, generation: generation)
+    }
+
+    @MainActor private func installedDebridChoice(for transport: String, generation: UUID) -> InstalledDebridAccess.Selection? {
+        let profiles = ProfileStore.shared
+        let authority = CredentialScopeRegistry.shared.capture()
+        let target = captureNativePlaybackTarget()
+        guard !profiles.needsPicker, let profile = profiles.activeID, !transport.isEmpty else { return nil }
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self, !profiles.needsPicker, profiles.activeID == profile,
+                  !profiles.isAddonDisabledForActive(base: transport),
+                  CredentialScopeRegistry.shared.isCurrent(authority),
+                  self.nativePlaybackTargetIsCurrent(target),
+                  self.nativeFacade?.registryBinding?.generation == generation else { return false }
+            return self.addonsForManagement.lazy.filter { $0.transportUrl.utf8.elementsEqual(transport.utf8) }
+                .prefix(2).count == 1
+        }
+        guard current() else { return nil }
+        let slot = InstalledDebridAccess.slot(namespace: authority.namespace, profile: profile, transport: transport)
+        return InstalledDebridAccess.shared.bind(slot: slot, current: current)
+    }
+
     /// Re-rank already-loaded sources when the account's order changes; never wait for an engine rehydrate.
 
     /// Shared assembly for both `streamGroups` overloads: walk the meta-embedded stream groups
@@ -3482,11 +3536,20 @@ final class CoreBridge: ObservableObject {
         let removed: Set<String> = [] // account/profile membership is already resolved by the kernel
         var groups: [CoreStreamSourceGroup] = []
         var indexByBase: [String: Int] = [:]
+        lazy var serviceGeneration = installedDebridGeneration()
         for group in details.allStreamGroups {
             if let streamId, group.request.path.id != streamId { continue }
             guard !disabledAddons.contains(ProfileAddonPreferencesPolicy.identity(group.request.base)) else { continue }
             guard removed.isEmpty || !isTombstonedAddonBase(group.request.base, removed: removed) else { continue }
-            guard let streams = group.content?.ready, !streams.isEmpty else { continue }
+            guard var streams = group.content?.ready, !streams.isEmpty else { continue }
+            if streams.contains(where: { $0.isTorrent || $0.isUsenet }) {
+                let proof = serviceGeneration.flatMap {
+                    installedDebridChoice(for: group.request.base, generation: $0)?.id
+                } ?? InstalledDebridAccess.unresolved
+                for i in streams.indices where streams[i].isTorrent || streams[i].isUsenet {
+                    streams[i].installedServiceID = proof
+                }
+            }
             if let i = indexByBase[group.request.base] {
                 // Dedupe by FULL Equatable containment, not CoreStream.id: the id fingerprint excludes
                 // behaviorHints and fileIdx, so keying on it could conflate two genuinely different

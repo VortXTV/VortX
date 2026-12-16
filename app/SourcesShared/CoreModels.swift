@@ -139,6 +139,13 @@ struct CoreLibState: Decodable, Sendable {
 
 // MARK: Continue-Watching exact-source resume
 
+extension LastStreamStore.Entry {
+    @MainActor var installedServiceID: UUID? {
+        guard let service = debridService.flatMap(DebridService.init(rawValue:)) else { return nil }
+        return CoreBridge.shared.restoredDebridID(slot: debridOrigin, service: service)
+    }
+}
+
 /// The URL a Continue-Watching resume should hand the player for the EXACT source this title last played,
 /// PLUS whether that URL was freshly minted for that same source. Owner requirement: resume plays THAT
 /// source (source #3 the user chose), not a re-run of source selection across all add-ons.
@@ -170,10 +177,16 @@ enum CWResume {
     static func resolvedURL(for entry: LastStreamStore.Entry) async
         -> (url: URL, refreshed: Bool, torrentId: Int?, fileId: Int?) {
         let stored = URL(string: entry.url)
-        // No debrid provenance (plain-direct / torrent / usenet with no reresolve id): the stored link is
-        // all we have. Return it unchanged so these paths behave exactly as before.
-        guard let serviceRaw = entry.debridService, let service = DebridService(rawValue: serviceRaw),
-              let infoHash = entry.infoHash, !infoHash.isEmpty else {
+        // A plain direct or peer link does not ask a debrid account for playback.
+        guard let serviceRaw = entry.debridService, let service = DebridService(rawValue: serviceRaw) else {
+            return (stored ?? URL(fileURLWithPath: "/"), false, nil, nil)
+        }
+        let origin = entry.installedServiceID
+        guard InstalledDebridAccess.shared.permits(origin, service) else {
+            return (URL(fileURLWithPath: "/"), false, nil, nil)
+        }
+        // NZB cloud links also need permission even though they have no torrent hash to renew.
+        guard let infoHash = entry.infoHash, !infoHash.isEmpty else {
             return (stored ?? URL(fileURLWithPath: "/"), false, nil, nil)
         }
         // An episodic provider-array fallback needs a positive S/E hint. The original Stremio fileIdx is
@@ -213,8 +226,11 @@ enum CWResume {
         if let fresh = try? await DebridCoordinator.shared.reresolve(
             service: service, infoHash: infoHash,
             torrentId: entry.debridTorrentId, fileId: entry.debridFileId, fileIdx: entry.fileIdx,
-            episode: episodeHint, requiresSemanticSelection: isEpisode) {
+            episode: episodeHint, requiresSemanticSelection: isEpisode, installedServiceID: origin) {
             return (fresh.url, true, fresh.torrentId, fresh.fileId)
+        }
+        guard InstalledDebridAccess.shared.permits(origin, service) else {
+            return (URL(fileURLWithPath: "/"), false, nil, nil)
         }
         // Same source is genuinely unavailable (evicted / no key): fall back to the stored link, letting the
         // player's existing load-failure failover take over only now.
@@ -1682,6 +1698,8 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     var waitingAgeSeconds: Int?
     /// Only the local script source can issue this. Never decode it from a stream or persist it.
     var communityPlaybackGrant: UUID?
+    /// Process-local proof of the exact installed source. Add-on JSON cannot set this.
+    var installedServiceID: UUID?
 
     /// Community JavaScript results must use the guarded routing contract before any direct URL reaches a
     /// player, download, subtitle, or warm path. Other stream classes preserve their established routing.

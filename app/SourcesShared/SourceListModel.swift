@@ -863,22 +863,26 @@ extension SourceListModel {
         let rows = quickFilterGroups.lazy.filter { filter == nil || $0.id == filter }
             .flatMap { $0.rows }.prefix(CloudSourceOrder.rowLimit)
         var attributed = Set<String>()
+        var origins = Set<UUID>()
         let candidates: [(UUID, CloudSourceFile)] = rows.compactMap { row -> (UUID, CloudSourceFile)? in
-            guard let file = CloudSourceFile(stream: row.stream) else { return nil }
+            guard let file = CloudSourceFile(stream: row.stream),
+                  InstalledDebridAccess.shared.permits(row.stream.installedServiceID, .torBox) else { return nil }
             if let evidence = providers.evidence(for: row.stream) {
                 guard evidence.service == .torBox else { return nil }
                 attributed.insert(file.hash)
             }
+            if let id = row.stream.installedServiceID { origins.insert(id) }
             return (row.id, file)
         }
         let routes = debridCache?.cachedProviderByHash
-        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+        let current: @MainActor @Sendable () -> Bool = { [weak self, origins] in
             guard let self, let cache = self.debridCache, listing.isCurrent, !ProfileStore.shared.needsPicker,
                   ProfileStore.shared.active?.isKids == false, self.quickFilters == selection,
                   self.playbackReceiptIsCurrent(receipt, pin: self.context.pin) else { return false }
             // The published rows can lag a contributor or preference change. Use the same live
             // receipt and credential-bound tags for reads, the final commit and every display.
-            return cache.cachedHashes == providers.hashes && cache.cachedProviderByHash == routes &&
+            return origins.allSatisfy { InstalledDebridAccess.shared.selection($0) != nil } &&
+                cache.cachedHashes == providers.hashes && cache.cachedProviderByHash == routes &&
                 cache.providerSnapshot.tags == providers.tags
         }
         return CloudSourceSession.Check(isCurrent: current) { [attributed] in

@@ -98,7 +98,7 @@ actor FixtureWarmGate {
     }
     func release() { continuation?.resume(); continuation = nil }
 }
-enum DebridService: String, Sendable { case torBox }
+enum DebridService: String, Sendable, CaseIterable { case torBox }
 enum DebridError: Error, Equatable { case noKey, sessionChanged, notReady, notCached, providerError(String) }
 enum DebridPlaybackAvailability {
     struct Availability { let canResolveUsenetRemotely = true }
@@ -179,6 +179,7 @@ actor ProviderCircuitBreaker {
     func recordSuccess(provider: String, sourceID: String) {}
 }
 struct FixtureStream: Sendable, Equatable {
+    var installedServiceID: UUID? = nil
     let usenetURLs: [String]
     let servers: [String]?
     var usenetServers: [String] { UsenetStreamValidation.nntpServers(servers) }

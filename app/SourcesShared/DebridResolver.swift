@@ -136,9 +136,12 @@ struct DebridPlaybackRef: Sendable, Equatable {
     let usenetRoute: DebridUsenetRoute?
     /// Process-local only. Never persisted in history, sent to a provider, or shared with a successor owner.
     let nativeUsenetLease: UsenetNodeClient.OperationLease?
+    var installedServiceID: UUID?
 
     init(url: URL, service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
-         usenetRoute: DebridUsenetRoute? = nil, nativeUsenetLease: UsenetNodeClient.OperationLease? = nil) {
+         usenetRoute: DebridUsenetRoute? = nil, nativeUsenetLease: UsenetNodeClient.OperationLease? = nil,
+         installedServiceID: UUID? = nil) {
+        self.installedServiceID = installedServiceID
         self.url = url
         self.service = service
         self.infoHash = infoHash
@@ -276,8 +279,10 @@ struct DebridProviderEvidence: Sendable {
     let revision: UInt64
     let owner: UsenetLocalResolver.NativeOwner
 
-    func admits(_ stream: CoreStream, revision current: UInt64) -> Bool {
-        stream.isTorrent && stream.infoHash?.lowercased() == hash && service != nil && revision == current
+    @MainActor func admits(_ stream: CoreStream, revision current: UInt64) -> Bool {
+        guard let service else { return false }
+        return stream.isTorrent && stream.infoHash?.lowercased() == hash && revision == current
+            && InstalledDebridAccess.shared.permits(stream.installedServiceID, service)
     }
 }
 
@@ -706,6 +711,7 @@ actor TorBoxResolver: DebridResolving {
     }
 
     private func send<T: Decodable>(_ req: URLRequest) async throws -> T {
+        try await InstalledServiceRequest.check()
         let (data, response) = try await session.data(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 || code == 403 { throw DebridError.invalidKey }
@@ -1293,6 +1299,7 @@ actor TorBoxUsenetResolver {
     }
 
     private func send<T: Decodable>(_ req: URLRequest) async throws -> T {
+        try await InstalledServiceRequest.check()
         let (data, response) = try await session.data(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 || code == 403 { throw DebridError.invalidKey }
@@ -1415,6 +1422,7 @@ actor RealDebridResolver: DebridResolving {
         try await send(formRequest(urlString, fields))
     }
     private func formVoid(_ urlString: String, _ fields: [String: String]) async throws {
+        try await InstalledServiceRequest.check()
         let (_, resp) = try await session.data(for: formRequest(urlString, fields))   // selectFiles is 204, no body
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 || code == 403 { throw DebridError.invalidKey }
@@ -1682,6 +1690,7 @@ enum DebridHTTP {
     // actor-isolated conformance to the generic executor. The caller remains off the UI actor.
     static func decode<T: Decodable>(_ session: URLSession, _ req: URLRequest,
                                      isolation: isolated (any Actor)? = #isolation) async throws -> T {
+        try await InstalledServiceRequest.check()
         let (data, response) = try await session.data(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 || code == 403 { throw DebridError.invalidKey }
@@ -1872,13 +1881,22 @@ actor DebridCoordinator {
     private func runProvider<Value: Sendable>(
         capture: CredentialScopeRegistry.Capture,
         revision: UInt64,
+        installedServiceID: UUID? = nil,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
+        let origins = InstalledServiceRequest.origins.union([installedServiceID].compactMap { $0 })
         guard let started = await taskRegistry.start(
             owner: capture.scope,
             capture: capture,
             revision: revision,
-            operation: operation
+            operation: {
+                try await InstalledServiceRequest.$origins.withValue(origins) {
+                    try await InstalledServiceRequest.check()
+                    let result = try await operation()
+                    try await InstalledServiceRequest.check()
+                    return result
+                }
+            }
         ) else { throw DebridError.sessionChanged }
         let lease = started.lease
         let providerTask = started.task
@@ -1923,24 +1941,25 @@ actor DebridCoordinator {
     /// then merges in a deterministic `DebridService.allCases` priority order so the chosen provider for a
     /// hash is stable. An empty successful provider response is distinct from a failed provider round, so
     /// cache awareness can retry transient failures instead of deduping them as an empty cache.
-    func cacheCheck(hashes: [String]) async -> DebridCacheCheckResult {
+    func cacheCheck(permissions: InstalledServiceBatch) async -> DebridCacheCheckResult {
         await warmIfNeeded()
-        guard let capture = currentAuthorityCapture() else { return .failure }
-        guard !resolvers.isEmpty, !hashes.isEmpty else { return .success([:]) }
+        guard let capture = currentAuthorityCapture(), await permissions.isCurrent else { return .failure }
+        guard !resolvers.isEmpty, !permissions.allowed.isEmpty else { return .success([:]) }
         let revision = latestCredentialRevision
         let rounds: [(service: DebridService, map: [String: [DebridFile]], succeeded: Bool)] = await withTaskGroup(
             of: (service: DebridService, map: [String: [DebridFile]], succeeded: Bool).self
         ) { group in
             for (service, resolver) in resolvers {
+                let permitted = permissions.hashes(for: service)
+                guard !permitted.isEmpty else { continue }
                 group.addTask {
                     do {
-                        let map = try await self.runProvider(
-                            capture: capture,
-                            revision: revision
-                        ) {
-                            try await resolver.checkCache(hashes: hashes)
+                        let map = try await InstalledServiceRequest.$origins.withValue(permissions.origins) {
+                            try await self.runProvider(capture: capture, revision: revision) {
+                                try await resolver.checkCache(hashes: Array(permitted))
+                            }
                         }
-                        return (service, map, true)
+                        return (service, map.filter { permitted.contains($0.key) }, true)
                     } catch {
                         return (service, [:], false)
                     }
@@ -1951,7 +1970,7 @@ actor DebridCoordinator {
             return collected
         }
         guard isCurrent(capture, revision: revision) else { return .failure }
-        guard rounds.allSatisfy({ $0.succeeded }) else { return .failure }
+        guard await permissions.isCurrent, rounds.allSatisfy({ $0.succeeded }) else { return .failure }
         var out: [String: (service: DebridService, files: [DebridFile])] = [:]
         for service in DebridService.allCases {
             guard let map = rounds.first(where: { $0.service == service })?.map else { continue }
@@ -1996,7 +2015,8 @@ actor DebridCoordinator {
     /// Only a live deliberate action can consume the exact provider request.
     private func claimSubmission(owner: UsenetLocalResolver.NativeOwner?, revision: UInt64,
                                  service: DebridService, request: [String?]) async -> Bool {
-        guard let owner, await continuingOwner(owner, revision: revision) else { return false }
+        guard let owner, await continuingOwner(owner, revision: revision),
+              (try? await InstalledServiceRequest.check()) != nil else { return false }
         let profile = await ProfileStore.shared.activeID
         guard await continuingOwner(owner, revision: revision),
               DebridSubmissionReceipt.claim(owner: owner.credential, profile: profile,
@@ -2056,21 +2076,24 @@ actor DebridCoordinator {
     /// `.notCached`/`.providerError` when the file is gone. Used by the Continue-Watching resume path to
     /// refresh an expired debrid link without the slow full add-on re-resolve.
     func reresolve(service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
-                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool)
+                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool, installedServiceID: UUID? = nil)
         async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
         let (owner, revision) = await MainActor.run {
             (UsenetLocalResolver.captureNativeOwner(), DebridKeys.shared.revision)
         }
         let ref = try await reresolveOwned(service: service, infoHash: infoHash, torrentId: torrentId, fileId: fileId,
                                         fileIdx: fileIdx, episode: episode, requiresSemanticSelection: requiresSemanticSelection,
-                                        inheritedOwner: owner, expectedRevision: revision)
+                                        inheritedOwner: owner, expectedRevision: revision, installedServiceID: installedServiceID)
         return (ref.url, ref.torrentId, ref.fileId)
     }
 
     func reresolveOwned(service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
                         episode: DebridEpisode?, requiresSemanticSelection: Bool,
                         inheritedOwner owner: UsenetLocalResolver.NativeOwner,
-                        expectedRevision: UInt64) async throws -> DebridPlaybackRef {
+                        expectedRevision: UInt64, installedServiceID: UUID? = nil) async throws -> DebridPlaybackRef {
+        guard await InstalledDebridAccess.shared.permits(installedServiceID, service) else {
+            throw DebridError.sessionChanged
+        }
         await warmIfNeeded()
         guard !Task.isCancelled, await owner.isCurrent(),
               let capture = currentAuthorityCapture(), owner.credential == capture else { throw DebridError.sessionChanged }
@@ -2091,9 +2114,9 @@ actor DebridCoordinator {
         guard await ProviderCircuitBreaker.shared.shouldAttempt(
             provider: breakerProvider, sourceID: breakerSource
         ) else { throw DebridError.providerError("circuit open, backing off \(breakerProvider)") }
-        let result: DebridPlaybackRef
+        var result: DebridPlaybackRef
         do {
-            result = try await runProvider(capture: capture, revision: revision) {
+            result = try await runProvider(capture: capture, revision: revision, installedServiceID: installedServiceID) {
                 guard await self.continuingOwner(owner, revision: revision) else { throw DebridError.sessionChanged }
                 return try await DebridResolve.$continuingOwner.withValue({
                     await self.continuingOwner(owner, revision: revision)
@@ -2110,9 +2133,11 @@ actor DebridCoordinator {
         }
         guard isCurrent(capture, revision: revision) else { throw DebridError.sessionChanged }
         await ProviderCircuitBreaker.shared.recordSuccess(provider: breakerProvider, sourceID: breakerSource)
-        guard await continuingOwner(owner, revision: revision) else {
+        guard await continuingOwner(owner, revision: revision),
+              await InstalledDebridAccess.shared.permits(installedServiceID, service) else {
             throw DebridError.sessionChanged
         }
+        result.installedServiceID = installedServiceID
         return result
     }
 
@@ -2213,17 +2238,20 @@ actor DebridCoordinator {
     /// successful no-op) when no TorBox key is configured. Provider failure remains distinct so a transient
     /// outage does not poison cache-awareness deduplication. Keys are the lowercased md5 identifiers, matching
     /// `TorBoxUsenetResolver.identifier(forNzbURL:)`.
-    func usenetCacheCheck(nzbMD5s: [String]) async -> DebridUsenetCacheCheckResult {
+    func usenetCacheCheck(permissions: InstalledServiceBatch) async -> DebridUsenetCacheCheckResult {
+        let nzbMD5s = permissions.hashes(for: .torBox)
         await warmIfNeeded()
         guard let capture = currentAuthorityCapture() else { return .failure }
         let revision = latestCredentialRevision
         guard let usenet = torboxUsenet, !nzbMD5s.isEmpty else { return .success([]) }
         do {
-            let map = try await runProvider(capture: capture, revision: revision) {
-                try await usenet.checkCache(hashes: nzbMD5s)
+            let map = try await InstalledServiceRequest.$origins.withValue(permissions.origins) {
+                try await runProvider(capture: capture, revision: revision) {
+                    try await usenet.checkCache(hashes: Array(nzbMD5s))
+                }
             }
-            guard isCurrent(capture, revision: revision) else { return .failure }
-            return .success(Set(map.filter { !$0.value.isEmpty }.keys))
+            guard isCurrent(capture, revision: revision), await permissions.isCurrent else { return .failure }
+            return .success(Set(map.filter { nzbMD5s.contains($0.key) && !$0.value.isEmpty }.keys))
         } catch {
             return .failure
         }
@@ -2268,7 +2296,8 @@ extension DebridCoordinator {
         guard stream.isUsenet else {
             return .unsupported("This source is not an NZB stream.")
         }
-        let remoteAvailable = DebridPlaybackAvailability.shared.canResolveUsenetRemotely
+        let cloudAllowed = await InstalledDebridAccess.shared.permits(stream.installedServiceID, .torBox)
+        let remoteAvailable = cloudAllowed && DebridPlaybackAvailability.shared.canResolveUsenetRemotely
         // The selected local transport may still be starting. Resolution performs a bounded wait
         // before trying the user's configured cloud route. Lite has no local transport.
         #if VORTX_NO_EMBEDDED_SERVER
@@ -2474,6 +2503,41 @@ extension DebridCoordinator {
                              permitsProviderCreate: Bool = false,
                              permitsUsenetFallbackCreate: Bool = false,
                              usenetWait: TorBoxUsenetWait? = nil) async -> DebridPlaybackRef? {
+        let origin = stream.installedServiceID
+        let permission = await MainActor.run { origin.flatMap { InstalledDebridAccess.shared.selection($0) } }
+        guard origin == nil || permission != nil else { return nil }
+        let services = permission?.services ?? Set(DebridService.allCases)
+        return await InstalledServiceRequest.$origins.withValue(Set([origin].compactMap { $0 })) {
+            var result = await resolveScopedPlaybackRef(
+                for: stream, services: services, episode: episode, confirmedCachedHashes: confirmedCachedHashes,
+                confirmedUsenetURLs: confirmedUsenetURLs, torBoxCachedUsenetURLs: torBoxCachedUsenetURLs,
+                waitForLocalUsenetNode: waitForLocalUsenetNode, usenetResolveTimeout: usenetResolveTimeout,
+                excludingUsenetRoutes: excludingUsenetRoutes, nativeOwner: nativeOwner,
+                confirmedService: confirmedService, confirmedRevision: confirmedRevision,
+                permitsProviderCreate: permitsProviderCreate, permitsUsenetFallbackCreate: permitsUsenetFallbackCreate,
+                usenetWait: usenetWait)
+            do { try await InstalledServiceRequest.check() }
+            catch {
+                await MainActor.run { [result] in result?.nativeUsenetLease?.close() }
+                return nil
+            }
+            result?.installedServiceID = origin
+            return result
+        }
+    }
+
+    private func resolveScopedPlaybackRef(for stream: CoreStream, services: Set<DebridService>, episode: DebridEpisode? = nil,
+                             confirmedCachedHashes: Set<String>? = nil,
+                             confirmedUsenetURLs: Set<String>? = nil,
+                             torBoxCachedUsenetURLs: Set<String>? = nil,
+                             waitForLocalUsenetNode: Bool = false,
+                             usenetResolveTimeout: Duration = DebridCoordinator.resolveTimeout,
+                             excludingUsenetRoutes: Set<DebridUsenetRoute> = [],
+                             nativeOwner: UsenetLocalResolver.NativeOwner,
+                             confirmedService: DebridService? = nil, confirmedRevision: UInt64? = nil,
+                             permitsProviderCreate: Bool = false,
+                             permitsUsenetFallbackCreate: Bool = false,
+                             usenetWait: TorBoxUsenetWait? = nil) async -> DebridPlaybackRef? {
         let selectionEpisode = episode.map {
             DebridEpisode(
                 season: $0.season, episode: $0.episode,
@@ -2490,7 +2554,7 @@ extension DebridCoordinator {
                                                         marked: torBoxCachedUsenetURLs) {
             var nativeFallbackOwner: UsenetLocalResolver.NativeOwner?
             #if !VORTX_NO_EMBEDDED_SERVER
-            let ownsNativeAttempt = !TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)
+            let ownsNativeAttempt = !services.contains(.torBox) || !TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)
             let nativeOwner = nativeOwner.forUsenet()
             if ownsNativeAttempt {
                 guard await warmNativeUsenet(owner: nativeOwner) else { return nil }
@@ -2506,7 +2570,7 @@ extension DebridCoordinator {
             guard confirmedRevision == nil || confirmedRevision == usenetRevision else { return nil }
             // Retry continues a cloud job already chosen for this source. Repeating failed native
             // probes would delay an already-completed cloud download and restart the route sequence.
-            let resolverAtCapture = torboxUsenet
+            let resolverAtCapture = services.contains(.torBox) ? torboxUsenet : nil
             let hasCloudJob = await resolverAtCapture?.hasJob(nzbURL: nzb, knownHash: stream.usenetKnownHash) == true
             // With TorBox excluded (the own-provider retry after a marked row) there is no cloud job to continue.
             let resumingCloudJob = hasCloudJob && !excludingUsenetRoutes.contains(.torBoxCloud)
@@ -2525,7 +2589,7 @@ extension DebridCoordinator {
             // user with only TorBox is byte-for-byte unaffected and a user with neither still gets the honest
             // "no resolver" nil. Compiled out on Lite (no embedded server), which stays TorBox-only.
             #if !VORTX_NO_EMBEDDED_SERVER
-            let torBoxHasItCached = TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)
+            let torBoxHasItCached = services.contains(.torBox) && TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)
             // A new attempt never reports an earlier attempt's failure.
             lastLocalUsenetFailure[nzb] = nil
             usenetCloudCreateWithheld.remove(nzb)
@@ -2611,7 +2675,7 @@ extension DebridCoordinator {
             }
             #endif
             guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision),
-                  !excludingUsenetRoutes.contains(.torBoxCloud) else { return nil }
+                  services.contains(.torBox), !excludingUsenetRoutes.contains(.torBoxCloud) else { return nil }
             let hasCloudUsenet = await hasUsenetResolver
             guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision),
                   !excludingUsenetRoutes.contains(.torBoxCloud), hasCloudUsenet else { return nil }
@@ -2732,9 +2796,17 @@ extension DebridCoordinator {
         guard !Task.isCancelled, await nativeOwner.isCurrent(),
               let capture = currentAuthorityCapture(), capture == nativeOwner.credential,
               confirmedRevision == nil || confirmedRevision == latestCredentialRevision else { return nil }
-        let attributedService = confirmedService ?? confirmedProviders[hash]
-        guard confirmedCachedHashes?.contains(hash) != true || attributedService != nil,
-              let selectedService = pick(attributedService)?.service else { return nil }
+        let attributedService = confirmedService ?? confirmedProviders[hash].flatMap { services.contains($0) ? $0 : nil }
+        let selectedService: DebridService
+        if let attributedService {
+            guard services.contains(attributedService), resolvers[attributedService] != nil else { return nil }
+            selectedService = attributedService
+        } else {
+            guard confirmedCachedHashes?.contains(hash) != true,
+                  let allowed = DebridService.allCases.first(where: { services.contains($0) && resolvers[$0] != nil })
+            else { return nil }
+            selectedService = allowed
+        }
         let revision = latestCredentialRevision
         let srcProbeStart = Date()
         let result = await withTaskGroup(of: DebridPlaybackRef?.self) { group in
@@ -2867,6 +2939,8 @@ final class DebridCacheAwareness: ObservableObject {
 
     /// The hash set most recently queried, so an identical set (same title, same torrents) is a no-op.
     private var lastQueried: Set<String> = []
+    private var lastTorrentAccess = InstalledServiceBatch()
+    private var lastUsenetAccess = InstalledServiceBatch()
     private var lastQueriedCapture: CredentialScopeRegistry.Capture?
     private var lastRefreshRevision: UInt64?
     private var lastUsenetQueried: Set<String> = []
@@ -2888,8 +2962,8 @@ final class DebridCacheAwareness: ObservableObject {
         guard CredentialScopeRegistry.shared.isCurrent(capture), lastRefreshRevision == DebridKeys.shared.revision else {
             return (capture, [], [])
         }
-        return (capture, lastQueriedCapture == capture ? cachedHashes : [],
-                lastUsenetQueriedCapture == capture ? cachedUsenetURLs : [])
+        return (capture, lastQueriedCapture == capture && lastTorrentAccess.isCurrent ? cachedHashes : [],
+                lastUsenetQueriedCapture == capture && lastUsenetAccess.isCurrent ? cachedUsenetURLs : [])
     }
 
     var providerSnapshot: DebridProviderSnapshot {
@@ -2932,23 +3006,32 @@ final class DebridCacheAwareness: ObservableObject {
         }
         refreshUsenet(from: groups, capture: capture)
         lastRefreshRevision = revision
-        var hashes: Set<String> = []
+        var permissions = InstalledServiceBatch()
         for group in groups {
-            for stream in group.streams where stream.url == nil {
-                if let h = stream.infoHash?.lowercased(), !h.isEmpty { hashes.insert(h) }
+            for stream in group.streams where stream.isTorrent {
+                guard let hash = stream.infoHash?.lowercased(), hash.utf8.count == 40,
+                      hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { continue }
+                permissions.insert(hash, origin: stream.installedServiceID)
             }
         }
+        let hashes = Set(permissions.allowed.keys)
+        if !lastTorrentAccess.isCurrent || lastTorrentAccess.origins != permissions.origins {
+            cachedHashes.removeAll()
+            cachedProviderByHash.removeAll()
+            lastQueried.removeAll()
+        }
         guard !hashes.isEmpty else { return }          // nothing to check; leave any prior result intact
-        guard hashes != lastQueried || lastQueriedCapture != capture else { return } // same owner + torrents: no re-hit
+        guard hashes != lastQueried || lastQueriedCapture != capture || lastTorrentAccess != permissions else { return }
         task = Task { [weak self] in
-            let outcome = await DebridCoordinator.shared.cacheCheck(hashes: Array(hashes))
-            guard !Task.isCancelled, let self,
+            let outcome = await DebridCoordinator.shared.cacheCheck(permissions: permissions)
+            guard !Task.isCancelled, let self, permissions.isCurrent,
                   self.cacheGeneration == generation,
                   CredentialScopeRegistry.shared.isCurrent(capture) else { return }
             guard case let .success(result) = outcome else { return }
             if revision == DebridKeys.shared.revision, !result.isEmpty { self.observeFileHits?(result) }
             // Commit the queried set ONLY after a real result, so a failed/cancelled check leaves
             // lastQueried untouched and the next refresh re-hits the provider instead of being deduped away.
+            self.lastTorrentAccess = permissions
             self.lastQueried = hashes
             self.lastQueriedCapture = capture
             // result keys are already lowercased infoHashes (see TorBoxResolver.checkCache).
@@ -2973,26 +3056,35 @@ final class DebridCacheAwareness: ObservableObject {
             self.lastUsenetQueriedCapture = nil
             cachedUsenetURLs.removeAll()
         }
+        var permissions = InstalledServiceBatch()
         var byMD5: [String: String] = [:]   // md5 -> nzbUrl, so a cached md5 maps back to the row's raw link
         for group in groups {
             for stream in group.streams where stream.isUsenet {
                 if let knownHash = stream.usenetKnownHash, let first = stream.usenetURLs.first {
+                    permissions.insert(knownHash, origin: stream.installedServiceID)
                     byMD5[knownHash] = first
                 }
                 for nzb in stream.usenetURLs {
-                    byMD5[TorBoxUsenetResolver.identifier(forNzbURL: nzb)] = nzb
+                    let hash = TorBoxUsenetResolver.identifier(forNzbURL: nzb)
+                    permissions.insert(hash, origin: stream.installedServiceID)
+                    byMD5[hash] = nzb
                 }
             }
         }
+        if !lastUsenetAccess.isCurrent || lastUsenetAccess.origins != permissions.origins {
+            lastUsenetQueried.removeAll()
+            cachedUsenetURLs.removeAll()
+        }
         guard !byMD5.isEmpty else { return }
         let urls = Set(byMD5.values)
-        guard urls != lastUsenetQueried || lastUsenetQueriedCapture != capture else { return }
+        guard urls != lastUsenetQueried || lastUsenetQueriedCapture != capture || lastUsenetAccess != permissions else { return }
         usenetTask = Task { [weak self] in
-            let outcome = await DebridCoordinator.shared.usenetCacheCheck(nzbMD5s: Array(byMD5.keys))
-            guard !Task.isCancelled, let self,
+            let outcome = await DebridCoordinator.shared.usenetCacheCheck(permissions: permissions)
+            guard !Task.isCancelled, let self, permissions.isCurrent,
                   self.usenetGeneration == generation,
                   CredentialScopeRegistry.shared.isCurrent(capture) else { return }
             guard case let .success(cachedMD5s) = outcome else { return }
+            self.lastUsenetAccess = permissions
             self.lastUsenetQueried = urls
             self.lastUsenetQueriedCapture = capture
             self.cachedUsenetURLs = Set(cachedMD5s.compactMap { byMD5[$0] })

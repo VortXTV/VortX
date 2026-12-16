@@ -41,12 +41,25 @@ struct CredentialScopeRegistry {
     static let shared = ProfileStore()
     var activeID: UUID? = UUID()
     var needsPicker = false
+    var disabled: Set<String> = []
+    func isAddonDisabledForActive(base: String) -> Bool { disabled.contains(base) }
     struct Profile { let id: UUID; let isKids = false }
     var active: Profile? { activeID.map { Profile(id: $0) } }
 }
 @MainActor final class CoreBridge {
     static let shared = CoreBridge()
     var session = UUID()
+    struct AddOn { let transportUrl: String; let providesStreams = true; let providesMeta = false }
+    var addonsForManagement: [AddOn] = []
+    struct Registry { let profileID: String; var generation = UUID() }
+    struct Facade {
+        var registryBinding: Registry?
+        var isCurrent = true
+        func addonOrderIsCurrent(_ urls: [String], registry: Registry) -> Bool { isCurrent }
+    }
+    var nativeFacade: Facade?
+    func captureNativePlaybackTarget() -> UUID { session }
+    func nativePlaybackTargetIsCurrent(_ target: UUID) -> Bool { target == session }
 }
 struct PlaybackMutationTarget: Equatable, Sendable {
     let session: UUID
@@ -267,6 +280,27 @@ actor FixtureTransport {
     }
 }
 
+@MainActor enum FixtureSettings {
+    static var slots = [String: Any]()
+}
+
+actor ProbeResolver: DebridResolving {
+    nonisolated let service: DebridService
+    private(set) var probes: [Set<String>] = []
+    private(set) var origins: Set<UUID> = []
+    init(_ service: DebridService) { self.service = service }
+    func checkCache(hashes: [String]) async throws -> [String: [DebridFile]] {
+        origins = InstalledServiceRequest.origins
+        probes.append(Set(hashes))
+        let file = DebridFile(id: 1, name: "A.mkv", shortName: "A.mkv", size: 1_000, mimetype: nil)
+        // A surplus response for another provider's file must never acquire a badge.
+        return Dictionary(uniqueKeysWithValues: Set(hashes + ["surplus"]).map { ($0, [file]) })
+    }
+    func resolve(infoHash: String, magnet: String, fileIdx: Int?, episode: DebridEpisode?) async throws -> URL {
+        throw URLError(.unsupportedURL)
+    }
+}
+
 actor DefaultResolver: DebridResolving {
     nonisolated let service: DebridService = .other
     private(set) var adds = 0
@@ -279,6 +313,7 @@ actor DefaultResolver: DebridResolving {
 
 enum DebridUsenetRoute { case torBoxCloud }
 struct CoreStream: Sendable, Equatable {
+    var installedServiceID: UUID? = nil
     let infoHash: String?
     var url: String? = nil
     var usenetURLs: [String] = []
@@ -299,7 +334,8 @@ enum LastStreamStore {
         let type = "series"
         let videoId = "show:1:2"
         let debridService: String? = "torBox"
-        let infoHash: String? = "chosen"
+        var debridOrigin: String? = nil
+        var infoHash: String? = "chosen"
         let season: Int? = 1
         let episode: Int? = 2
         var fileIdx: Int? = nil
@@ -373,6 +409,9 @@ actor DebridCoordinator {
     var latestCredentialRevision: UInt64 = 7
     var generation: UInt64 = 1
     var resolvers: [DebridService: any DebridResolving] = [.torBox: TorBoxResolver(apiKey: "fixture")]
+    func use(_ providers: [ProbeResolver]) {
+        resolvers = Dictionary(uniqueKeysWithValues: providers.map { ($0.service, $0) })
+    }
     func nominateTorBoxElsewhere(_ hash: String) {
         resolvers[.realDebrid] = RealDebridResolver(apiKey: "fixture")
         confirmedProviders[hash] = .torBox
@@ -389,18 +428,12 @@ actor DebridCoordinator {
     func isCurrent(_ capture: CredentialScopeRegistry.Capture, revision: UInt64) -> Bool {
         currentAuthorityCapture() == capture && latestCredentialRevision == revision
     }
-    func runProvider<Value: Sendable>(
-        capture: CredentialScopeRegistry.Capture, revision: UInt64,
-        operation: @escaping @Sendable () async throws -> Value
-    ) async throws -> Value {
-        guard isCurrent(capture, revision: revision) else { throw DebridError.sessionChanged }
-        return try await operation()
-    }
+    let taskRegistry = DebridProviderTaskRegistry()
     func reresolveOwned(service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
                         episode: DebridEpisode?, requiresSemanticSelection: Bool,
                         inheritedOwner owner: UsenetLocalResolver.NativeOwner,
-                        expectedRevision: UInt64) async throws -> DebridPlaybackRef {
-        guard service == .torBox, await owner.isCurrent(), await DebridKeys.shared.revision == expectedRevision else {
+                        expectedRevision: UInt64, installedServiceID: UUID? = nil) async throws -> DebridPlaybackRef {
+        guard service == .torBox, await InstalledDebridAccess.shared.permits(installedServiceID, service), await owner.isCurrent(), await DebridKeys.shared.revision == expectedRevision else {
             throw DebridError.sessionChanged
         }
         return try await TorBoxResolver(apiKey: "fixture").reresolveLink(
@@ -488,6 +521,12 @@ enum DebridPlayAuthorityTests {
         check(CloudSourceOrder(ids: []).promoted(ranked, id: { $0 }) == ranked && ranked.first == cached,
               "no proof leaves input untouched")
         let hash = String(repeating: "a", count: 40)
+        var unverified = CoreStream(infoHash: hash)
+        unverified.installedServiceID = UUID()
+        let claim = DebridProviderEvidence(hash: hash, service: .torBox, revision: 7,
+                                         owner: UsenetLocalResolver.captureNativeOwner())
+        check(!claim.admits(unverified, revision: 7),
+              "a hash badge cannot authorise an unknown installation")
         let filename = "Show.S01E02.mkv"
         let proof = CloudSourceFile(hash: hash.uppercased(), filename: filename, bytes: 900)!
         let other = CloudSourceFile(hash: hash, filename: filename, bytes: 901)!
@@ -696,8 +735,112 @@ enum DebridPlayAuthorityTests {
         }
     }
 
+    static func testInstalledServices() async {
+        let preferences = InstalledDebridAccess.shared
+        let viewer = UUID()
+        let anonymous = UUID()
+        func key(_ address: String, _ profile: UUID, _ account: String = "one") -> String {
+            InstalledDebridAccess.slot(namespace: account, profile: profile, transport: address)
+        }
+        let one = key("https://fixture.invalid/Key/manifest.json", viewer)
+        let two = key("https://fixture.invalid/key/manifest.json", viewer)
+        check(one != two && !one.contains("fixture.invalid") && !one.contains("Key") &&
+              one != key("https://fixture.invalid/Key/manifest.json", anonymous) &&
+              one != key("https://fixture.invalid/Key/manifest.json", viewer, "two"),
+              "settings distinguish exact configuration, account and profile without storing transports")
+        let first = preferences.bind(slot: one, current: { true })
+        check(first.services == Set(DebridService.allCases) && preferences.save([.torBox], replacing: first),
+              "unconfigured installations retain prior behavior until restricted")
+        check(!preferences.save([.premiumize], replacing: first) && preferences.playbackSlot(for: first.id) == "",
+              "a stale editor or playback record cannot recreate an unrestricted grant")
+        let attached = FixtureViewer()
+        let tor = preferences.bind(slot: one, current: { attached.isActive })
+        let second = preferences.bind(slot: two, current: { true })
+        check(tor.services == [.torBox] && second.services == Set(DebridService.allCases) &&
+              preferences.save([.premiumize], replacing: second) && !preferences.permitsLegacy(one, service: .realDebrid),
+              "changing one installation preserves the other and prevents an unattributed legacy override")
+        let premium = preferences.bind(slot: two, current: { true })
+        FixtureSettings.slots["damaged"] = ["torBox", "unknown"]
+        let damaged = preferences.bind(slot: "damaged", current: { true })
+        check(damaged.services.isEmpty && !preferences.permits(damaged.id, .torBox),
+              "unknown saved services never broaden a restriction")
+        var batch = InstalledServiceBatch()
+        batch.insert("first", origin: tor.id)
+        batch.insert("second", origin: premium.id)
+        batch.insert("unknown", origin: UUID())
+        batch.insert("damaged", origin: damaged.id)
+        batch.insert("both", origin: tor.id)
+        batch.insert("both", origin: premium.id)
+        let relay = DebridCoordinator()
+        let torBox = ProbeResolver(.torBox), premiumize = ProbeResolver(.premiumize)
+        let denied = ProbeResolver(.realDebrid)
+        await relay.use([torBox, premiumize, denied])
+        let result = await relay.cacheCheck(permissions: batch)
+        let torReads = await torBox.probes, premiumReads = await premiumize.probes, otherReads = await denied.probes
+        let receipts = await torBox.origins
+        check(!receipts.isEmpty && receipts == batch.origins,
+              "an installation check survives the detached provider worker")
+        check(torReads == [["first"]] && premiumReads == [["second"]] && otherReads.isEmpty,
+              "cache probes disclose only permitted hashes and intersect duplicate installations")
+        if case .success(let rows) = result {
+            check(rows.mapValues(\.service) == ["first": .torBox, "second": .premiumize],
+                  "cache replies cannot nominate an unrequested provider or hash")
+        } else { check(false, "provider checks complete for restricted rows") }
+        let bridge = CoreBridge.shared
+        let profiles = ProfileStore.shared
+        let profileID = profiles.activeID!
+        let transport = "https://fixture.invalid/manifest.json"
+        bridge.nativeFacade = .init(registryBinding: .init(profileID: profileID.uuidString))
+        bridge.addonsForManagement = [.init(transportUrl: transport)]
+        defer { bridge.addonsForManagement = [] }
+        let installed = bridge.installedDebridChoice(for: transport)!
+        let saved = LastStreamStore.Entry(debridOrigin: installed.slot, linkSavedAt: Date())
+        check(saved.installedServiceID == installed.id && bridge.installedDebridChoice(for: "same name") == nil,
+              "a saved source rebinds to the exact live transport and never to a manifest label")
+        bridge.nativeFacade?.isCurrent = false
+        check(bridge.installedDebridChoice(for: transport) == nil &&
+              !preferences.permits(saved.installedServiceID, .torBox),
+              "an outdated inventory cannot issue a new playback grant")
+        bridge.nativeFacade?.isCurrent = true
+        bridge.addonsForManagement.append(.init(transportUrl: transport))
+        check(bridge.installedDebridChoice(for: transport) == nil &&
+              !preferences.permits(saved.installedServiceID, .torBox), "ambiguous installation IDs cannot authorize playback")
+        bridge.addonsForManagement.removeLast()
+        profiles.activeID = UUID()
+        check(!preferences.permits(saved.installedServiceID, .torBox), "another profile cannot inherit a service choice")
+        profiles.activeID = profileID
+        profiles.disabled.insert(transport)
+        check(!preferences.permits(saved.installedServiceID, .torBox), "a disabled add-on cannot resurrect a saved link")
+        profiles.disabled.removeAll()
+        bridge.nativeFacade?.registryBinding?.generation = UUID()
+        check(!preferences.permits(installed.id, .torBox) && saved.installedServiceID != installed.id,
+              "a new registry retires the old process-local playback grant")
+        let current = bridge.installedDebridChoice(for: transport)!
+        check(preferences.save([.premiumize], replacing: current), "a replacement generation can tighten playback")
+        let stale = await CWResume.resolvedURL(for: saved)
+        let noHash = await CWResume.resolvedURL(for: .init(debridOrigin: current.slot, infoHash: "", linkSavedAt: Date()))
+        let legacy = await CWResume.resolvedURL(for: .init(linkSavedAt: Date()))
+        check(stale.url.isFileURL && !stale.refreshed && noHash.url.isFileURL && legacy.url.isFileURL,
+              "a fresh, hashless or legacy link cannot bypass a changed permission")
+        attached.isActive = false
+        let cancelled = await InstalledServiceRequest.$origins.withValue([tor.id]) {
+            do { try await InstalledServiceRequest.check(); return false }
+            catch is CancellationError { return true }
+            catch { return false }
+        }
+        let retired = await relay.cacheCheck(permissions: batch)
+        let reads = await torBox.probes
+        if case .failure = retired {
+            check(cancelled && reads == torReads, "retiring an installation blocks both pending and later reads")
+        } else { check(false, "an old batch cannot run under a replacement account") }
+    }
+
+    @MainActor final class FixtureViewer { var isActive = true }
+
     static func run() async {
         await testCloudLibrary()
+        // The library tests deliberately switch viewers. Establish the replacement viewer's registry.
+        await testInstalledServices()
         let ordinary = DefaultResolver()
         for _ in 0..<10 {
             _ = try? await ordinary.reresolveLink(infoHash: "chosen", torrentId: nil, fileId: nil,

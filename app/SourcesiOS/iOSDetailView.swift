@@ -3951,7 +3951,7 @@ struct iOSDetailView: View {
                                                     isTorrent: false,
                                                     debridRef: DebridPlaybackRef(url: url, service: service,
                                                         infoHash: hash, torrentId: verifiedTorrentId,
-                                                        fileId: verifiedFileId, fileIdx: entry.fileIdx),
+                                                        fileId: verifiedFileId, fileIdx: entry.fileIdx, installedServiceID: entry.installedServiceID),
                                                     enginePreference: launchEnginePreference,
                                                     wasExplicitPick: true,
                                                     playbackQueueToken: playbackQueueToken))

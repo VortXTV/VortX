@@ -391,6 +391,7 @@ struct AddonsView: View {
                 switch sheet {
                 case .configure(let a): ConfigureAddonView(addon: a)
                 case .editURL(let addon, let target): EditAddonURLView(addon: addon, target: target)
+                case .services(let name, let selection): InstalledServiceEditor(name: name, selection: selection)
                 }
             }
             .sheet(isPresented: $showPairing) { AddonPairingView() }
@@ -653,6 +654,19 @@ struct AddonsView: View {
         let addon = row.addon
         // Configurable add-ons (Torrentio, debrid configs, …) expose a web settings page. Available
         // regardless of protected state; protected defaults are not configurable anyway.
+        if !isOff, profiles.active?.isKids == false, addon.providesStreams || addon.providesMeta {
+            Button {
+                guard !profiles.needsPicker, profiles.active?.isKids == false,
+                      let selection = core.installedDebridChoice(for: addon.transportUrl) else {
+                    visibilityMessages[addon.transportUrl] = "This add-on changed. Reopen Add-ons and try again."
+                    return
+                }
+                visibilityMessages[addon.transportUrl] = nil
+                addonSheet = .services(addon.manifest.name, selection)
+            } label: { Label("Playback services", systemImage: "checklist") }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            .fixedSize()
+        }
         if addon.isConfigurable && !profiles.activeSharesMainAddons {
             Button { addonSheet = .configure(addon) } label: { Label("Configure", systemImage: "slider.horizontal.3") }
                 .buttonStyle(ChipButtonStyle(selected: false))
@@ -1028,15 +1042,72 @@ private struct ConfigureAddonView: View {
     #endif
 }
 
-/// Which per-add-on sheet is open (Configure or Change-URL). One sheet binding avoids SwiftUI's
+private struct InstalledServiceEditor: View {
+    let name: String
+    let selection: InstalledDebridAccess.Selection
+    @State private var services: Set<DebridService>
+    @State private var failed = false
+    @Environment(\.dismiss) private var dismiss
+
+    init(name: String, selection: InstalledDebridAccess.Selection) {
+        self.name = name
+        self.selection = selection
+        _services = State(initialValue: selection.services)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.md) {
+                Text("Playback services").font(.title2).bold()
+                Text(name).font(.headline)
+                Text("Choose which accounts VortX may use for this add-on on this device and profile. TorBox also applies to NZBs. Your saved Usenet servers and direct links stay available.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                ForEach(DebridService.allCases) { service in
+                    Toggle(service.displayName, isOn: Binding(
+                        get: { services.contains(service) },
+                        set: { enabled in
+                            if enabled { services.insert(service) } else { services.remove(service) }
+                        }
+                    ))
+                }
+                if failed {
+                    Text("The settings changed or could not be saved. Close and reopen this add-on.")
+                        .foregroundStyle(Theme.Palette.danger)
+                }
+                HStack {
+                    Button("Cancel") { dismiss() }.buttonStyle(ChipButtonStyle(selected: false))
+                    Button("Save") {
+                        guard ProfileStore.shared.active?.isKids == false,
+                              InstalledDebridAccess.shared.save(services, replacing: selection) else {
+                            failed = true
+                            return
+                        }
+                        dismiss()
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: true))
+                    .disabled(failed)
+                }
+            }
+            .frame(maxWidth: 600, alignment: .leading)
+            .padding(Theme.Space.lg)
+        }
+        #if os(macOS)
+        .frame(width: 540, height: 460)
+        #endif
+    }
+}
+
+/// Which per-add-on sheet is open. One sheet binding avoids SwiftUI's
 /// multiple-`.sheet` conflict.
 private enum AddonSheet: Identifiable {
     case configure(CoreDescriptor)
     case editURL(CoreDescriptor, CoreBridge.NativeAddonEditTarget)
+    case services(String, InstalledDebridAccess.Selection)
     var id: String {
         switch self {
         case .configure(let a): return "cfg-" + a.transportUrl
         case .editURL(let a, _): return "url-" + a.transportUrl
+        case .services(_, let selection): return selection.id.uuidString
         }
     }
 }

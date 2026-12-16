@@ -1318,7 +1318,7 @@ struct CoreContinueWatchingRow: View {
             season: pick.season, episode: pick.episode, name: pick.name,
             poster: pick.poster, type: pick.type, qualityText: pick.qualityText,
             bingeGroup: pick.bingeGroup, torrent: pick.torrent, savedAt: pick.preparedAt,
-            headers: pick.headers, debridService: pick.debridService, infoHash: pick.infoHash,
+            headers: pick.headers, debridService: pick.debridService, debridOrigin: pick.debridOrigin, infoHash: pick.infoHash,
             debridFileId: pick.debridFileId, debridTorrentId: pick.debridTorrentId,
             fileIdx: pick.fileIdx, linkSavedAt: pick.debridService != nil ? pick.preparedAt : nil
         )
@@ -1458,7 +1458,7 @@ struct CoreContinueWatchingRow: View {
                 }
                 let ref = DebridPlaybackRef(url: resolvedURL, service: service, infoHash: hash,
                                             torrentId: verifiedTorrentId, fileId: verifiedFileId,
-                                            fileIdx: entry.fileIdx)
+                                            fileIdx: entry.fileIdx, installedServiceID: entry.installedServiceID)
                 presenter.request = PlaybackRequest(
                     url: resolvedURL, title: entry.title, meta: meta, episodes: eps,
                     sourceHint: entry.qualityText, torrent: false,

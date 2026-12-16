@@ -87,8 +87,8 @@ function contract(s) {
   need(!/trigger\.send|\.refresh\(/.test(cache), 'cache facts do not trigger providers');
   const receipt = between(s.cache, 'var confirmedCacheSnapshot:', '    /// Collect the RAW-torrent');
   has(receipt, ['CredentialScopeRegistry.shared.capture()', 'CredentialScopeRegistry.shared.isCurrent(capture)',
-    'lastQueriedCapture == capture ? cachedHashes : []',
-    'lastUsenetQueriedCapture == capture ? cachedUsenetURLs : []'], 'actual cache-owner receipt');
+    'lastQueriedCapture == capture && lastTorrentAccess.isCurrent ? cachedHashes : []',
+    'lastUsenetQueriedCapture == capture && lastUsenetAccess.isCurrent ? cachedUsenetURLs : []'], 'actual cache-owner receipt');
   const producer = between(s.cache, 'final class DebridCacheAwareness:', '// MARK: - Browsable cloud library');
   has(producer, ['self.cacheGeneration == generation', 'self.usenetGeneration == generation',
     'CredentialScopeRegistry.shared.isCurrent(capture)', 'self.lastQueriedCapture = capture',
@@ -173,8 +173,8 @@ const mutations = [
   ['model', 'quickFilterSession.invalidate()', ''],
   ['model', 'quickFilterSession.displayed(', 'quickFilterOwner.map { _ in [] } ?? quickFilterSession.displayed('],
   ['model', 'previous: previousQuickFilterIndex', 'previous: nil'],
-  ['cache', 'lastQueriedCapture == capture ? cachedHashes : []', 'cachedHashes'],
-  ['cache', 'lastUsenetQueriedCapture == capture ? cachedUsenetURLs : []', 'cachedUsenetURLs'],
+  ['cache', 'lastQueriedCapture == capture && lastTorrentAccess.isCurrent ? cachedHashes : []', 'cachedHashes'],
+  ['cache', 'lastUsenetQueriedCapture == capture && lastUsenetAccess.isCurrent ? cachedUsenetURLs : []', 'cachedUsenetURLs'],
   ['policy', 'row.cacheHash.map(cachedHashes.contains) == true', 'true'],
   ['policy', 'row.cacheURLs.contains(where: cachedUsenetURLs.contains)', 'false'],
   ['policy', 'if ranges.isEmpty { ranges.insert(.unknown) }', ''],

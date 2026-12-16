@@ -28,6 +28,7 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
     var infoHash: String?
     var fileIdx: Int?
     var debridService: String?
+    var debridOrigin: String? = nil
     var debridFileId: Int?
     var debridTorrentId: Int?
     var preparedAt: Date

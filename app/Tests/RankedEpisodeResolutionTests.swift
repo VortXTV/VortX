@@ -5,6 +5,7 @@ struct CoreStream: Sendable {
     let url: String?
     let isUsenet: Bool
     var isTorrent = false
+    var installedServiceID: UUID? = nil
     var infoHash: String? = nil
     func playableURL(isEpisode: Bool) -> URL? { url.flatMap(URL.init(string:)) }
 }

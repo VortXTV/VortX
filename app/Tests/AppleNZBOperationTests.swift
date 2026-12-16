@@ -662,6 +662,13 @@ extension UsenetNodeClient {
         // TorBox failing a row it marked cached still leaves the viewer's own providers: one more try, local only.
         let markedReady = [stream.usenetURLs[0]]
         await FixtureCloudResolver.shared.setError(.providerError("fixture"))
+        var unknownInstallation = stream
+        unknownInstallation.installedServiceID = UUID()
+        let cloudBeforeUnknown = await FixtureCloudResolver.shared.calls
+        _ = await ownProviders.resolveExplicitUsenetPlayback(for: unknownInstallation,
+                                                            torBoxCachedUsenetURLs: Set(markedReady))
+        let cloudAfterUnknown = await FixtureCloudResolver.shared.calls
+        check(cloudAfterUnknown == cloudBeforeUnknown, "an unknown installation cannot use a cached TorBox NZB marker")
         let cloudBeforeMarkedFailure = await FixtureCloudResolver.shared.calls
         let markedFailure = await ownProviders.resolveExplicitUsenetPlayback(for: stream, episode: .init(season: 0, episode: 4),
                                                                              torBoxCachedUsenetURLs: Set(markedReady))

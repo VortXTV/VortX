@@ -5605,7 +5605,7 @@ private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) ->
         season: pick.season, episode: pick.episode, name: pick.name,
         poster: pick.poster, type: pick.type, qualityText: pick.qualityText,
         bingeGroup: pick.bingeGroup, torrent: pick.torrent, savedAt: pick.preparedAt,
-        headers: pick.headers, debridService: pick.debridService, infoHash: pick.infoHash,
+        headers: pick.headers, debridService: pick.debridService, debridOrigin: pick.debridOrigin, infoHash: pick.infoHash,
         debridFileId: pick.debridFileId, debridTorrentId: pick.debridTorrentId,
         fileIdx: pick.fileIdx, linkSavedAt: pick.debridService != nil ? pick.preparedAt : nil
     )
@@ -5724,6 +5724,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     guard stillCurrent(), (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession),
           ProfileStore.shared.activeID == pid,
           account.credentialBoundaryGeneration == accountBoundary else { return nil }
+    guard !resolvedURL.isFileURL else { return nil }
     let playURL = refreshed ? resolvedURL : url
     guard !playURL.isFileURL else { return nil }
     if hasEpisodicPhysicalIdentity, entry.torrent == true, entry.fileIdx == nil, !refreshed {
@@ -5739,7 +5740,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         // provenance so the play-record re-stores it and the NEXT resume can reresolve again.
         explicitDebridRef = DebridPlaybackRef(url: resolvedURL, service: service, infoHash: hash,
                                               torrentId: verifiedTorrentId, fileId: verifiedFileId,
-                                              fileIdx: entry.fileIdx)
+                                              fileIdx: entry.fileIdx, installedServiceID: entry.installedServiceID)
         wasExplicitPick = true
         NSLog("[cw-probe] ios directResume: svc=%@ hash=%@ fileIdx=%@ reresolve=FRESH path=exact-source", service.rawValue, hashShort, entry.fileIdx.map(String.init) ?? "-")
     } else {

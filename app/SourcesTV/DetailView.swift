@@ -5022,7 +5022,7 @@ struct CoreStreamList: View {
                 // provenance so the play-record re-stores it and the NEXT resume can reresolve again.
                 let ref = DebridPlaybackRef(url: url, service: service,
                                             infoHash: hash, torrentId: verifiedTorrentId,
-                                            fileId: verifiedFileId, fileIdx: entry.fileIdx)
+                                            fileId: verifiedFileId, fileIdx: entry.fileIdx, installedServiceID: entry.installedServiceID)
                 guard let resumeSource = exactResumeSource(entry: entry, url: url, in: groups) else {
                     return
                 }

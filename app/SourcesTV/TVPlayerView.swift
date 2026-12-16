@@ -2168,6 +2168,7 @@ struct TVPlayerView: View {
                 bingeGroup: curBinge,
                 torrent: curIsTorrent, savedAt: Date(), headers: curHeaders,
                 debridService: ref?.service.rawValue,
+                debridOrigin: InstalledDebridAccess.shared.playbackSlot(for: ref?.installedServiceID),
                 infoHash: curIsTorrent ? rawTorrent?.infoHash : ref?.infoHash,
                 debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
                 fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
@@ -9443,7 +9444,7 @@ struct TVPlayerView: View {
                     service: ref.service, infoHash: ref.infoHash,
                     torrentId: ref.torrentId, fileId: ref.fileId, fileIdx: ref.fileIdx,
                     episode: hint, requiresSemanticSelection: retryRequiresSemanticSelection,
-                    inheritedOwner: retryOwner, expectedRevision: retryRevision)
+                    inheritedOwner: retryOwner, expectedRevision: retryRevision, installedServiceID: ref.installedServiceID)
             }
             let ownerCurrent = await retryOwner.isCurrent()
             func abandonReplacement() {
@@ -13428,7 +13429,9 @@ struct TVPlayerView: View {
             headers: ready.stream.requestHeaders, torrent: rawTorrent,
             infoHash: rawTorrent ? ready.stream.infoHash : ref?.infoHash,
             fileIdx: rawTorrent ? ready.stream.fileIdx : ref?.fileIdx,
-            debridService: ref?.service.rawValue, debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
+            debridService: ref?.service.rawValue,
+            debridOrigin: InstalledDebridAccess.shared.playbackSlot(for: ref?.installedServiceID),
+            debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
             preparedAt: ready.preparedAt,
             stickyAddon: choice.addon, stickyBingeGroup: choice.bingeGroup,
             stickyAudioLanguage: choice.audioLanguage, stickyResolution: choice.resolution,

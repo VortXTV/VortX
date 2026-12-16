@@ -12,10 +12,14 @@ source_file=app/SourcesShared/DebridResolver.swift
   sed -n '/^    enum Failure: Error { case malformed, ambiguousCredentialCarrier/p; /^    private static func jsonUTF8View(/,/^    }/p; /^    private static func decodeJSON(/,/^    }/p; /^    static func requireUnambiguousJSON(/,/^    }/p; /^    private struct JSONMemberScanner {/,/^    }/p' app/SourcesShared/VortxNativeBootstrapArchive.swift
   printf '%s\n' '}'
   sed -n '/^actor DebridProviderTaskRegistry {/,/^}/p' app/SourcesShared/CredentialScope.swift
+  printf '%s\n' 'extension CoreBridge {'
+  sed -n '/^    @MainActor private func installedDebridGeneration(/,/^    }$/p; /^    @MainActor func restoredDebridID(/,/^    }$/p; /^    @MainActor .*func installedDebridChoice(/,/^    }$/p' app/SourcesShared/CoreBridge.swift
+  printf '%s\n' '}'
+  sed -n '/^extension LastStreamStore.Entry {/,/^}/p' app/SourcesShared/CoreModels.swift
   printf '%s\n' 'extension SourceListModel {'
   sed -n '/^    func libraryCheck(meta:/,/^    }/p' app/SourcesShared/SourceListModel.swift
   printf '%s\n' '}'
-  for type in 'struct DebridProviderEvidence' 'struct DebridProviderSnapshot' 'enum DebridQuery' 'struct DebridFile' 'struct DebridEpisode' 'enum DebridError' \
+  for type in 'enum DebridCacheCheckResult' 'struct DebridProviderEvidence' 'struct DebridProviderSnapshot' 'enum DebridQuery' 'struct DebridFile' 'struct DebridEpisode' 'enum DebridError' \
               'struct DebridLibraryItem' 'enum DebridDate' 'protocol DebridResolving' 'extension DebridResolving' \
               'enum DebridSubmissionReceipt' 'enum DebridResolve' 'actor TorBoxResolver' 'extension TorBoxResolver' \
               'actor RealDebridResolver' 'actor AllDebridResolver' 'actor PremiumizeResolver' 'enum DebridForm' 'enum DebridHTTP' 'private extension Array'; do
@@ -29,6 +33,8 @@ source_file=app/SourcesShared/DebridResolver.swift
     sed -n "/^    $member[ (:]/,/^    }/p" app/SourcesShared/CoreModels.swift
   done
   printf '%s\n' '}' 'extension DebridCoordinator {'
+  sed -n '/^    private func runProvider<Value: Sendable>(/,/^    }/p' "$source_file"
+  sed -n '/^    func cacheCheck(permissions:/,/^    }/p' "$source_file"
   sed -n '/^    private func pick(_ service:/,/^    }/p' "$source_file"
   sed -n '/^    enum WatchResolution:/,/^    }/p' "$source_file"
   printf '%s\n' '    @MainActor'
@@ -37,7 +43,11 @@ source_file=app/SourcesShared/DebridResolver.swift
   printf '%s\n' '}' '@MainActor'
   sed -n '/^enum CWResume {/,/^}/p' app/SourcesShared/CoreModels.swift
 } > "$dir/production.swift"
+# Exercise persisted provider choices without reading or changing the user's defaults.
+sed 's/static let shared = InstalledDebridAccess()/static let shared = InstalledDebridAccess(read: { FixtureSettings.slots[$0] }, write: { FixtureSettings.slots[$0] = $1 })/' \
+  app/SourcesShared/InstalledDebridAccess.swift > "$dir/access.swift"
+grep -q 'FixtureSettings.slots' "$dir/access.swift"
 xcrun swiftc -j 2 -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
-  "$dir/production.swift" app/SourcesShared/CloudSourceOrder.swift app/Tests/DebridPlayAuthorityTests.swift -o "$dir/check"
+  "$dir/production.swift" app/SourcesShared/CloudSourceOrder.swift "$dir/access.swift" app/Tests/DebridPlayAuthorityTests.swift -o "$dir/check"
 printf 'Receipts: %s\n' "$dir"
 "$dir/check" | tee "$dir/runtime.log"
