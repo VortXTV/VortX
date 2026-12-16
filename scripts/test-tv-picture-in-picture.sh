@@ -35,8 +35,12 @@ state = block(av, "enum AVPlayerPictureInPictureCommand:", "// MARK: - Stall tel
 inputs = block(av, "enum TVPictureInPictureInput {", "extension AVPictureInPictureController")
 mount = block(av, "    private var supportsTVPictureInPicture:", "\n    #endif")
 menu = block(tv, "    private struct PictureInPictureRequest:", "    private func playerSettingsRows()")
+classifier = block(tv, "    private func streamingServerTorrentHash(of", "\n    }") + "\n    }"
+admission = block(tv, "        let issuedToken = candidateToken == player.activeLoadToken", "\n        DiagnosticsLog")
 fixture = Path("app/Tests/TVPictureInPictureTests.swift").read_text()
 (out/"Replay.swift").write_text(state + inputs + fixture.replace("    // Direct controller methods", mount)
+                               .replace("    // Current streaming server classifier", classifier)
+                               .replace("        // Accepted load boundary", admission)
                                .replace("    // Player Settings methods", menu))
 PY
 flags=(-swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library)

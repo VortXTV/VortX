@@ -5272,12 +5272,20 @@ struct TVPlayerView: View {
         }
     }
 
+    private func allowsPictureInPictureInput(_ url: URL, hint: String?) -> Bool {
+        guard TVPictureInPictureInput.supports(url),
+              url.pathComponents.count < 3 || streamingServerTorrentHash(of: url) == nil else { return false }
+        // Direct native files may have no remux record. An explicit P7 hint
+        // can withhold entry but is never sufficient to enable it.
+        return hint?.range(of: #"(?:^|[^a-z0-9])(?:dv(?:he|h1|p)?|dovip?|dolby[ ._-]?vision|profile|p)[ ._-]?0?7(?:[ ._-]?(?:fel|mel))?(?:[^a-z0-9]|$)"#,
+                           options: [.regularExpression, .caseInsensitive]) == nil
+    }
+
     /// Options are snapshots. Revalidate the physical item and AVKit attachment
     /// at each remote press, including retries that retain the logical load.
     private func pictureInPictureRequest(for player: any PlayerEngine) -> PictureInPictureRequest? {
         guard coordinator.player === player, let load = player.activeLoadToken,
               !leftPlayback, !loadFailed, hasStartedPlaying, !switchingEpisode,
-              !isTorrentPlayback, activeNativeLease == nil, TVPictureInPictureInput.supports(curURL ?? url),
               pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
               avToMPVHandoff == nil, !avToMPVHandoffBlocked,
               pictureInPictureViewerUnlocked, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
@@ -5296,11 +5304,9 @@ struct TVPlayerView: View {
             return nil
             #endif
         }
-        // Direct native files may have no remux record. An explicit P7 hint
-        // can withhold entry but is never sufficient to enable it.
-        if !state.isActive, let text = curHint ?? sourceHint,
-           text.range(of: #"(?:^|[^a-z0-9])(?:dv(?:he|h1|p)?|dovip?|dolby[ ._-]?vision|profile|p)[ ._-]?0?7(?:[ ._-]?(?:fel|mel))?(?:[^a-z0-9]|$)"#,
-                      options: [.regularExpression, .caseInsensitive]) != nil { return nil }
+        if !state.isActive, activeNativeLease != nil || !allowsPictureInPictureInput(curURL ?? url, hint: curHint ?? sourceHint) {
+            return nil
+        }
         guard let command = state.isActive ? state.requestStop() : state.requestStart() else { return nil }
         return .init(load: load, item: item, command: command)
     }
@@ -5753,6 +5759,12 @@ struct TVPlayerView: View {
         }
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
         if issuedToken != nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
+        // A source can be accepted before curURL is published. Keep PiP on
+        // a refused switch, and detach it immediately on an ineligible load.
+        if issuedToken != nil, let direct = player as? AVPlayerEngineController,
+           !allowsPictureInPictureInput(url, hint: contentHint ?? curHint ?? sourceHint) {
+            direct.retireTVPictureInPicture()
+        }
         DiagnosticsLog.log(
             "playback",
             "source attempt route=\(route) headers=\(safeHeaderReceipt(headers)) issued=\(issuedToken != nil) hop=\(sourceHops)"

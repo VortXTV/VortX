@@ -100,7 +100,6 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
     var sourceHint: String?, curHint: String?
     let url = URL(string: "https://example.invalid/play.m3u8")!
     var curURL: URL?
-    var isTorrentPlayback = false
     var activeNativeLease: Int?
     var closes = 0
     func closePanel() { closes += 1 }
@@ -108,6 +107,15 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
     // Player Settings methods
     var row: OptionRow? { pictureInPictureRow() }
     func notifyContext() { reconcilePictureInPictureViewer() }
+    enum StremioServer { static let base = "https://streamer.example.invalid:1234" }
+    func isLoopback(_ url: URL) -> Bool { url.host == "127.0.0.1" }
+    // Current streaming server classifier
+    func issue(_ url: URL, accepted: Bool, contentHint: String? = nil) {
+        guard let player, let owner = player.activeLoadToken else { return }
+        let candidateToken = accepted ? owner : PlayerLoadToken()
+        // Accepted load boundary
+        _ = issuedToken
+    }
 }
 
 #if !os(tvOS)
@@ -136,9 +144,11 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
         player.nativeMediaAdmission = { false }
         check("a revoked source never has a start action", menu.row == nil)
         player.nativeMediaAdmission = nil
-        menu.isTorrentPlayback = true
+        let route = String(repeating: "1", count: 40) + "/2"
+        let torrent = URL(string: Panel.StremioServer.base + "/" + route)!
+        menu.curURL = torrent
         check("a server torrent is not background playback", menu.row == nil)
-        menu.isTorrentPlayback = false
+        menu.curURL = menu.url
         menu.activeNativeLease = 1
         check("a protected server lease cannot cross background suspension", menu.row == nil)
         menu.activeNativeLease = nil
@@ -201,6 +211,22 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
         layer.isReadyForDisplay = true
         stop.action()
         check("a stale stop can never become a start", player.control.starts == 1)
+        player.control.state.didStart(possible: false, active: true, generation: generation)
+        menu.issue(torrent, accepted: false)
+        check("a refused switch preserves PiP on the outgoing item", player.control.state.isActive)
+        menu.issue(URL(string: "https://other.example.invalid:1234/" + route)!, accepted: true)
+        check("a similar path away from the streaming server remains native", player.control.state.isActive)
+        menu.issue(torrent, accepted: true)
+        check("an accepted remote torrent retires PiP before the title is published",
+              menu.curURL == menu.url && player.pipController == nil)
+        player.reconcileTVPictureInPicture()
+        menu.issue(menu.url, accepted: true, contentHint: "DoVi Profile 7")
+        check("an incoming P7 hint immediately retires the old layer", player.pipController == nil)
+        player.reconcileTVPictureInPicture()
+        player.control.state.didStart(possible: false, active: true, generation: player.control.state.generation)
+        menu.activeNativeLease = 1
+        check("a late producer change cannot hide the exit command", menu.row?.label == stop.label)
+        menu.activeNativeLease = nil
         player.isRemuxMounted = true
         player.reconcileTVPictureInPicture()
         check("a reused AVPlayer layer detaches its prior controller on remux", player.pipController == nil)
