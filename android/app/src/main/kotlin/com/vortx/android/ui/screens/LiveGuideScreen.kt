@@ -165,7 +165,7 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
                 Box {
                     LazyColumn(contentPadding = PaddingValues(bottom = VortXTheme.spacing.xl), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         items(shown, key = { it.key }) { channel ->
-                            LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel) }
+                            LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel, stillListed = current) }
                             GuideRow(channel, numbers[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
                                 now, timeFormat) { onOpen(channel) }
                         }

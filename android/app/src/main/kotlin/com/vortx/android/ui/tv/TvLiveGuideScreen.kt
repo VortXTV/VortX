@@ -181,7 +181,7 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                     ) {
                         items(shown, key = { it.key }) { channel ->
-                            LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel) }
+                            LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel, stillListed = current) }
                             TvGuideRow(channel, numbers[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
                                 now, timeFormat) { onOpen(channel) }
                         }

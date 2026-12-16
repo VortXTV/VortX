@@ -334,6 +334,35 @@ class LiveGuideTest {
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `a replaced board cannot reconcile removed stations or start a queued read before recomposition`() = runTest {
+        var board = 1
+        val issued = board
+        var reads = 0
+        val held = CompletableDeferred<Unit>()
+        val observed = mutableListOf<String>()
+        val loader = LiveGuideLoader(this, onLoaded = { _, rows -> observed += rows.last().title }, clock = { base }) {
+            reads++
+            held.await()
+            response(if (reads <= 4) "Old" else "New")
+        }
+        val rows = (0..4).map { firstProvider.copy(addonBase = "https://host$it.example/manifest.json") }
+        rows.forEach { loader.request(it, stillListed = { board == issued }) }
+        runCurrent()
+        assertEquals(4, reads)
+        board++
+        held.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(4, reads)
+        assertEquals(emptyList<String>(), observed)
+        assertTrue(loader.schedules.value.isEmpty())
+        val replaced = board
+        loader.request(rows.first(), stillListed = { board == replaced })
+        advanceUntilIdle()
+        assertEquals(listOf("New"), observed)
+        assertEquals(5, reads)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun `schedule identity requires the exact station and a unique real provider event`() = runTest {
         val first = LiveGuideChannel("same", "tv", "One", null, "https://a.example/private/manifest.json")
         val other = first.copy(addonBase = "https://b.example/manifest.json")

@@ -448,6 +448,7 @@ class LiveTVPreferencesTest {
             val screen = read("src/main/kotlin/com/vortx/android/ui/$name.kt")
             assertTrue("rememberLiveGuideLoader(" in screen && "schedules[channel.stationKey]" in screen)
             assertTrue("LaunchedEffect(loader, channel.stationKey, now)" in screen)
+            assertTrue("loader.request(channel, stillListed = current)" in screen)
             assertTrue("state.reminded(state.reminderKey(channel, programme), programme)" in screen && "reminder.matches(" in screen)
             assertTrue("items(shown, key = { it.key })" in screen && "state.favouriteKey(it)" in screen)
         }

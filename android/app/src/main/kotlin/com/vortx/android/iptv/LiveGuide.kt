@@ -276,8 +276,8 @@ class LiveGuideLoader(
     private var retired = false
 
     @Synchronized
-    fun request(channel: LiveGuideChannel, nowMs: Long = clock()) {
-        if (!admitted()) return
+    fun request(channel: LiveGuideChannel, nowMs: Long = clock(), stillListed: () -> Boolean = { true }) {
+        if (!admitted() || !stillListed()) return
         val key = channel.stationKey
         val previous = attempts[key]
         if (previous != null) {
@@ -289,11 +289,11 @@ class LiveGuideLoader(
         _schedules.update { it + (key to (retained ?: Schedule.Loading)) }
         scope.launch {
             val schedule = permits.withPermit {
-                if (!admitted()) return@launch
+                if (!admitted(key, stillListed)) return@launch
                 load(channel)
             }
             currentCoroutineContext().ensureActive()
-            publish(channel, schedule)
+            publish(channel, schedule, stillListed)
         }.invokeOnCompletion {
             synchronized(this@LiveGuideLoader) { pending.remove(key) }
         }
@@ -308,19 +308,30 @@ class LiveGuideLoader(
         return false
     }
 
+    // Each request captures its originating board. A replacement with equal channel
+    // values can continue using the loader, but cannot adopt the previous response.
+    @Synchronized
+    private fun admitted(key: String, stillListed: () -> Boolean): Boolean {
+        if (!admitted()) return false
+        if (stillListed()) return true
+        attempts.remove(key)
+        _schedules.update { it - key }
+        return false
+    }
+
     private fun unexpired(key: String, now: Long) =
         (_schedules.value[key] as? Schedule.Loaded)?.programmes?.filter { it.endMs > now }
             ?.takeIf { it.isNotEmpty() }?.let { Schedule.Loaded(it) }
 
     @Synchronized
-    private fun publish(channel: LiveGuideChannel, schedule: Schedule) {
-        if (!admitted()) return
+    private fun publish(channel: LiveGuideChannel, schedule: Schedule, stillListed: () -> Boolean) {
         val key = channel.stationKey
+        if (!admitted(key, stillListed)) return
         val finished = clock()
         val fresh = (schedule as? Schedule.Loaded)?.takeIf { it.programmes.any { row -> row.endMs > finished } }
         // Only a fresh schedule can move a reminder. Retained rows are for display.
         if (fresh != null) onLoaded(channel, fresh.programmes)
-        if (!admitted()) return
+        if (!admitted(key, stillListed)) return
         attempts[key] = Attempt(finished, failed = fresh == null)
         val visible = fresh ?: unexpired(key, finished) ?: Schedule.Unavailable
         _schedules.update { it + (key to visible) }
