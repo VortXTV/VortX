@@ -6,6 +6,7 @@ import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.math.pow
 
@@ -97,6 +98,9 @@ internal fun limitedPcmChannels(encoding: Int, mask: Int, tunnel: Boolean, offlo
 internal class LimitedPcm16(private val channels: Int, private val sampleRate: Int = 48000) {
     private var scratch = ByteBuffer.allocateDirect(0)
     private var speech: SpeechBand? = null
+    private var nightScope: Any? = null
+    private var nightPeak = 0.0
+    private val nightRelease = if (sampleRate in 8000..192000) exp(-1.0 / (0.250 * sampleRate)) else 0.0
     init { require(channels in 1..2) }
 
     fun write(
@@ -111,6 +115,9 @@ internal class LimitedPcm16(private val channels: Int, private val sampleRate: I
         val filter = if (preset == SessionAudioPreset.DIALOGUE && sampleRate in 8000..192000) {
             (speech ?: SpeechBand(sampleRate).also { speech = it }).also { it.begin(scope) }
         } else null
+        val night = preset == SessionAudioPreset.NIGHT && nightRelease > 0.0
+        val initialPeak = if (night && nightScope === scope) nightPeak else 0.0
+        var envelope = initialPeak
         var offset = input.position()
         while (offset < input.limit()) {
             var left = input.getShort(offset).toDouble()
@@ -120,9 +127,11 @@ internal class LimitedPcm16(private val channels: Int, private val sampleRate: I
                 if (channels == 2) right = filter.sample(1, right)
             }
             val peak = maxOf(abs(left), abs(right)) / 32768.0
-            // Link the channels. Night leaves quiet frames alone and compresses excess peaks 4:1.
+            // Follow the louder channel with immediate attack and 250 ms release. Applying 4:1
+            // in dB to the envelope avoids flattening each cycle of a sustained sound.
+            if (night) envelope = maxOf(peak, envelope * nightRelease)
             var factor = when {
-                preset == SessionAudioPreset.NIGHT && peak > 0.125 -> (0.125 + (peak - 0.125) * 0.25) / peak
+                night && envelope > 0.125 -> (0.125 / envelope).pow(0.75)
                 filter != null && peak > 0.95 -> 0.95 / peak
                 else -> 1.0
             }
@@ -141,8 +150,25 @@ internal class LimitedPcm16(private val channels: Int, private val sampleRate: I
             // A failed write can be retried on this same output. Commit only bytes actually consumed.
             val consumed = scratch.position()
             if (filter != null && consumed != size) filter.keepPrefix(input, channels, consumed)
+            if (night) {
+                nightScope = scope
+                nightPeak = if (consumed == size) envelope else acceptedPeak(input, consumed, initialPeak)
+            }
             input.position(input.position() + consumed)
         }
+    }
+
+    private fun acceptedPeak(input: ByteBuffer, bytes: Int, initial: Double): Double {
+        var level = initial
+        var offset = input.position()
+        val end = offset + bytes
+        while (offset + 2 * channels <= end) {
+            val left = abs(input.getShort(offset).toInt())
+            val right = if (channels == 2) abs(input.getShort(offset + 2).toInt()) else 0
+            level = maxOf(maxOf(left, right) / 32768.0, level * nightRelease)
+            offset += 2 * channels
+        }
+        return level
     }
 }
 

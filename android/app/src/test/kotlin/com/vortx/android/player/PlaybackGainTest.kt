@@ -6,10 +6,99 @@ import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.PI
 import kotlin.math.sin
+import kotlin.math.sqrt
 import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackGainTest {
+    @Test fun nightCompressesTheLevelOfASustainedToneWithoutFlatteningItsWaveform() {
+        val rate = 48000
+        val frames = rate / 2
+        val original = buffer(frames)
+        for (frame in 0 until frames) {
+            original.putShort((16384 * sin(2 * PI * 100 * frame / rate)).toInt().toShort())
+        }
+        original.flip()
+        LimitedPcm16(1, rate).write(original, SessionAudioPreset.NIGHT, boost = false) { data ->
+            // The 4:1 curve maps 12 dB above threshold to 3 dB above it. Reference the
+            // fundamental after settling, with a small allowance for release between peaks.
+            var residual = 0.0
+            var reference = 0.0
+            var peak = 0
+            for (frame in 0 until frames) {
+                val actual = data.short.toInt()
+                if (frame < rate / 10) continue
+                val tone = original.getShort(2 * frame) / sqrt(8.0)
+                residual += (actual - tone) * (actual - tone)
+                reference += tone * tone
+                peak = maxOf(peak, abs(actual))
+            }
+            val error = sqrt(residual / reference)
+            assertTrue("relative error for a steady 100 Hz tone = $error", error < 0.012)
+            assertTrue(peak in 5700..5900)
+            true
+        }
+    }
+
+    @Test fun nightReleasesSmoothlyAndTheNextSelectionStartsWithoutTheOldPeak() {
+        val output = LimitedPcm16(1, 48000)
+        fun sample(value: Int, scope: Any): Int {
+            val original = buffer(1).putShort(value.toShort()).apply { flip() }
+            var result = 0
+            output.write(original, SessionAudioPreset.NIGHT, boost = false, scope = scope) {
+                result = it.short.toInt()
+                true
+            }
+            return result
+        }
+        val first = Any()
+        assertEquals(1000, sample(1000, first))
+        sample(30000, first)
+        assertTrue(sample(1000, first) in 200..300)
+        val quiet = buffer(48000).apply { repeat(48000) { putShort(1000) }; flip() }
+        output.write(quiet, SessionAudioPreset.NIGHT, boost = false, scope = first) { data ->
+            var previous = 0
+            while (data.hasRemaining()) {
+                val next = data.short.toInt()
+                assertTrue(next in previous..1000)
+                previous = next
+            }
+            assertEquals(1000, previous)
+            true
+        }
+        sample(30000, first)
+        assertEquals(1000, sample(1000, Any()))
+    }
+
+    @Test fun nightKeepsOnlyAcceptedStereoFramesWhenTheSinkPausesOrThrows() {
+        fun play(accepted: Int?, fail: Boolean): List<Int> {
+            val input = buffer(10).apply {
+                for (value in listOf(200, 9000, 1000, 30000, 750)) putShort(value.toShort()).putShort((-value / 2).toShort())
+                flip()
+            }
+            val output = LimitedPcm16(2)
+            val result = mutableListOf<Int>()
+            fun copy(source: ByteBuffer, count: Int) = repeat(count) { result.add(source.short.toInt()) }
+            if (accepted != null) {
+                val failure = java.io.IOException()
+                val error = runCatching {
+                    output.write(input, SessionAudioPreset.NIGHT, boost = false) {
+                        copy(it, 2 * accepted)
+                        if (fail) throw failure
+                        false
+                    }
+                }.exceptionOrNull()
+                assertSame(if (fail) failure else null, error)
+                assertEquals(accepted * 4, input.position())
+            }
+            output.write(input, SessionAudioPreset.NIGHT, boost = false) { copy(it, it.remaining() / 2); true }
+            return result
+        }
+        val single = play(null, false)
+        assertTrue(single[4] < 1000)
+        for (accepted in 0..4) for (fail in listOf(false, true)) assertEquals(single, play(accepted, fail))
+    }
+
     @Test fun aThrowingOutputCommitsOnlyTheSpeechFramesItConsumed() {
         fun play(accepted: Int?): List<Int> {
             val original = buffer(4).putShort(25000).putShort(-4500).putShort(9000).putShort(0).apply { flip() }
