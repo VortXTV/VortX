@@ -59,6 +59,7 @@ import com.vortx.android.integrations.buildMediaRef
 import com.vortx.android.skip.skipIdentity
 import com.vortx.android.library.WatchlistStore
 import com.vortx.android.mediaserver.MediaServerRepository
+import com.vortx.android.mediaserver.MediaServerLookup
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
@@ -762,6 +763,65 @@ class DetailViewModel(
     }
 
     private val sourcePublicationBridge = SourceIndexPublicationBridge(repo::isSourcePoolPublicationCurrent)
+    private val _serverProgress = MutableStateFlow<NativeCatalogRepository.ServerProgress?>(null)
+    internal val serverProgress = _serverProgress.asStateFlow()
+    private var serverRetry: Job? = null
+    private var waitingForServerRank: NativeCatalogRepository.ServerProgress? = null
+
+    private fun clearServerRequest() {
+        serverRetry?.cancel()
+        serverRetry = null
+        waitingForServerRank = null
+        _serverProgress.value = null
+    }
+
+    private fun showServerProgress(progress: NativeCatalogRepository.ServerProgress?) {
+        val state = sourceModel.state.value
+        val request = sourceRequestFence.currentToken()
+        val waiting = progress != null && !progress.pending && progress.groups.isNotEmpty() &&
+            (state.requestGeneration != request?.generation || !sourceModel.matchesSourceInputs(state))
+        waitingForServerRank = progress?.takeIf { waiting }
+        _serverProgress.value = if (waiting) progress?.copy(pending = true, canRetry = false) else progress
+    }
+
+    internal fun retryServer(notice: MediaServerLookup.Notice) {
+        val native = repo as? NativeCatalogRepository ?: return
+        val request = sourceRequestFence.currentToken() ?: return
+        val publication = sourcePublicationBridge.publicationId(request) ?: return
+        val before = _serverProgress.value ?: return
+        val viewer = PlaybackOwnerEpoch.capture() ?: return
+        fun current() = request.targetId == _selectedEpisodeId.value && isRouteAdmissionCurrent() &&
+            sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+            sourcePublicationBridge.publicationId(request) == publication && PlaybackOwnerEpoch.isCurrent(viewer)
+        if (!current() || !before.canRetry || !notice.canRetry || notice !in before.notices ||
+            serverRetry?.isActive == true || _playback.value is Playback.Resolving) return
+        retireAutomaticSourcePick()
+        _serverProgress.value = before.copy(pending = true, canRetry = false,
+            notices = before.notices.map { if (it === notice) MediaServerLookup.Notice(it.name, MediaServerLookup.Stage.WAITING) else it })
+        serverRetry = viewModelScope.launch {
+            val accepted = try {
+                native.retryServer(publication, notice) {
+                    sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+                        request.targetId == _selectedEpisodeId.value && PlaybackOwnerEpoch.isCurrent(viewer) &&
+                        isRouteAdmissionCurrent()
+                }
+            }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { null }
+            if (!current()) return@launch
+            val result = accepted ?: native.serverProgress(publication)
+            if (result != null) {
+                sourceModel.setMediaServerGroups(result.groups)
+                if (!sourcesReady && result.groups.isNotEmpty()) {
+                    val ctx = lastCtx ?: return@launch
+                    val providers = sourcePublicationBridge.currentGroups(request) ?: return@launch
+                    sourcesReady = true
+                    _streams.value = UiState.Success(SourceListModel.displayGroups(providers + result.groups, ctx))
+                }
+            } else sourceModel.setMediaServerGroups(emptyList())
+            showServerProgress(result)
+        }
+    }
     private val sourceSwitchCommitGate = PlayerSourceSwitchCommitGate()
     private var sourceLoadJob: Job? = null
     private var automaticEpisodeBudget: Pair<SourceRequestFence.Token, EpisodeResolutionBudget>? = null
@@ -1461,6 +1521,18 @@ class DetailViewModel(
         // load resets rawGroups to empty) never overwrites the Loading shimmer or a load Error.
         sourceModel.bind(torbox, singularity, communityJs)
         // This lifetime observer remains active after the target's finite streamUpdates flow terminates.
+        viewModelScope.launch {
+            MediaServerRepository.configurationBoundary.collect {
+                val before = waitingForServerRank ?: _serverProgress.value ?: return@collect
+                val request = sourceRequestFence.currentToken() ?: return@collect
+                if (request.targetId != _selectedEpisodeId.value ||
+                    !sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return@collect
+                val result = (repo as? NativeCatalogRepository)?.serverProgress(sourcePublicationBridge.publicationId(request))
+                sourceModel.setMediaServerGroups(result?.groups.orEmpty())
+                showServerProgress(result?.copy(pending = before.pending || result.pending,
+                    canRetry = before.canRetry && result.canRetry))
+            }
+        }
         // Replayed ids are recorded even before this screen has accepted that context's first snapshot.
         viewModelScope.launch {
             repo.sourceInvalidations().collect { sourcePublicationId ->
@@ -1496,6 +1568,7 @@ class DetailViewModel(
                     token != null &&
                     st.requestGeneration == token.generation &&
                     st.streamId == token.targetId &&
+                    (_serverProgress.value == null || sourceModel.matchesSourceInputs(st)) &&
                     acceptsDetailSourceSelection(
                         DetailSourceSelectionRevision(st.requestGeneration, _sourceAudioLanguageHint.value),
                         sourceSelectionRevision,
@@ -1504,6 +1577,7 @@ class DetailViewModel(
                 ) {
                     val visible = sourcePublicationBridge.visibleGroups(token, st.groups)
                     _streams.value = UiState.Success(visible)
+                    waitingForServerRank?.let { showServerProgress(it) }
                     val access = comparisonAccess
                     if (visible === st.groups && access != null && access.first == token.generation) {
                         // StateFlow keeps its existing instance when the immediate paint was already equal.
@@ -1744,6 +1818,7 @@ class DetailViewModel(
         if (shown?.hasEpisodeChoices == true && (episodeId == null || episodeId != _selectedEpisodeId.value ||
                 shown.supplementalEpisodes.none { it.id == episodeId } || !isRouteAdmissionCurrent())) {
             // Keep the primary trailer's owner fence alive without requesting title streams.
+            clearServerRequest()
             sourceLoadJob?.cancel()
             sourcesReady = false
             sourceRequestFence.begin(profileId, null)
@@ -1758,6 +1833,7 @@ class DetailViewModel(
             sourceRequestFence.begin(profileId, episodeId)
         }
         // Bind only a fresh load. A re-rank, restored context or prepared handoff cannot re-authorize old rows.
+        clearServerRequest()
         comparisonAccess = currentComparisonAccess(token)?.let { access ->
             VortxRankingShadow.shared.mode()?.let { mode -> Triple(token.generation, access, mode) }
         }
@@ -1953,6 +2029,7 @@ class DetailViewModel(
         sourceSticky.onProfileChanged()
         torbox.reset(invalidGeneration, clearCache = true)
         singularity.reset(invalidGeneration)
+        clearServerRequest()
         sourceModel.setRawGroups(emptyList())
         sourceModel.setMediaServerGroups(emptyList())
         sourceModel.setContext(SourceListModel.Context(requestGeneration = invalidGeneration))
@@ -2096,6 +2173,7 @@ class DetailViewModel(
                 wantedAddon = wantedAddon,
                 forceRefresh = forceRefresh,
             )
+            var previousProviders: List<StreamGroup>? = null
             updates.collect { update ->
                 check(currentSelection()) { "Episode selection expired" }
                 // Immediate paint of the ranked add-on groups (already ranked by the engine repo), then feed
@@ -2104,6 +2182,9 @@ class DetailViewModel(
                     episodeId == _selectedEpisodeId.value &&
                     sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
                 ) {
+                    val progress = (repo as? NativeCatalogRepository)?.serverProgress(update.sourcePublicationId)
+                    val (servers, providers) = update.groups.partition { group -> group.streams.any { it.isMediaServer } }
+                    val providersChanged = progress == null || providers != previousProviders
                     val raw = if (update.selectionOnly) {
                         // A deadline releases the current choice. Keep the latest cache decorations
                         // and never reintroduce revoked rows or run a second cache probe.
@@ -2112,25 +2193,43 @@ class DetailViewModel(
                         sourcePublicationBridge.currentGroups(request) ?: return@collect
                     } else {
                         // Keep locally bound server rows out of add-on contribution, pooling and cache probes.
-                        val (servers, providers) = update.groups.partition { group -> group.streams.any { it.isMediaServer } }
                         sourceModel.setMediaServerGroups(servers)
-                        sourcePublicationBridge.accept(request, update.sourcePublicationId, providers)
+                        previousProviders = providers
+                        // A server-only update preserves existing cache badges and the latest pool revocation.
+                        if (!providersChanged) sourcePublicationBridge.currentGroups(request) ?: return@collect
+                        else sourcePublicationBridge.accept(request, update.sourcePublicationId, providers)
                     }
                     // Immediate paint and the once-latched Smart Source pick share the same captured
                     // admission/title-match policy as the coalescer. Keep [raw] for model/capture/cache:
                     // contribution capture intentionally precedes viewer-only display filtering.
                     val displayRaw = SourceListModel.displayGroups(raw, ctx)
                     if (!update.selectionOnly) {
-                        if (displayRaw.isNotEmpty() || update.terminal) {
+                        if (progress?.addonsUnavailable == true && raw.isEmpty() && servers.isEmpty()) {
+                            // Retain the ordinary add-on error alongside any recoverable server.
+                            sourcesReady = false
+                            _streams.value = UiState.Error("Couldn’t load your add-on sources.")
+                        } else if (progress != null) {
+                            // Paint the first admitted rows. Later contributions go through the coalescer
+                            // so a server answer never replaces an already-ranked list with bare add-ons.
+                            if (!sourcesReady) {
+                                val visible = SourceListModel.displayGroups(raw + servers, ctx)
+                                if (visible.isNotEmpty() || update.terminal) {
+                                    sourcesReady = true
+                                    _streams.value = UiState.Success(visible)
+                                }
+                            }
+                        } else if (displayRaw.isNotEmpty() || update.terminal) {
                             sourcesReady = true
                             _streams.value = UiState.Success(displayRaw)
                         }
-                        sourceModel.setRawGroups(raw)
+                        if (providersChanged) sourceModel.setRawGroups(raw)
                         partySettlement.value = request.takeIf { update.terminal && !update.timedOut && update.loaded == update.total }
-                        if (raw.isNotEmpty()) {
+                        if (providersChanged && raw.isNotEmpty()) {
                             runCacheCheck(raw, episodeId, season, episodeNum, request, ctx.contentId)
                         }
                     }
+                    showServerProgress(progress?.copy(pending = progress.pending || !update.selectionReady,
+                        canRetry = progress.canRetry && update.terminal))
                     if (update.selectionReady) sourceSettlement.value = EpisodeSourceSettlement(request, settled = true)
                     // Smart Source Selection auto-pick (viewer opt-in, once per episode tap): play the
                     // best-ranked source of the FRESH raw groups straight away. Ranked directly (not via
@@ -2216,6 +2315,7 @@ class DetailViewModel(
                     }
                     pendingAutoPick = false
                     pendingAdvanceHint = null
+                    clearServerRequest()
                     if (detail?.hasEpisodeChoices == true) sourcesReady = false
                     _streams.value = UiState.Error(if (error is CancellationException) "Episode selection expired"
                         else error.message ?: "Something went wrong loading your add-ons.")
@@ -2546,6 +2646,16 @@ class DetailViewModel(
         // repaint the list after the viewer has selected a new one.  Keep the current groups visible while
         // the coalesced SourceListModel rebuilds against the new context.
         val previousRequest = sourceRequestFence.currentToken()
+        if (_serverProgress.value?.pending == true && previousRequest != null &&
+            sourceRequestFence.accepts(previousRequest, sourceSticky.currentProfileId()) && lastCtx != null) {
+            // This changes ranking only. Keep the exact pending file request and never refetch it.
+            retireAutomaticSourcePick()
+            _sourceAudioLanguageHint.value = normalized
+            sourceSelectionRevision = DetailSourceSelectionRevision(previousRequest.generation, normalized)
+            lastCtx = lastCtx?.copy(prefs = playbackSourcePreferences())
+            lastCtx?.let(sourceModel::setContext)
+            return
+        }
         val token = sourceRequestFence.begin(sourceSticky.currentProfileId(), _selectedEpisodeId.value)
         sourcePublicationBridge.transferRankingRequest(previousRequest, token)
         sourceLoadJob?.cancel()
@@ -3186,6 +3296,7 @@ class DetailViewModel(
         lastCtx = ctx
         // The handoff calls this only after the exact preparation's adopt() succeeded. Its immutable
         // repository context id is accepted before any rows, so an earlier opt-out replay also filters adoption.
+        clearServerRequest()
         val visible = sourcePublicationBridge.accept(request, sourcePublicationId, groups)
         sourceModel.setContext(ctx)
         sourceModel.setMediaServerGroups(emptyList())
@@ -3757,6 +3868,7 @@ class DetailViewModel(
     /// published groups directly before the first assembly lands. Null when no sources resolved yet. Drives
     /// the hero Watch button's enabled state.
     fun bestSource(): StreamSource? {
+        if (_serverProgress.value?.pending == true) return null
         if ((_meta.value as? UiState.Success)?.data?.hasEpisodeChoices == true) return null
         val request = sourceRequestFence.currentToken()
         val groups = sourcePublicationBridge.visibleGroups(request, (_streams.value as? UiState.Success)?.data.orEmpty())

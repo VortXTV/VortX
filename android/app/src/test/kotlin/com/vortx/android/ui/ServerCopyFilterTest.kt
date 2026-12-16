@@ -100,6 +100,9 @@ class ServerCopyFilterTest {
             assertTrue(detail.contains("rememberSourcePicker(viewModel,"))
             assertTrue(detail.contains("selectedEpisodeId, streamsState)"))
             assertTrue(detail.contains("viewModel.play(source)"))
+            assertTrue("Retry must remain a foreground-only source action", detail.contains("ServerLookupNotices("))
+            assertTrue("Quick Watch rechecks a completed server lookup even if the rows do not change",
+                detail.contains("resolving, serverProgress?.pending)"))
         }
         assertTrue(phone.contains("state = pickerState"))
         assertTrue(tv.contains("streamsState = pickerState"))
@@ -123,6 +126,14 @@ class ServerCopyFilterTest {
         assertTrue(helper.contains("viewModel.currentServerCopies(target, candidates)"))
         assertTrue(helper.contains("if (access.isCurrent()) value = rows"))
         assertTrue(helper.contains("if (access?.isCurrent() == true) allowed else emptySet()"))
+        assertFalse("A later sibling must not clear the current copy during validation",
+            helper.contains("key(viewModel, detail, target, candidates, access, lifecycle)"))
+        assertTrue(helper.contains("snapshotFlow { latestCandidates }"))
+        val vm = read("viewmodel/DetailViewModel")
+        assertTrue(vm.contains("if (_serverProgress.value?.pending == true) return null"))
+        assertTrue(vm.contains("sourceModel.setMediaServerGroups(result.groups)"))
+        assertTrue(vm.contains("if (!providersChanged) sourcePublicationBridge.currentGroups(request)"))
+        assertTrue(vm.contains("SourceListModel.displayGroups(raw + servers, ctx)"))
         for (sideEffect in listOf(".resolve(", ".play(", ".selections(", ".refreshSources(", ".serverOriginal(")) {
             assertFalse(helper.contains(sideEffect))
         }

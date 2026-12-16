@@ -85,6 +85,7 @@ import com.vortx.android.ui.components.TraktRatingAction
 import com.vortx.android.ui.components.rememberTorrentLabels
 import com.vortx.android.ui.components.rememberPlayedTracks
 import com.vortx.android.ui.components.rememberSourcePicker
+import com.vortx.android.ui.components.ServerLookupNotices
 import com.vortx.android.ui.components.rememberTitleLanguageChips
 import com.vortx.android.ui.components.TorBoxWaitAnnouncer
 import com.vortx.android.ui.components.rememberTorBoxWaitRows
@@ -284,7 +285,8 @@ fun TvDetailScreen(
 
     // Consume before dispatch; the immutable request admission also stays attached to the resolver.
     val resolving = playback is Playback.Resolving
-    LaunchedEffect(autoWatch, metaState, streamsState, resolving) {
+    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
+    LaunchedEffect(autoWatch, metaState, streamsState, resolving, serverProgress?.pending) {
         if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
         if (!onAutoWatchConsumed()) return@LaunchedEffect
         beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
@@ -389,7 +391,8 @@ private fun TvDetailContent(
     } else null
     val initialFocus = remember(detail.id) { TvDetailInitialFocus(preferWatch = focusWatchWhenReady) }
     val hasSources = !detail.hasEpisodeChoices && (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
-    val watchEnabled = hasSources && playback !is Playback.Resolving
+    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
+    val watchEnabled = hasSources && playback !is Playback.Resolving && serverProgress?.pending != true
     val hasTrailer = detail.trailerYouTubeId != null
     val trailerModifier = if (hasTrailer) Modifier.focusRequester(secondaryFocus) else Modifier
     val saveModifier = if (hasTrailer) Modifier else Modifier.focusRequester(secondaryFocus)
@@ -793,6 +796,7 @@ private fun TvDetailContent(
                         modifier = Modifier.focusRequester(sourcesFocus),
                     )
                 }
+                ServerLookupNotices(viewModel, tv = true, onManualAction = onManualAction)
                 TvSourceList(
                     streamsState = pickerState,
                     onFilterServerCopies = onManualAction,

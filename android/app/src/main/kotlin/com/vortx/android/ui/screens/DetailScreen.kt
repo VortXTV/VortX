@@ -115,6 +115,7 @@ import com.vortx.android.ui.components.SourceQuickFilterControls
 import com.vortx.android.ui.components.rememberSourceFilterSession
 import com.vortx.android.ui.components.rememberSourcePicker
 import com.vortx.android.ui.components.serverCopyGroups
+import com.vortx.android.ui.components.ServerLookupNotices
 import com.vortx.android.ui.components.SourceMenuTarget
 import com.vortx.android.ui.components.rememberLibrarySourceFilter
 import com.vortx.android.ui.components.SourceSearchField
@@ -695,7 +696,8 @@ fun DetailScreen(
 
     // Quick View deliberately delegates to the ordinary ranked source path. The request is consumed before
     // dispatch so recomposition, an arriving source group, or returning from the player cannot launch twice.
-    LaunchedEffect(autoWatch, metaState, streamsState, resolving) {
+    val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
+    LaunchedEffect(autoWatch, metaState, streamsState, resolving, serverProgress?.pending) {
         if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
         if (!onAutoWatchConsumed()) return@LaunchedEffect
         beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
@@ -882,6 +884,7 @@ fun DetailScreen(
                     item(key = "detail-source-controls") {
                         SurfaceCard(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
                             SourceBadgeList(tv = false, playbackPending = autoWatch || playback is Playback.Ready) {
+                                ServerLookupNotices(viewModel, tv = false, onManualAction = onAutoWatchCancelled)
                                 SourcesSection(
                                     state = pickerState,
                                     onFilterServerCopies = onAutoWatchCancelled,

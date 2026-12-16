@@ -212,6 +212,9 @@ class SourceListModel(
     /// resolves from [com.vortx.android.mediaserver.MediaServerRepository]).
     fun setMediaServerGroups(groups: List<StreamGroup>) { mediaServerGroups.value = groups }
 
+    internal fun matchesSourceInputs(snapshot: SourceListState) = snapshot.rawGroupsHash == rawGroups.value.hashCode() &&
+        snapshot.mediaServerGroupsHash == mediaServerGroups.value.hashCode()
+
     /// Update the view-owned ranking inputs. Publishes nothing synchronously; only nudges the coalescer.
     /// Mirrors Apple `setContext`.
     fun setContext(ctx: Context) {
