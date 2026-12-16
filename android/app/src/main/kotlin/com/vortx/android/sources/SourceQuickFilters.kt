@@ -107,9 +107,9 @@ internal data class SourceQuickFilterFacts(
 )
 
 /**
- * Parse once per immutable list snapshot, not for every row/recomposition. Entries carry the ACTUAL source
- * value, not a map keyed by provider-controlled id: duplicate IDs with different handles/metadata remain
- * distinct. Group slots/order (including newly empty groups) stay intact so TV's existing base/index
+ * Parse on demand. Each entry belongs to one row of an immutable group, so duplicate provider
+ * IDs with different handles and metadata remain distinct. Group slots and order (including newly
+ * empty groups) stay intact so TV's existing base/index
  * focus and collapse identities do not shift. No rank, deduplication, preference, fetch or play occurs.
  *
  * [searchFacts] adds the platform's parsed facts to each row's searched words (the screens pass
@@ -119,25 +119,47 @@ internal class SourceQuickFilterIndex(
     private val groups: List<StreamGroup>,
     private val searchFacts: (StreamSource) -> List<String> = { emptyList() },
 ) {
-    private val entries by lazy {
-        groups.map { group -> group.streams.map { source -> source to sourceQuickFilterFacts(source) } }
-    }
-    private val documents by lazy {
-        groups.map { group -> group.streams.map { source -> sourceSearchDocument(group.addon, source, searchFacts(source)) } }
+    // The screen serialises workers for one snapshot. Keep completed rows when a new keystroke
+    // cancels a pass, without requiring an abandoned query to finish the remaining documents.
+    private val entries by lazy { groups.map { arrayOfNulls<SourceQuickFilterFacts>(it.streams.size) } }
+    private val documents by lazy { groups.map { arrayOfNulls<SourceSearchDocument>(it.streams.size) } }
+
+    /** A cache acknowledgement can replace just one row. Reuse words, never matches, and only if
+     * the same immutable source still occupies the same slot under the same add-on label. */
+    internal fun reuseDocuments(previous: SourceQuickFilterIndex, checkpoint: () -> Unit) {
+        groups.forEachIndexed { groupIndex, group ->
+            val old = previous.groups.getOrNull(groupIndex) ?: return@forEachIndexed
+            if (group.addon != old.addon) return@forEachIndexed
+            val from = previous.documents[groupIndex]
+            val to = documents[groupIndex]
+            for (row in 0 until minOf(from.size, to.size)) {
+                checkpoint()
+                if (group.streams[row] === old.streams[row]) to[row] = from[row]
+            }
+        }
     }
 
-    fun matchingGroups(filters: SourceQuickFilters, currentCacheRevision: Long = -1L): List<StreamGroup> {
+    fun matchingGroups(
+        filters: SourceQuickFilters,
+        currentCacheRevision: Long = -1L,
+        checkpoint: () -> Unit = {},
+    ): List<StreamGroup> {
         if (!filters.active) return groups
         return groups.mapIndexed { index, group ->
             val found = searchMatches(filters.search, index)
             // All and cache-only never parse provider metadata. Format facts are lazy/cached per snapshot.
             val sources = if (filters.range == null && filters.codec == null) {
                 group.streams.filterIndexed { row, it ->
+                    checkpoint()
                     found(row) && filters.acceptsCache(sourceConfirmedCacheIsCurrent(it, currentCacheRevision))
                 }
             } else {
-                entries[index].filterIndexed { row, _ -> found(row) }.mapNotNull { (source, facts) ->
-                    source.takeIf { filters.accepts(facts, sourceConfirmedCacheIsCurrent(source, currentCacheRevision)) }
+                val formats = entries[index]
+                group.streams.filterIndexed { row, source ->
+                    checkpoint()
+                    if (!found(row)) return@filterIndexed false
+                    val facts = formats[row] ?: sourceQuickFilterFacts(source).also { formats[row] = it }
+                    filters.accepts(facts, sourceConfirmedCacheIsCurrent(source, currentCacheRevision))
                 }
             }
             val shown = filters.comparison?.let { comparison -> sources.filter { it in comparison } } ?: sources
@@ -148,8 +170,13 @@ internal class SourceQuickFilterIndex(
     /** Search reads words built once per snapshot, and only once a search is typed. */
     private fun searchMatches(query: SourceSearchQuery, index: Int): (Int) -> Boolean {
         if (!query.isActive) return { true }
+        val group = groups[index]
         val rows = documents[index]
-        return { row -> query.matches(rows[row]) }
+        return { row ->
+            val source = group.streams[row]
+            val document = rows[row] ?: sourceSearchDocument(group.addon, source, searchFacts(source)).also { rows[row] = it }
+            query.matches(document)
+        }
     }
 }
 

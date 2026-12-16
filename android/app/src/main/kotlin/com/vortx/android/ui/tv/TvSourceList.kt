@@ -78,7 +78,6 @@ import androidx.tv.material3.Surface
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.R
-import com.vortx.android.sources.SourceQuickFilterIndex
 import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.sources.SourceQuickFilters
 import com.vortx.android.sources.SourceSearchQuery
@@ -89,8 +88,8 @@ import com.vortx.android.sources.SourcePressKey
 import com.vortx.android.ui.components.AnimeReleasePicker
 import com.vortx.android.ui.components.rememberAnimeOrder
 import com.vortx.android.ui.components.rememberAnimeReleasePicker
-import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.rememberSourceFilterSession
 import com.vortx.android.ui.components.serverCopyGroups
 import com.vortx.android.ui.components.SourceMenuTarget
 import com.vortx.android.ui.components.rememberLibrarySourceFilter
@@ -230,12 +229,11 @@ private fun TvSourceListContent(
     val appContext = LocalContext.current.applicationContext
     val quickFilterMemory = remember(appContext) { SourceQuickFilterMemory(appContext) }
     var quickFilters by remember(quickFilterScope) { mutableStateOf(quickFilterMemory.restored()) }
-    val facetIndex = remember(groups) { SourceQuickFilterIndex(groups, ::sourceSearchFacts) }
-    val matches = remember(facetIndex, quickFilters, currentCacheRevision) {
-        facetIndex.matchingGroups(quickFilters, currentCacheRevision)
-    }
+    val facetIndex = rememberSourceFilterSession(quickFilterScope, groups, currentCacheRevision)
+    val result = facetIndex.matchingGroups(quickFilters, currentCacheRevision)
+    val matches = result.orEmpty()
     var serverOnly by remember(quickFilterScope) { mutableStateOf(false) }
-    val copies = remember(matches) { serverCopyGroups(matches) }
+    val copies = remember(facetIndex, matches) { serverCopyGroups(matches) }
     val serverCount = copies.sumOf { it.streams.size }
     val listed = if (serverOnly) copies else matches
     val library = if (serverOnly) null else rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
@@ -410,14 +408,15 @@ private fun TvSourceListContent(
                 },
             )
         }
-        Text(
+        if (result == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        else Text(
             text = (if (serverOnly) "Server copies" else "List filters") +
                 " · $facetCount of $total sources · $shownRows of $expandableTotal shown. Range/codec are provider-reported; " +
                 "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
         library?.let { it.filter.Control(tv = true, onManual = onLibraryCheck) }
-        if (facetCount == 0) Text(
+        if (result != null && facetCount == 0) Text(
             text = if (serverOnly) "No matching server copies. Choose Show all matches to return."
             else if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
             else "No sources match these list filters. Choose All or Reset list filters.",
@@ -426,7 +425,7 @@ private fun TvSourceListContent(
         // These tabs scroll to a section in the complete ordered list; selecting an add-on never filters
         // away its neighbors or changes the user's installed add-on order.
         val sections = if (serverOnly) copies.count { it.streams.isNotEmpty() } else groups.size
-        if (sections > 1) {
+        if (result != null && sections > 1) {
             TvSourceSectionTabs(
                 groups = facetGroups,
                 serverOnly = serverOnly,
@@ -443,7 +442,7 @@ private fun TvSourceListContent(
             preview = preview,
             releases = releases,
             listState = listState,
-            total = facetCount,
+            total = facetCount.takeIf { result != null },
             best = best.takeUnless { serverOnly },
             resolving = resolving,
             failure = failure,
@@ -512,7 +511,7 @@ private fun TvSourceResultsList(
     preview: Pair<TvSourceItem.Row, SourceRowFacts>?,
     releases: UsenetReleaseMemory.Snapshot,
     listState: LazyListState,
-    total: Int,
+    total: Int?,
     best: StreamSource?,
     resolving: Boolean,
     failure: String?,
@@ -576,7 +575,7 @@ private fun TvSourceResultsList(
     ) {
         item(key = "sources-count") {
             Text(
-                text = "Sources · $total",
+                text = if (total == null) stringResource(R.string.player_sources) else "Sources · $total",
                 style = VortXTheme.type.sectionTitle,
                 modifier = Modifier.padding(bottom = VortXTheme.spacing.xs),
             )
@@ -889,7 +888,8 @@ private fun TvSourceControlsRow(
     // The picker is a session filter over the sources currently assembled for this title.  Keep the
     // settings list as a label fallback only: iterating it here used to advertise every configured
     // language (including languages no add-on returned) and left the TV menu out of sync with the phone.
-    val audioLanguageOptions = detailAudioLanguageOptions(groups)
+    val audioLanguageOptions = remember(groups) { detailAudioLanguageOptions(groups) }
+    val tiers = remember(groups) { StreamRanking.tiers(groups) }
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
         modifier = Modifier.onFocusChanged { if (it.hasFocus) onFocused() },
@@ -900,7 +900,6 @@ private fun TvSourceControlsRow(
         if (anime != null) item(key = "anime-list") {
             TvFilterChip(label = "Anime list", selected = anime.matches != null, onClick = anime.open)
         }
-        val tiers = StreamRanking.tiers(groups)
         if (tiers.isNotEmpty()) {
             item(key = "quality-picker") {
                 Box {

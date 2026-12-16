@@ -113,6 +113,18 @@ class SourceQuickFilterCallerContractTest {
         assertTrue(policy.contains("hash in hashes"))
     }
 
+    @Test fun `phone jumps wait for a mounted section and TV does not announce zero during search`() {
+        val phone = read(main + "ui/screens/DetailScreen.kt")
+        val jump = between(phone, "val rowsReady by rememberUpdatedState(result != null)", "val availableAudioLanguages =")
+        assertTrue(jump.contains("LaunchedEffect(effectiveSourceFilter, sourceJumpRevision)"))
+        val awaitRows = jump.indexOf("snapshotFlow { rowsReady }.first { it }")
+        assertTrue(awaitRows >= 0 && jump.indexOf("bringIntoView()") > awaitRows)
+        val tv = read(main + "ui/tv/TvSourceList.kt")
+        val results = call(tv, "TvSourceResultsList(")
+        assertTrue(results.contains("total = facetCount.takeIf { result != null }"))
+        assertTrue(tv.contains("if (total == null) stringResource(R.string.player_sources)"))
+    }
+
     @Test fun `existing account credential and profile lifecycles discard prior confirmed rows`() {
         val vm = read(main + "ui/viewmodel/DetailViewModel.kt")
         val reset = between(vm, "    private fun rebuildForProfile(", "    /// Load + assemble the sources")
@@ -132,7 +144,7 @@ class SourceQuickFilterCallerContractTest {
         val caller = read(main + "ui/screens/DetailScreen.kt")
         val body = between(caller, "private fun SourcesSection(", "/// The render window for the DET-2")
         listOf("quickFilterScope = viewModel to selectedEpisodeId", "remember(quickFilterScope)").forEach { assertTrue(caller.contains(it)) }
-        listOf("SourceQuickFilterIndex(filteredGroups, ::sourceSearchFacts)", "facetIndex.matchingGroups(quickFilters, currentCacheRevision)", "val filtered = facetGroups",
+        listOf("rememberSourceFilterSession(quickFilterScope, filteredGroups, currentCacheRevision)", "facetIndex.matchingGroups(quickFilters, currentCacheRevision)", "val filtered = facetGroups",
             "StreamRanking.tiers(filteredGroups)", "StreamRanking.variantOptions(filteredGroups, activeTier)",
             "detailAudioLanguageOptions(filteredGroups)", "copyableSourceLinks(filteredGroups)",
             "onAudioLanguageHintChange(code)", "onPlay(source)", "SourceQuickFilterControls(",
@@ -151,14 +163,14 @@ class SourceQuickFilterCallerContractTest {
         assertTrue(detail.contains("quickFilterScope = viewModel to selectedEpisodeId"))
         assertTrue(detail.contains("currentCacheRevision = maxOf(cacheDisplayRevision, com.vortx.android.debrid.DebridKeys.credentialRevision.value)"))
         assertTrue(detail.contains("val cacheDisplayRevision by com.vortx.android.debrid.DebridKeys.credentialRevision.collectAsStateWithLifecycle()"))
-        listOf("quickFilterScope = quickFilterScope", "remember(quickFilterScope)", "SourceQuickFilterIndex(groups, ::sourceSearchFacts)",
+        listOf("quickFilterScope = quickFilterScope", "remember(quickFilterScope)", "rememberSourceFilterSession(quickFilterScope, groups, currentCacheRevision)",
             "facetIndex.matchingGroups(quickFilters, currentCacheRevision)",
             "tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey)", "val expandableTotal = facetGroups.mapIndexed",
             "groups = facetGroups", "total = facetCount", "best = best", "No sources match these list filters.").forEach {
             assertTrue(caller.contains(it))
         }
         val content = between(caller, "private fun TvSourceListContent(", "/// Rendering-only leaf:")
-        val controls = between(content, "        TvSourceControlsRow(", "        Text(")
+        val controls = between(content, "        TvSourceControlsRow(", "        if (result == null) LinearProgressIndicator(")
         assertTrue(controls.contains("groups = groups") && controls.contains("onPlay = onPlay"))
         val change = between(controls, "            onQuickFiltersChange = {", "        )")
         listOf("jumpLease = null", "jumpGroupKey = null", "jumpRevision++", "pinMenuFor = null").forEach { assertTrue(change.contains(it)) }
@@ -192,9 +204,21 @@ class SourceQuickFilterCallerContractTest {
         assertTrue(policy.contains("private val entries by lazy"))
         listOf("ui/screens/DetailScreen.kt", "ui/tv/TvSourceList.kt").forEach { caller ->
             val source = read(main + caller)
-            assertTrue(source.contains("remember(facetIndex, quickFilters, currentCacheRevision)"))
-            assertTrue(source.contains("facetIndex.matchingGroups(quickFilters, currentCacheRevision)"))
+            assertFalse(source.contains("SourceQuickFilterIndex("))
+            assertTrue(source.contains("val result = facetIndex.matchingGroups(quickFilters, currentCacheRevision)"))
+            assertTrue(source.contains("val matches = result.orEmpty()"))
+            assertTrue(source.contains("if (result == null) LinearProgressIndicator("))
         }
+        val worker = read(main + "ui/components/SourceFilterSession.kt")
+        assertTrue(worker.contains("SourceQuickFilterIndex(groups, facts)"))
+        assertTrue(worker.contains("SourceFilterSession(groups, ::sourceSearchFacts, work = work"))
+        assertTrue(worker.contains("remember(scope, viewer, profiles?.preparedPlaybackAccess, currentCacheRevision)"))
+        assertTrue(worker.contains("remember(work, SourceFilterRows(groups))"))
+        assertTrue(worker.contains("remember(this, filters, revision)"))
+        assertTrue(worker.contains("LaunchedEffect(slot)"))
+        assertTrue(worker.contains("withContext(Dispatchers.Default)"))
+        assertTrue(worker.contains("if (current()) slot.value = next"))
+        assertFalse(worker.contains("NativeProviderAccess.read("))
         assertFalse(policy.contains("NativeProviderAccess.read("))
         assertFalse(policy.contains("currentCredentialRevision("))
     }

@@ -52,6 +52,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -62,6 +63,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -101,7 +104,6 @@ import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.R
-import com.vortx.android.sources.SourceQuickFilterIndex
 import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.sources.SourceQuickFilters
 import com.vortx.android.sources.sortedSources
@@ -109,8 +111,8 @@ import com.vortx.android.sources.AnimeReleaseAccess
 import com.vortx.android.sources.SourcePressKey
 import com.vortx.android.ui.components.rememberAnimeOrder
 import com.vortx.android.ui.components.rememberAnimeReleasePicker
-import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.rememberSourceFilterSession
 import com.vortx.android.ui.components.rememberSourcePicker
 import com.vortx.android.ui.components.serverCopyGroups
 import com.vortx.android.ui.components.SourceMenuTarget
@@ -195,6 +197,7 @@ import com.vortx.android.ui.viewmodel.rememberReplacingViewModelStoreOwner
 import com.vortx.android.usenet.UsenetReleaseMemory
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -2439,11 +2442,10 @@ private fun SourcesSection(
                 val total = groups.sumOf { it.streams.size }
                 val effectiveSourceFilter = sourceFilter?.takeIf { id -> groups.any { it.sourceInstanceId == id } }
                 val filteredGroups = sourceGroupsMatchingInstance(groups, effectiveSourceFilter)
-                val facetIndex = remember(filteredGroups) { SourceQuickFilterIndex(filteredGroups, ::sourceSearchFacts) }
-                val matches = remember(facetIndex, quickFilters, currentCacheRevision) {
-                    facetIndex.matchingGroups(quickFilters, currentCacheRevision)
-                }
-                val copies = remember(matches) { serverCopyGroups(matches).filter { it.streams.isNotEmpty() } }
+                val facetIndex = rememberSourceFilterSession(quickFilterScope, filteredGroups, currentCacheRevision)
+                val result = facetIndex.matchingGroups(quickFilters, currentCacheRevision)
+                val matches = result.orEmpty()
+                val copies = remember(facetIndex, matches) { serverCopyGroups(matches).filter { it.streams.isNotEmpty() } }
                 val serverCount = copies.sumOf { it.streams.size }
                 val listed = if (serverOnly) copies else matches
                 val library = if (serverOnly) null else rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
@@ -2459,10 +2461,14 @@ private fun SourcesSection(
                 }
                 // A selected add-on is an actual jump into its source section as well as the established
                 // filter. The parent LazyColumn owns the scroll, and the incoming/user order is retained.
+                val rowsReady by rememberUpdatedState(result != null)
                 LaunchedEffect(effectiveSourceFilter, sourceJumpRevision) {
-                    effectiveSourceFilter?.let { sourceAnchors[it]?.bringIntoView() }
+                    val id = effectiveSourceFilter ?: return@LaunchedEffect
+                    // A typed query temporarily removes the section until the matching rows are mounted.
+                    snapshotFlow { rowsReady }.first { it }
+                    sourceAnchors[id]?.bringIntoView()
                 }
-                val availableAudioLanguages = detailAudioLanguageOptions(filteredGroups)
+                val availableAudioLanguages = remember(facetIndex) { detailAudioLanguageOptions(filteredGroups) }
                 // Header + the "Re-find" escape hatch: re-query the add-ons fresh so an expired/dead source
                 // (or an empty result) is replaced. All the work lives in [DetailViewModel.refreshSources];
                 // this only calls [onRefresh]. Disabled mid-resolve so a re-find can't race an in-flight play.
@@ -2543,7 +2549,7 @@ private fun SourcesSection(
                         // chosen variant straight through [onPlay]. Hidden until at least one tier resolves.
                         // Quality choices are built from the active add-on filter, so a visible option always
                         // maps to a source the viewer can actually play in the selected provider scope.
-                        val tiers = StreamRanking.tiers(filteredGroups)
+                        val tiers = remember(facetIndex) { StreamRanking.tiers(filteredGroups) }
                         if (tiers.isNotEmpty()) {
                             Box {
                                 Chip(
@@ -2621,7 +2627,7 @@ private fun SourcesSection(
                         }
                         // Copy every playable (direct / debrid / HLS) link for pasting into a debrid panel or
                         // another player; shown only when at least one source carries a copyable URL.
-                        val links = copyableSourceLinks(filteredGroups)
+                        val links = remember(facetIndex) { copyableSourceLinks(filteredGroups) }
                         if (links.isNotEmpty()) {
                             Chip(
                                 label = "Copy all links",
@@ -2641,7 +2647,8 @@ private fun SourcesSection(
                             button = { label, selected, click -> Chip(label = label, selected = selected, onClick = click) },
                         )
                     }
-                    Text(
+                    if (result == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    else Text(
                         (if (serverOnly) "Server copies" else "List filters") +
                             " · $facetCount of ${filteredGroups.sumOf { it.streams.size }} sources. " +
                             "Range/codec are provider-reported; cache Unknown means not confirmed. " +
@@ -2658,11 +2665,11 @@ private fun SourcesSection(
                 downloadNotice?.let {
                     Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.accent))
                 }
-                if (serverOnly && facetCount == 0) {
+                if (result != null && serverOnly && facetCount == 0) {
                     Text("No matching server copies. Choose Show all matches to return.", style = VortXTheme.type.body)
                 } else if (total == 0) {
                     Text("No sources yet -- your add-ons may still be answering.", style = VortXTheme.type.body)
-                } else if (facetCount == 0) {
+                } else if (result != null && facetCount == 0) {
                     Text(
                         if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
                         else "No sources match these list filters. Choose All or Reset list filters.",
