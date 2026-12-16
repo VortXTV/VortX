@@ -269,8 +269,57 @@ struct VortxResourceSnapshot: Sendable {
 struct VortxResourceContentBudget {
     private(set) var usedBytes = 0
     private let limit = 33_554_432
+
+    // Match JSONEncoder's default compact spelling, including escaped slashes. Count in
+    // place so a large provider need not be encoded again just to measure its reply.
+    private static func quotedSize(_ value: String) -> Int {
+        var size = value.utf8.count + 2
+        for byte in value.utf8 where byte <= 0x2f || byte == 0x5c {
+            switch byte {
+            case 8, 9, 10, 12, 13, 34, 47, 92: size += 1
+            case 0..<32: size += 5
+            default: break
+            }
+        }
+        return size
+    }
+
+    private static func encodedSize(_ value: VortxJSON, depth: Int = 0) -> Int? {
+        // Preserve the encoder's nesting limit and non-finite number errors.
+        guard depth < 64 else { return nil }
+        switch value {
+        case .null: return 4
+        case .bool(let flag): return flag ? 4 : 5
+        case .integer(let number): return String(number).utf8.count
+        case .unsigned(let number): return String(number).utf8.count
+        case .number(let number):
+            // Let Foundation choose the exact floating-point spelling. A failure
+            // retries the entire value below, retaining the original coding path.
+            return (try? JSONEncoder().encode(number))?.count
+        case .string(let text): return quotedSize(text)
+        case .array(let items):
+            // Avoid constructing a separate encoder for every element of a numeric list.
+            if items.count > 1, items.allSatisfy({ if case .number = $0 { return true }; return false }) {
+                return (try? JSONEncoder().encode(value))?.count
+            }
+            var size = 2 + max(0, items.count - 1)
+            for item in items {
+                guard let n = encodedSize(item, depth: depth + 1) else { return nil }
+                size += n
+            }
+            return size
+        case .object(let fields):
+            var size = 2 + max(0, fields.count - 1)
+            for (key, item) in fields {
+                guard let n = encodedSize(item, depth: depth + 1) else { return nil }
+                size += quotedSize(key) + 1 + n
+            }
+            return size
+        }
+    }
+
     mutating func claim(_ content: VortxJSON) throws -> Bool {
-        let bytes = try JSONEncoder().encode(content).count
+        let bytes = try Self.encodedSize(content) ?? JSONEncoder().encode(content).count
         guard bytes <= limit - usedBytes else { return false }
         usedBytes += bytes; return true
     }
