@@ -9,6 +9,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
@@ -22,27 +23,75 @@ import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXTheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 
+/** Single pending download for the current settings page. Cancel it when the page or viewer changes. */
+internal class CommunityJsManifestEditor(val store: CommunityJsProviderStore, private val scope: CoroutineScope) {
+    var manifest by mutableStateOf(store.manifestUrl)
+    var message by mutableStateOf<String?>(null)
+        private set
+    private var download by mutableStateOf<Job?>(null)
+    val busy get() = download != null
+    val label get() = if (busy) "Cancel download" else store.installLabel(manifest)
+
+    fun submitOrCancel() {
+        if (busy) return cancel()
+        val input = manifest
+        message = null
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = store.install(input)
+                if (download === coroutineContext.job && store.canManage) {
+                    message = result.message
+                    if (!result.failed) manifest = store.manifestUrl
+                }
+            } finally {
+                if (download === coroutineContext.job) download = null
+            }
+        }
+        download = job
+        job.start()
+    }
+
+    fun cancel() {
+        download?.cancel()
+        download = null
+    }
+
+    fun remove() {
+        cancel()
+        store.clear()
+        manifest = store.manifestUrl
+        message = null
+    }
+}
+
 @Composable
-internal fun rememberCommunityJsSettingsStore(): CommunityJsProviderStore {
+internal fun rememberCommunityJsEditor(): CommunityJsManifestEditor {
     val context = LocalContext.current.applicationContext
     val roster = ProfileStore.sharedOrNull()?.pickerRoster?.collectAsState()?.value
-    return remember(context, roster) { CommunityJsProviderStore(context).forSettings() }
+    val scope = rememberCoroutineScope()
+    val editor = remember(context, roster, scope) {
+        CommunityJsManifestEditor(CommunityJsProviderStore(context).forSettings(), scope)
+    }
+    DisposableEffect(editor) { onDispose { editor.cancel() } }
+    return editor
 }
 
 /** Phone management surface for user-installed community JavaScript providers. */
 @Composable
 internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
-    val store = rememberCommunityJsSettingsStore()
+    val editor = rememberCommunityJsEditor()
+    val store = editor.store
     if (!store.canManage) return
-    val scope = rememberCoroutineScope()
-    var manifest by remember(store) { mutableStateOf(store.manifestUrl) }
-    var message by remember(store) { mutableStateOf<String?>(null) }
-    var busy by remember(store) { mutableStateOf(false) }
     val revision by store.changes.collectAsState()
     var removePending by remember(store, revision) { mutableStateOf(false) }
     val providers = remember(store, revision) { store.installedProviders() }
+    val blocked = remember(store, revision) { store.needsRemoval }
     val colors = VortXTheme.colors
 
     SurfaceCard(modifier = modifier.fillMaxWidth()) {
@@ -52,12 +101,14 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
         ) {
             Text("Community JavaScript providers", style = VortXTheme.type.cardTitle)
             Text(
-                "Use a trusted HTTPS manifest with SHA-256 digests. Providers stay off until enabled for this profile.",
+                "Only install providers from a publisher you trust. SHA-256 checks the files. It cannot verify the publisher. Replacing the manifest turns providers off.",
                 style = VortXTheme.type.body.copy(color = colors.textSecondary),
             )
+            Text(store.managementStatus(providers), style = VortXTheme.type.label.copy(color = colors.textSecondary))
             OutlinedTextField(
-                value = manifest,
-                onValueChange = { manifest = it },
+                value = editor.manifest,
+                onValueChange = { editor.manifest = it },
+                enabled = !editor.busy && !blocked,
                 label = { Text("HTTPS manifest URL") },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
@@ -69,50 +120,35 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
             )
             Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                 Chip(
-                    label = if (busy) "Working…" else if (providers.isEmpty()) "Install" else "Refresh",
+                    label = editor.label,
                     selected = true,
-                    enabled = !busy && manifest.isNotBlank(),
-                    onClick = {
-                        busy = true
-                        scope.launch {
-                            val result = store.install(manifest)
-                            message = result.message
-                            manifest = store.manifestUrl
-                            busy = false
-                        }
-                    },
+                    enabled = editor.busy || (!blocked && editor.manifest.isNotBlank()),
+                    onClick = editor::submitOrCancel,
                 )
                 Chip(
-                    label = if (store.userEnabled) "Turn off" else "Turn on",
+                    label = if (store.userEnabled) "Turn off" else "Allow",
                     selected = store.userEnabled,
-                    enabled = !busy || store.userEnabled,
+                    enabled = store.userEnabled || (!blocked && !editor.busy && providers.isNotEmpty()),
                     onClick = {
                         store.userEnabled = !store.userEnabled
                     },
                 )
             }
-            if (store.manifestUrl.isNotEmpty()) {
+            if (blocked || store.manifestUrl.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     Chip(label = if (removePending) "Confirm removal" else "Remove manifest", selected = false, onClick = {
-                        if (removePending) {
-                            store.clear()
-                            manifest = ""
-                            message = null
-                        }
+                        if (removePending) editor.remove()
                         removePending = !removePending
                     })
                     if (removePending) Chip(label = "Cancel", selected = false, onClick = { removePending = false })
                 }
             }
-            if (store.userEnabled && !store.featureEnabled) {
-                Text("Unavailable until enabled by the app configuration.", style = VortXTheme.type.label.copy(color = colors.textTertiary))
-            }
-            message?.let { Text(it, style = VortXTheme.type.label.copy(color = colors.textSecondary)) }
-            providers.forEach { provider ->
+            editor.message?.let { Text(it, style = VortXTheme.type.label.copy(color = colors.textSecondary)) }
+            if (!blocked) providers.forEach { provider ->
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     Text(provider.name, style = VortXTheme.type.body, modifier = Modifier.weight(1f))
                     Chip(
-                        label = if (provider.enabled) "On" else "Off",
+                        label = if (provider.enabled) "Selected" else "Excluded",
                         selected = provider.enabled,
                         onClick = {
                             store.setProviderEnabled(provider.id, !provider.enabled)

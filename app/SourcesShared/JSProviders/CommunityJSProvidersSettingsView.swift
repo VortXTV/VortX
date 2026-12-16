@@ -10,24 +10,26 @@ struct CommunityJSProvidersSettingsView: View {
     @State private var statusMessage: String?
     @State private var statusIsError = false
     @State private var confirmRemoval = false
+    @State private var updateTask: Task<Void, Never>?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Community JavaScript add-ons").screenTitleStyle()
-                Text("Paste your own manifest URL to add compatible community JavaScript providers. Providers stay off until you enable them for this profile on this device and the service rollout is active.")
+                Text("Only install providers from a publisher you trust. SHA-256 checks the downloaded files. It cannot verify who published them.")
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
 
                 card {
-                    Toggle("Enable for this profile on this device", isOn: Binding(
+                    Toggle("Allow providers for this profile", isOn: Binding(
                         get: { store.userEnabled },
                         set: { if editingOwner == store.admissionOwner { store.userEnabled = $0 } }
                     ))
                         .tint(Theme.Palette.accent)
-                    Text(featureStatus)
+                        .disabled(!store.userEnabled && (store.providers.isEmpty || store.isInstalling))
+                    Text(store.managementStatus)
                         .font(Theme.Typography.label)
-                        .foregroundStyle(store.isFeatureEnabled ? Theme.Palette.textSecondary : Theme.Palette.warn)
+                        .foregroundStyle(Theme.Palette.textSecondary)
                 }
 
                 card {
@@ -46,15 +48,27 @@ struct CommunityJSProvidersSettingsView: View {
                         #endif
                         .padding(Theme.Space.sm)
                         .vortxGlassField(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-                    Button { install() } label: {
-                        Label(store.isInstalling ? "Adding…" : "Add manifest", systemImage: "square.and.arrow.down")
+                        .disabled(store.isInstalling)
+                    if store.isInstalling {
+                        Button("Cancel download") { cancelUpdate() }
+                            .buttonStyle(ChipButtonStyle())
+                            .disabled(updateTask == nil)
+                    } else {
+                        if replacingManifest {
+                            Text("Replacing the manifest turns off providers for this profile.")
+                                .font(Theme.Typography.label)
+                                .foregroundStyle(Theme.Palette.textSecondary)
+                        }
+                        Button { update(from: trimmedManifest) } label: {
+                            Label(installLabel, systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(PrimaryActionStyle())
+                        .disabled(trimmedManifest.isEmpty)
                     }
-                    .buttonStyle(PrimaryActionStyle())
-                    .disabled(store.isInstalling || trimmedManifest.isEmpty)
                     statusRow
                 }
 
-                if !store.providers.isEmpty {
+                if store.hasSavedManifest {
                     card {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
@@ -66,11 +80,6 @@ struct CommunityJSProvidersSettingsView: View {
                                     .foregroundStyle(Theme.Palette.textTertiary)
                             }
                             Spacer()
-                            Button { refresh() } label: {
-                                Label("Refresh", systemImage: "arrow.clockwise")
-                            }
-                            .buttonStyle(ChipButtonStyle())
-                            .disabled(store.isInstalling)
                         }
 
                         ForEach(store.providers) { provider in
@@ -102,28 +111,30 @@ struct CommunityJSProvidersSettingsView: View {
             .frame(maxWidth: 720, alignment: .leading)
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
-        .disabled(store.admissionOwner == nil)
-        .onAppear { resetEditor(for: store.admissionOwner) }
-        .onValueChange(of: store.admissionOwner) { owner in resetEditor(for: owner) }
+        .disabled(store.admissionOwner == nil || editingOwner != store.admissionOwner)
+        .opacity(editingOwner == store.admissionOwner ? 1 : 0)
+        .onDisappear { cancelUpdate() }
+        .task(id: store.admissionOwner) {
+            guard !Task.isCancelled else { return }
+            cancelUpdate()
+            editingOwner = store.admissionOwner
+            manifestText = store.manifestURLString
+            statusMessage = nil
+            confirmRemoval = false
+        }
         .confirmationDialog("Remove community JavaScript add-ons?", isPresented: $confirmRemoval,
                             titleVisibility: .visible) {
             Button("Remove", role: .destructive) {
                 guard let editingOwner, editingOwner == store.admissionOwner else { return }
+                cancelUpdate()
                 store.removeAll()
                 manifestText = ""
-                statusMessage = "Removed the manifest and its cached providers."
+                statusMessage = "Removed the manifest and turned off providers for this profile."
                 statusIsError = false
             }
         } message: {
-            Text("This removes the saved manifest URL and downloaded provider code from this device.")
+            Text("This turns off providers and removes their downloaded files and settings for this profile.")
         }
-    }
-
-    private func resetEditor(for owner: JSProviderStore.Owner?) {
-        editingOwner = owner
-        manifestText = store.manifestURLString
-        statusMessage = nil
-        confirmRemoval = false
     }
 
     @ViewBuilder private var statusRow: some View {
@@ -138,13 +149,6 @@ struct CommunityJSProvidersSettingsView: View {
         manifestText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var featureStatus: String {
-        if store.admissionOwner == nil { return "Select an adult profile to manage community providers." }
-        if store.isFeatureEnabled { return "Enabled. Installed providers can contribute sources." }
-        if store.userEnabled { return "Enabled locally. Waiting for the service rollout to enable execution." }
-        return "Disabled. Installing a manifest does not run provider code."
-    }
-
     @ViewBuilder private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) { content() }
             .padding(Theme.Space.md)
@@ -152,31 +156,32 @@ struct CommunityJSProvidersSettingsView: View {
             .vortxSettingsCard()
     }
 
-    private func install() {
-        let raw = trimmedManifest
+    private var replacingManifest: Bool {
+        !trimmedManifest.isEmpty && store.replacesSavedManifest(trimmedManifest)
+    }
+
+    private var installLabel: String {
+        if !store.hasSavedManifest { return "Add manifest" }
+        return replacingManifest ? "Replace manifest" : "Refresh"
+    }
+
+    private func cancelUpdate() {
+        updateTask?.cancel()
+        updateTask = nil
+    }
+
+    private func update(from raw: String) {
         guard !raw.isEmpty, let editingOwner else { return }
-        Task { @MainActor in
-            guard editingOwner == store.admissionOwner else { return }
+        cancelUpdate()
+        statusMessage = nil
+        updateTask = Task { @MainActor in
+            guard !Task.isCancelled, editingOwner == store.admissionOwner else { return }
             let result = await store.install(from: raw)
-            guard editingOwner == store.admissionOwner else { return }
+            guard !Task.isCancelled, editingOwner == store.admissionOwner else { return }
+            updateTask = nil
             statusMessage = result.message
             statusIsError = result.failed
             if !result.failed { manifestText = store.manifestURLString }
-        }
-    }
-
-    private func refresh() {
-        guard let editingOwner else { return }
-        Task { @MainActor in
-            guard editingOwner == store.admissionOwner else { return }
-            guard let result = await store.refreshFromStoredManifest() else {
-                statusMessage = "No manifest is installed."
-                statusIsError = true
-                return
-            }
-            guard editingOwner == store.admissionOwner else { return }
-            statusMessage = result.message
-            statusIsError = result.failed
         }
     }
 }

@@ -70,6 +70,19 @@ final class JSProviderStore: ObservableObject {
     var manifestURLString: String {
         currentOwner().flatMap { defaults.string(forKey: $0.key(Keys.manifestURL)) } ?? ""
     }
+    var hasSavedManifest: Bool {
+        guard let owner = currentOwner() else { return false }
+        if defaults.object(forKey: owner.key(Keys.manifestURL)) != nil { return true }
+        guard let directory = cacheDirectory(for: owner, create: false) else { return false }
+        return FileManager.default.fileExists(atPath: directory.appendingPathComponent("index.json").path)
+    }
+
+    func replacesSavedManifest(_ raw: String) -> Bool {
+        guard hasSavedManifest else { return false }
+        guard let saved = JSProviderManifestLoader.manifestURL(from: manifestURLString) else { return true }
+        return saved != JSProviderManifestLoader.manifestURL(from: raw)
+    }
+
     var repoName: String? {
         currentOwner().flatMap { defaults.string(forKey: $0.key(Keys.repoName)) }
     }
@@ -180,6 +193,18 @@ final class JSProviderStore: ObservableObject {
         enabledProviders.filter { $0.supports(mediaType: mediaType) }
     }
 
+    var managementStatus: String {
+        if admissionOwner == nil { return "Select an adult profile to manage providers." }
+        if hasSavedManifest && manifestURLString.isEmpty { return "Remove or replace the unreadable saved manifest." }
+        if !manifestURLString.isEmpty && providers.isEmpty {
+            return "No scripts are available. Refresh the manifest or remove it."
+        }
+        // No approved Apple publisher can currently supply a mounted source. A local preference
+        // and the fleet gate alone do not establish that providers are running.
+        if userEnabled { return "Your choice is saved. Provider execution is unavailable in this build." }
+        return "Off for this profile. Installing a manifest only downloads files."
+    }
+
     // MARK: Install / remove
 
     struct InstallSummary { let repoName: String?; let installed: Int; let failed: Bool; let message: String }
@@ -221,15 +246,14 @@ final class JSProviderStore: ObservableObject {
                 return InstallSummary(repoName: name, installed: 0, failed: true,
                                       message: "No enabled providers found in that manifest.")
             }
-            let previous = manifestURLString
+            let replacing = replacesSavedManifest(raw)
             let manifest = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             let oldSettings = savedSettingsKeys(for: owner)
             guard persist(installed, for: owner, manifest: manifest) else {
                 return InstallSummary(repoName: name, installed: 0, failed: true,
                                       message: "Could not save the installed providers.")
             }
-            if !previous.isEmpty,
-               JSProviderManifestLoader.manifestURL(from: previous) != JSProviderManifestLoader.manifestURL(from: raw) {
+            if replacing {
                 defaults.removeObject(forKey: owner.key(Keys.userEnabled))
             }
             defaults.set(manifest, forKey: owner.key(Keys.manifestURL))
@@ -285,11 +309,11 @@ final class JSProviderStore: ObservableObject {
 
     // MARK: Disk cache (Caches/jsproviders)
 
-    private func cacheDirectory(for owner: Owner) -> URL? {
+    private func cacheDirectory(for owner: Owner, create: Bool = true) -> URL? {
         guard let base = cacheRoot else { return nil }
         let dir = base.appendingPathComponent("jsproviders", isDirectory: true)
             .appendingPathComponent(owner.namespace, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if create { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
         return dir
     }
 

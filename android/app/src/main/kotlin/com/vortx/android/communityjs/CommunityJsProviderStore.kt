@@ -133,6 +133,26 @@ class CommunityJsProviderStore internal constructor(
         return decodeProviders(owner).takeIf { currentOwner() == owner }.orEmpty()
     }
 
+    internal fun managementStatus(installed: List<Provider>): String = when {
+        !canManage -> "Select an adult profile to manage providers."
+        needsRemoval -> "Provider storage failed. Providers are blocked for this session. Retry removal before closing the app."
+        manifestUrl.isEmpty() -> "No manifest installed. Installing only downloads files."
+        installed.isEmpty() -> "No scripts are available. Refresh the manifest or remove it."
+        !userEnabled -> "Off for this profile. Installed providers cannot run."
+        !rolloutEnabled() -> "Your choice is saved. Provider execution is currently unavailable."
+        installed.none { it.enabled } -> "No providers are selected. Choose one below."
+        else -> "Only selected providers can run on this profile."
+    }
+
+    internal fun installLabel(rawUrl: String): String {
+        val saved = manifestUrl
+        return when {
+            saved.isEmpty() -> "Install"
+            CommunityJsUrlPolicy.manifestUrl(rawUrl) == saved -> "Refresh"
+            else -> "Replace"
+        }
+    }
+
     suspend fun install(rawUrl: String): InstallResult = update(rawUrl)
     suspend fun refresh(): InstallResult = update(null)
 
@@ -227,23 +247,42 @@ class CommunityJsProviderStore internal constructor(
                     .putStringSet(request.owner.key(KEY_DISABLED), denied)
                     .putString(request.owner.key(KEY_PROVIDERS), encoded).apply()
             }
-            if (!saved) storageUnavailable
-            else InstallResult(installed.size, "Installed ${installed.size} community provider(s).", false)
+            if (!saved) return storageUnavailable
+            val message = when {
+                installed.isEmpty() -> "No enabled providers remain in the manifest."
+                previousManifest.isNotEmpty() && !sameManifest -> "Manifest replaced. Providers are off for this profile."
+                installed.size == 1 -> "Installed one community provider."
+                else -> "Installed ${installed.size} community providers."
+            }
+            InstallResult(installed.size, message, false)
         }
     }
 
     fun setProviderEnabled(id: String, enabled: Boolean): Unit = synchronized(lock) {
         val owner = currentOwner() ?: return
+        if (!VALID_ID.matches(id) || owner.key(KEY_ENABLED) in interrupted) return
+        val origin = manifest(owner)
+        val denied = disabledIds(owner)
+        if (currentOwner() != owner || origin == "") return
+        if (origin == null || denied == null) {
+            if (!enabled) {
+                interrupted += owner.key(KEY_ENABLED)
+                revoke()
+            }
+            return
+        }
+        // A denial is independent of the JSON cache. If a script vanished during a refresh, retain
+        // the denial without rewriting other scripts from an incomplete read.
+        if (!enabled) {
+            save(owner) { prefs.edit().putStringSet(owner.key(KEY_DISABLED), denied + id).apply() }
+            return
+        }
         val providers = decodeProviders(owner)
-        // A settings tap may race a refresh that just retired this row. Preserve an explicit denial
-        // even if the script is temporarily absent, but never enable an absent script.
-        if (!VALID_ID.matches(id) || needsRemoval(owner) || manifest(owner).isNullOrEmpty() || currentOwner() != owner ||
-            (enabled && providers.none { it.id == id })) return
-        val updated = providers.map { if (it.id == id) it.copy(enabled = enabled) else it }
-        val denied = disabledIds(owner) ?: return
+        if (providers.none { it.id == id } || currentOwner() != owner) return
+        val updated = providers.map { if (it.id == id) it.copy(enabled = true) else it }
         save(owner) {
             prefs.edit().putString(owner.key(KEY_PROVIDERS), encodeProviders(updated))
-                .putStringSet(owner.key(KEY_DISABLED), if (enabled) denied - id else denied + id).apply()
+                .putStringSet(owner.key(KEY_DISABLED), denied - id).apply()
         }
         Unit
     }

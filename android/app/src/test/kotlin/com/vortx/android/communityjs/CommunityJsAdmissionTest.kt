@@ -3,6 +3,7 @@ package com.vortx.android.communityjs
 import android.content.SharedPreferences
 import com.vortx.android.engine.nativeDirectPlayable
 import com.vortx.android.profile.LayoutMemoryPreferences
+import com.vortx.android.ui.screens.CommunityJsManifestEditor
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
@@ -15,6 +16,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -110,6 +112,71 @@ class CommunityJsAdmissionTest {
         assertEquals(1, settings.install(root).installed)
         assertTrue(store().providers().isEmpty())
         assertEquals(1, store().installedProviders().size)
+    }
+
+    @Test fun `phone and TV editor cancel or remove without restoring a late manifest`() = runBlocking {
+        val editor = CommunityJsManifestEditor(store().forSettings(), this)
+        editor.manifest = root
+        editor.submitOrCancel()
+        withTimeout(3_000) { while (editor.busy) yield() }
+        assertEquals("Refresh", editor.label)
+        editor.store.userEnabled = true
+        for (remove in listOf(false, true)) {
+            val entered = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            requests.clear()
+            download = {
+                entered.complete(Unit)
+                check(release.await(3, TimeUnit.SECONDS))
+                manifest(entry("late"))
+            }
+            editor.manifest = "$root?replace=true"
+            assertEquals("Replace", editor.label)
+            editor.submitOrCancel()
+            try {
+                withTimeout(3_000) { entered.await() }
+                assertEquals("Cancel download", editor.label)
+                if (remove) editor.remove() else editor.submitOrCancel()
+            } finally {
+                release.countDown()
+            }
+            val running = coroutineContext[kotlinx.coroutines.Job]!!.children.toList()
+            withTimeout(3_000) { running.forEach { it.join() } }
+            assertFalse(editor.busy)
+            assertEquals(null, editor.message)
+            assertEquals(listOf("$root?replace=true"), requests)
+            assertEquals(if (remove) "" else root, editor.store.manifestUrl)
+            assertEquals(!remove, editor.store.userEnabled)
+        }
+    }
+
+    @Test fun `settings distinguish saved choices from active providers without fetching`() = runBlocking {
+        val settings = store().forSettings()
+        fun status() = settings.managementStatus(settings.installedProviders())
+        assertEquals("Install", settings.installLabel(root))
+        assertTrue(status().contains("No manifest"))
+        assertTrue(requests.isEmpty())
+        assertEquals(1, settings.install(root).installed)
+        requests.clear()
+        assertEquals("Refresh", settings.installLabel("https://fixtures.example/addons"))
+        assertEquals("Replace", settings.installLabel("$root?different=true"))
+        assertTrue(status().contains("Off for this profile"))
+        settings.userEnabled = true
+        rollout = false
+        assertTrue(status().contains("unavailable"))
+        rollout = true
+        assertTrue(status().contains("selected providers"))
+        settings.setProviderEnabled("sample", false)
+        assertTrue(status().contains("No providers are selected"))
+        assertTrue(requests.isEmpty())
+        respond()
+        val removal = settings.refresh()
+        assertTrue(removal.message.contains("No enabled providers"))
+        assertTrue(status().contains("Refresh"))
+        assertEquals("Refresh", settings.installLabel(root))
+        assertTrue(settings.manifestUrl.isNotEmpty())
+        viewer = null
+        assertTrue(status().contains("adult profile"))
     }
 
     @Test fun `a different manifest with the same provider ID requires a new profile opt in`() = runBlocking {
@@ -278,6 +345,40 @@ class CommunityJsAdmissionTest {
         }
     }
 
+    @Test fun `an interrupted denial retires peer access without deleting unrelated providers`() = runBlocking {
+        val screen = store()
+        for (field in listOf("disabledIds", "manifest", "providers")) {
+            val broken = object : SharedPreferences by prefs {
+                override fun getString(key: String, defValue: String?): String? {
+                    if (key == adult.key(field)) error("temporarily unavailable")
+                    return prefs.getString(key, defValue)
+                }
+                override fun getStringSet(key: String, defValues: MutableSet<String>?): MutableSet<String>? {
+                    if (key == adult.key(field)) error("temporarily unavailable")
+                    return prefs.getStringSet(key, defValues)
+                }
+            }
+            try {
+                respond(entry(), entry("peer"))
+                assertEquals(2, screen.install(root).installed)
+                screen.userEnabled = true
+                val grant = requireNotNull(screen.admission())
+                val settings = CommunityJsProviderStore({ broken }, { null }, { rollout }, { viewer })
+                settings.setProviderEnabled("sample", false)
+                assertFalse(screen.current(grant))
+                assertEquals(listOf("sample", "peer"), screen.installedProviders().map { it.id })
+                if (field == "providers") {
+                    assertEquals(listOf("peer"), screen.providers().map { it.id })
+                } else {
+                    assertTrue(screen.needsRemoval)
+                    assertTrue(screen.providers().isEmpty())
+                }
+            } finally {
+                screen.clear()
+            }
+        }
+    }
+
     @Test fun `an interrupted clear remains visible and recoverable only for its own profile`() = runBlocking {
         val broken = object : SharedPreferences by prefs {
             override fun edit(): SharedPreferences.Editor {
@@ -295,6 +396,7 @@ class CommunityJsAdmissionTest {
             reader.userEnabled = true
             settings.clear()
             assertTrue(reader.needsRemoval)
+            assertTrue(reader.managementStatus(emptyList()).contains("before closing"))
             assertTrue(store().providers().isEmpty())
             assertTrue(store().install(root).failed)
             viewer = adult.copy(profile = "other")

@@ -6,6 +6,7 @@ import Combine
 
 private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
     private var values: [String: Any] = [:]
+    override func object(forKey key: String) -> Any? { values[key] }
     override func dictionaryRepresentation() -> [String: Any] { values }
     override func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
     override func string(forKey key: String) -> String? { values[key] as? String }
@@ -53,6 +54,7 @@ private enum JSProviderStoreAdmissionTests {
         expect(!initial.failed && store.enabledProviders.isEmpty, "manual installation does not enable execution")
         store.userEnabled = true
         expect(store.enabledProviders == [provider], "admitted owner can opt in")
+        expect(store.managementStatus.contains("unavailable"), "a local choice is distinct from a mounted execution path")
         LegacyWatchOwnership.current = original.session
         guard let proof = store.playbackGrant(for: original) else { throw CocoaError(.fileReadUnknown) }
         expect(JSProviderPlaybackAuthority.shared.accepts(proof), "a current playback proof stays live without a source")
@@ -147,6 +149,7 @@ private enum JSProviderStoreAdmissionTests {
                 .success(("other", [provider]))
             }
             expect(emptied.providers.isEmpty && !emptied.manifestURLString.isEmpty, "the manifest can outlive its cache")
+            expect(emptied.managementStatus.contains("Refresh"), "an empty cache still leaves a way to refresh or remove")
             if replace {
                 _ = await emptied.install(from: "https://other.example/manifest.json")
             } else {
@@ -161,6 +164,15 @@ private enum JSProviderStoreAdmissionTests {
         // cannot let one registry's opt-in cover another registry's downloaded scripts.
         guard let launchOwner = owner else { throw CocoaError(.fileReadUnknown) }
         let manifestKey = launchOwner.key("jsProviders.manifestURL")
+        for value: Any? in [Data([1]), nil] {
+            defaults.set(value, forKey: manifestKey)
+            expect(store.enabledProviders.isEmpty, "an unknown saved manifest cannot enable providers")
+            expect(store.hasSavedManifest && store.managementStatus.contains("Remove"), "an unknown saved origin is still removable")
+            let result = await store.install(from: "https://other.example/manifest.json")
+            expect(!result.failed && !store.userEnabled, "replacement after losing the saved origin requires fresh permission")
+            _ = await store.install(from: url)
+            store.userEnabled = true
+        }
         defaults.set("https://other.example/manifest.json", forKey: manifestKey)
         let mismatched = JSProviderStore(defaults: defaults, cacheRoot: root, currentOwner: { owner })
         expect(mismatched.enabledProviders.isEmpty && store.enabledProviders.isEmpty,
