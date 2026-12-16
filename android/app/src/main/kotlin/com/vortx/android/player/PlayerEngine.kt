@@ -148,6 +148,8 @@ interface PlayerEngine {
     /// Set the playback speed multiplier (1.0 = normal). Both engines support this natively (ExoPlayer's
     /// `setPlaybackSpeed`, mpv's `speed` property); the chrome offers a small set of presets.
     fun setPlaybackSpeed(speed: Float)
+    /** Temporary magnification of the video plane, independent of the saved aspect ratio. */
+    fun setPictureZoom(scale: Float) {}
 
     /// Select a track by its engine-native id (from [PlayerState.audioTracks] / [subtitleTracks]).
     /// `null` disables the track (subtitles off). No-op for an unknown id.

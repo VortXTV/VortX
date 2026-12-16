@@ -524,7 +524,7 @@ internal fun BoxScope.PlayerTouchSurface(
     holdable: Boolean,
     pinchEnabled: Boolean,
     touchGuard: PlayerTouchGuard,
-    onPinch: (VideoScaleMode) -> Unit,
+    pictureZoom: PlayerPictureZoom,
     partyState: StateFlow<WatchPartyClientSession.UiState>?,
     wheelStepMs: Long,
     backStepMs: Long = wheelStepMs,
@@ -545,7 +545,6 @@ internal fun BoxScope.PlayerTouchSurface(
     val allowed = rememberUpdatedState(seekable && holdable && !inParty)
     val exploring = rememberUpdatedState(touchExploration)
     val canPinch = rememberUpdatedState(pinchEnabled && !touchExploration)
-    val changeScale = rememberUpdatedState(onPinch)
     val wheelOn = rememberUpdatedState(seekable)
     val wheelStep = rememberUpdatedState(wheelStepMs)
     val wheelBack = rememberUpdatedState(backStepMs)
@@ -574,11 +573,11 @@ internal fun BoxScope.PlayerTouchSurface(
                 stepMs = { forward -> if (forward) wheelStep.value else wheelBack.value },
                 onSeekBy = { wheelSeek.value(it) },
             )
-            .pointerInput(engine) {
+            .pointerInput(engine, pictureZoom, canPinch.value) {
                 detectPlayerPinch(
                     enabled = { canPinch.value },
                     guard = touchGuard,
-                    onPinch = { changeScale.value(it) },
+                    pictureZoom = pictureZoom,
                 )
             },
     )
@@ -592,6 +591,7 @@ internal class PlayerTouchGuard {
     var multiple = false
     var interrupted = false
     var endHold: ((Boolean) -> Unit)? = null
+    var cancelPinch: (() -> Unit)? = null
 
     fun finishHold(released: Boolean) {
         val finish = endHold ?: return
@@ -616,6 +616,7 @@ internal suspend fun PointerInputScope.guardPictureContacts(guard: PlayerTouchGu
                 }
             }
             if (guard.multiple && guard.pictureFirst) {
+                if (contacts.size != 2) guard.cancelPinch?.invoke()
                 if (contacts.size != 2 || contacts.any { !it.pressed }) guard.interrupted = true
                 contacts.forEach { it.consume() }
             }
@@ -623,12 +624,47 @@ internal suspend fun PointerInputScope.guardPictureContacts(guard: PlayerTouchGu
     }
 }
 
-/// Only two fingers on the picture may zoom. A deliberate change of span picks one of the
-/// existing aspect ratio modes, once per press. The parent owns cancellation through the last lift.
+/// A pinch edits only this mounted picture. Keep the saved aspect ratio and the captions untouched.
+internal class PlayerPictureZoom(
+    private val current: () -> Boolean = { true },
+    private val apply: (Float) -> Unit,
+) {
+    private var committed = 1f
+    private var displayed = 1f
+    private var retired = false
+
+    fun available() = !retired && current()
+
+    private fun display(scale: Float) {
+        if (retired || displayed == scale) return
+        displayed = scale
+        apply(scale)
+    }
+
+    fun preview(relative: Float) {
+        if (!available() || !relative.isFinite() || relative <= 0f) return
+        display((committed * relative).coerceIn(1f, 3f))
+    }
+
+    fun finish(commit: Boolean) {
+        if (commit && available()) committed = displayed else display(committed)
+    }
+
+    fun reset() {
+        committed = 1f
+        display(1f)
+    }
+
+    fun retire() {
+        reset()
+        retired = true
+    }
+}
+
 internal suspend fun PointerInputScope.detectPlayerPinch(
     enabled: () -> Boolean,
     guard: PlayerTouchGuard,
-    onPinch: (VideoScaleMode) -> Unit,
+    pictureZoom: PlayerPictureZoom,
 ) {
     awaitEachGesture {
         awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -645,19 +681,37 @@ internal suspend fun PointerInputScope.detectPlayerPinch(
         }
         guard.pictureFirst = true
         var startSpan = 0f
-        while (enabled()) {
-            val contacts = awaitPointerEvent(PointerEventPass.Initial).changes
-            if (!enabled() || guard.interrupted || contacts.none { it.pressed }) break
-            if (!guard.multiple) continue
-            if (contacts.size != 2 || contacts.any { !it.pressed || it.type != PointerType.Touch }) break
-            val span = (contacts[0].position - contacts[1].position).getDistance()
-            if (!span.isFinite() || span <= 0f) break
-            if (startSpan == 0f) {
-                startSpan = span
-            } else if (abs(span - startSpan) > max(viewConfiguration.touchSlop, startSpan * 0.12f)) {
-                onPinch(if (span > startSpan) VideoScaleMode.ZOOM else VideoScaleMode.FIT)
-                break
+        var changed = false
+        var cancelled = false
+        var lifted = false
+        try {
+            while (enabled() && pictureZoom.available()) {
+                val contacts = awaitPointerEvent(PointerEventPass.Initial).changes
+                if (!enabled() || !pictureZoom.available() || cancelled || contacts.none { it.pressed }) break
+                if (!guard.multiple) continue
+                if (contacts.size != 2 || contacts.any { it.type != PointerType.Touch }) break
+                if (contacts.any { !it.pressed }) {
+                    lifted = contacts.all { it.previousPressed }
+                    break
+                }
+                if (guard.interrupted) break
+                val span = (contacts[0].position - contacts[1].position).getDistance()
+                if (!span.isFinite() || span <= 0f) break
+                if (startSpan == 0f) {
+                    startSpan = span
+                    // A third contact can land on a sibling control, bypassing the picture entirely.
+                    guard.cancelPinch = {
+                        cancelled = true
+                        pictureZoom.finish(false)
+                    }
+                } else if (changed || abs(span - startSpan) > max(viewConfiguration.touchSlop, startSpan * 0.04f)) {
+                    changed = true
+                    pictureZoom.preview(span / startSpan)
+                }
             }
+        } finally {
+            guard.cancelPinch = null
+            if (changed) pictureZoom.finish(lifted && !cancelled && enabled())
         }
     }
 }

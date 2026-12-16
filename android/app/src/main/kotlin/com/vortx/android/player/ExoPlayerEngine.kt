@@ -1097,6 +1097,19 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
 
     // The hosted PlayerView, kept so [applySubtitleStyle] can restyle its SubtitleView after creation.
     private var playerView: PlayerView? = null
+    private var pictureZoom = 1f
+
+    override fun setPictureZoom(scale: Float) {
+        if (!scale.isFinite() || scale !in 1f..3f) return
+        pictureZoom = scale
+        playerView?.videoSurfaceView?.apply {
+            // The inner aspect frame can be narrower than the window. Keep clipping at the outer
+            // PlayerView so enlarging a letterboxed picture can also fill the bars.
+            (parent as? FrameLayout)?.clipChildren = scale == 1f
+            scaleX = scale
+            scaleY = scale
+        }
+    }
 
     // ExoPlayer has one volume and no separate mute, so keep the transition state explicitly.
     private var muteState = ExoMuteState()
@@ -1737,6 +1750,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
                     // Hold the screen awake while the surface is attached (keep-screen-on during playback).
                     keepScreenOn = true
                     this@ExoPlayerEngine.playerView = this
+                    this@ExoPlayerEngine.setPictureZoom(pictureZoom)
                     // Apply the persisted subtitle appearance now the SubtitleView exists.
                     this@ExoPlayerEngine.applySubtitleStyle()
                 }

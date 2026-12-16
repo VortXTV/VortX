@@ -1110,6 +1110,11 @@ class MpvPlayer private constructor(
         issueSeek(deltaMs, relative = true)
     }
 
+    override fun setPictureZoom(scale: Float) {
+        if (released.get() || !scale.isFinite() || scale !in 1f..3f) return
+        mpv.setPropertyString("video-zoom", kotlin.math.log2(scale.toDouble()).toString())
+    }
+
     override fun setPlaybackSpeed(speed: Float) {
         // A held picture restores the viewer's speed when the finger lifts, which can land just after the
         // player closed this engine; a released mpv handle must not be touched.

@@ -1215,7 +1215,21 @@ fun PlayerScreen(
         engine.setPlaybackSpeed(value)
     }
 
+    val pictureZoom = remember(engine, playbackSessionKey, sourceSwitchState.revision, lifecycleOwner) {
+        val revision = sourceSwitchState.revision
+        PlayerPictureZoom(current = {
+            sourceSwitchState.revision == revision &&
+            engineHolder.get() === engine && originalPlaybackOwner?.isActive == true &&
+                sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
+                !playerExitRequested && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }, apply = engine::setPictureZoom)
+    }
+    DisposableEffect(pictureZoom) {
+        onDispose { pictureZoom.retire() }
+    }
+
     fun setPlayerScaleMode(mode: VideoScaleMode) {
+        pictureZoom.reset()
         showControls()
         scaleMode = mode
         com.vortx.android.player.extras.AspectRatioSetting.setCurrent(context, mode)
@@ -3613,6 +3627,9 @@ fun PlayerScreen(
     }
 
     val touchGuard = remember(engine) { PlayerTouchGuard() }
+    LaunchedEffect(pictureZoom, castOwned, pip.isInPip, scaleMode) {
+        pictureZoom.reset()
+    }
     PlayerSurfaceBox(
         modifier = modifier,
         chat = sidebar, toggleFocus = sidebarToggleFocus,
@@ -3816,9 +3833,10 @@ fun PlayerScreen(
                 !pip.isInPip && !effectiveError,
             holdable = !isTvPlayer && !playerState.isPaused,
             pinchEnabled = !isTvPlayer && !controlsLocked && !overlayOpen && !pip.isInPip && !effectiveError &&
-                !playerExitRequested,
+                !playerExitRequested && !castOwned && !stillWatchingPrompt && !showStartupCover &&
+                !sourceSwitchState.isSwitching,
             touchGuard = touchGuard,
-            onPinch = ::setPlayerScaleMode,
+            pictureZoom = pictureZoom,
             partyState = partySession?.state,
             wheelStepMs = seekStepMs,
             backStepMs = backStepMs,
