@@ -110,6 +110,14 @@ for (const file of ['app/SourcesiOS/iOSLiveView.swift', 'app/SourcesTV/LiveView.
 const grid = read('app/SourcesShared/LiveGuideGrid.swift');
 const controls = read('app/SourcesShared/LiveTVControls.swift');
 const bridge = read('app/SourcesShared/CoreBridge.swift');
+const ios = read('app/SourcesiOS/iOSDetailView.swift');
+const livePlay = slice(ios, 'private func playLiveStream(', '\n    }');
+check(ios.includes('playLiveStream(stream, url: url, sourceOrigin: origin, enginePreference: preference)') &&
+      livePlay.includes('SourceOrigin.current(for: stream, clicked: clicked, groups: sourceList.groups)') &&
+      livePlay.includes('clicked == nil || origin != nil') && livePlay.includes('wasExplicitPick: clicked != nil') &&
+      livePlay.includes('primePlayback(stream, origin: boundOrigin)') &&
+      ios.includes('core.loadEnginePlayer(for: stream, sourceGroupID: sourceGroupID)'),
+      'an explicit Live row keeps its exact add-on through the player request, including embedded streams');
 check(grid.includes('access.accepts(channel)') && grid.includes('selection.wrappedValue == original') &&
       grid.includes('channel.legacyKey == nil') && grid.includes('origin == channel.addonBase'),
       'only an overlapping station narrows source lookup, with fresh owner and board checks');

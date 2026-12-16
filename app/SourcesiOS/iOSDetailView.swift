@@ -4491,6 +4491,9 @@ struct iOSDetailView: View {
             checkedSwarms: torboxSearch.currentSwarmCounts(),
             cachedUsenetURLs: debridCache.cachedUsenetURLs,
             play: { stream, url in Task { await playLiveStream(stream, url: url) } },
+            playWithAddon: { stream, url, origin, preference in
+                Task { await playLiveStream(stream, url: url, sourceOrigin: origin, enginePreference: preference) }
+            },
             playWithEngine: { stream, url, preference in
                 Task { await playLiveStream(stream, url: url, enginePreference: preference) }
             },
@@ -4517,15 +4520,19 @@ struct iOSDetailView: View {
     private func playLiveStream(
         _ stream: CoreStream,
         url: URL,
+        sourceOrigin: SourceOrigin? = nil,
         enginePreference: PlayerEngineRouter.Override? = nil
     ) async {
         guard !preparing, let m = meta else { return }
-        let origin = SourceOrigin.current(for: stream, clicked: nil, groups: sourceList.groups)
-        guard liveChannelPage?.admitsPlayback(type: type, id: m.id, origin: origin?.engineBase,
-            selected: core.metaDetails?.selected?.liveProvider) != false else { return }
+        let clicked = liveChannelPage == nil ? nil : sourceOrigin
+        let origin = SourceOrigin.current(for: stream, clicked: clicked, groups: sourceList.groups)
+        guard clicked == nil || origin != nil,
+              liveChannelPage?.admitsPlayback(type: type, id: m.id, origin: origin?.engineBase,
+                  selected: core.metaDetails?.selected?.liveProvider) != false else { return }
+        let boundOrigin = liveChannelPage == nil ? nil : origin
         let preparingAttempt = preparation.begin()
         defer { preparation.finish(preparingAttempt) }
-        primePlayback(stream)
+        primePlayback(stream, origin: boundOrigin)
         let pm = PlaybackMeta(libraryId: m.id, videoId: m.id, type: type,
                               name: m.name, poster: m.poster, season: nil, episode: nil)
         presentation = .player(PlayerLaunch(url: url, title: m.name, headers: stream.requestHeaders,
@@ -4533,7 +4540,12 @@ struct iOSDetailView: View {
                                             qualityText: StreamRanking.signature(stream),
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: stream.isTorrent, sourceStream: stream,
+                                            sourceAddon: boundOrigin?.addon,
+                                            sourceInstallation: boundOrigin.flatMap {
+                                                PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "")
+                                            },
                                             enginePreference: enginePreference ?? launchEnginePreference,
+                                            wasExplicitPick: clicked != nil,
                                             liveNavigation: stream.isTorrent ? nil : liveChannelPage?.navigation(
                                                 type: type, id: m.id, schedule: LiveProgrammeSchedule.capture(
                                                     type: type, id: m.id, origin: origin))))
@@ -5740,7 +5752,7 @@ struct iOSDetailView: View {
     /// torrents, asks the embedded server to start fetching peers. Without this, iOS/Mac launched the
     /// player against a torrent the server had never been told to create, so the stream never played.
     private func primePlayback(_ stream: CoreStream, origin: SourceOrigin? = nil) {
-        if stream.mediaServerPlaybackURL != nil {
+        if origin != nil || stream.mediaServerPlaybackURL != nil {
             // A synthetic server row must never fall back to an unrelated ready add-on.
             guard let current = SourceOrigin.current(for: stream, clicked: origin, groups: sourceList.groups) else { return }
             core.loadEnginePlayer(for: stream, sourceGroupID: current.id)
