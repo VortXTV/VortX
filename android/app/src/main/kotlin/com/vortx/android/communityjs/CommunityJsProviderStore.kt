@@ -56,6 +56,8 @@ class CommunityJsProviderStore internal constructor(
         val supportedTypes: Set<String>,
         val code: String,
         val enabled: Boolean,
+        // Older encrypted records do not establish which script endpoint was reviewed.
+        internal val endpointDigest: String? = null,
     ) {
         fun supports(mediaType: String): Boolean = mediaType.lowercase() in supportedTypes
     }
@@ -112,13 +114,13 @@ class CommunityJsProviderStore internal constructor(
     internal fun admission(): Admission? {
         val revision = revisions.value
         val owner = currentOwner() ?: return null
-        return Admission(owner, revision).takeIf {
-            rolloutEnabled() && owner.key(KEY_ENABLED) !in interrupted && accessRevision == revision
+        return Admission(owner, grantRevision).takeIf {
+            rolloutEnabled() && owner.key(KEY_ENABLED) !in interrupted && settingsRevision == revision
         }
     }
 
     internal fun current(admission: Admission): Boolean =
-        currentOwner() == admission.owner && rolloutEnabled() && accessRevision == admission.revision
+        currentOwner() == admission.owner && rolloutEnabled() && grantRevision == admission.revision
 
     internal fun providers(admission: Admission): List<Provider> {
         if (!current(admission) || !optedIn(admission.owner)) return emptyList()
@@ -160,7 +162,7 @@ class CommunityJsProviderStore internal constructor(
 
     // A confirmation or a button tap refers to the settings the viewer actually saw.
     internal fun editIfCurrent(revision: Long, change: () -> Unit) = synchronized(lock) {
-        if (revision == accessRevision && currentOwner() != null) change()
+        if (revision == settingsRevision && currentOwner() != null) change()
     }
 
     suspend fun install(rawUrl: String): InstallResult = update(rawUrl)
@@ -172,7 +174,7 @@ class CommunityJsProviderStore internal constructor(
     private suspend fun update(rawUrl: String?, revision: Long? = null): InstallResult {
         currentCoroutineContext().ensureActive()
         val request = synchronized(lock) {
-            if (revision != null && revision != accessRevision) return superseded
+            if (revision != null && revision != settingsRevision) return superseded
             val owner = currentOwner() ?: return superseded
             if (needsRemoval(owner)) return storageUnavailable
             val url = CommunityJsUrlPolicy.manifestUrl(rawUrl ?: manifest(owner).orEmpty())
@@ -208,7 +210,9 @@ class CommunityJsProviderStore internal constructor(
         val prior = if (sameManifest) decodeProviders(request.owner).associateBy { it.id } else emptyMap()
         // Keep explicit denials even if a refresh temporarily omits a script or changes its digest.
         val denied = if (sameManifest) disabledIds(request.owner) ?: return invalid else emptySet()
-        data class Grant(val id: String, val name: String, val types: Set<String>, val url: String, val digest: String)
+        data class Grant(val id: String, val name: String, val types: Set<String>, val url: String, val digest: String) {
+            val endpointDigest = sha256(url.toByteArray())
+        }
         val grants = rows.mapNotNull { (id, entry) ->
             if (entry.has("enabled") && entry.opt("enabled") != true) return@mapNotNull null
             val types = mediaTypes(entry, "supportedTypes") ?: return@mapNotNull null
@@ -222,7 +226,8 @@ class CommunityJsProviderStore internal constructor(
         // revision changes after the swap, but this same install retains its reservation to fetch peers.
         val retained = prior.values.filter { old ->
             val grant = grants.firstOrNull { it.id == old.id } ?: return@filter false
-            grant.types.containsAll(old.supportedTypes) && sha256(old.code.toByteArray()).equals(grant.digest, ignoreCase = true)
+            grant.endpointDigest == old.endpointDigest && grant.types.containsAll(old.supportedTypes) &&
+                sha256(old.code.toByteArray()).equals(grant.digest, ignoreCase = true)
         }
         if (retained.size < prior.size) {
             val reduced = encodeProviders(retained)
@@ -236,7 +241,8 @@ class CommunityJsProviderStore internal constructor(
         }
         val installed = ArrayList<Provider>()
         var totalSourceBytes = 0
-        for ((id, name, types, url, digest) in grants) {
+        for (grant in grants) {
+            val (id, name, types, url, digest) = grant
             if (!current()) return superseded
             val disabled = id in denied || prior[id]?.enabled == false
             val code = (if (disabled) prior[id]?.code else read(url)) ?: continue
@@ -244,17 +250,31 @@ class CommunityJsProviderStore internal constructor(
             if (!validCode(code, bytes, digest)) continue
             totalSourceBytes += bytes.size
             if (totalSourceBytes > MAX_TOTAL_SOURCE_BYTES) break
-            installed += Provider(id, name, types, code, enabled = !disabled)
+            installed += Provider(id, name, types, code, enabled = !disabled, endpointDigest = grant.endpointDigest)
         }
         if (installed.isEmpty() && (!sameManifest || rows.values.any { it.opt("enabled") != false })) return invalid
+        // Compare the verified, selected scripts with what this viewer could actually run before
+        // refreshing. A manifest URL is not permission for future code or additional media types.
+        val requiresReview = previousManifest.isNotEmpty() && (!sameManifest || installed.any { next ->
+            val old = prior[next.id]
+            next.enabled && (old == null || !old.enabled || old.endpointDigest != next.endpointDigest ||
+                old.code != next.code || !old.supportedTypes.containsAll(next.supportedTypes))
+        })
+        // Names are for display only. Keep admitted playback alive across a rename and avoid
+        // writing preferences at all for equivalent grants in a different order.
+        val savedById = retained.associateBy { it.id }
+        val sameGrants = sameManifest && installed.isNotEmpty() && installed.size == savedById.size &&
+            installed.all { savedById[it.id]?.copy(name = it.name) == it }
+        if (sameGrants && installed.all { savedById[it.id]?.name == it.name }) return synchronized(lock) {
+            if (!current()) superseded else InstallResult(installed.size, "Providers are up to date.", false)
+        }
         val encoded = encodeProviders(installed)
         return synchronized(lock) {
             if (!current()) return superseded
-            val saved = save(request.owner) {
-                // A replacement registry may reuse every old provider ID. Withdraw the previous
-                // choice in the very same preference swap as the new code.
+            val saved = save(request.owner, labelsOnly = sameGrants) {
+                // Withdraw the previous choice in the very same preference swap as the new code.
                 val editor = prefs.edit()
-                if (previousManifest.isNotEmpty() && !sameManifest) editor.remove(request.owner.key(KEY_ENABLED))
+                if (requiresReview) editor.remove(request.owner.key(KEY_ENABLED))
                 editor.putString(request.owner.key(KEY_MANIFEST), request.manifest)
                     .putStringSet(request.owner.key(KEY_DISABLED), denied)
                     .putString(request.owner.key(KEY_PROVIDERS), encoded).apply()
@@ -263,6 +283,7 @@ class CommunityJsProviderStore internal constructor(
             val message = when {
                 installed.isEmpty() -> "No enabled providers remain in the manifest."
                 previousManifest.isNotEmpty() && !sameManifest -> "Replaced the manifest and reset the previous permission."
+                requiresReview -> "Providers are off. Review the changed scripts, sources or media access before allowing them again."
                 installed.size == 1 -> "Installed one community provider."
                 else -> "Installed ${installed.size} community providers."
             }
@@ -325,7 +346,8 @@ class CommunityJsProviderStore internal constructor(
                 total += bytes.size
                 if (total > MAX_TOTAL_SOURCE_BYTES) return emptyList()
                 if (!validCode(code, bytes, digest)) continue
-                add(Provider(id, item.optString("name").ifBlank { id }, types, code, enabled && id !in denied))
+                val endpointDigest = (item.opt("endpointDigest") as? String)?.takeIf(VALID_DIGEST::matches)
+                add(Provider(id, item.optString("name").ifBlank { id }, types, code, enabled && id !in denied, endpointDigest))
             }
         }
     }.getOrDefault(emptyList())
@@ -338,6 +360,7 @@ class CommunityJsProviderStore internal constructor(
                 put("types", JSONArray(provider.supportedTypes.toList()))
                 put("code", provider.code)
                 put("sha256", sha256(provider.code.toByteArray()))
+                put("endpointDigest", provider.endpointDigest)
                 put("enabled", provider.enabled)
             })
         }
@@ -346,7 +369,8 @@ class CommunityJsProviderStore internal constructor(
     companion object {
         private val lock = Any()
         private val revisions = MutableStateFlow(0L)
-        @Volatile private var accessRevision = 0L
+        @Volatile private var settingsRevision = 0L
+        @Volatile private var grantRevision = 0L
         @Volatile private var interrupted = emptySet<String>()
         @Volatile private var pending: Install? = null
         private val storageUnavailable = InstallResult(0, "Could not update provider storage. Remove the manifest and try again.", true)
@@ -356,23 +380,26 @@ class CommunityJsProviderStore internal constructor(
 
         private fun revoke() {
             pending = null
-            revisions.value = ++accessRevision
+            grantRevision = ++settingsRevision
+            revisions.value = settingsRevision
         }
 
         // Writers hold lock. Invalidate readers before changing any preferences, then publish the
         // new revision only when the entire swap is visible. A failed write keeps every instance
         // for this profile off for the rest of this process or until removal succeeds.
-        private inline fun save(owner: Owner, keepInstall: Boolean = false, write: () -> Unit): Boolean {
+        private inline fun save(owner: Owner, keepInstall: Boolean = false, labelsOnly: Boolean = false, write: () -> Unit): Boolean {
             if (!keepInstall) pending = null
-            accessRevision += 1
+            settingsRevision += 1
+            if (!labelsOnly) grantRevision = settingsRevision
             return try {
                 write()
                 true
             } catch (_: Exception) {
                 interrupted += owner.key(KEY_ENABLED)
+                grantRevision = settingsRevision
                 false
             } finally {
-                revisions.value = accessRevision
+                revisions.value = settingsRevision
             }
         }
 

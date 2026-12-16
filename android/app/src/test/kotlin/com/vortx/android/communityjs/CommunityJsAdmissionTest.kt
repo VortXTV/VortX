@@ -235,10 +235,154 @@ class CommunityJsAdmissionTest {
         assertEquals("sample", store().providers().single().id)
     }
 
+    @Test fun `same manifest with new script bytes needs a fresh decision before any lookup`() = runBlocking {
+        val settings = store()
+        assertEquals(1, settings.install(root).installed)
+        settings.userEnabled = true
+        val change = "$code // second revision"
+        val changedDigest = MessageDigest.getInstance("SHA-256").digest(change.toByteArray()).toHexString()
+        val oldGrant = requireNotNull(settings.admission())
+        download = {
+            if (it == root) manifest(entry().put("sha256", changedDigest)) else {
+                assertFalse(settings.current(oldGrant))
+                change
+            }
+        }
+        val result = store().refresh()
+        assertEquals(1, result.installed)
+        val reader = store()
+        assertEquals(change, reader.installedProviders().single().code)
+        var lookups = 0
+        val source = CommunityJsProviderSource(reader, { _, _ -> lookups++; "12" }, {
+            CommunityJsRuntime.Result.Success(listOf(stream()))
+        })
+        try {
+            source.refresh(this, "tt1234567", "movie", null, null, 1)
+            withTimeout(3_000) { source.settled.first { it } }
+            assertEquals(0, lookups)
+            assertTrue(source.groups.value.isEmpty())
+            assertFalse(reader.userEnabled)
+            assertTrue(result.message.contains("off"))
+            settings.userEnabled = true
+            assertEquals(change, reader.providers().single().code)
+            assertFalse(reader.current(oldGrant))
+        } finally { source.close() }
+    }
+
+    @Test fun `same bytes at a changed script endpoint require review even after reopening`() = runBlocking {
+        val settings = store()
+        assertEquals(1, settings.install(root).installed)
+        settings.userEnabled = true
+        val original = requireNotNull(settings.admission())
+        respond(entry().put("filename", "other/sample.js"))
+        assertEquals(1, store().refresh().installed)
+        assertFalse(settings.current(original))
+        assertFalse(store().userEnabled)
+        assertTrue(store().providers().isEmpty())
+        store().userEnabled = true
+        assertEquals(1, store().refresh().installed)
+        assertEquals("sample", settings.providers().single().id)
+    }
+
+    @Test fun `refresh cannot infer a reviewed endpoint for an older saved script`() = runBlocking {
+        val settings = store()
+        assertEquals(1, settings.install(root).installed)
+        settings.userEnabled = true
+        val key = adult.key("providers")
+        val rows = JSONArray(prefs.getString(key, null)!!)
+        rows.getJSONObject(0).remove("endpointDigest")
+        prefs.edit().putString(key, rows.toString()).apply()
+        assertEquals(1, store().refresh().installed)
+        assertFalse(settings.userEnabled)
+        assertTrue(settings.providers().isEmpty())
+    }
+
+    @Test fun `a failed endpoint replacement retires retained playback before the script fetch`() = runBlocking {
+        val settings = store()
+        assertEquals(1, settings.install(root).installed)
+        settings.userEnabled = true
+        val source = CommunityJsProviderSource(store(), { _, _ -> "1" }, {
+            CommunityJsRuntime.Result.Success(listOf(stream()))
+        })
+        try {
+            source.refresh(this, "tt1234567", "movie", null, null, 1)
+            withTimeout(3_000) { source.settled.first { it } }
+            val row = source.groups.value.single().streams.single()
+            val player = requireNotNull(nativeDirectPlayable(row))
+            assertTrue(player.providerIsCurrent())
+            download = {
+                if (it == root) manifest(entry().put("filename", "moved/sample.js")) else {
+                    assertFalse(player.providerIsCurrent())
+                    assertEquals(null, nativeDirectPlayable(row))
+                    null
+                }
+            }
+            assertTrue(settings.refresh().failed)
+            withTimeout(3_000) { source.groups.first { it.isEmpty() } }
+            respond(entry())
+            assertEquals(1, settings.refresh().installed)
+            assertTrue(settings.providers().isEmpty())
+            settings.userEnabled = true
+            assertFalse(player.providerIsCurrent())
+        } finally { source.close() }
+    }
+
+    @Test fun `widening movie access to TV cannot inherit approval`() = runBlocking {
+        val settings = store()
+        respond(entry().put("supportedTypes", JSONArray().put("movie")))
+        assertEquals(1, settings.install(root).installed)
+        settings.userEnabled = true
+        assertFalse(settings.providers().single().supports("tv"))
+        respond(entry())
+        assertEquals(1, store().refresh().installed)
+        assertFalse(settings.userEnabled)
+        assertTrue(settings.providers().isEmpty())
+        settings.userEnabled = true
+        assertTrue(settings.providers().single().supports("tv"))
+    }
+
+    @Test fun `a new provider ID cannot inherit approval from the same list`() = runBlocking {
+        val settings = store()
+        assertEquals(1, settings.install(root).installed)
+        settings.userEnabled = true
+        respond(entry(), entry("new"))
+        assertEquals(2, store().refresh().installed)
+        assertFalse(settings.userEnabled)
+        val editor = CommunityJsManifestEditor(settings.forSettings(), this)
+        val previouslyShown = settings.changes.value
+        respond(entry(), entry("new"), entry("later"))
+        assertEquals(3, store().refresh().installed)
+        editor.setAllowed(previouslyShown, true)
+        assertFalse(settings.userEnabled)
+        assertTrue(settings.providers().isEmpty())
+    }
+
+    @Test fun `equivalent grants keep live work and a narrowing retires it without new consent`() = runBlocking {
+        val settings = store()
+        respond(entry(), entry("peer"))
+        assertEquals(2, settings.install(root).installed)
+        settings.userEnabled = true
+        val before = requireNotNull(settings.admission())
+        respond(entry("peer"), entry().put("sha256", digest.uppercase())
+            .put("supportedTypes", JSONArray().put("TV").put("movie").put("tv")))
+        assertEquals(2, store().refresh().installed)
+        assertTrue(settings.current(before))
+        assertEquals(2, settings.providers(before).size)
+        respond(entry().put("name", "Renamed provider"), entry("peer"))
+        assertEquals(2, store().refresh().installed)
+        assertTrue(settings.current(before))
+        assertEquals("Renamed provider", settings.installedProviders().first { it.id == "sample" }.name)
+        respond(entry().put("supportedTypes", JSONArray().put("movie")))
+        assertEquals(1, store().refresh().installed)
+        assertFalse(settings.current(before))
+        assertEquals(setOf("movie"), settings.providers().single().supportedTypes)
+    }
+
     @Test fun `refresh cannot reenable an opted out provider or download its script`() = runBlocking {
         val store = store()
+        respond(entry(), entry("other"))
         store.userEnabled = true
-        assertEquals(1, store.install(root).installed)
+        assertEquals(2, store.install(root).installed)
         store.setProviderEnabled("sample", false)
         respond(entry(), entry("other"))
         assertFalse(store().refresh().failed)
@@ -249,8 +393,9 @@ class CommunityJsAdmissionTest {
 
     @Test fun `temporary omission from a refresh does not undo an explicit provider opt out`() = runBlocking {
         val store = store()
+        respond(entry(), entry("other"))
         store.userEnabled = true
-        assertEquals(1, store.install(root).installed)
+        assertEquals(2, store.install(root).installed)
         store.setProviderEnabled("sample", false)
         respond(entry("other"))
         assertEquals(1, store.refresh().installed)
@@ -263,7 +408,6 @@ class CommunityJsAdmissionTest {
 
     @Test fun `verified removals and restrictions survive failures of every replacement script`() = runBlocking {
         val store = store()
-        store.userEnabled = true
         for (withdrawal in listOf(
             manifest(),
             manifest(entry("new")),
@@ -273,12 +417,14 @@ class CommunityJsAdmissionTest {
         )) {
             respond(entry())
             assertEquals(1, store.install(root).installed)
+            store.userEnabled = true
             download = { if (it == root) withdrawal else null }
             store.refresh()
             assertTrue(store().providers().isEmpty())
         }
         respond(entry())
         assertEquals(1, store.install(root).installed)
+        store.userEnabled = true
         download = { if (it == root) manifest(entry()) else null }
         assertTrue(store.refresh().failed)
         assertEquals("sample", store.providers().single().id)
