@@ -139,14 +139,19 @@ internal class MdbListMyListsModel(
     fun setShown(id: Int, shown: Boolean) {
         val ticket = generation
         scope.launch {
-            val snapshot = _state.value
-            if (!isCurrent(ticket) || snapshot.lists.none { it.id == id } ||
-                shown == (id in snapshot.shownIds) || (shown && snapshot.remainingSlots == 0)) return@launch
+            fun mayToggle(): Boolean {
+                val snapshot = _state.value
+                return isCurrent(ticket) && snapshot.lists.any { it.id == id } &&
+                    shown != (id in snapshot.shownIds) && (!shown || snapshot.remainingSlots > 0)
+            }
+            if (!mayToggle()) return@launch
+            val revision = revisions?.value
             val key = (MdbListUserLists.usableKey(readKey()) as? MdbListResult.Success)?.value ?: return@launch
-            if (!isCurrent(ticket) || MdbListUserLists.keyFingerprint(key) != keyFingerprint) return@launch
+            if (!mayToggle() || revision != revisions?.value || MdbListUserLists.keyFingerprint(key) != keyFingerprint) return@launch
             val next = _state.value.shownIds.filterNot { it == id } + if (shown) listOf(id) else emptyList()
             saveChoices(next)
             if (!shown) {
+                _state.update { it.copy(loadingRows = it.loadingRows - id) }
                 rows.remove(id)
                 publishRows()
             } else {
@@ -297,17 +302,21 @@ internal class MdbListMyListsModel(
         }
         _state.update { it.copy(rowFailure = null) }
         for (id in shown) {
-            if (rowMode == RowMode.MISSING && rows.containsKey(id)) continue
+            if (id !in _state.value.shownIds || rowMode == RowMode.MISSING && rows.containsKey(id)) continue
             val list = lists.firstOrNull { it.id == id } ?: continue
             _state.update { it.copy(loadingRows = it.loadingRows + id) }
-            val read = MdbListUserLists.fetchItems(id, key, MdbListUserLists.ITEM_CAP, authorised)
+            val read = MdbListUserLists.fetchItems(id, key, MdbListUserLists.ITEM_CAP, authorised) {
+                id in _state.value.shownIds
+            }
             if (!stillAuthorised()) return
+            if (id !in _state.value.shownIds) continue
             val failure = when (read) {
                 is MdbListResult.Success -> {
                     _state.update { it.copy(quota = read.value.quota ?: it.quota) }
                     val items = resolve(read.value.entries)
                     if (!stillAuthorised()) return
-                    if (id in _state.value.shownIds && (read.value.partialFailure == null || id !in rows)) {
+                    if (id !in _state.value.shownIds) continue
+                    if (read.value.partialFailure == null || id !in rows) {
                         if (items.isEmpty()) rows.remove(id) else rows[id] = catalog(list, items)
                         publishRows()
                     }

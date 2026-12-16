@@ -161,7 +161,9 @@ internal object MdbListUserLists {
     /**
      * Report a failed cursor alongside any usable earlier titles. A refused key or list invalidates them.
      */
-    suspend fun fetchItems(listId: Int, rawKey: String?, cap: Int, transport: MdbListTransport): MdbListResult<MdbListItemsResult> {
+    suspend fun fetchItems(
+        listId: Int, rawKey: String?, cap: Int, transport: MdbListTransport, isSelected: () -> Boolean = { true },
+    ): MdbListResult<MdbListItemsResult> {
         val key = when (val usable = usableKey(rawKey)) {
             is MdbListResult.Success -> usable.value
             is MdbListResult.Failure -> return usable
@@ -174,7 +176,7 @@ internal object MdbListUserLists {
         var quota: MdbListQuota? = null
         var requests = 0
         var partialFailure: MdbListFailure? = null
-        while (requests < MAX_PAGES) {
+        while (requests < MAX_PAGES && isSelected()) {
             val url = itemsUrl(listId, key, limit, cursor) ?: return MdbListResult.Failure(MdbListFailure.BAD_RESPONSE)
             val response = getOrNull(url, transport)
             if (response == null) {

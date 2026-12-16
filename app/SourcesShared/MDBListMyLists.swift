@@ -151,6 +151,7 @@ final class MDBListMyListsModel: ObservableObject {
         if shown { next.append(id) }
         saveChoices(next)
         if !shown {
+            loadingRows.remove(id)
             rows[id] = nil
             publishRows()
             return
@@ -293,18 +294,22 @@ final class MDBListMyListsModel: ObservableObject {
         rowFailure = nil
         for id in shown {
             if rowMode == .missing, rows[id] != nil { continue }
-            guard let list = lists.first(where: { $0.id == id }) else { continue }
+            guard isShown(id), let list = lists.first(where: { $0.id == id }) else { continue }
             loadingRows.insert(id)
             let result = await MDBListUserLists.fetchItems(listID: id, key: key, cap: MDBListUserLists.itemCap,
-                                                           transport: transport)
+                                                           transport: transport) {
+                self.isCurrent(ticket) && self.isShown(id)
+            }
             guard isCurrent(ticket) else { return }
+            guard isShown(id) else { continue }
             let failure: MDBListFailure?
             switch result {
             case .success(let read):
                 quota = read.quota ?? quota
                 let items = await ListImport.resolve(read.entries.map(Self.rawEntry))
                 guard isCurrent(ticket) else { return }
-                if isShown(id), read.partialFailure == nil || rows[id] == nil {
+                guard isShown(id) else { continue }
+                if read.partialFailure == nil || rows[id] == nil {
                     rows[id] = items.isEmpty ? nil : Self.catalog(for: list, items: items)
                     publishRows()
                 }

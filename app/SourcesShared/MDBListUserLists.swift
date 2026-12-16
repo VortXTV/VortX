@@ -214,7 +214,8 @@ enum MDBListUserLists {
 
     /// Report a failed cursor alongside any usable earlier titles. A refused key or list invalidates them.
     static func fetchItems(listID: Int, key rawKey: String, cap: Int,
-                           transport: any MDBListTransport) async -> Result<MDBListItemsResult, MDBListFailure> {
+                           transport: any MDBListTransport,
+                           isSelected: @MainActor @Sendable () -> Bool = { true }) async -> Result<MDBListItemsResult, MDBListFailure> {
         let key: String
         switch usableKey(rawKey) {
         case .success(let usable): key = usable
@@ -229,7 +230,7 @@ enum MDBListUserLists {
         var requests = 0
         var partialFailure: MDBListFailure?
         while requests < maxPages {
-            guard !Task.isCancelled else { return .failure(.network) }
+            guard !Task.isCancelled, await isSelected() else { return .failure(.network) }
             guard let url = itemsURL(listID: listID, key: key, limit: limit, cursor: cursor) else {
                 return .failure(.badResponse)
             }

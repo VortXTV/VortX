@@ -6,6 +6,7 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.profile.LayoutMemoryPreferences
 import com.vortx.android.profile.ProfileStore
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -28,7 +29,7 @@ class MdbListMyListsModelTest {
         shown: List<Int> = emptyList(),
         var key: String? = "KEY",
         var kids: Boolean = false,
-        responder: (String) -> MdbListHttpResponse = ::fixtureResponse,
+        responder: suspend (String) -> MdbListHttpResponse = { fixtureResponse(it) },
     ) {
         val prefs = LayoutMemoryPreferences(
             if (shown.isEmpty()) emptyMap() else mapOf(MdbListUserLists.SHOWN_LISTS_KEY to MdbListUserLists.encodeShownLists(shown)),
@@ -38,9 +39,10 @@ class MdbListMyListsModelTest {
         val revision = MutableStateFlow(0L)
         val roster = MutableStateFlow<String?>("owner")
         var now = 1_000_000L
+        var keyGate: CompletableDeferred<Unit>? = null
         val model = MdbListMyListsModel(
             prefs = prefs,
-            readKey = { key },
+            readKey = { keyGate?.await(); key },
             isKids = { kids },
             viewer = { prefs.getString(ProfileStore.ACTIVE_PROFILE_KEY, null) ?: roster.value },
             transport = { url -> requests += url; responder(url) },
@@ -221,6 +223,47 @@ class MdbListMyListsModelTest {
         advanceUntilIdle()
         assertEquals(listOf("/lists/user", "/lists/101/items"), harness.paths)
         assertTrue(harness.published.all { it.isEmpty() })
+    }
+
+    @Test fun `hiding a row drops its remaining pages and skips queued reads`() = runTest {
+        for (hidden in listOf(101, 102)) {
+            val release = CompletableDeferred<Unit>()
+            val harness = Harness(this, shown = listOf(101, 102)) { url ->
+                if (url.contains("/101/items")) release.await()
+                fixtureResponse(url)
+            }
+            harness.model.start(harness.revision)
+            advanceUntilIdle()
+            harness.model.setShown(hidden, false)
+            advanceUntilIdle()
+            release.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(if (hidden == 101) 1 else 0, harness.paths.count { it == "/lists/$hidden/items" })
+            assertEquals(1, harness.rows.size)
+            assertTrue(harness.model.state.value.loadingRows.isEmpty())
+        }
+    }
+
+    @Test fun `a toggle waiting for the key cannot restore a revoked choice`() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val harness = Harness(this, shown = listOf(101)) { url ->
+            if (url.contains("/101/items")) {
+                release.await()
+                MdbListHttpResponse(403, emptyMap(), "")
+            } else fixtureResponse(url)
+        }
+        harness.model.start(harness.revision)
+        advanceUntilIdle()
+        harness.keyGate = CompletableDeferred()
+        harness.model.setShown(102, true)
+        advanceUntilIdle()
+        release.complete(Unit)
+        advanceUntilIdle()
+        harness.keyGate?.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(harness.model.state.value.shownIds.isEmpty())
+        assertTrue(harness.rows.isEmpty())
+        assertEquals(2, harness.requests.size)
     }
 
     @Test fun `the daily limit stops further list reads and keeps the message`() = runTest {
