@@ -60,6 +60,7 @@ on:
       - "app/project.yml"
       - "test/fixtures/source-title-match.json"
       - "test/fixtures/source-row-facts-v1.json"
+      - "test/fixtures/source-release-evidence-v1.json"
       - "android/app/src/main/kotlin/com/vortx/android/backup/SettingsBackup.kt"
       - "android/app/src/main/kotlin/com/vortx/android/deeplink/ActivityDeepLinkDelivery.kt"
       - "android/app/src/main/kotlin/com/vortx/android/deeplink/DeepLinkActivity.kt"
@@ -329,6 +330,7 @@ on:
       - "app/project.yml"
       - "test/fixtures/source-title-match.json"
       - "test/fixtures/source-row-facts-v1.json"
+      - "test/fixtures/source-release-evidence-v1.json"
       - "android/app/src/main/kotlin/com/vortx/android/backup/SettingsBackup.kt"
       - "android/app/src/main/kotlin/com/vortx/android/deeplink/ActivityDeepLinkDelivery.kt"
       - "android/app/src/main/kotlin/com/vortx/android/deeplink/DeepLinkActivity.kt"
@@ -589,6 +591,8 @@ jobs:
           git fetch --no-tags --depth=1 origin 147390ef7af555c07e56d6095362518e4bc38b54
           git fetch --no-tags --depth=1 origin 44c1fe53ed4012561f5326baba6e2d5951af18d4
           git fetch --no-tags --depth=1 origin b9a01645ee341035e2e0c798d60234ac924b6ccb
+          git fetch --no-tags --depth=1 origin 5c9ea91bef90d1d081b694aa777f54bc7543a5c1
+          git fetch --no-tags --depth=1 origin 1acd7d7ce35ffd63c5df44ba41a426c154330db9
       - name: Check release orchestration with a bounded process group
         id: release_orchestration
         if: ${{ !cancelled() && steps.apple_tools.outcome == 'success' }}
