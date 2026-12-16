@@ -1177,3 +1177,46 @@ test("two contacts cannot zoom a live or cast picture or a disabled timeline", (
     } finally { ui.dispose(); }
   }
 });
+
+test("the browser keeps its own caption plane at native size, including forced and late tracks", () => {
+  for (const kind of ["captions", "subtitles", "forced"]) {
+    const row = { kind, mode:"showing", default:true };
+    const tracks = Object.assign(new EventTarget(), { 0:row, length:1 });
+    const ui = mount({ media:{ readyState:4, src:"source", textTracks:tracks } });
+    try {
+      const gesture = pinchPicture(ui);
+      gesture.start(); gesture.move(350); gesture.end();
+      assert.ok(!ui.video.style.scale);
+      row.mode = "disabled";
+      tracks.dispatchEvent(new Event("change"));
+      gesture.start(); gesture.move(300); gesture.end();
+      assert.equal(ui.video.style.scale, "2");
+      row.mode = "showing";
+      tracks.dispatchEvent(new Event("change"));
+      assert.ok(!ui.video.style.scale);
+      row.mode = "disabled";
+      gesture.start(); gesture.move(300);
+      assert.equal(ui.video.style.scale, "2");
+      row.mode = "showing";
+      tracks.dispatchEvent(new Event("addtrack"));
+      gesture.end();
+      assert.ok(!ui.video.style.scale);
+    } finally { ui.dispose(); }
+  }
+});
+
+test("keyboard speed cannot interrupt pinch and a connected receiver clears committed zoom", () => {
+  const remote = Object.assign(new EventTarget(), { state:"disconnected" });
+  const ui = mount({ media:{ readyState:4, src:"source", remote } });
+  try {
+    const gesture = pinchPicture(ui);
+    gesture.start(); gesture.move(300);
+    assert.equal(ui.controller.holdKey({key:"h",code:"KeyH"}),false);
+    assert.equal(ui.video.playbackRate,1);
+    gesture.end();
+    assert.equal(ui.video.style.scale,"2");
+    remote.state = "connected";
+    remote.dispatchEvent(new Event("connect"));
+    assert.ok(!ui.video.style.scale);
+  } finally { ui.dispose(); }
+});

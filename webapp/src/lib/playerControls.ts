@@ -1,6 +1,6 @@
 import type Hls from "hls.js";
 import { animationScale } from "./animationScale";
-import { mountReceiver, type ReceiverSource } from "./playerReceiver";
+import { mountReceiver, observeOutput, type ReceiverSource } from "./playerReceiver";
 import { liveDVR, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import { icon } from "./icons";
 import { sourceBadgeSummary } from "./sourceBadges";
@@ -1279,6 +1279,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         buildSubsMenu();
         return;
       } else ctx.onSelectSubtitle(track);
+      checkZoomOutput();
       closeMenus();
     } else if (action === "player-subtitle-file") {
       closeMenus();
@@ -1531,16 +1532,22 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let suppressClick = false;
   const canGesture = () => previewTime === null && scrubPointer === null && canSeek() && speed.current() && !video.ended;
   const speedAvailable = () => onDemand() && !video.paused && !video.seeking && (video.readyState ?? 4) >= 2;
-  // Zoom belongs to the picture for this play. The aspect setting, captions overlay, menus
-  // and seek rail keep their original geometry. Keep a committed scale to roll back cancellation.
+  // Scaling the video element would also scale any browser-rendered captions. Keep those
+  // at their original size, including when the browser starts showing a track after a pinch.
   type Contact = { id: number; x: number; y: number; target: HTMLElement };
   let pinch: { fingers: Contact[]; span: number; src: string; scale: number } | null = null;
   let zoom = 1;
   const applyZoom = (scale: number) => { video.style.scale = scale === 1 ? "" : String(scale); };
+  const captionPlaneClear = () => {
+    try {
+      return !Array.from(video.textTracks).some(track =>
+        track.mode === "showing" && ["captions", "subtitles", "forced"].includes(track.kind));
+    } catch { return false; }
+  };
   const zoomable = (src: string) => {
     if (!src || src !== video.src || !canGesture() || !onDemand() || video.seeking ||
         (video.readyState ?? 0) < 2 || document.pictureInPictureElement === video || scaling?.active()) return false;
-    try { return !video.remote || video.remote.state === "disconnected"; } catch { return false; }
+    return zoomOutput.local() && captionPlaneClear();
   };
   const finishZoom = (commit: boolean) => {
     const gesture = pinch;
@@ -1557,6 +1564,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     finishZoom(false);
     if (zoom !== 1) { zoom = 1; applyZoom(zoom); }
   };
+  const zoomOutput = observeOutput(video, resetZoom);
+  const checkZoomOutput = () => {
+    if ((pinch || zoom !== 1) && (!zoomOutput.local() || !captionPlaneClear())) resetZoom();
+  };
+  const zoomTrackEvents = ["addtrack", "change"];
+  for (const event of zoomTrackEvents) video.textTracks?.addEventListener?.(event, checkZoomOutput);
   const endHold = () => {
     finishZoom(false);
     window.clearTimeout(holdTimer);
@@ -1594,7 +1607,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // The letter H may live on a different physical key. Its label may change before release.
   const physicalCode = (e: KeyboardEvent) => e.code === "Unidentified" ? "" : e.code;
   const holdKey = (e: KeyboardEvent) => {
-    if (heldRate !== null || holdFrom || !canGesture() || !speedAvailable()) return false;
+    if (heldRate !== null || holdFrom || pinch || !canGesture() || !speedAvailable()) return false;
     heldCode = physicalCode(e);
     startHold();
     return true;
@@ -1860,6 +1873,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // ---- bind video events ----
   const onTime = () => {
+    checkZoomOutput();
     if (onDemand() !== speedReady || (speedReady && (speed.normal !== null || heldRate !== null) && !speed.current())) syncSpeed();
     if (previewTime !== null && !canSeek()) cancelSeek();
     if (previewTime === null) renderProgress();
@@ -2110,6 +2124,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       document.removeEventListener("keydown", noteStillHere);
       endHold();
       resetZoom();
+      zoomOutput.dispose();
+      for (const event of zoomTrackEvents) video.textTracks?.removeEventListener?.(event, checkZoomOutput);
       for (const event of zoomResets) video.removeEventListener(event, resetZoom);
       for (const event of stopEvents) video.removeEventListener(event, endHold);
       document.removeEventListener("keyup", releaseKey, true);
