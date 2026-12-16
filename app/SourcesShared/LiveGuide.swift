@@ -299,9 +299,9 @@ final class LiveGuideModel: ObservableObject {
 
     @Published private(set) var schedules: [LiveGuideChannel: Schedule] = [:]
     private var attempts: [LiveGuideChannel: (at: Date, failed: Bool)] = [:]
-    private var pending = Set<LiveGuideChannel>()
+    private var pending: [LiveGuideChannel: UUID] = [:]
     private var queue: [LiveGuideChannel] = []
-    private var running = 0
+    private var jobs: [UUID: Task<Void, Never>] = [:]
     private static let maxConcurrent = 4
     private static let freshFor: TimeInterval = 15 * 60
     private static let retryAfter: TimeInterval = 30
@@ -330,13 +330,14 @@ final class LiveGuideModel: ObservableObject {
     /// Asks for `channel`'s schedule; a fresh copy is reused and a request already queued is not repeated.
     func request(_ channel: LiveGuideChannel) {
         guard current() else { retire(); return }
-        guard !pending.contains(channel) else { return }
+        guard listed(channel) else { discard(channel); return }
+        guard pending[channel] == nil else { return }
         let now = clock()
         if let attempt = attempts[channel] {
             let interval = attempt.failed ? Self.retryAfter : Self.freshFor
             if (0..<interval).contains(now.timeIntervalSince(attempt.at)) { return }
         }
-        pending.insert(channel)
+        pending[channel] = UUID()
         let retained = attempts[channel].map { now >= $0.at } == true ? schedules[channel]?.unexpired(at: now) : nil
         schedules[channel] = retained ?? .loading
         queue.append(channel)
@@ -344,32 +345,46 @@ final class LiveGuideModel: ObservableObject {
     }
 
     private func discard(_ channel: LiveGuideChannel) {
-        pending.remove(channel)
+        if let id = pending.removeValue(forKey: channel) {
+            jobs[id]?.cancel()
+            queue.removeAll { $0 == channel }
+        }
         attempts[channel] = nil
         schedules[channel] = nil
     }
 
-    private func retire() {
+    /// Leave valid responses cached on a trip into a channel. A cancelled task still
+    /// occupies its slot until the transport unwinds, even if the viewer returns first.
+    func suspendReads() {
+        for job in jobs.values { job.cancel() }
+        for channel in pending.keys where schedules[channel] == .loading { schedules[channel] = nil }
         queue.removeAll()
         pending.removeAll()
+    }
+
+    private func retire() {
+        suspendReads()
         attempts.removeAll()
         schedules.removeAll()
     }
 
     private func pump() {
-        while running < Self.maxConcurrent, !queue.isEmpty {
+        while jobs.count < Self.maxConcurrent, !queue.isEmpty {
             let channel = queue.removeFirst()
-            running += 1
-            Task { [weak self] in
+            guard let id = pending[channel] else { continue }
+            jobs[id] = Task { [weak self] in
                 guard let self else { return }
-                defer { self.running -= 1; self.pump() }
+                defer { self.jobs[id] = nil; self.pump() }
+                guard !Task.isCancelled, self.pending[channel] == id else { return }
                 guard self.current() else { self.retire(); return }
                 guard self.listed(channel) else { self.discard(channel); return }
-                let result = await self.fetch(channel)
+                let response = await self.fetch(channel)
+                guard !Task.isCancelled, self.pending[channel] == id else { return }
                 guard self.current() else { self.retire(); return }
                 guard self.listed(channel) else { self.discard(channel); return }
                 let finished = self.clock()
-                self.pending.remove(channel)
+                let result: Schedule = response.unexpired(at: finished) == nil ? .unavailable : response
+                self.pending[channel] = nil
                 self.attempts[channel] = (finished, result == .unavailable)
                 // A timeout changes the retry deadline, never the end of an on-air programme.
                 self.schedules[channel] = result == .unavailable

@@ -169,17 +169,18 @@ enum LiveGuideTests {
         let a = channels[0], b = channels[2]
         var now = base, active = true, requests: [String] = []
         var reject = Set(["a"]), id = "1"
+        var listed: Set<LiveGuideChannel>?, year = "2027"
         var wait = false, held: [CheckedContinuation<Void, Never>] = []
         func model() -> LiveGuideModel {
-            LiveGuideModel(current: { active }, clock: { now }) { request in
+            LiveGuideModel(current: { active }, listed: { listed?.contains($0) ?? true }, clock: { now }) { request in
                 let url = request.url!, host = url.host!
                 requests.append(host)
                 if wait { await withCheckedContinuation { held.append($0) } }
                 guard !reject.contains(host) else { throw URLError(.timedOut) }
                 let json = """
                     {"meta":{"id":"\(id)","type":"tv","videos":[
-                        {"id":"early","title":"Earlier","released":"2027-01-15T08:00:00Z"},
-                        {"id":"current","title":"\(host)","released":"2027-01-15T08:10:00Z"}]}}
+                        {"id":"early","title":"Earlier","released":"\(year)-01-15T08:00:00Z"},
+                        {"id":"current","title":"\(host)","released":"\(year)-01-15T08:10:00Z"}]}}
                     """
                 return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
             }
@@ -212,10 +213,17 @@ enum LiveGuideTests {
               titles(b) == ["b"] && requests.filter { $0 == "b" }.count == 2)
         now = now.addingTimeInterval(30)
         reject = []
+        year = "2026"
         guide.request(b)
         await drain()
         check("kept rows do not make the failed refresh count as fresh",
-              requests.filter { $0 == "b" }.count == 3 && titles(b).last == "b")
+              requests.filter { $0 == "b" }.count == 3 && titles(b) == ["b"])
+        now = now.addingTimeInterval(30)
+        year = "2027"
+        guide.request(b)
+        await drain()
+        check("an entirely expired HTTP 200 does not replace the on-air row or delay recovery",
+              requests.filter { $0 == "b" }.count == 4 && titles(b).last == "b")
         now = base.addingTimeInterval(4_200)
         id = "another-channel"
         guide.request(b)
@@ -226,6 +234,16 @@ enum LiveGuideTests {
         guide.request(b)
         await drain()
         check("moving the clock backward cannot suppress a new lookup", titles(b).last == "b")
+        let before = requests.count
+        let renamed = LiveGuideChannel(id: "1", type: "tv", name: "Renamed", logo: nil, addonBase: a.addonBase)
+        let unique = LiveGuideChannel(id: "1", type: "tv", name: b.name, logo: nil, addonBase: b.addonBase)
+        listed = [renamed, unique]
+        guide.request(a)
+        guide.request(b)
+        await drain()
+        check("renamed listings and changed legacy ambiguity retire even fresh rows without a read",
+              requests.count == before && guide.schedules[a] == nil && guide.schedules[b] == nil)
+        listed = nil
 
         let retiring = model()
         wait = true
@@ -249,5 +267,22 @@ enum LiveGuideTests {
         next.request(a)
         await drain()
         check("a new viewer has an independent retry budget", requests.count == 5 && next.schedules[a] != nil)
+
+        held = []
+        requests = []
+        wait = true
+        let mounted = model()
+        six.forEach { mounted.request($0) }
+        await drain()
+        mounted.suspendReads()
+        wait = false
+        held.forEach { $0.resume() }
+        await drain()
+        check("popping the guide discards late responses and leaves queued stations untouched",
+              requests.count == 4 && mounted.schedules.isEmpty)
+        mounted.request(six[0])
+        await drain()
+        check("reopening the guide can read a previously cancelled station",
+              requests.count == 5 && mounted.schedules[six[0]] != nil)
     }
 }

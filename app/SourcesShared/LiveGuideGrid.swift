@@ -4,12 +4,15 @@ import Combine
 extension LiveGuideChannel {
     /// The guide's channels: every live catalog row's items, unique, in row order. A row id is
     /// `<add-on manifest URL>|<type>|<catalog>`, which names the add-on that serves each channel's schedule.
-    static func channels(from rows: [CoreBoardRow], matching channel: LiveGuideChannel? = nil) -> [LiveGuideChannel] {
+    static func channels(from rows: [CoreBoardRow], matching station: LiveGuideChannel? = nil) -> [LiveGuideChannel] {
         LiveGuidePolicy.channels(from: rows.map { row in
-            // During launch only matching IDs can alter this station's provider or unique alias.
-            let items = channel.map { choice in row.items.filter { $0.type == choice.type && $0.id == choice.id } } ?? row.items
-            return (base: base(of: row),
-                    items: items.map { (id: $0.id, type: $0.type, name: $0.name, logo: $0.logo ?? $0.poster) })
+            (base: base(of: row),
+             items: row.items.compactMap { item in
+                 // Recheck the row and every provider that can claim its alias without hashing
+                 // the entire guide for each individual response.
+                 if let station, station.id != item.id || station.type != item.type { return nil }
+                 return (id: item.id, type: item.type, name: item.name, logo: item.logo ?? item.poster)
+             })
         })
     }
     static func base(of row: CoreBoardRow) -> String {
@@ -189,6 +192,7 @@ struct LiveGuideGrid: View {
     let channels: [LiveGuideChannel]
     let onOpen: (LiveGuideChannel) -> Void
     @ObservedObject private var live = LiveTVPreferences.shared
+    @ObservedObject private var core = CoreBridge.shared
 
     private struct Viewer: Hashable {
         let binding: UUID
@@ -196,8 +200,9 @@ struct LiveGuideGrid: View {
     }
 
     var body: some View {
-        ViewerGuideGrid(channels: channels, onOpen: onOpen)
-            .id(Viewer(binding: live.binding, registry: CoreBridge.shared.nativeRegistryBinding?.generation))
+        let listed = Set(LiveGuideChannel.channels(from: core.liveBoardRows))
+        ViewerGuideGrid(channels: channels.filter(listed.contains), onOpen: onOpen)
+            .id(Viewer(binding: live.binding, registry: core.nativeRegistryBinding?.generation))
     }
 }
 
@@ -211,10 +216,7 @@ private struct ViewerGuideGrid: View {
         self.onOpen = onOpen
         let access = LiveStationAccess()
         _model = StateObject(wrappedValue: LiveGuideModel(current: { access.isCurrent }, listed: { channel in
-            CoreBridge.shared.liveBoardRows.contains { row in
-                LiveGuideChannel.base(of: row) == channel.addonBase &&
-                    row.items.contains { $0.id == channel.id && $0.type == channel.type }
-            }
+            LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: channel).contains(channel)
         }))
     }
     @StateObject private var numberEntry = LiveChannelNumberModel()
@@ -250,7 +252,7 @@ private struct ViewerGuideGrid: View {
                                                  schedule: admitted ? model.schedules[channel] : nil, window: window,
                                                  pointsPerMinute: pointsPerMinute, trackWidth: trackWidth, now: now, onOpen: open)
                                         .id(channel) // retire old preview actions on a same-key provider replacement
-                                        .task(id: now) { model.request(channel) }
+                                        .task(id: now) { if !Task.isCancelled { model.request(channel) } }
                                 }
                             }
                             .overlay(alignment: .topLeading) { nowLine(pointsPerMinute: pointsPerMinute) }
@@ -264,6 +266,7 @@ private struct ViewerGuideGrid: View {
         .modifier(LiveChannelNumberKeys(model: numberEntry, channels: channels, open: open))
 #endif
         .onReceive(tick) { now = $0 }
+        .onDisappear { model.suspendReads() }
     }
 
     /// Opening a channel from the guide, by programme, number or the previous-channel chip, also files it in
