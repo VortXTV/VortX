@@ -1395,7 +1395,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // ---- auto-hide ----
   const show = () => {
-    stage.classList.remove("pl-hidden");
+    if (stage.classList.contains("pl-hidden")) {
+      stage.classList.remove("pl-hidden");
+      renderer.controlsChanged();
+    }
     window.clearTimeout(hideTimer);
     if (!video.paused && !openMenu && previewTime === null) hideTimer = window.setTimeout(hideNow, HIDE_AFTER_MS);
   };
@@ -1408,6 +1411,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     clearChannelPreview();
     window.clearTimeout(hideTimer);
     stage.classList.add("pl-hidden");
+    renderer.controlsChanged();
     return true;
   };
   hideActiveControls = hideNow;

@@ -9,6 +9,10 @@ function horizontal(cue: TextTrackCue): cue is VTTCue {
   return "snapToLines" in cue && "line" in cue && !(cue as VTTCue).vertical && !(cue as VTTCue).region;
 }
 
+function automaticLine(cue: TextTrackCue | Placement): boolean {
+  return "line" in cue && cue.line === "auto" && cue.snapToLines && (cue.lineAlign ?? "start") === "start";
+}
+
 // Percentage lines are measured in the visible video. Leave room for two lines and both bars,
 // including when the picture is letterboxed. The browser lays out and wraps the actual text.
 function lineFor(video: HTMLVideoElement, stage: HTMLElement, style: CaptionLook): number {
@@ -23,8 +27,8 @@ function lineFor(video: HTMLVideoElement, stage: HTMLElement, style: CaptionLook
   return style.position === "top" ? top : style.position === "raised" ? Math.max(top, bottom - 17) : bottom;
 }
 
-/** Never disable a track or replace its text. Only borrow the placement of visible, horizontal
- *  text cues while the viewer explicitly asks. Keep the originals for reset and source disposal. */
+/** Explicit positioning can move horizontal text. Automatic positioning only borrows a
+ *  default cue while the controls are visible. Preserve authored placement and timing. */
 export function mountCaptions(video: HTMLVideoElement, stage: HTMLElement, editor: ReturnType<typeof captionEditor>,
   capabilityChanged: () => void) {
   let borrowed: { cue: VTTCue; old: Placement } | null = null;
@@ -56,7 +60,14 @@ export function mountCaptions(video: HTMLVideoElement, stage: HTMLElement, edito
       if (!track || external()) note = "Preview only. Position is unavailable without a local text track.";
       else if (active && active.length > 1) note = "Position is unavailable for simultaneous cues. Their original layout is kept.";
       else if (!candidate || !horizontal(candidate)) note = "Position is available only for horizontal text cues.";
-      const cue = !note && style.position !== "auto" ? active?.[0] : null;
+      const visible = !note && available ? active?.[0] : null;
+      const original = borrowed && borrowed.cue === visible ? borrowed.old : visible;
+      const lift = style.position === "auto" && (track?.kind === "captions" || track?.kind === "subtitles") &&
+        visible && horizontal(visible) && typeof visible.text === "string" &&
+        original && automaticLine(original) && (visible.position ?? "auto") === "auto" &&
+        (visible.positionAlign ?? "auto") === "auto" && (visible.align ?? "center") === "center" &&
+        (visible.size ?? 100) === 100 && !stage.classList.contains("pl-hidden");
+      const cue = style.position !== "auto" || lift ? visible : null;
       if (borrowed && borrowed.cue !== cue) restore();
       if (cue && horizontal(cue)) {
         const line = lineFor(video, stage, style);
@@ -67,7 +78,9 @@ export function mountCaptions(video: HTMLVideoElement, stage: HTMLElement, edito
         if (cue.line !== line || cue.snapToLines) throw Error();
       }
     } catch {
-      note = "Position is unavailable for this track.";
+      // A refused automatic adjustment leaves the browser in charge. An explicit
+      // position request also needs to explain the limitation in the menu.
+      if (style.position !== "auto") note = "Position is unavailable for this track.";
       restore();
     } finally { updating = false; }
     if (status !== note) { status = note; capabilityChanged(); }
@@ -106,7 +119,7 @@ export function mountCaptions(video: HTMLVideoElement, stage: HTMLElement, edito
   const offProfile = onProfilesChange(refresh), offAccount = onSessionAuthority(refresh);
   refresh();
   return {
-    refresh, status: () => status,
+    refresh, controlsChanged: positionIfCurrent, status: () => status,
     dispose() {
       disposed = true;
       size?.disconnect();
