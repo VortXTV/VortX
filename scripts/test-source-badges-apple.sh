@@ -16,6 +16,8 @@ for key in ("shapes", "runStyles", "badges", "lookup"):
     assert copy[key]==fixture[key], f"Apple {key} differ from the shared fixture"
 assert copy["languages"]==fixture["conventions"]["languageNames"]
 assert copy["swatches"]==fixture["colour"]["swatches"]
+source_model=pathlib.Path("app/SourcesShared/SourceListModel.swift").read_text()
+assert "torbox?.retireSwarmCounts(hits)" in source_model.split("Publishers.CombineLatest(debridCache.$cachedHashes")[0]
 backup=pathlib.Path("app/SourcesShared/SettingsBackup.swift").read_text()
 assert "fileDomain(full, badgeOwnerPrefix: badgeOwnerPrefix)" in backup, "file export must include per-profile badge choices"
 settings=pathlib.Path("app/SourcesiOS/iOSSettingsView.swift").read_text()

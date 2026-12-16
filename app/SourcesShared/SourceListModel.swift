@@ -420,6 +420,11 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         self.debridCache = debridCache
         debridCache.observeFileHits = { [weak self] in self?.observeFileHits($0) }
         self.jsProvider = jsProvider
+        // Consume admitted hits synchronously, before a later episode replaces the snapshot.
+        // This only withdraws a previously spoken count, without issuing a cache request.
+        debridCache.$cachedHashes
+            .sink { [weak torbox] hits in torbox?.retireSwarmCounts(hits) }
+            .store(in: &subscriptions)
         // Deliver after @Published's willSet, then read the current-credential snapshot. Queued
         // emissions cannot restore another account's retained cache facts. No new provider requests.
         Publishers.CombineLatest(debridCache.$cachedHashes, debridCache.$cachedUsenetURLs)

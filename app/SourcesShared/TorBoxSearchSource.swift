@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// TorBox SEARCH-as-a-source: a lightweight client for `search-api.torbox.app` (a PUBLIC, IP-rate-limited
@@ -123,7 +124,7 @@ enum TorBoxSearch {
             enum CodingKeys: String, CodingKey {
                 case hash, magnet, nzb, link, size, age, type, title, cached
                 case url, externalUrl, ytId, nzbUrl, nzbUrls, fileIdx
-                case servers, fileMustInclude, vortxProvider
+                case servers, fileMustInclude, vortxProvider, behaviorHints, requestHeaders
                 case rawTitle = "raw_title"
                 case lastKnownSeeders = "last_known_seeders"
             }
@@ -154,7 +155,7 @@ enum TorBoxSearch {
                 type = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? nil
                 cached = (try? c.decodeIfPresent(Bool.self, forKey: .cached)) ?? nil
                 let otherRoutes: [CodingKeys] = [.url, .nzb, .link, .externalUrl, .ytId, .nzbUrl, .nzbUrls, .fileIdx,
-                                                 .servers, .fileMustInclude, .vortxProvider]
+                                                 .servers, .fileMustInclude, .vortxProvider, .behaviorHints, .requestHeaders]
                 func present(_ key: CodingKeys) -> Bool {
                     c.contains(key) && (try? c.decodeNil(forKey: key)) != true
                 }
@@ -399,7 +400,8 @@ final class TorBoxSearchSource: ObservableObject {
                     continue
                 }
                 guard let count = row.waitingSeeders, (1...1_000_000).contains(count),
-                      let time = row.waitingObservedAt else { continue }
+                      let time = row.waitingObservedAt,
+                      confirmedAt[hash].map({ $0 < time }) ?? true else { continue }
                 checkedAt = min(time, checkedAt ?? time)
                 checkedCounts[hash] = count
             }
@@ -408,12 +410,43 @@ final class TorBoxSearchSource: ObservableObject {
     private var checkedCounts: [String: Int] = [:]
     private var checkedAt: Date?
 
+    // Remember a later account hit across episode changes. A hit supersedes only
+    // older observations of its hash and never causes a search or a re-ranking.
+    private var confirmedAt: [String: Date] = [:]
+    func retireSwarmCounts(_ hits: Set<String>) {
+        guard !hits.isEmpty, currentOwnerToken != nil else { return }
+        let now = Date()
+        confirmedAt = confirmedAt.filter { now.timeIntervalSince($0.value) < 120 }
+        for hash in hits {
+            confirmedAt[hash] = now
+            checkedCounts.removeValue(forKey: hash)
+        }
+    }
+
+    // Re-entering the picker or changing PIN / audience need not rotate the account.
+    // The search cache keeps the original selection, including for in-flight requests.
+    private struct Viewer: Equatable {
+        let account: UUID
+        let selection: UUID
+    }
+    private var selection = UUID()
+    private var viewerSubscriptions = Set<AnyCancellable>()
+    private var currentViewer: Viewer? {
+        let store = ProfileStore.shared
+        guard let id = store.activeID, !store.needsPicker, store.profiles.contains(where: { $0.id == id }),
+              let account = LegacyWatchOwnership.captureApplicationEpoch() else { return nil }
+        return Viewer(account: account, selection: selection)
+    }
+    private func retireViewer() {
+        selection = UUID()
+        if !checkedCounts.isEmpty { objectWillChange.send() }
+    }
+
     /// The account search is the only issuer. Its session cache retains the original sample time.
     func currentSwarmCounts(now: Date = Date()) -> [String: Int] {
         guard let checkedAt, checkedAt <= now, now.timeIntervalSince(checkedAt) < 120,
-              currentOwnerToken != nil, let key = shownKey, let epoch = cache[key]?.viewer,
-              ProfileStore.shared.activeID != nil, !ProfileStore.shared.needsPicker,
-              LegacyWatchOwnership.captureApplicationEpoch() == epoch else { return [:] }
+              currentOwnerToken != nil, let key = shownKey, let viewer = cache[key]?.viewer,
+              currentViewer == viewer else { return [:] }
         return checkedCounts
     }
     /// Monotonic epoch bumped whenever `streams` is REPLACED. `SourceListModel` folds this into its
@@ -463,7 +496,7 @@ final class TorBoxSearchSource: ObservableObject {
     /// Session cache of completed results, keyed by "imdb|season|episode". A hit re-publishes with no network,
     /// so browsing back and forth never re-hits the TorBox scraper. Re-hitting on every open is exactly what
     /// exhausts the account's small daily search allowance and trips its ~24h `cooldown_until`.
-    private var cache: [String: (rows: [CoreStream], viewer: UUID?)] = [:]
+    private var cache: [String: (rows: [CoreStream], viewer: Viewer?)] = [:]
     /// The 429/request-failure backoff itself is NOT instance state anymore: it lives in the shared
     /// `ProviderCircuitBreaker`, keyed by the provider account. This type is a per-detail-view
     /// `@StateObject`, so a `cooldownUntil` kept HERE was forgotten every time a view was torn down and
@@ -535,6 +568,20 @@ final class TorBoxSearchSource: ObservableObject {
                 sourceID: breakerSourceID
             )
         }
+        let store = ProfileStore.shared
+        store.$pickedThisLaunch.dropFirst().sink { [weak self] picked in
+            if !picked { self?.retireViewer() }
+        }.store(in: &viewerSubscriptions)
+        store.$profiles.dropFirst().sink { [weak self] roster in
+            let profiles = ProfileStore.shared
+            guard let id = profiles.activeID, let before = profiles.profiles.first(where: { $0.id == id }),
+                  let after = roster.first(where: { $0.id == id }),
+                  before.isKids == after.isKids, before.pin == after.pin,
+                  profiles.pickedThisLaunch || roster.count == 1 else {
+                self?.retireViewer()
+                return
+            }
+        }.store(in: &viewerSubscriptions)
     }
 
     func settlementState(for contentID: String?) -> SourceContributorSettlement {
@@ -566,6 +613,7 @@ final class TorBoxSearchSource: ObservableObject {
     private func retireOwner() {
         clearResults()
         cache.removeAll()
+        confirmedAt.removeAll()
         owner = nil
     }
 
@@ -596,7 +644,7 @@ final class TorBoxSearchSource: ObservableObject {
             clearResults(); return
         }
         let fetchKey = target.contentID
-        let viewer = ProfileStore.shared.needsPicker ? nil : LegacyWatchOwnership.captureApplicationEpoch()
+        let viewer = currentViewer
         let circuitKnownOpen = Self.knownCircuitOpenUntil.map { $0 > Date() } ?? false
         // New title: publish its cached results (or clear), so the prior title's streams never linger.
         if fetchKey != shownKey {

@@ -21,17 +21,13 @@
 //
 // This exercises the shipped descriptor, wire encoding, served-row filter, merge, and resume polling logic.
 
+import Combine
 import Foundation
 
 // MARK: - Minimal app dependency stubs
 
-@propertyWrapper
-struct Published<Value> {
-    var wrappedValue: Value
-    init(wrappedValue: Value) { self.wrappedValue = wrappedValue }
-}
-
-protocol ObservableObject: AnyObject {}
+typealias Published<Value> = Combine.Published<Value>
+typealias ObservableObject = Combine.ObservableObject
 
 // The client also references the separate subtitle contribution path. This
 // torrent-only fixture must never resume a task or grant an account capability.
@@ -137,8 +133,16 @@ enum MoatConsent {
 @MainActor
 final class ProfileStore {
     static let shared = ProfileStore()
-    var activeID: UUID? = UUID()
-    var needsPicker = false
+    struct Profile {
+        var id = UUID()
+        var isKids = false
+        var pin: String?
+    }
+    @Published var profiles = [Profile()]
+    @Published var pickedThisLaunch = true
+    var activeID: UUID?
+    var needsPicker: Bool { !pickedThisLaunch }
+    init() { activeID = profiles[0].id }
 }
 
 enum DebridService: String, CaseIterable { case realDebrid, allDebrid, premiumize, torBox }

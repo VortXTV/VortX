@@ -12,15 +12,11 @@
 // minimal stubs, so the test exercises transport suppression, publication ownership, and merge fencing without
 // an account, a network request, or an Xcode test target.
 
+import Combine
 import Foundation
 
-@propertyWrapper
-struct Published<Value> {
-    var wrappedValue: Value
-    init(wrappedValue: Value) { self.wrappedValue = wrappedValue }
-}
-
-protocol ObservableObject: AnyObject {}
+typealias Published<Value> = Combine.Published<Value>
+typealias ObservableObject = Combine.ObservableObject
 
 struct CoreStream: Codable, Equatable {
     var waitingObservedAt: Date?
@@ -61,8 +57,16 @@ enum LegacyWatchOwnership {
 @MainActor
 final class ProfileStore {
     static let shared = ProfileStore()
-    var activeID: UUID? = UUID()
-    var needsPicker = false
+    struct Profile {
+        var id = UUID()
+        var isKids = false
+        var pin: String?
+    }
+    @Published var profiles = [Profile()]
+    @Published var pickedThisLaunch = true
+    var activeID: UUID?
+    var needsPicker: Bool { !pickedThisLaunch }
+    init() { activeID = profiles[0].id }
 }
 
 @MainActor
@@ -320,6 +324,10 @@ struct TorBoxIdentityBoundaryTests {
             """.utf8)
             return TorBoxSearch.decodeStreams(data, imdbId: "tt1", checkedTorrents: checked, now: now)?.first
         }
+        for field in ["behaviorHints", "requestHeaders"] {
+            let item = decode(#""cached":false,"last_known_seeders":7,"\#(field)":{"other":"selector"}"#)
+            expect(item != nil && item?.waitingObservedAt == nil, "a mixed transport drops the count but keeps the row")
+        }
         let row = decode(#""cached":false,"last_known_seeders":0,"age":"P7DT1M""#)
         expect(row?.waitingSeeders == 0 && row?.waitingAgeSeconds == 604_860 && row?.waitingObservedAt == now,
                "a checked miss records only the explicit seed count and age")
@@ -466,6 +474,44 @@ struct TorBoxIdentityBoundaryTests {
                "current viewer can use a live count")
         expect(scoped.currentSwarmCounts(now: checked.addingTimeInterval(-1)).isEmpty &&
                scoped.currentSwarmCounts(now: checked.addingTimeInterval(120)).isEmpty, "no future or expired counts")
+        // An account hit supersedes an earlier miss. Another episode can replace the account's
+        // snapshot, but a title-cache revisit must never restore the old count or issue a search.
+        let sample = privateRow
+        let measuredHash = String(repeating: "a", count: 40)
+        for change in ["hit", "child", "pin", "picker"] {
+            var calls = 0
+            let measured = TorBoxSearchSource(
+                fetchStreams: { _, _ in calls += 1; return (streams: [sample], failure: nil) },
+                hasKey: { true }, keyProvider: { "test-key" }
+            )
+            measured.refresh(target: targetA)
+            await waitUntil { measured.streams == [sample] }
+            expect(measured.currentSwarmCounts()[measuredHash] == 2, "live before \(change)")
+            switch change {
+            case "hit":
+                measured.retireSwarmCounts([String(repeating: "b", count: 40)])
+                expect(measured.currentSwarmCounts()[measuredHash] == 2, "a different hit preserves a valid count")
+                measured.retireSwarmCounts([measuredHash])
+                expect(measured.currentSwarmCounts().isEmpty, "a verified cache hit retires the measured miss")
+                measured.retireSwarmCounts([])
+            case "child":
+                ProfileStore.shared.profiles[0].isKids = true
+                expect(measured.currentSwarmCounts().isEmpty, "same ID with a new audience has no old count")
+                ProfileStore.shared.profiles[0].isKids = false
+            case "pin":
+                ProfileStore.shared.profiles[0].pin = "fixture"
+                ProfileStore.shared.profiles[0].pin = nil
+            default:
+                ProfileStore.shared.pickedThisLaunch = false
+                ProfileStore.shared.pickedThisLaunch = true
+            }
+            expect(measured.currentSwarmCounts().isEmpty, "no restored count after \(change)")
+            measured.clearResults()
+            measured.refresh(target: targetA)
+            expect(measured.streams == [sample] && measured.currentSwarmCounts().isEmpty && calls == 1,
+                   "a title revisit after \(change) keeps the source without a count or new search")
+        }
+
         DebridKeys.shared.revision += 1
         expect(scoped.currentSwarmCounts().isEmpty, "rotated key retires the count immediately")
         expect(scoped.merged(into: [], for: targetA).isEmpty, "rotated provider keys immediately retire previous rows")
@@ -487,9 +533,9 @@ struct TorBoxIdentityBoundaryTests {
         }
         await waitUntil { scoped.streams == [privateRow] }
         let profile = ProfileStore.shared.activeID
-        ProfileStore.shared.needsPicker = true
+        ProfileStore.shared.pickedThisLaunch = false
         expect(scoped.currentSwarmCounts().isEmpty, "the profile picker has no viewer")
-        ProfileStore.shared.needsPicker = false
+        ProfileStore.shared.pickedThisLaunch = true
         ProfileStore.shared.activeID = UUID()
         LegacyWatchOwnership.epoch = UUID()
         expect(scoped.currentSwarmCounts().isEmpty, "a different viewer cannot see the previous count")
