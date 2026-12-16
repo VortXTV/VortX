@@ -3009,6 +3009,7 @@ struct iOSLibraryView: View {
     enum LibraryRoute: Hashable {
         case downloads
         case readyDownloads(ReadyDownloadsViewer)
+        case peerSource(DownloadManager.PeerReturn)
         case queue        // the download-queue manager (reorder / pause / concurrency), pushed from Downloads
         case watchlist
         case smartCollections
@@ -3257,6 +3258,7 @@ struct iOSLibraryView: View {
                 case .downloads: iOSDownloadsScreen()
                 case .queue: DownloadQueueView()
                 case .readyDownloads(let viewer): iOSDownloadsScreen(readyViewer: viewer)
+                case .peerSource(let selection): PeerDownloadDestination(selection: selection)
                 case .watchlist: CinemaWatchlist(onOpen: handleTap, onWatch: watchFromQuickView)
                 case .smartCollections: iOSSmartCollectionsView(onOpen: handleTap)
                 case .networkShares: iOSNetworkSharesView(onPlay: { downloadPlayer = $0 })
@@ -3995,6 +3997,8 @@ struct DownloadsView: View {
                     iconButton("arrow.clockwise", action.rawValue) {
                         manager.perform(action, for: record)
                     }
+                } else if let selection = manager.peerReturn(for: record) {
+                    PeerDownloadLink(selection: selection)
                 }
             case .completed:
                 iconButton("play.fill", "Play") { play(record) }

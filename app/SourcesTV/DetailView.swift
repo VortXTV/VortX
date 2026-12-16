@@ -28,6 +28,7 @@ struct DetailView: View {
     let type: String
     let id: String
     var autoPlayOnAppear = false
+    var suppressPreferenceAutoPlay = false
     var randomPlayIntent: RandomPickPlayIntent? = nil
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
     private struct TVRandomSeriesPlayRoute {
@@ -1519,7 +1520,7 @@ struct DetailView: View {
                                                initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
                                                autoPlayOnAppear: autoPlayOnAppear, randomPlayIntent: randomPlayIntent,
                                                playbackQueueToken: playbackQueueToken,
-                                               randomPlayMetadata: fencedMeta, suppressPreferenceAutoPlay: randomPlayIntent != nil,
+                                               randomPlayMetadata: fencedMeta, suppressPreferenceAutoPlay: suppressPreferenceAutoPlay || randomPlayIntent != nil,
                                                secondaryAction: hasFullTrailer(m, explicit: true) ? AnyView(trailerChip(m)) : nil,
                                                titleShareURL: titleShareURL,
                                                onDetailMove: { direction, region in

@@ -303,6 +303,10 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     /// an index written before this field (Codable-compatible).
     var ownerAccountID: String? = nil
 
+    /// A fresh source may be selected only from the original viewer's own public catalog.
+    /// Older transfers have no viewer proof and never gain this shortcut.
+    var peerProfileID: UUID? = nil
+
     /// Set when the download was queued while no account was signed in. Every download queued since owners
     /// are recorded names its account or carries this mark, so a record with neither was written before:
     /// nobody knows who queued it, and an account boundary ends it while it is unfinished.

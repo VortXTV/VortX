@@ -216,6 +216,14 @@ struct TVDownloadsView: View {
                             manager.perform(action, for: record)
                         }
                         .focused($retryFocus, equals: .action(record.id))
+                    } else if let selection = manager.peerReturn(for: record) {
+                        NavigationLink {
+                            PeerDownloadDestination(selection: selection)
+                        } label: {
+                            Label("Choose source", systemImage: "list.bullet.rectangle")
+                        }
+                        .buttonStyle(ChipButtonStyle())
+                        .focused($retryFocus, equals: .unavailable(record.id))
                     } else {
                         // Keep a harmless focus target in the revoked action's place, next to Delete.
                         Label("Unavailable", systemImage: "lock.fill")

@@ -75,6 +75,7 @@ enum AppleNativeDownloadLeaseTests {
         source += models + "\n" + classifier + "\n"
         if baseline.isEmpty {
             source += try read("app/SourcesShared/DownloadAccountBoundary.swift") + "\n"
+            source += try read("app/SourcesShared/VortXLink.swift") + "\n"
             source += try function(manager, "enum HLSBackgroundRecoveryPolicy") + "\n"
         }
         source += try section(manager, "enum DownloadStartDisposition:", "/// The file-writing core")
@@ -265,10 +266,21 @@ final class CredentialScopeRegistry: @unchecked Sendable {
     static var nativeDownloadPublication: UUID? = UUID()
 }
 @MainActor enum PlaybackSettings { static var torrentsDisabled = false }
-struct PlaybackMutationTarget {
-    let generation: Int?
-    @MainActor static func capture(core: CoreBridge) -> Self { Self(generation: core.generation) }
-    @MainActor func stillOwnsCurrentContext(core: CoreBridge) -> Bool { generation != nil && generation == core.generation }
+@MainActor final class ProfileStore {
+    struct Viewer { var id = UUID(); var isKids = false }
+    static let shared = ProfileStore()
+    var active: Viewer? = Viewer()
+    var activeID: UUID? { active?.id }
+    var needsPicker = false
+}
+enum PlaybackMutationTarget: Hashable {
+    struct Binding: Hashable { let generation: Int; let profileID: UUID }
+    case native(Binding?)
+    @MainActor static func capture(core: CoreBridge) -> Self {
+        guard let generation = core.generation, let id = ProfileStore.shared.activeID else { return .native(nil) }
+        return .native(.init(generation: generation, profileID: id))
+    }
+    @MainActor func stillOwnsCurrentContext(core: CoreBridge) -> Bool { self != .native(nil) && self == .capture(core: core) }
 }
 final class Owner: @unchecked Sendable {
     private let lock = NSLock(); private var live = true
@@ -505,7 +517,11 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
               StreamingServerConnectionPolicy.requests.count == 1)
         manager.cancel(id: interrupted.id)
         StreamingServerConnectionPolicy.requests.removeAll()
-        let row = await admit(peer)
+        let row = await admit(peer, title: meta("tt1234567"))
+        let savedRow = try JSONEncoder().encode(row)
+        let savedObject = try JSONSerialization.jsonObject(with: savedRow) as? [String: Any]
+        check("a local peer row remembers its original viewer for source selection",
+              savedObject?["peerProfileID"] as? String == ProfileStore.shared.activeID?.uuidString)
         let request = manager.taskForRecord[row.id]?.request
         check("a live selected peer downloads exact bytes with no add-on credentials",
               request?.url == peer && request?.value(forHTTPHeaderField: "Authorization") == nil &&
@@ -521,13 +537,70 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         manager.resume(id: row.id)
         check("a current pause resumes against that exact publication", manager.taskForRecord[row.id]?.started == true)
         manager.pause(id: row.id)
+        check("a current peer with a resumable lease does not offer a fresh selection",
+              manager.peerReturn(for: manager.store.record(id: row.id)!) == nil)
         NodeServer.nativeDownloadPublication = UUID()
         let paused = manager.store.record(id: row.id)!
         check("reusing a port cannot recover old peer authority", manager.retryAction(for: paused) == nil)
+        guard let route = manager.peerReturn(for: paused) else { check("a retired peer offers its original title", false); return }
+        check("a retired movie offers only its public title", route.titleID == "tt1234567" && route.episode == nil &&
+              manager.peerTitle(for: route) == paused)
+        let profiles = ProfileStore.shared
+        let viewer = profiles.active
+        profiles.active?.isKids = true
+        check("a kids profile cannot open a former source selection", manager.peerTitle(for: route) == nil)
+        profiles.active = .init()
+        check("another profile on the same account cannot select the source",
+              manager.peerReturn(for: paused) == nil && manager.peerTitle(for: route) == nil)
+        profiles.active = viewer
+        profiles.needsPicker = true
+        check("the picker retires open downloads", manager.peerTitle(for: route) == nil)
+        profiles.needsPicker = false
+        CoreBridge.shared.generation = (CoreBridge.shared.generation ?? 0) + 1
+        check("returning to the profile requires a new tap", manager.peerTitle(for: route) == nil &&
+              manager.peerReturn(for: paused) != nil)
+        for alter in [
+            { (r: inout DownloadRecord) in r.peerProfileID = nil },
+            { $0.ownerUnknown = true }, { $0.heldForOwner = true }, { $0.headers = ["Cookie": "test"] },
+            { $0.remoteURL = DownloadManager.nativeSourceMarker }, { $0.state = .completed },
+            { $0.ownerAccountID = UUID().uuidString; $0.queuedSignedOut = nil }
+        ] {
+            var replaced = paused
+            alter(&replaced)
+            manager.store.update(id: row.id) { $0 = replaced }
+            check("no selection after ownership, transport or state changed", manager.peerReturn(for: replaced) == nil)
+        }
+        manager.store.update(id: row.id) { $0 = paused }
         manager.resume(id: row.id)
         check("a stale button cannot restart a peer", manager.taskForRecord[row.id] == nil &&
               manager.store.record(id: row.id)?.state == .failed)
         manager.cancel(id: row.id)
+        check("a removed row cannot be selected from an old view", manager.peerReturn(for: paused) == nil)
+        let episode = PlaybackMeta(libraryId: "tt1234567", videoId: "tt1234567:0:2", type: "series",
+                                   name: "Series", poster: nil, season: 0, episode: 2)
+        for item in [episode, meta("private:collection"), PlaybackMeta(libraryId: episode.libraryId,
+                    videoId: "tt1234567:0:1", type: "series", name: episode.name, poster: nil, season: 0, episode: 2)] {
+            let accepted = await admit(peer, title: item)
+            manager.pause(id: accepted.id)
+            NodeServer.nativeDownloadPublication = UUID()
+            let choice = manager.peerReturn(for: manager.store.record(id: accepted.id)!)
+            if item.videoId == episode.videoId {
+                let correct = VortXLink.EpisodeRow(id: item.videoId, season: 0, episode: 2)
+                let alternate = VortXLink.EpisodeRow(id: "another", season: 0, episode: 2)
+                let conflict = VortXLink.EpisodeRow(id: item.videoId, season: 1, episode: 2)
+                check("the exact selected special opens its own source list", choice?.episode == .init(season: 0, episode: 2) &&
+                      choice?.episodeIndex(type: item.type, id: item.libraryId, rows: [correct]) == 0)
+                for rows in [[], [alternate], [correct, alternate], [conflict, correct], [correct, correct]] {
+                    check("missing, changed or ambiguous videos cannot select another episode",
+                          choice?.episodeIndex(type: item.type, id: item.libraryId, rows: rows) == nil)
+                }
+                check("unrelated metadata is ignored", choice?.episodeIndex(type: "movie", id: item.libraryId, rows: [correct]) == nil &&
+                      choice?.episodeIndex(type: item.type, id: "tt0000001", rows: [correct]) == nil)
+            } else {
+                check("private titles and contradictory episode rows stay unavailable", choice == nil)
+            }
+            manager.cancel(id: accepted.id)
+        }
         StreamingServerConnectionPolicy.requests.removeAll()
         let declined = await manager.download(stream: stream, meta: meta(), resolvedURL: peer, sourceName: nil,
                                               qualityText: nil, nativeOwner: NativeDownloadOwner(), replacingDownloadID: UUID())

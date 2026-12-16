@@ -142,6 +142,11 @@ struct NativeDownloadOwner {
         return !Task.isCancelled && target.stillOwnsCurrentContext(core: CoreBridge.shared)
     }
 
+    var peerProfileID: UUID? {
+        guard case .native(let binding?) = target, isCurrent else { return nil }
+        return binding.profileID
+    }
+
     /// True while the owner that made the request still owns the device. The owner, not one binding of its
     /// credentials: the same account bound again with nobody in between (a restore bind that lands late, or
     /// the same account signing in again over itself) still owns what it requested. A sign-out or another
@@ -322,6 +327,63 @@ final class DownloadManager: NSObject, ObservableObject {
     static let nativeSourceMarker = "vortx-native-usenet:reselect-required"
     static let peerSourceMarker = "vortx-native-peer:reselect-required"
     private static let peerSourceExpired = String(localized: "The local streaming session ended. Choose a source again to download this title.")
+
+    /// A local navigation request. No saved stream, provider, file index or transport is carried.
+    struct PeerReturn: Hashable {
+        let recordID: UUID
+        let profileID: UUID
+        let owner: PlaybackMutationTarget
+        let titleID: String
+        let episode: VortXLink.Episode?
+
+        /// A duplicate coordinate or a changed video ID must never pick a neighbouring episode.
+        func episodeIndex(type: String, id: String, rows: [VortXLink.EpisodeRow]) -> Int? {
+            guard type == "series", id == titleID, let episode else { return nil }
+            let videoID = "\(titleID):\(episode.season):\(episode.episode)"
+            var match: Int?
+            for (index, row) in rows.enumerated() {
+                let coordinate = row.season == episode.season && row.episode == episode.episode
+                if coordinate || row.id == videoID {
+                    guard coordinate, row.id == videoID, match == nil else { return nil }
+                    match = index
+                }
+            }
+            return match
+        }
+    }
+
+    func peerReturn(for record: DownloadRecord) -> PeerReturn? {
+        guard record.remoteURL == Self.peerSourceMarker, record.isTorrent, record.headers == nil,
+              record.state == .failed || record.state == .paused, sourceExpired(for: record),
+              record.ownerUnknown != true, record.heldForOwner != true,
+              record.ownerAccountID != nil || record.queuedSignedOut == true, mayTransfer(record),
+              store.record(id: record.id) == record, let profileID = record.peerProfileID,
+              !ProfileStore.shared.needsPicker, let profile = ProfileStore.shared.active,
+              profile.id == profileID, !profile.isKids,
+              VortXLink.titleShareURL(type: record.type, id: record.contentId) != nil else { return nil }
+        let episode: VortXLink.Episode?
+        switch record.type {
+        case "movie":
+            guard record.videoId == record.contentId, record.season == nil, record.episode == nil else { return nil }
+            episode = nil
+        case "series":
+            guard let season = record.season, (0...VortXLink.maxSeason).contains(season),
+                  let number = record.episode, (1...VortXLink.maxEpisode).contains(number),
+                  record.videoId == "\(record.contentId):\(season):\(number)" else { return nil }
+            episode = .init(season: season, episode: number)
+        default: return nil
+        }
+        let owner = PlaybackMutationTarget.capture(core: CoreBridge.shared)
+        guard case .native(let binding?) = owner, binding.profileID == profileID,
+              owner.stillOwnsCurrentContext(core: CoreBridge.shared) else { return nil }
+        return .init(recordID: record.id, profileID: profileID, owner: owner,
+                     titleID: record.contentId, episode: episode)
+    }
+
+    func peerTitle(for selection: PeerReturn) -> DownloadRecord? {
+        guard let row = store.record(id: selection.recordID), peerReturn(for: row) == selection else { return nil }
+        return row
+    }
 
     private func sourceExpired(for record: DownloadRecord) -> Bool {
         let source = nativeSources[record.id]
@@ -609,6 +671,7 @@ final class DownloadManager: NSObject, ObservableObject {
             macDownloadLocationID: location)
         if let account = nativeOwner.accountID { record.ownerAccountID = account } else { record.queuedSignedOut = true }
         if localPeer, !nativeAdmissionFailed {
+            record.peerProfileID = nativeOwner.peerProfileID
             nativeSources[id] = NativeSource(url: resolvedURL, lease: nil, owner: nativeOwner,
                                              createRequest: NativeSource.createRequest(for: stream, selected: resolvedURL))
         } else if let nativeUsenetLease, !nativeAdmissionFailed {

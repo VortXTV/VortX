@@ -251,6 +251,19 @@ enum DownloadQueueActionTests {
         precondition(root.contains("if readyOnly {\n                iconButton(\"play.fill\", \"Play\") { onPlay(record) }"))
         precondition(root.contains("if !readyOnly {\n                    MacDownloadFolderButton()"))
         let tv = try String(contentsOfFile: "app/SourcesTV/TVDownloadsView.swift", encoding: .utf8)
+        let storeSource = try String(contentsOfFile: "app/SourcesShared/DownloadStore.swift", encoding: .utf8)
+        let tvDetails = try String(contentsOfFile: "app/SourcesTV/DetailView.swift", encoding: .utf8)
+        require([root, queue, tv].allSatisfy { $0.contains("manager.peerReturn(for: record)") },
+                "the expired peer action is missing from a download surface")
+        require(root.contains("case .peerSource(let selection): PeerDownloadDestination(selection: selection)") &&
+                queue.contains("NavigationLink(value: iOSLibraryView.LibraryRoute.peerSource(selection))") &&
+                tv.contains("PeerDownloadDestination(selection: selection)"), "a peer return bypasses the current navigation stack")
+        let destination = storeSource.components(separatedBy: "struct PeerDownloadDestination: View {").last ?? ""
+        require(destination.contains("manager.peerTitle(for: selection)") && destination.contains("selection.episodeIndex(") &&
+                destination.contains("CoreEpisodeStreams(") && destination.contains("iOSEpisodeStreams(") &&
+                destination.components(separatedBy: "suppressPreferenceAutoPlay: true").count >= 4 &&
+                tvDetails.contains("suppressPreferenceAutoPlay: suppressPreferenceAutoPlay || randomPlayIntent != nil"),
+                "a fresh selection could choose an unrelated episode or auto-play")
         require(tv.contains("Label(\"Unavailable\", systemImage: \"lock.fill\")") &&
                 tv.contains(".focused($retryFocus, equals: .unavailable(record.id))") &&
                 tv.contains("retryFocus = .unavailable(record.id)"), "revoking a focused retry can land on Delete")

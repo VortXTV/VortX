@@ -646,6 +646,100 @@ struct AppleDownloadedPlayback {
     }
 }
 
+/// An expired peer opens the ordinary source picker, with automatic selection disabled.
+/// Retain the exact episode once found. Its own source list replaces the shared metadata slot.
+struct PeerDownloadDestination: View {
+    let selection: DownloadManager.PeerReturn
+    @EnvironmentObject private var core: CoreBridge
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var store = DownloadStore.shared
+    @ObservedObject private var manager = DownloadManager.shared
+    @State private var retired = false
+    @State private var lookup: Lookup = .waiting
+    @State private var attempt = 0
+    @State private var resolved: EpisodeRoute?
+
+    private enum Lookup { case waiting, loading, unavailable }
+
+    private struct EpisodeRoute {
+        let meta: CoreMetaItem
+        let video: CoreVideo
+        let ordered: [CoreVideo]
+    }
+
+    var body: some View {
+        Group {
+            if !retired, let record = manager.peerTitle(for: selection) {
+                if let episode = selection.episode {
+                    if let resolved {
+                        #if os(tvOS)
+                        CoreEpisodeStreams(meta: resolved.meta, video: resolved.video, season: episode.season,
+                                           episodes: resolved.ordered, suppressPreferenceAutoPlay: true)
+                        #else
+                        iOSEpisodeStreams(meta: resolved.meta, video: resolved.video, season: episode.season,
+                                          seasonEpisodes: resolved.ordered, suppressPreferenceAutoPlay: true)
+                        #endif
+                    } else {
+                        VStack(spacing: Theme.Space.md) {
+                            if lookup != .unavailable {
+                                ProgressView("Finding episode…")
+                            } else {
+                                Text("This episode could not be matched to your catalog.")
+                                Button("Try again") { attempt += 1 }
+                                    .buttonStyle(PrimaryActionStyle())
+                            }
+                        }
+                        .task(id: attempt) {
+                            guard !Task.isCancelled, !retired, manager.peerTitle(for: selection) != nil else { return }
+                            lookup = .loading
+                            core.loadMeta(type: "series", id: selection.titleID)
+                            accept(core.metaDetails)
+                            try? await Task.sleep(for: .seconds(15))
+                            guard !Task.isCancelled else { return }
+                            lookup = .unavailable
+                        }
+                        .onReceive(core.metaDetailsPublisher) { accept($0) }
+                        #if os(macOS)
+                        .macBackAffordance()
+                        #endif
+                    }
+                } else {
+                    #if os(tvOS)
+                    DetailView(type: "movie", id: record.contentId, suppressPreferenceAutoPlay: true)
+                    #else
+                    iOSDetailView(id: record.contentId, type: "movie", title: record.name, autoPlayOnAppear: false)
+                    #endif
+                }
+            } else {
+                Text("This download is no longer available for this profile.")
+                    #if os(macOS)
+                    .macBackAffordance()
+                    #endif
+            }
+        }
+        .onReceive(profiles.$activeID) { if $0 != selection.profileID { retired = true } }
+        .onReceive(profiles.$profiles) { profiles in
+            if !profiles.contains(where: { $0.id == selection.profileID && !$0.isKids }) { retired = true }
+        }
+        .onReceive(profiles.$pickedThisLaunch.dropFirst()) { if !$0 { retired = true } }
+        .onReceive(store.$records) { rows in
+            if !rows.contains(where: { $0.id == selection.recordID }) { retired = true }
+        }
+    }
+
+    private func accept(_ details: CoreMetaDetails?) {
+        guard lookup == .loading, !retired, resolved == nil, manager.peerTitle(for: selection) != nil,
+              let path = details?.selected?.metaPath, path.resource == "meta", path.type == "series",
+              path.id == selection.titleID, let meta = details?.meta, let videos = meta.videos else { return }
+        let rows = videos.map { VortXLink.EpisodeRow(id: $0.id, season: $0.season, episode: $0.episode) }
+        guard let index = selection.episodeIndex(type: meta.type, id: meta.id, rows: rows) else { return }
+        let ordered = videos.sorted {
+            ($0.season ?? 0, $0.episode ?? 0, $0.id) < ($1.season ?? 0, $1.episode ?? 0, $1.id)
+        }
+        resolved = EpisodeRoute(meta: meta, video: videos[index], ordered: ordered)
+    }
+}
+
 /// Offline entry choices when a title route exists but its catalog metadata cannot be loaded.
 struct DownloadedTitleChoices: View {
     let copies: [AppleDownloadedPlayback]
