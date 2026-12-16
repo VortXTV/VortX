@@ -1362,3 +1362,21 @@ test("a movie file grant expires while waiting for the native queue and never de
   await pending;
   assert.deepEqual(f.urls,[]);
 });
+
+for (const [directory, declared] of [
+  ["Archive/720p", undefined], ["Archive/1280×720", "1920x1080/Film.mkv"], ["Archive", "720p/Film.mkv"],
+]) {
+  test("a movie file cannot conceal contrary quality in a folder or filename " + directory, async()=>{
+    const {f,files,row}=await filmSource("Film.mkv");
+    files.files[0].path=directory+"/Film.mkv";
+    if(declared) row.behaviorHints={filename:declared};
+    await press();
+    assert.deepEqual(f.starts,[]);
+    assert.deepEqual(f.addresses,[]);
+    assert.doesNotMatch(f.detail.textContent,/Archive/);
+    if(directory !== "Archive") assert.match(f.detail.querySelector(filmChoice).textContent,/720p/);
+    await press(filmChoice);
+    assert.deepEqual(f.starts,[6]);
+    assert.equal(f.creates.length,1);
+  });
+}

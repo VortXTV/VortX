@@ -1324,7 +1324,7 @@ function streamStatusNote(groups: RankedGroup[]): string {
     return `<div class="stream-note" data-torrent-check>
       ${movies ? `<p>Choose the movie file to play</p>${movies.map(movie =>
         `<button type="button" class="chip" data-action="choose-movie-file" data-file="${movie.index}">
-          File ${movie.index + 1} · <bdi dir="auto">${escapeHtml(movie.path)}</bdi> · ${Math.ceil(movie.length / 1048576)} MiB</button>`).join("")}`
+          File ${movie.index + 1} · <bdi dir="auto">${escapeHtml(movie.path)}</bdi>${movie.quality ? ` · ${escapeHtml(movie.quality)}` : ""} · ${Math.ceil(movie.length / 1048576)} MiB</button>`).join("")}`
       : file ? `<p>Check the file before playing this episode</p>
       <bdi dir="auto">${escapeHtml(file)}</bdi>
       <button type="button" class="btn-primary" data-action="confirm-torrent-file">Play this file</button>`
