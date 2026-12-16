@@ -613,15 +613,27 @@ class NativeSourceIndexRepositoryTest {
     }
 
     @Test fun deadlineReleasesExistingRowsOnceAndStillShowsALatePoolWithMediaServersConfigured() = runBlocking {
+        checkPoolDeadline(serverFirst = true)
+    }
+
+    @Test fun deadlineDoesNotSelectWhileTheMediaServerIsStillLoading() = runBlocking {
+        checkPoolDeadline(serverFirst = false)
+    }
+
+    private suspend fun checkPoolDeadline(serverFirst: Boolean) = kotlinx.coroutines.coroutineScope {
         SourceIndexLifecycle.invalidate()
+        val fixture = EditionFixture()
         val transport = Transport()
         val elapsed = CompletableDeferred<Unit>()
+        val deadlineSent = CompletableDeferred<Unit>()
+        val server = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         open(transport).use { session -> PoolFixture({ session }, { _, _ ->
             release.await()
             listOf(pooled())
         }).use { pool ->
             val repo = NativeCatalogRepository(sourceIndexSource = pool.source, awaitPreferredPoolDeadline = {
+                requireNotNull(currentCoroutineContext()[Job]).invokeOnCompletion { deadlineSent.complete(Unit) }
                 elapsed.await()
             }, sessionProvider = { session })
             val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(episode))
@@ -631,14 +643,25 @@ class NativeSourceIndexRepositoryTest {
             val job = async(Dispatchers.Default) {
                 repo.mediaServerStreams(detail, episode.id, wantedAddon = SourceIndexClient.GROUP_ADDON) { _, _, _, _, _ ->
                     lookups.incrementAndGet()
-                    emptyList()
+                    server.await()
+                    if (serverFirst) listOf(fixture.selection()) else emptyList()
                 }.collect { updates.send(it) }
             }
             try {
-                val early = updates.until { it.loaded == 2 }
+                // The loaded count covers add-on legs only. A linked server can finish on
+                // either side of the deadline. Force both orders without any timing sleeps.
+                val partial = updates.until { it.loaded == 2 }
+                assertFalse(partial.selectionReady)
+                val early = if (serverFirst) {
+                    server.complete(Unit)
+                    updates.until { row -> row.groups.ordinary().any { it.vortxProvider == fixture.config.id.toString() } }
+                } else partial
                 assertFalse(early.selectionReady)
                 elapsed.complete(Unit)
-                val due = updates.until { it.selectionOnly }
+                withTimeout(2_000) { deadlineSent.await() }
+                if (!serverFirst) server.complete(Unit)
+                val due = updates.until { it.selectionReady || it.selectionOnly }
+                assertEquals(serverFirst, due.selectionOnly)
                 assertTrue(due.selectionReady)
                 assertFalse(due.terminal)
                 assertEquals(early.sourcePublicationId, due.sourcePublicationId)
@@ -652,7 +675,7 @@ class NativeSourceIndexRepositoryTest {
                 assertEquals(1, lookups.get())
                 assertEquals(1, transport.streamCalls.get())
                 assertEquals(1, pool.queries.size)
-            } finally { release.complete(Unit); job.cancelAndJoin() }
+            } finally { server.complete(Unit); release.complete(Unit); job.cancelAndJoin() }
         } }
     }
 
