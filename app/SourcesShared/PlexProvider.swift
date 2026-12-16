@@ -422,11 +422,9 @@ actor PlexProvider: MediaServerProviding {
     private static func plexHeight(_ s: String?) -> Int? {
         guard let s = s?.lowercased(), !s.isEmpty else { return nil }
         switch s {
-        case "4k":   return 2160
-        case "1080": return 1080
-        case "720":  return 720
-        case "480":  return 480
-        default:     return nil
+        case "4k": return 2160
+        case "2160", "1440", "1080", "720", "576", "540", "480", "360", "240": return Int(s)
+        default: return nil
         }
     }
 }

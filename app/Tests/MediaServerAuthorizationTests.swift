@@ -729,6 +729,22 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
               "canonical scalar Plex GUID resolves only the matching parent")
         let stack = #"{"id":50,"duration":12000,"container":"mp4","Part":[{"id":51,"index":0,"key":"/library/parts/51/1/file.mp4","size":17,"duration":3000},{"id":56,"index":1,"key":"/library/parts/56/2/file.mp4","size":17,"duration":5000},{"id":54,"index":2,"key":"/library/parts/54/1/file.mp4","size":17,"duration":4000}]}"#
         let sibling = #"{"id":77,"Part":[{"id":78,"key":"/library/parts/78/1/file.mkv"}]}"#
+        let heights: [(String, Int?)] = [
+            ("1440", 1440), ("576", 576), ("540", 540), ("2160", 2160), ("360", 360),
+            ("4K", 2160), ("1080", 1080), ("720", 720), ("480", 480),
+            ("0", nil), ("+1080", nil), ("2160p", nil), ("1e3", nil), ("21600", nil),
+            ("81985529216486895", nil), ("576 ", nil), ("SD", nil)
+        ]
+        for (label, expected) in heights {
+            let field = "\"videoResolution\":\"\(label)\",\"Part\":"
+            let versions = [sibling, stack].map { $0.replacingOccurrences(of: "\"Part\":", with: field) }
+            let (matches, _) = await load(plex(versions))
+            check(matches.count == 2 && matches.allSatisfy { $0.resolution == expected },
+                  "Plex single and split edition resolution label \(label)")
+        }
+        let cropped = one.replacingOccurrences(of: "\"1080\"", with: "\"2160\"")
+        check(await load(plex([cropped])).0.first?.resolution == 1080,
+              "Plex prefers observed dimensions to a conflicting quality label")
         let (joined, dropped) = await load(plex([sibling, stack]))
         check(!dropped && joined.map(\.editionID) == ["50","77"] && joined.first?.durationMS == 12000 &&
               joined.first?.sizeBytes == 51 && joined.first?.originalPart == nil &&
@@ -807,8 +823,8 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
               "a replacement middle file revokes the whole saved position")
         let asSingle = one.replacingOccurrences(of: #""id":11"#, with: #""id":50"#)
         let stale = changed.0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
-        let single = await load(plex([asSingle]))
-        check(single.0.map(\.editionID) == ["50"] && stale != nil && stale?.open(1) == nil,
+        let singleEdition = await load(plex([asSingle]))
+        check(singleEdition.0.map(\.editionID) == ["50"] && stale != nil && stale?.open(1) == nil,
               "a single original supersedes an old assembly with the same media ID")
         ServerFixture.reset()
         ServerFixture.edit { $0.payload = plex([stack]); $0.hold = true }
