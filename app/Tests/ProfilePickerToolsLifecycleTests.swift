@@ -34,6 +34,7 @@ enum VortxAccountFileAccess { enum Failure: Error { case fixture } }
 @MainActor private final class Harness {
     typealias Model = ProfilePickerToolsController
     let model = Model()
+    var foreground = true
     var owner: Model.Owner? = .init(credential: CredentialScopeRegistry.shared.capture(), accountID: "fixture-account")
     var downloadGate: Gate<Data>?
     var readGate: Gate<Model.Selected>?
@@ -53,7 +54,7 @@ enum VortxAccountFileAccess { enum Failure: Error { case fixture } }
     nonisolated static let data = Data("fixture immutable backup".utf8)
     nonisolated static let digest = "fixture-exact-digest"
     func services() -> Model.Services {
-        .init(owner: { self.owner }, isCurrent: { self.owner == $0 }, download: {
+        .init(owner: { self.owner }, isCurrent: { self.foreground && self.owner == $0 }, download: {
             self.downloads += 1
             if let gate = self.downloadGate { return await gate.value() }
             return Self.data
@@ -118,6 +119,29 @@ enum VortxAccountFileAccess { enum Failure: Error { case fixture } }
         precondition(condition(), "owned fixture operation did not settle")
     }
     static func main() async throws {
+        do {
+            let h = Harness(), unrelated = Harness(), route = UUID()
+            h.foreground = false
+            h.model.present(route, services: h.services())
+            check(!h.model.accountActionsAvailable && !h.model.canRestore && h.discoveries == 0,
+                  "a Tools cover mounted while inactive cannot read backups")
+            h.foreground = true
+            // On returning from a system sheet onAppear can be the first active callback.
+            h.model.present(route, services: unrelated.services())
+            await settle { !h.model.isBusy }
+            check(h.model.canRestore && h.discoveries == 1 && unrelated.discoveries == 0,
+                  "same Tools cover must refresh original admission and finish restore discovery on reappearance")
+            h.model.begin(.repair, route: route)
+            let activePicker = h.model.picker
+            h.model.present(route, services: unrelated.services())
+            check(activePicker != nil && h.model.picker?.id == activePicker?.id && h.discoveries == 1,
+                  "reappearance keeps an active picker and does not repeat discovery")
+            h.model.cancel()
+            h.owner = nil
+            h.model.present(route, services: unrelated.services())
+            check(!h.model.accountActionsAvailable && unrelated.discoveries == 0,
+                  "reappearance cannot replace the original owner")
+        }
         do {
             let h = Harness(), route = UUID()
             h.model.present(route, services: h.services()); await settle { !h.model.isBusy }; h.model.begin(.repair, route: route)

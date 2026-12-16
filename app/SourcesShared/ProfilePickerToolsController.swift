@@ -137,8 +137,13 @@ final class ProfilePickerToolsController: ObservableObject {
     /// A singleton retains the sole slot through cancelled provider coordination and view recreation.
     /// Reopening Tools can replace a presentation, never an in-flight worker or its original services.
     func present(_ id: UUID, services: Services) {
-        guard routeID != id else { return }
-        if routeID != id, let previous = routeID { dismiss(previous) }
+        if routeID == id {
+            // A system cover may return via onAppear without a scene-phase change. Recheck the
+            // original grant and any deferred discovery. Never capture replacement services here.
+            admissionDidChange(route: id)
+            return
+        }
+        if let previous = routeID { dismiss(previous) }
         routeID = id
         self.services = services
         routeOwner = services.owner() // Captured once for this route, never at a later action or callback.
