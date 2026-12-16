@@ -72,7 +72,13 @@ function videoElement() {
     playbackRate: 1, textTracks: [], error: null, plays: 0,
     buffered: { length: 0, start: () => 0, end: () => 0 },
   });
-  video.play = function play() { this.paused = false; this.plays += 1; this.dispatchEvent(new FakeEvent("play")); return Promise.resolve(); };
+  video.play = function play() {
+    if (state.blockAutoplay && !this.muted) return Promise.reject(new Error("Autoplay blocked"));
+    this.paused = false;
+    this.plays += 1;
+    this.dispatchEvent(new FakeEvent("play"));
+    return Promise.resolve();
+  };
   video.pause = function pause() { if (this.paused) return; this.paused = true; this.dispatchEvent(new FakeEvent("pause")); };
   video.load = () => {};
   video.canPlayType = () => "";
@@ -145,6 +151,7 @@ beforeEach(() => {
   if (player.isPlayerOpen()) player.close();
   timers = new Map();
   state.viewer = "A";
+  state.blockAutoplay = false;
   state.progress = [];
   still.resetBingeStreak();
   updateSettings({ stillWatchingPrompt: true, stillWatchingAfterEpisodes: 4, autoSkipDelaySeconds: 5 });
@@ -1290,5 +1297,52 @@ for (const removed of ["host", "video"]) {
       state.host = host;
       player.close();
     }
+  });
+}
+
+for (const change of ["host", "viewer", "selection", "video", "none"]) {
+  test("a fallback rechecks its owner before metadata and the switch notice after change to " + change, async () => {
+    const fallbacks = ["https://media.test/A.mp4", "https://media.test/B.mp4"];
+    let selected = true, choices = 0;
+    const first = await playEpisode("A", {
+      fallbacks,
+      sourceFacts: new Map(fallbacks.map(url => [url, { resolution: 1080, p2p: false }])),
+      continuity: change === "viewer" ? undefined : {
+        current: () => selected, automatic: () => true, measured() {}, choose: () => choices++,
+      },
+    });
+    Object.assign(first, { videoWidth: 1920, videoHeight: 1080, paused: false });
+    first.dispatchEvent(new FakeEvent("playing"));
+    first.dispatchEvent(new FakeEvent("error"));
+    const fallback = video();
+    assert.notEqual(fallback, first);
+    if (change === "host") {
+      state.host = document.createElement("div");
+      fallback.duration = 601; // A live guarded fallback would reopen Sources here.
+    }
+    if (change === "viewer") state.viewer = "B";
+    if (change === "selection") selected = false;
+    if (change === "video") fallback.remove();
+    try {
+      fallback.dispatchEvent(new FakeEvent("loadedmetadata"));
+      await Promise.resolve();
+      const notice = host.querySelector(".pl-flash");
+      assert.deepEqual([choices, fallback.currentTime, !!notice], change === "none" ? [0, 600, true] : [0, 0, false]);
+    } finally {
+      state.host = host;
+      state.viewer = "A";
+      player.close();
+    }
+  });
+}
+
+for (const removed of [true, false]) {
+  test("the first key restores autoplay audio only for the mounted video, removed " + removed, async () => {
+    state.blockAutoplay = true;
+    const v = await playEpisode("A");
+    assert.equal(v.muted, true);
+    if (removed) v.remove();
+    press("z");
+    assert.equal(v.muted, removed);
   });
 }

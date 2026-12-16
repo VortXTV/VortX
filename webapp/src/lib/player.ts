@@ -294,12 +294,11 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   sessionPrepareAsked = false;
   sessionCreditsAsked = false;
 
-  await mountAndLoad(host, video(host), url, title, opts, myToken);
+  await mountAndLoad(beginSource(host, myToken, opts.continuity), url, title, opts);
 }
 
-/** Build the <video> element for a fresh session and layer the control chrome on it. Separated from the
- *  load path so an auto-advance can rebuild media on the SAME <video> without re-creating the chrome. */
-function video(host: HTMLElement): HTMLVideoElement {
+/** Bind the new video and all of its callbacks to one source, including callbacks registered before load. */
+function beginSource(host: HTMLElement, myToken: number, guard: PlayOptions["continuity"]) {
   const v = document.createElement("video");
   v.className = "player-video";
   v.id = "player-video";
@@ -316,28 +315,24 @@ function video(host: HTMLElement): HTMLVideoElement {
   // snapshot loses the ability to read a CROSS-ORIGIN frame, but its handler already try/catches the
   // resulting tainted-canvas SecurityError, so it degrades cleanly - an acceptable trade for playback.
   host.appendChild(v);
-  return v;
+  // A fallback keeps the play token, and the host can outlive its video before close().
+  const myGen = ++sourceGen;
+  const isCurrentSource = () => myToken === playToken && myGen === sourceGen &&
+    el(PLAYER_HOST_ID) === host && host.querySelector("video") === v;
+  const ownsPlay = () => isCurrentSource() && sessionProgressAdmission() && (!guard || guard.current());
+  return { host, vid: v, isCurrentSource, ownsPlay };
 }
 
 /** Attach source + chrome + all listeners for one source. Called by play() and by advanceSource(). */
 async function mountAndLoad(
-  host: HTMLElement,
-  vid: HTMLVideoElement,
+  source: ReturnType<typeof beginSource>,
   url: string,
   title: string,
   opts: PlayOptions,
-  myToken: number,
   automaticRetry = false,
 ): Promise<void> {
-  // This source's generation: an error/silent handler wired below may fire late (after we've already advanced
-  // to a newer source); it must ignore its advance request once its generation is stale so it can't skip past
-  // the source now playing. See sourceGen.
-  const myGen = ++sourceGen;
-  // The host can stay mounted while its video is removed or replaced before close().
-  const isCurrentSource = () => myToken === playToken && myGen === sourceGen &&
-    el(PLAYER_HOST_ID) === host && host.querySelector("video") === vid;
+  const { host, vid, isCurrentSource, ownsPlay } = source;
   const guard = opts.continuity;
-  const ownsPlay = () => isCurrentSource() && sessionProgressAdmission() && (!guard || guard.current());
   playedHeight = null;
   playedFloor = 0;
   const start = sessionIndex === 0 ? guard?.requiredStart : undefined;
@@ -612,7 +607,7 @@ async function mountAndLoad(
       () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))));
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
-  wireMobileAudio(vid);
+  wireMobileAudio(vid, ownsPlay);
   wireAudioFailure(host, vid, ownsPlay);
   wireNextEpisodePreparation(vid, opts, () => credited() && ownsPlay());
   wireStallHop(host, vid, opts, ownsPlay);
@@ -876,9 +871,9 @@ function startPlayback(vid: HTMLVideoElement, ownsPlay: () => boolean): void {
 /** D6 (a): once the media is actually playing, unmute on the FIRST user interaction (pointer/key anywhere in
  *  the player) if we had to auto-mute for autoplay, restoring the remembered volume. iOS Safari + Android
  *  Chrome both count a tap on the overlay as the activating gesture, so audio comes back on the first touch. */
-function wireMobileAudio(vid: HTMLVideoElement): void {
+function wireMobileAudio(vid: HTMLVideoElement, ownsPlay: () => boolean): void {
   const unmute = () => {
-    if (!vid.muted) return;
+    if (!vid.muted || !ownsPlay()) return;
     // Only auto-restore if WE muted for autoplay; never override an explicit user mute (setAutoMuted tracks
     // that in the controller, which owns the volume UI + persistence).
     if (controller?.consumeAutoMuted()) {
@@ -996,27 +991,27 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   teardownMedia(host);
   subAbort = new AbortController();
   host.innerHTML = "";
-  const vid = video(host);
+  const source = beginSource(host, myToken, guard);
+  const { vid, ownsPlay } = source;
   if (guard || resumeAt > 1) {
     vid.addEventListener(
       "loadedmetadata",
       () => {
-        if (myToken !== playToken || host.querySelector("video") !== vid) return;
-        if (guard && (!guard.current() || !sessionProgressAdmission())) return;
+        if (!ownsPlay()) return;
         if (isFinite(vid.duration) && resumeAt < vid.duration - 5) vid.currentTime = resumeAt;
         else guard?.choose();
       },
       { once: true },
     );
   }
-  void mountAndLoad(host, vid, nextUrl, sessionTitle, sessionOptions, myToken, reason !== "manual").then(() => {
-    if (myToken !== playToken || host.querySelector("video") !== vid) return;
+  void mountAndLoad(source, nextUrl, sessionTitle, sessionOptions, reason !== "manual").then(() => {
+    if (!ownsPlay()) return;
     if (reason === "silent")
       controller?.toast("This source's audio can't be decoded in the browser. Switched to another source.");
     else if (reason === "decode") controller?.toast("That source failed to play. Switched to another source.");
     else if (reason === "stall") {
       controller?.toast(STALL_HOP_MESSAGE);
-      if (myToken === playToken) announce(host, STALL_HOP_MESSAGE);
+      if (ownsPlay()) announce(host, STALL_HOP_MESSAGE);
     } else controller?.toast("Switched to another source.");
   });
   return true;
