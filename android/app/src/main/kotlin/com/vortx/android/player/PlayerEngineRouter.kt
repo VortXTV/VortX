@@ -75,8 +75,8 @@ object PlayerEngineRouter {
         override: Override = Override.AUTO,
     ): PlayerEngine {
         return when (choose(playable, override)) {
-            Engine.MPV -> MpvEngineFactory.create(context) ?: ExoPlayerEngine(context)
-            Engine.EXOPLAYER -> ExoPlayerEngine(context)
+            Engine.MPV -> MpvEngineFactory.create(context) ?: ExoPlayerEngine(context, playable)
+            Engine.EXOPLAYER -> ExoPlayerEngine(context, playable)
         }
     }
 }

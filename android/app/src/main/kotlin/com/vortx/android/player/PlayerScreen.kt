@@ -852,7 +852,7 @@ fun PlayerScreen(
                     retirePlayer()
                     return@LaunchedEffect
                 }
-                ExoPlayerEngine(context).also {
+                ExoPlayerEngine(context, playableForEngine).also {
                 if (!downloadAdmissionCurrent() || !it.bindPlaybackOwner(original)) {
                     it.release()
                     retirePlayer()
@@ -882,7 +882,7 @@ fun PlayerScreen(
                 }
             }
         } else {
-            ExoPlayerEngine(context).also {
+            ExoPlayerEngine(context, playableForEngine).also {
                 if (!downloadAdmissionCurrent() || !it.bindPlaybackOwner(original)) {
                     it.release()
                     retirePlayer()

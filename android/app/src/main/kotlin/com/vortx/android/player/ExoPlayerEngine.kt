@@ -26,6 +26,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.NetworkTypeObserver
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
@@ -125,7 +126,7 @@ internal fun media3TrackDisposition(type: Int, roles: Int, selection: Int) = Tra
 /// negotiates Atmos/E-AC3-JOC/TrueHD passthrough against the device's AudioCapabilities. That is exactly
 /// why the router sends DV/Atmos here.
 @UnstableApi
-class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer {
+class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer {
 
     private val appContext = context.applicationContext
 
@@ -133,26 +134,35 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
     @Volatile private var originalPlaybackOwner: PlaybackOwnerToken? = null
     private val gain = PlaybackGain { originalPlaybackOwner?.isActive == true }
     private val routedAudio = Media3RoutedAudio()
-    private val player: ExoPlayer = buildPlayer(appContext)
+    private val player: ExoPlayer = buildPlayer(appContext, initial)
 
     /**
      * Build the ExoPlayer. The renderers factory is always [DefaultRenderersFactory] (the DV/Atmos codec
      * fallback this engine exists for). With [BufferTuningSetting] on we attach:
      *   - [VortxExoLoadControl]: a deeper, RAM-tier-sized buffer so a 4K VBR peak is not starved.
-     *   - A [DefaultBandwidthMeter] seeded with a high initial estimate so the very first chunk of a fast
-     *     stream is not throttled by a cold, pessimistic default estimate.
+     *   - A [DefaultBandwidthMeter] seeded from a fresh measurement for this host and network when available.
      * With the flag off, neither is set and the stock buffer policy applies.
      */
-    private fun buildPlayer(context: Context): ExoPlayer {
+    private fun buildPlayer(context: Context, initial: Playable): ExoPlayer {
         val builder = ExoPlayer.Builder(context, Media3PlaybackGain(context, gain, routedAudio))
         if (BufferTuningSetting.isEnabled(context)) {
             // Adaptive plan = merged RAM tier + viewer buffer intent + freshest link sweep. At the default
             // BALANCED intent with no sweep it reproduces the merged RAM-tier LoadControl exactly.
-            builder.setLoadControl(VortxExoLoadControl.create(AdaptiveTuning.currentPlan(context)))
+            val measured = AdaptiveTuning.measuredLink(context, initial)
+            builder.setLoadControl(VortxExoLoadControl.create(AdaptiveTuning.currentPlan(context, measured)))
             builder.setBandwidthMeter(
                 DefaultBandwidthMeter.Builder(context)
-                    // Seed from the measured link when a sweep exists, else the conservative 50 Mbps default.
-                    .setInitialBitrateEstimate(AdaptiveTuning.initialBitrateEstimate(context))
+                    // The one-argument overload sets every network type. A Wi-Fi measurement must
+                    // not become the mobile estimate when Media3 resets after a network change.
+                    .setInitialBitrateEstimate(AdaptiveTuning.initialBitrateEstimate(null))
+                    .apply {
+                        if (measured != null) {
+                            val type = NetworkTypeObserver.getInstance(context).networkType
+                            if (type != C.NETWORK_TYPE_UNKNOWN && type != C.NETWORK_TYPE_OFFLINE) {
+                                setInitialBitrateEstimate(type, AdaptiveTuning.initialBitrateEstimate(measured))
+                            }
+                        }
+                    }
                     .build(),
             )
         }

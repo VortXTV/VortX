@@ -924,13 +924,16 @@ class MpvPlayer private constructor(
         val localStream = playable.isTorrent || playable.viaStreamingServer || playable.isTrailer || reduced
         // The capable remote debrid/CDN path is the ONE that takes the adaptive buffer.
         val remoteAdaptive = !diskCache && !localStream
+        val plan = if (remoteAdaptive) {
+            AdaptiveTuning.currentPlan(appContext, AdaptiveTuning.measuredLink(appContext, playable))
+        } else null
         val readAhead = when {
             diskCache -> DiskCacheSetting.resolvedMaxBytes(appContext, reduced)
-            localStream -> READ_AHEAD_LOCAL_BYTES
+            plan == null -> READ_AHEAD_LOCAL_BYTES
             // Remote debrid/CDN on a capable device: size the forward read-ahead to the device RAM tier
             // scaled by the buffer-intent + measured-link plan, clamped by free disk and floored at the
             // conservative flat cap. Behind the buffer-tuning flag; OFF keeps the flat cap.
-            else -> AdaptiveTuning.mpvRemoteReadAheadBytes(appContext)
+            else -> AdaptiveTuning.mpvRemoteReadAheadBytes(appContext, plan)
         }
         resetRuntimeCachePolicy(readAhead)
         applyReadAheadCap(readAhead)
@@ -938,15 +941,14 @@ class MpvPlayer private constructor(
         // On the capable remote path, also match the forward read-ahead SECONDS and cache window to the
         // adaptive plan (the mpv half of feeding the plan into demuxer-readahead-secs / cache-secs). The
         // local / disk-cache paths keep the base-option values from [MpvConfig].
-        if (remoteAdaptive) {
-            val plan = AdaptiveTuning.currentPlan(appContext)
+        if (plan != null) {
             mpv.setPropertyString(OPT_DEMUXER_READAHEAD_SECS, plan.mpvReadaheadSecs.toString())
             mpv.setPropertyString(OPT_CACHE_SECS, plan.mpvCacheSecs.toString())
         }
 
         // Record this stream so the adaptive tuner can measure its host in the background for the NEXT play
         // (opt-in + unmetered gated inside noteStream). Fail-soft.
-        if (playable.playbackLease !is NextVideoPlayback) {
+        if (!playable.communityJsTransport && playable.playbackLease !is NextVideoPlayback) {
             AdaptiveTuning.noteStream(appContext, playable.url, playable.headers)
         }
 
