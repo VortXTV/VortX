@@ -315,6 +315,8 @@ enum AppleDownloadRepairTests {
                      "stale proof or exit from an earlier child cannot clear a reused port")
         gate.childExited(replacement)
         precondition(gate.repairConflict([alias]) == nil)
+        let orphan = try? await child([login])
+        precondition(orphan == nil, "a stale endpoint acquired a ticket with no published child")
         gate.childStarted(replacement)
 
         let busy = Fake("success")

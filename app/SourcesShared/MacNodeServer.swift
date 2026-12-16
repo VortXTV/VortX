@@ -325,7 +325,8 @@ enum NodeServer {
             func reapCurrent() -> Bool {
                 publishNativeProcess(nil)
                 if let proc = process {
-                    proc.terminationHandler = nil   // expected stop; don't surface it as a crash
+                    // Keep observing a late exit after TERM grace. The serial callback
+                    // filters a replaced child or recorded restart failure below.
                     guard MacNodeRestartPolicy.requestTermination(
                         grace: terminateGrace,
                         isRunning: { proc.isRunning },
@@ -598,8 +599,7 @@ enum NodeServer {
             proc.standardError = fh
         }
 
-        // Fires only for an UNEXPECTED exit (stop()/restart() detach it first), routed through
-        // the serial queue so the state write is race-free, and ignored once shutdown began.
+        // The serial queue observes late exits but only reports unexpected ones.
         proc.terminationHandler = { p in
             queue.async {
                 NativeTransportPolicy.MacAdmission.shared.childExited(p)

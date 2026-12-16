@@ -11,12 +11,16 @@ enum NativeTransportPolicy {
         enum Conflict { case inUse, awaitingExit }
         private let lock = NSLock()
         private var child: (process: ObjectIdentifier, generation: UUID)?
+        private var betweenChildren = false
         private var active: [UUID: (runtime: Runtime, keys: Set<Int>, generation: UUID?)] = [:]
         private var unconfirmed = Set<Int>()
         private var unknownChild = false
 
         func childStarted(_ process: Process) {
-            lock.withLock { child = (ObjectIdentifier(process), UUID()) }
+            lock.withLock {
+                child = (ObjectIdentifier(process), UUID())
+                betweenChildren = false
+            }
         }
 
         func childExited(_ process: Process) {
@@ -24,6 +28,7 @@ enum NativeTransportPolicy {
             lock.withLock {
                 guard child?.process == ObjectIdentifier(process) else { return }
                 child = nil
+                betweenChildren = true
                 unknownChild = false
                 unconfirmed.removeAll()
             }
@@ -70,6 +75,7 @@ enum NativeTransportPolicy {
         func begin(_ runtime: Runtime, servers: [String]) -> UUID? {
             let keys = Self.accounts(servers)
             return lock.withLock {
+                if runtime == .child && betweenChildren { return nil }
                 guard conflictLocked(runtime, keys) == nil else { return nil }
                 let ticket = UUID()
                 active[ticket] = (runtime, keys, child?.generation)
