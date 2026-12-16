@@ -16,13 +16,12 @@ struct VortxCABI: VortxRuntimeABI {
 // No settings or credentials are read. The separate configuration tests exercise the actual decoder.
 @MainActor enum RemoteConfig {
     struct Snapshot {
-        var on = false
-        var grades = false
+        var on: Bool?
+        var grades: Bool?
         func isFeatureOn(_ key: String, default fallback: Bool) -> Bool {
-            precondition(!fallback)
             switch key {
-            case "sourceOrderComparison": return on
-            case "sourceGradeComparison": return grades
+            case "sourceOrderComparison": return on ?? fallback
+            case "sourceGradeComparison": return grades ?? fallback
             default: preconditionFailure()
             }
         }
@@ -265,6 +264,12 @@ struct VortxCABI: VortxRuntimeABI {
         let fresh = DebridCacheAwareness(confirmedCacheSnapshot: (1, []))
         func accepted() -> Int? { Trial.admission(for: cached, rankedHashes: ["instant"])?.capture }
         require(accepted() == nil, "no default opt-in")
+        VXProbe.enabled = true
+        require(accepted() == nil, "logging alone does not start a second ranking")
+        RemoteConfig.snapshot.grades = true
+        require(accepted() == nil, "grade switch alone does not open a comparison")
+        RemoteConfig.snapshot.grades = nil
+        VXProbe.enabled = false
         RemoteConfig.snapshot.on = true
         require(accepted() == nil, "probe disabled")
         VXProbe.enabled = true
