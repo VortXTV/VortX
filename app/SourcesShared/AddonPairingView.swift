@@ -507,9 +507,7 @@ struct AddonPairingView: View {
                                                                mutationID: mutationID)
                 guard isCurrent(gen) else { return }
                 dispatch(.releaseFinished(sessionToken: token, success: success))
-                if success, session?.token == token, let presentation {
-                    AddonPairingClient.clearPersistedSession(for: presentation, token: token)
-                }
+                if success { retireSession(token) }
             }
             track(task)
         }
@@ -534,6 +532,14 @@ struct AddonPairingView: View {
         return true
     }
 
+    /// A confirmed release, expiry or missing relay session cannot become a retry target.
+    private func retireSession(_ token: String) {
+        if let presentation { AddonPairingClient.clearPersistedSession(for: presentation, token: token) }
+        guard session?.token == token else { return }
+        session = nil
+        qrImage = nil
+    }
+
     private func startSession() {
         stop()
         guard let viewer, viewer == core.captureAddonPairingViewer() else { dismiss(); return }
@@ -555,11 +561,10 @@ struct AddonPairingView: View {
     private func createAndPollLoop() async {
         let lifecycleGeneration = generation
         guard isCurrent(lifecycleGeneration), let presentation else { return }
-        var rollbackSession: AddonPairingClient.Session?
         // Resume the persisted session FIRST, if the relay still knows it: a manifest the phone added after
         // this sheet was last closed is sitting unread in that session, and minting a fresh QR here would
         // orphan it forever. One poll decides; a dead token falls through to a new session. A transient poll
-        // failure keeps the old session as the rollback target instead of replacing it speculatively.
+        // failure keeps the original claim available for an explicit retry.
         if let saved = AddonPairingClient.persistedSession(for: presentation) {
             // Keep the relay authority for the original viewer's live claim.
             authority = AddonPairingClient.Authority(id: saved.authoritySession, generation: 0)
@@ -568,9 +573,7 @@ struct AddonPairingView: View {
             switch savedPollResult {
             case .ok(let initialPoll):
                 guard !initialPoll.released else {
-                    AddonPairingClient.clearPersistedSession(for: presentation, token: saved.token)
-                    session = nil
-                    qrImage = nil
+                    retireSession(saved.token)
                     break
                 }
                 var poll = initialPoll
@@ -591,6 +594,10 @@ struct AddonPairingView: View {
                     authority = reopened
                     let refreshedResult = await AddonPairingClient.poll(token: saved.token, authority: authority)
                     guard isCurrent(lifecycleGeneration) else { return }
+                    if case .gone = refreshedResult {
+                        retireSession(saved.token)
+                        break
+                    }
                     guard case .ok(let refreshed) = refreshedResult else {
                         session = saved
                         qrImage = QRCodeImage.make(saved.pageUrl)
@@ -599,9 +606,7 @@ struct AddonPairingView: View {
                         return
                     }
                     guard !refreshed.released else {
-                        AddonPairingClient.clearPersistedSession(for: presentation, token: saved.token)
-                        session = nil
-                        qrImage = nil
+                        retireSession(saved.token)
                         break
                     }
                     poll = refreshed
@@ -619,14 +624,13 @@ struct AddonPairingView: View {
                 dispatch(.sessionRotated(liveToken: saved.token))
                 merge(poll, token: saved.token)
                 if !poll.closed || pairing.isInFlight(sessionToken: saved.token) {
-                    let ended = await pollSession(token: saved.token, expiresAt: poll.expiresAt)
+                    let ended = await pollSession(token: saved.token, expiresAt: poll.expiresAt, initiallyClosed: poll.closed)
                     guard isCurrent(lifecycleGeneration) else { return }
                     if !ended { return }   // cancelled (view dismissed)
                 }
-                if poll.closed { rollbackSession = resumed }
-                AddonPairingClient.clearPersistedSession(for: presentation, token: saved.token)
+                retireSession(saved.token)
             case .gone:
-                AddonPairingClient.clearPersistedSession(for: presentation, token: saved.token)
+                retireSession(saved.token)
             case .staleGeneration:
                 // The initial resume poll carries no authority generation, so a stale response cannot be
                 // recovered safely here; the regular lifecycle poll handles authenticated generation rebases.
@@ -645,11 +649,6 @@ struct AddonPairingView: View {
             let createdResult = await AddonPairingClient.createSession()
             guard isCurrent(lifecycleGeneration) else { return }
             guard let created = createdResult else {
-                if let rollbackSession {
-                    session = rollbackSession
-                    qrImage = QRCodeImage.make(rollbackSession.pageUrl)
-                    AddonPairingClient.persist(rollbackSession, for: presentation)
-                }
                 creating = false
                 createFailed = true
                 return   // startSession()'s Retry button re-enters this loop
@@ -676,23 +675,23 @@ struct AddonPairingView: View {
             // returns true when the session ENDED (expired / gone / closed) and false when cancelled.
             let ended = await pollSession(token: created.token, expiresAt: created.expiresAt)
             guard isCurrent(lifecycleGeneration) else { return }
-            if ended { continue }
-            return   // cancelled
+            guard ended else { return }
+            retireSession(created.token)
         }
     }
 
     /// Poll one session. Returns true if the session ended (expired / gone / closed) and the caller should
     /// rotate to a new one; returns false when the task is cancelled (view dismissed).
-    private func pollSession(token: String, expiresAt: Date) async -> Bool {
+    private func pollSession(token: String, expiresAt: Date, initiallyClosed: Bool = false) async -> Bool {
         var deadline = expiresAt
-        var closed = false
+        var closed = initiallyClosed
         let pollGeneration = generation
         while isCurrent(pollGeneration) {
             // A closed relay session remains live until every ACK and the server release mutation are
             // confirmed. It must still poll first: a phone-side reopen increments generation and clears claims,
             // while an old-authority poll otherwise falls into a sleep-only loop and never reaches the structured
             // stale-generation recovery branch.
-            if closed && pairing.isSessionReleased(token) { return true }
+            if pairing.isSessionReleased(token) { return true }
             if !closed && Date() >= deadline { return true }
             let pollAuthority: AddonPairingClient.Authority? = authority.generation >= 1 ? authority : nil
             let result = await AddonPairingClient.poll(token: token, authority: pollAuthority)

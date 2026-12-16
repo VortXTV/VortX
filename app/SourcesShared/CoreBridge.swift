@@ -2256,7 +2256,7 @@ final class CoreBridge: ObservableObject {
                                requireExactIdentity: Bool = false) async -> AddonInstallOutcome {
         let mutationToken = capturePublicationToken()
         let mutationCredential = CredentialScopeRegistry.shared.capture()
-        guard !Task.isCancelled, addonMutationStillAllowed(mutationToken) else {
+        guard !Task.isCancelled, addonPairingIsCurrent(), addonMutationStillAllowed(mutationToken) else {
             return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
         }
         let replacingExisting = updateReview != nil
@@ -2298,7 +2298,7 @@ final class CoreBridge: ObservableObject {
             identity = cached.canonicalURL
         } else {
             let fetchResult = await AddonURLGuard.fetch(url)
-            guard !Task.isCancelled, addonMutationStillAllowed(mutationToken),
+            guard !Task.isCancelled, addonPairingIsCurrent(), addonMutationStillAllowed(mutationToken),
                   target.map({ nativeAddonEditorIsCurrent($0) }) ?? !usesNativeProfileState else {
                 return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
             }
@@ -2406,14 +2406,14 @@ final class CoreBridge: ObservableObject {
             guard !self.usesNativeProfileState else { return }
             AddonTombstones.forget(identityURL.absoluteString)
         }
-        guard !Task.isCancelled, addonMutationStillAllowed(mutationToken),
+        guard !Task.isCancelled, addonPairingIsCurrent(), addonMutationStillAllowed(mutationToken),
               dispatchCtx(action, beforeDispatch: clearTombstoneBeforeDispatch) else {
             return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
         }
 
         let installConfirmed = await awaitAddonInstalled(identity, replacingManifest: previousManifest,
                                                          expectedManifest: manifest)
-        guard addonMutationStillAllowed(mutationToken),
+        guard addonPairingIsCurrent(), addonMutationStillAllowed(mutationToken),
               target.map({ nativeAddonEditorIsCurrent($0) }) ?? !usesNativeProfileState else {
             return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
         }
@@ -2452,6 +2452,13 @@ final class CoreBridge: ObservableObject {
         let normalizedURL: String
         let name: String
         let alreadyInstalled: Bool
+    }
+
+    /// A replacement sheet can supersede a pending fallback without changing viewer or account.
+    @MainActor
+    private func addonPairingIsCurrent() -> Bool {
+        guard let presentation = AddonPairingClient.previewPresentation else { return true }
+        return AddonPairingClient.isCurrent(presentation, viewer: captureAddonPairingViewer())
     }
 
     @MainActor
