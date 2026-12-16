@@ -183,6 +183,19 @@ enum PresetPanelFit {
         engine.startMuted = true
         precondition(!engine.setSessionAudioPreset(.dialogue) && engine.calls.isEmpty, "decorative previews never process audio")
         engine.startMuted = false
+        for missing in ["equalizer", "alimiter", "acompressor", "abuffer", "abuffersink", "aresample"] {
+            engine.missingFilters = [missing]
+            let blocked: Preset = missing == "acompressor" ? .night : .dialogue
+            precondition(engine.sessionAudioPresetUnavailableReason(for: blocked) != nil,
+                         "UI must withhold a graph missing \(missing)")
+            precondition(!engine.setSessionAudioPreset(blocked) && engine.calls.isEmpty,
+                         "missing filters must fail before a native command")
+            precondition(engine.sessionAudioPreset.selected == .normal)
+            precondition(engine.sessionAudioPresetUnavailableReason(for: .normal) == nil)
+            if missing == "alimiter" { precondition(engine.sessionAudioPresetUnavailableReason(for: .night) == nil) }
+            if missing == "acompressor" { precondition(engine.sessionAudioPresetUnavailableReason(for: .dialogue) == nil) }
+        }
+        engine.missingFilters = []
         MPVPlaybackProfileOption.allowsSnapshot = false
         precondition(!engine.setSessionAudioPreset(.night) && engine.calls.isEmpty)
         MPVPlaybackProfileOption.allowsSnapshot = true
@@ -252,6 +265,10 @@ enum PresetPanelFit {
         let recall = item(.recall), forget = item(.forget)
         precondition(engine.sessionAudioPreset.selected == .normal && engine.calls.isEmpty && recall.enabled,
                      "reopening the player only offers recall")
+        engine.missingFilters = ["acompressor"]
+        recall.perform()
+        precondition(!item(.recall).enabled && engine.calls.isEmpty && item(.forget).enabled)
+        engine.missingFilters = []
         engine.spdif = nil
         recall.perform()
         precondition(!item(.recall).enabled && engine.calls.isEmpty)

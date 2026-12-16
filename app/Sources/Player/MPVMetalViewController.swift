@@ -8,6 +8,9 @@ import UIKit
 import AppKit
 #endif
 import Libmpv
+#if canImport(Libavfilter)
+import Libavfilter
+#endif
 import AVFoundation
 import os
 
@@ -6721,6 +6724,15 @@ final class MPVMetalViewController: PlatformViewController {
         )
     }
 
+    /// Inspect the catalogue in the linked mpv package, before replacing any custom audio filters.
+    private func hasSessionAudioFilter(_ name: String) -> Bool {
+        #if canImport(Libavfilter)
+        return name.withCString { avfilter_get_by_name($0) != nil }
+        #else
+        return false
+        #endif
+    }
+
     /// Presets are session-only and concrete-MPV-only; AVPlayer exposes no equivalent DSP path.
     /// Re-evaluated on every menu/action so route/output changes cannot use a cached eligibility claim.
     func sessionAudioPresetUnavailableReason(for preset: PlayerSessionAudioPreset) -> String? {
@@ -6731,7 +6743,9 @@ final class MPVMetalViewController: PlatformViewController {
         // Configured bitstream intent is conservative: it may fall back to PCM, but DSP must not
         // silently force that fallback. nil is unknown/unsupported, never evidence of decoded PCM.
         guard let spdif = getString("audio-spdif") else { return "Audio processing availability is unknown" }
-        return spdif.isEmpty ? nil : "Unavailable while bitstream passthrough is enabled"
+        guard spdif.isEmpty else { return "Unavailable while bitstream passthrough is enabled" }
+        guard preset.hasRequiredFilters({ hasSessionAudioFilter($0) }) else { return "Audio filter unavailable" }
+        return nil
     }
 
     @discardableResult

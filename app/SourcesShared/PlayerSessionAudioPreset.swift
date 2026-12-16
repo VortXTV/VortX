@@ -35,6 +35,13 @@ enum PlayerSessionAudioPreset: String, CaseIterable, Sendable {
     var filter: String? {
         graph.map { "lavfi=[\($0)]" }
     }
+
+    /// The fixed recipes are single chains. Also require the graph endpoints and format converter.
+    func hasRequiredFilters(_ contains: (String) -> Bool) -> Bool {
+        guard let graph else { return true }
+        let stages = graph.split(separator: ",").map { String($0.prefix { $0 != "=" }) }
+        return (["abuffer", "abuffersink", "aresample"] + stages).allSatisfy(contains)
+    }
 }
 
 /// The player a source is playing on, named the way the Player Engine menu names it. Session presets run only

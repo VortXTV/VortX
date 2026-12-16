@@ -97,7 +97,10 @@ const availability = declaration(mpv, 'func sessionAudioPresetUnavailableReason(
 const adapter = declaration(mpv, 'func setSessionAudioPreset(_ preset: PlayerSessionAudioPreset)');
 assert(availability.length < 2000 && adapter.length < 3200, 'bounded actual native adapter');
 assert(availability.includes('guard let spdif = getString("audio-spdif")') &&
-  availability.includes('spdif.isEmpty ? nil') && availability.includes('requiresLoadedFile: true'), 'fail closed on missing/nonempty native bitstream state and unloaded file');
+  availability.includes('guard spdif.isEmpty else') && availability.includes('requiresLoadedFile: true'), 'fail closed on missing/nonempty native bitstream state and unloaded file');
+assert(availability.includes('preset.hasRequiredFilters') &&
+  declaration(mpv, 'private func hasSessionAudioFilter(').includes('avfilter_get_by_name($0) != nil'),
+  'preset admission checks the linked filter catalogue');
 assert(adapter.includes('MPVPlaybackProfileOption(handle: handle, name: "af")') &&
   adapter.includes('snapshot.restore(handle: handle, name: "af")'), 'typed exact custom-chain rollback, not string rebuilding');
 assert(adapter.includes('var status: Int32 = -1') &&
@@ -181,6 +184,8 @@ ${slot}
     var activeLoadToken: Int? = 1
     var loaded = true
     var spdif: String? = ""
+    var missingFilters = Set<String>()
+    func hasSessionAudioFilter(_ name: String) -> Bool { !missingFilters.contains(name) }
     private(set) var sessionAudioPreset = PlayerSessionAudioPresetState()
     var statuses: [Int32] = []
     var calls: [[String]] = []
