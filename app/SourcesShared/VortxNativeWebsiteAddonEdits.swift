@@ -57,6 +57,48 @@ enum VortxNativeWebsiteAddonEdits {
         }
     }
 
+    enum Status: Equatable, Sendable { case applied, keptDevice, waiting }
+
+    /// Read the committed journal for one viewer only. Historical errors are not a pending
+    /// queue. A receipt from another device is insufficient without its local fingerprint.
+    static func status(profileID: String, scope: VortxAccountScope, state: VortxJSON,
+                       local: VortxNativeHostPreferences.Local) -> Status? {
+        guard state["activeProfileId"] == .string(profileID),
+              let profile = state["roster"]?["profiles"]?[profileID],
+              profile["deleted"] != .bool(true), profile["parental"]?["kids"] == .bool(false),
+              profile["addons"] == .string("own") || profileID == scope.ownerProfileID,
+              let account = profile["account"] else { return nil }
+        let binding = state["nativeSync"]?["accountSlots"]?[profileID]?["activeBinding"]
+            ?? .object(["account": account, "revision": .integer(0), "transactionId": .null])
+        func belongs(_ value: VortxJSON) -> Bool {
+            value["scope"] == .string(scope.account) && value["ownerProfileId"] == .string(scope.ownerProfileID)
+                && value["profileId"] == .string(profileID) && value["expectedBinding"] == binding
+        }
+        if local.websiteAddonPending?.contains(where: belongs) == true { return .waiting }
+        guard let committed = state["nativeSync"]?["websiteAddonReceipts"],
+              let receipts = local.websiteAddonReceipts else { return nil }
+        var latest: (id: String, counter: UInt64)?
+        var ambiguous = false
+        for (id, fingerprint) in receipts {
+            guard hex(id, length: 32), hex(fingerprint, length: 64),
+                  let receipt = committed[id], belongs(receipt), receipt["schemaVersion"] == .integer(1),
+                  receipt["eventId"] == .string(id), receipt["fingerprint"] == .string(fingerprint),
+                  case .string(let number) = receipt["counter"], let counter = UInt64(number),
+                  String(counter) == number else { continue }
+            if let previous = latest, counter <= previous.counter {
+                if counter == previous.counter { ambiguous = true }
+                continue
+            }
+            latest = (id, counter)
+            ambiguous = false
+        }
+        guard let latest, !ambiguous else { return nil }
+        let lost = local.websiteAddonConflicts?.contains {
+            $0.eventId == latest.id && $0.code == "native_addon_state_changed"
+        } == true
+        return lost ? .keptDevice : .applied
+    }
+
     static func request(event: VortxJSON, scope: VortxAccountScope) -> VortxJSON {
         .object(["type": .string("apply_website_addon_edits"), "scope": .string(scope.account),
                  "ownerProfileId": .string(scope.ownerProfileID), "event": event])

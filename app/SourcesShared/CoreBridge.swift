@@ -881,6 +881,14 @@ final class CoreBridge: ObservableObject {
                 && target.navigation.owner.facade.acceptedNavigationIsCurrent(target.receipt)
         }
     }
+    @MainActor func websiteAddonStatus(for profileID: UUID, target: NativeAcceptedNavigationTarget) async
+        -> VortxNativeWebsiteAddonEdits.Status? {
+        guard !Task.isCancelled, target.receipt.owner.profileID == profileID.uuidString,
+              nativeAcceptedNavigationTargetIsCurrent(target) else { return nil }
+        let status = await target.navigation.owner.facade.websiteAddonStatus(for: target.receipt)
+        guard !Task.isCancelled, nativeAcceptedNavigationTargetIsCurrent(target) else { return nil }
+        return status
+    }
     /// Called only under nativeFacadeLock; never recapture or substitute a current facade here.
     @MainActor private func acceptedNavigationOwnerIsCurrent(_ navigation: NativeNavigationTarget) -> Bool {
         let captured = navigation.owner

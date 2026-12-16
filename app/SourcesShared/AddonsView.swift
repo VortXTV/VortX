@@ -240,6 +240,14 @@ struct AddonsView: View {
     @State private var visibilityUpdate: String?
     @State private var visibilityOperation = UUID()
     @State private var visibilityMessages: [String: String] = [:]
+    @Environment(\.engineObservationActive) private var observing
+    @State private var websiteRevision = UUID()
+    @State private var websiteNotice: (read: WebsiteRead, owner: CoreBridge.NativeAcceptedNavigationTarget,
+                                       status: VortxNativeWebsiteAddonEdits.Status)?
+    private struct WebsiteRead: Equatable {
+        let profileID: UUID
+        let revision: UUID
+    }
     // Observed + READ in body (see `let _ = orderObserver.revision`) so the list re-sorts LIVE after a
     // reorder. appliedAddonOrder is a plain UserDefaults static, not @Published, so this is SwiftUI's only
     // signal to re-run orderedByApplied; without it the new order showed only on the next cold launch.
@@ -270,7 +278,7 @@ struct AddonsView: View {
                     // Read the shared order revision so a reorder (in-app drag or remote pull) re-runs body and
                     // re-sorts the ForEach below via orderedByApplied. Must be READ in body to be tracked.
                     let _ = orderObserver.revision
-                    Text("Add-ons").screenTitleStyle()
+                    addonHeading
                     if !(account.isSignedIn || vortxSync.isSignedIn) {
                         hint("Sign in to manage your add-ons. They sync across your devices and the official apps.")
                         Button { showSignIn = true } label: {
@@ -729,6 +737,39 @@ struct AddonsView: View {
                 visibilityMessages[addon.transportUrl] = profiles.nativeProfileError
                     ?? "Couldn't change this add-on's visibility. Try again."
             }
+        }
+    }
+
+    private var websiteRead: WebsiteRead? {
+        guard observing, vortxSync.isSignedIn, !profiles.needsPicker, !profiles.activeSharesMainAddons,
+              let profile = profiles.active, profiles.activeID == profile.id, !profile.isKids else { return nil }
+        return WebsiteRead(profileID: profile.id, revision: websiteRevision)
+    }
+
+    private var addonHeading: some View {
+        let read = websiteRead
+        return VStack(alignment: .leading, spacing: 0) {
+            Text("Add-ons").screenTitleStyle()
+            if let read, let notice = websiteNotice, notice.read == read,
+               core.nativeAcceptedNavigationTargetIsCurrent(notice.owner) {
+                switch notice.status {
+                case .applied: hint(String(localized: "Website add-on change · Applied"))
+                case .keptDevice: hint(String(localized: "Website add-on change · Kept the newer device change"))
+                case .waiting: hint(String(localized: "Website add-on change · Waiting to sync"))
+                }
+            }
+        }
+        // Both publishers signal fresh reads. Neither a conflict count nor a catalog change
+        // reveals the outcome of the current viewer's last website edit.
+        .onReceive(vortxSync.$nativeAddonEditConflicts.dropFirst()) { _ in if observing { websiteRevision = UUID() } }
+        .onReceive(core.$addons.dropFirst()) { _ in if observing { websiteRevision = UUID() } }
+        .task(id: read) {
+            guard !Task.isCancelled, read == websiteRead else { return }
+            websiteNotice = nil
+            guard let read, let owner = core.captureNativeAcceptedNavigationTarget(),
+                  let status = await core.websiteAddonStatus(for: read.profileID, target: owner),
+                  !Task.isCancelled, read == websiteRead, core.nativeAcceptedNavigationTargetIsCurrent(owner) else { return }
+            websiteNotice = (read, owner, status)
         }
     }
 

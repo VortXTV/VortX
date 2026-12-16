@@ -2896,6 +2896,17 @@ actor VortxNativeSession {
         try requireActiveRoute()
         return try lease.withActive { try hostPreferences.document }
     }
+    /// Local presentation only. Never append journal details to the exported edit results.
+    func websiteAddonStatus(profileID: String) throws -> VortxNativeWebsiteAddonEdits.Status? {
+        try requireActiveRoute()
+        let local = hostPreferences.local
+        guard local.websiteAddonPending?.isEmpty == false || local.websiteAddonReceipts?.isEmpty == false else { return nil }
+        let state = try presentationState()
+        return try lease.withActive {
+            VortxNativeWebsiteAddonEdits.status(profileID: profileID, scope: scope, state: state, local: local)
+        }
+    }
+
     func websiteEditOutcome() throws -> VortxJSON {
         try requireActiveRoute()
         return try lease.withActive {

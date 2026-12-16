@@ -645,6 +645,12 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 generation: registryGeneration))
         }
     }
+    func websiteAddonStatus(for viewer: AcceptedNavigationReceipt) async -> VortxNativeWebsiteAddonEdits.Status? {
+        guard !Task.isCancelled, acceptedNavigationIsCurrent(viewer) else { return nil }
+        let status = try? await session.websiteAddonStatus(profileID: viewer.owner.profileID)
+        return !Task.isCancelled && acceptedNavigationIsCurrent(viewer) ? status : nil
+    }
+
     func acceptedNavigationIsCurrent(_ receipt: AcceptedNavigationReceipt) -> Bool {
         lock.withLock {
             guard isAvailable, resourceRegistryValid, let owner = watchlistBinding else { return false }
