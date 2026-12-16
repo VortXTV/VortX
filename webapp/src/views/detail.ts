@@ -2141,6 +2141,11 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   };
   const next = episode && !kids ? nextEpisode(episode) : null;
   const meta = state?.meta;
+  // A removed installation or a viewer round trip retires delayed caption choices.
+  const subtitleChoiceCurrent = owner && meta && meta.id === owner.id && meta.type === owner.type && !kids &&
+      !liveProgramme && (meta.type === "movie" || (meta.type === "series" && episode))
+    ? () => current() && owner.meta === meta && owner.groups === groupsAtPlay && !owner.streamsLoading &&
+      !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() : undefined;
 
   // Start playback SYNCHRONOUSLY inside the click's user-activation window: any `await` between the click and
   // play() (e.g. fetching skip segments) consumes the gesture, so the browser rejects unmuted autoplay and
@@ -2171,11 +2176,8 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       : undefined,
     subtitles: meta ? fetchSubtitles(addons, meta.type, episode?.id ?? meta.id) : undefined,
     subtitleEpisode: episode ? { season: episode.season, episode: episode.episode } : undefined,
-    // The original listing carries the add-on and viewer generation. A removed provider
-    // or a profile round trip retires only series memory, without interrupting the video.
-    seriesSubtitleCurrent: owner && meta?.type === "series" && meta.id === owner.id && episode && !liveProgramme && !kids
-      ? () => current() && owner.meta === meta && owner.groups === groupsAtPlay && !owner.streamsLoading &&
-        !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() : undefined,
+    subtitleChoiceCurrent,
+    seriesSubtitleCurrent: meta?.type === "series" ? subtitleChoiceCurrent : undefined,
     fallbacks,
     badSourceAutoRetry: () => current() && retry?.permitsRetry() === true,
     sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,

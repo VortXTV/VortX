@@ -1256,3 +1256,101 @@ test("series add-on choice follows the exact installation, never a list position
   assert.equal(ambiguous.ctx.subtitleMenu().series.remember, undefined, "truncated duplicate results are not a stable choice");
   assert.equal(ambiguous.ctx.subtitleMenu().series.forget(), true);
 });
+
+test("installed captions respect the full dialogue language chain without replacing manual choices", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  const { fetchSubtitles } = await import("./addon.ts");
+  t.after(() => {
+    player.close();
+    updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "", subtitlesMode: "always", subOnlyPreferred: false });
+  });
+  const id = "tt1234567", base = "https://installed.test";
+  const addon = { transportUrl: base + "/manifest.json", manifest: { id: "captions", resources: ["subtitles"], types: ["movie"] } };
+  const data = [
+    { lang: "zh-Hans", subtitleFileName: "Other.srt" },
+    { lang: "zh-Hant", subtitleFileName: "Private.Title_FORCED.srt" },
+    { lang: "en", subtitleFileName: "Unforced.srt", label: "Forced", user: "forced" },
+  ].map((row, i) => ({ ...row, id: String(i), url: base + "/" + i + ".srt" }));
+  for (const { url } of data) serve(url, FILE_CUES);
+  routes.set(base + "/subtitles/movie/" + id + ".json", () => Response.json({ subtitles: data }));
+  const files = await fetchSubtitles([addon], "movie", id);
+  assert.doesNotMatch(JSON.stringify(files), /Private\.Title/);
+  const open = async (mode, granted = true) => {
+    updateSettings({ subtitleLang: "zh-Hant", subtitleFallbackLang: "en", subtitlesMode: mode, subOnlyPreferred: false });
+    await player.play("https://media.test/choice.mp4", "Choice", { item: { type: "movie", id, resumeId: id, name: "Choice" },
+      subtitleChoiceCurrent: () => granted, subtitles: Promise.resolve(files) });
+    const control = state.controls.at(-1);
+    await waitFor(() => control.video.children.length === files.length, "all three subtitle files attach");
+    return control;
+  };
+  const showing = ({video}) => video.textTracks.filter(track => track.mode === "showing").map(track => track.language);
+  const first = await open("always");
+  assert.deepEqual(showing(first), ["en"], "the matching script is forced only, so use configured full dialogue");
+  assert.match(first.ctx.subtitleMenu().reason, /backup/i);
+  first.video.textTracks[0].language = "zh-Hant";
+  first.video.textTracks[1].label = "Dialogue";
+  first.video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(showing(first), ["en"], "a browser language or role disagreement cannot promote a file");
+  first.video.textTracks[0].language = "zh-Hans";
+  first.ctx.onSelectSubtitle(first.video.textTracks[0]);
+  first.video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(showing(first), ["zh-Hans"]);
+  first.ctx.onSelectSubtitle(null);
+  first.video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(showing(first), []);
+  assert.deepEqual(showing(await open("forced")), ["zh-Hant"]);
+  assert.deepEqual(showing(await open("off")), []);
+  assert.deepEqual(showing(await open("always", false)), [], "retired listing cannot choose a track");
+  updateSettings({ subtitleLang: "en", subtitleFallbackLang: "", subOnlyPreferred: true });
+  assert.deepEqual(player.__playerTestHooks.listedSubtitles(files).map(track => track.lang), ["en"],
+    "provider roles do not add any file requests excluded by the viewer");
+});
+
+test("an authored browser default remains selected when installed caption files arrive", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "" }); });
+  updateSettings({ subtitleLang: "en", subtitleFallbackLang: "", subtitlesMode: "always" });
+  const file = { id: "1", lang: "en", url: "https://subs.test/installed.srt" };
+  serve(file.url, FILE_CUES);
+  let publish;
+  await player.play("https://media.test/authored.mp4", "Choice", {
+    subtitleChoiceCurrent: () => true, subtitles: new Promise(resolve => { publish = resolve; }),
+  });
+  const { video } = state.controls.at(-1);
+  const authored = new FakeTextTrack("forced", "fr");
+  authored.mode = "showing";
+  video.builtins.push(authored);
+  publish([file]);
+  await waitFor(() => video.children.length === 1, "installed caption arrives after the authored selection");
+  assert.equal(authored.mode, "showing");
+  assert.equal(video.children[0].track.mode, "disabled");
+});
+
+test("a disallowed script cannot reappear as the automatic first subtitle", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "" }); });
+  updateSettings({ subtitleLang: "zh-Hant", subtitleFallbackLang: "", subtitlesMode: "always" });
+  const file = { id: "1", lang: "zh-Hans", url: "https://subs.test/other-script.srt" };
+  serve(file.url, FILE_CUES);
+  await player.play("https://media.test/no-script.mp4", "Choice", {
+    subtitleChoiceCurrent: () => true, subtitles: Promise.resolve([file]),
+  });
+  const { video, ctx } = state.controls.at(-1);
+  await waitFor(() => video.children.length === 1, "other script stays available in the menu");
+  assert.equal(video.textTracks[0].mode, "disabled");
+  assert.match(ctx.subtitleMenu().reason, /no matching/i);
+  const installed = video.textTracks[0];
+  video.builtins.push(new FakeTextTrack("subtitles", "es"));
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(installed.mode, "disabled", "an unrelated embedded track cannot bypass language checks");
+  ctx.onSelectSubtitle(installed);
+  assert.equal(installed.mode, "showing");
+  updateSettings({ subtitleFallbackLang: "zh-Hans" });
+  await player.play("https://media.test/other-script.mp4", "Backup", {
+    subtitleChoiceCurrent: () => true, subtitles: Promise.resolve([file]),
+  });
+  const backup = state.controls.at(-1);
+  await waitFor(() => backup.video.children.length === 1, "the same script can be explicitly requested as backup");
+  assert.equal(backup.video.textTracks[0].mode, "showing");
+  assert.match(backup.ctx.subtitleMenu().reason, /backup/i);
+});

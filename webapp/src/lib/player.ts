@@ -74,6 +74,7 @@ export interface PlayOptions {
   liveProgramme?: (url: string, now: number) => LiveGuideProgramme | null | undefined;
   subtitles?: Promise<SubtitleTrack[]>;
   subtitleEpisode?: SubtitleEpisode;
+  subtitleChoiceCurrent?: () => boolean;
   seriesSubtitleCurrent?: () => boolean;
   /** Best-first alternative sources (from streamRanking.playbackFallbacks) to auto-advance to when the
    *  current source fails to decode or plays silently. Includes the current url as its first entry. */
@@ -728,7 +729,38 @@ async function mountAndLoad(
       seriesPick.mode = "disabled";
       seriesPick = null;
     }
-    if (settings.subtitlesMode === "always" && !languagePick(candidates, settings.subtitleLang, settings.subtitleFallbackLang)) {
+    const strictVariants = new Set<TextTrack>();
+    if (opts.subtitleChoiceCurrent && !opts.live && !restoreChoice && settings.subtitlesMode !== "off") {
+      if (!opts.subtitleChoiceCurrent()) return;
+      const attached = new Map(sourceAppSubtitles.map(sub => [sub.track, sub]));
+      const authored = candidates.find(track => !attached.has(track) && track.mode === "showing");
+      if (authored) {
+        for (const track of candidates) if (attached.has(track)) track.mode = "disabled";
+        explainedTrack = authored;
+        subtitleReason = "Browser choice";
+        return;
+      }
+      // Only reject installed files. Embedded tracks and archive members retain
+      // their own selection rules. A rejected file remains available manually.
+      const tags = [settings.subtitleLang, settings.subtitleFallbackLang].map(subtitleLanguage).filter(Boolean);
+      candidates = candidates.filter(track => {
+        const sub = attached.get(track);
+        if (!sub || sub.archive || sub.index === undefined) return true;
+        const offered = listing[sub.index];
+        const tag = subtitleLanguage(track.language);
+        const sameLanguage = tags.filter(wanted => primaryLanguage(wanted) === primaryLanguage(tag));
+        const forced = forcedCaption(track);
+        if (offered && tag === subtitleLanguage(offered.lang) && forced === !!offered.forcedLines &&
+            forced === (settings.subtitlesMode === "forced") &&
+            (!sameLanguage.length || sameLanguage.some(wanted => wanted === tag || !wanted.includes("-")))) {
+          strictVariants.add(track);
+          return true;
+        }
+        track.mode = "disabled";
+        return false;
+      });
+    }
+    if (settings.subtitlesMode === "always" && !languagePick(candidates, settings.subtitleLang, settings.subtitleFallbackLang, strictVariants)) {
       // The old first-file fallback applies only to add-ons. Leave a browser default in place,
       // including a forced caption, and never infer a default from the first embedded track.
       const embedded = candidates.find(track => track.mode === "showing" && !sourceAppSubtitles.some(sub => sub.track === track));
@@ -741,7 +773,7 @@ async function mountAndLoad(
       candidates = candidates.filter(track => sourceAppSubtitles.some(sub => sub.track === track));
     }
     subtitleReason = applySubtitlePreference(candidates, settings.subtitlesMode, settings.subtitleLang,
-      settled || settings.subtitlesMode === "forced", settings.subtitleFallbackLang);
+      settled || settings.subtitlesMode === "forced", settings.subtitleFallbackLang, strictVariants);
     explainedTrack = candidates.find(track => track.mode === "showing") ?? null;
   };
   const refreshEmbedded = () => {
@@ -757,7 +789,7 @@ async function mountAndLoad(
         if (!ownsPlay()) return;
         listing = subs;
         await addSubtitleTracks(vid, listedSubtitles(subs), ownsPlay, () => true, refreshSubtitles, onAttached, subs, applyPolicy,
-          opts.subtitleEpisode ?? (opts.item?.type === "series" ? {} : undefined));
+          opts.subtitleEpisode ?? (opts.item?.type === "series" ? {} : undefined), !!opts.subtitleChoiceCurrent && !opts.live);
       })
       .catch(() => undefined)
       .then(() => {
@@ -1494,13 +1526,13 @@ function matchesAudio(video: HTMLVideoElement, expected: string): boolean {
   return !hls?.audioTracks?.length || matches(hls.audioTracks[hls.audioTrack]?.lang);
 }
 
-function languagePick<T extends { language: string }>(tracks: T[], first: string, backup = "") {
+function languagePick<T extends { language: string }>(tracks: T[], first: string, backup = "", strictVariants?: ReadonlySet<T>) {
   const preferred = subtitleLanguage(first);
   if (!preferred) return;
   const second = subtitleLanguage(backup);
   for (const tag of [preferred, ...(second && second !== preferred ? [second] : [])]) {
     const track = tracks.find(row => subtitleLanguage(row.language) === tag) ??
-      tracks.find(row => baseLanguage(row.language) === primaryLanguage(tag));
+      tracks.find(row => (!tag.includes("-") || !strictVariants?.has(row)) && baseLanguage(row.language) === primaryLanguage(tag));
     if (track) return { track, reason: tag === preferred ? "Preferred language" : "Backup language" };
   }
 }
@@ -1600,10 +1632,11 @@ function applySubtitlePreference(
   preferredLanguage: string,
   allowFallback = true,
   backupLanguage = "",
+  strictVariants?: ReadonlySet<SelectableSubtitleTrack>,
 ): string {
   const available = Array.from(tracks);
   const candidates = mode === "forced" ? available.filter(forcedCaption) : available;
-  const pick = languagePick(candidates, preferredLanguage, backupLanguage);
+  const pick = languagePick(candidates, preferredLanguage, backupLanguage, strictVariants);
   const selected = mode === "off" ? undefined : pick?.track ?? (allowFallback ? candidates[0] : undefined);
   for (const track of available) track.mode = track === selected ? "showing" : "disabled";
   if (mode === "off") return "Subtitles off";
@@ -1664,6 +1697,7 @@ async function addSubtitleTracks(
   original = subs,
   applyPolicy?: (settled: boolean) => void,
   episode?: SubtitleEpisode,
+  showRoles = false,
 ): Promise<void> {
   let attached: AttachedSubtitle[] = [];
   let pending = subs.length;
@@ -1684,7 +1718,9 @@ async function addSubtitleTracks(
     const next = waiting[index].shift();
     if (!next) return false;
     const { file, position } = next;
-    const sub = file.member ? { ...subs[index], label: file.member } : subs[index];
+    const row = subs[index];
+    const sub = file.member ? { ...row, label: file.member } :
+      showRoles && row.forcedLines ? { ...row, label: (row.label || row.lang.toUpperCase()) + " · Forced" } : row;
     attached = attachSubtitleTrack(video, attached, position, sub, subtitleBlob(file.vtt ?? cuesToVtt(file.cues)));
     counts.set(languages[index], count + 1);
     const element = attached.find(entry => entry.index === position)!.element;

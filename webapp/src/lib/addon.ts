@@ -588,6 +588,8 @@ export interface SubtitleTrack {
   id: string;
   url: string;
   lang: string;
+  /** Display the role only after the viewer's language filter admits this file. */
+  forcedLines?: true;
   /** One-based position in this title's eligible add-ons, assigned locally for multi-source listings. */
   sourceNumber?: number;
   /** Menu label: the language, numbered when the listing keeps several files of it ("FR 1", "FR 2"). */
@@ -619,8 +621,13 @@ export function keepSubtitleTracks(tracks: SubtitleTrack[], sourceNumber?: (trac
   }
   return kept.map(({ track, key, number }) => {
     const language = track.lang.toUpperCase();
-    const result = {
+    // A release name can signal forced lines. Only the role belongs in the menu.
+    const info = track as SubtitleTrack & { subtitleFileName?: unknown; forced?: unknown };
+    const forced = info.forced === true || (typeof info.subtitleFileName === "string" &&
+      info.subtitleFileName.length <= 512 && /(?:^|[^\p{L}\p{N}])forced(?:$|[^\p{L}\p{N}])/iu.test(info.subtitleFileName));
+    const result: SubtitleTrack = {
       id: typeof track.id === "string" ? track.id : track.url,
+      ...(forced ? { forcedLines: true } : {}),
       ...(sourceNumber ? { sourceNumber: sourceNumber(track) } : {}),
       url: track.url,
       lang: track.lang,

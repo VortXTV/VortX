@@ -836,6 +836,7 @@ test("a series subtitle choice retires on an add-on removal or a return to the s
     await handleDetailClick(find('[data-action="play-best"]')); await tick();
     const [play]=episodePlays;
     assert.equal(play.seriesSubtitleCurrent(),true);
+    assert.equal(play.subtitleChoiceCurrent(),true);
     if (event==="vortx:addons-changed") allow([A,B]);
     else saved.set(selected,"two");
     window.dispatchEvent(new Event(event));
@@ -843,6 +844,7 @@ test("a series subtitle choice retires on an add-on removal or a return to the s
     saved.set(selected,"one");
     window.dispatchEvent(new Event(event));
     assert.equal(play.seriesSubtitleCurrent(),false);
+    assert.equal(play.subtitleChoiceCurrent(),false);
     closeDetail();
   }
 });
