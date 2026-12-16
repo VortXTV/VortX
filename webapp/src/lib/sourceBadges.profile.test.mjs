@@ -10,7 +10,7 @@ const [style, seen, tint] = ["badgeStyle", "badgeStyleChooserSeen", "badgeTints"
 async function fixture(enabled, compatible = true) {
   // Isolate Vite's build-time feature switch. Native browser settings never author it.
   const hooks = registerHooks({ load(url, context, next) {
-    if (enabled && new URL(url).pathname.endsWith("/sourceBadgeSettings.ts")) {
+    if (enabled && /\/(sourceBadgeSettings|nativeSyncProjection)\.ts$/.test(new URL(url).pathname)) {
       const source = readFileSync(new URL(url), "utf8").replace("import.meta.env?.VITE_PROFILE_BADGE_SYNC", '"1"');
       return { source, format: "module-typescript", shortCircuit: true };
     }
@@ -21,6 +21,7 @@ async function fixture(enabled, compatible = true) {
     const settings = await import("./settings.ts" + query);
     const profiles = await import("./profiles.ts" + query);
     const events = await import("./nativeBrowserEvents.ts" + query);
+    const {projectNativeSync} = await import("./nativeSyncProjection.ts" + query);
     const s = session(), doc = structuredClone(example), id = doc.nativeSync.ownerProfileId;
     doc.nativeSync.scope = doc.nativeHostPreferences.scope = "account." + s.account.id;
     const profile = doc.nativeSync.profiles[id].profile;
@@ -33,7 +34,7 @@ async function fixture(enabled, compatible = true) {
     const journal = () => [...local.values.values()].flatMap(raw => {
       try { return Object.values(JSON.parse(raw).profile ?? {}); } catch { return []; }
     });
-    return {doc, profile, settings, profiles, events, account, journal, id};
+    return {doc, profile, settings, profiles, events, account, journal, id, projectNativeSync};
   } finally { hooks.deregister(); }
 }
 
@@ -48,6 +49,42 @@ test("unsupported native projections and force-off keep edits local", async () =
       assert.throws(() => events.createProfileIntent({}, {badgeTints:{}}));
     } finally { await account.signOut(); }
   }
+});
+
+test("disabled badge sync leaves the public projection and raw carrier unchanged", async () => {
+  const {doc, profile, account, id, projectNativeSync} = await fixture(false);
+  try {
+    profile.rev = 19;
+    doc.nativeSync.profiles[id].badgeClocks.futureField = 42;
+    const before = structuredClone(doc);
+    const row = projectNativeSync(doc).profiles.find(p => p.id === id);
+    assert.equal(Object.hasOwn(row, "revision"), false);
+    assert.equal(Object.hasOwn(row, "badgeClocks"), false);
+    assert.deepEqual(row.settings.badgeTints, profile.settings.badgeTints);
+    assert.deepEqual(doc, before);
+  } finally { await account.signOut(); }
+});
+
+test("first edit after a typed native badge arrives stays bound to the original nonzero revision", async () => {
+  const {doc, profile, settings, events, account, journal, id, projectNativeSync} = await fixture(true, false);
+  try {
+    profile.rev = 19;
+    account.applySyncDoc(doc);
+    assert.equal(projectNativeSync(doc).profiles.find(p => p.id === id).revision, 19);
+    settings.updateSettings({[style]:"plain"});
+    assert.deepEqual(journal(), [], "a revision alone cannot establish badge support");
+    profile.settings.badgeStyleChooserSeen = false;
+    account.applySyncDoc(doc);
+    settings.updateSettings({[style]:"tinted"});
+    const [edit] = journal();
+    assert.equal(edit.intent.badgeRevision, 19);
+    const changed = structuredClone(doc);
+    ++changed.nativeSync.profiles[id].profile.rev;
+    await assert.rejects(events.applyProfileIntent(changed, structuredClone(edit.intent)));
+    assert.equal(changed.profileEditEvents, undefined);
+    assert.equal(await events.applyProfileIntent(doc, edit.intent), true);
+    assert.deepEqual(doc.profileEditEvents.events[0].roster, [{id, settings:{badgeStyle:"tinted"}}]);
+  } finally { await account.signOut(); }
 });
 
 test("typed profile events use only the selected adult and original revision", async () => {

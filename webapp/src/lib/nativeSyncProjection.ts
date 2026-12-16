@@ -5,6 +5,10 @@
 
 
 
+// Keep this standalone carrier adapter byte-compatible when badge writes are disabled.
+// Only an enabled client needs the original revision and clocks for its edit precondition.
+const projectBadgeMetadata = import.meta.env?.VITE_PROFILE_BADGE_SYNC === "1";
+
 type ObjectValue = Record<string, any>;
 export interface NativeMediaItem { id: string; type?: string; name: string; poster?: string; t?: number; d?: number; resumeId?: string; updatedAt?: number; source: string; }
 export interface NativeAddonMember { identity: string; addon: ObjectValue | null; live: boolean; addedAt: number; removedAt: number; }
@@ -383,8 +387,8 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
     for (const key of ["kids", "familyEdit"]) if (parental[key] !== undefined && typeof parental[key] !== "boolean") error();
     const bound = nativeProfileAccountBindingState(doc, profileId).current;
     projectedProfiles.push({ id: profileId, name: profile.name, main: profileId === ownerProfileId,
-      ...(Number.isSafeInteger(profile.rev) && profile.rev >= 0 ? {revision: profile.rev} : {}),
-      ...(record.badgeClocks !== undefined ? {badgeClocks: record.badgeClocks} : {}),
+      ...(projectBadgeMetadata && Number.isSafeInteger(profile.rev) && profile.rev >= 0 ? {revision: profile.rev} : {}),
+      ...(projectBadgeMetadata && record.badgeClocks !== undefined ? {badgeClocks: record.badgeClocks} : {}),
       avatar: avatarValue === null ? "🍿" : avatarValue, settings, ...(catalogLayout ? { catalogLayout } : {}),
       binding: canonicalJSON(bound), pending: buckets.pending, locked: typeof profile.pin === "string" && !!profile.pin,
       kids: parental.kids === true });
