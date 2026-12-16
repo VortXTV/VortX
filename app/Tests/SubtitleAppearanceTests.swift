@@ -49,6 +49,9 @@ enum SubtitleAppearanceTests {
         check(defaults["secondary-sub-pos"] == "0", "reset returns secondary to top")
         check(defaults["sub-bold"] == "no", "reset clears bold")
         check(defaults["sub-color"] == "#FFFFFF" && defaults["sub-scale"] == "1.000", "legacy default")
+        check(defaults["secondary-sub-scale"] == "1.000", "reset restores both subtitle sizes")
+        check(defaults["sub-ass-override"] == "scale" && defaults["sub-scale-signs"] == "no",
+              "selective dialogue scaling leaves authored signs at their script size")
         let native = CaptionAVFixture()
         let placement = kCMTextMarkupAttribute_OrthogonalLinePositionPercentageRelativeToWritingDirection as String
         let edgeKey = kCMTextMarkupAttribute_CharacterEdgeStyle as String
@@ -69,6 +72,11 @@ enum SubtitleAppearanceTests {
         check(topOptions["sub-bold"] == "yes" && topOptions["sub-border-size"] == "5", "bold and strong outline")
         check(topOptions["sub-color"] == "#CCCCCC00" && topLook.rgb == "#CCCC00", "opacity independent of brightness")
         check(topLook.points == 166 && topOptions["sub-scale"] == "3.011", "named size and fine multiplier")
+        check(topOptions["secondary-sub-scale"] == topOptions["sub-scale"] &&
+              topOptions["sub-ass-override"] == "scale" && topOptions["sub-scale-signs"] == "no",
+              "both dialogue tracks follow the chosen size with selective primary scaling")
+        check(topOptions["secondary-sub-ass-override"] == nil,
+              "the secondary track keeps the player's separate opposite-edge placement")
         let topRule = native.attributes()
         check(topRule[placement] as? Double == 12 && topRule[edgeKey] as? String == kCMTextMarkupCharacterEdgeStyle_Uniform as String,
               "native top placement and strong outline")
