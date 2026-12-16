@@ -73,6 +73,8 @@ export interface PlayOptions {
   liveChannel?: LiveChannelLookup;
   liveProgramme?: (url: string, now: number) => LiveGuideProgramme | null | undefined;
   subtitles?: Promise<SubtitleTrack[]>;
+  /** Metadata already supplied with the current direct source. No reads until a viewer selects a row. */
+  streamSubtitles?: (url: string, indexed: readonly SubtitleTrack[]) => SubtitleTrack[];
   subtitleEpisode?: SubtitleEpisode;
   subtitleChoiceCurrent?: () => boolean;
   seriesSubtitleCurrent?: () => boolean;
@@ -469,8 +471,22 @@ async function mountAndLoad(
       track.mode = track === selected ? "showing" : "disabled";
     }
   };
+  let encrypted = false;
+  if (opts.streamSubtitles) vid.addEventListener("encrypted", () => { encrypted = true; });
+  const streamTracks = new Map<TextTrack, SubtitleTrack>();
+  const streamFiles = () => {
+    if (!opts.streamSubtitles || !filesSettled || !ownsPlay() || !installedChoiceCurrent?.() ||
+        encrypted || vid.mediaKeys || vid.src !== url || (vid.currentSrc && vid.currentSrc !== url)) return [];
+    const settings = getSettings();
+    return keepingPreferredSubtitleLanguages(opts.streamSubtitles(url, listing), settings.subtitleLang,
+      settings.subOnlyPreferred, row => row.lang, settings.subtitleFallbackLang, row => !!row.forcedLines);
+  };
+  const stillOffered = (file: SubtitleTrack) => streamFiles().some(row =>
+    file.url === row.url && file.id === row.id && file.lang === row.lang && file.forcedLines === row.forcedLines);
   const selectSubtitle = (selected: TextTrack | null) => {
     if (!ownsPlay() || (selected && !selectableSubtitleTracks(vid).includes(selected))) return;
+    const file = selected && streamTracks.get(selected);
+    if (file && !stillOffered(file)) return;
     subtitleSelection++;
     keepSource();
     manualSubtitle = explainedTrack = selected;
@@ -478,6 +494,34 @@ async function mountAndLoad(
     showOnly(selected);
     syncSubtitleTiming(vid, "viewer");
     controller?.refreshSubtitles();
+  };
+  // A slower response cannot override Off, another choice or a replacement source.
+  let pendingStream: { url: string; selection: number } | undefined;
+  const chooseStreamFile = async (file: SubtitleTrack, index: number) => {
+    if (!stillOffered(file) || (pendingStream?.url === file.url && pendingStream.selection === subtitleSelection)) return;
+    const loaded = [...streamTracks].find(([, row]) => row.url === file.url);
+    if (loaded) return selectSubtitle(loaded[0]);
+    const selection = ++subtitleSelection;
+    pendingStream = { url: file.url, selection };
+    const current = () => subtitleSelection === selection && stillOffered(file);
+    keepSource();
+    controller?.refreshSubtitles();
+    try {
+      // Negative indices cannot match an installed listing entry on the next source.
+      const files = await loadSubtitleFile(file, -1 - index, undefined, current, true);
+      if (!current()) return;
+      if (!files?.length || !files[0].vtt) {
+        controller?.timingNotice("This subtitle could not be opened.");
+        return;
+      }
+      const [{ element }] = attachSubtitleTrack(vid, [], index, file, subtitleBlob(files[0].vtt));
+      streamTracks.set(element.track, file);
+      onAttached(appSubtitle(file, files[0], element, -1 - index), element);
+      selectSubtitle(element.track);
+    } finally {
+      if (pendingStream?.selection === selection) pendingStream = undefined;
+      if (ownsPlay()) controller?.refreshSubtitles();
+    }
   };
   const hasNext = sessionIndex < sessionFallbacks.length - 1;
   const nextEpisode = opts.onNextEpisode ? () => {
@@ -591,12 +635,18 @@ async function mountAndLoad(
       const matches = new Map(tracks.map(track => {
         const sub = sourceAppSubtitles.find(item => item.track === track);
         const local = !!sub?.key.startsWith(SUBTITLE_KEY_PREFIXES.file);
-        const origin = !sub ? "Embedded" : local ? "Your file" :
+        const origin = !sub ? "Embedded" : local ? "Your file" : streamTracks.has(track) ? "This source" :
           (sub.sourceNumber ? "Add-on " + sub.sourceNumber : "Add-on") + (sub.archive ? " · ZIP" : "");
         return [track, { origin, local, language: subtitleLanguage(track.language), forced: forcedCaption(track),
           endSeconds: originalEnds.get(track) }] as const;
       }));
-      return { tracks, reason, matches, series: seriesActions(active) };
+      const offered = streamFiles().flatMap((file, index) =>
+        [...streamTracks.values()].some(row => row.url === file.url) ? [] : [{
+          label: file.label || file.lang.toUpperCase(),
+          loading: pendingStream?.url === file.url && pendingStream.selection === subtitleSelection,
+          choose: () => chooseStreamFile(file, index),
+        }]);
+      return { tracks, reason, matches, series: seriesActions(active), offered };
     },
     // A file picked or dropped on this source is read for the play session; it joins whichever source is
     // current when the read ends, and is dropped if the title ended meanwhile.
@@ -710,7 +760,8 @@ async function mountAndLoad(
       showOnly(explainedTrack);
       return;
     }
-    if (restoreChoice?.kind === "app" && restoreChoice.archive && restoreChoice.manual && !restoredAttached) {
+    if (restoreChoice?.kind === "app" && (restoreChoice.archive || (restoreChoice.index ?? 0) < 0) &&
+        restoreChoice.manual && !restoredAttached) {
       showOnly(null);
       explainedTrack = null;
       subtitleReason = settled ? "Selected subtitle unavailable. Choose another file" : "Looking for selected subtitle";
@@ -1831,7 +1882,7 @@ async function archiveSubtitles(
  *  that do not decode as text, text that is not SRT, WebVTT or ASS (decided from the content, not the URL),
  *  or a play session that ended meanwhile. */
 async function loadSubtitleFile(
-  sub: SubtitleTrack, index: number, episode: SubtitleEpisode | undefined, current: () => boolean,
+  sub: SubtitleTrack, index: number, episode: SubtitleEpisode | undefined, current: () => boolean, streamFile = false,
 ): Promise<LoadedSubtitleFile[] | null> {
   const abortCtrl = new AbortController();
   const timer = setTimeout(() => abortCtrl.abort(), 12_000);
@@ -1840,15 +1891,18 @@ async function loadSubtitleFile(
   const abort = () => abortCtrl.abort();
   sourceSignal?.addEventListener("abort", abort, { once: true });
   try {
-    const res = await fetch(sub.url, { signal: abortCtrl.signal });
+    if (streamFile && !current()) return null;
+    const res = await fetch(sub.url, streamFile
+      ? { signal: abortCtrl.signal, credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", cache: "no-store" }
+      : { signal: abortCtrl.signal });
     if (!res.ok) return null;
     const bytes = await readCappedBytes(res, VIEWER_FILE_MAX_BYTES);
     if (!bytes || abortCtrl.signal.aborted || !current()) return null;
-    if (zipSignature(bytes)) return await archiveSubtitles(bytes, sub, index, episode, abortCtrl.signal, current);
+    if (zipSignature(bytes)) return streamFile ? null : await archiveSubtitles(bytes, sub, index, episode, abortCtrl.signal, current);
     const text = decodeSubtitleBytes(bytes);
     const vtt = text === null ? null : subtitleTextToVtt(text);
     if (text === null || vtt === null) return null;
-    const key = await addonSubtitleKey(sub.url, index);
+    const key = await addonSubtitleKey(streamFile ? "stream\u0000" + sub.url : sub.url, index);
     if (abortCtrl.signal.aborted || !current()) return null;
     return [{ vtt, cues: parseSubtitle(text)?.cues ?? [], key }];
   } catch {

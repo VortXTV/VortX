@@ -2,6 +2,7 @@ import type { LiveChannelLookup } from "../lib/liveGuide";
 import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
+import { streamSubtitleChoices } from "../lib/streamSubtitles";
 import { fetchMeta, fetchSimilar, type RecommendationRead, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
 import { posterCard } from "./board";
 import {
@@ -2323,6 +2324,11 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     subtitles: meta ? fetchSubtitles(addons, meta.type, episode?.id ?? meta.id) : undefined,
     subtitleEpisode: episode ? { season: episode.season, episode: episode.episode } : undefined,
     subtitleChoiceCurrent,
+    streamSubtitles: subtitleChoiceCurrent && groupsAtPlay ? (url, indexed) => {
+      const row = byUrl.get(url);
+      return row?.url === url && subtitleChoiceCurrent()
+        ? streamSubtitleChoices(row, groupsAtPlay, addons, indexed) : [];
+    } : undefined,
     seriesSubtitleCurrent: meta?.type === "series" ? subtitleChoiceCurrent : undefined,
     fallbacks,
     badSourceAutoRetry: () => current() && retry?.permitsRetry() === true,

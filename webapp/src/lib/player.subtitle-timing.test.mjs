@@ -1439,3 +1439,59 @@ test("only a browser-owned default can outlive a withdrawn automatic backup", as
   video.dispatchEvent(new Event("loadedmetadata"));
   assert.deepEqual(video.textTracks.map(track => track.mode), ["disabled", "showing"]);
 });
+
+for (const action of ["choose", "off", "other file", "retired viewer", "new source"]) {
+  test("stream captions are manual and source-bound during " + action, async t => {
+    t.after(() => player.close());
+    const urls = ["https://media.example.org/feature.mp4", "https://media.example.org/next.mp4"];
+    const tracks = [
+      { id: "normal", lang: "fr", label: "FR", url: "https://media.example.org/dialogue.srt" },
+      { id: "signs", lang: "fr", label: "FR · Signs", url: "https://media.example.org/signs.vtt", forcedLines: true },
+    ];
+    let current = true;
+    const gate = deferred();
+    const reads = [];
+    const original = globalThis.fetch;
+    t.after(() => { globalThis.fetch = original; });
+    globalThis.fetch = async (address, options) => {
+      reads.push([address, options]);
+      if (address === tracks[0].url) await gate.promise;
+      return new Response(srt(FILE_CUES));
+    };
+    await player.play(urls[0], "Attached", {
+      fallbacks: urls,
+      subtitleChoiceCurrent: () => current,
+      streamSubtitles: url => url === urls[0] ? tracks : [],
+    });
+    const { video, ctx } = state.controls.at(-1);
+    const offered = ctx.subtitleMenu().offered ?? [];
+    assert.deepEqual(offered.map(row => row.label), ["FR", "FR · Signs"]);
+    assert.equal(reads.length, 0, "opening the menu never reads a track");
+    const pending = offered[0].choose();
+    assert.equal(reads.length, 1);
+    assert.equal(reads[0][0], tracks[0].url);
+    const options = reads[0][1];
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.referrerPolicy, "no-referrer");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.headers, undefined);
+    if (action === "off") ctx.onSelectSubtitle(null);
+    if (action === "other file") await offered[1].choose();
+    if (action === "retired viewer") current = false;
+    if (action === "new source") {
+      ctx.onTryNextSource();
+      assert.equal(state.controls.at(-1).ctx.subtitleMenu().offered?.length ?? 0, 0);
+    }
+    gate.resolve();
+    await pending;
+    const visible = video.children.filter(row => row.track.mode === "showing");
+    assert.deepEqual(visible.map(row => row.label), action === "choose" ? ["FR"] : action === "other file" ? ["FR · Signs"] : []);
+    if (action === "choose") {
+      assert.deepEqual((await browserLoads(visible[0])).map(cue => cue.text.trimEnd()), ["One", "Two", "Three"]);
+      assert.deepEqual(ctx.subtitleMenu().offered.map(row => row.label), ["FR · Signs"]);
+    } else if (action === "retired viewer" || action === "new source") {
+      await offered[1].choose();
+      assert.equal(reads.length, 1, "stale action cannot fetch");
+    }
+  });
+}

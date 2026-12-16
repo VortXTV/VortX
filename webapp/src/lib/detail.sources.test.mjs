@@ -15,7 +15,7 @@ const mocks = {
     export const close=()=>{globalThis.detailFixture.closed=true;}; export const isPlayerOpen=()=>false;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
-  "../lib/store": `export const installedUrls=()=>[];
+  "../lib/store": `export const installedUrls=()=>globalThis.detailFixture?.installed ?? [];
     export const captureProgressAdmission=()=>()=>true;
     export const cwPosition=()=>0; export const cwProgress=()=>0; export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
@@ -897,4 +897,44 @@ test("a cross-page group keeps initial rendering bounded, honours limits and ski
   await action("toggle-sources");
   assert.equal(alternativeCount(host), 0);
   closeDetail();
+});
+
+test("only the exact active direct source offers its attached caption choices", async t => {
+  t.after(() => closeDetail());
+  const transportUrl = "https://installed.example.org/manifest.json";
+  const installed = { transportUrl, manifest: { name: "Example", id: "example", resources: ["stream"], types: ["movie"] } };
+  const media = "https://media.example.org";
+  const normal = { id: "normal", lang: "fr", url: media + "/dialogue.srt" };
+  const row = { url: media + "/feature.mp4", name: "One", description: "First edition", sources: ["a"],
+    behaviorHints: { filename: "feature.mp4", videoHash: "1234", videoSize: 4200, bingeGroup: "first" },
+    opaque: { kept: 42 }, subtitles: [
+      normal, false, { id: "broken", url: "file:///invalid.srt", lang: "fr" },
+      { id: "signs", lang: "fr", label: "Signs", forced: true, url: media + "/signs.vtt" },
+      { ...normal, url: media + "/duplicate.srt" }, { ...normal, id: "other", lang: "zh-Hant" },
+      { id: "unapproved", lang: "es", url: media + "/extra.srt", headers: { Example: "sample" } },
+    ] };
+  const second = { url: media + "/other.mp4", name: "Other" };
+  const source = { transportUrl, addonName: "Example", streams: [row, second] };
+  const f = fixture(movie, async () => [source]);
+  const before = JSON.stringify(row);
+  f.installed = [transportUrl];
+  browserStorage.setItem("vortx.web.addons.v1", JSON.stringify(f.installed));
+  t.after(() => browserStorage.removeItem("vortx.web.addons.v1"));
+  await openDetail(new Element(), [installed], "movie", "tt1"); await flush();
+  await action("play-best");
+  const choose = f.played[0].options.streamSubtitles;
+  assert.deepEqual(choose(row.url, []).map(s => s.id), ["normal", "signs"]);
+  assert.deepEqual(choose(row.url, [normal]).map(s => s.id), ["signs"]);
+  assert.deepEqual(choose(second.url, []), []);
+  assert.equal(JSON.stringify(row), before, "preserve provider extensions verbatim");
+  for (const key of ["headers", "proxyHeaders", "drm", "licenseUrl"]) {
+    row[key] = {};
+    assert.deepEqual(choose(row.url, []), []);
+    delete row[key];
+  }
+  row.behaviorHints.proxyHeaders = {};
+  assert.deepEqual(choose(row.url, []), []);
+  delete row.behaviorHints.proxyHeaders;
+  closeDetail();
+  assert.deepEqual(choose(row.url, []), []);
 });

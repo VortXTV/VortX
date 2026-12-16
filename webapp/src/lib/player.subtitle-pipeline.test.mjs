@@ -260,3 +260,35 @@ test("the add-on listing keeps three files per language and twelve in total, lab
   assert.deepEqual(Object.keys(kept[3]).sort(), ["id", "label", "lang", "url"], "only known fields leave the add-on boundary");
   assert.equal(kept.some(({ url }) => !/^https?:\/\//.test(url)), false, "the existing URL admission still applies");
 });
+
+test("stream rows keep exact provider identity and ordered manual choices without another read", async () => {
+  const { streamSubtitleChoices } = await import("./streamSubtitles.ts");
+  const manifest = { id: "example", resources: ["subtitles", "stream"], types: ["movie"], name: "Same" };
+  const sources = ["one", "two"].map(key => ({ transportUrl: "https://installed.example.org/" + key + "/manifest.json", manifest }));
+  const host = "https://media.example.org/";
+  const first = { id: "1", lang: "fr", url: host + "a" };
+  const row = { url: host + "feature.mp4", subtitles: [first, null, "bad",
+    { id: "2", lang: "fr", url: host + "b.srt" },
+    { id: "3", lang: "zh-Hant", url: host + "c.vtt", label: "Signs", forced: true },
+    { id: "4", lang: "en", url: "https://other.example.org/c.srt" },
+    { id: "5", lang: "en", url: host + "signed.srt?sample=1" },
+    { id: "6", lang: "en", url: host + "d.srt", requestHeaders: {} },
+    { id: "7", lang: "en", url: host + "e.srt", label: "https://unlisted.example.org/file" },
+  ] };
+  const groups = sources.map(({ transportUrl }) => ({ transportUrl, streams: [row] }));
+  const before = fetched.length;
+  for (const [n, key] of ["one", "two"].entries()) {
+    routes.set("https://installed.example.org/" + key + "/subtitles/movie/tt123.json", ok(JSON.stringify({
+      subtitles: [{ id: String(n + 1), lang: "fr", url: host + key + ".srt" }],
+    })));
+  }
+  const indexed = await addon.fetchSubtitles(sources, "movie", "tt123");
+  assert.equal(indexed.length, 2);
+  const files = streamSubtitleChoices(row, [groups[0]], sources, []);
+  assert.deepEqual(files.map(file => file.label), ["FR", "FR 2", "ZH-HANT · Signs · Forced", "EN"]);
+  assert.deepEqual(streamSubtitleChoices(row, [groups[0]], sources, indexed).map(file => file.id), ["2", "3", "7"]);
+  assert.deepEqual(streamSubtitleChoices(row, [groups[1]], sources, indexed).map(file => file.id), ["1", "3", "7"]);
+  assert.deepEqual(streamSubtitleChoices(row, groups, sources, []), []);
+  assert.deepEqual(streamSubtitleChoices(row, [groups[0]], [sources[1]], []), []);
+  assert.equal(fetched.length - before, 2, "only the already requested indexes are read");
+});

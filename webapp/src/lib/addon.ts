@@ -11,6 +11,7 @@ import type {
 } from "./types";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { baseLanguage } from "./subtitleLanguageFilter";
+import { noteSubtitleOwners } from "./streamSubtitles";
 import { isNativeAddonManifest } from "./nativeSyncProjection";
 import { readCappedBytes } from "./subtitleCues";
 import { WEB_MAX_PER_LANGUAGE, WEB_MAX_TRACKS } from "./subtitleTimingContract";
@@ -763,6 +764,7 @@ export async function fetchSubtitles(addons: Addon[], type: string, id: string):
     }),
   );
   // Identify only retained matches, without carrying provider URLs, names or self-reported origins.
-  return keepSubtitleTracks(groups.flat(), groups.length > 1
+  const kept = keepSubtitleTracks(groups.flat(), groups.length > 1
     ? track => groups.findIndex(group => group.includes(track)) + 1 : undefined);
+  return noteSubtitleOwners(kept, candidates);
 }
