@@ -139,6 +139,7 @@ import com.vortx.android.player.PlayerLaunchPolicy
 import com.vortx.android.metadata.PosterArtwork
 import com.vortx.android.metadata.rememberBackdropTint
 import com.vortx.android.metadata.MetadataProviderKeys
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ratings.MdbListClient
 import com.vortx.android.ratings.RatingPresentation
 import com.vortx.android.ratings.EpisodeScores
@@ -487,16 +488,25 @@ fun DetailScreen(
     // Show each available score immediately. The optional fill belongs only to this credential generation.
     val ratingsRevision by MetadataProviderKeys.credentialRevision.collectAsStateWithLifecycle()
     var primaryRatings by remember(castImdbId, castType) { mutableStateOf<MdbListRatings?>(null) }
-    var personalRatings by remember(castImdbId, castType, ratingsRevision) { mutableStateOf<MdbListRatings?>(null) }
+    var primaryLoaded by remember(castImdbId, castType) { mutableStateOf(false) }
     LaunchedEffect(castImdbId, castType) {
         if (castImdbId != null && castImdbId.startsWith("tt") && castType != null) {
+            primaryRatings = VortXRatingsClient.ratings(castImdbId, castType.id)
+            primaryLoaded = true
+        }
+    }
+    val viewer = ProfileStore.sharedOrNull()?.activeProfile?.collectAsStateWithLifecycle()?.value
+    val fill = remember(castImdbId, castType, viewer?.id, viewer?.isKids) {
+        if (castImdbId != null && castType != null && viewer?.isKids == false) {
+            MdbListClient.DetailFill(castImdbId, castType.id, viewer.id)
+        } else null
+    }
+    var personalRatings by remember(fill, ratingsRevision) { mutableStateOf<MdbListRatings?>(null) }
+    LaunchedEffect(fill, primaryLoaded, ratingsRevision) {
+        if (fill != null && primaryLoaded && RatingPresentation.needsFill(primaryRatings)) {
             val revision = ratingsRevision
-            val primary = VortXRatingsClient.ratings(castImdbId, castType.id)
-            primaryRatings = primary
-            if (RatingPresentation.needsFill(primary) && revision == MetadataProviderKeys.credentialRevision.value) {
-                val fill = MdbListClient.ratings(context, castImdbId, castType.id)
-                if (revision == MetadataProviderKeys.credentialRevision.value) personalRatings = fill
-            }
+            val result = fill.load(revision)
+            if (revision == MetadataProviderKeys.credentialRevision.value) personalRatings = result
         }
     }
     val heroRatings = RatingPresentation.merged(primaryRatings, personalRatings, loadedMeta?.data?.imdbRating)

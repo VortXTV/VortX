@@ -1,11 +1,13 @@
 package com.vortx.android.ratings
 
-import android.content.Context
 import com.vortx.android.imports.MdbListHttpResponse
+import com.vortx.android.imports.MdbListResult
 import com.vortx.android.imports.MdbListTransport
 import com.vortx.android.imports.MdbListUserLists
+import com.vortx.android.integrations.NativeProviderAccess
 import com.vortx.android.metadata.MetadataProviderKeys
 import com.vortx.android.profile.ProfileStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -30,18 +32,44 @@ object MdbListClient {
     private const val HOST = "https://api.mdblist.com"
     private const val TIMEOUT_MS = 15_000
 
-    /// Ratings for an IMDb id using the user's own MDBList key. [type] is the stremio type ("movie" /
-    /// "series"); MDBList keys a series under "show". Null when no key is set, the id is not a well-formed
-    /// imdb id, or on any transport / decode error. Mirrors Apple `MDBListClient.ratings`.
-    suspend fun ratings(context: Context, imdbId: String, type: String): MdbListRatings? {
-        if (!isImdbId(imdbId)) return null
-        val prefs = context.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(ProfileStore.ACTIVE_KIDS_KEY, false)) return null
-        val key = MetadataProviderKeys.currentValue(MetadataProviderKeys.Slot.MDBLIST)
-        if (key.isEmpty()) return null
-        val mediaType = if (type == "series") "show" else "movie"
-        val encodedKey = URLEncoder.encode(key, "UTF-8")
-        val root = getJson("$HOST/imdb/$mediaType/$imdbId?apikey=$encodedKey") ?: return null
+    /** One mounted title. Reuse only this credential's response across unrelated settings changes. */
+    internal class DetailFill(private val imdbId: String, private val type: String, private val profile: String) {
+        @Volatile private var previous: Pair<NativeProviderAccess.Guard, MdbListRatings?>? = null
+
+        suspend fun load(revision: Long): MdbListRatings? = withContext(Dispatchers.IO) {
+            try {
+                loadCurrent(revision)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun loadCurrent(revision: Long): MdbListRatings? {
+            fun unchanged(): Boolean {
+                val viewer = ProfileStore.sharedOrNull()?.activeProfile?.value ?: return false
+                return viewer.id == profile && !viewer.isKids && revision == MetadataProviderKeys.credentialRevision.value
+            }
+            if (!isImdbId(imdbId) || !unchanged()) return null
+            previous?.let { if (NativeProviderAccess.current(it.first)) return it.second }
+            previous = null
+            val slot = MetadataProviderKeys.Slot.MDBLIST.syncKey
+            val guard = NativeProviderAccess.capture(setOf(slot)) {}?.first ?: return null
+            val raw = NativeProviderAccess.read(guard.keys, guard.owner)?.values?.get(slot)
+            val key = (MdbListUserLists.usableKey(raw) as? MdbListResult.Success)?.value
+                ?: return null
+            val mediaType = if (type == "series") "show" else "movie"
+            val url = "$HOST/imdb/$mediaType/$imdbId?apikey=${URLEncoder.encode(key, "UTF-8")}"
+            if (!unchanged() || !NativeProviderAccess.current(guard)) return null
+            val scores = getJson(url)?.let(::parseRatings)
+            if (!unchanged() || !NativeProviderAccess.current(guard)) return null
+            previous = guard to scores
+            return scores
+        }
+    }
+
+    private fun parseRatings(root: JSONObject): MdbListRatings? {
         val entries = root.optJSONArray("ratings") ?: return null
 
         val bySource = HashMap<String, Double>()
@@ -83,9 +111,9 @@ object MdbListClient {
 
     /// GET [urlString] and decode a JSON object. Runs on [Dispatchers.IO]; a non-200 or any transport error
     /// resolves to null so every caller stays fail-soft.
-    private suspend fun getJson(urlString: String): JSONObject? = withContext(Dispatchers.IO) {
+    private fun getJson(urlString: String): JSONObject? {
         var connection: HttpURLConnection? = null
-        try {
+        return try {
             connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = TIMEOUT_MS
@@ -94,7 +122,7 @@ object MdbListClient {
                 instanceFollowRedirects = false
                 setRequestProperty("accept", "application/json")
             }
-            if (connection.responseCode != 200) return@withContext null
+            if (connection.responseCode != 200) return null
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             runCatching { JSONObject(text) }.getOrNull()
         } catch (_: IOException) {

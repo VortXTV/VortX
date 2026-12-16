@@ -32,6 +32,7 @@ internal class CardRatingCache(
             if (request !== mine) {
                 // If the first cell disappeared, one surviving cell may take over the lookup.
                 val entry = request.await() ?: continue
+                if (clock() >= entry.expiresAt) continue
                 return entry.scores
             }
             var entry: Entry? = null

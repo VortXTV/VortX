@@ -45,6 +45,14 @@ class RatingsContinuityTest {
         assertNull(RatingsFormat.scaled(Double.NaN, 10.0))
     }
 
+    @Test fun invalidScoresCannotReplaceMetadataOrPreventAValidFill() {
+        val broken = MdbListRatings(88.0, 101, -1, -10, 700, Double.NaN, 101, -8.0, 10.1, 200)
+        assertTrue(RatingPresentation.needsFill(broken))
+        val secondary = MdbListRatings(rottenTomatoes = 0, metacritic = 75)
+        assertEquals(secondary.copy(imdb = 8.1), RatingPresentation.merged(broken, secondary, "8.1"))
+        assertNull(RatingPresentation.merged(null, broken))
+    }
+
     @Test fun locallySuppliedImdbCanStandAloneOrFillAPartialReply() {
         assertEquals(MdbListRatings(imdb = 0.0), RatingPresentation.merged(null, fallbackIMDb = " 0 "))
         assertEquals(MdbListRatings(imdb = 7.8, mal = 8.2),

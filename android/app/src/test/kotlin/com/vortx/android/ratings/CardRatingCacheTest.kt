@@ -9,6 +9,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CardRatingCacheTest {
@@ -45,6 +46,27 @@ class CardRatingCacheTest {
             assertEquals(MdbListRatings(kitsu = 86), other.await())
             assertEquals(MdbListRatings(kitsu = 86), cache.ratings("tt2", "series"))
         }
+        assertEquals(2, calls)
+    }
+
+    @Test fun aDelayedWaiterUsesTheNewerResultIfTheMissExpired() = runBlocking {
+        var clock = 0L
+        var calls = 0
+        val deferred = CompletableDeferred<Unit>()
+        val cache = CardRatingCache(clock = { clock }) { _, _ ->
+            if (++calls == 1) {
+                deferred.await()
+                null
+            } else MdbListRatings(imdb = 7.9)
+        }
+        val owner = async(start = CoroutineStart.UNDISPATCHED) { cache.ratings("tt4", "series") }
+        val waiter = async(start = CoroutineStart.UNDISPATCHED) { cache.ratings("tt4", "series") }
+        deferred.complete(Unit)
+        kotlinx.coroutines.yield()
+        assertTrue(owner.isCompleted)
+        clock = 61_000
+        assertEquals(MdbListRatings(imdb = 7.9), cache.ratings("tt4", "series"))
+        assertEquals(MdbListRatings(imdb = 7.9), waiter.await())
         assertEquals(2, calls)
     }
 

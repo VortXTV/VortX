@@ -39,24 +39,27 @@ data class EpisodeScores(val imdb: Double? = null, val tmdb: Int? = null, val tr
 
 /** Keep the original provider and scale. Only a missing field can be filled by another response. */
 internal object RatingPresentation {
+    private fun Int?.percent() = this?.takeIf { it in 0..100 }
+    private fun Double?.score(max: Double = 10.0) = this?.takeIf { it in 0.0..max }
+
     fun needsFill(primary: MdbListRatings?): Boolean =
-        primary?.rottenTomatoes == null || primary.metacritic == null
+        primary?.rottenTomatoes.percent() == null || primary?.metacritic.percent() == null
 
     fun merged(
         primary: MdbListRatings?,
         secondary: MdbListRatings? = null,
         fallbackIMDb: String? = null,
     ): MdbListRatings? = MdbListRatings(
-        imdb = primary?.imdb ?: secondary?.imdb ?: fallbackIMDb?.trim()?.toDoubleOrNull()?.takeIf { it in 0.0..10.0 },
-        rottenTomatoes = primary?.rottenTomatoes ?: secondary?.rottenTomatoes,
-        metacritic = primary?.metacritic ?: secondary?.metacritic,
-        tmdb = primary?.tmdb ?: secondary?.tmdb,
-        rtAudience = primary?.rtAudience ?: secondary?.rtAudience,
-        letterboxd = primary?.letterboxd ?: secondary?.letterboxd,
-        trakt = primary?.trakt ?: secondary?.trakt,
-        mal = primary?.mal ?: secondary?.mal,
-        simkl = primary?.simkl ?: secondary?.simkl,
-        kitsu = primary?.kitsu ?: secondary?.kitsu,
+        imdb = primary?.imdb.score() ?: secondary?.imdb.score() ?: fallbackIMDb?.trim()?.toDoubleOrNull().score(),
+        rottenTomatoes = primary?.rottenTomatoes.percent() ?: secondary?.rottenTomatoes.percent(),
+        metacritic = primary?.metacritic.percent() ?: secondary?.metacritic.percent(),
+        tmdb = primary?.tmdb.percent() ?: secondary?.tmdb.percent(),
+        rtAudience = primary?.rtAudience.percent() ?: secondary?.rtAudience.percent(),
+        letterboxd = primary?.letterboxd.score(5.0) ?: secondary?.letterboxd.score(5.0),
+        trakt = primary?.trakt.percent() ?: secondary?.trakt.percent(),
+        mal = primary?.mal.score() ?: secondary?.mal.score(),
+        simkl = primary?.simkl.score() ?: secondary?.simkl.score(),
+        kitsu = primary?.kitsu.percent() ?: secondary?.kitsu.percent(),
     ).takeIf { it.hasAny }
 
     /** The hero already renders IMDb, including when the service supplies the only IMDb score. */
