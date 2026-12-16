@@ -80,10 +80,15 @@ class LocalTorrentObservation private constructor(
     private val hash: String,
     private val file: Int,
     private val owner: PlaybackOwnerToken,
-    private val lifecycle: Mutex,
+    // Protected media grants only authorize the selected read. Stats and audio evidence
+    // still require the embedded server's observation lock.
+    private val lifecycle: Mutex?,
     private val current: () -> Boolean,
 ) {
-    internal fun admits(url: String) = owner.isActive && current() && url == "$base/$hash/$file"
+    internal fun permitsPreparedRead(url: String, origin: String?) =
+        base == origin && url == "$base/$hash/$file" && owner.isActive && current()
+
+    internal fun admits(url: String) = lifecycle != null && permitsPreparedRead(url, base)
 
     /** Compare to the resolver's actual file. A missing source index cannot borrow the movie fallback. */
     internal fun admitsFile(url: String, infoHash: String?, index: Int?, viewer: PlaybackOwnerToken): Boolean =
@@ -96,7 +101,7 @@ class LocalTorrentObservation private constructor(
     ): TorrentTransferFacts? = withContext(Dispatchers.IO) {
         // stop() immediately unpublishes the origin. Hold the existing lifecycle lock
         // during this short read so a stopped port cannot be rebound mid-request.
-        lifecycle.withLock {
+        lifecycle?.withLock {
             val context = currentCoroutineContext()
             val selected = TorrentTransferFacts.selectedEnabled()
             fun admitted(): Boolean {
@@ -138,7 +143,7 @@ class LocalTorrentObservation private constructor(
                 .callTimeout(1200, TimeUnit.MILLISECONDS).build()
         }
 
-        fun bind(base: String, hash: String, index: Int, owner: PlaybackOwnerToken?, lifecycle: Mutex,
+        fun bind(base: String, hash: String, index: Int, owner: PlaybackOwnerToken?, lifecycle: Mutex?,
                  current: () -> Boolean): LocalTorrentObservation? {
             val port = base.removePrefix("http://127.0.0.1:").toIntOrNull() ?: return null
             if (base != "http://127.0.0.1:$port" || port !in 1..65535 || index < 0 ||

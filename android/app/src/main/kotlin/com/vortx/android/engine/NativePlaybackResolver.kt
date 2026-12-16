@@ -228,8 +228,15 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                         if (guarded != null && (localAdmission?.invoke() != true ||
                                 !isCurrent() || !playbackIsCurrent())) throw CancellationException("Playback owner changed")
                         val hash = target.infoHash.lowercase()
+                        val grant = if (guarded == null) VortxServer.transferObservation(base, hash, fallbackFileIdx, epoch)
+                        else {
+                            val retained = checkNotNull(localAdmission)
+                            LocalTorrentObservation.bind(base, hash, fallbackFileIdx, epoch, lifecycle = null) {
+                                VortxServer.protectedRuntime === guarded && retained()
+                            }
+                        }
                         Playable("$base/$hash/$fallbackFileIdx", source.title, viaStreamingServer = true, isTorrent = true,
-                            torrentObservation = VortxServer.transferObservation(base, hash, fallbackFileIdx, epoch))
+                            torrentObservation = grant)
                     }
                 }
             }

@@ -2,6 +2,7 @@ package com.vortx.android.engine
 
 import com.vortx.android.cast.CastEligibility
 import com.vortx.android.model.Playable
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
 import java.io.ByteArrayInputStream
 import kotlinx.coroutines.CancellationException
@@ -41,9 +42,11 @@ class StreamingServerSelectionTest {
         }.build()
         suspend fun warm(item: Playable) = StreamingServerTransport.readPreparedTorrent(item, { local }, fixture)
         assertTrue(warm(playable))
+        assertFalse("the same URL without a mount proof", warm(playable.copy(torrentObservation = null)))
         for (index in listOf("01", "4294967296", "1?other=2", "1/", "%31", "-1")) {
-            assertFalse(index, warm(playable.copy(url = "$local/$hash/$index", torrentObservation = null)))
+            assertFalse(index, warm(playable.copy(url = "$local/$hash/$index")))
         }
+        assertFalse(StreamingServerTransport.readPreparedTorrent(playable, { "http://127.0.0.1:12000" }, fixture))
         assertFalse(warm(playable.copy(url = "$local/$hash/2")))
         assertFalse(warm(playable.copy(startPositionMs = 1L)))
         assertFalse(warm(playable.copy(providerAdmission = { false })))
@@ -71,6 +74,20 @@ class StreamingServerSelectionTest {
         assertFalse(onChosenServer())
         assertFalse(onChosenServer())
         assertEquals(6, requests)
+
+        val epoch = checkNotNull(PlaybackOwnerEpoch.capture())
+        val protected = checkNotNull(LocalTorrentObservation.bind(local, hash, 1, epoch, lifecycle = null) { generation == 1 })
+        val guarded = playable.copy(torrentObservation = protected)
+        during = {}
+        assertTrue(warm(guarded))
+        assertFalse(protected.admits(guarded.url))
+        assertFalse(protected.admitsFile(guarded.url, hash, 1, epoch))
+        assertNull(protected.sample(guarded.url, { true }, fixture))
+        assertEquals(7, requests)
+        during = PlaybackOwnerEpoch::invalidate
+        assertFalse(warm(guarded))
+        assertFalse(warm(guarded))
+        assertEquals(8, requests)
     }
 
     private suspend fun resolve(selection: StreamingServerSelection, owner: () -> Boolean = { true },

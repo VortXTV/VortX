@@ -75,19 +75,10 @@ object StreamingServerTransport {
         if (!playable.isTorrent || !playable.viaStreamingServer || playable.startPositionMs != 0L) return false
         val route = playable.streamingServerRoute
         val observation = playable.torrentObservation
-        val local = if (route == null) {
-            val origin = embeddedOrigin() ?: return false
-            val port = origin.removePrefix("http://127.0.0.1:").toIntOrNull() ?: return false
-            val index = playable.url.substringAfterLast('/').toUIntOrNull() ?: return false
-            val hash = playable.url.removePrefix("$origin/").substringBefore('/')
-            if (origin != "http://127.0.0.1:$port" || port !in 1..65535 ||
-                !Regex("[a-f0-9]{40}").matches(hash) || playable.url != "$origin/$hash/$index") return false
-            origin
-        } else null
         fun current(): Boolean {
             if (!playable.providerIsCurrent()) return false
             if (route != null) return observation == null && route.permits(playable.url)
-            return local == embeddedOrigin() && observation?.admits(playable.url) != false
+            return observation?.permitsPreparedRead(playable.url, embeddedOrigin()) == true
         }
         if (!current()) return false
         val request = Request.Builder().url(playable.url)
