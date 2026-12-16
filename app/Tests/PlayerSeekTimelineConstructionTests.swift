@@ -151,6 +151,10 @@ struct PlayerScreen {
     var sleepArmed = false
     var sleepLabel = "Sleep"
     var curMeta: PlaybackMeta? = PlaybackMeta()
+    typealias EpisodeRow = (id: String, season: Int?, episode: Int?)
+    var recordMeta: PlaybackMeta?
+    var episodes: [EpisodeRow] = []
+    var authoritativeSeriesEpisodes: (id: String, type: String, rows: [EpisodeRow])?
     @ProbeValue var showSkipDBEdit = false
     @ProbeValue var skipDBEditStart = 10.0
     @ProbeValue var skipDBEditEnd = 30.0
