@@ -346,6 +346,11 @@ private enum ExternalPlayerHandoffContractTests {
         let media = section(in: manager, from: "private func loadExplicitItem(", to: "func togglePause()")
         let commands = section(in: manager, from: "func useSelectedCaption(", to: "private func clearCaptionRequest")
         let receiver = section(in: manager, from: "private func observeStatus(", to: "private func finish(resumeLocal:")
+        let prompt = String(controls.split(separator: "private func prompt(").last ?? "")
+        check("Cast approval keeps the accessible player shield, glass targets and localized choices",
+              controls.contains("VortXModalShield()") && prompt.contains(".vortxGlass(in:") &&
+              prompt.contains(".vortxGlassControl(in:") && prompt.contains(".buttonStyle(.plain)") &&
+              prompt.contains("LocalizedStringKey") && !prompt.contains(".buttonStyle(.bordered)"))
         check("Cast sends just one explicitly approved fresh public WebVTT and supports video only",
               controls.contains("manager.confirmLoad(approval, sharing: true)") &&
               controls.contains("manager.confirmLoad(approval, sharing: false)") &&

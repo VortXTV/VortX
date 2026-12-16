@@ -38,7 +38,7 @@ struct GoogleCastPlaybackOverlay: View {
     var body: some View {
         if let approval = manager.state.approval {
             ZStack {
-                Color.black.opacity(0.78).ignoresSafeArea()
+                VortXModalShield().ignoresSafeArea()
                 ViewThatFits(in: .vertical) {
                     prompt(approval)
                     ScrollView { prompt(approval) }
@@ -122,25 +122,35 @@ struct GoogleCastPlaybackOverlay: View {
                 .accessibilityAddTraits(.isHeader)
             if approval.preview != nil {
                 Text("You can also send the address of the public WebVTT file you previewed. The receiver downloads that file separately.")
-                Button(manager.state.verifyingPreview ? "Checking subtitles…" : "Send video and public subtitles") {
+                Button {
                     manager.confirmLoad(approval, sharing: true)
+                } label: {
+                    promptLabel(manager.state.verifyingPreview ? "Checking subtitles…" : "Send video and public subtitles")
                 }
-                .frame(minHeight: 44)
                 .disabled(manager.state.verifyingPreview)
             }
-            Button(approval.preview == nil ? "Send video" : "Send video only") {
+            Button {
                 manager.confirmLoad(approval, sharing: false)
+            } label: {
+                promptLabel(approval.preview == nil ? "Send video" : "Send video only", active: true)
             }
-            .frame(minHeight: 44)
             .disabled(manager.state.verifyingPreview)
-            Button("Cancel", role: .cancel) { manager.cancelLoad(approval) }
-                .frame(minHeight: 44)
+            Button(role: .cancel) { manager.cancelLoad(approval) } label: { promptLabel("Cancel") }
         }
         .padding(24).frame(maxWidth: 440)
         .multilineTextAlignment(.center)
-        .background(Theme.Palette.canvas, in: RoundedRectangle(cornerRadius: 22))
+        .vortxGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous),
+                    fillAlpha: VortXGlass.cardFillAlpha, shadow: .card)
         .foregroundStyle(Theme.Palette.textPrimary)
-        .buttonStyle(.bordered)
+        .buttonStyle(.plain)
+    }
+
+    private func promptLabel(_ title: LocalizedStringKey, active: Bool = false) -> some View {
+        Text(title).font(.headline)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .vortxGlassControl(in: Capsule(), active: active)
     }
 }
 #endif
