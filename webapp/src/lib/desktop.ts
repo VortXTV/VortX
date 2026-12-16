@@ -43,7 +43,7 @@ export function isDesktop(): boolean {
 
 const LOOPBACK_BASE = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
 const REQUIRED = ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"] as const;
-type Server = { base: string; invoke: Invoke };
+type Server = { base: string; invoke: Invoke; versioned: boolean };
 let server: Server | undefined;
 let discovery = 0;
 let preparing: AbortController | undefined;
@@ -77,6 +77,8 @@ function negotiatedBase(result: unknown): string | undefined {
 /** Only a reply from this shell, for this discovery, can unlock playback. Previously
  *  shipped shells ignore the optional request field and return the exact base string. */
 export async function primeTorrentServer(): Promise<boolean> {
+  // Rechecking during a live/pending session must not revoke the same bridge.
+  if (currentServer() && nativePlaybackOwned()) return true;
   const mine = ++discovery;
   server = undefined;
   preparing?.abort();
@@ -90,7 +92,7 @@ export async function primeTorrentServer(): Promise<boolean> {
     ]);
     const base = negotiatedBase(reply);
     if (!base || mine !== discovery || invoke !== tauriInvoke()) return false;
-    server = { base, invoke };
+    server = { base, invoke, versioned: typeof reply !== "string" };
     return true;
   } catch { return false; }
   finally { clearTimeout(timer); }
@@ -193,6 +195,7 @@ let requestedGeneration = 0;
 let pendingGeneration: number | null = null;
 let activeGeneration: number | null = null;
 let activeServer: Server | undefined;
+let activeSession: string | undefined;
 let lane: Promise<void> = Promise.resolve();
 
 function queue(operation: () => Promise<void>): Promise<void> {
@@ -230,15 +233,17 @@ export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem
     await stopNative(owner);
     activeGeneration = null;
     activeServer = undefined;
+    activeSession = undefined;
     if (!current()) return;
     await prepareTorrent(owner.base, file);
     if (!current()) return;
     const start = Number.isFinite(startSeconds) && startSeconds > 0 ? startSeconds : null;
-    await owner.invoke("mpv_play", { url, start });
-    if (!current()) {
+    const session = await owner.invoke<unknown>("mpv_play", owner.versioned ? { url, start, contract: 1 } : { url, start });
+    if (!current() || (owner.versioned && (typeof session !== "string" || !/^[1-9][0-9]{0,19}$/.test(session)))) {
       await stopNative(owner);
       return;
     }
+    if (owner.versioned && typeof session === "string") activeSession = session;
     activeServer = owner;
     activeGeneration = generation;
     started = true;
@@ -256,6 +261,7 @@ export function stopTorrent(): Promise<void> {
     const owner = activeServer;
     activeGeneration = null;
     activeServer = undefined;
+    activeSession = undefined;
     if (owner) await stopNative(owner);
   });
 }
@@ -301,8 +307,9 @@ export async function onNativeProgress(handler: (progress: NativeProgress) => vo
   const listen = tauriGlobal()?.event?.listen;
   if (!nativePlaybackActive() || typeof listen !== "function") return () => undefined;
   try {
-    return await listen<NativeProgress>("vortx://player-progress", ({ payload }) => {
+    return await listen<NativeProgress & { sessionId?: string }>("vortx://player-progress", ({ payload }) => {
       if (generation !== activeGeneration || !nativePlaybackActive() ||
+          (activeServer?.versioned && payload?.sessionId !== activeSession) ||
           !Number.isSafeInteger(payload?.positionMs) || payload.positionMs < 0 ||
           !Number.isSafeInteger(payload.durationMs) || payload.durationMs <= 0 ||
           payload.positionMs > payload.durationMs) return;

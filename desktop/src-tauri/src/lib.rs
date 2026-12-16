@@ -497,6 +497,7 @@ use tauri::{Emitter, Manager};
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlayerProgress {
+    session_id: String,
     position_ms: u64,
     duration_ms: u64,
 }
@@ -535,14 +536,23 @@ fn server_base_url(
 /// mpv is embedded into the app's main window surface when a native handle is available, so playback
 /// stays inside the app; otherwise mpv opens its own window.
 #[tauri::command]
-fn mpv_play(app: tauri::AppHandle, url: String, start: Option<f64>) -> Result<(), String> {
+fn mpv_play(
+    app: tauri::AppHandle,
+    url: String,
+    start: Option<f64>,
+    contract: Option<u8>,
+) -> Result<Option<String>, String> {
+    if contract.is_some_and(|version| version != 1) {
+        return Err("unsupported playback contract".into());
+    }
     let resource_dir = app
         .path()
         .resource_dir()
         .map_err(|e| format!("resource dir unavailable: {e}"))?;
     let authority = server::authority();
     let wid = main_window_handle(&app);
-    player::play(&resource_dir, &url, wid, authority.as_deref(), start)
+    let generation = player::play(&resource_dir, &url, wid, authority.as_deref(), start)?;
+    Ok(contract.map(|_| generation.to_string()))
 }
 
 /// Pause/resume through a typed boundary. The webview cannot issue arbitrary mpv IPC.
@@ -628,10 +638,11 @@ pub fn run() {
             // Hand mpv's position to the web client, which records Continue Watching and resume through
             // the VortX account exactly like its in-page player.
             let handle = app.handle().clone();
-            player::set_progress_sink(Box::new(move |position_ms, duration_ms| {
+            player::set_progress_sink(Box::new(move |generation, position_ms, duration_ms| {
                 let _ = handle.emit(
                     "vortx://player-progress",
                     PlayerProgress {
+                        session_id: generation.to_string(),
                         position_ms,
                         duration_ms,
                     },

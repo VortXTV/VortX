@@ -10,6 +10,7 @@ const calls = [];
 const shell = (response = reply) => ({ core: { async invoke(name, args) {
   calls.push([name, args]);
   if (name === "server_base_url") return response;
+  if (name === "mpv_play") return "53";
   if (name === "mpv_status") return { state: "playing" };
 } } });
 const originalFetch = globalThis.fetch;
@@ -139,14 +140,18 @@ test("a versioned native session ignores malformed and retired progress and stop
   assert.equal(await desktop.playTorrent(stream), true);
   const off = await desktop.onNativeProgress(value => seen.push(value));
   for (const positionMs of [undefined, -1, 5000.5, 21000, Infinity, "9900"]) {
-    progress({ payload: { positionMs, durationMs: 10000 } });
+    progress({ payload: { sessionId:"53", positionMs, durationMs: 10000 } });
   }
-  progress({ payload: { positionMs: 9900, durationMs: 10000 } });
+  for (const sessionId of ["52", 53, "", undefined]) {
+    progress({ payload: { sessionId, positionMs: 9900, durationMs: 10000 } });
+  }
+  assert.equal(seen.length, 0, "a queued event from the previous play must not credit this file");
+  progress({ payload: { sessionId:"53", positionMs: 9900, durationMs: 10000 } });
   assert.equal(seen.length, 1);
   assert.equal((await desktop.nativeStatus()).state, "playing");
   calls.length = 0;
   await Promise.all([desktop.stopTorrent(), desktop.stopTorrent()]);
-  progress({ payload: { positionMs: 10000, durationMs: 10000 } });
+  progress({ payload: { sessionId:"53", positionMs: 10000, durationMs: 10000 } });
   assert.equal(seen.length, 1);
   assert.deepEqual(calls.map(([name]) => name), ["mpv_stop"]);
   off();
@@ -160,4 +165,14 @@ test("the native command boundary follows the published desktop manifest", async
   for (const name of ["server_base_url", ...methods]) {
     assert.ok(config.permissions.includes("allow-" + name.replaceAll("_", "-")));
   }
+});
+
+test("a repeated startup check cannot strand a playing session or invalidate its controls", async () => {
+  globalThis.fetch = async () => ({ ok:true });
+  assert.equal(await desktop.primeTorrentServer(), true);
+  assert.equal(await desktop.playTorrent(stream), true);
+  assert.equal(await desktop.primeTorrentServer(), true);
+  assert.equal(desktop.nativePlaybackOwned(), true);
+  await desktop.setNativePaused(true);
+  assert.equal(calls.at(-1)[0], "mpv_set_paused");
 });

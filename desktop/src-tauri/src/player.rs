@@ -120,8 +120,8 @@ fn set_state(state: PlayerState) {
 // records Continue Watching and resume through the VortX account with the same rules as its in-page
 // player. player.rs stays decoupled from the window: lib.rs registers a sink closure at startup.
 
-/// Forwards a sampled position (time_ms, duration_ms). None until lib.rs registers it.
-type ProgressSink = Box<dyn Fn(u64, u64) + Send + Sync>;
+/// Forwards a sampled position (generation, time_ms, duration_ms). None until lib.rs registers it.
+type ProgressSink = Box<dyn Fn(u64, u64, u64) + Send + Sync>;
 static PROGRESS_SINK: Lazy<RwLock<Option<ProgressSink>>> = Lazy::new(Default::default);
 /// Guards the single long-lived reporter thread so it is spawned at most once.
 static REPORTER_STARTED: AtomicBool = AtomicBool::new(false);
@@ -153,36 +153,33 @@ pub fn start_progress_reporter() {
 /// Sample mpv once and forward the position to the sink. A no-op when nothing is playing, the position
 /// is still null during load, or the duration is unknown (so a 0-duration report never lands).
 fn report_position_now() {
-    let Some((time_ms, duration_ms)) = read_position_ms() else {
+    let Some((generation, path)) = PLAYER.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .map(|player| (player.generation, player.ipc_path.clone()))
+    }) else {
         return;
     };
-    if duration_ms == 0 {
-        return;
-    }
-    if let Ok(guard) = PROGRESS_SINK.read() {
-        if let Some(sink) = guard.as_ref() {
-            sink(time_ms, duration_ms);
+    let sample = crate::playback_contract::position(
+        |name| {
+            let reply = send_ipc(&path, &json!({ "command": ["get_property", name] })).ok()?;
+            reply.get("data").and_then(Value::as_f64)
+        },
+        || {
+            PLAYER.lock().is_ok_and(|guard| {
+                guard
+                    .as_ref()
+                    .is_some_and(|player| player.generation == generation)
+            })
+        },
+    );
+    if let Some((time_ms, duration_ms)) = sample {
+        if let Ok(guard) = PROGRESS_SINK.read() {
+            if let Some(sink) = guard.as_ref() {
+                sink(generation, time_ms, duration_ms);
+            }
         }
     }
-}
-
-/// mpv's current position and duration in milliseconds, or None if unavailable (no player, not yet
-/// started, or a property still null during load).
-fn read_position_ms() -> Option<(u64, u64)> {
-    let time = get_property_f64("time-pos")?;
-    let duration = get_property_f64("duration")?;
-    if time < 0.0 || duration <= 0.0 {
-        return None;
-    }
-    Some(((time * 1000.0) as u64, (duration * 1000.0) as u64))
-}
-
-/// Fetch a single numeric mpv property over IPC. None when no player runs or the property is
-/// absent/null (e.g. queried before the file is loaded). Each call uses its own short-lived IPC
-/// connection, so it never contends with the transport command path beyond mpv's own multiplexing.
-fn get_property_f64(name: &str) -> Option<f64> {
-    let reply = command(&json!({ "command": ["get_property", name] })).ok()?;
-    reply.get("data").and_then(Value::as_f64)
 }
 
 /// Current player state, cloned for the Tauri command layer.
@@ -351,7 +348,7 @@ pub fn play(
     wid: Option<isize>,
     server_authority: Option<&str>,
     start: Option<f64>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     run_lifecycle(&PLAYER_LIFECYCLE, || {
         play_locked(resource_dir, url, wid, server_authority, start)
     })
@@ -363,7 +360,7 @@ fn play_locked(
     wid: Option<isize>,
     server_authority: Option<&str>,
     start: Option<f64>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     // A new play request always owns the single-player slot, even when policy rejects the new URL.
     // This prevents a prior native child continuing behind a webview fallback.
     stop_locked();
@@ -389,7 +386,7 @@ fn play_native(
     _wid: Option<isize>,
     _server_authority: Option<&str>,
     _start: Option<f64>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     Err("secure native playback on Windows requires bounded named-pipe IPC support".to_owned())
 }
 
@@ -400,7 +397,7 @@ fn play_native(
     wid: Option<isize>,
     server_authority: Option<&str>,
     start: Option<f64>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let loopback =
         server_authority.is_some_and(|authority| is_loopback_torrent_url(url, authority));
     if !loopback && server_authority.is_some() {
@@ -502,7 +499,7 @@ fn play_native(
         });
         return Err(reason);
     }
-    Ok(())
+    Ok(generation)
 }
 
 /// Spawn the parked mpv supervisor with the DV-aware, loopback-friendly target arguments. The
