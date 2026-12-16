@@ -333,17 +333,18 @@ async function mountAndLoad(
   // to a newer source); it must ignore its advance request once its generation is stale so it can't skip past
   // the source now playing. See sourceGen.
   const myGen = ++sourceGen;
-  const isCurrentSource = () => myToken === playToken && myGen === sourceGen && el(PLAYER_HOST_ID) === host;
+  // The host can stay mounted while its video is removed or replaced before close().
+  const isCurrentSource = () => myToken === playToken && myGen === sourceGen &&
+    el(PLAYER_HOST_ID) === host && host.querySelector("video") === vid;
   const guard = opts.continuity;
   const ownsPlay = () => isCurrentSource() && sessionProgressAdmission() && (!guard || guard.current());
-  const ownsVideo = () => ownsPlay() && host.querySelector("video") === vid;
   playedHeight = null;
   playedFloor = 0;
   const start = sessionIndex === 0 ? guard?.requiredStart : undefined;
   let positioned = start === undefined;
   let refused = false;
   const refuseSwitch = () => {
-    if (refused || !isCurrentSource() || host.querySelector("video") !== vid) return;
+    if (refused || !isCurrentSource()) return;
     refused = true;
     vid.pause();
     if (ownsPlay()) guard?.choose();
@@ -534,7 +535,7 @@ async function mountAndLoad(
         if (ownsPlay() && episodeAdvance === "ready") episodeAdvance = "stay";
       },
     } : undefined,
-    onTryNextSource: hasNext || guard ? () => { if (ownsVideo()) advanceSource(host, "manual"); } : undefined,
+    onTryNextSource: hasNext || guard ? () => { if (ownsPlay()) advanceSource(host, "manual"); } : undefined,
     autoSkipMemory: sessionAutoSkipMemory,
     speedMemory: sessionSpeed,
     live: opts.live || isLiveType(opts.item?.type),
@@ -607,16 +608,14 @@ async function mountAndLoad(
   });
 
   if (opts.item) {
-    const admitted = sessionProgressAdmission;
-    // A replaced video may still deliver an ended event to this session's new controls.
-    wireProgress(vid, opts.item, () => isCurrentSource() && admitted(),
-      () => credited() && (!guard || (playedHeight === null ? requiredHeight === null && ownsPlay() : acceptPicture(true))));
+    wireProgress(vid, opts.item, ownsPlay,
+      () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))));
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid);
-  wireAudioFailure(host, vid, ownsVideo);
-  wireNextEpisodePreparation(vid, opts, () => isCurrentSource() && credited());
-  wireStallHop(host, vid, opts, ownsVideo);
+  wireAudioFailure(host, vid, ownsPlay);
+  wireNextEpisodePreparation(vid, opts, () => credited() && ownsPlay());
+  wireStallHop(host, vid, opts, ownsPlay);
   // Surface a clear message when the element fails to load or decode (an expired debrid link, a 404, an
   // unsupported codec). Prefer auto-advancing to the next source; only show the terminal message when the
   // chain is exhausted. The hls.js path has its own fatal-error handler.
@@ -624,7 +623,7 @@ async function mountAndLoad(
   // the link could be loaded at all).
   let outcomeReported = false;
   const reportOutcome = (outcome: SourceOutcome) => {
-    if (outcomeReported || !ownsVideo()) return;
+    if (outcomeReported || !ownsPlay()) return;
     outcomeReported = true;
     try {
       opts.onSourceOutcome?.(url, outcome);
@@ -641,7 +640,7 @@ async function mountAndLoad(
   }, { once: true });
   vid.addEventListener("error", () => {
     reportOutcome({ kind: "failed", code: vid.error?.code ?? 0 });
-    if (!ownsVideo()) return; // the outcome observer can start another play synchronously
+    if (!ownsPlay()) return; // the outcome observer can start another play synchronously
     if (!advanceSource(host, "decode"))
       showError(host, "This source could not be played. It may be offline or an unsupported format. Try another source.");
   });
@@ -775,7 +774,7 @@ async function mountAndLoad(
   if (!isHls(url)) {
     controller.setHls(null);
     vid.src = url;
-    startPlayback(vid, ownsVideo);
+    startPlayback(vid, ownsPlay);
     return;
   }
 
@@ -787,7 +786,7 @@ async function mountAndLoad(
     !!vid.canPlayType("application/vnd.apple.mpegurl");
   if (!preferNative) {
     const mod = await import("hls.js");
-    if (!ownsVideo()) return; // closed or replaced during import
+    if (!ownsPlay()) return; // closed or replaced during import
     if ((automaticRetry && opts.badSourceAutoRetry?.() === false) ||
         (guard && requiredHeight !== null && !guard.automatic())) {
       if (guard) guard.choose();
@@ -817,10 +816,10 @@ async function mountAndLoad(
       if (capture) attachedPicture = vid.src;
       controller.setHls(instance); // wire the Quality + Audio-track menus from this source's levels
       instance.on(HlsCtor.Events.MEDIA_ATTACHED, () => {
-        if (ownsVideo() && hls === instance) startPlayback(vid, ownsVideo);
+        if (ownsPlay() && hls === instance) startPlayback(vid, ownsPlay);
       });
       instance.on(HlsCtor.Events.ERROR, (_evt: unknown, data: ErrorData) => {
-        if (!data.fatal || hls !== instance || !ownsVideo()) return;
+        if (!data.fatal || hls !== instance || !ownsPlay()) return;
         if (opts.badSourceAutoRetry?.() === false) {
           if (guard) guard.choose();
           else showError(host, "This stream could not be played. Try another source.");
@@ -849,7 +848,7 @@ async function mountAndLoad(
   // Native HLS (Safari / iOS, or hls.js unsupported): hand the playlist straight to the element.
   controller.setHls(null);
   vid.src = url;
-  startPlayback(vid, ownsVideo);
+  startPlayback(vid, ownsPlay);
 }
 
 /** Start playback, honoring browser autoplay policy. A muted <video> autoplays everywhere; an UNMUTED one
@@ -913,7 +912,7 @@ function wireMobileAudio(vid: HTMLVideoElement): void {
  *  "can't decode this audio" message (D) instead of playing on in silence. The counter is Chromium-only;
  *  where it is absent (Firefox) we feature-detect and degrade gracefully rather than misjudge the source.
  *  This replaces the old `audioTracks.length` gate, which is UNDEFINED in Chrome and so never fired. */
-function wireAudioFailure(host: HTMLElement, vid: HTMLVideoElement, ownsVideo: () => boolean): void {
+function wireAudioFailure(host: HTMLElement, vid: HTMLVideoElement, ownsPlay: () => boolean): void {
   const AUDIO_PROBE_MS = 3000;
   const decodedBytes = (): number | undefined =>
     (vid as unknown as { webkitAudioDecodedByteCount?: number }).webkitAudioDecodedByteCount;
@@ -926,7 +925,7 @@ function wireAudioFailure(host: HTMLElement, vid: HTMLVideoElement, ownsVideo: (
     window.setTimeout(() => {
       // A newer source may have replaced this one during the probe window; don't judge (or advance past) a
       // source that is no longer playing.
-      if (!ownsVideo()) return;
+      if (!ownsPlay()) return;
       const advanced = vid.currentTime > startAt + 0.3; // the video clock genuinely moved (really playing)
       // Video is playing but not one audio byte decoded across the window -> the audio track is undecodable.
       if (!vid.paused && advanced && (decodedBytes() ?? 0) === 0) {
@@ -1034,19 +1033,18 @@ function playedOutcome(vid: HTMLVideoElement, url: string): SourceOutcome {
 /** Ask for the next episode to be prepared at forty percent of this play, and once more near the credits (a
  *  play that starts in the credits asks once). Each ask is the Detail surface's to act on or skip; one that
  *  throws never stops playback. */
-function wireNextEpisodePreparation(vid: HTMLVideoElement, opts: PlayOptions, isCurrentSource: () => boolean): void {
+function wireNextEpisodePreparation(vid: HTMLVideoElement, opts: PlayOptions, admitted: () => boolean): void {
   const prepare = opts.onPrepareNextEpisode;
   if (!prepare) return;
   vid.addEventListener("timeupdate", () => {
-    if (!isCurrentSource() || sessionCreditsAsked) return;
+    if (sessionCreditsAsked) return;
     const position = vid.currentTime;
     const duration = vid.duration;
-    if (nearCredits(position, duration)) {
-      sessionCreditsAsked = true;
-      sessionPrepareAsked = true;
-    } else if (!sessionPrepareAsked && preparationDue(position, duration)) {
-      sessionPrepareAsked = true;
-    } else return;
+    const credits = nearCredits(position, duration);
+    if (!credits && (sessionPrepareAsked || !preparationDue(position, duration))) return;
+    if (!admitted()) return;
+    sessionCreditsAsked = credits;
+    sessionPrepareAsked = true;
     try {
       prepare();
     } catch {
@@ -1226,18 +1224,16 @@ function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
 
 /** Record Continue Watching progress for `item` while it plays, and resume from the saved position.
  *  Throttled to once every 5s; passing 95% drops it from Continue Watching (treated as finished). */
-function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionProgressAdmission,
+function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boolean,
   canRecord: () => boolean = () => true): void {
   const token = playToken;
-  const generation = sourceGen;
   const requiredResume = !!sessionOptions.continuity && (sessionIndex > 0 || sessionOptions.continuity.requiredStart !== undefined);
-  const isCurrentSource = () => token === playToken && generation === sourceGen;
   video.addEventListener(
     "loadedmetadata",
     () => {
-      if (!isCurrentSource() || requiredResume || startAtLinkTime(video, token)) return;
+      if (!admitted() || requiredResume || startAtLinkTime(video, token)) return;
       // A fallback may already have resumed at this play's actual position, ahead of any saved place.
-      if (video.currentTime > 1 || !admitted()) return;
+      if (video.currentTime > 1) return;
       const pos = cwPosition(item.resumeId ?? item.id);
       if (pos > 5 && (!isFinite(video.duration) || pos < video.duration - START_END_MARGIN_SECONDS)) video.currentTime = pos;
     },
@@ -1245,9 +1241,8 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionP
   );
   let last = 0;
   video.addEventListener("timeupdate", () => {
-    if (!isCurrentSource()) return;
     const now = Date.now();
-    if (now - last < 5000 || !canRecord()) return;
+    if (now - last < 5000 || !admitted() || !canRecord()) return;
     last = now;
     recordProgress(item, video.currentTime, video.duration, admitted);
   });
@@ -1256,22 +1251,20 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionP
   // miss the last seconds, which would otherwise leave a fully-watched title stuck in the rail.
   let offered = false;
   video.addEventListener("ended", () => {
-    if (!isCurrentSource() || !admitted() || !canRecord()) return;
+    if (!admitted() || !canRecord()) return;
     recordProgress(item, video.duration, video.duration, admitted);
     // A completion write can retire this source. Offer at most one advance, even while a prompt is up.
-    if (offered || !isCurrentSource() || !admitted()) return;
+    if (offered || !admitted()) return;
     offered = true;
-    advanceAfterEnded();
+    advanceAfterEnded(admitted);
   });
 }
 
 /** Roll on to the next episode, through the controls so "Still watching?" can ask first after a long run. The
  *  play that follows is marked as this advance, so the count of episodes in a row carries on into it. */
-function advanceAfterEnded(): void {
+function advanceAfterEnded(admitted: () => boolean): void {
   const next = sessionOptions.onNextEpisode;
-  const token = playToken, generation = sourceGen;
-  const current = () => token === playToken && generation === sourceGen && sessionProgressAdmission() &&
-    (sessionOptions.continuity?.current() ?? true) && episodeAdvance === "ready";
+  const current = () => admitted() && episodeAdvance === "ready";
   if (!next || !current()) return;
   const rollOn = (): void => {
     // Continue may arrive after a viewer change, a fallback or an explicit Next.

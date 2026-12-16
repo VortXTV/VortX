@@ -1234,3 +1234,61 @@ test("a failure handler that starts a new play cannot also advance that new sour
   await next;
   assert.equal(video().src, "https://media.test/C.mp4");
 });
+
+test("a removed video cannot finish its episode, write progress or use Next before close", async () => {
+  let advances = 0;
+  const v = await playEpisode("A", { next: () => advances++ });
+  v.remove();
+  v.dispatchEvent(new FakeEvent("timeupdate"));
+  end(v);
+  assert.deepEqual({ advances, progress: state.progress }, { advances: 0, progress: [] });
+});
+
+test("the old video cannot measure the first picture or receive shortcuts after child replacement", async () => {
+  let measured = 0, advances = 0;
+  const v = await playEpisode("A", {
+    next: () => advances++,
+    continuity: { current: () => true, automatic: () => true, measured: () => measured++ },
+  });
+  v.remove();
+  host.appendChild(videoElement());
+  Object.assign(v, { videoWidth: 1920, videoHeight: 1080 });
+  v.dispatchEvent(new FakeEvent("playing"));
+  press("n");
+  assert.deepEqual({ measured, advances }, { measured: 0, advances: 0 });
+});
+
+for (const change of ["viewer", "selection", "video", "none"]) {
+  test("Next preparation requires a current picture and viewer after change to " + change, async () => {
+    let prepared = 0, selected = true;
+    await player.play("https://media.test/A.mp4", "A", {
+      item: { id: "show", type: "series", name: "Show", resumeId: "A" },
+      continuity: { current: () => selected, automatic: () => true, measured() {} },
+      onPrepareNextEpisode: () => prepared++,
+    });
+    const v = video();
+    if (change === "viewer") state.viewer = "B";
+    if (change === "selection") selected = false;
+    if (change === "video") v.remove();
+    for (const position of [800, 810, 1499, 1500]) atCredits(v, position);
+    assert.equal(prepared, change === "none" ? 2 : 0);
+  });
+}
+
+for (const removed of ["host", "video"]) {
+  test("Continue checks the original " + removed + " again after the end prompt opens", async () => {
+    updateSettings({ stillWatchingAfterEpisodes: 2 });
+    const asked = await bingeRun(2);
+    end();
+    assert.equal(dialog().hidden, false);
+    if (removed === "host") state.host = null;
+    else video().remove();
+    try {
+      $("pl-still-go").click();
+      assert.equal(asked.count, 1);
+    } finally {
+      state.host = host;
+      player.close();
+    }
+  });
+}
