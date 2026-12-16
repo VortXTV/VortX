@@ -28,6 +28,7 @@ globalThis.__TAURI__ = {
     },
   },
 };
+globalThis.location = { origin: "https://web.vortx.tv" };
 const desktop = await import("./desktop.ts");
 const HASH = "0123456789abcdef0123456789abcdef01234567";
 

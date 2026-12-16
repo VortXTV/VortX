@@ -68,11 +68,13 @@ test("an unlabelled source from the watched release still needs a choice", () =>
   assert.equal(pick([group("a", row("A WEB-DL"))]), undefined);
 });
 
-test("raw torrents cannot follow an instant source even when the desktop server is available", async () => {
+test("raw torrents cannot follow an instant source even when the desktop server is available", async t => {
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
   assert.equal(await desktop.primeTorrentServer(), true);
-  delete globalThis.__TAURI__;
   const raw = row("A 2160p WEB-DL", { url: undefined, infoHash: "a".repeat(40), fileIdx: 0 });
   const groups = [group("a", raw)];
   assert.equal(pickPreferred(groups, 0, undefined, EMPTY_RELEASES, ""), raw, "still available to the viewer");

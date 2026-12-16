@@ -228,7 +228,7 @@ fn mpv_binary_name() -> &'static str {
 
 /// Resolve the packaged runtime. A release must not silently run an unrelated PATH executable
 /// when its bundle is incomplete. Only debug builds retain the explicit system-mpv convenience.
-fn resolve_mpv_binary(resource_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_mpv_binary(resource_dir: &Path) -> Option<PathBuf> {
     let bundled = resource_dir.join(mpv_binary_name());
     if bundled.is_file() {
         return Some(bundled);

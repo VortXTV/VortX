@@ -151,12 +151,14 @@ test("closing an episode prevents late sources from appearing on the series over
   closeDetail();
 });
 
-test("source rows show quality, add-on, TORRENT, link, range and audio pills, then the facts line", async () => {
+test("source rows show quality, add-on, TORRENT, link, range and audio pills, then the facts line", async t => {
   // Torrent rows are listed only once the desktop shell's streaming server is known.
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
   assert.equal(await desktop.primeTorrentServer(), true);
-  delete globalThis.__TAURI__;
   fixture(movie, async () => [{ transportUrl: "h", addonName: "Harbor <b>", streams: [
     { infoHash: "0000000000000000000000000000000000000009", name: "Harborline",
       description: "Saltwater.Meridian.2026.2160p.WEB-DL.DV.HDR10P.DDP5.1.Atmos.H265-NIMBUS\n18.4 GB  Seeds 212  Peers 19  Audio: English, Spanish" },
@@ -748,11 +750,13 @@ test("the Quality picker offers and plays the preferred release for a flavour", 
   });
 });
 
-test("a source row announces a supported uncached swarm count only with unambiguous positive evidence", async () => {
+test("a source row announces a supported uncached swarm count only with unambiguous positive evidence", async t => {
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
   assert.equal(await desktop.primeTorrentServer(), true);
-  delete globalThis.__TAURI__;
   await withSettings({},async () => {
     const descriptions = ["Seeders: 1","👤 1402","Uncached Seeds 9 Peers 3","Seeders: 0","Seeders: -1","Seeders: 2.5",
       "👤 1,402","Seeders: 2e5","Seeders: 1000001","👤 3 Seeds: 4","Cached Seeders: 5","⚡ Uncached Seeders: 6",
@@ -781,11 +785,13 @@ test("a source row announces a supported uncached swarm count only with unambigu
   });
 });
 
-test("seeder evidence cannot span source fields, split numbers or ranges", async () => {
+test("seeder evidence cannot span source fields, split numbers or ranges", async t => {
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
   assert.equal(await desktop.primeTorrentServer(), true);
-  delete globalThis.__TAURI__;
   await withSettings({},async () => {
     const rows = [
       {name:"Seeders:",title:"2025 Film 720p"}, {title:"👤",description:"47"},

@@ -486,6 +486,7 @@ mod child_supervisor {
     }
 }
 
+mod playback_contract;
 mod player;
 mod server;
 
@@ -510,8 +511,19 @@ fn server_status() -> server::ServerState {
 /// torrent prime (`POST <base>/<infohash>/create`) and file (`<base>/<infohash>/<fileIdx>`) URLs from
 /// it. Errors while the server is not running, so the client keeps torrents unplayable.
 #[tauri::command]
-fn server_base_url() -> Result<String, String> {
-    server::base_url().ok_or_else(|| "the streaming server is not running".to_owned())
+fn server_base_url(
+    app: tauri::AppHandle,
+    contract: Option<u8>,
+) -> Result<serde_json::Value, String> {
+    let base =
+        server::base_url().ok_or_else(|| "the streaming server is not running".to_owned())?;
+    let available = contract == Some(1)
+        && cfg!(unix)
+        && app
+            .path()
+            .resource_dir()
+            .is_ok_and(|dir| player::resolve_mpv_binary(&dir).is_some());
+    playback_contract::reply(contract, &base, available)
 }
 
 // ---- mpv player commands -----------------------------------------------------------------------

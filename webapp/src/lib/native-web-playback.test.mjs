@@ -55,7 +55,7 @@ globalThis.document=document;
 // Give the real provider-order check an empty guest tab, distinct from blocked storage.
 globalThis.localStorage = new Storage();
 globalThis.sessionStorage = new Storage();
-globalThis.location={hash:"#/",href:"https://example.invalid/"};
+globalThis.location={hash:"#/",href:"https://web.vortx.tv/",origin:"https://web.vortx.tv"};
 globalThis.history={replaceState(_s,_t,url){fixture.addresses.push(url);location.hash=url;}};
 const {openDetail,closeDetail,handleDetailClick}=await import("../views/detail.ts");
 const native=await import("./nativePlayer.ts");

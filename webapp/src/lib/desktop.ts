@@ -18,12 +18,20 @@ interface TauriGlobal {
 }
 
 function tauriGlobal(): TauriGlobal | undefined {
-  return (globalThis as { __TAURI__?: TauriGlobal }).__TAURI__;
+  // Match the shell's origin allow-list. A loopback page, local bundle or iframe
+  // cannot opt into native playback by advertising a similarly named global.
+  try {
+    if (globalThis.location?.origin !== "https://web.vortx.tv" ||
+        (typeof window !== "undefined" && window.top && window.top !== window)) return;
+    return (globalThis as { __TAURI__?: TauriGlobal }).__TAURI__;
+  } catch { return; }
 }
 
 function tauriInvoke(): Invoke | null {
-  const invoke = tauriGlobal()?.core?.invoke;
-  return typeof invoke === "function" ? invoke : null;
+  try {
+    const invoke = tauriGlobal()?.core?.invoke;
+    return typeof invoke === "function" ? invoke : null;
+  } catch { return null; }
 }
 
 /** True inside the VortX desktop shell. */
@@ -31,33 +39,61 @@ export function isDesktop(): boolean {
   return tauriInvoke() !== null;
 }
 
-async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  const invoke = tauriInvoke();
-  if (!invoke) throw new Error("not running in the VortX desktop app");
-  return invoke<T>(command, args);
-}
-
 // ---- Embedded streaming server --------------------------------------------------------------------
 
-const LOOPBACK_BASE = /^http:\/\/127\.0\.0\.1:([0-9]{1,5})$/;
-let serverBase: string | null = null;
+const LOOPBACK_BASE = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
+const REQUIRED = ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"] as const;
+type Server = { base: string; invoke: Invoke };
+let server: Server | undefined;
+let discovery = 0;
+let preparing: AbortController | undefined;
+
+function currentServer(): Server | undefined {
+  if (server && server.invoke !== tauriInvoke()) server = undefined;
+  return server;
+}
 
 /** Whether torrent playback is available now. Synchronous so stream filtering can use it. */
 export function torrentsAvailable(): boolean {
-  return serverBase !== null;
+  return !!currentServer();
 }
 
-/** Ask the shell for the embedded server's loopback base URL; torrents unlock once it is known. */
-export async function primeTorrentServer(): Promise<boolean> {
-  if (!isDesktop()) return false;
-  try {
-    const base = await call<string>("server_base_url");
-    const port = LOOPBACK_BASE.exec(base)?.[1];
-    serverBase = port && Number(port) > 0 && Number(port) < 65536 ? base : null;
-  } catch {
-    serverBase = null;
+function negotiatedBase(result: unknown): string | undefined {
+  let base: unknown = result;
+  if (typeof result !== "string") {
+    const reply = result as { contract?: unknown; base?: unknown; methods?: unknown } | null;
+    const methods = reply?.methods;
+    if (reply?.contract !== 1 || !Array.isArray(methods) || !REQUIRED.every(name => methods.includes(name))) return;
+    base = reply.base;
+  } else if (typeof navigator !== "undefined" && /^win/i.test(navigator.platform)) {
+    // Unversioned shells do not implement bounded native transport on Windows.
+    return;
   }
-  return serverBase !== null;
+  if (typeof base !== "string") return;
+  const port = LOOPBACK_BASE.exec(base)?.[1];
+  if (port && Number(port) <= 65535) return base;
+}
+
+/** Only a reply from this shell, for this discovery, can unlock playback. Previously
+ *  shipped shells ignore the optional request field and return the exact base string. */
+export async function primeTorrentServer(): Promise<boolean> {
+  const mine = ++discovery;
+  server = undefined;
+  preparing?.abort();
+  const invoke = tauriInvoke();
+  if (!invoke) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const reply = await Promise.race([
+      invoke<unknown>("server_base_url", { contract: 1 }),
+      new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 3000); }),
+    ]);
+    const base = negotiatedBase(reply);
+    if (!base || mine !== discovery || invoke !== tauriInvoke()) return false;
+    server = { base, invoke };
+    return true;
+  } catch { return false; }
+  finally { clearTimeout(timer); }
 }
 
 // Public TCP/TLS trackers that work without UDP, the same list the Apple app injects, so a swarm can
@@ -94,7 +130,7 @@ type TorrentFile = { infoHash: string; fileIdx: number; sources?: string[] };
  *  means file zero only for a positively identified film. A malformed field never means absent. */
 export function torrentFile(stream: Stream, item?: TorrentItem): TorrentFile | null {
   const hash = stream.infoHash;
-  if (stream.url || serverBase === null || typeof hash !== "string" || !INFO_HASH.test(hash.toLowerCase())) return null;
+  if (stream.url || !currentServer() || typeof hash !== "string" || !INFO_HASH.test(hash.toLowerCase())) return null;
   let index: number | undefined;
   if (Object.prototype.hasOwnProperty.call(stream, "fileIdx")) {
     index = stream.fileIdx;
@@ -114,16 +150,21 @@ function fileUrl(base: string, file: TorrentFile): string {
 /** The embedded server's file URL for a torrent stream, or null when it cannot be played here. */
 export function torrentUrl(stream: Stream, item?: TorrentItem): string | null {
   const file = torrentFile(stream, item);
-  return serverBase && file ? fileUrl(serverBase, file) : null;
+  const owner = currentServer();
+  return owner && file ? fileUrl(owner.base, file) : null;
 }
 
 /** Start peer discovery with the injected trackers before playback. Best-effort: the file endpoint
  *  still finds peers without it, only more slowly. */
 async function prepareTorrent(base: string, file: TorrentFile): Promise<void> {
   const hash = file.infoHash;
+  const controller = new AbortController();
+  preparing = controller;
+  const timeout = setTimeout(() => controller.abort(), 6000);
   try {
     await fetch(`${base}/${hash}/create`, {
-      method: "POST",
+      method: "POST", signal: controller.signal, credentials: "omit", redirect: "error",
+      cache: "no-store", referrerPolicy: "no-referrer",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         torrent: { infoHash: hash },
@@ -132,6 +173,9 @@ async function prepareTorrent(base: string, file: TorrentFile): Promise<void> {
     });
   } catch {
     // Discovery still starts from the file request.
+  } finally {
+    clearTimeout(timeout);
+    if (preparing === controller) preparing = undefined;
   }
 }
 
@@ -148,6 +192,7 @@ export interface MpvStatus {
 let requestedGeneration = 0;
 let pendingGeneration: number | null = null;
 let activeGeneration: number | null = null;
+let activeServer: Server | undefined;
 let lane: Promise<void> = Promise.resolve();
 
 function queue(operation: () => Promise<void>): Promise<void> {
@@ -158,7 +203,8 @@ function queue(operation: () => Promise<void>): Promise<void> {
 
 /** Whether a native mpv session is the current player. */
 export function nativePlaybackActive(): boolean {
-  return activeGeneration !== null && activeGeneration === requestedGeneration;
+  return activeGeneration !== null && activeGeneration === requestedGeneration && !!activeServer &&
+    activeServer === currentServer();
 }
 
 /** Whether the overlay/source owns a native request, including preparation or an in-flight start.
@@ -170,25 +216,30 @@ export function nativePlaybackOwned(): boolean {
 /** Play a torrent stream in native mpv, optionally resuming at `startSeconds`. Resolves true once mpv owns
  *  playback, false when this request was superseded or the source cannot be played natively. */
 export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem): Promise<boolean> {
-  const base = serverBase;
+  const owner = currentServer();
   const file = torrentFile(stream, item);
-  if (!base || !file) return Promise.resolve(false);
-  const url = fileUrl(base, file);
+  if (!owner || !file) return Promise.resolve(false);
+  const url = fileUrl(owner.base, file);
+  preparing?.abort();
   const generation = ++requestedGeneration;
   pendingGeneration = generation;
   let started = false;
+  const current = () => generation === requestedGeneration && owner === currentServer();
   return queue(async () => {
-    await stopNative();
+    if (!current()) return;
+    await stopNative(owner);
     activeGeneration = null;
-    if (generation !== requestedGeneration) return;
-    await prepareTorrent(base, file);
-    if (generation !== requestedGeneration) return;
+    activeServer = undefined;
+    if (!current()) return;
+    await prepareTorrent(owner.base, file);
+    if (!current()) return;
     const start = Number.isFinite(startSeconds) && startSeconds > 0 ? startSeconds : null;
-    await call("mpv_play", { url, start });
-    if (generation !== requestedGeneration) {
-      await stopNative();
+    await owner.invoke("mpv_play", { url, start });
+    if (!current()) {
+      await stopNative(owner);
       return;
     }
+    activeServer = owner;
     activeGeneration = generation;
     started = true;
   }).finally(() => {
@@ -200,15 +251,19 @@ export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem
 export function stopTorrent(): Promise<void> {
   ++requestedGeneration;
   pendingGeneration = null;
+  preparing?.abort();
   return queue(async () => {
-    await stopNative();
+    const owner = activeServer;
     activeGeneration = null;
+    activeServer = undefined;
+    if (owner) await stopNative(owner);
   });
 }
 
-async function stopNative(): Promise<void> {
+async function stopNative(owner: Server): Promise<void> {
+  if (tauriInvoke() !== owner.invoke) return;
   try {
-    await call("mpv_stop");
+    await owner.invoke("mpv_stop");
   } catch {
     // Nothing was playing.
   }
@@ -218,7 +273,7 @@ async function stopNative(): Promise<void> {
 export async function setNativePaused(paused: boolean): Promise<void> {
   if (!nativePlaybackActive()) return;
   try {
-    await call("mpv_set_paused", { paused });
+    await activeServer?.invoke("mpv_set_paused", { paused });
   } catch {
     // Transport controls stay best-effort.
   }
@@ -228,7 +283,7 @@ export async function setNativePaused(paused: boolean): Promise<void> {
 export async function seekNative(seconds: number): Promise<void> {
   if (!nativePlaybackActive() || !Number.isFinite(seconds)) return;
   try {
-    await call("mpv_seek_relative", { seconds });
+    await activeServer?.invoke("mpv_seek_relative", { seconds });
   } catch {
     // Transport controls stay best-effort.
   }
@@ -242,12 +297,27 @@ export interface NativeProgress {
 
 /** Subscribe to native playback progress; resolves to an unsubscribe function. */
 export async function onNativeProgress(handler: (progress: NativeProgress) => void): Promise<() => void> {
+  const generation = activeGeneration;
   const listen = tauriGlobal()?.event?.listen;
-  if (typeof listen !== "function") return () => undefined;
-  return listen<NativeProgress>("vortx://player-progress", (event) => handler(event.payload));
+  if (!nativePlaybackActive() || typeof listen !== "function") return () => undefined;
+  try {
+    return await listen<NativeProgress>("vortx://player-progress", ({ payload }) => {
+      if (generation !== activeGeneration || !nativePlaybackActive() ||
+          !Number.isSafeInteger(payload?.positionMs) || payload.positionMs < 0 ||
+          !Number.isSafeInteger(payload.durationMs) || payload.durationMs <= 0 ||
+          payload.positionMs > payload.durationMs) return;
+      handler(payload);
+    });
+  } catch { return () => undefined; }
 }
 
 /** The shell's view of mpv, for the overlay's state line. */
-export function nativeStatus(): Promise<MpvStatus> {
-  return call<MpvStatus>("mpv_status");
+export async function nativeStatus(): Promise<MpvStatus> {
+  const generation = activeGeneration;
+  if (nativePlaybackActive() && activeServer) {
+    const status = await activeServer.invoke<MpvStatus>("mpv_status");
+    if (generation === activeGeneration && nativePlaybackActive() &&
+        (status?.state === "playing" || status?.state === "idle" || status?.state === "failed")) return status;
+  }
+  return { state: "failed" };
 }

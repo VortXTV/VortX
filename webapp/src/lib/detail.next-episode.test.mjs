@@ -303,12 +303,14 @@ test("duplicate fallback URLs outside the installation never enter the chain", a
   closeDetail();
 });
 
-test("with nothing as good as the source watched, the next episode does not start: its sources are shown", async () => {
+test("with nothing as good as the source watched, the next episode does not start: its sources are shown", async t => {
   // Torrent rows count as playable only once the desktop shell's streaming server is known.
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
   assert.equal(await desktop.primeTorrentServer(), true);
-  delete globalThis.__TAURI__;
   const f = fixture((id) => (id === "tt7:1:1"
     ? [addon("a", row(id, "A 1080p WEB-DL"))]
     : [addon("a", row(id, "A 720p WEB-DL")), addon("b", { infoHash: "0000000000000000000000000000000000000002", fileIdx: 0, name: "B 2160p WEB-DL" })]));
