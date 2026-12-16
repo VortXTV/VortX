@@ -12,15 +12,25 @@ const obj = (value: unknown): Record<string, any> | null => value !== null && ty
 const fail = (): never => { throw new Error("Waiting for a compatible native edit receipt; intent remains queued."); };
 const clone = <T>(value: T): T => JSON.parse(canonicalJSON(value));
 const same = (a: unknown, b: unknown): boolean => canonicalJSON(a) === canonicalJSON(b);
-export interface ProfileIntent { target: HostTarget; settings: Record<string, any>; event?: ProfileEditEvent; badgeRevision?: number }
-export function createProfileIntent(target: HostTarget, settings: Record<string, any>, badgeRevision?: number): ProfileIntent {
+// A merge can restore a previously omitted value without changing the profile revision.
+// Keep this precondition in the local journal, off the event sent to other devices.
+export function nativeBadgeBasis(profile: Parameters<typeof profileBadgeRevision>[0]): string | undefined {
+  const revision = profileBadgeRevision(profile);
+  if (revision === undefined) return;
+  const raw = obj(profile.badgeClocks) ?? {};
+  const clocks = Object.fromEntries(PROFILE_BADGE_FIELDS.filter(key => key in raw).map(key => [key, raw[key]]));
+  return canonicalJSONHashSync({revision, clocks, values: profileBadgeFields(badgeLookFromProfile(profile.settings))}, "badge-profile-v1");
+}
+export interface ProfileIntent { target: HostTarget; settings: Record<string, any>; event?: ProfileEditEvent; badgeRevision?: number; badgeBase?: string }
+export function createProfileIntent(target: HostTarget, settings: Record<string, any>, badgeRevision?: number, badgeBase?: string): ProfileIntent {
   const allowed: readonly string[] = ["accent", "oled", "textScale", "playback", ...PROFILE_BADGE_FIELDS];
   if (!Object.keys(settings).length || Object.keys(settings).some((key) => !allowed.includes(key))) fail();
   const badges = Object.fromEntries(PROFILE_BADGE_FIELDS.filter(key => key in settings).map(key => [key, settings[key]]));
   if (Object.keys(badges).length) {
     if (badgeRevision === undefined || !Number.isSafeInteger(badgeRevision) || badgeRevision < 0 ||
+        typeof badgeBase !== "string" || !/^[0-9a-f]{64}$/.test(badgeBase) ||
         !same(badges, profileBadgeFields(badgeLookFromProfile(badges)))) fail();
-  } else if (badgeRevision !== undefined) fail();
+  } else if (badgeRevision !== undefined || badgeBase !== undefined) fail();
   if (settings.accent !== undefined && typeof settings.accent !== "string") fail();
   if (settings.oled !== undefined && typeof settings.oled !== "boolean") fail();
   if (settings.textScale !== undefined && (typeof settings.textScale !== "number" || !Number.isFinite(settings.textScale) || settings.textScale <= 0 || settings.textScale > 3)) fail();
@@ -31,7 +41,7 @@ export function createProfileIntent(target: HostTarget, settings: Record<string,
       if (!(["audioLang", "subtitleLang", "forced"].includes(key)) || typeof value !== "string") fail();
     }
   }
-  return { target: { ...target }, settings: clone(settings), ...(badgeRevision !== undefined ? {badgeRevision} : {}) };
+  return { target: { ...target }, settings: clone(settings), ...(badgeRevision !== undefined ? {badgeRevision, badgeBase} : {}) };
 }
 function targetProfile(doc: Record<string, any>, target: HostTarget) {
   const view = projectNativeSync(doc, target.scope) ?? fail();
@@ -80,8 +90,9 @@ export async function applyProfileIntent(doc: Record<string, any>, intent: Profi
   const {profile} = targetProfile(doc, intent.target);
   if (profileIntentAcknowledged(doc, intent)) return false;
   if (PROFILE_BADGE_FIELDS.some(key => key in intent.settings)) {
-    if (intent.badgeRevision === undefined || profileBadgeRevision(profile) !== intent.badgeRevision) fail();
-    createProfileIntent(intent.target, intent.settings, intent.badgeRevision);
+    if (intent.badgeRevision === undefined || profileBadgeRevision(profile) !== intent.badgeRevision ||
+        nativeBadgeBasis(profile) !== intent.badgeBase) fail();
+    createProfileIntent(intent.target, intent.settings, intent.badgeRevision, intent.badgeBase);
   }
   if (!intent.event) {
     const observed = observedNativeProfileClock(doc), ceiling = Number.MAX_SAFE_INTEGER - 1;

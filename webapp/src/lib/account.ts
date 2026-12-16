@@ -64,7 +64,7 @@ import { CINEMETA_URL, loadAddon } from "./addon";
 import { effectiveAddonRemovals, applyAddonIntents } from "./addonRemovals";
 import { projectNativeSync, type NativeSyncProjection } from "./nativeSyncProjection";
 import { HOST_MAX_CLOCK, applyHostIntent, createHostIntent, hostSettingField, watchlistField, watchlistValue, type HostIntent, type HostTarget } from "./nativeHostEdits";
-import { applyProfileIntent, createProfileIntent, profileIntentAcknowledged, applyAddonEventIntent, addonEventAcknowledged, addonIdentity, type ProfileIntent, type AddonEventIntent } from "./nativeBrowserEvents";
+import { applyProfileIntent, createProfileIntent, nativeBadgeBasis, profileIntentAcknowledged, applyAddonEventIntent, addonEventAcknowledged, addonIdentity, type ProfileIntent, type AddonEventIntent } from "./nativeBrowserEvents";
 import { canonicalJSON } from "./nativeProfileEvents";
 import { purgeAllSubtitleTiming } from "./subtitleTimingStore";
 import { purgeAllLiveMemory } from "./liveGuide";
@@ -899,14 +899,15 @@ function queueProfileLook(state: SettingsSyncState, profileId: string, binding: 
   const view = appliedNativeProjection, profile = view?.profiles.find((row) => row.id === profileId && row.binding === binding);
   if (!state.session || !view || !profile || profile.pending || profile.locked || profile.kids) return;
   const target = hostTarget(view, profile), id = JSON.stringify(target), prior = state.profileIntents[id];
-  const revision = profileBadgeRevision(profile);
+  const revision = profileBadgeRevision(profile), basis = nativeBadgeBasis(profile);
   const complete = { ...prior?.look };
-  if (prior?.intent.badgeRevision !== revision) for (const key of BADGE_KEYS) delete complete[key];
+  if (prior?.intent.badgeBase !== basis) for (const key of BADGE_KEYS) delete complete[key];
   if (BADGE_KEYS.some(key => key in look) && (revision === undefined || profileId !== activeProfileId())) return;
   Object.assign(complete, look);
   const settings = nativeLookSettings(complete);
   const badgeRevision = BADGE_KEYS.some(key => key in complete) ? revision : undefined;
-  state.profileIntents[id] = { intent: createProfileIntent(target, settings, badgeRevision), revision: ++state.revision, look: complete };
+  const intent = createProfileIntent(target, settings, badgeRevision, badgeRevision !== undefined ? basis : undefined);
+  state.profileIntents[id] = { intent, revision: ++state.revision, look: complete };
 }
 function nativeLookSettings(complete: Partial<ProfileLook>): Record<string, any> {
   const settings: Record<string, any> = profileBadgeFields(complete), playback: Record<string, unknown> = {};
@@ -1142,9 +1143,9 @@ function restoreIntents(state: SettingsSyncState, onlyOrphans = false): boolean 
         try {
           const edit = raw as QueuedProfileEdit;
           if (edit.intent.target.scope !== `account.${state.session.account.id.toLowerCase()}` || !Number.isSafeInteger(edit.revision)) continue;
-          const intent = createProfileIntent(edit.intent.target, edit.intent.settings, edit.intent.badgeRevision);
+          const intent = createProfileIntent(edit.intent.target, edit.intent.settings, edit.intent.badgeRevision, edit.intent.badgeBase);
           if (!edit.look || Object.keys(edit.look).some((key) => !PROFILE_SCOPED_SETTING_KEYS.includes(key as keyof Settings))
-            || JSON.stringify(createProfileIntent(edit.intent.target, nativeLookSettings(edit.look), edit.intent.badgeRevision).settings) !== JSON.stringify(intent.settings)) continue;
+            || JSON.stringify(createProfileIntent(edit.intent.target, nativeLookSettings(edit.look), edit.intent.badgeRevision, edit.intent.badgeBase).settings) !== JSON.stringify(intent.settings)) continue;
           if (edit.intent.event) intent.event = edit.intent.event;
           const id = JSON.stringify(intent.target);
           if (!onlyOrphans || !state.profileIntents[id]) state.profileIntents[id] = { intent, revision: edit.revision, look: edit.look };

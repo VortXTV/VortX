@@ -26,6 +26,7 @@ async function fixture(enabled, compatible = true) {
     const profile = doc.nativeSync.profiles[id].profile;
     if (compatible) Object.assign(profile.settings, {badgeStyle:"tinted", badgeStyleChooserSeen:true,
       badgeTints:{audio:"#ffee33", Audio:"#444444"}});
+    if (compatible) doc.nativeSync.profiles[id].badgeClocks = {badgeStyle: 2_000_000_123};
     await admit(vault, s, account);
     account.applySyncDoc(doc);
     profiles.setActiveProfile(id);
@@ -52,7 +53,6 @@ test("unsupported native projections and force-off keep edits local", async () =
 test("typed profile events use only the selected adult and original revision", async () => {
   const {doc, profile, settings, events, account, journal, id} = await fixture(true);
   try {
-    doc.nativeSync.profiles[id].badgeClocks = {badgeStyle: 2_000_000_123};
     const before = structuredClone(doc.nativeSync);
     const current = () => settings.getSettings();
     assert.equal(current()[style], "tinted");
@@ -64,11 +64,17 @@ test("typed profile events use only the selected adult and original revision", a
     assert.deepEqual(edit.intent.settings, {badgeTints:{}});
     assert.equal(edit.intent.badgeRevision, profile.rev);
     for (const bad of [{badgeTints:{Audio:"#123456"}}, {badgeTints:null}, {badgeStyleChooserSeen:1}, {badgeStyle:"bogus"}])
-      assert.throws(() => events.createProfileIntent(edit.intent.target, bad, profile.rev));
-    for (const mutate of [p => p.rev++, p => p.deleted = true, p => p.parental.kids = true,
+      assert.throws(() => events.createProfileIntent(edit.intent.target, bad, profile.rev, edit.intent.badgeBase));
+    for (const mutate of [p => p.rev++, p => p.settings.badgeStyle = "plain", p => p.settings.badgeTints = {}, p => p.deleted = true, p => p.parental.kids = true,
                           p => p.pin = "locked", p => { p.settings = {}; }]) {
       const stale = structuredClone(doc);
       mutate(stale.nativeSync.profiles[id].profile);
+      await assert.rejects(events.applyProfileIntent(stale, structuredClone(edit.intent)));
+      assert.equal(stale.profileEditEvents, undefined);
+    }
+    for (const clock of [2_000_000_124, 1.5, "broken", Number.MAX_SAFE_INTEGER]) {
+      const stale = structuredClone(doc);
+      stale.nativeSync.profiles[id].badgeClocks.badgeStyle = clock;
       await assert.rejects(events.applyProfileIntent(stale, structuredClone(edit.intent)));
       assert.equal(stale.profileEditEvents, undefined);
     }
@@ -77,6 +83,7 @@ test("typed profile events use only the selected adult and original revision", a
     assert.deepEqual(wire.roster, [{id, settings:{badgeTints:{}}}]);
     assert.deepEqual(doc.nativeSync, before);
     assert.equal(wire.badgeRevision, undefined);
+    assert.equal(wire.badgeBase, undefined);
     assert.equal(wire.observedNativeClock, 2_000_000_123);
     const retry = structuredClone(edit.intent.event);
     await events.applyProfileIntent(doc, edit.intent);
