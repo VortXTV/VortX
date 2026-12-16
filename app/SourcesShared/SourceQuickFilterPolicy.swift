@@ -132,6 +132,29 @@ enum SourceQuickFilterPolicy {
         let first: UUID
     }
 
+    /// Built only for an open chooser. The selection keeps IDs alone, never this display snapshot.
+    struct ComparisonPages: Sendable {
+        private static let size = 12
+        private let choices: [Comparison]
+        let samples: [UUID: CoreStream]
+        var lastPage: Int { max(0, (choices.count - 1) / Self.size) }
+
+        init(groups: [Group]) {
+            choices = comparisons(in: groups)
+            let wanted = Set(choices.map(\.first))
+            var rows: [UUID: CoreStream] = [:]
+            for group in groups {
+                for row in group.rows where wanted.contains(row.id) { rows[row.id] = row.stream }
+            }
+            samples = rows
+        }
+
+        func page(_ position: Int) -> ArraySlice<Comparison> {
+            guard (0...lastPage).contains(position) else { return [] }
+            return choices.dropFirst(position * Self.size).prefix(Self.size)
+        }
+    }
+
     /// One explicit file within this title, from at least two installations. Metadata can
     /// veto a match, never establish it. Each result keeps its own route and playback facts.
     static func comparisons(in groups: [Group]) -> [Comparison] {

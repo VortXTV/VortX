@@ -78,6 +78,28 @@ internal fun sourceFileComparisons(groups: List<StreamGroup>): List<SourceFileCo
     }
 }
 
+/** Only an open menu holds these rows. Replaced sources can compare equal but
+ * no longer belong to the original identity-based comparison. */
+internal class SourceComparisonPages(private val groups: List<StreamGroup>) {
+    val choices = sourceFileComparisons(groups)
+    private val pageSize = 12
+    val lastPage = choices.lastIndex.coerceAtLeast(0) / pageSize
+
+    fun indices(page: Int): IntRange {
+        if (page !in 0..lastPage) return IntRange.EMPTY
+        val start = page * pageSize
+        return start until (start + pageSize).coerceAtMost(choices.size)
+    }
+
+    fun current(rows: List<StreamGroup>): Boolean = groups === rows ||
+        (groups.size == rows.size && groups.indices.all { index ->
+            val from = groups[index]
+            val to = rows[index]
+            from === to || (from.base == to.base && from.addon == to.addon &&
+                from.streams.size == to.streams.size && from.streams.indices.all { from.streams[it] === to.streams[it] })
+        })
+}
+
 internal data class SourceQuickFilterFacts(
     val confirmedCached: Boolean,
     val ranges: Set<SourceRangeFacet>,

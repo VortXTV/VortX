@@ -7,6 +7,9 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -14,7 +17,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.StreamGroup
-import com.vortx.android.sources.sourceFileComparisons
+import com.vortx.android.sources.SourceComparisonPages
 import com.vortx.android.sources.SourceCacheFacet
 import com.vortx.android.sources.SourceCodecFacet
 import com.vortx.android.sources.SourceQuickFilters
@@ -51,16 +54,40 @@ internal fun SourceQuickFilterControls(
             var open by remember { mutableStateOf(false) }
             Box {
                 button("Compare routes", false) { open = true }
-                if (open) DropdownMenu(expanded = true, onDismissRequest = { open = false }) {
-                    val choices = sourceFileComparisons(comparisonGroups)
-                    if (choices.isEmpty()) DropdownMenuItem(
-                        text = { Text("No matching files across these add-ons") }, onClick = { open = false },
-                    )
-                    choices.forEachIndexed { index, choice ->
-                        DropdownMenuItem(
-                            text = { Text("File ${index + 1} · ${StreamRanking.qualityLabel(choice.first)} · ${choice.count} sources") },
-                            onClick = { open = false; onChange(filters.copy(comparison = choice)) },
-                        )
+                if (open) {
+                    var snapshot by remember { mutableStateOf<SourceComparisonPages?>(null) }
+                    var page by remember { mutableStateOf(0) }
+                    LaunchedEffect(Unit) {
+                        snapshot = withContext(Dispatchers.Default) { SourceComparisonPages(comparisonGroups) }
+                    }
+                    DropdownMenu(expanded = true, onDismissRequest = { open = false }) {
+                        val menu = snapshot
+                        when {
+                            menu == null -> DropdownMenuItem(
+                                text = { Text("Comparing files") }, enabled = false, onClick = {},
+                            )
+                            !menu.current(comparisonGroups) -> DropdownMenuItem(
+                                text = { Text("Sources changed. Reopen to compare.") }, onClick = { open = false },
+                            )
+                            menu.choices.isEmpty() -> DropdownMenuItem(
+                                text = { Text("No matching files across these add-ons") }, onClick = { open = false },
+                            )
+                            else -> {
+                                if (page > 0) DropdownMenuItem(
+                                    text = { Text("Previous files") }, onClick = { page-- },
+                                )
+                                for (index in menu.indices(page)) {
+                                    val choice = menu.choices[index]
+                                    DropdownMenuItem(
+                                        text = { Text("File ${index + 1} · ${StreamRanking.qualityLabel(choice.first)} · ${choice.count} sources") },
+                                        onClick = { open = false; onChange(filters.copy(comparison = choice)) },
+                                    )
+                                }
+                                if (page < menu.lastPage) DropdownMenuItem(
+                                    text = { Text("Next files · ${page + 2} of ${menu.lastPage + 1}") }, onClick = { page++ },
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -208,6 +208,16 @@ enum SourceQuickFilterTests {
         let index = SourceQuickFilterPolicy.Index(groups: groups) { _ in [] }
         let choices = SourceQuickFilterPolicy.comparisons(in: index.groups)
         expect(choices.count == 1 && choices[0].ids.count == 2, "same hash and declared index across two installations")
+        let many = (0..<1_000).map { row(["fileIdx": $0]) }
+        let indexed = SourceQuickFilterPolicy.Index(groups: [
+            CoreStreamSourceGroup(id: "one", addon: "One", streams: many),
+            CoreStreamSourceGroup(id: "two", addon: "Two", streams: many)
+        ]) { _ in [] }
+        let chooser = SourceQuickFilterPolicy.ComparisonPages(groups: indexed.groups)
+        let pages = (0...chooser.lastPage).map { chooser.page($0) }
+        expect(pages.allSatisfy { !$0.isEmpty && $0.count <= 12 }, "no eager menu with a thousand choices")
+        expect(pages.flatMap { $0 }.map(\.first) == indexed.groups[0].rows.map(\.id), "every file remains reachable in order")
+        expect(chooser.page(-1).isEmpty && chooser.page(Int.max).isEmpty, "bad page cannot select a file")
         let selection = SourceQuickFilterPolicy.Selection(comparison: choices[0])
         let result = index.project(selection, cachedHashes: [], cachedUsenetURLs: [])
         expect(result.map(\.group.streams) == [[a], [b]], "compare preserves exact row facts and routes")

@@ -61,25 +61,67 @@ struct SourceFileComparisonControls: View {
         } else if groups.count > 1 {
             Button("Compare routes") { open = true }
                 .buttonStyle(ChipButtonStyle())
-                .confirmationDialog("Same file from different add-ons", isPresented: $open, titleVisibility: .visible) {
-                    if open {
-                        let choices = SourceQuickFilterPolicy.comparisons(in: groups)
-                        if choices.isEmpty {
-                            Button("No matching files", role: .cancel) {}
-                        } else {
-                            let rows = Dictionary(groups.flatMap(\.rows).map { ($0.id, $0.stream) },
-                                                  uniquingKeysWith: { first, _ in first })
-                            ForEach(Array(choices.enumerated()), id: \.element.first) { offset, file in
-                                let quality = rows[file.first].map(StreamRanking.qualityLabel) ?? "Other"
-                                Button("File \(offset + 1) · \(quality) · \(file.ids.count) sources") {
-                                    var next = selection
-                                    next.comparison = file
-                                    compare(next)
-                                }
-                            }
-                        }
+                .sheet(isPresented: $open) {
+                    FileChoices(groups: groups) { file in
+                        open = false
+                        guard let file else { return }
+                        var next = selection
+                        next.comparison = file
+                        compare(next)
                     }
                 }
+                .onChange(of: groups) { _, _ in open = false }
+        }
+    }
+
+    private struct FileChoices: View {
+        let groups: [SourceQuickFilterPolicy.Group]
+        let finish: @MainActor (SourceQuickFilterPolicy.Comparison?) -> Void
+        @State private var pages: SourceQuickFilterPolicy.ComparisonPages?
+        @State private var position = 0
+
+        var body: some View {
+            VStack(spacing: Theme.Space.sm) {
+                Text("Same file from different add-ons").font(.headline)
+                if let pages {
+                    let files = pages.page(position)
+                    if files.isEmpty {
+                        Text("No matching files across these add-ons")
+                    } else {
+                        ScrollView {
+                            VStack(spacing: Theme.Space.sm) {
+                                ForEach(files.indices, id: \.self) { index in
+                                    let file = files[index]
+                                    let quality = pages.samples[file.first].map(StreamRanking.qualityLabel) ?? "Other"
+                                    Button("File \(index + 1) · \(quality) · \(file.ids.count) sources") { finish(file) }
+                                        .buttonStyle(ChipButtonStyle())
+                                }
+                            }
+                            .padding()
+                        }
+                        .id(position)
+                        if pages.lastPage > 0 {
+                            HStack {
+                                Button("Previous") { position -= 1 }.disabled(position == 0)
+                                Text("\(position + 1) of \(pages.lastPage + 1)")
+                                Button("Next") { position += 1 }.disabled(position >= pages.lastPage)
+                            }
+                            .buttonStyle(ChipButtonStyle())
+                        }
+                    }
+                } else {
+                    ProgressView("Comparing files")
+                }
+                Button("Close") { finish(nil) }.buttonStyle(ChipButtonStyle())
+            }
+            .padding()
+            .task {
+                let current = groups
+                let result = await Task.detached(priority: .userInitiated) {
+                    SourceQuickFilterPolicy.ComparisonPages(groups: current)
+                }.value
+                if !Task.isCancelled { pages = result }
+            }
         }
     }
 }

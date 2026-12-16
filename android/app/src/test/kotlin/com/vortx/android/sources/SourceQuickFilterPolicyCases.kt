@@ -136,6 +136,19 @@ internal fun sourceQuickFilterPolicyCases(): Int {
         check(rows(input, filters).none { s -> other.any { it === s } })
         check(filters.pills == SourceQuickFilters())
         check(sourceFileComparisons(input.map { it.copy(base = "same") }).isEmpty())
+        val many = (0 until 1_000).map { a.copy(fileIdx = it).withDeclaredIndex(it) }
+        val alternatives = (0 until 1_000).map { b.copy(fileIdx = it).withDeclaredIndex(it) }
+        val files = listOf(StreamGroup("One", many, "one"), StreamGroup("Two", alternatives, "two"))
+        val menu = SourceComparisonPages(files)
+        val visible = (0..menu.lastPage).flatMap { page ->
+            val indices = menu.indices(page)
+            check(indices.count() in 1..12)
+            indices.map { index -> menu.choices[index].first }
+        }
+        check(visible.size == many.size && visible.indices.all { visible[it] === many[it] })
+        check(menu.indices(-1).isEmpty() && menu.indices(Int.MAX_VALUE).isEmpty())
+        check(menu.current(files))
+        check(!menu.current(files.map { group -> group.copy(streams = group.streams.map { it.copy() }) }))
         check(rows(input, SourceQuickFilters()).size == other.size + 2)
     }
     case("newly empty group slots and same-name provider order remain stable") {
