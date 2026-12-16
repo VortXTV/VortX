@@ -9,6 +9,7 @@ struct LibraryFranchise: Equatable, Sendable {
     let movie: Int
     let collection: Int
     let name: String
+    fileprivate var siblings: Set<Int>
 
     private static func positiveID(_ raw: Any?) -> Int? {
         guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
@@ -20,10 +21,14 @@ struct LibraryFranchise: Equatable, Sendable {
         guard imdb.hasPrefix("tt"), (9...12).contains(imdb.utf8.count),
               imdb.utf8.dropFirst(2).allSatisfy({ (48...57).contains($0) }),
               imdb.utf8.dropFirst(2).contains(where: { $0 != 48 }) else { return false }
-        if id == imdb { return true }
+        return id == imdb || tmdbMovie(id) != nil
+    }
+
+    fileprivate static func tmdbMovie(_ id: String) -> Int? {
         guard id.utf8.count <= 30, let suffix = id.split(separator: ":").last,
-              let movie = Int(suffix), movie > 0 else { return false }
-        return id == "tmdb:\(movie)" || id == "tmdb:movie:\(movie)"
+              let movie = Int(suffix), movie > 0,
+              id == "tmdb:\(movie)" || id == "tmdb:movie:\(movie)" else { return nil }
+        return movie
     }
 
     static func verified(imdb: String, find: [String: Any], movie: [String: Any],
@@ -48,7 +53,25 @@ struct LibraryFranchise: Equatable, Sendable {
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.utf8.count <= 250, !name.contains("://"),
               name.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
-        return Self(imdb: imdb, movie: id, collection: collection, name: name)
+        // The confirmed collection is also a membership record for its other TMDB movies.
+        // A part cannot establish an IMDb alias. That still requires its own movie lookup.
+        var siblings = Set<Int>()
+        if parts.count <= 512 {
+            var seen = Set<Int>()
+            for part in parts {
+                guard let other = positiveID(part["id"]), other != id else { continue }
+                guard seen.insert(other).inserted else { siblings.remove(other); continue }
+                guard part["media_type"] == nil || part["media_type"] as? String == "movie" else { continue }
+                if let group = part["belongs_to_collection"] {
+                    guard let details = group as? [String: Any], positiveID(details["id"]) == collection else { continue }
+                }
+                if let external = part["imdb_id"] {
+                    guard let alias = external as? String, acceptsPage(alias, imdb: alias), alias != imdb else { continue }
+                }
+                siblings.insert(other)
+            }
+        }
+        return Self(imdb: imdb, movie: id, collection: collection, name: name, siblings: siblings)
     }
 
     func identifies(_ id: String) -> Bool {
@@ -117,7 +140,15 @@ struct LibraryFranchise: Equatable, Sendable {
         pending[request.imdb] = nil
         guard owner == request.viewer, Viewer.current() == request.viewer else { return }
         guard let fact, fact.imdb == request.imdb, fact.identifies(request.id) else {
-            if facts[request.imdb]?.identifies(request.id) == true { facts[request.imdb] = nil }
+            let old = facts[request.imdb]
+            let retiring = old?.identifies(request.id) == true
+            guard let movie = retiring ? old?.movie : LibraryFranchise.tmdbMovie(request.id) else { return }
+            var retained = facts
+            if retiring { retained[request.imdb] = nil }
+            for key in retained.keys where retained[key]?.siblings.contains(movie) == true {
+                retained[key]?.siblings.remove(movie)
+            }
+            facts = retained
             return
         }
         if facts.count >= 512, facts[fact.imdb] == nil, let first = facts.keys.min() { facts[first] = nil }
@@ -133,19 +164,29 @@ struct LibraryFranchise: Equatable, Sendable {
     /// within each group. Two aliases of a single film cannot form a franchise.
     func sections<Item>(_ visible: [Item], viewer: Viewer,
                         key: (Item) -> (id: String, type: String)) -> [Section<Item>] {
-        guard owner == viewer, Viewer.current() == viewer, facts.count >= 2 else { return [] }
+        guard owner == viewer, Viewer.current() == viewer, !facts.isEmpty else { return [] }
         var byMovie: [Int: LibraryFranchise] = [:], aliases: [String: Int] = [:]
         var conflicts = Set<Int>()
         for fact in facts.values {
             if byMovie.updateValue(fact, forKey: fact.movie) != nil { conflicts.insert(fact.movie) }
-            for id in [fact.imdb, "tmdb:\(fact.movie)", "tmdb:movie:\(fact.movie)"] {
-                aliases[id] = fact.movie
+            aliases[fact.imdb] = fact.movie
+        }
+        let directConflicts = conflicts
+        for fact in facts.values where !directConflicts.contains(fact.movie) {
+            for id in fact.siblings {
+                if let other = byMovie[id], other.collection != fact.collection {
+                    conflicts.insert(id)
+                } else if byMovie[id] == nil {
+                    byMovie[id] = fact
+                }
             }
         }
-        let matches = visible.map { item -> LibraryFranchise? in
+        let matches = visible.map { item -> (movie: Int, collection: Int, name: String)? in
             let identity = key(item)
-            guard identity.type == "movie", let id = aliases[identity.id], !conflicts.contains(id) else { return nil }
-            return byMovie[id]
+            guard identity.type == "movie",
+                  let id = aliases[identity.id] ?? LibraryFranchise.tmdbMovie(identity.id),
+                  !conflicts.contains(id), let fact = byMovie[id] else { return nil }
+            return (id, fact.collection, fact.name)
         }
         var members: [Int: Set<Int>] = [:]
         for fact in matches.compactMap({ $0 }) { members[fact.collection, default: []].insert(fact.movie) }
