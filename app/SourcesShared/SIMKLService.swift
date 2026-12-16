@@ -381,7 +381,11 @@ struct SIMKLProvider: ExternalScrobbleProvider {
         guard case .simkl(let sessionID) = session,
               SIMKLAuth.storedSessionID == sessionID,
               let items = historyItems(ref) else { return }
-        _ = try? await SIMKLService.shared.addToHistory(items, expectedSession: sessionID)
+        let status = try? await SIMKLService.shared.addToHistory(items, expectedSession: sessionID)
+        guard VXProbe.enabled, RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true),
+              let viewer = TrackerViewer.origin, await viewer.isCurrent(), scrobbleEnabled,
+              SIMKLAuth.storedSessionID == sessionID else { return }
+        VXProbe.log("simkl", "history HTTP=\(status.map(String.init) ?? "unconfirmed")")
     }
 
     func addToWatchlist(_ ref: ExternalMediaRef, session: ExternalProviderSession?) async {

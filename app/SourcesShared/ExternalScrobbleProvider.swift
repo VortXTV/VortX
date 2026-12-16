@@ -233,16 +233,23 @@ struct TraktProvider: ExternalScrobbleProvider {
         guard case .trakt(let sessionID) = session,
               TraktAuth.storedSessionID == sessionID,
               let item = Self.scrobbleItem(ref) else { return }
+        let received: TraktScrobbleAction?
         do {
-            _ = try await TraktService.shared.scrobbleStop(
+            let response = try await TraktService.shared.scrobbleStop(
                 item: item,
                 progress: 100,
                 expectedSession: sessionID
             )
+            received = response.action
         } catch {
             guard let viewer = TrackerViewer.origin, await viewer.isCurrent(), scrobbleEnabled else { return }
             enqueueIfTransient(ref, .watched, sessionID: sessionID, error)
+            received = nil
         }
+        guard VXProbe.enabled, RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true),
+              let viewer = TrackerViewer.origin, await viewer.isCurrent(), scrobbleEnabled,
+              TraktAuth.storedSessionID == sessionID else { return }
+        VXProbe.log("trakt", "scrobble requested=watched result=\(received?.rawValue ?? "unconfirmed")")
     }
 
     func addToWatchlist(_ ref: ExternalMediaRef, session: ExternalProviderSession?) async {
@@ -330,9 +337,10 @@ struct TraktProvider: ExternalScrobbleProvider {
 
     /// Receipt-only diagnostics. Never include media ids, titles, URLs, tokens, or transport text.
     private static func logScrobble(_ requestedAction: String, _ response: TraktScrobbleResponse) {
+        let progress = (0...100).contains(response.progress) ? String(Int(response.progress.rounded())) : "invalid"
         DiagnosticsLog.log(
             "trakt",
-            "scrobble requested=\(requestedAction) result=\(response.action.rawValue) progress=\(Int(response.progress.rounded()))"
+            "scrobble requested=\(requestedAction) result=\(response.action.rawValue) progress=\(progress)"
         )
     }
 

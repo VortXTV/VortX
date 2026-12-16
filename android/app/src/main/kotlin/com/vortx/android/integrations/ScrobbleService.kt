@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import com.vortx.android.VortXApplication
 import com.vortx.android.config.RemoteConfig
+import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.engine.SourcePolicy
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
@@ -199,6 +200,12 @@ object ScrobbleService {
             },
             receipt = { action, status ->
                 if (status == null || status !in 200..299) Log.d(TAG, "tracker $action unconfirmed ($status)")
+                if (status != null && RemoteConfig.isFeatureOn("trackerReceipts", true)) {
+                    DiagnosticsLog.probe("tracker") {
+                        val service = if (action == TrackerCall.HISTORY) "simkl" else "trakt"
+                        "service=$service action=$action http=$status"
+                    }
+                }
             },
         )
     }
