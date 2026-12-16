@@ -7,6 +7,7 @@
 // vault.ts owns session persistence and encrypted transport. Journals carry no session/key/socket URL.
 
 import { BADGE_DEFAULTS, BADGE_KEYS } from "./sourceBadgeSettings";
+import { isEpisodeFinishKey } from "./continue-watching-dedupe";
 import { clearSession, validateSession, migrateSession, sessionOwner, startSessionAuthority, onSessionAuthority, captureSessionOwnership, completeAuthAttempt, fetchSync, connectSyncSocket, mutateSyncDoc, SyncUpgradeRequiredError, SyncSessionExpiredError, type Session, type AuthAttempt, type AuthResult } from "./vault";
 import {
   mergeInstalledAddons,
@@ -166,6 +167,11 @@ function asObjArr(v: unknown): Record<string, unknown>[] {
   return Array.isArray(v) ? (v.filter((x) => x && typeof x === "object") as Record<string, unknown>[]) : [];
 }
 
+function progressSeconds(value: unknown): number {
+  const seconds = typeof value === "number" || typeof value === "string" ? Number(value) : NaN;
+  return Number.isFinite(seconds) ? seconds : 0;
+}
+
 // All progress decisions compare milliseconds, including older seconds and ISO clocks.
 function progressClock(value: unknown): number {
   const stamp = typeof value === "string" ? Date.parse(value)
@@ -181,9 +187,8 @@ function cwEntriesFrom(items: unknown): CWEntry[] {
   arr.forEach((it, i) => {
     const item = libraryItem(it);
     if (!item || (it.v != null && it.v !== "" && !libraryText(it.v))) return;
-    const t = typeof it.t === "number" || typeof it.t === "string" ? Number(it.t) : NaN;
-    const d = typeof it.d === "number" || typeof it.d === "string" ? Number(it.d) : NaN;
-    if (!Number.isFinite(t) || !Number.isFinite(d) || t <= 0 || d <= 0 || t / d >= 0.95) return;
+    const t = progressSeconds(it.t), d = progressSeconds(it.d);
+    if (t <= 0 || d <= 0 || t / d >= 0.95) return;
     // lastWatched may be an ISO string OR an epoch (seconds or ms). Missing/unparseable clocks retain
     // source order in the non-positive range. Never synthesize wall-clock freshness: doing that would
     // make an undated stale account row newer than a real local removal tombstone.
@@ -1733,14 +1738,16 @@ async function pushWebProgress(session: Session,
         const slots = markerSlots(source);
         const previous = owner ? slots.owner : slots.byProfile?.[pid];
         const mine = tombstones.filter((marker) => isEpisodeFinish(marker) === (field === "finished"));
-        const known = field === "finished" ? tombstonesFrom(previous).filter(isEpisodeFinish) : tombstonesFrom(previous);
+        const known = tombstonesFrom(previous).filter(marker => marker.keys.length > 0 &&
+          (field === "finished" ? isEpisodeFinish(marker) : !marker.keys.some(isEpisodeFinishKey)));
         const next = mergeCWTombstones(known, mine);
         markers.push(...next);
         if (!mine.length) continue;
         // Never replace a different version's unrecognized marker channel.
         if (source != null && (typeof source !== "object" || Array.isArray(source) ||
             (!owner && "byProfile" in source && source.byProfile != null && !slots.byProfile)) ||
-            (previous != null && (!Array.isArray(previous) || previous.length !== known.length))) {
+            (previous != null && (!Array.isArray(previous) || previous.length !== known.length ||
+              known.some(marker => Object.keys(marker).some(key => key !== "keys" && key !== "removedAt"))))) {
           throw new Error("Unrecognized progress markers; intent remains queued.");
         }
         wp[field] = { ...(source as object), ...(owner ? { owner: next } : { byProfile: { ...slots.byProfile, [pid]: next } }) };
@@ -1763,11 +1770,14 @@ function mergeWebProgress(prior: unknown, mine: WebProgressEntry[], tombstones: 
   const take = (e: unknown): void => {
     if (!e || typeof e !== "object") return;
     const r = e as Record<string, unknown>;
-    if (typeof r.id !== "string" || typeof r.v !== "string") return;
-    const key = `${r.id}|${r.v}`;
+    // Older account documents use a missing played ID for movies and numeric strings
+    // for seconds. Match the read side when rewriting an unrelated episode.
+    const played = r.v == null || r.v === "" ? r.id : r.v;
+    if (typeof r.id !== "string" || typeof played !== "string") return;
+    const key = JSON.stringify([r.id, played]);
     const lastWatched = progressClock(r.lastWatched);
     const type = typeof r.type === "string" ? r.type : "";
-    if (isTombstoned({ id: r.id, type, resumeId: r.v, updatedAt: lastWatched }, tombstones)) return;
+    if (isTombstoned({ id: r.id, type, resumeId: played, updatedAt: lastWatched }, tombstones)) return;
     const existing = byKey.get(key);
     if (!existing || lastWatched >= existing.lastWatched) {
       byKey.set(key, {
@@ -1775,9 +1785,9 @@ function mergeWebProgress(prior: unknown, mine: WebProgressEntry[], tombstones: 
         ...r,
         id: r.id,
         type,
-        v: r.v,
-        t: typeof r.t === "number" ? r.t : 0,
-        d: typeof r.d === "number" ? r.d : 0,
+        v: played,
+        t: progressSeconds(r.t),
+        d: progressSeconds(r.d),
         lastWatched,
         name: typeof r.name === "string" ? r.name : undefined,
         poster: typeof r.poster === "string" ? r.poster : undefined,

@@ -191,3 +191,52 @@ test("an overlay finish preserves newer rewatches, unknown fields, other viewers
   assert.equal(rewatch.t, 900);
   assert.equal(result.byProfile.overlay.length, 2);
 });
+
+test("unknown same-target marker data prevents an overwrite without blocking unrelated scopes", async (t) => {
+  const { episodeFinishKeys } = await import("./continue-watching-dedupe.ts");
+  const episode = { keys: [...episodeFinishKeys(remoteEntry(), remoteEntry().v)], removedAt: Date.now() };
+  const title = { keys: ["series\u001ftt0903747"], removedAt: episode.removedAt };
+  for (const [field, previous, incoming] of [
+    ["finished", { ...episode, future: { retain: true } }, episode],
+    ["removed", { ...title, keys: [...title.keys, ...episode.keys] }, title],
+    ["removed", { ...title, keys: [] }, title],
+  ]) await t.test(`${field} preserves ${Object.hasOwn(previous, "future") ? "unknown fields" : previous.keys.length ? "mixed keys" : "empty keys"}`, async () => {
+    await account.signOut();
+    const s = {
+      token: "synthetic-markers",
+      account: { id: `acct-markers-${field}-${previous.keys.length}`, email: "markers@example.test", username: "viewer" },
+      dataKey: crypto.getRandomValues(new Uint8Array(32)),
+    };
+    const initial = { webProgress: { [field]: { owner: [previous] } } };
+    const readServer = await installServer(s, initial);
+    await admit(vault, s, account);
+    const edit = { entries: [], tombstones: [incoming], revision: 1 };
+    await assert.rejects(__continueWatchingSyncTestHooks.pushWebProgress(s, "", edit), /Unrecognized progress markers/);
+    assert.deepEqual(await readServer(), initial);
+    await __continueWatchingSyncTestHooks.pushWebProgress(s, "other", edit);
+    const result = (await readServer()).webProgress[field];
+    assert.deepEqual(result.owner, [previous]);
+    assert.deepEqual(result.byProfile.other, [incoming]);
+  });
+});
+
+test("finishing a series retains unrelated legacy rows without v and with string playback times", async () => {
+  await account.signOut();
+  const s = {
+    token: "synthetic-reader",
+    account: { id: "acct-reader", email: "reader@example.test", username: "viewer" },
+    dataKey: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const { episodeFinishKeys } = await import("./continue-watching-dedupe.ts");
+  const episode = { keys: [...episodeFinishKeys(remoteEntry(), remoteEntry().v)], removedAt: Date.now() };
+  const first = { id: "tt555", type: "movie", name: "Old", t: "20", d: "100", future: ["keep"] };
+  const second = { ...first, id: "tt556", v: "tt556", t: "33.5", lastWatched: "2024-02-21T12:34:00Z" };
+  const readServer = await installServer(s, { webProgress: { owner: [first, second, remoteEntry()] } });
+  await admit(vault, s, account);
+  await __continueWatchingSyncTestHooks.pushWebProgress(s, "", { entries: [], tombstones: [episode], revision: 1 });
+  const result = await readServer();
+  assert.deepEqual(result.webProgress.owner.map(r => [r.id, r.v, r.t, r.d, r.future]), [
+    ["tt556", "tt556", 33.5, 100, ["keep"]], ["tt555", "tt555", 20, 100, ["keep"]],
+  ]);
+  assert.equal(result.webProgress.owner[1].lastWatched, 0, "undated rows never acquire fabricated freshness");
+});
