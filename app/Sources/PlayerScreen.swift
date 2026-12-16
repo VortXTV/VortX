@@ -16073,7 +16073,8 @@ struct PlayerScreen: View {
             track.isSelectable && (primaryID.map { $0 >= 0 && track.id == $0 } ?? track.selected)
         }
         // The raw file may already be visible before alignment adds its URL to the completed list.
-        if let primary, let series = seriesSubtitleMemoryKey, let player = coordinator.player,
+        let series = seriesSubtitleMemoryKey
+        if let primary, let series, let player = coordinator.player,
            let file = mountedForcedFiles.forcedFile(track: primary.id, series: series, player: player) {
             return .external(url: file.identity.absoluteString, title: primary.title, lang: file.language)
         }
@@ -16086,7 +16087,11 @@ struct PlayerScreen: View {
         }
         guard let sel = primary else { return .off }
         let selLang = sel.lang.lowercased()
-        if let ext = addonSubs.first(where: { addedSubURLs.contains($0.url) && $0.lang.lowercased() == selLang }) {
+        // A completed forced file in this series is eligible only through the exact mount above.
+        if let ext = addonSubs.first(where: {
+            addedSubURLs.contains($0.url) && $0.lang.lowercased() == selLang &&
+                (series == nil || !AutomaticCaptionChoice.isForced($0.releaseName, explicit: $0.forced))
+        }) {
             return .external(url: ext.url, title: ext.displayTitle, lang: ext.lang)
         }
         if let p = pooledSubs.first(where: { addedPooledIDs.contains($0.id) && $0.lang.lowercased() == selLang }) {
