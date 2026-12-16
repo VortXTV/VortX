@@ -2926,8 +2926,12 @@ def settings_rows_contract(settings: str, catalog: str) -> None:
         raise ValueError("the settings screen does not decide the shelf rows by whether the app ships the extension")
     if len(calls(code, "topShelfBundle")) != 1:
         raise ValueError("the settings screen asks for the extension's bundle more than once")
-    if block(code, APPEARANCE).count("topShelfSettings") != 1 or code.count("topShelfSettings") != 2:
-        raise ValueError("the shelf settings are not shown once, in the Appearance section")
+    search = block(text, "private func settingsSearchPage(")
+    admitted = block(search, "if isSearching, settingsSearch?.admits(destination) == true")
+    shortcut = 'case .topShelf: searchControl { section("Appearance") { topShelfSettings } }'
+    if (block(code, APPEARANCE).count("topShelfSettings") != 1 or code.count("topShelfSettings") != 3
+            or squeeze(admitted).count(shortcut) != 1):
+        raise ValueError("one Appearance row and its admitted search shortcut must share the shelf settings")
     body = block(text, TOP_SHELF_SETTINGS)
     shipped, lite = branches(body)
     if LITERAL.findall(lite) != [LITE_LINE] or mentions(lite, "choiceRow") or mentions(lite, "Binding"):
@@ -3102,6 +3106,10 @@ def _() -> None:
     rejects(settings_rows_contract, changed(settings, 'choice == "1", profileID: profiles.activeID)',
                                             'choice == "1", profileID: pinProfile)'), catalog)
     rejects(settings_rows_contract, changed(settings, "            " + PIN_BRANCH + "\n", "            if true {\n"), catalog)
+    rejects(settings_rows_contract, changed(settings, 'searchControl { section("Appearance") { topShelfSettings } }',
+                                              'EmptyView()'), catalog)
+    rejects(settings_rows_contract, changed(settings, "if isSearching, settingsSearch?.admits(destination) == true",
+                                              "if isSearching"), catalog)
     rejects(settings_rows_contract, changed(settings, "            topShelfSettings\n",
                                             "            topShelfSettings\n"
                                             "                .onChange(of: topShelfStyle) { TopShelfSnapshotWriter.publishCurrent() }\n"),
