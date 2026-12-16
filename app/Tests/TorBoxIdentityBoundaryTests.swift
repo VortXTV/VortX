@@ -53,8 +53,24 @@ struct CoreStreamSourceGroup {
 enum DebridService { case torBox }
 
 @MainActor
+final class ProfileStore {
+    static let shared = ProfileStore()
+    var activeID: UUID? = UUID()
+}
+
+@MainActor
+final class CredentialScopeRegistry {
+    struct Capture: Equatable, Sendable { let scope: Int; let generation: Int }
+    static let shared = CredentialScopeRegistry()
+    var generation = 0
+    func capture() -> Capture { Capture(scope: 1, generation: generation) }
+}
+
+@MainActor
 final class DebridKeys {
     static let shared = DebridKeys()
+    var owner = 1
+    var revision: UInt64 = 0
     func isConfigured(_ service: DebridService) -> Bool { true }
     func key(for service: DebridService) -> String { "test-key" }
 }
@@ -310,9 +326,17 @@ struct TorBoxIdentityBoundaryTests {
                        #""cached":false,"last_known_seeders":0.5,"age":"6 days""#,
                        #""cached":false,"last_known_seeders":-1,"age":"PT""#,
                        #""cached":false,"last_known_seeders":1,"magnet":"magnet:?xt=urn:btih:bad""#,
+                       #""cached":false,"last_known_seeders":0,"servers":["conflicting"]"#,
+                       #""cached":false,"last_known_seeders":0,"fileMustInclude":"other""#,
+                       #""cached":false,"last_known_seeders":0,"vortxProvider":"other""#,
                        #""cached":false,"age":"2040-01-01T00:00:00Z""#] {
             expect(decode(extras)?.waitingObservedAt == nil, "uncertain data stays visible without measurements")
         }
+        let missing = Data("""
+        {"data":{"torrents":[{"hash":"\(hash)","raw_title":" ","title":"Fallback title","size":1e40}]}}
+        """.utf8)
+        let fallback = TorBoxSearch.decodeStreams(missing, imdbId: "tt1", checkedTorrents: true, now: now)?.first
+        expect(fallback?.name == "Fallback title", "invalid sizes do not lose usable routes or fallback titles")
         expect(decode(#""cached":false,"last_known_seeders":0"#, checked: false)?.waitingObservedAt == nil,
                "an unchecked result cannot supply evidence")
     }
@@ -413,6 +437,44 @@ struct TorBoxIdentityBoundaryTests {
                "title B rows cannot merge into title A")
         expect(source.merged(into: ordinary, for: targetB).last?.streams == [rowB],
                "rows merge only for their exact publication target")
+
+        let ownerProbe = CacheHitRevisitSearch()
+        let scoped = TorBoxSearchSource(
+            fetchStreams: { target, key in await ownerProbe.run(target: target, apiKey: key) },
+            hasKey: { true }, keyProvider: { "test-key" }
+        )
+        var privateRow = rowA
+        privateRow.waitingSeeders = 2
+        privateRow.waitingObservedAt = Date()
+        let content = targetA.target!.contentID
+        scoped.refresh(target: targetA)
+        await waitUntil { await ownerProbe.requestIDs(for: content).count == 1 }
+        if let first = await ownerProbe.requestIDs(for: content).first {
+            await ownerProbe.release(first, streams: [privateRow])
+        }
+        await waitUntil { scoped.streams == [privateRow] }
+        expect(scoped.merged(into: [], for: targetA).first?.streams == [privateRow], "current owner gets measured rows")
+        DebridKeys.shared.revision += 1
+        expect(scoped.merged(into: [], for: targetA).isEmpty, "rotated provider keys immediately retire previous rows")
+        scoped.clearResults()
+        scoped.refresh(target: targetA)
+        await waitUntil { await ownerProbe.requestIDs(for: content).count == 2 }
+        let callsAfterRotation = await ownerProbe.requestIDs(for: content)
+        expect(scoped.streams.isEmpty && callsAfterRotation.count == 2, "a previous account's cached miss cannot reappear")
+        CredentialScopeRegistry.shared.generation += 1
+        if callsAfterRotation.count == 2 {
+            await ownerProbe.release(callsAfterRotation[1], streams: [privateRow])
+        }
+        await waitUntil { !scoped.ownerStateForTesting.hasTask }
+        expect(scoped.streams.isEmpty && scoped.publishedTarget == nil, "a late response cannot cross an account generation")
+        scoped.refresh(target: targetA)
+        await waitUntil { await ownerProbe.requestIDs(for: content).count == 3 }
+        if let last = await ownerProbe.requestIDs(for: content).last {
+            await ownerProbe.release(last, streams: [privateRow])
+        }
+        await waitUntil { scoped.streams == [privateRow] }
+        ProfileStore.shared.activeID = UUID()
+        expect(scoped.merged(into: [], for: targetA).isEmpty, "a new viewer cannot inherit a waiting observation")
 
         let revisitProbe = CacheHitRevisitSearch()
         let revisitSource = TorBoxSearchSource(

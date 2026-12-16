@@ -123,6 +123,7 @@ enum TorBoxSearch {
             enum CodingKeys: String, CodingKey {
                 case hash, magnet, nzb, link, size, age, type, title, cached
                 case url, externalUrl, ytId, nzbUrl, nzbUrls, fileIdx
+                case servers, fileMustInclude, vortxProvider
                 case rawTitle = "raw_title"
                 case lastKnownSeeders = "last_known_seeders"
             }
@@ -141,7 +142,7 @@ enum TorBoxSearch {
                 if let n = (try? c.decodeIfPresent(Int64.self, forKey: .size)) ?? nil {
                     size = n
                 } else if let d = (try? c.decodeIfPresent(Double.self, forKey: .size)) ?? nil {
-                    size = Int64(d)
+                    size = Int64(exactly: d.rounded(.towardZero))
                 } else if let s = (try? c.decodeIfPresent(String.self, forKey: .size)) ?? nil {
                     size = Int64(s)
                 } else {
@@ -152,7 +153,8 @@ enum TorBoxSearch {
                 age = (try? c.decodeIfPresent(String.self, forKey: .age)) ?? nil
                 type = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? nil
                 cached = (try? c.decodeIfPresent(Bool.self, forKey: .cached)) ?? nil
-                let otherRoutes: [CodingKeys] = [.url, .nzb, .link, .externalUrl, .ytId, .nzbUrl, .nzbUrls, .fileIdx]
+                let otherRoutes: [CodingKeys] = [.url, .nzb, .link, .externalUrl, .ytId, .nzbUrl, .nzbUrls, .fileIdx,
+                                                 .servers, .fileMustInclude, .vortxProvider]
                 func present(_ key: CodingKeys) -> Bool {
                     c.contains(key) && (try? c.decodeNil(forKey: key)) != true
                 }
@@ -251,7 +253,7 @@ enum TorBoxSearch {
         for item in response.data?.torrents ?? [] {
             guard var row = stream(from: item, imdbId: imdbId) else { continue }
             if checked, item.eligible, item.cached == false, let hash = item.hash,
-               hash.utf8.count == 40, hash.allSatisfy(\.isHexDigit), hash.contains(where: { $0 != "0" }),
+               hash.utf8.count == 40, hash.allSatisfy({ $0.isASCII && $0.isHexDigit }), hash.contains(where: { $0 != "0" }),
                row.infoHash == hash.lowercased(), consistentMagnet(item.magnet, hash: hash) {
                 if let seeds = item.seeders, seeds <= 1_000_000 { row.waitingSeeders = seeds }
                 row.waitingAgeSeconds = item.age.flatMap { ageSeconds($0, now: now, clock: clock) }
@@ -299,7 +301,9 @@ enum TorBoxSearch {
     /// usenet stream (`nzbUrl`); a torrent item maps to a raw torrent (`infoHash` + `sources` trackers from
     /// the magnet). Items with neither identity are dropped.
     private static func stream(from item: Response.Item, imdbId: String) -> CoreStream? {
-        let displayName = item.rawTitle ?? item.title ?? "TorBox Search"
+        let displayName = [item.rawTitle, item.title].compactMap { $0 }.first {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } ?? "TorBox Search"
         let sizeSuffix = item.size.map { " · \(byteSize($0))" } ?? ""
         // The index's own cache-check (`check_cache=true`): a text marker so `StreamRanking.isCached`
         // lights the ⚡ badge + within-tier cache bonus with no extra provider round trip.
@@ -387,7 +391,28 @@ final class TorBoxSearchSource: ObservableObject {
     private(set) var epoch = 0
     /// The sealed target for the currently published rows. Merge authorization revalidates this target against
     /// the page resolution before any row can enter the visible list.
-    private(set) var publishedTarget: SourceIndexIdentity.PublicationTarget?
+    private struct Owner: Equatable {
+        let capture: CredentialScopeRegistry.Capture
+        let revision: UInt64
+        let profile: UUID?
+
+        @MainActor static func current() -> Self? {
+            let capture = CredentialScopeRegistry.shared.capture()
+            guard capture.scope == DebridKeys.shared.owner else { return nil }
+            return Self(capture: capture, revision: DebridKeys.shared.revision, profile: ProfileStore.shared.activeID)
+        }
+    }
+    private var owner: Owner?
+    private var ownerToken = UUID()
+    private var targetForOwner: SourceIndexIdentity.PublicationTarget?
+    /// Anonymous token only. Neither a credential nor a stable identity enters the ranking snapshot.
+    var currentOwnerToken: UUID? {
+        guard shownKey != nil, let owner, owner == Owner.current() else { return nil }
+        return ownerToken
+    }
+    var publishedTarget: SourceIndexIdentity.PublicationTarget? {
+        currentOwnerToken == nil ? nil : targetForOwner
+    }
     /// Separate from the rows epoch: a legitimate empty response or terminal transport failure changes
     /// settlement without changing `streams`, and SourceListModel must rebuild for that transition too.
     @Published private(set) var settlementEpoch = 0
@@ -491,7 +516,7 @@ final class TorBoxSearchSource: ObservableObject {
               ), !Self.searchHostRetired else { return .inactive }
         // Cleared (or never started): no work is in flight, so nothing can arrive to justify holding the
         // source list open until its deadline.
-        guard let settled = settlementContentID else { return .inactive }
+        guard currentOwnerToken != nil, let settled = settlementContentID else { return .inactive }
         guard settled == contentID else { return .pending }
         return settlementTerminal ? .terminal : .pending
     }
@@ -508,13 +533,33 @@ final class TorBoxSearchSource: ObservableObject {
         settlementEpoch &+= 1
     }
 
+    private func retireOwner() {
+        clearResults()
+        cache.removeAll()
+        owner = nil
+    }
+
+    /// Recheck after each suspension. A cancelled predecessor may never clear a new owner's request.
+    private func owns(_ key: String) -> Bool {
+        guard SourceContributorCompletionOwnership.accepts(
+            completedKey: key, shownKey: shownKey, inFlightKey: inFlightKey, canceled: Task.isCancelled
+        ) else { return false }
+        guard currentOwnerToken != nil else { retireOwner(); return false }
+        return true
+    }
+
     /// Fetch search results for one resolver-built target. A mismatch, absent target, malformed relationship,
     /// missing key, or fleet-off state clears publication synchronously and launches no transport.
     func refresh(call: AuxiliarySourcePipeline.Call) {
         guard let target = SourceIndexIdentity.validatedTarget(call.resolution) else {
             clearResults(); return
         }
-        guard hasKey() else { clearResults(); return }
+        guard hasKey(), let current = Owner.current() else { retireOwner(); return }
+        if owner != current {
+            retireOwner()
+            owner = current
+            ownerToken = UUID()
+        }
         guard RemoteConfig.snapshot.isFeatureOn(
             "torBoxSearch", default: RemoteConfigDefaults.featureTorBoxSearch
         ), !Self.searchHostRetired else {
@@ -528,7 +573,7 @@ final class TorBoxSearchSource: ObservableObject {
             task = nil
             inFlightKey = nil
             shownKey = fetchKey
-            publishedTarget = target
+            targetForOwner = target
             streams = cache[fetchKey] ?? []
             publishSettlement(contentID: fetchKey, terminal: cache[fetchKey] != nil || circuitKnownOpen)
         }
@@ -556,7 +601,7 @@ final class TorBoxSearchSource: ObservableObject {
             : "scope=episode s=\(target.season.map(String.init) ?? "-") e=\(target.episode.map(String.init) ?? "-")"
         VXProbe.log("torbox-search", "refresh id=\(VXProbeRedaction.identityToken(target.titleID)) \(scope) hasKey=\(key.isEmpty ? "no" : "yes")")
         task = Task { [weak self] in
-            guard let self else { return }
+            guard let self, self.owns(fetchKey) else { return }
             // F13: consult the cooldown READ-ONLY first. Repeated refresh ticks during an open circuit
             // would each run shouldAttempt (harmless) but each log a "circuit open" line; one line per
             // episode with the seconds remaining is the honest summary. This path never consumes the
@@ -564,10 +609,7 @@ final class TorBoxSearchSource: ObservableObject {
             if let remaining = await ProviderCircuitBreaker.shared.cooldownRemaining(
                 provider: Self.breakerProvider, sourceID: Self.breakerSourceID
             ) {
-                guard SourceContributorCompletionOwnership.accepts(
-                    completedKey: fetchKey, shownKey: self.shownKey, inFlightKey: self.inFlightKey,
-                    canceled: Task.isCancelled
-                ) else { return }
+                guard self.owns(fetchKey) else { return }
                 self.inFlightKey = nil
                 self.task = nil
                 Self.knownCircuitOpenUntil = Date().addingTimeInterval(remaining)
@@ -583,13 +625,11 @@ final class TorBoxSearchSource: ObservableObject {
             // that memory must survive this view's own lifetime. `shouldAttempt` also grants at most one
             // half-open probe once the cooldown elapses, so this refresh may be the probe owner even while
             // the circuit was open a moment ago.
+            guard self.owns(fetchKey) else { return }
             guard await ProviderCircuitBreaker.shared.shouldAttempt(
                 provider: Self.breakerProvider, sourceID: Self.breakerSourceID
             ) else {
-                guard SourceContributorCompletionOwnership.accepts(
-                    completedKey: fetchKey, shownKey: self.shownKey, inFlightKey: self.inFlightKey,
-                    canceled: Task.isCancelled
-                ) else { return }
+                guard self.owns(fetchKey) else { return }
                 self.inFlightKey = nil
                 self.task = nil
                 VXProbe.log("torbox-search", "circuit open for id=\(VXProbeRedaction.identityToken(target.titleID)), skipping fetch")
@@ -597,19 +637,10 @@ final class TorBoxSearchSource: ObservableObject {
                 return
             }
             // The attempt is granted: only now is this title's search genuinely pending.
-            if SourceContributorCompletionOwnership.accepts(
-                completedKey: fetchKey, shownKey: self.shownKey, inFlightKey: self.inFlightKey,
-                canceled: Task.isCancelled
-            ) {
-                self.publishSettlement(contentID: fetchKey, terminal: false)
-            }
+            guard self.owns(fetchKey) else { return }
+            self.publishSettlement(contentID: fetchKey, terminal: false)
             let result = await self.fetchStreams(target, key)
-            guard SourceContributorCompletionOwnership.accepts(
-                completedKey: fetchKey,
-                shownKey: self.shownKey,
-                inFlightKey: self.inFlightKey,
-                canceled: Task.isCancelled
-            ) else { return }
+            guard self.owns(fetchKey) else { return }
             if let failure = result.failure, result.streams.isEmpty {
                 // An unsuccessful request is never a cacheable empty result. A 429 trips on the first
                 // occurrence, while other failures use the shared breaker's ordinary failure policy.
@@ -622,12 +653,7 @@ final class TorBoxSearchSource: ObservableObject {
                 ) {
                     Self.knownCircuitOpenUntil = Date().addingTimeInterval(remaining)
                 }
-                guard SourceContributorCompletionOwnership.accepts(
-                    completedKey: fetchKey,
-                    shownKey: self.shownKey,
-                    inFlightKey: self.inFlightKey,
-                    canceled: Task.isCancelled
-                ) else { return }
+                guard self.owns(fetchKey) else { return }
                 self.inFlightKey = nil
                 self.task = nil
                 VXProbe.log("torbox-search", "\(failure.logLabel) error for id=\(VXProbeRedaction.identityToken(target.titleID)), not caching"
@@ -639,12 +665,7 @@ final class TorBoxSearchSource: ObservableObject {
             // reset the breaker before caching.
             await self.recordSuccess()
             Self.knownCircuitOpenUntil = nil
-            guard SourceContributorCompletionOwnership.accepts(
-                completedKey: fetchKey,
-                shownKey: self.shownKey,
-                inFlightKey: self.inFlightKey,
-                canceled: Task.isCancelled
-            ) else { return }
+            guard self.owns(fetchKey) else { return }
             self.inFlightKey = nil
             self.task = nil
             VXProbe.log("torbox-search", "fetched \(result.streams.count) stream(s) for id=\(VXProbeRedaction.identityToken(target.titleID))")
@@ -689,7 +710,7 @@ final class TorBoxSearchSource: ObservableObject {
         task = nil
         inFlightKey = nil
         shownKey = nil
-        publishedTarget = nil
+        targetForOwner = nil
         publishSettlement(contentID: nil, terminal: true)
         if !streams.isEmpty { streams = [] }
     }

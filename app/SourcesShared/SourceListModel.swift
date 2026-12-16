@@ -196,6 +196,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         hasher.combine(UsenetReleaseMemory.shared.revision)
         let signature = Signature(streamsEpoch: core.streamsEpoch,
                                   torboxEpoch: torbox.epoch,
+                                  searchOwner: torbox.currentOwnerToken,
                                   singularityEpoch: singularity.epoch,
                                   mediaServerEpoch: mediaServers.epoch,
                                   torboxSettlementEpoch: torbox.settlementEpoch,
@@ -237,6 +238,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     fileprivate struct Signature: Equatable {
         let streamsEpoch: Int
         let torboxEpoch: Int
+        let searchOwner: UUID?
         let singularityEpoch: Int
         let mediaServerEpoch: Int
         let torboxSettlementEpoch: Int
@@ -263,6 +265,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let metaId: String
         let streamId: String?
         let auxiliaryContentToken: String?
+        let searchOwner: UUID?
         let mediaServerTargetToken: String?
     }
 
@@ -341,6 +344,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         var events: [AnyPublisher<Void, Never>] = [
             core.streamsEpochPublisher.map { _ in () }.eraseToAnyPublisher(),      // ready-stream set really changed
             core.$addons.map { _ in () }.eraseToAnyPublisher(),            // add-on installed/removed (tombstones)
+            DebridKeys.shared.objectWillChange.receive(on: DispatchQueue.main).eraseToAnyPublisher(),
             torbox.$streams.map { _ in () }.eraseToAnyPublisher(),         // TorBox search results replaced
             torbox.$settlementEpoch.map { _ in () }.eraseToAnyPublisher(), // including empty/error terminal result
             singularity.$streams.map { _ in () }.eraseToAnyPublisher(),    // Singularity pool results replaced
@@ -452,6 +456,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             metaId: context.metaId,
             streamId: context.streamId,
             auxiliaryContentToken: SourceIndexIdentity.validatedTarget(context.auxiliaryTarget)?.contentID,
+            searchOwner: torbox?.currentOwnerToken,
             mediaServerTargetToken: context.mediaServerTarget?.token
         )
     }
@@ -664,6 +669,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 guard core.streamsEpoch == signature.streamsEpoch,
                       workerPreferences.releases.revision == UsenetReleaseMemory.shared.revision,
                       torbox.epoch == signature.torboxEpoch,
+                      torbox.currentOwnerToken == signature.searchOwner,
                       singularity.epoch == signature.singularityEpoch,
                       mediaServers.epoch == signature.mediaServerEpoch,
                       torbox.settlementEpoch == signature.torboxSettlementEpoch,

@@ -39,7 +39,8 @@ enum LegacyWatchOwnership {
     enum TaskAdmission { case stale }
 }
 final class CredentialScopeRegistry: Sendable {
-    struct Capture: Sendable {}
+    struct Capture: Equatable, Sendable { let scope = 1 }
+    func capture() -> Capture { Capture() }
     static let shared = CredentialScopeRegistry()
     func resumeContributionTask(_ task: URLSessionTask, ifCurrent capture: Capture,
                                 applicationEpoch: UUID) -> LegacyWatchOwnership.TaskAdmission {
@@ -118,9 +119,17 @@ enum MoatConsent {
 /// capability closure (usenet is gated on a configured TorBox key). The serve-filter tests below drive
 /// capabilities EXPLICITLY through `SourceIndexClient.streams(from:capabilities:)`, so the store's only job
 /// here is to let the default closure compile; it defaults to nothing configured.
+@MainActor
+final class ProfileStore {
+    static let shared = ProfileStore()
+    var activeID: UUID? = UUID()
+}
+
 enum DebridService: String, CaseIterable { case realDebrid, allDebrid, premiumize, torBox }
 final class DebridKeys: @unchecked Sendable {
     static let shared = DebridKeys()
+    let owner = 1
+    let revision: UInt64 = 0
     private let lock = NSLock()
     private var configured: Set<DebridService> = []
     func isConfigured(_ service: DebridService) -> Bool { lock.withLock { configured.contains(service) } }
