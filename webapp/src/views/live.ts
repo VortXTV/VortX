@@ -290,6 +290,9 @@ async function moreChannels(action: HTMLElement): Promise<void> {
     const items = await source.cursor.read(current);
     if (!items || !current()) return;
     const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const rail = (node: HTMLElement) => node.closest("section[aria-labelledby]")?.getAttribute("aria-labelledby")
+      ?? node.closest<HTMLElement>(".live-row")?.dataset.row;
+    const originalRail = focused && rail(focused);
     const count = channels.length;
     if (items.length) {
       // Append in selection order so channel numbers stay put. Recompute legacy aliases
@@ -310,10 +313,12 @@ async function moreChannels(action: HTMLElement): Promise<void> {
     paintMore(page);
     if (!focused || focused.isConnected) return;
     const body = document.getElementById("live-body");
+    const listing = body?.querySelector(view === "guide" ? ".live-grid" : '[aria-labelledby="live-all"]');
     const first = channels[count];
     const added = first && focused === action
-      ? body?.querySelector<HTMLElement>('[data-action="live-open"][data-key="' + first.stationKey + '"]') : null;
+      ? listing?.querySelector<HTMLElement>('[data-action="live-open"][data-key="' + first.stationKey + '"]') : null;
     const same = [...document.querySelectorAll<HTMLElement>("#live-root [data-action]")].find(control =>
+      rail(control) === originalRail &&
       ["action", "provider", "key", "start", "view", "step"].every(key => control.dataset[key] === focused.dataset[key]));
     (added ?? same ?? wrap.querySelector("button") ?? body?.querySelector<HTMLElement>('[data-action="live-open"]'))?.focus();
   } finally {

@@ -2021,3 +2021,31 @@ test("Live paging rejects old actions, hidden detail results, owner turnover and
     await page.open();
   }
 });
+
+for (const move of [true, false]) test("Live paging keeps All channels focus when a favourite duplicates " +
+  (move ? "the viewer's new focus" : "the additional channel"), async t => {
+  const css = globalThis.CSS;
+  globalThis.CSS = { escape: value => String(value) };
+  const held = Promise.withResolvers();
+  t.after(async () => { if (css) globalThis.CSS = css; else delete globalThis.CSS; held.resolve(); await tick(); });
+  let first = !move;
+  const page = await livePaging(t, [make(move ? "Keyboard" : "Remote", "tv")], async (_, path) => {
+    if (path.includes("/meta/")) return Response.json({});
+    const later = path.includes("skip=");
+    if (later) await held.promise;
+    const name = first || later ? "New station" : "Existing station";
+    return Response.json({metas: [{ type: "tv", id: name, name }]});
+  });
+  click('[aria-labelledby="live-all"] [data-action="live-fav"]');
+  if (!move) { first = false; await page.open(); }
+  const action = page.buttons()[0];
+  action.focus();
+  action.click();
+  if (move) page.cards()[0].focus();
+  held.resolve();
+  await tick();
+  const selected = page.cards()[move ? 0 : 1];
+  assert.equal(find('[aria-labelledby="live-favourites"] a').dataset.key, selected.dataset.key);
+  assert.equal(document.activeElement === selected, true, "the original rail owns keyboard focus");
+  click('[aria-labelledby="live-favourites"] [data-action="live-fav"]');
+});
