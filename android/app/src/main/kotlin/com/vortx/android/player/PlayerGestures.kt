@@ -859,4 +859,4 @@ private fun signedSeconds(deltaMs: Long): String {
 
 /// The floor a brightness drag can reach: just above zero so the panel visibly dims without ever
 /// reading as a dead screen.
-private const val MIN_WINDOW_BRIGHTNESS = 0.01f
+internal const val MIN_WINDOW_BRIGHTNESS = 0.01f

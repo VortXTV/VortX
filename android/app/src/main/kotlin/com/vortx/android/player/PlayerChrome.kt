@@ -4,6 +4,7 @@ import android.app.Activity
 import com.vortx.android.iptv.LivePlayerChannel
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.os.Build
 import android.view.Display
 import androidx.activity.compose.BackHandler
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.BrightnessMedium
@@ -52,6 +54,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Forward30
 import androidx.compose.material.icons.filled.Replay30
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -106,7 +109,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -121,6 +130,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -2967,6 +2977,7 @@ internal fun PlayerLevelControls(
     Text("Volume", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
     PlayerLevelSlider(
         label = "Player volume",
+        level = PlayerLevel.VOLUME,
         icon = if (muted || volume <= 0.0) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
         fraction = (volume / 100.0).toFloat().coerceIn(0f, 1f),
         muted = muted,
@@ -3003,10 +3014,23 @@ internal fun PlayerLevelControls(
     }
     if (!isTvPlayer) {
         val activity = LocalContext.current.findActivity() ?: return
+        var unavailable by remember(activity) { mutableStateOf(false) }
+        TextButton(
+            onClick = {
+                val audio = runCatching { activity.getSystemService(AudioManager::class.java) }.getOrNull()
+                unavailable = audio == null || !showSystemMediaVolume({ audio.isVolumeFixed }, audio::adjustStreamVolume)
+            },
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) { Text(stringResource(R.string.player_system_media_volume), color = Color.White) }
+        if (unavailable) {
+            Text(stringResource(R.string.player_system_media_unavailable), color = Color.White,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        }
         var brightness by remember(activity) { mutableStateOf(windowBrightnessFraction(activity)) }
         Text("Brightness", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
         PlayerLevelSlider(
             label = "Screen brightness",
+            level = PlayerLevel.BRIGHTNESS,
             icon = Icons.Filled.BrightnessMedium,
             fraction = brightness,
             muted = false,
@@ -3032,6 +3056,7 @@ internal fun PlayerLevelControls(
 @Composable
 private fun PlayerLevelSlider(
     label: String,
+    level: PlayerLevel,
     icon: ImageVector,
     fraction: Float,
     muted: Boolean,
@@ -3039,9 +3064,22 @@ private fun PlayerLevelSlider(
     isTvPlayer: Boolean,
     onChange: (Float) -> Unit,
 ) {
+    if (!fraction.isFinite()) return
     val percentage = "${(fraction * 100).roundToInt()}%"
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val lower = level.step(fraction, increase = false)
+    val raise = level.step(fraction, increase = true)
+    val decrease = stringResource(if (level == PlayerLevel.VOLUME) R.string.player_volume_decrease
+        else R.string.player_brightness_decrease)
+    val increase = stringResource(if (level == PlayerLevel.VOLUME) R.string.player_volume_increase
+        else R.string.player_brightness_increase)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(imageVector = icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
+        if (!isTvPlayer) {
+            IconButton(onClick = { lower?.let(onChange) }, enabled = lower != null, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Filled.Remove, contentDescription = decrease)
+            }
+        }
         Slider(
             value = fraction,
             onValueChange = { if (it.isFinite()) onChange(it.coerceIn(0f, 1f)) },
@@ -3053,9 +3091,33 @@ private fun PlayerLevelSlider(
                 .semantics {
                     contentDescription = label
                     stateDescription = if (muted) "Muted, $percentage" else percentage
+                    customActions = buildList {
+                        if (lower != null) add(CustomAccessibilityAction(decrease) {
+                            onChange(lower)
+                            true
+                        })
+                        if (raise != null) add(CustomAccessibilityAction(increase) {
+                            onChange(raise)
+                            true
+                        })
+                    }
+                }
+                .onPreviewKeyEvent { event ->
+                    if (!isTvPlayer || (event.key != Key.DirectionLeft && event.key != Key.DirectionRight)) {
+                        return@onPreviewKeyEvent false
+                    }
+                    if (event.type == KeyEventType.KeyDown) {
+                        level.remoteStep(fraction, right = event.key == Key.DirectionRight, rtl = rtl)?.let(onChange)
+                    }
+                    true
                 }
                 .then(tvOverlayFocusExitModifier(isTvPlayer)),
         )
+        if (!isTvPlayer) {
+            IconButton(onClick = { raise?.let(onChange) }, enabled = raise != null, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Filled.Add, contentDescription = increase)
+            }
+        }
         Text(
             text = percentage,
             color = Color.White,
