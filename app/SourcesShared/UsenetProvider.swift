@@ -643,15 +643,21 @@ enum UsenetLocalResolver {
     /// An explicit tap waits briefly for the selected local engine to publish its endpoint.
     /// It never starts a different runtime or forwards credentials to the custom remote server.
     private static func waitForLocalEndpoint(until deadline: ContinuousClock.Instant) async throws -> UsenetNodeClient.Endpoint? {
-        for _ in 0..<15 {
-            if let endpoint = StremioServer.usenetEndpoint { return endpoint }
+        // Delayed wakeups and endpoint reads spend the same 1.5 seconds as the polls.
+        // The caller's route deadline can be shorter and always wins.
+        let readinessLimit = ContinuousClock.now.advanced(by: .milliseconds(1_500))
+        while true {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
-            try await Task.sleep(until: min(deadline, ContinuousClock.now.advanced(by: .milliseconds(100))), clock: .continuous)
+            let endpoint = StremioServer.usenetEndpoint
+            try Task.checkCancellation()
+            let now = ContinuousClock.now
+            guard now < deadline else { throw URLError(.timedOut) }
+            if let endpoint { return endpoint }
+            guard now < readinessLimit else { return nil }
+            try await Task.sleep(until: min(deadline, readinessLimit, now.advanced(by: .milliseconds(100))),
+                                 clock: .continuous)
         }
-        try Task.checkCancellation()
-        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
-        return StremioServer.usenetEndpoint
     }
 }
 

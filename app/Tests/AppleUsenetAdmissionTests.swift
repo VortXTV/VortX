@@ -8,6 +8,7 @@ final class UsenetAdmissionEnvironment: @unchecked Sendable {
         var nativeSupported = true
         var savedProvider = false
         var endpoint: UsenetNodeClient.Endpoint?
+        var readDelay: TimeInterval = 0
     }
     private let lock = NSLock()
     private var value = State()
@@ -29,7 +30,11 @@ enum VortxNativeServerFlag {
     static var isSupported: Bool { UsenetAdmissionEnvironment.shared.state.nativeSupported }
 }
 enum StremioServer {
-    static var usenetEndpoint: UsenetNodeClient.Endpoint? { UsenetAdmissionEnvironment.shared.state.endpoint }
+    static var usenetEndpoint: UsenetNodeClient.Endpoint? {
+        let state = UsenetAdmissionEnvironment.shared.state
+        if state.readDelay > 0 { Thread.sleep(forTimeInterval: state.readDelay) }
+        return state.endpoint
+    }
     static let trailerResolverBase = "https://trailer.invalid"
     static let base = "http://127.0.0.1:11470"
 }
@@ -180,6 +185,29 @@ extension StreamRanking {
         } catch UsenetLocalResolver.ResolveError.unavailable {
             check("\(label) failed startup is bounded and returns no media", ProcessInfo.processInfo.systemUptime - started < 3)
         }
+        #if !VORTX_NO_EMBEDDED_SERVER
+        // Simulate slow publication checks. Each read must spend part of the same startup budget.
+        environment.readDelay = 0.125
+        UsenetAdmissionEnvironment.shared.set(environment)
+        let delayedStart = ContinuousClock.now
+        do {
+            _ = try await UsenetLocalResolver.resolveRouted(
+                nzbURLs: addon.usenetURLs, servers: addon.usenetServers, waitForNode: true, ownerIsCurrent: { true })
+            check("\(label) delayed listener never returns media", false)
+        } catch UsenetLocalResolver.ResolveError.unavailable {
+            let elapsed = delayedStart.duration(to: .now)
+            check("\(label) slow readiness checks share one startup budget",
+                  elapsed >= .milliseconds(1_500) && elapsed < .seconds(3))
+        }
+        do {
+            _ = try await UsenetLocalResolver.resolveRouted(
+                nzbURLs: addon.usenetURLs, servers: addon.usenetServers, waitForNode: true,
+                routeTimeout: 0.05, ownerIsCurrent: { true })
+            check("\(label) a shorter route budget cannot start media", false)
+        } catch let error as URLError {
+            check("\(label) a shorter route budget wins over listener readiness", error.code == .timedOut)
+        }
+        #endif
         check("\(label) admission does not publish or start an endpoint", UsenetAdmissionEnvironment.shared.state.endpoint == nil)
         print(failures == 0 ? "ALL PASS \(label)" : "\(failures) FAILURE(S) \(label)")
         exit(failures == 0 ? 0 : 1)
