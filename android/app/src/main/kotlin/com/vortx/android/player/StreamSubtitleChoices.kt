@@ -66,15 +66,17 @@ internal object StreamSubtitleChoices {
 
     /** The installed list is read locally on the tap. A later install cannot renew this selection. */
     fun permit(sub: AddonSubtitle, state: PlayerSourceSwitchState, snapshot: AddonManagementSnapshot,
-               current: () -> PlayerSourceSwitchState, adultLocalViewer: () -> Boolean): (() -> Boolean)? {
+               current: () -> PlayerSourceSwitchState, retainsOwner: () -> Boolean,
+               adultLocalViewer: () -> Boolean): (() -> Boolean)? {
         val file = sub.streamAttachment ?: return null
         if (!matchesFile(sub) || state.currentSource?.streamSubtitles?.none { it === file } != false ||
-            installation(file, snapshot.addons)?.transportUrl != sub.originalInstalledBase) return null
+            installation(file, snapshot.addons)?.transportUrl != sub.originalInstalledBase ||
+            !snapshot.publishIfCurrent {}) return null
         return {
             val now = current()
             !now.isSwitching && now.sessionKey == state.sessionKey && now.currentSource === state.currentSource &&
                 now.playable === state.playable && adultLocalViewer() && now.playable.providerIsCurrent() &&
-                snapshot.publishIfCurrent {}
+                retainsOwner()
         }
     }
 }

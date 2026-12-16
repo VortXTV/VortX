@@ -62,7 +62,7 @@ class StreamSubtitleChoicesTest {
         var active = true
         val snapshot = AddonManagementSnapshot(listOf(addon), publication = { if (active) it(); active })
         val file = offered(played, addon).first()
-        val permit = requireNotNull(StreamSubtitleChoices.permit(file, played, snapshot, { current }) { adult })
+        val permit = requireNotNull(StreamSubtitleChoices.permit(file, played, snapshot, { current }, { active }) { adult })
         assertTrue(permit())
         current = played.copy(revision = 2)
         assertFalse(permit())
@@ -75,6 +75,28 @@ class StreamSubtitleChoicesTest {
         adult = true
         active = false
         assertFalse(permit())
+    }
+
+    @Test fun progressAfterAdmissionDoesNotRemoveTheCurrentFile() {
+        val state = load()
+        val file = offered(state, addon).single { it.id == "normal" }
+        var revision = 0
+        var admissions = 0
+        var retained = true
+        val snapshot = AddonManagementSnapshot(listOf(addon), publication = {
+            admissions++
+            if (revision == 0) it()
+            revision == 0
+        })
+        fun attempt() = StreamSubtitleChoices.permit(file, state, snapshot, { state }, { retained }) { true }
+        val selected = requireNotNull(attempt())
+        assertTrue(selected())
+        revision++
+        repeat(5) { assertTrue("progress changed only the presentation revision", selected()) }
+        assertEquals("never poll the full presentation", 1, admissions)
+        assertNull("a fresh tap needs fresh publication", attempt())
+        retained = false
+        assertFalse("retiring the registry ends use", selected())
     }
 
     @Test fun installedIdentityAndUrlDeduplicateWithoutCollapsingPeers() {

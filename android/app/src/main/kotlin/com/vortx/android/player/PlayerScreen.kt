@@ -4363,9 +4363,11 @@ fun PlayerScreen(
                     if (sub.streamAttachment != null) {
                         val selected = sourceSwitchState
                         subtitleCandidateScope.launch {
-                            val snapshot = subtitleApplication?.catalogRepository?.addonManagementSnapshot()?.getOrNull()
+                            val repository = subtitleApplication?.catalogRepository as? com.vortx.android.engine.NativeCatalogRepository
                                 ?: return@launch
-                            val permit = StreamSubtitleChoices.permit(sub, selected, snapshot, { sourceSwitchState }) {
+                            val snapshot = repository.addonManagementSnapshot().getOrNull() ?: return@launch
+                            val retainsOwner = repository.streamSubtitleLifetime(snapshot) ?: return@launch
+                            val permit = StreamSubtitleChoices.permit(sub, selected, snapshot, { sourceSwitchState }, retainsOwner) {
                                 originalPlaybackOwner?.isActive == true && !playerExitRequested &&
                                     com.vortx.android.profile.ProfileStore.sharedOrNull()?.active?.isKids == false &&
                                     !castManager.state.value.isConnected

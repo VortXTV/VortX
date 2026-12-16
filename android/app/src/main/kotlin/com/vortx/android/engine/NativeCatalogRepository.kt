@@ -2402,6 +2402,15 @@ internal class NativeCatalogRepository(
         val rows = homeCatalogAddonRows(read, addonDescriptors(session, read))
         return AddonManagementSnapshot(rows, authority, session.addonViewer.value, publication)
     }
+    /** After the tap, progress checkpoints may replace the presentation while this viewer and
+     * installation remain mounted. Playback only needs their original lightweight owner check. */
+    internal fun streamSubtitleLifetime(snapshot: AddonManagementSnapshot): (() -> Boolean)? {
+        val authority = snapshot.visibilityOwner as? AddonManagementOwner ?: return null
+        if (authority.issuer !== this) return null
+        val playback = NativePlaybackLifetime(sessionProvider, authority.session, authority.owner)
+        return { try { playback.retained() } catch (_: Exception) { false } }
+    }
+
     /** Reuse the exact installed transport and native viewer from the displayed management snapshot.
      * The caller must use snapshot.publishIfCurrent for both reading and changing the device setting. */
     internal fun usenetRouteSlot(snapshot: AddonManagementSnapshot, addon: InstalledAddon): String? {
