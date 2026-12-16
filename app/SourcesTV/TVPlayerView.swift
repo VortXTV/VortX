@@ -588,6 +588,7 @@ struct TVPlayerView: View {
         let query: SubtitleAddonService.QueryIdentity
     }
     @State private var addonSubsOwner: AddonSubtitleFetchOwner?
+    @State private var automaticCaptionRequest = UUID()
     @State private var addonSubsLoadLifetime: SubtitlePoolClient.ContributionLoad?
     @State private var addonSubsRequests = SubtitleAddonService.DiscoveryState()
     @State private var addonSubsResolution = SubtitleAddonService.ResolutionState()
@@ -10055,6 +10056,26 @@ struct TVPlayerView: View {
         // language match the embedded selector uses, so "tur"/"tr-TR" still hit a "tr" preference).
         let pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: languages, language: \.lang)
         if let sub = pick {
+            if PlayerAutomaticCaptionChoice.enabled, let owner = addonSubsOwner,
+               let player = coordinator.player, let revision = player.subtitleAlignmentRevision {
+                let request = UUID(), epoch = subtitlePresentationEpoch, inventory = addonSubs
+                let decision = subtitleLoadDecision(prefs), audio = audioTracks, subtitles = subtitleTracks
+                automaticCaptionRequest = request
+                let started = PlayerAutomaticCaptionChoice.begin(offers: inventory, fallback: sub,
+                    languages: languages, preferences: prefs, target: owner.target, core: core) { chosen in
+                    guard automaticCaptionRequest == request, !leftPlayback, appliedAutoTracks,
+                          owner.target == playbackMutationTarget, addonSubsOwner == owner,
+                          addonSubsLoadLifetime?.isCurrent != false, !userPickedSubtitle, !autoAddonSubTried,
+                          ObjectIdentifier(player) == owner.player, player === coordinator.player,
+                          player.activeLoadToken == owner.load, player.subtitleAlignmentRevision == revision,
+                          subtitlePresentationEpoch == epoch, addonSubs == inventory,
+                          audioTracks == audio, subtitleTracks == subtitles, subtitleLoadDecision(prefs) == decision,
+                          CredentialScopeRegistry.shared.isCurrent(owner.credential),
+                          LegacyWatchOwnership.applicationEpochIsCurrent(owner.applicationEpoch) else { return }
+                    selectAddonSubtitle(chosen, automatic: true)
+                }
+                if started { return }
+            }
             selectAddonSubtitle(sub, automatic: true)
             return
         }

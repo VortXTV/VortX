@@ -61,6 +61,33 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         }
         ProfileStore.shared.activeID = profileA
 
+        let offers = [sub(1, "zh-Hans", "First"), sub(2, "zh-Hant", "Part.Forced"),
+                      sub(3, "zh-Hant", "Complete"), sub(4, "en", "English")]
+        let original = TrackSelector.preferredSubtitle(in: offers, languages: ["zh-Hant", "en"], language: \.lang)
+        let trial = AutomaticCaptionChoice(preferred: "zh-Hant", labels: offers.map { ($0.lang, $0.title) },
+                                           rejected: [], canonical: TrackSelector.canonical)
+        let trialIndex = trial?.selectedIndex { query in
+            check("query omits release labels and unrelated tracks", !query.contains("Complete") &&
+                  !query.contains("First") && !query.contains("English") && !query.contains("zh-hans"))
+            return #"{"kind":"subtitles","selected":{"track_index":1}}"#
+        }
+        let automatic = trialIndex.map { offers[$0] } ?? original
+        check("full external dialogue follows an explicit script before provider order", automatic?.id == 3)
+        check("legacy order stays available when the trial is disabled", original?.id == 1)
+        for reply in [#"{"kind":"subtitles","selected":{"track_index":0}}"#,
+                      #"{"kind":"subtitles","selected":{"track_index":2}}"#,
+                      #"{"kind":"subtitles","selected":{"track_index":-1}}"#,
+                      #"{"kind":"subtitles","selected":{"track_index":true}}"#,
+                      #"{"kind":"other","selected":{"track_index":1}}"#, "null", String(repeating: " ", count: 8193)] {
+            check("forced, stale, malformed and out-of-range choices cannot replace the original",
+                  trial?.selectedIndex { _ in reply } == nil)
+        }
+        check("unsupported scripts and oversized inventories decline the trial",
+              AutomaticCaptionChoice(preferred: "zh-Hant", labels: [("zh-Hans", nil), ("en", nil)],
+                                     rejected: [], canonical: TrackSelector.canonical) == nil &&
+              AutomaticCaptionChoice(preferred: "en", labels: Array(repeating: ("en", nil), count: 129),
+                                     rejected: [], canonical: TrackSelector.canonical) == nil)
+
         // The owner's S2E11 file: audio [ja, en, fr] with the English dub chosen, embedded subtitles en + fr,
         // neither forced. The default forced-only policy turns subtitles off here (the 01:43:56.473 log line).
         let nextAudio = [audio(1, "jpn"), audio(2, "eng", selected: true), audio(3, "fre")]

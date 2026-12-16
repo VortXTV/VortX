@@ -12,6 +12,7 @@ query_dir=$(mktemp -d "$PWD/app/build/subtitle-reference-live-abi.XXXXXX")
 inputs=(
     "$0" "$header" "$library"
     app/SourcesShared/VortxNativeRuntime.swift
+    app/Sources/Player/AutomaticCaptionChoice.swift
     app/SourcesShared/SubtitleReferenceNativeQuery.swift
     app/SourcesShared/SubtitleReferencePresentation.swift
     app/Tests/SubtitleReferenceNativeDefaultCAdapterTests.swift
@@ -28,6 +29,7 @@ nice -n 15 xcrun swiftc -parse-as-library -swift-version 6 \
     -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$query_dir/module-cache" -I "$query_dir" \
     app/SourcesShared/VortxNativeRuntime.swift \
+    app/Sources/Player/AutomaticCaptionChoice.swift \
     app/SourcesShared/SubtitleReferenceNativeQuery.swift \
     app/SourcesShared/SubtitleReferencePresentation.swift \
     app/Tests/SubtitleReferenceNativeDefaultCAdapterTests.swift \
