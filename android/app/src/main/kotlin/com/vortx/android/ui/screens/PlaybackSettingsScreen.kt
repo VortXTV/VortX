@@ -48,7 +48,6 @@ import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.model.VideoUpscaling
 import com.vortx.android.moat.MoatConsent
-import com.vortx.android.player.LoudnessNormalizationSetting
 import com.vortx.android.player.AudioOutputMode
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
@@ -299,16 +298,7 @@ fun PlaybackSettingsScreen(
                 title = "Loudness normalization",
                 footer = loudnessNormalizationFooter(),
             ) {
-                var loudnessOn by remember { mutableStateOf(LoudnessNormalizationSetting.isEnabled(appContext)) }
-                ToggleRow(
-                    label = "Normalize loudness",
-                    detail = null,
-                    checked = loudnessOn,
-                    onCheckedChange = {
-                        loudnessOn = it
-                        LoudnessNormalizationSetting.setEnabled(appContext, it)
-                    },
-                )
+                Text("Unavailable", style = VortXTheme.type.body, modifier = Modifier.padding(VortXTheme.spacing.md))
             }
 
             SettingsSection(
@@ -945,15 +935,7 @@ internal fun audioOutputFooter(vortxPlayerBundled: Boolean = MpvEngineFactory.is
             "the sound to your TV or receiver on its own."
     }
 
-/**
- * The Loudness normalization footer, shared by the phone screen and the Android TV quick toggle. Only VortX
- * Player applies the filter, so the play flavour says plainly that the toggle does nothing there.
- */
-internal fun loudnessNormalizationFooter(vortxPlayerBundled: Boolean = MpvEngineFactory.isBundled): String {
-    val effect = "Evens out volume so quiet dialogue is lifted and loud peaks are contained (late-night viewing)."
-    return if (vortxPlayerBundled) {
-        "$effect Applied when VortX Player plays the title."
-    } else {
-        "$effect This edition does not include VortX Player, so this setting has no effect here."
-    }
-}
+/** The current native package does not include the normaliser. Leave any old preference untouched. */
+internal fun loudnessNormalizationFooter(vortxPlayerBundled: Boolean = MpvEngineFactory.isBundled): String =
+    if (vortxPlayerBundled) "Automatic loudness normalisation is unavailable. VortX Player lacks the required filter."
+    else "Automatic loudness normalisation is unavailable in this edition."

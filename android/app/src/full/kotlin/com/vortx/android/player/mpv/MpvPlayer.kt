@@ -42,7 +42,6 @@ import com.vortx.android.player.DiskCacheSetting
 import com.vortx.android.player.EngineFallbackReason
 import com.vortx.android.player.EngineFailureCoordinator
 import com.vortx.android.player.EngineFailureResolution
-import com.vortx.android.player.LoudnessNormalizationSetting
 import com.vortx.android.player.PerformanceMode
 import com.vortx.android.player.PlayerChapter
 import com.vortx.android.player.PlayerEngine
@@ -764,10 +763,6 @@ class MpvPlayer private constructor(
         for ((name, value) in SubtitleStyle.current(appContext).mpvOptions()) {
             mpv.setOptionString(name, value)
         }
-        // WHY audit 13: arm the persisted late-night dynamic normalizer before mpv initializes.
-        for ((name, value) in LoudnessNormalizationSetting.mpvOptions(appContext)) {
-            mpv.setOptionString(name, value)
-        }
         // Route-aware: the live output route decides the channel layout / bitstream so a multichannel
         // (5.1/Atmos) stream is never forced onto a stereo-only sink as silence (the Apple silence guard).
         for ((name, value) in AudioOutputMode.current(appContext).mpvOptions(appContext)) {
@@ -887,13 +882,8 @@ class MpvPlayer private constructor(
             mpv.setPropertyString(name, value)
         }
         playingIdentity = playable
-        // The player instance survives `loadfile replace`; pick up a Settings change for the next title and
-        // clear the old filter when the toggle moved OFF.
         synchronized(subtitleGenerationGate) {
             if (released.get() || subtitleLoadGeneration.get() != loadGeneration) return
-            for ((name, value) in LoudnessNormalizationSetting.mpvOptions(appContext)) {
-                mpv.setPropertyString(name, value)
-            }
         }
 
         // Device-scaled forward cache cap, applied per file as a property (the Apple loadFile split).
@@ -1714,28 +1704,6 @@ class MpvPlayer private constructor(
         for ((name, value) in SubtitleStyle.current(appContext).mpvOptions()) {
             mpv.setPropertyString(name, value)
         }
-    }
-
-    /// Re-read the persisted late-night normalizer and apply it to this exact live mpv session. The
-    /// existing load-identity/session-audio ordering is retained: invalidate the published preset first,
-    /// write the current `af` value (including empty-off cleanup), then reconcile once against the admitted
-    /// load. No new native bridge or retry loop is introduced.
-    override fun applyLoudnessNormalization() {
-        synchronized(subtitleGenerationGate) {
-            if (released.get()) return
-            applyLoudnessNormalizationLocked()
-        }
-    }
-
-    /** Call only under [subtitleGenerationGate]; no suspension. */
-    private fun applyLoudnessNormalizationLocked() {
-        sessionAudioPreset.loading()
-        audioPresetReconciledRead = null
-        publishSessionAudioPresetLocked()
-        for ((name, value) in LoudnessNormalizationSetting.mpvOptions(appContext)) {
-            mpv.setPropertyString(name, value)
-        }
-        reconcileSessionAudioPresetLocked()
     }
 
     /// Apply the device audio-output mode live. `audio-channels` / `audio-spdif` are best-effort mid-file

@@ -2267,6 +2267,7 @@ private fun sessionAudioPresetOptions(
 ): List<SheetOption> = buildList {
     add(SheetOption(stringResource(R.string.player_audio_preset_title), false, enabled = false, isHeader = true))
     val reason = when (state.availability) {
+        SessionAudioPresetAvailability.FILTER_UNAVAILABLE -> null
         SessionAudioPresetAvailability.UNSUPPORTED -> R.string.player_audio_preset_media3_unavailable
         SessionAudioPresetAvailability.NOT_READY -> R.string.player_audio_preset_not_ready
         SessionAudioPresetAvailability.PASSTHROUGH -> R.string.player_audio_preset_passthrough
@@ -2280,7 +2281,9 @@ private fun sessionAudioPresetOptions(
         SessionAudioPresetNotice.UNAVAILABLE -> reason ?: R.string.player_audio_preset_safety_unavailable
         SessionAudioPresetNotice.NONE -> reason
     }
-    if (notice != null) add(SheetOption(stringResource(notice), false, enabled = false, isHeader = true))
+    if (state.availability == SessionAudioPresetAvailability.FILTER_UNAVAILABLE) {
+        add(SheetOption("Dialogue and Night filters are unavailable on VortX Player.", false, enabled = false, isHeader = true))
+    } else if (notice != null) add(SheetOption(stringResource(notice), false, enabled = false, isHeader = true))
     SessionAudioPreset.entries.forEach { preset ->
         val label = preset.labelResource()
         val detail = when (preset) {

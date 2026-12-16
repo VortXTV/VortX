@@ -7,6 +7,17 @@ import java.io.File
 
 /** Source-bound regression fences complement the actual native synthetic-mpv transaction harness. */
 class SessionAudioPresetSourceContractTest {
+    @Test fun `missing normaliser never replaces the user filter chain or exposes an inert toggle`() {
+        val root = "app/src/main/kotlin/com/vortx/android"
+        val player = source("app/src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt")
+        assertFalse(player.contains("LoudnessNormalizationSetting.mpvOptions"))
+        for (panel in listOf("screens/PlaybackSettingsScreen.kt", "tv/TvSettingsScreen.kt")) {
+            val settings = source("$root/ui/$panel")
+            assertFalse(settings.contains("LoudnessNormalizationSetting.setEnabled"))
+            assertTrue(settings.contains("loudnessNormalizationFooter()"))
+        }
+    }
+
     @Test fun `enum only JNI bridge serializes transaction and competing AF load output mutators`() {
         val seam = source("mpv-seam/src/main/kotlin/com/vortx/android/player/mpv/seam/MpvSeam.kt")
         val bridge = seam.substringAfter("fun setSessionAudioPreset(").substringBefore("fun setOptionString(")

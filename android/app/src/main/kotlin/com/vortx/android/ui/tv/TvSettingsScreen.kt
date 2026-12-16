@@ -118,7 +118,6 @@ import com.vortx.android.player.captionGroups
 import com.vortx.android.player.rememberCaptionSettings
 import com.vortx.android.player.savedCaptionActions
 import com.vortx.android.player.SubtitleStyle
-import com.vortx.android.player.LoudnessNormalizationSetting
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.ProfileSelectionRequest
 import com.vortx.android.profile.UserProfile
@@ -829,18 +828,7 @@ fun TvSettingsScreen(
 
             if (show("loudness", "normalization", "audio", "sound")) item {
                 TvSettingsSection("Loudness normalization") {
-                    var loudnessOn by remember {
-                        mutableStateOf(LoudnessNormalizationSetting.isEnabled(appContext))
-                    }
-                    TvToggleRow(
-                        label = "Normalize loudness",
-                        detail = loudnessNormalizationFooter(),
-                        checked = loudnessOn,
-                        onToggle = {
-                            loudnessOn = !loudnessOn
-                            LoudnessNormalizationSetting.setEnabled(appContext, loudnessOn)
-                        },
-                    )
+                    Text(loudnessNormalizationFooter(), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary))
                 }
             }
 

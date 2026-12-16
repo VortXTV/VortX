@@ -1219,9 +1219,7 @@ fun PlayerScreen(
         com.vortx.android.player.extras.AspectRatioSetting.setCurrent(context, mode)
     }
 
-    // Settings can change while the player remains mounted (including profile sync/restore). Keep one
-    // retained listener for the shared prefs file. Auto-skip changes refresh the delay and invalidate only
-    // the in-flight countdown; the exact loudness key refreshes the exact mounted, owner-bound engine.
+    // A settings change invalidates only the in-flight countdown.
     val autoSkipPreferences = context.applicationContext
         .getSharedPreferences("vortx_settings", Context.MODE_PRIVATE)
     DisposableEffect(autoSkipPreferences, autoSkipIdentity, playbackSessionKey, engine) {
@@ -1231,13 +1229,6 @@ fun PlayerScreen(
                     key == PlaybackBehaviorSettings.AUTO_SKIP_KEY -> {
                     autoSkipDelaySeconds = PlaybackBehaviorSettings.autoSkipDelaySeconds(context.applicationContext)
                     invalidateAutoSkipPending(engine.state.value.positionMs)
-                }
-                key == LoudnessNormalizationSetting.KEY -> {
-                    if (originalPlaybackOwner?.isActive == true &&
-                        builtEngine === engine && engineHolder.get() === engine
-                    ) {
-                        engine.applyLoudnessNormalization()
-                    }
                 }
             }
         }
@@ -1429,14 +1420,6 @@ fun PlayerScreen(
         if (engine.hardwareDecodingAvailable && !hardwareDecoding) {
             engine.setHardwareDecoding(false)
         }
-    }
-
-    // Apply the persisted normalizer only after this exact asynchronously-built engine is published.
-    // The original owner and holder identity fence this effect from an ambient successor replacement.
-    // ExoPlayer/Media3 reaches the PlayerEngine default no-op; no DSP capability is claimed.
-    LaunchedEffect(engine, originalPlaybackOwner) {
-        if (originalPlaybackOwner?.isActive != true || builtEngine !== engine || engineHolder.get() !== engine) return@LaunchedEffect
-        engine.applyLoudnessNormalization()
     }
 
     val stallError = rememberPlaybackStall(engine, playbackSessionKey, playerState, afrHolder)
