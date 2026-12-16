@@ -5,6 +5,7 @@ import type { LiveChannelLookup } from "./liveGuide";
 import { icon } from "./icons";
 import { sourceBadgeSummary } from "./sourceBadges";
 import type { SourceRowFacts } from "./streamRanking";
+import { scrubFrames } from "./scrubFrames";
 import { chapterAt, createKeySeek } from "./playerSeek";
 import { resolveShoulder, type ControllerInputEvent } from "./gamepad";
 import { escapeHtml } from "./dom";
@@ -285,7 +286,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-bottom">
         <div class="pl-seek" id="pl-seek" role="slider" tabindex="0" aria-label="Seek" aria-keyshortcuts="ArrowLeft ArrowRight" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" title="Seek (Left/Right Arrow)">
           <div class="pl-seek-track"><div class="pl-seek-buffered" id="pl-buffered"></div><div class="pl-seek-played" id="pl-played"></div><div class="pl-seek-handle" id="pl-handle"></div></div>
-          <div class="pl-seek-tip" id="pl-tip" aria-hidden="true" style="max-width:100%;overflow:hidden;text-overflow:ellipsis">0:00</div>
+          <div class="pl-seek-tip" id="pl-tip" aria-hidden="true" style="max-width:100%;overflow:hidden;text-overflow:ellipsis"><canvas id="pl-frame" width="0" height="0" hidden></canvas><span id="pl-tip-label">0:00</span></div>
         </div>
         <div class="pl-bar">
           <button class="pl-icon" id="pl-play" aria-label="Play/pause" aria-keyshortcuts="Space K" title="Play/pause (Space/K)"></button>
@@ -334,6 +335,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const buffered = $("pl-buffered")!;
   const handle = $("pl-handle")!;
   const tip = $("pl-tip")!;
+  const tipLabel = $("pl-tip-label")!;
+  const frames = ctx.momentSource && !ctx.live
+    ? scrubFrames(video, $<HTMLCanvasElement>("pl-frame")!, ctx.momentSource) : undefined;
   const seekStatus = $("pl-seek-status")!;
   const settingsMenu = $("pl-menu-settings")!;
   const subsMenu = $("pl-menu-subs")!;
@@ -411,13 +415,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     buffered.style.width = `${(end / d) * 100}%`;
     seek.setAttribute("aria-valuemax", String(Math.floor(d)));
     seek.setAttribute("aria-valuenow", String(Math.floor(time)));
-    seek.setAttribute("aria-valuetext", previewTime === null ? fmt(time) : `Preview ${tip.textContent}`);
+    seek.setAttribute("aria-valuetext", previewTime === null ? fmt(time) : `Preview ${tipLabel.textContent}`);
   };
   const showTip = (time: number) => {
     const segment = skipSegments.find(s => time >= s.start && time < s.end);
     const label = chapterAt(video, time) || (segment ? skipLabel(segment.kind).replace(/^Skip /, "") : "");
     const fraction = time / video.duration;
-    setText(tip, label ? `${fmt(time)} · ${label}` : fmt(time));
+    frames?.show(time);
+    setText(tipLabel, label ? `${fmt(time)} · ${label}` : fmt(time));
     tip.style.left = `${fraction * 100}%`;
     tip.style.transform = `translateX(-${fraction * 100}%)`;
   };
@@ -429,10 +434,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       showTip(time);
     } else {
       previewSource = undefined;
-      setText(tip, fmt(video.currentTime));
+      frames?.hide();
+      setText(tipLabel, fmt(video.currentTime));
       if (!disposed) show();
     }
-    setText(seekStatus, time !== null && document.activeElement !== seek ? `Preview ${tip.textContent}` : "");
+    setText(seekStatus, time !== null && document.activeElement !== seek ? `Preview ${tipLabel.textContent}` : "");
     tip.style.opacity = time === null ? "" : "1";
     renderProgress();
   };
@@ -471,6 +477,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const lost = (e: PointerEvent) => { if (e.pointerId === scrubPointer) cancelSeek(); };
   seek.addEventListener("pointercancel", lost);
   seek.addEventListener("lostpointercapture", lost);
+  seek.addEventListener("pointerleave", () => { if (previewTime === null) frames?.hide(); });
   const outsideSeek = (e: Event) => { if (!seek.contains(e.target as Node)) cancelSeek(); };
   stage.addEventListener("click", outsideSeek, true);
   document.addEventListener("focusin", outsideSeek);
@@ -594,7 +601,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   });
   const receiver = mountReceiver(video, $<HTMLButtonElement>("pl-cast")!, ctx.receiverSource,
     () => canSeek() && scrubPointer === null && previewTime === null, () => flash("Receiver unavailable"));
-  const offReceiver = onProfilesChange(receiver.refresh);
+  const refreshOutput = () => { frames?.clear(); receiver.refresh(); };
+  const offReceiver = onProfilesChange(refreshOutput);
 
   // ---- next episode ----
   $("pl-next")?.addEventListener("click", () => ctx.onNextEpisode?.());
@@ -832,7 +840,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const allowScaling = (source: SourceRowFacts | null | false | undefined) => !!source &&
     !source.pills.some(p => /HDR|^DV$/i.test(p)) && !!scaling?.available() && speed.current();
   const checkSource = () => {
-    receiver.refresh();
+    refreshOutput();
     scaling?.retire();
     const section = settingsMenu.querySelector(".pl-source-details");
     if (!section || ctx.sourcePresentation?.()) return;
@@ -1737,7 +1745,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!disposed && !wasReady && !speedReady && openMenu === "settings" && !speed.current()) buildSettingsMenu();
   };
   const refreshViewer = (event: StorageEvent) => {
-    receiver.refresh();
+    refreshOutput();
     if (viewerStorageChanged(event) || event.key?.startsWith("vortx.web.addons.v1") ||
         event.key?.startsWith("vortx.web.addon-order.")) scaling?.retire();
     if (event.key?.startsWith("vortx.web.saved-moments.") || event.key?.startsWith("vortx.web.addons.v1")) refreshMoments();
@@ -1754,7 +1762,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   window.addEventListener?.("vortx:profile-changed", refreshSpeed);
   window.addEventListener?.("vortx:addons-changed", refreshSpeed);
   const offSpeed = onSessionAuthority(() => {
-    receiver.refresh();
+    refreshOutput();
     scaling?.retire();
     refreshSpeed();
   });
@@ -1977,6 +1985,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       offSettings();
       offReceiver();
       receiver.dispose();
+      frames?.dispose();
       renderer.dispose();
       window.removeEventListener?.("vortx:addons-changed", checkSource);
       window.removeEventListener?.("vortx:profile-changed", checkSource);

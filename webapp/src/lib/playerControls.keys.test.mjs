@@ -840,3 +840,119 @@ test("unsupported display controls stay hidden and programmatic clicks cannot in
   }
   ui.dispose();
 });
+
+function withScrubFrames(run, { live = false, media = {}, admitted = true } = {}) {
+  const create = dom.document.createElement.bind(dom.document);
+  const draws = [], atlases = [], writes = [];
+  let current = true, position = 600;
+  const src = "https://media.example.com/film.mp4";
+  const fakeCanvas = canvas => {
+    canvas.getContext = kind => {
+      assert.equal(kind, "2d");
+      return { drawImage: (...args) => draws.push(args), clearRect() {} };
+    };
+    return canvas;
+  };
+  dom.document.createElement = tag => {
+    if (tag === "video" || tag === "img") throw Error("no extra media");
+    if (tag !== "canvas") return create(tag);
+    const sheet = fakeCanvas(create(tag));
+    atlases.push(sheet);
+    return sheet;
+  };
+  const ui = mount({
+    media: { src, currentSrc: src, isConnected: true, videoWidth: 1920, videoHeight: 1080, readyState: 4, ...media },
+    context: { live, momentSource: admitted ? { url: src, identity: ["item"], current: () => current } : undefined },
+  });
+  const frame = ui.host.querySelector("#pl-frame");
+  if (frame) fakeCanvas(frame);
+  const seek = ui.host.querySelector("#pl-seek");
+  seek.getBoundingClientRect = () => ({ left: 0, width: 3000 });
+  const scrub = (type, clientX) => ui.pointer(type, { target: seek, clientX });
+  Object.defineProperty(ui.video, "currentTime", { get: () => position, set: t => writes.push(t) });
+  const sample = t => { position = t; ui.video.dispatchEvent(new Event("timeupdate")); };
+  try {
+    run({ ui, frame, draws, atlases, writes, sample, scrub, revoke() { current = false; } });
+  } finally { ui.dispose(); dom.document.createElement = create; }
+}
+
+test("a scrub paints only already decoded frames within one fixed sheet and commits one seek on release", () => {
+  withScrubFrames(({ ui, frame, draws, atlases, writes, sample, scrub, revoke }) => {
+    for (const t of [600, 601, 602]) sample(t);
+    assert.equal(draws.length, 1, "one draw in each time bucket");
+    assert.equal(draws[0][0], ui.video);
+    scrub("pointerdown", 607);
+    assert.equal(frame.hidden, false);
+    assert.equal(draws.at(-1)[0], atlases[0]);
+    scrub("pointermove", 2000);
+    assert.equal(frame.hidden, true, "unseen video has only a time preview");
+    assert.match(ui.host.querySelector("#pl-tip").textContent, /33:20/);
+    scrub("pointermove", 598);
+    assert.equal(frame.hidden, true, "do not show a frame from after the preview time");
+    scrub("pointermove", 609);
+    assert.equal(frame.hidden, false);
+    assert.deepEqual(writes, []);
+    scrub("pointerup", 609);
+    scrub("pointerup", 612);
+    assert.deepEqual(writes, [609]);
+    assert.equal(frame.hidden, true);
+    for (let t = 0; t < 3000; t += 5) sample(t);
+    assert.equal(atlases.length, 1);
+    assert.ok(atlases[0].width * atlases[0].height <= 1024 * 1024);
+    assert.ok(draws.filter(([from]) => from === ui.video).length <= 64);
+    scrub("pointermove", 609);
+    assert.equal(frame.hidden, false);
+    revoke();
+    window.dispatchEvent(new Event("vortx:profile-changed"));
+    assert.equal(frame.hidden, true);
+    assert.equal(atlases[0].width, 0, "the retired viewer's sheet has been erased");
+    scrub("pointermove", 609);
+    assert.equal(frame.hidden, true);
+  });
+});
+
+test("scrub thumbnails stay off for unavailable, encrypted, external, live or unowned pictures", () => {
+  for (const options of [{ live: true }, { admitted: false }, { media: { mediaKeys: {} } },
+    { media: { currentSrc: "blob:another" } }, { media: { remote: { state: "connected" } } }]) {
+    withScrubFrames(({ sample, scrub, draws, frame }) => {
+      sample(600);
+      scrub("pointermove", 605);
+      assert.equal(frame?.hidden ?? true, true);
+      assert.equal(draws.length, 0);
+    }, options);
+  }
+  withScrubFrames(({ ui, sample, scrub, frame, atlases }) => {
+    sample(600);
+    scrub("pointermove", 605);
+    assert.equal(frame.hidden, false);
+    ui.video.dispatchEvent(new Event("encrypted"));
+    sample(660);
+    scrub("pointermove", 660);
+    assert.equal(frame.hidden, true);
+    assert.equal(atlases[0].width, 0);
+  });
+});
+
+test("no frame extraction when the browser requests reduced data, and no thumbnail can trigger a network request", () => {
+  const original = Object.getOwnPropertyDescriptor(navigator, "connection");
+  const fetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = (...args) => { requests.push(args); throw Error(); };
+  try {
+    Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } });
+    withScrubFrames(({ draws, sample, scrub }) => {
+      sample(600);
+      scrub("pointermove", 608);
+      assert.equal(draws.length, 0);
+      navigator.connection.saveData = false;
+      sample(600);
+      scrub("pointermove", 608);
+      assert.equal(draws.length, 2);
+    });
+    assert.deepEqual(requests, []);
+  } finally {
+    globalThis.fetch = fetch;
+    if (original) Object.defineProperty(navigator, "connection", original);
+    else delete navigator.connection;
+  }
+});
