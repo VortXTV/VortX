@@ -297,6 +297,29 @@ struct DebridLibraryItem: Sendable, Identifiable, Equatable {
             self.listing = listing
         }
 
+        enum Anchor: Hashable {
+            case reload, parent, folder(String), file(String), footer(DebridService)
+        }
+
+        /// A provider can repeat the last transfer, or return an empty final batch.
+        /// Choose from the confirmed rows, never the server's raw offset.
+        func landing(from previous: Self, after step: Step) -> Anchor {
+            if retry != nil { return .footer(service) }
+            if step == .next {
+                if items.count > previous.items.count { return .file(items[previous.items.count].id) }
+                if more { return .footer(service) }
+                if let last = items.last { return .file(last.id) }
+            }
+            if step == .parent, let child = previous.path.last,
+               folders.contains(where: { $0.id == child.id }) {
+                return .folder(child.id)
+            }
+            if let first = folders.first { return .folder(first.id) }
+            if let first = items.first { return .file(first.id) }
+            if more { return .footer(service) }
+            return path.isEmpty ? .reload : .parent
+        }
+
         /// Validate the requested navigation against the current listing before any network work.
         func destination(_ step: Step) -> [Folder]? {
             switch step {
@@ -312,6 +335,7 @@ struct DebridLibraryItem: Sendable, Identifiable, Equatable {
         func failed(_ step: Step, error: Error) -> Self {
             var page = self
             page.problem = (error as? DebridError) == .invalidKey ? .signIn : .interrupted
+            if page.problem == .signIn { page.more = false }
             page.retry = page.problem == .signIn ? nil : step
             return page
         }

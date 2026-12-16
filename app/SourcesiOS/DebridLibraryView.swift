@@ -14,8 +14,11 @@ import SwiftUI
 /// An interrupted page leaves the provider's last confirmed files available. The same browser
 /// serves iOS, macOS and tvOS while each keeps its own player presentation.
 struct DebridLibraryView: View {
+    private typealias Anchor = DebridLibraryItem.Page.Anchor
     #if os(tvOS)
     @EnvironmentObject private var presenter: PlayerPresenter
+    @FocusState private var focused: Anchor?
+    @State private var pendingFocus: (section: DebridLibrarySection, trigger: Anchor, anchor: Anchor)?
     #else
     @EnvironmentObject private var account: StremioAccount
     @EnvironmentObject private var core: CoreBridge
@@ -29,8 +32,33 @@ struct DebridLibraryView: View {
     #endif
 
     var body: some View {
+        #if os(tvOS)
+        ScrollViewReader { proxy in
+            library
+                .task(id: pendingFocus?.section.version) {
+                    guard let target = pendingFocus else { return }
+                    defer {
+                        if pendingFocus?.section.version == target.section.version { pendingFocus = nil }
+                    }
+                    guard !Task.isCancelled, model.isVisible(target.section),
+                          focused == nil || focused == target.trigger else { return }
+                    proxy.scrollTo(target.anchor, anchor: .center)
+                    await Task.yield()
+                    guard !Task.isCancelled, model.isVisible(target.section),
+                          pendingFocus?.section.version == target.section.version,
+                          focused == nil || focused == target.trigger else { return }
+                    focused = target.anchor
+                }
+                .onDisappear { pendingFocus = nil }
+        }
+        #else
+        library
+        #endif
+    }
+
+    private var library: some View {
         let listing = DebridLibraryItem.Listing.capture()
-        ScrollView {
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
                 header
                 content(for: model.phase, listing: listing)
@@ -84,6 +112,10 @@ struct DebridLibraryView: View {
         .disabled(model.phase == .loading || model.resolvingID != nil || !debrid.hasAnyKey)
         .opacity(model.phase == .loading ? 0.5 : 1)
         .accessibilityLabel("Refresh library")
+        #if os(tvOS)
+        .focused($focused, equals: .reload)
+        .id(Anchor.reload)
+        #endif
     }
 
     // MARK: State-driven body
@@ -121,31 +153,30 @@ struct DebridLibraryView: View {
         let loading = model.browsing[page.service] != nil
         Section {
             if let current = page.path.last {
-                browseButton(current.name, icon: "chevron.backward", section: section, step: .parent)
+                browseButton(current.name, icon: "chevron.backward", section: section, step: .parent, anchor: .parent)
                     .accessibilityLabel("Back from \(current.name)")
             }
             ForEach(page.folders) { folder in
-                browseButton(folder.name, icon: "folder", section: section, step: .enter(folder))
+                browseButton(folder.name, icon: "folder", section: section, step: .enter(folder), anchor: .folder(folder.id))
             }
             ForEach(page.items) { item in
                 row(item, in: section)
             }
-            if loading {
-                ProgressView()
-            } else if let problem = page.problem {
+            if let problem = page.problem {
                 switch problem {
                 case .interrupted: inlineNotice("Couldn't load this page. Your other files are still available.")
                 case .incomplete: inlineNotice("Only part of this library could be shown.")
                 case .signIn: inlineNotice("Check this provider's key in Settings to load more files.")
                 }
                 if let step = page.retry {
-                    browseButton("Try again", icon: "arrow.clockwise", section: section, step: step)
+                    browseButton("Try again", icon: "arrow.clockwise", section: section, step: step, anchor: .footer(page.service))
                 }
             } else if page.more {
-                browseButton("Load more", icon: "chevron.down", section: section, step: .next)
+                browseButton("Load more", icon: "chevron.down", section: section, step: .next, anchor: .footer(page.service))
             } else if page.items.isEmpty && page.folders.isEmpty {
                 Text("No playable files here.").foregroundStyle(Theme.Palette.textSecondary)
             }
+            if loading { ProgressView() }
         } header: {
             HStack(spacing: Theme.Space.sm) {
                 Text(page.service.displayName).sectionTitleStyle()
@@ -157,8 +188,15 @@ struct DebridLibraryView: View {
     }
 
     private func browseButton(_ title: String, icon: String, section: DebridLibrarySection,
-                              step: DebridLibraryItem.Step) -> some View {
-        Button { model.browse(section, step) } label: {
+                              step: DebridLibraryItem.Step, anchor: Anchor) -> some View {
+        Button {
+            model.browse(section, step) { next in
+                #if os(tvOS)
+                guard focused == anchor else { return }
+                pendingFocus = (next, anchor, next.page.landing(from: section.page, after: step))
+                #endif
+            }
+        } label: {
             Label(title, systemImage: icon)
                 .lineLimit(2)
                 .padding(Theme.Space.md)
@@ -168,10 +206,13 @@ struct DebridLibraryView: View {
         }
         #if os(tvOS)
         .vortxCardButton()
+        .focused($focused, equals: anchor)
+        .id(anchor)
+        .disabled(model.resolvingID != nil)
         #else
         .buttonStyle(.plain)
-        #endif
         .disabled(model.browsing[section.page.service] != nil || model.resolvingID != nil)
+        #endif
     }
 
     // MARK: Row
@@ -201,10 +242,13 @@ struct DebridLibraryView: View {
         }
         #if os(tvOS)
         .vortxCardButton()
+        .focused($focused, equals: Anchor.file(item.id))
+        .id(Anchor.file(item.id))
+        .disabled(model.resolvingID != nil)
         #else
         .buttonStyle(.plain)
-        #endif
         .disabled(model.resolvingID != nil || model.browsing[item.service] != nil)
+        #endif
         .opacity(model.resolvingID != nil && model.resolvingID != item.id ? 0.5 : 1)
     }
 
@@ -365,7 +409,8 @@ final class DebridLibraryModel: ObservableObject {
             browsing[section.page.service] == nil && sections.contains { $0.version == section.version }
     }
 
-    fileprivate func browse(_ section: DebridLibrarySection, _ step: DebridLibraryItem.Step) {
+    fileprivate func browse(_ section: DebridLibrarySection, _ step: DebridLibraryItem.Step,
+                            didLoad: @escaping @MainActor (DebridLibrarySection) -> Void) {
         let page = section.page, generation = request
         guard resolvingID == nil, isVisible(section) else { return }
         browsing[page.service] = Task { [weak self] in
@@ -374,7 +419,9 @@ final class DebridLibraryModel: ObservableObject {
             self.browsing[page.service] = nil
             guard let result, page.listing.isCurrent,
                   let index = self.sections.firstIndex(where: { $0.version == section.version }) else { return }
-            self.sections[index] = .init(page: result)
+            let replacement = DebridLibrarySection(page: result)
+            didLoad(replacement)
+            self.sections[index] = replacement
         }
     }
 

@@ -960,7 +960,7 @@ internal class DebridCoordinator(
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: DebridResolver.DebridException.InvalidKey) {
-            page.copy(issue = DebridResolver.CloudIssue.SIGN_IN, retry = null)
+            page.copy(issue = DebridResolver.CloudIssue.SIGN_IN, retry = null, more = false)
         } catch (_: Exception) {
             page.copy(issue = DebridResolver.CloudIssue.INTERRUPTED, retry = step)
         }

@@ -1564,6 +1564,8 @@ class DebridPlaybackProvenanceTest {
         fake.code = 401
         val expired = checkNotNull(fake.coordinator.browseCloud(first, more))
         assertEquals(DebridResolver.CloudIssue.SIGN_IN, expired.issue)
+        assertFalse(expired.more)
+        assertEquals(first.items.last().id to 200, expired.landingAfter(first, more))
         assertEquals(first.items, expired.items)
         fake.code = 503
         val partial = checkNotNull(fake.coordinator.browseCloud(first, more))

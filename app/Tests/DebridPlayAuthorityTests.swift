@@ -788,7 +788,7 @@ enum DebridPlayAuthorityTests {
               "a repeated page cannot loop or erase known rows")
         await transport.page(offset: 200, body: "", status: 401)
         let expired = await coordinator.browseCloud(page1, .next)
-        check(expired?.items.count == 200 && expired?.problem == .signIn && expired?.retry == nil,
+        check(expired?.items.count == 200 && expired?.problem == .signIn && expired?.retry == nil && expired?.more == false,
               "a later 401 keeps the files and flags the provider")
         await transport.page(offset: 200, body: "", status: 503)
         guard let partial = await coordinator.browseCloud(page1, .next), let retry = partial.retry else {
@@ -876,6 +876,21 @@ enum DebridPlayAuthorityTests {
               "navigate back through an empty folder")
         await transport.page(body: #"{"status":"success","folder_id":"root","content":[]}"#)
         let atRoot = await coordinator.browseCloud(inside, .parent)
+        check(expired?.landing(from: page1, after: .next) == .file(page1.items[199].id),
+              "sign-in replaces the footer, so focus the final retained file")
+        check(partial.landing(from: page1, after: .next) == .footer(.realDebrid),
+              "remote stays on retry after an interruption")
+        check(page2.items.count == 399 && page2.landing(from: partial, after: retry) == .file(page2.items[200].id) &&
+              last.map { $0.items.count == 401 && $0.landing(from: page2, after: .next) == .file($0.items[399].id) } == true,
+              "page overlap lands on the first new file, including the last batch")
+        check(end?.landing(from: page1, after: .next) == .file(page1.items[199].id),
+              "an empty final batch keeps the remote at the last visible file")
+        check(inside.landing(from: directory, after: .enter(folder)) == .folder(next.id) &&
+              empty.landing(from: inside, after: .enter(next)) == .parent &&
+              back?.landing(from: empty, after: .parent) == .folder(next.id),
+              "folder navigation keeps Back reachable and returns to the selected child")
+        check(atRoot?.landing(from: inside, after: .parent) == .reload,
+              "empty root returns the remote to Refresh")
         let reads = await transport.count()
         await transport.page(body: """
         {"status":"success","content":[
