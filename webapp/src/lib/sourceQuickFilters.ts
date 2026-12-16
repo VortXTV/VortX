@@ -1,3 +1,4 @@
+import { hasArchive } from "./archiveSource";
 import type { Stream } from "./types";
 import { sourceTypeOf } from "./streamRanking";
 
@@ -135,7 +136,7 @@ function safeUsenetUrl(url: string | undefined): string | null {
 /** Only an actual account check confirms a source: a torrent hash it reported cached, or a usenet link it did.
  *  The add-on's own "cached" text, a link, a YouTube clip and a usenet hash never do. */
 export function confirmedCached(stream: Stream, evidence: CacheEvidence | null): boolean {
-  if (!evidence || stream.ytId) return false;
+  if (!evidence || hasArchive(stream) || stream.ytId) return false;
   if (sourceTypeOf(stream) === "usenet") {
     const url = safeUsenetUrl(stream.url);
     return url !== null && evidence.usenetUrls.has(url);

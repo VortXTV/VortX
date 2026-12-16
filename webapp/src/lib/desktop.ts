@@ -154,6 +154,8 @@ type TorrentFile = TorrentIntent & { fileIdx: number };
 
 function torrentIntent(stream: Stream): TorrentIntent | null {
   const hash = stream.infoHash;
+  // Keep this shell boundary standalone. An empty volume list still declares an archive.
+  if (["rarUrls", "zipUrls", "7zipUrls", "tgzUrls", "tarUrls"].some(key => Object.prototype.hasOwnProperty.call(stream, key))) return null;
   if (stream.url || stream.ytId || stream.externalUrl || !currentServer() ||
       typeof hash !== "string" || !INFO_HASH.test(hash.toLowerCase())) return null;
   const sources = stream.sources;

@@ -1,3 +1,4 @@
+import { hasArchive, archiveNotice } from "../lib/archiveSource";
 import type { LiveChannelLookup } from "../lib/liveGuide";
 import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
@@ -1292,8 +1293,8 @@ function refreshPrimaryWords(): void {
 }
 
 function providerIssues(): string {
-  if (!state || state.streamsLoading || state.torrentCheck || !state.groups.some(group => group.issue) ||
-      !state.listingCurrent?.()) return "";
+  if (!state || state.streamsLoading || state.torrentCheck || !state.listingCurrent?.() ||
+      !state.groups.some(group => group.issue || group.streams.some(hasArchive))) return "";
   const { groups, retrying, backups } = state;
   // A deferred backup can insert before a focused provider. Use its stable installation
   // slot, never its sorted position or configured address, as the button identity.
@@ -1303,6 +1304,16 @@ function providerIssues(): string {
     slots.set(transportUrl, index);
     names.set(manifest.name, (names.get(manifest.name) ?? 0) + 1);
   });
+  // Keep archive refusals out of ranked rows, keyboard actions and automatic choices.
+  const archives = groups.flatMap(group => group.streams.flatMap((stream, ordinal) => {
+    const notice = archiveNotice(stream, ordinal);
+    if (!notice) return [];
+    const slot = slots.get(group.transportUrl);
+    const label = group.addonName + (slot !== undefined && (names.get(group.addonName) ?? 0) > 1 ? " #" + (slot + 1) : "");
+    return [`<li>${escapeHtml(label)} · ${notice.ordinal + 1} · ${notice.name} · ${notice.description}</li>`];
+  }));
+  const unavailable = archives.length
+    ? `<details class="stream-note"><summary>Unavailable archives (${archives.length})</summary><ul>${archives.join("")}</ul></details>` : "";
   const issues = groups.map(group => {
     if (!group.issue) return "";
     const index = slots.get(group.transportUrl);
@@ -1313,7 +1324,7 @@ function providerIssues(): string {
     return `<button type="button" class="chip" data-action="retry-provider" data-provider="${index}"
       aria-disabled="${!!busy || !!backups?.busy}">${text}</button>`;
   }).join("");
-  return issues ? `<div class="hero-actions" data-provider-issues role="group" aria-label="Source checks">${issues}</div>` : "";
+  return unavailable + (issues ? `<div class="hero-actions" data-provider-issues role="group" aria-label="Source checks">${issues}</div>` : "");
 }
 
 /** A slim status line under the actions: the "no playable web source" explainer, or "still finding more". */
@@ -1338,7 +1349,7 @@ function streamStatusNote(groups: RankedGroup[]): string {
     return `<p class="stream-note">${BINGE_HELD_NOTE}</p>`;
   }
   if (!groups.length && !state.streamsLoading) {
-    if (state.groups.length && state.groups.every(group => group.issue)) return "";
+    if (state.groups.length && state.groups.every(group => group.issue || group.streams.every(hasArchive))) return "";
     const hidden = countPlayableStreams(state.groups);
     if (hidden > 0) return allHiddenNote(hidden, state.showFiltered);
     const onlyTorrents = hasOnlyUnplayable(filteredGroups());
@@ -1954,7 +1965,7 @@ function trailerYouTubeID(meta: MetaItem): string | undefined {
   // smuggle anything into the iframe src (defense-in-depth on top of encodeURIComponent).
   const YT_ID = /^[A-Za-z0-9_-]{11}$/;
   const candidate =
-    (meta.trailerStreams ?? []).map((s) => s.ytId).find((id) => id && YT_ID.test(id)) ??
+    (meta.trailerStreams ?? []).filter(s => !hasArchive(s)).map((s) => s.ytId).find((id) => id && YT_ID.test(id)) ??
     youTubeID((meta.links ?? []).find((l) => l.category.toLowerCase() === "trailer")?.name ?? "");
   return candidate && YT_ID.test(candidate) ? candidate : undefined;
 }
@@ -2086,7 +2097,7 @@ async function checkDesktopFile(owner: DetailState, stream: Stream,
     stream.infoHash, stream.fileIdx, stream.sources, stream.url, stream.ytId,
     stream.externalUrl, stream.name, stream.title, stream.description, stream.behaviorHints, sourceRules(getSettings())]);
   const original = identity();
-  const sameRow = () => state === owner && owner.openEpisode === video && owner.groups === groups &&
+  const sameRow = () => !hasArchive(stream) && state === owner && owner.openEpisode === video && owner.groups === groups &&
     owner.meta === meta && groups.some(group => group.streams.includes(stream)) && owner.sourcesCurrent?.() &&
     owner.listingCurrent?.() && (!owner.episodeChoice || owner.episodeChoice.current()) && identity() === original;
   if (!sameRow()) return reject();
@@ -2130,6 +2141,7 @@ async function checkDesktopFile(owner: DetailState, stream: Stream,
  *  selection need separate evidence of continuity (see bingePick). */
 async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
   checkedFile?: desktop.CheckedTorrentFile): Promise<void> {
+  if (hasArchive(stream)) return;
   const owner = state;
   // Add-on declarations can veto playback, never grant it. Check before resolving
   // a desktop file, spending a link position or disturbing an existing selection.
@@ -2352,7 +2364,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       const row = byUrl.get(url);
       // Unknown transport fields may carry credentials, a license, or a proxy requirement
       // before the browser reports an encrypted track. Leave those files with the local player.
-      if (!row || row.url !== url || !current() || owner.meta !== meta || owner.groups !== groupsAtPlay ||
+      if (!row || hasArchive(row) || row.url !== url || !current() || owner.meta !== meta || owner.groups !== groupsAtPlay ||
           owner.streamsLoading || !owner.sourcesCurrent?.() || !owner.listingCurrent?.() ||
           Object.keys(row).some(key => !["url", "name", "title", "description", "behaviorHints"].includes(key))) return false;
       const hints = row.behaviorHints;
@@ -2381,7 +2393,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       };
       return { identity, current: () => {
         if (!current() || owner.meta !== meta || owner.groups !== groupsAtPlay || owner.streamsLoading ||
-            !owner.sourcesCurrent?.() || !owner.listingCurrent?.() || row.url !== url || describe() !== identity) return false;
+            !owner.sourcesCurrent?.() || !owner.listingCurrent?.() || hasArchive(row) || row.url !== url || describe() !== identity) return false;
         if (unique === undefined) {
           const mounted = address(url);
           unique = !!mounted && owner.groups.filter(g => g.transportUrl === base).length === 1 &&

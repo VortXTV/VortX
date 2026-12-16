@@ -1020,3 +1020,43 @@ test("a nested licence declaration is not ordinary text attribution", async () =
     closeDetail();
   }
 });
+
+test("even raw archive-only results explain unavailability without Watch, YouTube or torrent fallback", async () => {
+  const rows = ["rarUrls","zipUrls","7zipUrls","tgzUrls","tarUrls"].map(key=>({
+    [key]:null, url:"https://hidden.invalid/film.mp4", name:"hidden", ytId:"aaaaaaaaaaa", fileMustInclude:["["],
+  }));
+  const f = fixture(id=>({...movie(id),trailerStreams:rows}),async()=>[{transportUrl:"a",addonName:"A",streams:rows}]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  assert.doesNotMatch(host.innerHTML,/data-action="(?:play-best|play-trailer|play-stream)"|hidden.invalid|only sources found are torrents/);
+  for (const name of ["RAR","ZIP","7z","TGZ","TAR"]) assert.ok(host.innerHTML.includes(name+" archive"));
+  await action("play-best");
+  assert.equal(f.played.length,0);
+  closeDetail();
+});
+
+test("archive conflicts remain separate from neighbouring Watch and fallback choices", async () => {
+  const {isPlayable,isTorrent,continuityFacts,linkAvailability,variantOptions,tiers} = await import("./streamRanking.ts");
+  const {isUsenetDirect} = await import("./usenetReleaseMemory.ts");
+  const {playbackFallbacks} = await import("./streamRanking.ts");
+  const left = {name:"Left 720p",url:"https://example.invalid/left.mp4"};
+  const right = {name:"Right 720p",url:"https://example.invalid/right.mp4"};
+  const row = {name:"Usenet 2160p",url:"https://hidden.invalid/film.mp4",rarUrls:[]};
+  assert.equal(isPlayable(row),false);
+  assert.equal(isTorrent({...row,url:undefined,infoHash:"c".repeat(40)}),false);
+  assert.equal(isUsenetDirect(row),false);
+  assert.equal(linkAvailability(row),null);
+  assert.equal(continuityFacts(row),null);
+  assert.deepEqual(tiers([{streams:[row]}]),[]);
+  assert.deepEqual(variantOptions([{streams:[row]}],"4K"),[]);
+  const f = fixture(movie,async()=>[{transportUrl:"a",addonName:"A",streams:[left,row,right]}]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("toggle-sources");
+  assert.equal((host.innerHTML.match(/data-action="play-stream"/g)??[]).length,2);
+  assert.match(host.innerHTML,/A · 2 · RAR archive/);
+  await action("play-best");
+  assert.deepEqual(playbackFallbacks([{streams:[left,row,right]}]),[left,right]);
+  assert.deepEqual(f.played[0].options.fallbacks,[left.url], "no automatic switch without continuity evidence");
+  closeDetail();
+});

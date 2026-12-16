@@ -1,3 +1,4 @@
+import { hasArchive } from "./archiveSource";
 import { supportsResource, type StreamGroup, type fetchStreams } from "./addon";
 import type { addonOrder } from "./addonOrder";
 import type { Addon, MetaItem, Stream, Video } from "./types";
@@ -48,7 +49,7 @@ function enough(groups: StreamGroup[], needed: number, episode: Video | null, wa
     const allowed = new Set(candidates.flatMap(group => group.streams));
     const paths = new Map<string, string | null>();
     for (const group of groups) for (const row of group.streams) {
-      if (!row.url) continue;
+      if (hasArchive(row) || !row.url) continue;
       const url = new URL(row.url);
       const path = decodeURIComponent(url.pathname), key = url.origin + path;
       const height = resolutionOf(row), facts = continuityFacts(row);

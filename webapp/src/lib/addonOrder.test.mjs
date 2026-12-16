@@ -2125,3 +2125,45 @@ test("Live recents follow the first confirmed station output, never a tap, failu
   assert.deepEqual(read(), [one,two], "even a round trip to this viewer retires the previous player");
   assert.deepEqual(new LivePrefs(localStorage,"two").recents, []);
 });
+
+test("archive descriptors retain ordinal and member facts without exposing a second route", async () => {
+  const {fetchStreams} = await import("./addon.ts");
+  const left = direct("alpha"), right = direct("charlie");
+  const parts = [["opaque-first", 31], ["opaque-second"], ["opaque-last", null]];
+  const rows = [left, null, {rarUrls:parts,fileIdx:0,fileMustInclude:[]},
+    {zipUrls:parts}, {"7zipUrls":parts,fileIdx:65535}, {tarUrls:parts,fileIdx:65536},
+    {tgzUrls:parts,fileMustInclude:["[private-expression"]},
+    ...["rarUrls","zipUrls","7zipUrls","tgzUrls","tarUrls"].map(key =>
+      ({[key]:null,url:"https://private.invalid/",infoHash:"d".repeat(40),ytId:"private",nzbUrl:"private",
+        externalUrl:"private",behaviorHints:{filename:"private",proxyHeaders:{}},title:"private",subtitles:["private"]})),
+    {rarUrls:parts, url:{}, behaviorHints:"bad"}, {rarUrls:parts,zipUrls:null}, {rarUrls:parts,behaviorHints:{vortx:{fileIdx:4}}},
+    ...[null,[],[["opaque",0]],[["opaque","1"]],[["opaque",3,1]],[["opaque"],["opaque"]],[[" opaque"]],
+      [["a".repeat(8193)]],Array.from({length:129},(_,i)=>[String(i)]),
+      Array.from({length:9},(_,i)=>[String(i)+"a".repeat(8191)])].map(rarUrls=>({rarUrls})), right];
+  streamReply = () => Response.json({streams:rows});
+  const groups = await fetchStreams([A,B],"movie","tt123");
+  assert.equal(groups.length,2);
+  for (const {streams} of groups) {
+    assert.equal(streams.length,rows.length-1);
+    assert.deepEqual(streams[0],left);
+    assert.deepEqual(streams.at(-1),right);
+    const denied = streams.slice(1,-1);
+    for (const item of denied) {
+      assert.match(item.name,/archive/i);
+      assert.match(item.description,/unavailable/i);
+      assert.doesNotMatch(JSON.stringify(item),/private|opaque|https:|behaviorHints|subtitles|infoHash/);
+    }
+    const {archiveNotice} = await import("./archiveSource.ts");
+    const notes = denied.map(row=>archiveNotice(row));
+    assert.deepEqual(notes.map(n=>n.ordinal),denied.map((_,i)=>i+2));
+    assert.deepEqual(notes[0].lengths,[31,null,null]);
+    assert.equal(notes[0].member,0);
+    assert.equal(notes[1].member,undefined);
+    assert.equal(notes[2].member,65535);
+    assert.match(denied[0].description,/cannot open/i);
+    assert.match(denied[1].description,/format/i);
+    for(const row of denied.slice(3,5)) assert.match(row.description,/filter or file/i);
+    for(const row of denied.slice(5,13)) assert.match(row.description,/conflict/i);
+    for(const row of denied.slice(13)) assert.match(row.description,/invalid/i);
+  }
+});

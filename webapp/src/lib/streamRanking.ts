@@ -1,3 +1,4 @@
+import { hasArchive } from "./archiveSource";
 import type { Stream } from "./types";
 import type { SourcePreferences } from "./sourcePreferences";
 import type { StreamGroup } from "./addon";
@@ -33,12 +34,13 @@ export interface RankedGroup {
 
 /** A torrent stream: no direct url, but an infoHash a streaming server would be needed to play. */
 export function isTorrent(stream: Stream): boolean {
-  return !stream.url && !!stream.infoHash;
+  return !hasArchive(stream) && !stream.url && !!stream.infoHash;
 }
 
 /** A playable stream: any direct/debrid HTTP(S) url, plus torrents inside the desktop shell once its
  *  streaming server is up. YouTube-only streams are handled separately. */
 export function isPlayable(stream: Stream): boolean {
+  if (hasArchive(stream)) return false;
   if (stream.url) return /^https?:\/\//i.test(stream.url);
   return isTorrent(stream) && torrentsAvailable();
 }
@@ -55,7 +57,7 @@ export function countPlayableStreams(groups: readonly StreamGroup[]): number {
 /** Whether at least one source exists but none are playable (torrents only) - drives the empty-state
  *  copy that explains the web client needs direct/debrid links. */
 export function hasOnlyUnplayable(groups: StreamGroup[]): boolean {
-  const all = groups.flatMap((g) => g.streams);
+  const all = groups.flatMap((g) => g.streams).filter(s => !hasArchive(s));
   if (!all.length) return false;
   return !all.some(isPlayable);
 }
@@ -387,7 +389,7 @@ export function isMobileBrowser(): boolean {
  *  container / HEVC video / lossless-or-undecodable audio codec that mobile Safari/Chrome can't handle. A
  *  SOFT heuristic on the quality text + url; never a hard block (callers fall back to the best source). */
 export function isMobileFriendly(s: Stream): boolean {
-  if (s.behaviorHints?.notWebReady) return false;
+  if (hasArchive(s) || s.behaviorHints?.notWebReady) return false;
   const t = (qualityText(s) + " " + (s.url ?? "")).toLowerCase();
   if (/(?<![a-z0-9])(mkv|matroska)(?![a-z0-9])|x-matroska/.test(t)) return false;
   if (/(?<![a-z0-9])(hevc|h\.?265|x265)(?![a-z0-9])/.test(t)) return false;                 // mobile HEVC-in-mp4 is spotty; prefer H.264
@@ -432,7 +434,7 @@ export function hasDecodableAudio(s: Stream): boolean {
  *  ranked best when nothing is web-ready, so it never strands the user. Unlike isMobileFriendly (mobile-only)
  *  this holds on desktop too, because desktop browsers share the same missing decoders and demuxer. */
 export function isWebReady(s: Stream): boolean {
-  if (s.behaviorHints?.notWebReady === true) return false;
+  if (hasArchive(s) || s.behaviorHints?.notWebReady === true) return false;
   if (!hasDecodableAudio(s)) return false;
   const t = (qualityText(s) + " " + (s.url ?? "")).toLowerCase();
   if (/(?<![a-z0-9])(hevc|h\.?265|x265)(?![a-z0-9])/.test(t)) return false; // no reliable browser HEVC decode
@@ -550,7 +552,7 @@ function tierOf(s: Stream): string {
 /** The resolution tiers that actually have playable sources, in fixed order. */
 export function tiers(groups: RankedGroup[]): string[] {
   const present = new Set<string>();
-  for (const s of groups.flatMap((g) => g.streams)) present.add(tierOf(s));
+  for (const s of groups.flatMap((g) => g.streams)) if (!hasArchive(s)) present.add(tierOf(s));
   return ["4K", "1080p", "720p", "Others"].filter((t) => present.has(t));
 }
 
@@ -566,7 +568,7 @@ export function variantOptions(
   releases: ReleaseSnapshot = EMPTY_RELEASES,
   preferKeywords = "",
 ): QualityOption[] {
-  const playable = groups.flatMap((g) => g.streams).filter((s) => tierOf(s) === wanted);
+  const playable = groups.flatMap((g) => g.streams).filter((s) => !hasArchive(s) && tierOf(s) === wanted);
   const prefer = preferWords(preferKeywords);
   // A known-dead usenet link only stands for its flavor when no other source of that flavor exists; a release
   // with a Prefer word stands for its flavor over a plainer one.
@@ -911,7 +913,7 @@ const INSTANT_CLAIM = new RegExp(String.raw`⚡|\[(?:(?:${DEBRID_CODES}|putio)\+
 const PENDING_SERVICE = new RegExp(String.raw`\[(?:${DEBRID_CODES}|putio)(?:\s+u|🔄)\]`, "u");
 
 export function linkAvailability(stream: Stream): "Web link" | "Instant per add-on" | null {
-  if (!stream.url || stream.ytId || stream.externalUrl) return null;
+  if (hasArchive(stream) || !stream.url || stream.ytId || stream.externalUrl) return null;
   const text = qualityText(stream);
   if (!instantTier(stream, text) || text.includes("🎟") || PENDING_SERVICE.test(text) ||
       bounded(text, "not[ ._-]+(?:yet[ ._-]+)?(?:in[ ._-]+)?(?:cached?|available|ready|instant)|cache[: ._-]+miss")) return null;
@@ -926,6 +928,7 @@ export function linkAvailability(stream: Stream): "Web link" | "Instant per add-
 /** Only unambiguous, instant rows can be considered for automatic playback. A cache
  *  marker on a raw torrent never turns it into a ready HTTP file. */
 export function continuityFacts(stream: Stream): { language: string; tier: "direct" | "cached" } | null {
+  if (hasArchive(stream)) return null;
   const text = qualityText(stream);
   const tier = instantTier(stream, text);
   if (!tier) return null;
@@ -1176,6 +1179,7 @@ const RELEASE_START = /(?<![a-z0-9])(?:(?:19|20)\d\d|(?:2160|1440|1080|720|576|5
 
 /** Automatic choices only. Short markers inside a title, a .ts container, a size and SDR are not release tags. */
 export function automaticQualityAllowed(stream: Stream): boolean {
+  if (hasArchive(stream)) return false;
   for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
     if (typeof field !== "string") continue;
     const text = withoutRowNoise(field.toLowerCase().replace(/\.ts(?=\.[a-z0-9])/g, " ts")).trim();
@@ -1261,6 +1265,7 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
   const viewerLang = s.preferredAudioOnly ? rowViewerLanguage(s.audioLang ?? "") : "";
   const supportedLanguage = !!viewerLang && LANGUAGE_TOKENS.some(([code]) => code === viewerLang);
   const filterOne = (stream: Stream): boolean => {
+    if (hasArchive(stream)) return false;
     const t = qualityText(stream);
     if (s.directLinksOnly && isTorrent(stream)) return false;
     if (s.instantOnly && !linkAvailability(stream)) return false;

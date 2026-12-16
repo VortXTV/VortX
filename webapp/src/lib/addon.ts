@@ -1,3 +1,4 @@
+import { hasArchive, displayStream } from "./archiveSource";
 import type {
   Addon,
   AddonCatalogDef,
@@ -583,7 +584,7 @@ export function detailMeta(meta: MetaItem, type: string, id: string): MetaItem |
   }
   item.genres = Array.isArray(meta.genres) ? meta.genres.filter(g => typeof g === "string") : [];
   item.links = Array.isArray(meta.links) ? meta.links.filter(l => typeof l?.name === "string" && typeof l.category === "string") : [];
-  item.trailerStreams = Array.isArray(meta.trailerStreams) ? meta.trailerStreams.filter(s => typeof s?.ytId === "string") : [];
+  item.trailerStreams = Array.isArray(meta.trailerStreams) ? meta.trailerStreams.filter(s => !hasArchive(s) && typeof s?.ytId === "string") : [];
   return item;
 }
 
@@ -661,7 +662,7 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
         const url = `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(id)}.json`;
         const data = await resourceJson<StreamResponse>(url, active);
         if (!Array.isArray(data?.streams)) throw new ProviderError("Invalid response");
-        const streams = data.streams.filter(isStreamRow);
+        const streams = data.streams.map(displayStream).filter(isStreamRow);
         if (!streams.length) throw new ProviderError(data.streams.length ? "Invalid sources" : "No sources");
         return { addonName, transportUrl, streams };
       } catch (error) {

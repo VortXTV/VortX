@@ -1,3 +1,4 @@
+import { hasArchive } from "./archiveSource";
 import type { StreamGroup, SubtitleTrack } from "./addon";
 import type { Addon, Stream } from "./types";
 import { baseLanguage } from "./subtitleLanguageFilter";
@@ -29,7 +30,7 @@ function directFile(raw: unknown): URL | null {
 export function streamSubtitleChoices(row: Stream | undefined, groups: readonly StreamGroup[],
   installed: readonly Addon[], indexed: readonly SubtitleTrack[]): SubtitleTrack[] {
   const entries = (row as { subtitles?: unknown } | undefined)?.subtitles;
-  if (!row || !Array.isArray(entries) || !entries.length) return [];
+  if (!row || hasArchive(row) || !Array.isArray(entries) || !entries.length) return [];
   const media = directFile(row.url);
   if (!media || !/\.(?:mp4|m4v|mov|mkv|webm)$/i.test(media.pathname)) return [];
   const unsupported = ["infoHash", "nzbUrl", "nzbUrls", "servers", "externalUrl", "ytId", "vortxProvider",

@@ -30,6 +30,7 @@ globalThis.__TAURI__ = {
 };
 globalThis.location = { origin: "https://web.vortx.tv" };
 const desktop = await import("./desktop.ts");
+const { hasArchive } = await import("./archiveSource.ts");
 const HASH = "0123456789abcdef0123456789abcdef01234567";
 
 function deferred(value = undefined) {
@@ -85,6 +86,7 @@ function httpSourcePlayer(played) {
   let linkPosition = 37;
   return productionFunction("../views/detail.ts", "async function playStream(", "/** The episode that follows", {
     state: null,
+    hasArchive,
     isPlayerOpen: () => false,
     playNative: (...args) => played.push(args),
     detailActionToken: 0,
@@ -94,7 +96,7 @@ function httpSourcePlayer(played) {
     admittedGroups: () => [],
     desktop,
     torrentMovie: productionFunction("../views/detail.ts", "function torrentMovie(", "// Cache only within this Detail", {}, "torrentMovie"),
-    isTorrent: productionFunction("./streamRanking.ts", "export function isTorrent(", "/** A playable stream:", {}, "isTorrent"),
+    isTorrent: productionFunction("./streamRanking.ts", "export function isTorrent(", "/** A playable stream:", { hasArchive }, "isTorrent"),
     sourcePreferences: () => ({ hideUnknownSize: false, hideUnknownAudio: false, guardAutoQuality: false }),
     releaseNative,
     rankedFiltered: () => [],
@@ -272,5 +274,14 @@ test("declared protection is held before the desktop or browser file handoff", a
   const played = [], select = httpSourcePlayer(played);
   await select({ infoHash: HASH, fileIdx: 0, behaviorHints: { drm: {} } });
   await select({ url: "https://media.invalid/one.mp4", licenseUrl: "opaque" });
+  assert.deepEqual([calls.length, creates.length, played.length], [0, 0, 0]);
+});
+
+test("direct calls cannot start a browser or native handoff from an archive descriptor", async () => {
+  const played = [], select = httpSourcePlayer(played);
+  for (const key of ["rarUrls", "zipUrls", "7zipUrls", "tgzUrls", "tarUrls"]) {
+    await select({ infoHash: HASH, fileIdx: 0, [key]: null });
+    await select({ url: "https://media.invalid/one.mp4", [key]: [["opaque-part", 2]] });
+  }
   assert.deepEqual([calls.length, creates.length, played.length], [0, 0, 0]);
 });

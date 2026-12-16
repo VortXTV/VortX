@@ -1399,3 +1399,13 @@ for (const [tag, quality] of [["2x4K.WEB", "2160p"], ["2x720p", "720p"]]) {
     assert.equal(f.creates.length, 1);
   });
 }
+
+test("even null archive keys preclude a native file and any torrent command", async () => {
+  const f=await setup(), before=f.commands.slice();
+  for(const key of ["rarUrls","zipUrls","7zipUrls","tgzUrls","tarUrls"]) {
+    const row={...torrent,[key]:null};
+    assert.equal(desktop.torrentFile(row),null);
+    assert.equal(await desktop.playTorrent(row),false);
+  }
+  assert.deepEqual(f.commands,before);
+});
