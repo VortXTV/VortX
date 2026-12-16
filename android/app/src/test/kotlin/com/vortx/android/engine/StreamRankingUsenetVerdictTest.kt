@@ -18,6 +18,13 @@ import org.junit.Test
  * the ranking is unchanged. Mirrors the Apple `UsenetReleaseRankingTests`.
  */
 class StreamRankingUsenetVerdictTest {
+    private val origin = requireNotNull(com.vortx.android.sources.SourcePinOrigin.local(
+        "nzbindexer:5b04d89a-6c64-46e3-818d-6d9cff4975af"))
+    private val pin = ResolvedPin(
+        SourcePin("Usenet", "4K", "Remux", installation = requireNotNull(origin.token("viewer"))),
+        SourcePinScope.ENTRY, "viewer",
+    )
+
     private val prefs = SourcePrefsSnapshot.DEFAULT
     private val dead = StreamSource(id = "dead", addon = "Usenet", title = "2160p REMUX HDR Atmos",
         nzbUrl = "https://indexer.example/api?t=get&id=dead&apikey=KEY")
@@ -27,7 +34,7 @@ class StreamRankingUsenetVerdictTest {
         nzbUrl = "https://indexer.example/api?t=get&id=other&apikey=KEY")
     private val torrent = StreamSource(id = "torrent", addon = "Torrents", title = "480p WEB",
         isTorrent = true, infoHash = "abcdef0123456789")
-    private val groups = listOf(StreamGroup("Usenet", listOf(dead, fine, other)), StreamGroup("Torrents", listOf(torrent)))
+    private val groups = listOf(StreamGroup("Usenet", listOf(dead, fine, other), pinOrigin = origin), StreamGroup("Torrents", listOf(torrent)))
 
     private fun rememberedMemory(): UsenetReleaseMemory {
         var saved: String? = null
@@ -92,8 +99,7 @@ class StreamRankingUsenetVerdictTest {
         val releases = remembered()
         val addon = dead.copy(id = "addon", usenetServers = listOf("nntps://other.invalid:563/2"))
         val played = fine.copy(usenetServers = addon.usenetServers)
-        val rows = listOf(StreamGroup("Usenet", listOf(dead, addon, other)))
-        val pin = ResolvedPin(SourcePin(addon = "Usenet", quality = "4K", flavor = "Remux"), SourcePinScope.ENTRY)
+        val rows = listOf(StreamGroup("Usenet", listOf(dead, addon, other), pinOrigin = origin))
         fun verify(snapshot: UsenetReleaseMemory.Snapshot) {
             assertEquals("Unavailable", StreamRanking.releaseLabel(dead, snapshot))
             assertNull(StreamRanking.releaseLabel(addon, snapshot))
@@ -148,7 +154,6 @@ class StreamRankingUsenetVerdictTest {
     @Test
     fun aPinnedReleaseStillWinsBecauseTheViewerChoseIt() {
         val releases = remembered()
-        val pin = ResolvedPin(SourcePin(addon = "Usenet", quality = "4K", flavor = "Remux"), SourcePinScope.ENTRY)
         assertEquals("dead", StreamRanking.best(groups, prefs, pin = pin, releases = releases)?.id)
         assertEquals("dead", StreamRanking.rankedGroups(groups, prefs, pin = pin, releases = releases)
             .first { it.addon == "Usenet" }.streams.first().id)

@@ -8,6 +8,7 @@ import com.vortx.android.singularity.LanguageIndexClient
 import com.vortx.android.sources.ResolvedPin
 import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.sources.SourceLimits
+import com.vortx.android.sources.SourcePinOrigin
 import com.vortx.android.sources.SourcePinStore
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceType
@@ -133,7 +134,7 @@ object StreamRanking {
             return if (releases.isEmpty) filtered else filtered.map { it.copy(streams = knownDeadLast(it.streams, releases)) }
         }
         fun value(stream: StreamSource, group: StreamGroup) =
-            score(stream, prefs) + pinBonus(stream, group.addon, pin) + releaseSink(stream, releases)
+            score(stream, prefs) + pinBonus(stream, group.pinOrigin, pin) + releaseSink(stream, releases)
         val scores = if (orderRows != null && filtered.sumOf { it.streams.size } in 2..4096)
             filtered.flatMap { group -> group.streams.map { value(it, group) } } else null
         val order = scores?.let { orderRows?.invoke(it, filtered.map { group -> group.streams.size }) }
@@ -151,7 +152,7 @@ object StreamRanking {
             group.copy(streams = sorted)
         }
         return ranked.sortedByDescending { g ->
-            g.streams.firstOrNull()?.let { score(it, prefs) + pinBonus(it, g.addon, pin) + releaseSink(it, releases) }
+            g.streams.firstOrNull()?.let { score(it, prefs) + pinBonus(it, g.pinOrigin, pin) + releaseSink(it, releases) }
                 ?: Int.MIN_VALUE
         }
     }
@@ -171,7 +172,7 @@ object StreamRanking {
             return firstPlayable(filtered, releases)
         }
         return playablePairs(filtered)
-            .maxByOrNull { score(it.stream, prefs) + pinBonus(it.stream, it.addon, pin) + releaseSink(it.stream, releases) }
+            .maxByOrNull { score(it.stream, prefs) + pinBonus(it.stream, it.pinOrigin, pin) + releaseSink(it.stream, releases) }
             ?.stream
     }
 
@@ -209,7 +210,7 @@ object StreamRanking {
         return playablePairs(filtered).maxByOrNull {
             score(it.stream, prefs) +
                 callerBonuses(it.stream, it.addon, continuity, binge, sticky) +
-                pinBonus(it.stream, it.addon, pin) +
+                pinBonus(it.stream, it.pinOrigin, pin) +
                 healthPenalty(it.addon, providerPenalty) +
                 releaseSink(it.stream, releases)
         }?.stream
@@ -248,7 +249,7 @@ object StreamRanking {
                     pair.stream,
                     score(pair.stream, prefs) +
                         callerBonuses(pair.stream, pair.addon, continuity, binge, sticky) +
-                        pinBonus(pair.stream, pair.addon, pin) +
+                        pinBonus(pair.stream, pair.pinOrigin, pin) +
                         healthPenalty(pair.addon, providerPenalty) +
                         releaseSink(pair.stream, releases),
                 )
@@ -424,8 +425,8 @@ object StreamRanking {
     /// spread 4313, cached +8000, source-type tier gap 15000) so a matching stream wins the one-press
     /// auto-pick and tops the list, yet it is still only a *score*, so the player's invisible failover hops
     /// straight off it if it turns out to be dead. Mirrors Apple `pinBonus`.
-    fun pinBonus(s: StreamSource, addon: String, pin: ResolvedPin?): Int {
-        if (pin == null || !SourcePinStore.matches(s, addon, pin)) return 0
+    fun pinBonus(s: StreamSource, origin: SourcePinOrigin?, pin: ResolvedPin?): Int {
+        if (pin == null || !SourcePinStore.matches(s, origin, pin)) return 0
         return 1_000_000
     }
 
@@ -484,17 +485,17 @@ object StreamRanking {
     /// the debrid path at play time, not a local streaming server), yet is still rankable + playable, so
     /// requiring a URL here would wrongly drop every torrent.
     private fun playablePairs(groups: List<StreamGroup>): List<PlayablePair> =
-        groups.flatMap { g -> g.streams.map { PlayablePair(g.addon, it) } }
+        groups.flatMap { g -> g.streams.map { PlayablePair(g.addon, it, g.pinOrigin) } }
             .filter { !it.stream.isYouTubeTrailer }
 
     /// The first playable stream that matches a pin, in add-on/list order. Used by the add-on-order path.
     /// Mirrors Apple `firstPinned`.
     private fun firstPinned(groups: List<StreamGroup>, pin: ResolvedPin?): StreamSource? {
         if (pin == null) return null
-        return playablePairs(groups).firstOrNull { SourcePinStore.matches(it.stream, it.addon, pin) }?.stream
+        return playablePairs(groups).firstOrNull { SourcePinStore.matches(it.stream, it.pinOrigin, pin) }?.stream
     }
 
-    private data class PlayablePair(val addon: String, val stream: StreamSource)
+    private data class PlayablePair(val addon: String, val stream: StreamSource, val pinOrigin: SourcePinOrigin?)
 
     /**
      * Whether an automatic binge pick may use [source]: the watched class (instant playback never trades down to a

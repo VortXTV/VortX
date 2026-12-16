@@ -68,6 +68,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import org.json.JSONArray
+import com.vortx.android.sources.SourcePinOrigin
 import org.json.JSONObject
 
 /** Server lookups use title + coordinates. Opaque video IDs are fine, but an explicit tuple must
@@ -374,9 +375,15 @@ internal class NativeCatalogRepository(
         val partyLookup: Boolean = false,
         val station: LiveStationSelection? = null,
     ) : SourcePreparation {
-        private val enabled = registry(read)
-        val addons = station?.providers(enabled, owner(read.owner), type, id) { it.transportUrl }
-            ?.also { check(it.isNotEmpty()) { "Station unavailable" } } ?: enabled
+        val addons: List<VortxResourceAddon>
+        val pinOrigins: Map<String, SourcePinOrigin>
+        init {
+            val descriptors = addonDescriptors(session, read)
+            val enabled = registry(read, descriptors)
+            addons = station?.providers(enabled, owner(read.owner), type, id) { it.transportUrl }
+                ?.also { check(it.isNotEmpty()) { "Station unavailable" } } ?: enabled
+            pinOrigins = SourcePinOrigin.installed(read.owner.profileID, descriptors)
+        }
         fun stationCurrent() = station?.current(owner(read.owner), type, id) != false
         // Debugger-only aggregate for this accepted source request. Never used to select a source.
         var streamRowCounts: NativeStreamRows.Counts? = null
@@ -1676,7 +1683,7 @@ internal class NativeCatalogRepository(
                 }
                 check(binding.server === server && binding.owner == read.owner) { "Server selection expired" }
                 source.copy(nativePlaybackToken = token)
-            })
+            }, pinOrigin = SourcePinOrigin.local("mediaserver:" + versions.first().row.vortxProvider))
         }
     }
 
@@ -1857,7 +1864,9 @@ internal class NativeCatalogRepository(
                                 (addonRoutes == null || captured.serviceRoutes?.current() == true)) original
                             else captured.also { if (it.serviceRoutes?.current() != false) installations[addon.id] = it }
                         }
-                    group.copy(streams = group.streams.map { source ->
+                    val origin = if (matched != null) context.pinOrigins[group.base]
+                        else group.pinOrigin ?: SourcePinOrigin.local(group.base)
+                    group.copy(pinOrigin = origin, streams = group.streams.map { source ->
                         // Only the separately admitted repository pool is a standalone torrent.
                         // A missing or ambiguous transport is never resolved by its display name.
                         val installation = matched ?: if (source.isTorrent &&

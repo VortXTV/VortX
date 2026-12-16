@@ -750,7 +750,8 @@ class DetailViewModel(
     private val sourceModel = SourceListModel(viewModelScope, sourceSticky = sourceSticky, comparisonType = type)
     private val sourcePrefs = SourcePreferencesStore(app)
     private val sourcePins = SourcePinStore(app) {
-        ProfileStore.sharedOrNull()?.activeProfileId ?: SourcePinStore.DEFAULT_PROFILE
+        ProfileStore.sharedOrNull()?.takeIf { it.preparedPlaybackAccess != null }?.activeProfileId
+            ?: SourcePinStore.DEFAULT_PROFILE
     }
     private val trackPrefs = TrackPreferencesStore(app)
     private val sourceRequestFence = SourceRequestFence(sourceSticky.currentProfileId())
@@ -2027,6 +2028,8 @@ class DetailViewModel(
         val invalidGeneration = sourceRequestFence.invalidate(profileId)
         dismissServerDownload()
         sourceSticky.onProfileChanged()
+        sourcePins.reload()
+        _pinUi.value = PinUi()
         torbox.reset(invalidGeneration, clearCache = true)
         singularity.reset(invalidGeneration)
         clearServerRequest()
@@ -2141,6 +2144,7 @@ class DetailViewModel(
             episode = episodeNum,
             requestGeneration = request.generation,
         )
+        sourcePins.ensureLoaded()
         val ctx = buildContext(episodeId, contentId, request, advanceHint)
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         lastCtx = ctx
@@ -2598,12 +2602,17 @@ class DetailViewModel(
     /// the source row's long-press menu. A pin is a strong preference (it tops the list + the auto-pick),
     /// never a hard lock; the player failover still hops off it if dead. Mirrors Apple's `pinMenu` actions.
     fun pinSource(source: StreamSource, scope: SourcePinScope) {
-        sourcePins.pin(source, source.addon, scope, pinContext())
+        val request = sourceRequestFence.currentToken() ?: return
+        if (!isRouteAdmissionCurrent() || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
+        val group = visiblePlayerGroups().singleOrNull { group -> group.streams.any { it === source } } ?: return
+        sourcePins.pin(source, group, scope, pinContext())
         onPinsChanged()
     }
 
     /// Remove the entry / global pin. Mirrors Apple's Unpin menu actions.
     fun unpinSource(scope: SourcePinScope) {
+        val request = sourceRequestFence.currentToken() ?: return
+        if (!isRouteAdmissionCurrent() || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         sourcePins.unpin(scope, pinContext())
         onPinsChanged()
     }

@@ -1019,7 +1019,8 @@ class SourceIndexServeSource private constructor(
                 if (seen.add(key)) own.add(s)
             }
             if (own.isEmpty()) return groups
-            return groups + StreamGroup(addon = SourceIndexClient.GROUP_ADDON, streams = own)
+            return groups + StreamGroup(addon = SourceIndexClient.GROUP_ADDON, streams = own,
+                pinOrigin = com.vortx.android.sources.SourcePinOrigin.local(SourceIndexClient.GROUP_ID))
         }
     }
 }

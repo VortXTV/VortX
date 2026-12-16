@@ -2728,7 +2728,7 @@ private fun SourcesSection(
                         sorted.take(take).forEach { source ->
                             val facts = remember(source, reading, countRevision) { StreamRanking.badgeFacts(source, reading) }
                             if (previewFacts == null) previewFacts = facts
-                            val pinned = pin.resolved?.let { SourcePinStore.matches(source, group.addon, it) } == true
+                            val pinned = pin.resolved?.let { SourcePinStore.matches(source, group.pinOrigin, it) } == true
                             val rowMenuIdentity = sourceRowMenuIdentity(group, source)
                             StreamRowWithPinMenu(
                                 source = source,

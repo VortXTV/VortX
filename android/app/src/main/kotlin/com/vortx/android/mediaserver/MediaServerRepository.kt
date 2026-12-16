@@ -537,7 +537,8 @@ object MediaServerRepository {
         }
         return order.mapNotNull { id ->
             val (name, streams) = byServer[id] ?: return@mapNotNull null
-            if (streams.isEmpty()) null else StreamGroup(addon = name, streams = streams)
+            if (streams.isEmpty()) null else StreamGroup(addon = name, streams = streams,
+                pinOrigin = com.vortx.android.sources.SourcePinOrigin.local("mediaserver:" + id))
         }
     }
 

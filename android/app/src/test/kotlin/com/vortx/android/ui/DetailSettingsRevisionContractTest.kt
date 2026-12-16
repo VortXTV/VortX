@@ -42,7 +42,10 @@ class DetailSettingsRevisionContractTest {
 
         val detail = source("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt")
         assertTrue(detail.contains("SourcePinStore(app) {"))
-        assertTrue(detail.contains("ProfileStore.sharedOrNull()?.activeProfileId"))
+        assertTrue(detail.contains("ProfileStore.sharedOrNull()?.takeIf { it.preparedPlaybackAccess != null }?.activeProfileId"))
+        assertTrue(detail.contains("sourcePins.reload()"))
+        assertTrue(detail.contains("sourcePins.ensureLoaded()"))
+        assertTrue(detail.contains("visiblePlayerGroups().singleOrNull { group -> group.streams.any { it === source } }"))
     }
 
     @Test

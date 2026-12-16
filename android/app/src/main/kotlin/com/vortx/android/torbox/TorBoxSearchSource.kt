@@ -958,7 +958,8 @@ class TorBoxSearchSource private constructor(
             }
             if (fresh.isEmpty()) return groups
             Log.d(TAG, "merged ${fresh.size} new row(s) into ${groups.size} group(s)")
-            return groups + StreamGroup(addon = TorBoxSearch.GROUP_ADDON, streams = fresh)
+            return groups + StreamGroup(addon = TorBoxSearch.GROUP_ADDON, streams = fresh,
+                pinOrigin = com.vortx.android.sources.SourcePinOrigin.local(TorBoxSearch.GROUP_ID))
         }
     }
 }

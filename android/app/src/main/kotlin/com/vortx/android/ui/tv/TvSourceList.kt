@@ -637,7 +637,7 @@ private fun TvSourceResultsList(
                 is TvSourceItem.Row -> {
                     val menuKey = tvSourceRowId(entry)
                     val pinned = pin.resolved
-                        ?.let { SourcePinStore.matches(entry.source, entry.addon, it) } == true
+                        ?.let { SourcePinStore.matches(entry.source, entry.pinOrigin, it) } == true
                     Column(modifier = if (reveal?.first == i && reveal?.second == entry.groupKey) Modifier.focusRequester(revealFocus) else Modifier,
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                         TvSourceDepthRow(

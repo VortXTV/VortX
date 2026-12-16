@@ -173,7 +173,10 @@ class CommunityJsProviderSource internal constructor(
                         granted()
                 })
             }
-            return mapped.takeIf { it.isNotEmpty() }?.let { StreamGroup(addon = provider.name, streams = it, base = "community-js:${provider.id}") }
+            return mapped.takeIf { it.isNotEmpty() }?.let {
+                StreamGroup(addon = provider.name, streams = it, base = "community-js:${provider.id}",
+                    pinOrigin = com.vortx.android.sources.SourcePinOrigin.local("jsplugin:" + provider.id))
+            }
         }
 
         /** Appends provider groups after built-in source lanes, then the existing ranker chooses final order. */
