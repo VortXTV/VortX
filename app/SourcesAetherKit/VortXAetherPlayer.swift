@@ -97,6 +97,7 @@ public final class VortXAetherPlayer {
     #if os(iOS)
     var onPictureInPicture: ((NSObject?) -> Void)?
     private weak var pictureSource: AnyObject?
+    private weak var pictureItem: AVPlayerItem?
     private weak var pictureController: AVPictureInPictureController?
     private var pictureRefresh: Task<Void, Never>?
 
@@ -106,10 +107,11 @@ public final class VortXAetherPlayer {
         switch engine.videoRoute {
         case .loopback, .remoteBypass:
             guard let layer = engine.nativePlayerLayer, let player = engine.currentAVPlayer,
-                  layer.player === player, engine.softwarePiPSource == nil else { return nil }
+                  layer.player === player, let item = engine.currentAVPlayerItem,
+                  player.currentItem === item, engine.softwarePiPSource == nil else { return nil }
             return layer
         case .software:
-            guard engine.currentAVPlayer == nil else { return nil }
+            guard engine.currentAVPlayer == nil, engine.currentAVPlayerItem == nil else { return nil }
             return engine.softwarePiPSource
         default: return nil
         }
@@ -118,7 +120,18 @@ public final class VortXAetherPlayer {
     func setPictureInPictureActive(_ active: Bool, controller: NSObject) -> Bool {
         guard pictureController === controller else { return false }
         if active {
-            guard let pictureSource, presentingSource === pictureSource else { return false }
+            // AVPlayer may replace an item in-place before its current-item
+            // observation reaches the main actor. Recheck both identities.
+            guard let pictureSource, presentingSource === pictureSource,
+                  pictureItem === engine.currentAVPlayerItem,
+                  engine.hasFirstFrameReadyForDisplay || engine.pictureInPictureActive else {
+                // A failed start detaches the app's delegate immediately. Retire
+                // this binding too, even if AVKit retains its controller through
+                // a fast ready -> unready -> ready change on the same layer.
+                retirePictureInPicture()
+                schedulePictureInPicture()
+                return false
+            }
         }
         if engine.pictureInPictureActive != active { engine.pictureInPictureActive = active }
         return true
@@ -128,6 +141,7 @@ public final class VortXAetherPlayer {
         pictureRefresh?.cancel()
         pictureRefresh = nil
         pictureSource = nil
+        pictureItem = nil
         let attached = pictureController != nil
         pictureController = nil
         if engine.pictureInPictureActive { engine.pictureInPictureActive = false }
@@ -147,7 +161,9 @@ public final class VortXAetherPlayer {
             default: retirePictureInPicture(); return
             }
             let source = presentingSource
-            if let source, pictureSource === source, pictureController != nil { return }
+            if let source, pictureSource === source, pictureController != nil,
+               pictureItem === engine.currentAVPlayerItem,
+               engine.hasFirstFrameReadyForDisplay || engine.pictureInPictureActive { return }
             retirePictureInPicture()
             guard !isStopping, observationGeneration == generation,
                   let source, presentingSource === source, engine.hasFirstFrameReadyForDisplay,
@@ -160,6 +176,7 @@ public final class VortXAetherPlayer {
             }
             guard let controller else { return }
             pictureSource = source
+            pictureItem = engine.currentAVPlayerItem
             pictureController = controller
             onPictureInPicture?(controller)
         }
@@ -370,7 +387,7 @@ public final class VortXAetherPlayer {
         engine.$hasFirstFrameReadyForDisplay.removeDuplicates().sink { [weak self] ready in
             guard let self else { return }
             #if os(iOS)
-            if ready { schedulePictureInPicture() }
+            schedulePictureInPicture()
             #endif
             if ready { onFirstFrame?() } else { positionIsSettled = false }
             scheduleTimePublication()

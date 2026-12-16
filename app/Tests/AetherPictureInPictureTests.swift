@@ -2,7 +2,7 @@
 // SDK source binding, KVO and callback mailbox are actual production methods.
 import Foundation
 
-final class AVPlayer {}
+final class AVPlayer { var currentItem: AVPlayerItem? }
 final class AVPlayerItem {}
 final class AVPlayerLayer { var player: AVPlayer? }
 protocol AVPictureInPictureControllerDelegate {}
@@ -61,6 +61,12 @@ final class SoftwarePiPSource {
         await drain()
         check("unrelated native layer cannot be claimed", mounted == nil)
         layer.player = player
+        kit.refresh()
+        await drain()
+        check("a layer without a physical item cannot be claimed", mounted == nil)
+        let firstItem = AVPlayerItem()
+        player.currentItem = firstItem
+        engine.currentAVPlayerItem = firstItem
         engine.hasFirstFrameReadyForDisplay = false
         kit.refresh()
         await drain()
@@ -73,6 +79,40 @@ final class SoftwarePiPSource {
         AVPictureInPictureController.supported = true
         engine.videoRoute = .remoteBypass
         await drain()
+        guard let preflight = mounted else { fatalError("initial layer attachment") }
+        preflight.isPictureInPicturePossible = true
+        await drain()
+        let secondItem = AVPlayerItem()
+        player.currentItem = secondItem
+        check("an unreported item swap blocks a tap on the old layer", !driver.startPictureInPicture())
+        engine.currentAVPlayerItem = secondItem
+        engine.hasFirstFrameReadyForDisplay = false
+        await drain()
+        check("an item without a frame stays unavailable on the same layer",
+              mounted == nil && !driver.startPictureInPicture() && !engine.pictureInPictureActive)
+        engine.hasFirstFrameReadyForDisplay = true
+        kit.refresh()
+        await drain()
+        guard let interim = mounted else { fatalError("second layer attachment") }
+        check("a different item requires a different attachment", interim !== preflight)
+        interim.isPictureInPicturePossible = true
+        await drain()
+        let thirdItem = AVPlayerItem()
+        engine.currentAVPlayerItem = thirdItem
+        player.currentItem = thirdItem
+        await drain()
+        check("a same-turn ready item swap still retires the prior controller",
+              interim.delegate == nil && mounted !== interim)
+        guard let unready = mounted else { fatalError("same layer replacement") }
+        unready.isPictureInPicturePossible = true
+        await drain()
+        engine.hasFirstFrameReadyForDisplay = false
+        check("a first-frame reset blocks immediate start without an item swap", !driver.startPictureInPicture())
+        engine.hasFirstFrameReadyForDisplay = true
+        kit.refresh()
+        await drain()
+        check("a rapid readiness reset rebinds even if the old controller is retained",
+              mounted !== unready && mounted?.delegate != nil)
         guard let native = mounted, let callbacks = native.delegate else { fatalError("native attachment") }
         check("a controller alone is insufficient", !driver.isPictureInPicturePossible && !driver.startPictureInPicture())
         native.isPictureInPicturePossible = true
@@ -108,6 +148,7 @@ final class SoftwarePiPSource {
         await drain()
         check("overlapping playback owners fail closed", mounted == nil && software.creations == 0)
         engine.currentAVPlayer = nil
+        engine.currentAVPlayerItem = nil
         await drain()
         guard let sw = mounted else { fatalError("software attachment") }
         sw.isPictureInPicturePossible = true
