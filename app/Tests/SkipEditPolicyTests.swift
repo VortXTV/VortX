@@ -94,6 +94,16 @@ func edit(_ type: String = "movie", _ season: Int? = nil, _ episode: Int? = nil,
     .init(mediaType: type, imdbId: "tt1234567", season: season, episode: episode, kind: kind,
           startSeconds: start, endSeconds: end, durationMs: duration)
 }
+let intro = edit("series", 0, 2, "intro", 1.2, 90, 400_000)
+check("round an eligible estimate to the same precision as the editor",
+      intro.suggestedIntroEnd(estimateMs: 12_450) == 13.7)
+check("do not offer unchanged, absent, too short or unbounded estimates",
+      [nil, -1, 0, 4999, 90_000, 300_001, Int.max].allSatisfy { intro.suggestedIntroEnd(estimateMs: $0) == nil })
+check("an estimate cannot cross the mounted cut",
+      edit("movie", nil, nil, "intro", 35, 40, 45000).suggestedIntroEnd(estimateMs: 12_000) == nil)
+check("only a valid intro contribution with a known cut can offer an estimate",
+      [edit(), edit("series", nil, 2, "intro", 1, 90, 400000), edit("series", 1, 2, "recap", 1, 90, 400000)]
+        .allSatisfy { $0.suggestedIntroEnd(estimateMs: 12_000) == nil })
 check("film and unknown runtime", edit().issue == nil)
 check("season zero is episodic", edit("series", 0, 1, "recap").issue == nil)
 check("movie recap", edit("movie", nil, nil, "recap").issue != nil)

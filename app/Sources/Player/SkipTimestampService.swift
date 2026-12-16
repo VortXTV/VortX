@@ -47,6 +47,14 @@ enum SkipTimestampService {
         UserDefaults.standard.string(forKey: providerKey) ?? "both"
     }
 
+    /// Never ask the network or a different provider for an editing suggestion.
+    static func cachedIntroEstimate(for key: String?) async -> Int? {
+        let selected = provider
+        guard selected == "skipdb" || selected == "both" else { return nil }
+        let estimate = await SkipTimestampStore.shared.introEstimate(for: key)
+        return provider == selected ? estimate : nil
+    }
+
     /// A qualifier corroborates the mounted coordinates. It must never supply missing metadata.
     fileprivate static func title(_ raw: String, season: Int?, episode: Int?) -> String? {
         guard raw.utf8.count <= 48 else { return nil }

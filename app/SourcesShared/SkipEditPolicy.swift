@@ -60,7 +60,7 @@ enum SkipEditPolicy {
     }
 
     /// Keep media type separate from the optional coordinates. An unidentified episode is never a film.
-    struct Submission: Sendable {
+    struct Submission: Sendable, Equatable {
         let mediaType: String
         let imdbId: String
         let season: Int?
@@ -88,6 +88,16 @@ enum SkipEditPolicy {
             guard let startMs, let endMs, endMs > startMs else { return "Check the start and end times." }
             if let durationMs, endMs > durationMs || durationMs > Int32.max { return "Check the stream duration." }
             return nil
+        }
+
+        /// A provider's estimate is an optional editing aid. It never creates a playback skip.
+        func suggestedIntroEnd(estimateMs: Int?) -> Double? {
+            guard kind == "intro", issue == nil, let startMs, let durationMs,
+                  let estimateMs, (5_000...300_000).contains(estimateMs) else { return nil }
+            let suggestedMs = ((startMs + estimateMs + 50) / 100) * 100
+            guard suggestedMs <= durationMs, (5_000...300_000).contains(suggestedMs - startMs) else { return nil }
+            let seconds = Double(suggestedMs) / 1000
+            return abs(seconds - endSeconds) > 3 ? seconds : nil
         }
 
         /// Compatible mirrors have per-kind limits. They must not narrow the primary worker's contract.

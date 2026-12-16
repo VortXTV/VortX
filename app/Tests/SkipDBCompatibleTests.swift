@@ -349,6 +349,16 @@ enum SkipDBCompatibleTests {
         let encoded = try JSONEncoder().encode(disk?.spans)
         let fields = try JSONSerialization.jsonObject(with: encoded, options: .fragmentsAllowed) as? [[String: Any]]
         expect(fields?.compactMap { $0["confidence"] as? Double } == [0.9, 0.42, 0], "disk confidence")
+        let reads = await URLSession.shared.directRequests
+        for provider in ["theintrodb", "unknown", "both", "skipdb"] {
+            UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+            UserDefaults.standard.setVolatileDomain([SkipTimestampService.providerKey: provider],
+                                                    forName: UserDefaults.argumentDomain)
+            let hint = await SkipTimestampService.cachedIntroEstimate(for: owner.skipDBHintCacheKey)
+            expect(hint == (["both", "skipdb"].contains(provider) ? 10000 : nil),
+                   "ignore an estimate from a provider no longer chosen")
+        }
+        expect(await URLSession.shared.directRequests == reads, "checking an estimate never requests markers")
         let expired = SkipTimestampStore.Entry(fetchedAt: Date(timeIntervalSince1970: 0),
                                                spans: [], introEstimateMs: 12000)
         await SkipTimestampStore.shared.store(expired, for: "expired")

@@ -12255,6 +12255,25 @@ struct PlayerScreen: View {
         )
     }
 
+    private func applyIntroEstimate(_ estimate: Int, to draft: SkipEditPolicy.Submission,
+                                    editor: SkipDBClient.Editor, owner: SkipLookupRequestOwner<PlayerLoadToken>) {
+        Task { @MainActor in
+            @MainActor func current() -> Bool {
+                !skipDBSubmitting && skipDBReceipt == nil && skipDBCurrent(editor) &&
+                    skipFetchOwner == owner && currentSkipLookupOwner == owner &&
+                    skipDBIntroEstimateMs == estimate && skipSubmission(editor.meta) == draft
+            }
+            guard current() else { return }
+            let latest = await SkipTimestampService.cachedIntroEstimate(for: owner.skipDBHintCacheKey)
+            guard current() else { return }
+            // An expired offer disappears. A replacement needs its own explicit tap.
+            skipDBIntroEstimateMs = latest
+            if latest == estimate, let end = draft.suggestedIntroEnd(estimateMs: latest) {
+                skipDBEditEnd = end
+            }
+        }
+    }
+
     private func skipDBEditTimeControls() -> AnyView {
         let segDuration = skipDBEditEnd - skipDBEditStart
         return AnyView(
@@ -12300,11 +12319,12 @@ struct PlayerScreen: View {
                         .skipDBTooltip("Use stream end instead")
                     }
 
-                    if skipDBEditType == .intro, let estimateMs = skipDBIntroEstimateMs {
-                        let suggestedEnd = skipDBEditStart + Double(estimateMs) / 1000
-                        if abs(suggestedEnd - skipDBEditEnd) > 3 {
+                    if skipDBEditType == .intro, skipDBReceipt == nil, let estimateMs = skipDBIntroEstimateMs,
+                       let editor = skipDBEditor, let owner = skipFetchOwner {
+                        let draft = skipSubmission(editor.meta)
+                        if let suggestedEnd = draft.suggestedIntroEnd(estimateMs: estimateMs) {
                             Button {
-                                skipDBEditEnd = (suggestedEnd * 10).rounded() / 10
+                                applyIntroEstimate(estimateMs, to: draft, editor: editor, owner: owner)
                             } label: {
                                 HStack(spacing: 3) {
                                     Image(systemName: "wand.and.stars").font(.caption2)
@@ -12833,7 +12853,7 @@ struct PlayerScreen: View {
             apiSkipCandidates = found
             refreshSkipSegments()
             #if !os(tvOS)
-            let estimate = await SkipTimestampStore.shared.introEstimate(for: owner.skipDBHintCacheKey)
+            let estimate = await SkipTimestampService.cachedIntroEstimate(for: owner.skipDBHintCacheKey)
             guard skipFetchAttempt == attempt, skipFetchOwner == owner,
                   owner.canPublish(current: currentSkipLookupOwner, isCancelled: Task.isCancelled) else { return }
             skipDBIntroEstimateMs = estimate
