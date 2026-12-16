@@ -4319,8 +4319,7 @@ struct iOSDetailView: View {
     /// display-filtered, ranked groups + remembered-quality continuity + source pin + confirmed cached-debrid
     /// hashes the source list and `StreamRanking.best` already use, so it lists exactly the sources "Download
     /// best" would have chosen from and the user picks the exact quality to save. Sync: the movie's sources are
-    /// already loaded when the `movieReady`-gated chip fires. The picker's coordinator owns the transfer +
-    /// automatic next-best fallback; nothing here writes to the account / libraryItem docs.
+    /// already loaded when the `movieReady`-gated chip fires. Only the chosen row can start a transfer.
     private func presentMovieDownloadPicker() {
         downloadPicker = DownloadPickerRequest(
             meta: moviePlaybackMeta, episode: nil, groups: rankedMovie().groups,
@@ -4334,7 +4333,7 @@ struct iOSDetailView: View {
     /// display-filtered groups + remembered-quality continuity + source pin + confirmed cached-debrid hashes
     /// the play path uses, tagged with the episode's `DebridEpisode(season:episode:)` so a season-pack link
     /// resolves to the right episode. No-op if meta is missing or nothing settles. The picker's coordinator
-    /// owns the transfer + automatic next-best fallback; nothing here writes to the account / libraryItem docs.
+    /// starts only the chosen source.
     private func presentSeriesDownloadPicker(_ video: CoreVideo) async {
         guard let m = meta else { return }
         // The episode sources requested below are resolved for the owner of the device now.

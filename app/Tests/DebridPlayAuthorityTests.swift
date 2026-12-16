@@ -1145,16 +1145,18 @@ enum DebridPlayAuthorityTests {
             player.contains("providerEvidence: evidence"),
             "TV retains provider facts from selection through episode and source changes")
         check(ios.components(separatedBy: "providers: debridCache.providerSnapshot").count >= 4 &&
-            picker.contains("providers: request.providers") && picker.contains("providers: chain.providers") &&
-            picker.contains("let evidence = providers.evidence(for: head)") &&
-            picker.contains("providerEvidence: evidence") &&
-            picker.contains("guard ref != nil || evidence == nil else { continue }"),
-            "picker and its retry chain keep provider facts and refuse peer downgrade")
-        check(batch.contains("downloadCandidates, episode: ep, providers: job.providers") &&
-            batch.contains("evidence: job.providers.evidence(for: alternate)") &&
-            batch.contains("providerEvidence: plan.evidence") &&
-            batch.contains("guard ref != nil || plan.evidence == nil else { return }"),
-            "batch and one-shot replacement retain matching provider facts")
+            picker.contains("providers: request.providers") &&
+            picker.contains("let evidence = providers.evidence(for: chosen)") &&
+            picker.contains("for: chosen, episode: episode, providerEvidence: evidence, permitsProviderCreate: true") &&
+            picker.contains("guard ref != nil || evidence == nil else { return false }") &&
+            !picker.contains("replacingDownloadID:") && !picker.contains("DownloadStore.shared.$records"),
+            "a single picker selection keeps its provider facts and never arms a replacement")
+        let retry = batch.components(separatedBy: "private func performRetrySwap(").last ?? ""
+        check(batch.contains("[first], episode: ep, providers: job.providers") &&
+            batch.contains("BatchDownloadMirror.find(for: best") &&
+            retry.contains("let fallback = BatchDownloadMirror.directURL(plan.alternate)") &&
+            !retry.contains("resolvedPlaybackRef(") && !retry.contains("prepareTorrentStream("),
+            "only the first batch row reaches the resolver and no retry can start new provider or peer work")
         for (surface, count) in [(ios, 3), (tv, 1)] {
             check(surface.components(separatedBy: "providerEvidence: evidence").count > count &&
                   surface.components(separatedBy: "ref != nil || evidence == nil").count > count,

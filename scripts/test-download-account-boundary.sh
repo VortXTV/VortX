@@ -384,21 +384,23 @@ check(count(sync, 'applyAccountBoundary(') === 2 && count(sync, 'reconcileDownlo
   && count(sync, 'launchDownloadOwner = ') === 1,
   'sign-out publication, adoption and launch are the only download boundaries in the session manager');
 
-// The callers that read the result treat a refused request as not queued.
-for (const file of ['app/SourcesiOS/DownloadQualityPickerView.swift', 'app/SourcesiOS/iOSBatchDownloadCoordinator.swift']) {
-  check(count(read(file), 'if record.state == .failed || DownloadStore.shared.record(id: record.id)?.state == .failed {') === 1,
-    `${file} counts a refused request as not queued`);
-}
-
-// A retry swap drops the failed original only once its replacement was really queued. A refused request's
-// row was never saved, so the stored lookup alone cannot tell it from a queued one.
+// The picker and batch both require a genuine queued transfer. A failed or missing
+// replacement can never consume a failed original.
 const batch = read('app/SourcesiOS/iOSBatchDownloadCoordinator.swift');
+check(batch.includes('if record.state == .failed || DownloadStore.shared.record(id: record.id)?.state == .failed { return .noSource }'),
+  'batch refuses a failed request even if no record was saved');
 const swap = slice(batch, '    private func performRetrySwap(failedRecordID id: UUID, plan: RetryPlan) {', '\n    private func finish(');
 check(ordered(swap, [
+  'plan.owner.isCurrent, plan.owner.allows(plan.alternate)',
+  'row.state == .failed, row.matchesPlayback(plan.pm)',
+  'guard BadSourceAutoRetrySetting.isEnabled(), stillFailed()',
   'let record = await DownloadManager.shared.download(',
-  'record.state != .failed && DownloadStore.shared.record(id: record.id)?.state != .failed else { return }',
+  'nativeOwner: plan.owner',
+  'guard stillFailed(), record.id != id, record.state != .failed',
+  'let saved = store.record(id: record.id), saved.state != .failed',
+  'saved.matchesPlayback(plan.pm), saved.remoteURL == fallback.absoluteString else { return }',
   'DownloadManager.shared.cancel(id: id)',
-]), 'a batch retry swap never drops the failed original for a refused replacement that was never saved');
+]), 'a batch retry never drops the original for a refused, missing, superseded or unrelated replacement');
 
 // A download from a listed source belongs to the owner the list was requested for. The owner is captured
 // when the sources are requested and checked at the tap, never captured fresh at the tap.
@@ -408,10 +410,12 @@ check(pickerRequest.includes('    let owner: NativeDownloadOwner\n') && pickerRe
   'a picker request carries the owner its sources were listed for');
 check(count(picker, 'meta: request.meta, episode: request.episode, owner: request.owner)') === 1,
   'the picker starts a download for the owner its request was built for');
-const pickStart = slice(picker, '    func startDownload(chosen: CoreStream, rankedCandidates: [CoreStream],', '\n    }\n');
-check(ordered(pickStart, ['owner: NativeDownloadOwner', 'guard owner.ownsDevice else { return }', 'owner: owner)'])
-  && !pickStart.includes('NativeDownloadOwner()'),
-  'the picker refuses at the tap once the owner its list was built for left');
+const pickStart = slice(picker, '    static func startDownload(chosen: CoreStream,', '\n    }\n');
+check(ordered(pickStart, ['owner: NativeDownloadOwner', 'owner.allows(chosen)', 'guard current() else { return false }',
+  'await DebridCoordinator.shared.resolvedPlaybackRef(', 'guard current()', 'await DownloadManager.shared.download(',
+  'stream: chosen', 'nativeOwner: owner', 'guard record.state != .failed, let saved = DownloadStore.shared.record(id: record.id)',
+  'saved.state != .failed && saved.matchesPlayback(meta)']) && !pickStart.includes('NativeDownloadOwner()'),
+  'the picker checks the original owner before and after resolution and confirms a saved transfer of the chosen video');
 const ios = read('app/SourcesiOS/iOSDetailView.swift');
 check(count(ios, '@State private var sourcesOwner = NativeDownloadOwner()') === 2 && count(ios, 'sourcesOwner = NativeDownloadOwner()') === 7,
   'the movie page and the episode page each keep the owner their sources were requested for');

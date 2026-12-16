@@ -255,14 +255,19 @@ enum StreamRanking {
         let numberedFileKey: String?
     }
 
+    /// All explicit heights count when deciding whether a file meets a promised minimum.
+    static func minimumEpisodeHeight(_ name: String) -> Int? {
+        // A lower explicit size in the basename wins over marketing labels such as UHD.
+        let sizes = regex(#"(?<![a-z0-9])(?:[0-9]{3,5}x|(?=[0-9]{3,4}p))(2160|1440|1080|720|576|540|480|360|240)p?(?![a-z0-9])"#)
+        return sizes?.matches(in: name, range: NSRange(name.startIndex..., in: name)).compactMap { match in
+            Range(match.range(at: 1), in: name).flatMap { Int(name[$0]) }
+        }.min() ?? (boundedMatch(name, "4k|uhd") ? 2160 : nil)
+    }
+
     static func episodeFile(_ stream: CoreStream) -> EpisodeFile {
         let base = stream.behaviorHints?.filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last
         let name = stripTemplateBlobs(base?.lowercased() ?? "")
-        // A lower explicit size in the basename wins over marketing labels such as UHD.
-        let sizes = regex(#"(?<![a-z0-9])(?:[0-9]{3,5}x|(?=[0-9]{3,4}p))(2160|1440|1080|720|576|540|480|360|240)p?(?![a-z0-9])"#)
-        let height = sizes?.matches(in: name, range: NSRange(name.startIndex..., in: name)).compactMap { match in
-            Range(match.range(at: 1), in: name).flatMap { Int(name[$0]) }
-        }.min() ?? (boundedMatch(name, "4k|uhd") ? 2160 : nil)
+        let height = minimumEpisodeHeight(name)
         let grade = sourceGrade(name) ?? sourceGrade(technicalTags(signature(stream)))
         func key(_ value: String) -> String {
             Data(SHA256.hash(data: Data(value.utf8)).prefix(16)).base64EncodedString()
