@@ -313,6 +313,18 @@ struct MediaServerIdentityBoundaryTests {
                episodePage("tt0903747:1:3", "tt0903747:0:3", 0, 3) == nil &&
                episodePage("tt0903747", "tmdb:94997:1:3", 0, 3) == nil,
                "an IMDb role cannot override another role's contradictory episode or title kind")
+        for (meta, video) in [("tt0903747", " tt0903747:1:3"), ("tt0903747", "tt0903747:0:3\n"),
+                              ("tmdb:94997", "\ttmdb:94997:1:3"), (" local:71", "E3"),
+                              ("local:71", "local:88:1:3"), ("local:71", "local:88:0:3"),
+                              ("local:71", "foreign:0:3"), ("local:71", "other:1:3"),
+                              ("local:71", "local:88:01:03")] {
+            expect(episodePage(meta, video, 0, 3) == nil,
+                   "padded identities and foreign episode pairs cannot be reinterpreted as opaque IDs")
+        }
+        expect(episodePage("kitsu:123", "kitsu:123:17", 2, 5) != nil &&
+               episodePage("local:71", "opaque-value", 1, 3) != nil &&
+               episodePage("local:71", "chapter:3", 1, 3) != nil,
+               "opaque selections and single absolute numbers have no contradictory season pair")
         for (meta, video) in [("tmdb:94997", "tmdb:777:1:2"), ("tmdb:94997", "tmdb:94997:1:3"),
                               ("tmdb:movie:94997", "tmdb:94997:1:2"), ("tmdb:0", "unknown"),
                               ("kitsu:123", "tmdb:94997:1:3"), ("kitsu:123", "tmdb:movie:94997"),

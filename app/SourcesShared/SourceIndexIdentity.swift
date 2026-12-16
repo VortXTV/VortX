@@ -293,21 +293,26 @@ enum SourceIndexIdentity {
               metaID == nil || mediaServerFallbackPart(metaID) != nil else { return false }
         let suffix = ":\(season):\(episode)"
         for case let role? in [metaID, video] {
+            guard role.first?.isWhitespace == false, role.last?.isWhitespace == false else { return false }
             if role.lowercased().hasPrefix("tt"), role.dropFirst(2).first?.isNumber == true {
                 guard let imdb, role == imdb + suffix || (role == metaID && role == imdb) else { return false }
             }
         }
-        if video.lowercased().hasPrefix("tmdb:") || metaID?.lowercased().hasPrefix("tmdb:") == true {
+        let tmdbVideo = video.lowercased().hasPrefix("tmdb:")
+        if tmdbVideo || metaID?.lowercased().hasPrefix("tmdb:") == true {
             guard let rawTarget = mediaServerTarget(metaID: metaID, videoID: video),
                   rawTarget.lookup(imdb: nil, season: season, episode: episode) != nil else { return false }
         }
-        // Other catalogues may use opaque keys, including absolute episode numbers.
-        // Only interpret a pair explicitly attached to this catalogue's title ID.
-        if let meta = metaID, video.hasPrefix(meta + ":"),
-           video.dropFirst(meta.count + 1).contains(":") {
-            return video == meta + suffix
+        if tmdbVideo { return video.hasSuffix(suffix) }
+        if let imdb, video == imdb + suffix { return true }
+        // A single absolute index may follow a catalogue ID. A numeric season
+        // and episode attached to a different parent are never an opaque key.
+        if let meta = metaID, video.hasPrefix(meta + ":") {
+            let tail = video.dropFirst(meta.count + 1)
+            return !tail.isEmpty && (!tail.contains(":") || video == meta + suffix)
         }
-        return true
+        let fields = video.split(separator: ":", omittingEmptySubsequences: false)
+        return fields.count < 3 || !fields.suffix(2).allSatisfy { $0.allSatisfy(\.isNumber) }
     }
 
     /// A media-server merge capability bound to one sealed published token.
