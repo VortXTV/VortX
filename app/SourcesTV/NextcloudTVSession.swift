@@ -54,6 +54,7 @@ final class NextcloudTVSession: ObservableObject {
     @Published private var savedID: UUID?
     private let access: NextcloudTVAccess?
     private var grant: NextcloudTVAccess.Item?
+    private var approval: NextcloudTVAccess.Vacancy?
     var remembered: Bool { savedID != nil }
     var canRemember: Bool { access != nil && grant != nil && !remembered && operation == nil }
     var canRevoke: Bool { access != nil && (remembered || grant != nil) && operation == nil }
@@ -116,7 +117,8 @@ final class NextcloudTVSession: ObservableObject {
         checkLifetime()
         guard canRemember, let access, let grant else { return false }
         do {
-            try access.change(nil, to: grant)
+            try access.change(nil, to: grant, approval: approval)
+            approval = nil
             savedID = grant.id
             notice = .saved
             return true
@@ -182,21 +184,31 @@ final class NextcloudTVSession: ObservableObject {
     @discardableResult
     func revoke() -> Task<Void, Never>? {
         checkLifetime()
-        guard canRevoke else { return nil }
+        guard canRevoke, let access else { return nil }
         do {
             let item = try remembered ? recalled() : grant
             guard let item, let auth = Self.authorization(item.server, item.loginName, item.appPassword),
                   let endpoint = URL(string: item.server + "/ocs/v2.php/core/apppassword") else { throw Failure.refused }
+            let vacant: NextcloudTVAccess.Vacancy
+            if remembered {
+                try removeSaved()
+                vacant = try access.vacancy()
+            } else {
+                guard let approval, try access.vacancy() == approval else { throw NextcloudTVAccess.Failure.unavailable }
+                vacant = approval
+            }
             clear(.entry)
-            if remembered { try removeSaved() }
             deadline = now().advanced(by: .seconds(20))
             notice = .unconfirmed
             return run { [self] id in
-                let reply = try await request(endpoint, method: "DELETE", id: id, login: auth)
-                let meta = try? JSONDecoder().decode(Status.self, from: reply.data).ocs.meta
+                let confirmed = try await access.revoke(vacant) {
+                    let reply = try await request(endpoint, method: "DELETE", id: id, login: auth)
+                    let meta = try? JSONDecoder().decode(Status.self, from: reply.data).ocs.meta
+                    return reply.status == 200 && meta?.status == "ok" && meta?.statuscode == 200
+                }
                 try check(id)
                 clear(.entry)
-                if reply.status == 200, meta?.status == "ok", meta?.statuscode == 200 { notice = .revoked }
+                if confirmed { notice = .revoked }
             }
         } catch {
             clear(.failed)
@@ -216,6 +228,7 @@ final class NextcloudTVSession: ObservableObject {
         operation = nil
         deadline = nil
         grant = nil
+        approval = nil
         root = nil
         trail = []
         choosing = true
@@ -227,6 +240,7 @@ final class NextcloudTVSession: ObservableObject {
         guard generation == id, !Task.isCancelled, admitted() else { throw Failure.refused }
         guard let deadline, now() < deadline else { throw Failure.expired }
         if remembered { _ = try recalled() }
+        if let approval, try access?.vacancy() != approval { throw NextcloudTVAccess.Failure.unavailable }
     }
 
     private func run(_ work: @escaping @MainActor (UUID) async throws -> Void) -> Task<Void, Never> {
@@ -262,6 +276,8 @@ final class NextcloudTVSession: ObservableObject {
         guard !remembered else { return nil }
         notice = nil
         guard let base = Self.instance(address) else { clear(.failed); return nil }
+        do { approval = try access?.vacancy() }
+        catch { notice = .storage; return nil }
         deadline = now().advanced(by: .seconds(300))
         return run { [self] id in try await approve(base, id: id) }
     }

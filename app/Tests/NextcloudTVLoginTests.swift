@@ -336,6 +336,37 @@ enum NextcloudTVLoginTests {
             check(local.keys.isEmpty && !mock.session(ownerSlot).remembered && mock.calls.count == 4,
                   "Both HTTP and nested OCS authentication denials invalidate the saved grant")
         }
+        // Two independently approved screens may receive the same provider app password.
+        // Replacement before dispatch, including save then forget, must retire the stale DELETE.
+        for mode in 0..<5 {
+            let mock = Fixture(), local = LocalAccess()
+            let firstSlot = local.access(mock, account: owner, profile: adult)
+            let secondSlot = local.access(mock, account: owner, profile: adult)
+            let earlier = mock.session(firstSlot), later = mock.session(secondSlot)
+            mock.replies = mock.ok + mock.ok + [(200, #"{"ocs":{"meta":{"status":"ok","statuscode":200},"data":[]}}"#)]
+            await earlier.connect(mock.base)?.value
+            await later.connect(mock.base)?.value
+            check(earlier.canRemember && later.canRemember, "Two approvals with separate owner screens")
+            if mode == 0 { check(earlier.remember(), "Remember the first approval") }
+            if mode == 4 {
+                mock.hold = 7
+                let pending = earlier.revoke()
+                await mock.waitForRequest()
+                check(!later.remember() && local.keys.isEmpty, "Do not save during an in-flight DELETE")
+                mock.held?.resume()
+                await pending?.value
+                check(earlier.notice == .revoked && local.keys.isEmpty, "Held DELETE can finish for the original owner")
+                check(!later.remember() && later.revoke() == nil, "A revoked temporary approval cannot be saved or revoked again")
+                continue
+            }
+            var pending = mode <= 1 ? earlier.revoke() : nil
+            check(later.remember(), "Replace from the second screen before dispatch")
+            if mode == 3 { check(later.forget(), "The slot is empty again, with a new revision") }
+            if mode >= 2 { pending = earlier.revoke() }
+            await pending?.value
+            check(mock.calls.allSatisfy { $0.httpMethod != "DELETE" } && earlier.notice != .revoked &&
+                  mock.session(secondSlot).remembered == (mode != 3), "No stale provider mutation or success")
+        }
         let expiredSave = Fixture(), offline = LocalAccess()
         let unavailable = expiredSave.session(offline.access(expiredSave, account: owner, profile: adult))
         expiredSave.replies = expiredSave.ok
