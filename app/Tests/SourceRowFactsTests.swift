@@ -175,9 +175,11 @@ private func checkResolutionMeasurements(_ failures: inout Failures) {
         ("720p 2.50 GB 👤 2160", "720p", 720),
         ("4K 2.50 GB 👤 720", "4K", 4000),
         ("720 MB", "Other", 100),
+        ("1.720 GB", "Other", 100),
         ("1080.00 GB", "Other", 100),
         ("480p 200 MB 👤 1080", "480p", 480),
-        ("720p 200 MB 👤 12160", "720p", 720)
+        ("720p 200 MB 👤 12160", "720p", 720),
+        ("720p 200 MB 👤 121607", "720p", 720)
     ] {
         let row = pooled(facts)
         failures.check(facts, "quality", StreamRanking.qualityLabel(row), label)
@@ -195,6 +197,9 @@ private func checkResolutionMeasurements(_ failures: inout Failures) {
     failures.check("add-on", "bare resolution", StreamRanking.knownResolution("film.1080.bluray 720 mib"), 1080)
     failures.check("add-on", "disc label", StreamRanking.knownResolution("uhd.bluray.1080p.remux"), 1080)
     failures.check("add-on", "explicit resolution after a count", StreamRanking.knownResolution("seeders: 2160 720p"), 720)
+    failures.check("add-on", "count at end", StreamRanking.knownResolution("720p 👤 1080"), 720)
+    let largeCount = String(repeating: "9", count: 80) + "21607"
+    failures.check("add-on", "long count", StreamRanking.implausibleForResolution("720p 200 mb 👤 " + largeCount), false)
     failures.check("add-on", "AV1 penalty", StreamRanking.score(pooled("720p AV1 👤 2160")), StreamRanking.score(pooled("720p AV1 👤 2159")))
     failures.check("add-on", "tiny 4k file", StreamRanking.implausibleForResolution("2160p 200 mb"), true)
 }

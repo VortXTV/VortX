@@ -953,7 +953,11 @@ enum StreamRanking {
     /// `pattern` matched only at delimiter boundaries: no alphanumeric on either side, so "ts"
     /// can't fire inside DTS, "cam" inside camera, or "hc" inside HEVC tags. Text is lowercase.
     static func boundedMatch(_ text: String, _ pattern: String) -> Bool {
-        matches(text, "(?<![a-z0-9])(?:\(pattern))(?![a-z0-9])")
+        matches(text, boundedPattern(pattern))
+    }
+
+    private static func boundedPattern(_ pattern: String) -> String {
+        "(?<![a-z0-9])(?:\(pattern))(?![a-z0-9])"
     }
 
     /// Theatrical-rip / fake-release class parsed from the stream text, nil for anything
@@ -2117,8 +2121,30 @@ enum StreamRanking {
         return regex("(?i)\(count)|\(size)")
     }()
 
+    private static let heights = [2160, 1440, 1080, 720, 576, 540, 480]
+    private static let heightPatterns = heights.map { ($0, regex(boundedPattern("\($0)p?"))) }
+
+    /// Most labels have an explicit 'p' suffix and ordinary measurements. Only run
+    /// the measurement regex when a number could change a resolution decision.
+    private static func mayMeasureHeight(_ text: String) -> Bool {
+        var digits = 0
+        for byte in text.utf8 {
+            if (48...57).contains(byte) {
+                // The AV1 and small-file checks also recognise 2160 inside a longer
+                // number. Keep the last four digits even for an unbounded input.
+                if digits == 2160 { return true }
+                digits = (digits % 1000) * 10 + Int(byte - 48)
+            } else if digits != 0 {
+                if byte != 112, heights.contains(digits) { return true } // ASCII p
+                digits = 0
+            }
+        }
+        return heights.contains(digits)
+    }
+
     private static func resolutionText(_ text: String) -> String {
-        resolutionMeasurements?.stringByReplacingMatches(
+        guard mayMeasureHeight(text) else { return text }
+        return resolutionMeasurements?.stringByReplacingMatches(
             in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " "
         ) ?? text
     }
@@ -2129,9 +2155,9 @@ enum StreamRanking {
     /// and made best() pick that 1080p file over genuine peers.
     private static func explicitResolution(_ t: String) -> Int? {
         let label = resolutionText(t)
-        for (token, value) in [("2160", 4000), ("1440", 1440), ("1080", 1080),
-                               ("720", 720), ("576", 576), ("540", 540), ("480", 480)] {
-            if boundedMatch(label, "\(token)p?") { return value }
+        let range = NSRange(label.startIndex..., in: label)
+        for (height, pattern) in heightPatterns {
+            if pattern?.firstMatch(in: label, range: range) != nil { return height == 2160 ? 4000 : height }
         }
         return nil
     }
