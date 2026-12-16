@@ -286,6 +286,15 @@ struct SettingsBackupSecretsTests {
         check("private server keys absent from portable domain",
               SettingsBackup.fileDomain(Dictionary(uniqueKeysWithValues: privateKeys.map { ($0, "private") }),
                                         badgeOwnerPrefix: nil).isEmpty)
+        let localProviders: [String: Any] = [
+            "jsProviders.enabled": false,
+            "jsProviders.manifestURL": "https://legacy.invalid/list",
+            "jsProviders.settings.sample": "legacy",
+            "jsProviders.enabled.viewer": false,
+            "jsProviders.manifestURL.viewer": "https://local.invalid/list",
+            "jsProviders.repoName.viewer": "Local",
+            "jsProviders.settings.manifest.sample.digest.viewer": "local"
+        ]
         var seeded: [String: Any] = [
             leakedKey: sessionBlob,
             leakedTraktKey: "SECRET-TOKEN-trakt-zzz",
@@ -308,6 +317,7 @@ struct SettingsBackupSecretsTests {
             "vortx.owner.resumeCache.readdReceipt.v2.11111111-1111-1111-1111-111111111111": ["tt-a": 456],
         ]
         for key in derivedCacheKeys { seeded[key] = "local-cache:\(key)" }
+        seeded.merge(localProviders) { _, value in value }
         UserDefaults.standard.setPersistentDomain(seeded, forName: bundleID)
 
         print("\n=== T1: makeBackup() must not carry the secret (export + push write side) ===")
@@ -315,6 +325,8 @@ struct SettingsBackupSecretsTests {
             print("  FAIL  T1.0 makeBackup threw"); exit(1)
         }
         let backupRaw = rawPayload(backup)
+        check("T1.9 legacy and profile provider settings stay out of exports and sync",
+              localProviders.keys.allSatisfy { !SettingsBackup.isSyncable($0) && backupRaw[$0] == nil })
         check("T1.1 leaked session key absent from encoded payload", backupRaw[leakedKey] == nil,
               "found: \(String(describing: backupRaw[leakedKey]))")
         check("T1.2 leaked trakt key absent (prefix generalises)", backupRaw[leakedTraktKey] == nil)
@@ -349,6 +361,10 @@ struct SettingsBackupSecretsTests {
                 "stremiox.update.dismissedVersion": "v0.5.1",
             ]
         for key in derivedCacheKeys { poisonedDomain[key] = "peer-cache:\(key)" }
+        for key in localProviders.keys {
+            poisonedDomain[key] = key.hasPrefix("jsProviders.enabled") ? true as Any : "peer"
+        }
+        poisonedDomain["jsProviders.enabled.other"] = true
         guard let poisoned = try? SettingsBackup.encode(
             domain: poisonedDomain,
             bundleID: bundleID,
@@ -367,6 +383,10 @@ struct SettingsBackupSecretsTests {
         check("T2.5 incoming derived caches are filtered on read",
               derivedCacheKeys.allSatisfy { decoded[$0] == nil })
         let poisonedAppliedKeys = SettingsBackup.appliedKeys(from: poisoned)
+        check("T2.7 imported provider approvals and configuration never enter the restore baseline",
+              rawPayload(poisoned)["jsProviders.enabled.viewer"] as? Bool == true
+                && !decoded.keys.contains { $0.hasPrefix("jsProviders.") }
+                && !poisonedAppliedKeys.contains { $0.hasPrefix("jsProviders.") })
         check("T2.6 imported baseline omits derived caches but keeps user choices",
               Set(derivedCacheKeys).isDisjoint(with: poisonedAppliedKeys)
                 && poisonedAppliedKeys.contains("vortx.collections.refreshCadence")
@@ -379,6 +399,8 @@ struct SettingsBackupSecretsTests {
             print("  FAIL  T3.0 mergedSyncBlob returned nil"); exit(1)
         }
         let mergedRaw = rawPayload(merged)
+        check("T3.7 sync merge drops both local and incoming provider settings",
+              !mergedRaw.keys.contains { $0.hasPrefix("jsProviders.") })
         check("T3.1 stale secret not carried forward into the pushed blob", mergedRaw[leakedKey] == nil,
               "found: \(String(describing: mergedRaw[leakedKey]))")
         check("T3.2 account's own pref preserved by the merge", mergedRaw["stremiox.accentColor"] != nil)
@@ -489,6 +511,9 @@ struct SettingsBackupSecretsTests {
               derivedCacheKeys.allSatisfy {
                   UserDefaults.standard.string(forKey: $0) == "local-cache:\($0)"
               })
+        check("T8.5 actual restore preserves provider settings and cannot opt in another viewer",
+              localProviders.allSatisfy { SettingsDirtyKeys.valuesEqual(UserDefaults.standard.object(forKey: $0.key), $0.value) }
+                && UserDefaults.standard.object(forKey: "jsProviders.enabled.other") == nil)
 
         print("\n=== T9: native legacy conversion cursors are per-device bookkeeping ===")
         testNativeLegacyConversionCursor(bundleID: bundleID)

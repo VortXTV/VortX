@@ -154,6 +154,9 @@ enum SettingsBackup {
     /// VortXSyncManager writes on push and applies on pull. The blob was never its transport.
     static let deviceLocalKeyPrefixes: [String] = [
         "vortx.sync.",
+        // Provider consent belongs to this device. Keep manifest URLs and settings local too,
+        // including the older keys that predate account and profile scoping.
+        "jsProviders.",
         // A local colour overlay. The profile keeps its portable, built-in appearance.
         "vortx.localTheme.v1.",
         // Never move an install identity, legacy unclaimed collection or private
