@@ -225,6 +225,7 @@ for (const tv of [true, false]) {
       await press(host, '[data-action="toggle-sources"]');
       const stale = host.querySelector(".stream");
       const field = search(host, "a 1080p");
+      assert.match(host.querySelector("#source-search-help").textContent, /a… and 1080p…/);
       assert.match(host.textContent, /Every word must match/);
       assert.equal(host.querySelector(".source-count").textContent, "1 of 4 sources");
       assert.equal(host.querySelectorAll(".stream").length, 1);
@@ -240,6 +241,7 @@ for (const tv of [true, false]) {
       assert.equal(host.querySelectorAll(".stream").length, 4);
       search(host, "dolby vision 4k");
       await press(host, '[data-action="quick-menu"][data-menu="codec"]');
+      assert.ok(host.querySelector("#source-search-help").textContent.includes("(dv or dovi or dolbyvision) and (4k or 2160 or 2160p)"));
       assert.equal(host.querySelector('input.source-query').value, "dolby vision 4k");
       assert.match(host.textContent, /HEVC \/ H.265 \(1\)/);
       await press(host, '[data-action="quick-pick"][data-facet="hevc"]');

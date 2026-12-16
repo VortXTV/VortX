@@ -4106,6 +4106,11 @@ struct CoreStreamList: View {
                                 .modifier(DetailMoveCommandHandler(action: sourceMoveHandler(from: .lower, state: actionState)))
                         }
                         SourceQuickFilterHelp()
+                        if sourceList.quickFilters.search.isActive {
+                            Text(verbatim: sourceList.quickFilters.search.explanation)
+                                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         if visibleCount == 0 {
                             Text("No sources match these list filters.")
                                 .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)

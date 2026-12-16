@@ -8243,6 +8243,12 @@ struct iOSSourceList: View {
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if quickFilters.search.isActive {
+                Text(verbatim: quickFilters.search.explanation)
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

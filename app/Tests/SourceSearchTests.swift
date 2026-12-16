@@ -60,6 +60,15 @@ private func index(_ rows: [SearchFixture.Row]) -> SourceQuickFilterPolicy.Index
 
 private func checkQueries(_ fixture: SearchFixture, _ rows: [SearchFixture.Row], _ failures: inout Failures) {
     let index = index(rows)
+    for (text, summary) in [
+        (" --- ", ""),
+        ("Dölby Vision 2160p Kes kes", "(dv or dovi or dolbyvision) and (4k or 2160 or 2160p) and kes…"),
+        ("HDR10", "(hdr10 or hdr10plus)"), ("hdr10+", "hdr10plus…"),
+        ("a b c d e", "a… and b… and c… +2"),
+        (String(repeating: "a", count: 200), String(repeating: "a", count: 24) + "…"),
+    ] {
+        failures.check(text, "explanation", SourceSearch.Query(text).explanation, summary)
+    }
     let documents = rows.map { row in
         SourceSearch.document(addon: row.addon, stream: row.stream,
                               qualityLabel: StreamRanking.qualityLabel(row.stream),

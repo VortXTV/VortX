@@ -20,6 +20,13 @@ internal data class SourceSearchQuery(val text: String = "") {
     /** A query with no terms ("", spaces, punctuation) is no search at all. */
     val isActive: Boolean get() = terms.isNotEmpty()
 
+    /** Show the same alternatives as the matcher. Clip the hint, never the query. */
+    val explanation: String
+        get() = terms.take(3).joinToString(" and ") { term ->
+            SourceSearch.aliases[term]?.joinToString(" or ", "(", ")")
+                ?: term.take(term.offsetByCodePoints(0, minOf(24, term.codePointCount(0, term.length)))) + "…"
+        } + if (terms.size > 3) " +${terms.size - 3}" else ""
+
     /**
      * Every term must match. An alias term needs a whole word from its set; any other term needs a word that
      * starts with it, so "kes" already finds KESTREL while typing.

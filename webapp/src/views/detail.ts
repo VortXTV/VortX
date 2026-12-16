@@ -33,7 +33,7 @@ import {
 import { fetchSkipSegments } from "../lib/skip";
 import type { SourceSort } from "../lib/settings";
 import { fileAlternatives, firstPerAddon, paginateSourceRows, SourcePage, sourceRows, type AddonWindow, type SourceRow } from "../lib/sourcePaging";
-import { EMPTY_SOURCE_SEARCH, SOURCE_SEARCH_QUERY_LIMIT, searchSourceGroups, sourceSearchQuery, type SourceSearchQuery } from "../lib/sourceSearch";
+import { EMPTY_SOURCE_SEARCH, SOURCE_SEARCH_QUERY_LIMIT, searchSourceGroups, sourceSearchExplanation, sourceSearchQuery, type SourceSearchQuery } from "../lib/sourceSearch";
 import { focusedControl, restoreControlFocus, tvFocusOn, type ControlData } from "./detailFocus";
 import { NO_QUICK_FILTERS, SourceQuickFilterIndex, quickFiltersActive, type SourceQuickFilters } from "../lib/sourceQuickFilters";
 import {
@@ -1235,7 +1235,7 @@ function sourceList(filtered: RankedGroup[]): string {
       <button class="chip" data-action="clear-source-search" ${state.sourceSearch.text ? "" : "hidden"}>Clear search</button>
       <span class="source-count small" ${state.sourceListMode === "held" ? "" : 'role="status"'}>${results.count}</span>
     </div>
-    <p id="source-search-help" class="muted small source-help">Every word must match the add-on, release or format. Watch and Quality stay the same.</p>
+    <p id="source-search-help" class="muted small source-help">Every word must match the add-on, release or format. Watch and Quality stay the same. <span class="source-explanation">${escapeHtml(sourceSearchExplanation(state.sourceSearch))}</span></p>
     <div class="source-results">${results.html}</div>`;
 }
 
@@ -1244,6 +1244,7 @@ function bindSourceSearch(host: HTMLElement, owner: DetailState, caret: (number 
   const field = host.querySelector<HTMLInputElement>(".source-query");
   const results = host.querySelector<HTMLElement>(".source-results");
   const count = host.querySelector<HTMLElement>(".source-count");
+  const explanation = host.querySelector<HTMLElement>(".source-explanation");
   const clear = host.querySelector<HTMLButtonElement>('[data-action="clear-source-search"]');
   const snapshot = owner.renderedSources;
   if (!field || !results || !count || !clear || !snapshot) return;
@@ -1264,6 +1265,7 @@ function bindSourceSearch(host: HTMLElement, owner: DetailState, caret: (number 
     // A held episode announces its reason alone until the viewer starts filtering.
     count.setAttribute("role", "status");
     count.textContent = next.count;
+    if (explanation) explanation.textContent = sourceSearchExplanation(owner.sourceSearch);
     clear.hidden = !field.value;
     badgeSizes?.disconnect();
     badgeSizes = fitBadges(host);

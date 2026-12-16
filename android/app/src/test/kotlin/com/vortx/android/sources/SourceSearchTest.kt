@@ -17,6 +17,17 @@ import java.io.File
  * also read, so a search finds the same rows and a sort gives the same order everywhere.
  */
 class SourceSearchTest {
+    @Test
+    fun `query explains alternatives and word prefixes without changing the terms`() {
+        assertEquals("", SourceSearchQuery(" --- ").explanation)
+        assertEquals("(dv or dovi or dolbyvision) and (4k or 2160 or 2160p) and kes…",
+            SourceSearchQuery("Dölby Vision 2160p Kes kes").explanation)
+        assertEquals("(hdr10 or hdr10plus)", SourceSearchQuery("HDR10").explanation)
+        assertEquals("hdr10plus…", SourceSearchQuery("hdr10+").explanation)
+        assertEquals("a… and b… and c… +2", SourceSearchQuery("a b c d e").explanation)
+        assertEquals("a".repeat(24) + "…", SourceSearchQuery("a".repeat(200)).explanation)
+    }
+
     private data class Row(val id: String, val addon: String, val source: StreamSource)
 
     @Test
