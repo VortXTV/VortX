@@ -281,15 +281,16 @@ class NativeNzbSourcesTest {
             val other = fixture.play(repo, alternative)
             try { assertEquals(0L, other.startPositionMs) } finally { other.playbackLease?.close() }
             repo.endPlaybackSession(switched, 30800, 100000).getOrThrow()
-            val picker = mount(0)
+            // Resolving another revision without starting it must not retire the playing edition.
+            val picker = mount(30800)
             repo.endPlaybackSession(picker, 31000, 100000).getOrThrow()
             fixture.access = Any() // Reconfirmed the same viewer, native profile and revision.
             val disabled = mount(0)
             repo.reportProgress(disabled, 32000, 100000).getOrThrow()
             enabled = false
-            assertEquals(2, editionQueries)
+            assertEquals(3, editionQueries)
             mount(0)
-            assertEquals(2, editionQueries)
+            assertEquals(3, editionQueries)
         }
     }
 

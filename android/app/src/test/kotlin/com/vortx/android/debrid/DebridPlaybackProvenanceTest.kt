@@ -182,14 +182,22 @@ class DebridPlaybackProvenanceTest {
             "Result<Playable> = resolveForeground(source, episode, permitsUsenetFallbackCreate = true)"))
         assertTrue(repository.contains("override suspend fun resolveForDownload(source: StreamSource, episode: Episode?): " +
             "Result<Playable> = resolveForeground(source, episode, permitsUsenetFallbackCreate = false, download = true)"))
-        // The detail page's source row is the tap. Automatic play, episode advance, play-best, downloads and
-        // in-player switches keep the plain entry.
+        // A tapped server edition can also be explicit, but cannot reach the provider fallback.
+        assertTrue(repository.contains("check((server != null) == source.isMediaServer)"))
+        assertTrue(repository.contains("server.resolve(source, lifetime::retained) } else " +
+            "com.vortx.android.debrid.withProviderSource(sourceCurrent, read.owner.profileID)"))
         val viewModel = flat("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt")
         assertEquals(1, Regex("resolveExplicitPick\\(").findAll(viewModel).count())
         assertTrue(viewModel.contains("if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)"))
-        assertEquals("only the tapped play passes its manual flag on", 1,
+        assertEquals("only the detail tap and the checked server version may be explicit", 2,
             Regex("explicitPick = ").findAll(viewModel).count())
-        assertTrue(viewModel.contains("resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)"))
+        assertTrue(viewModel.contains("if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)"))
+        assertTrue(viewModel.contains("val choice = PlayerSwitchChoice(source, automatic, switchIsCurrent)"))
+        assertTrue(viewModel.contains("private val explicit = source.isMediaServer && !automatic " +
+            "fun current() = !explicit || gesture?.invoke() == true"))
+        assertTrue(viewModel.contains("if (current()) dispatch(explicit) else"))
+        assertTrue(viewModel.contains("choice.resolve(playAdmission) { explicit -> " +
+            "resolveForOwner(source, episode, actionOwner, explicitPick = explicit)"))
     }
 
     @Test
