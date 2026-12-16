@@ -30,7 +30,9 @@ enum StremioServer {
         // an unavailable control channel or while remote settings are loading.
         if VortxNativeServer.protectedSession != nil { return nil }
         #endif
-        return nativeTransportBase.map { UsenetNodeClient.Endpoint(base: $0) }
+        let publication = UsenetNodeClient.Endpoint.currentPublication
+        let endpoint = nativeTransportBase.map { UsenetNodeClient.Endpoint(base: $0) }
+        return endpoint?.publication == publication ? endpoint : nil
     }
     private static let urlKey = "stremiox.serverURL"
 

@@ -217,6 +217,7 @@ enum AppleDownloadRepairTests {
         static let waited = OSAllocatedUnfairLock(initialState: false)
         static let delayed = OSAllocatedUnfairLock(initialState: false)
         static let resume = DispatchSemaphore(value: 0)
+        static let beforeReply = OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
         override func stopLoading() {}
@@ -250,6 +251,7 @@ enum AppleDownloadRepairTests {
                 data = Data()
             default: preconditionFailure("unexpected child operation")
             }
+            Self.beforeReply.withLock { $0 }?(url.lastPathComponent)
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
@@ -369,6 +371,52 @@ enum AppleDownloadRepairTests {
         restored.close()
         await UsenetNodeClient.OperationLease.settleCancels()
         gate.childExited(replacement)
+        for held in ["create", "capabilities"] {
+            let old = Process(), new = Process()
+            gate.childStarted(old)
+            let accepted = Child.creates.withLock { $0 }
+            Child.beforeReply.withLock { hook in
+                hook = { method in
+                    if method == held {
+                        gate.childExited(old)
+                        gate.childStarted(new)
+                    }
+                }
+            }
+            let stale = try? await child([login])
+            Child.beforeReply.withLock { $0 = nil }
+            precondition(stale == nil, "a late \(held) reply crossed a same-port server restart")
+            precondition(Child.creates.withLock { $0 } == accepted + (held == "create" ? 1 : 0))
+            await UsenetNodeClient.OperationLease.settleCancels()
+            gate.childExited(new)
+        }
+        let old = Process(), new = Process()
+        gate.childStarted(old)
+        let oldEndpoint = UsenetNodeClient.Endpoint(base: "http://127.0.0.1:11470")
+        let mounted = try await child([login])
+        let media = URL(string: "http://127.0.0.1:11470/nzb/stream?key=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")!
+        let wrong = URL(string: "http://127.0.0.1:11470/nzb/stream?key=other")!
+        let read = UsenetNodeClient.OperationLease.nativeAdmission(for: media, lease: mounted)
+        precondition(read?() == true)
+        precondition(!UsenetNodeClient.OperationLease.admitsMedia(media, lease: nil))
+        precondition(!UsenetNodeClient.OperationLease.admitsMedia(wrong, lease: mounted))
+        gate.childExited(old)
+        gate.childStarted(new)
+        precondition(mounted.isClosed && read?() == false)
+        precondition(!UsenetNodeClient.PlaybackSource.incoming(mounted).admits(media, mounted: nil))
+        let accepted = Child.creates.withLock { $0 }
+        let staleStart = try? await UsenetNodeClient.createStream(
+            endpoint: oldEndpoint, nzbURLs: ["https://index.invalid/nzb"], servers: [login],
+            session: session, timeout: 3, ownerIsCurrent: { true })
+        precondition(staleStart == nil && Child.creates.withLock { $0 } == accepted,
+                     "a retained endpoint launched on a replacement child")
+        do {
+            try await mounted.validateOwner()
+            preconditionFailure("retired Mac lease still validates")
+        } catch is CancellationError {}
+        await UsenetNodeClient.OperationLease.settleCancels()
+        gate.childExited(new)
+        print("PASS Mac child replacement blocks late capabilities, creates, action and mounted reads")
         print("PASS Mac child and repair exclusion by provider login, partial overlap, both start orders and uncertain stops")
     }
     #endif

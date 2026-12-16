@@ -81,6 +81,15 @@ enum UsenetNodeClient {
 
     struct Endpoint: Sendable, Equatable {
         let base: String
+        let publication = Endpoint.currentPublication
+
+        static var currentPublication: UUID? {
+            #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+            return NativeTransportPolicy.MacAdmission.shared.publication
+            #else
+            return nil
+            #endif
+        }
     }
 
     /// A native binding has no HTTP control address, even while its media port is live.
@@ -567,16 +576,26 @@ enum UsenetNodeClient {
         /// A matching loopback address alone says nothing about who launched a
         /// stream. Keep only the issued media URL in its original in-memory lease.
         static func nativeAdmission(for url: URL, lease: OperationLease?) -> (@Sendable () -> Bool)? {
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+            guard url.path == "/nzb/stream",
+                  ["127.0.0.1", "localhost", "::1", "[::1]"].contains(url.host?.lowercased() ?? "") else { return nil }
             #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
-            if VortxNativeServer.protectedSession != nil, url.path == "/nzb/stream",
-               ["127.0.0.1", "localhost", "::1", "[::1]"].contains(url.host?.lowercased() ?? "") {
-                return { [weak lease] in
-                    guard let lease else { return false }
-                    return lease.lock.withLock { lease.mediaURL == url && !lease.closed } && lease.transportIsCurrent()
-                }
-            }
+            let protected = VortxNativeServer.protectedSession != nil
+            #else
+            let protected = false
             #endif
+            #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+            guard protected || NativeTransportPolicy.MacAdmission.shared.protectsMedia else { return nil }
+            #else
+            guard protected else { return nil }
+            #endif
+            return { [weak lease] in
+                guard let lease else { return false }
+                return lease.lock.withLock { lease.mediaURL == url && !lease.closed } && lease.transportIsCurrent()
+            }
+            #else
             return nil
+            #endif
         }
 
         static func admitsMedia(_ url: URL, lease: OperationLease?) -> Bool {
@@ -603,6 +622,7 @@ enum UsenetNodeClient {
 
         fileprivate convenience init(origin: URL, session: URLSession,
                                      ownerIsCurrent: @escaping @Sendable () async -> Bool,
+                                     transportIsCurrent: @escaping @Sendable () -> Bool = { true },
                                      waitForDrain: Bool = false,
                                      retired: @escaping @Sendable (Bool) -> Void = { _ in }) {
             let operation = UUID()
@@ -613,7 +633,7 @@ enum UsenetNodeClient {
             configuration.timeoutIntervalForRequest = 3
             configuration.timeoutIntervalForResource = 3
             let session = URLSession(configuration: configuration)
-            self.init(operation: operation, ownerIsCurrent: ownerIsCurrent, transportIsCurrent: { true }) {
+            self.init(operation: operation, ownerIsCurrent: ownerIsCurrent, transportIsCurrent: transportIsCurrent) {
                 var drained = false
                 defer { session.invalidateAndCancel(); retired(drained) }
                 var request = URLRequest(url: cancelURL)
@@ -624,6 +644,7 @@ enum UsenetNodeClient {
                 // Idempotent UUID cancellation also tombstones an unknown key. Retry only the same
                 // operation, boundedly, if a transient loopback failure loses the acknowledgement.
                 for attempt in 0..<3 {
+                    guard transportIsCurrent() else { return }
                     if let (_, reply) = try? await session.data(for: request, delegate: NoRedirects()),
                        let response = reply as? HTTPURLResponse, response.statusCode == 204 {
                         guard waitForDrain else { return }
@@ -859,7 +880,7 @@ enum UsenetNodeClient {
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         try await createStream(base: endpoint.base, nzbURLs: nzbURLs, servers: servers, session: session,
                                timeout: timeout, routeDeadline: routeDeadline, selection: selection, onRelease: onRelease,
-                               segmentHealth: segmentHealth,
+                               segmentHealth: segmentHealth, publication: endpoint.publication,
                                ownerIsCurrent: ownerIsCurrent)
     }
 
@@ -869,8 +890,13 @@ enum UsenetNodeClient {
                              timeout: TimeInterval, routeDeadline: ContinuousClock.Instant? = nil, selection: Selection = Selection(),
                              onRelease: (@Sendable (ReleaseReport) -> Void)? = nil,
                              segmentHealth: SegmentHealth? = nil,
+                             publication: UUID? = Endpoint.currentPublication,
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         guard let origin = legacyControlBase(base) else { throw ClientError.unsafeEndpoint }
+        #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+        let admission = NativeTransportPolicy.MacAdmission.shared
+        let transportIsCurrent: @Sendable () -> Bool = { admission.isCurrent(publication) }
+        #endif
         let deadline = try createDeadline(timeout: timeout, route: routeDeadline)
         try Task.checkCancellation()
         guard await ownerIsCurrent() else { throw CancellationError() }
@@ -880,6 +906,9 @@ enum UsenetNodeClient {
         probe.cachePolicy = .reloadIgnoringLocalCacheData
         let admit: @Sendable () async throws -> Void = {
             guard await ownerIsCurrent() else { throw CancellationError() }
+            #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+            guard transportIsCurrent() else { throw CancellationError() }
+            #endif
         }
         let (capabilities, response) = try await createData(probe, session: session, deadline: deadline, admit: admit)
         guard acceptsNativeCapabilities(statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0,
@@ -894,10 +923,11 @@ enum UsenetNodeClient {
         }
         guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
         #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
-        let admission = NativeTransportPolicy.MacAdmission.shared
-        guard let ticket = admission.begin(.child, servers: servers) else { throw CancellationError() }
+        guard let ticket = admission.begin(.child, servers: servers, publication: publication) else {
+            throw CancellationError()
+        }
         let lease = OperationLease(origin: origin, session: session, ownerIsCurrent: ownerIsCurrent,
-                                   waitForDrain: admission.requiresDrain(ticket)) { drained in
+                                   transportIsCurrent: transportIsCurrent, waitForDrain: publication != nil) { drained in
             admission.end(ticket, drained: drained)
         }
         #else
@@ -1019,6 +1049,10 @@ enum UsenetNodeClient {
             }
         }
         guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+        #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+        guard !lease.isClosed else { throw CancellationError() }
+        lease.bindMedia(streamURL)
+        #endif
         return CreatedStream(url: streamURL, lease: lease, postHash: postHash(object["postHash"]))
     }
 }

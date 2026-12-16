@@ -72,19 +72,23 @@ enum NativeTransportPolicy {
             return lock.withLock { conflictLocked(.repair, keys) }
         }
 
-        func begin(_ runtime: Runtime, servers: [String]) -> UUID? {
+        var publication: UUID? { lock.withLock { child?.generation } }
+
+        var protectsMedia: Bool { lock.withLock { child != nil || betweenChildren } }
+
+        func isCurrent(_ publication: UUID?) -> Bool {
+            lock.withLock { !betweenChildren && publication == child?.generation }
+        }
+
+        func begin(_ runtime: Runtime, servers: [String], publication: UUID? = nil) -> UUID? {
             let keys = Self.accounts(servers)
             return lock.withLock {
-                if runtime == .child && betweenChildren { return nil }
+                if runtime == .child && (betweenChildren || publication != child?.generation) { return nil }
                 guard conflictLocked(runtime, keys) == nil else { return nil }
                 let ticket = UUID()
                 active[ticket] = (runtime, keys, child?.generation)
                 return ticket
             }
-        }
-
-        func requiresDrain(_ ticket: UUID) -> Bool {
-            lock.withLock { active[ticket]?.generation != nil }
         }
 
         func end(_ ticket: UUID, drained: Bool = false) {
