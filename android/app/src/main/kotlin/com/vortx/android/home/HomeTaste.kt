@@ -15,8 +15,9 @@ internal class HomeTaste(
     private val current: () -> Viewer?,
     private val read: (String) -> Boolean,
     private val write: (String, Boolean) -> Unit,
+    private val profileAccess: () -> Any?,
 ) {
-    data class Viewer(val account: String, val profile: String, val epoch: PlaybackOwnerToken) {
+    data class Viewer(val account: String, val profile: String, val epoch: PlaybackOwnerToken, val access: Any) {
         val key = MessageDigest.getInstance("SHA-256")
             .digest("home:${account.length}:$account:$profile".toByteArray()).toHexString()
     }
@@ -29,8 +30,13 @@ internal class HomeTaste(
     fun choice(version: Long = changes.value): Choice? {
         val viewer = current() ?: return null
         val enabled = read(viewer.key)
-        if (version != changes.value || !viewer.epoch.isActive) return null
+        if (version != changes.value || !viewer.epoch.isActive || viewer.access !== profileAccess()) return null
         return Choice(viewer, enabled, version)
+    }
+
+    // The profile access stamp also rotates on picker and kids transitions that keep the same ID.
+    fun isLive(permit: Permit): Boolean = permit.choice.let {
+        it.revision == changes.value && it.viewer.epoch.isActive && it.viewer.access === profileAccess()
     }
 
     fun set(choice: Choice, enabled: Boolean) {
@@ -60,13 +66,15 @@ internal class HomeTaste(
                     val token = PlaybackOwnerEpoch.capture() ?: return@viewer null
                     val account = LastStreamStore.confirmedOwner()?.takeIf { it.isNotBlank() } ?: return@viewer null
                     val store = ProfileStore.sharedOrNull() ?: return@viewer null
+                    val access = store.preparedPlaybackAccess ?: return@viewer null
                     val profile = store.active ?: return@viewer null
                     val roster = store.pickerRoster.value ?: return@viewer null
                     if (store.needsPicker || profile.isKids || profiles.getBoolean(ProfileStore.ACTIVE_KIDS_KEY, false) ||
                         roster.account.id != account || roster.activeID != profile.id || roster.needsSelection ||
                         roster.profiles !== store.profiles || !PlaybackOwnerEpoch.isCurrent(token)) return@viewer null
-                    Viewer(account, profile.id, token)
+                    Viewer(account, profile.id, token, access)
                 },
+                profileAccess = { ProfileStore.sharedOrNull()?.preparedPlaybackAccess },
                 read = { key -> runCatching { prefs.getBoolean(key, false) }.getOrDefault(false) },
                 write = { key, enabled -> prefs.edit().putBoolean(key, enabled).apply() },
             )

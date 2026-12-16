@@ -866,10 +866,10 @@ class HomeViewModel internal constructor(
             // native session for every candidate while still checking it before and after the batch.
             // This predicate also runs at the actual IO boundary. Read thread-safe liveness only.
             val prefs = railPreferences ?: return@launch
-            fun current() = isActive && permit.choice.viewer.epoch.isActive &&
-                prefs.taste.revision.value == permit.choice.revision &&
+            fun current() = isActive && prefs.taste.isLive(permit) &&
                 (HomeRail.TOP_PICKS !in prefs.state.value.hidden) == permit.top &&
                 (HomeRail.BECAUSE_YOU_WATCHED !in prefs.state.value.hidden) == permit.watched
+            if (!current()) return@launch
             val library = loaded ?: repo.library().getOrNull()?.items
             if (!current()) return@launch
             if (library == null || currentSuggestions() != permit) {

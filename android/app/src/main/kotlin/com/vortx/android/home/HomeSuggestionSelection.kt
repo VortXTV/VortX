@@ -39,7 +39,10 @@ internal class HomeSuggestionSelection(
             projected.firstOrNull { it.slot == slot }?.items.orEmpty().map { items[it] }
         val first = if (watchedFirst) 1 else 0
         val retained = selected(1 - first, history)
-        return selected(first, picks) to watched?.takeIf { retained.isNotEmpty() }?.copy(items = retained)
+        return selected(first, picks) to watched?.takeIf { retained.isNotEmpty() }?.copy(
+            title = if (history.first() in retained) watched.title else HomeRail.BECAUSE_YOU_WATCHED.title,
+            items = retained,
+        )
     }
 
     companion object {

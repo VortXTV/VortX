@@ -14,12 +14,12 @@ import org.junit.Test
 class HomeTasteTest {
     private fun item(id: String) = MetaItem(id, MediaType.MOVIE, id, watched = true)
     private val owner = ContinueWatchingOwner("profile", "slot", "account", true, 1)
-    private val auth = HomeTaste.Viewer(owner.principal, owner.profileId, PlaybackOwnerToken())
+    private val auth = HomeTaste.Viewer(owner.principal, owner.profileId, PlaybackOwnerToken(), Any())
 
     @Test fun consentRequiresExactLiveViewerAndHistory() {
         var viewer: HomeTaste.Viewer? = auth
         val saved = mutableMapOf<String, Boolean>()
-        val taste = HomeTaste({ viewer }, { saved[it] == true }, { key, value -> saved[key] = value })
+        val taste = HomeTaste({ viewer }, { saved[it] == true }, { key, value -> saved[key] = value }, { viewer?.access })
         val original = taste.choice()!!
         assertFalse(original.enabled)
         assertNull(taste.permit(owner, emptySet()))
@@ -50,6 +50,20 @@ class HomeTasteTest {
         val beforeHide = taste.permit(owner, emptySet())!!
         taste.visibilityChanged()
         assertNotEquals(beforeHide, taste.permit(owner, emptySet()))
+    }
+
+    @Test fun aPickerRoundTripRetiresTheOriginalIOPermissionEvenForTheSameViewer() {
+        var access: Any? = auth.access
+        val taste = HomeTaste({ access?.let { auth.copy(access = it) } }, { true }, { _, _ -> }, { access })
+        val before = taste.permit(owner, emptySet())!!
+        assertTrue(taste.isLive(before))
+        access = null
+        assertFalse(taste.isLive(before))
+        access = Any()
+        assertFalse(taste.isLive(before))
+        val after = taste.permit(owner, emptySet())!!
+        assertNotEquals(before, after)
+        assertTrue(taste.isLive(after))
     }
 
     @Test fun ownerAndRevocationFenceBothProvidersAndTheirCaches() = runBlocking {
@@ -129,7 +143,9 @@ class HomeTasteTest {
         val normal = selection.visible(enabled, top, history, interest, false)
         assertEquals(listOf(second, first), normal.first)
         assertEquals(listOf(third), normal.second?.items)
+        assertEquals(HomeRail.BECAUSE_YOU_WATCHED.title, normal.second?.title)
         val swapped = selection.visible(enabled, top, history, interest, true)
+        assertEquals(history.title, swapped.second?.title)
         assertEquals(listOf(first), swapped.first)
         assertEquals(listOf(second, third), swapped.second?.items)
         val hidden = selection.visible(enabled.copy(watched = false), top, history, emptyList(), true)
@@ -152,6 +168,15 @@ class HomeTasteTest {
         val top = TopPicksModel { seen += it.id; listOf(item("tt0000008")) }
         top.refresh(mixed, emptyList())
         assertEquals(listOf(valid.id, valid.id), seen)
+    }
+
+    @Test fun rejectedFirstBucketCannotNameAnotherSeedsSuggestions() = runBlocking {
+        val first = item("tt0000001").copy(name = "First")
+        val second = item("tt0000002").copy(name = "Second")
+        val model = BecauseYouWatchedModel { if (it == first) listOf(second) else listOf(item("tt0000011")) }
+        val row = model.refresh(listOf(first, second), emptyList()).rail
+        assertEquals("Because you watched Second", row?.title)
+        assertEquals(listOf("tt0000011"), row?.items?.map { it.id })
     }
 
     @Test fun strictSelectionRejectsUntrustedSlots() {

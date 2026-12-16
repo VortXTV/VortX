@@ -105,26 +105,28 @@ internal class BecauseYouWatchedModel(
         val seedIds = resolvedSeeds.mapTo(hashSetOf()) { it.type to it.id }
         val added = hashSetOf<Pair<MediaType, String>>()
         val merged = ArrayList<MetaItem>(MAX_ITEMS)
+        var primary: MetaItem? = null
         val maxDepth = buckets.maxOfOrNull(List<MetaItem>::size) ?: 0
         outer@ for (depth in 0 until maxDepth) {
-            for (bucket in buckets) {
+            for ((index, bucket) in buckets.withIndex()) {
                 val item = bucket.getOrNull(depth) ?: continue
                 val key = item.type to item.id
                 if (key in owned || key in seedIds || !added.add(key)) continue
+                if (primary == null) primary = resolvedSeeds[index]
                 merged += item
                 if (merged.size == MAX_ITEMS) break@outer
             }
         }
 
         if (!live()) return retire()
-        if (merged.isEmpty()) {
+        if (merged.isEmpty() || primary == null) {
             signature = null
             return BecauseYouWatchedRefresh(cachedRail, changed = visibleBefore != cachedRail)
         }
         return replace(
             Catalog(
                 id = BECAUSE_YOU_WATCHED_CATALOG_ID,
-                title = "Because you watched ${resolvedSeeds.first().name}",
+                title = "Because you watched ${primary.name}",
                 items = merged,
             ),
             nextSignature,
