@@ -44,6 +44,11 @@ internal data class BadgePatch(
 ) {
     val isEmpty get() = style == null && seen == null && tints == null
 
+    fun difference(previous: BadgePatch?) = BadgePatch(
+        style.takeUnless { it == previous?.style }, seen.takeUnless { it == previous?.seen },
+        tints.takeUnless { it == previous?.tints },
+    )
+
     fun appliedTo(old: BadgePreferences) =
         BadgePreferences(style ?: old.style, seen ?: old.seen, tints ?: old.tints)
 
@@ -93,6 +98,39 @@ internal class BadgeKeys private constructor(private val suffix: String) {
             val scope = "badges|${owner.length}|$owner|$profile"
             val bytes = MessageDigest.getInstance("SHA-256").digest(scope.toByteArray())
             return BadgeKeys(bytes.joinToString("") { "%02x".format(it) })
+        }
+    }
+}
+
+/** Only a current native record can be the basis of a picker edit. */
+internal data class NativeBadgeRecord(val id: String, val revision: Long, val values: BadgePatch) {
+    fun action(change: BadgePatch): JSONObject {
+        require(!change.isEmpty)
+        val edits = org.json.JSONArray()
+        fun field(name: String, value: Any) { edits.put(JSONObject().put("field", name).put("value", value)) }
+        change.style?.let { field("badgeStyle", it) }
+        change.seen?.let { field("badgeStyleChooserSeen", it) }
+        change.tints?.let { field("badgeTints", JSONObject(it)) }
+        return JSONObject().put("type", "patch_profile").put("id", id).put("edits", edits)
+    }
+
+    fun acknowledges(change: BadgePatch): Boolean =
+        (change.style == null || change.style == values.style) &&
+            (change.seen == null || change.seen == values.seen) &&
+            (change.tints == null || change.tints == values.tints)
+
+    companion object {
+        fun read(profile: JSONObject?, id: String): NativeBadgeRecord? {
+            if (profile == null || id.isBlank() || profile.opt("id") != id || profile.opt("deleted") != false ||
+                profile.optJSONObject("parental")?.opt("kids") != false) return null
+            val revision = when (val value = profile.opt("rev")) {
+                is Int -> value.toLong()
+                is Long -> value
+                else -> return null
+            }
+            if (revision < 0) return null
+            val settings = profile.optJSONObject("settings") ?: return null
+            return NativeBadgeRecord(id, revision, BadgePatch.read(settings))
         }
     }
 }

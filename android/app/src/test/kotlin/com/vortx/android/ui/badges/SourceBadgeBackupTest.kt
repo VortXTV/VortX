@@ -1,6 +1,7 @@
 package com.vortx.android.ui.badges
 
 import com.vortx.android.backup.SettingsBackup
+import com.vortx.android.engine.NativeSourceBadges
 import com.vortx.android.profile.AdmittedPickerRoster
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.sync.SessionOwnerSnapshot
@@ -37,6 +38,79 @@ class SourceBadgeBackupTest {
             assertEquals("""{"audio":"#FF0033","size":"${hex.uppercase()}"}""", one.tintJson)
             assertTrue(BadgePatch.change(one, one).isEmpty)
         }
+    }
+
+    @Test fun onlyExactFeatureReceiptsPermitNativeProjection() {
+        val reply = """{"kind":"profile_features","badgeSettingsVersion":1}"""
+        assertTrue(NativeSourceBadges.accepts(reply))
+        listOf("", "{}", """{"kind":"profile_features"}""", reply.replace(":1", ":1.0"),
+            reply.replace(":1", ":true"), reply.replace(":1", ":2"), reply.replace(":1", """:1,"extra":1"""),
+            reply.replace(":1", """:1,"badgeSettingsVersion":1""")).forEach { assertFalse(NativeSourceBadges.accepts(it)) }
+    }
+
+    @Test fun onlyLiveAdultOwnsSparseBadgeReadsAndEdits() {
+        val record = JSONObject("""{"id":"first","rev":0,"deleted":false,"parental":{"kids":false},"settings":{
+            "badgeTints":{"audio":"#ffffff","Audio":"#000000"},"badgeStyle":"plain"}}""")
+        val selected = checkNotNull(NativeBadgeRecord.read(record, "first"))
+        assertNull(NativeBadgeRecord.read(record, "second"))
+        assertEquals(BadgePatch("plain", null, mapOf("audio" to "#FFFFFF")), selected.values)
+        val before = BadgePreferences("plain", true, mapOf("codec" to "#777777", "audio" to "#444444"))
+        val final = selected.values.appliedTo(before)
+        assertEquals(BadgePreferences("plain", true, mapOf("audio" to "#FFFFFF")), final)
+        val delta = BadgePatch.change(before, final)
+        val edit = selected.action(delta)
+        assertEquals("first", edit.opt("id"))
+        assertEquals("patch_profile", edit.opt("type"))
+        val edits = edit.getJSONArray("edits")
+        assertEquals(1, edits.length())
+        assertEquals("badgeTints", edits.getJSONObject(0).opt("field"))
+        assertEquals("#FFFFFF", edits.getJSONObject(0).getJSONObject("value").opt("audio"))
+        assertTrue(selected.acknowledges(delta))
+        assertFalse(selected.acknowledges(BadgePatch(seen = true)))
+        assertFalse(selected.acknowledges(BadgePatch(tints = emptyMap())))
+        assertNotEquals(selected, NativeBadgeRecord.read(record.put("rev", 1L), "first"))
+        assertNull(NativeBadgeRecord.read(record.put("rev", 1.0), "first"))
+        assertNull(NativeBadgeRecord.read(record.put("rev", -1), "first"))
+        assertNull(NativeBadgeRecord.read(record.put("rev", 2).put("deleted", true), "first"))
+        record.put("deleted", false).getJSONObject("parental").put("kids", true)
+        assertNull(NativeBadgeRecord.read(record, "first"))
+    }
+
+    @Test fun admittedRosterMirrorsOnlyItsOwnLiveAdultAndNeverReplaysOmittedFields() {
+        val account = SessionOwnerSnapshot.Account("A", 1)
+        val profile = UserProfile(id = "first", name = "First", avatar = "A")
+        val other = profile.copy(id = "second")
+        val file = com.vortx.android.profile.LayoutMemoryPreferences()
+        val own = BadgeKeys.forProfile("A", "first")!!
+        val otherKeys = BadgeKeys.forProfile("A", "second")!!
+        val prior = BadgePreferences("plain", true, mapOf("audio" to "#11AA22"))
+        own.write(file, prior)
+        otherKeys.write(file, prior)
+        val mount = Any()
+        fun roster(viewer: UserProfile, pending: Boolean = false) =
+            AdmittedPickerRoster(mount, account, listOf(viewer, other), viewer.id, pending, true)
+        val value = NativeBadgeRecord("first", 1, BadgePatch(tints = emptyMap()))
+        val mirror = BadgeMirror()
+        listOf(null, roster(other), roster(profile.copy(isKids = true)), roster(profile, true)).forEach {
+            mirror.publish(file, it, value)
+            assertNull(mirror.active.value)
+            assertEquals(prior, own.read(file))
+            assertEquals(prior, otherKeys.read(file))
+        }
+        val live = roster(profile)
+        mirror.publish(file, live, value)
+        assertEquals(prior.copy(tints = emptyMap()), own.read(file))
+        assertEquals(prior, otherKeys.read(file))
+        assertEquals(BadgePreferences(), BadgeKeys.forProfile("B", "first")!!.read(file))
+        assertEquals(value, mirror.active.value)
+        own.write(file, prior)
+        mirror.publish(file, live, value.copy(revision = 2))
+        assertEquals(prior, own.read(file))
+        mirror.publish(file, live, value.copy(revision = 3, values = BadgePatch("classic")))
+        assertEquals(prior.copy(style = "classic"), own.read(file))
+        mirror.publish(file, live, null)
+        assertNull(mirror.active.value)
+        assertEquals(prior.copy(style = "classic"), own.read(file))
     }
 
     @Test fun aLateDialogCannotAnswerForAnotherProfileOrReopenedAccount() {

@@ -1,8 +1,13 @@
 package com.vortx.android.profile
 
+import com.vortx.android.ui.badges.BadgePatch
+import com.vortx.android.ui.badges.NativeBadgeRecord
+
 /** Synchronous durable command boundary used by the existing profile UI only in native mode. */
 internal interface NativeProfileGateway {
-    data class Projection(val profiles: List<UserProfile>, val activeID: String)
+    data class Projection(val profiles: List<UserProfile>, val activeID: String, val badges: NativeBadgeRecord? = null)
+    fun saveBadges(mount: Any, expected: NativeBadgeRecord, change: BadgePatch, current: () -> Boolean): Projection =
+        error("Native badge settings are unavailable")
     /** Worker-captured metadata only. Publication must not read Session or secure storage. */
     class PreparedProjection(val projection: Projection, val requiresRecovery: Boolean = false, private val admission: (() -> Unit) -> Boolean) {
         fun publishIfCurrent(action: () -> Unit): Boolean = admission(action)
