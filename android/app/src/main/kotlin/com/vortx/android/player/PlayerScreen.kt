@@ -2738,23 +2738,23 @@ fun PlayerScreen(
             trackSelectionPhases = trackSelectionPhases.recordAddonAttempt()
             return@LaunchedEffect
         }
-        val fallback = languages.asSequence().mapNotNull { language ->
-            addonSubtitles.firstOrNull { TrackSelector.matches(it.lang, language) }
-        }.firstOrNull() ?: return@LaunchedEffect
-        val original = engine.captureSubtitleSelection() ?: return@LaunchedEffect
         val inventory = addonSubtitles
-        val sub = if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true) &&
+        val useRanking = RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true) &&
             !currentPlayable.isLive && !currentPlayable.isTrailer && !isLocalSession &&
             currentPlayable.downloadedPlaybackAdmission == null && inventory.all { it.originalInstalledBase != null } &&
-            trackViewer != null && trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication))) {
+            trackViewer != null && trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication))
+        val original = engine.captureSubtitleSelection() ?: return@LaunchedEffect
+        val sub = if (useRanking) {
             val settings = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
             fun stillPreferred() = settings.current == trackPreferences && settings.matchAudioSub == matchAudioSub &&
                 settings.prefersAddonSubtitles == preferAddonSubtitles
             if (!stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) }) return@LaunchedEffect
             val before = latestState
-            val chosen = withContext(Dispatchers.Default) {
-                AutomaticCaptionChoice.choose(inventory, fallback, languages, trackPreferences.preferSdh, trackPreferences.rejectTerms)
-            }
+            val (fallback, chosen) = withContext(Dispatchers.Default) {
+                val first = AutomaticCaptionChoice.firstLanguageMatch(inventory, languages) ?: return@withContext null
+                first to AutomaticCaptionChoice.choose(inventory, first, languages, trackPreferences.preferSdh,
+                    trackPreferences.rejectTerms)
+            } ?: return@LaunchedEffect
             if (!trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) ||
                 !stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) } ||
                 inventory !== addonSubtitles || before.audioTracks != latestState.audioTracks ||
@@ -2769,7 +2769,9 @@ fun PlayerScreen(
                 AutomaticCaptionChoice.choose(listOf(fallback), fallback, languages, trackPreferences.preferSdh,
                     trackPreferences.rejectTerms) ?: return@LaunchedEffect
             }
-        } else fallback
+        } else languages.asSequence().mapNotNull { language ->
+            inventory.firstOrNull { TrackSelector.matches(it.lang, language) }
+        }.firstOrNull() ?: return@LaunchedEffect
         // Reserve before mounting: the engine publishes a new inventory for the sidecar, which recomposes
         // this effect. The reservation prevents a second automatic overlay for the same loaded engine.
         trackSelectionPhases = trackSelectionPhases.recordAddonSelection()

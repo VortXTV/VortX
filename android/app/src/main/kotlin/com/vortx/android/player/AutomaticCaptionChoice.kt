@@ -2,6 +2,7 @@ package com.vortx.android.player
 
 import com.vortx.android.engine.VortxJniBindings
 import com.vortx.android.engine.VortxNativeRuntime
+import com.vortx.android.singularity.LanguageIndexClient
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
@@ -19,9 +20,17 @@ internal object AutomaticCaptionChoice {
         val tag = raw.replace('_', '-').lowercase(Locale.ROOT)
         if (!code.matches(tag)) return null
         val primary = tag.substringBefore('-')
-        val base = if (primary.length == 3) TrackSelector.twoLetterFromTable(primary) ?: return null else primary
-        if (base == "un") return null
+        val base = LanguageIndexClient.foldLanguage(primary)?.takeIf { it.length == 2 && it != "un" } ?: return null
         return base + tag.removePrefix(primary)
+    }
+
+    /** Use the same language identities at the player boundary as inside the chooser. */
+    fun firstLanguageMatch(offers: List<AddonSubtitle>, languages: List<String>): AddonSubtitle? {
+        val ordered = languages.take(32).mapNotNull { language(it)?.substringBefore('-') }
+        return offers.minByOrNull { offer ->
+            val code = language(offer.lang)?.substringBefore('-')
+            ordered.indexOf(code).takeIf { it >= 0 } ?: Int.MAX_VALUE
+        }?.takeIf { language(it.lang)?.substringBefore('-') in ordered }
     }
 
     private fun resolve(query: String): String =

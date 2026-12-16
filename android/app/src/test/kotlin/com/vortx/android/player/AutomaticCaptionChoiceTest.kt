@@ -10,6 +10,19 @@ class AutomaticCaptionChoiceTest {
     private val offers = listOf(offer("zh-Hans", "First"), offer("zh-Hant", "Part.Forced"),
         offer("zh-Hant", "Full"), offer("zh-Hant", "Dialogue.SDH"), offer("en", "English"))
 
+    @Test fun recognizedAliasesKeepTheirExactLanguageWithoutGuessingFromTheFirstTwoLetters() {
+        for ((three, two) in listOf("tam" to "ta", "tel" to "te", "guj" to "gu", "jav" to "jv", "eng" to "en")) {
+            val row = offer(three, "Full")
+            assertSame(three, row, AutomaticCaptionChoice.firstLanguageMatch(listOf(row), listOf(two)))
+            assertSame(three, row, AutomaticCaptionChoice.choose(listOf(row), row, two, false, emptyList()))
+        }
+        for (three in listOf("jav", "tat", "taz", "und")) {
+            val row = offer(three, "Full")
+            assertNull(AutomaticCaptionChoice.firstLanguageMatch(listOf(row), listOf(three.take(2))))
+            assertNull(AutomaticCaptionChoice.choose(listOf(row), row, three.take(2), false, emptyList()))
+        }
+    }
+
     @Test fun aForcedRowCannotChooseTheRegionOrRemoveOtherFullDialogue() {
         val list = listOf(offer("en-US", "Forced"), offer("eng_GB", "Full"), offer("en-CA", "Alternative"))
         assertEquals(list[1], AutomaticCaptionChoice.pick(list, "en", false, emptyList()) { query ->
