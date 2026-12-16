@@ -210,13 +210,18 @@ test("late or empty featured rows recover the original approved results without 
   await flush();
   assert.deepEqual(f.picks(), [card.id]);
   const requests = f.requests.length;
+  assert.equal(f.el("home-restore-picks").hidden, true);
+  f.el("top-picks-body").querySelector("a.poster").focus();
   late.resolve({ metas: [card] });
   await loading;
   assert.deepEqual(f.picks(), []);
+  assert.equal(document.activeElement?.id, "home-taste");
   f.pin(0).click();
   assert.deepEqual(f.picks(), [card.id]);
   assert.equal(f.requests.length, requests);
+  f.el("featured-auto").focus();
   f.pin(0).click();
+  assert.equal(document.activeElement?.id, "featured-auto");
   f.replies.set("one", { metas: [] });
   await f.load(); await flush();
   assert.deepEqual(f.picks(), [card.id]);

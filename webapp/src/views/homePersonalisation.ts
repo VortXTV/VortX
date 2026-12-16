@@ -142,7 +142,8 @@ export function personaliseBoard(
     if (index >= 0) {
       const next = Array.from(picks.querySelectorAll<HTMLElement>("a, button"));
       const exact = same && next.find(link => (link.getAttribute("href") ?? link.getAttribute("data-dismiss-pick")) === same);
-      (exact || next[Math.min(index, next.length - 1)] || restore)?.focus();
+      const fallback = [restore, taste, auto].find(button => button && !button.hidden);
+      (exact || next[Math.min(index, next.length - 1)] || fallback)?.focus();
     }
   }
 
