@@ -1658,3 +1658,42 @@ test("overlapping Live listings keep the chosen provider, guide times and neighb
   favourite.click();
   assert.deepEqual([...saved], previous, "the previous owner cannot edit the new favourite list");
 });
+
+test("a sole catalogue station can still use independent metadata and streams until its board changes", async t => {
+  const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
+  const { parseRoute } = await import("./router.ts");
+  const original = globalThis.fetch, oldHash = location.hash, timer = window.setTimeout;
+  window.setTimeout = () => 1;
+  const detail = document.body.appendChild(document.createElement("section"));
+  t.after(() => { closeDetail(); detail.remove(); globalThis.fetch = original; location.hash = oldHash; window.setTimeout = timer; });
+  const list = make("List", "tv");
+  list.manifest.resources = ["catalog"];
+  const source = make("Station", "tv");
+  source.manifest.resources = ["meta", "stream"];
+  source.manifest.catalogs = [];
+  const providers = [list,source], requests = [];
+  allow(providers);
+  globalThis.fetch = async url => {
+    const {hostname, pathname} = new URL(url);
+    if (pathname.includes("/catalog/")) return Response.json({metas:[{type:"tv",id:"only",name:"Station"}]});
+    if (location.hash !== "#/live") requests.push(hostname);
+    if (pathname.includes("/meta/")) return Response.json({meta:{id:"only",type:"tv",name:"Station"}});
+    return Response.json({streams:[{name:"Shared",url:"https://media.invalid/watch.m3u8"}]});
+  };
+  location.hash = "#/live";
+  renderLive(host, providers);
+  await loadLive(providers);
+  click('[data-action="live-view"][data-view="channels"]');
+  location.hash = host.querySelector('[data-action="live-open"]').getAttribute("href");
+  const route = parseRoute();
+  const selected = liveChannelLookup(route.type, route.id);
+  await openDetail(detail, providers, route.type, route.id, null, selected);
+  await tick(); await tick();
+  assert.deepEqual(requests, ["station.invalid", "station.invalid"]);
+  const oldChoice = detail.querySelector('[data-action="play-best"]');
+  assert.ok(oldChoice, "a valid shared source can be chosen");
+  const before = globalThis.episodePlays?.length ?? 0;
+  allow([source]);
+  await handleDetailClick(oldChoice);
+  assert.equal(globalThis.episodePlays?.length ?? 0, before, "no stale shared source can play after the listing leaves");
+});

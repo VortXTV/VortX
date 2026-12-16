@@ -157,6 +157,7 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
     } };
   };
   const station = visible[index];
+  lookup.allowsSharedSources = station.legacyKey !== undefined;
   lookup.accepts = (key, transport) => key === station.stationKey && transport === station.addonBase && current();
   lookup.programme = (source, now) => {
     if (!current() || !source || station.addonBase !== source ||
