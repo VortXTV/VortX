@@ -7,6 +7,7 @@ import { loadInstalledAddons } from "./lib/store";
 import { actionOf, el } from "./lib/dom";
 import { clearProgress, removeFromLibrary, hideRail, clearHiddenRails, hiddenRailCount, setAccountWatchlist, nativeWatchlistItems } from "./lib/store";
 import { adoptWatchPath, navigate, onRouteChange, parseRoute, type Route } from "./lib/router";
+import { editingKey } from "./lib/playerSeek";
 import { close as closePlayer, isPlayerOpen } from "./lib/player";
 import { isDesktop, primeTorrentServer } from "./lib/desktop";
 import { icon } from "./lib/icons";
@@ -337,8 +338,9 @@ function wireGlobalClicks(): void {
 
   // Escape closes the player, then the detail overlay.
   document.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape") return;
+    if (ev.key !== "Escape" || ev.defaultPrevented) return;
     if (isPlayerOpen()) {
+      if (editingKey(ev)) return;
       closePlayer();
       return;
     }

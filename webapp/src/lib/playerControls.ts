@@ -6,7 +6,7 @@ import { icon } from "./icons";
 import { sourceBadgeSummary } from "./sourceBadges";
 import type { SourceRowFacts } from "./streamRanking";
 import { mountFrameSave, scrubFrames } from "./scrubFrames";
-import { chapterAt, createKeySeek } from "./playerSeek";
+import { chapterAt, createKeySeek, editingKey, playerKey, sameKey, type PlayerKey } from "./playerSeek";
 import { resolveShoulder, type ControllerInputEvent } from "./gamepad";
 import { escapeHtml } from "./dom";
 import { setLabel, setText } from "./domText";
@@ -1167,8 +1167,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       e.stopImmediatePropagation();
       return;
     }
-    const typingTarget = e.target instanceof HTMLElement &&
-      (e.target.isContentEditable || (typeof e.target.matches === "function" && e.target.matches("textarea, select, input:not([type=range]), [role=textbox]")));
+    const typingTarget = editingKey(e);
     if (e.key !== "Escape") {
       if (!typingTarget && navigateSurface(e)) {
         e.preventDefault();
@@ -1529,7 +1528,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     swipe?: { start: number; secondsPerPixel: number; src: string; duration: number };
   } | null = null;
   let heldRate: number | null = null;
-  let heldCode = "";
+  let heldKey: PlayerKey | null = null;
   let suppressClick = false;
   const canGesture = () => previewTime === null && scrubPointer === null && canSeek() && speed.current() && !video.ended;
   const speedAvailable = () => onDemand() && !video.paused && !video.seeking && (video.readyState ?? 4) >= 2;
@@ -1581,7 +1580,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (touchSeek.hasPointerCapture?.(press.id)) touchSeek.releasePointerCapture(press.id);
       preview(null);
     }
-    heldCode = "";
+    heldKey = null;
     ratePill.hidden = true;
     if (heldRate === null) return;
     const restored = setRate(video, heldRate);
@@ -1606,17 +1605,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     rateStatus.textContent = pill.accessibility;
   };
   // The letter H may live on a different physical key. Its label may change before release.
-  const physicalCode = (e: KeyboardEvent) => e.code === "Unidentified" ? "" : e.code;
   const holdKey = (e: KeyboardEvent) => {
     if (heldRate !== null || holdFrom || pinch || !canGesture() || !speedAvailable()) return false;
-    heldCode = physicalCode(e);
+    heldKey = playerKey(e);
     startHold();
     return true;
   };
   const releaseKey = (e: KeyboardEvent) => {
     if (holdFrom || heldRate === null) return;
-    const code = physicalCode(e);
-    if (heldCode && code ? code === heldCode : e.key?.toLowerCase() === "h") endHold();
+    if (heldKey && sameKey(heldKey, e)) endHold();
   };
   const onHoldDown = (e: PointerEvent) => {
     const first = holdFrom;

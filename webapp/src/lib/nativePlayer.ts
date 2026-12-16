@@ -15,6 +15,7 @@ import {
 import type { ControllerInputEvent } from "./gamepad";
 import type { Stream } from "./types";
 import { setLabel, setText } from "./domText";
+import { editingKey, isTypingTarget, playerKey, playerShortcuts, sameKey, type PlayerKey } from "./playerSeek";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import {
   TIME_LABEL_COPY,
@@ -67,6 +68,7 @@ let paused = false;
 let unlisten: (() => void) | null = null;
 let statusTimer: ReturnType<typeof setInterval> | null = null;
 let keyHandler: ((event: KeyboardEvent) => void) | null = null;
+let offKeySeek: (() => void) | null = null;
 let wiredHost: HTMLElement | null = null;
 let gamepadHandler: ((event: ControllerInputEvent) => boolean) | null = null;
 
@@ -172,6 +174,8 @@ function revealChrome(host: HTMLElement): void {
 }
 
 function removeKeyHandler(): void {
+  offKeySeek?.();
+  offKeySeek = null;
   if (keyHandler) document.removeEventListener("keydown", keyHandler, true);
   keyHandler = null;
 }
@@ -240,20 +244,9 @@ async function togglePause(host: HTMLElement): Promise<void> {
   revealChrome(host); // paused, the overlay stays; playing again, the wait before it hides starts again
 }
 
-function isTypingTarget(target: EventTarget | null): boolean {
-  return target instanceof HTMLElement &&
-    (target.isContentEditable || (typeof target.matches === "function" && target.matches("textarea, select, input:not([type=range]), [role=textbox]")));
-}
-
 function isNativeControlTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && typeof target.matches === "function" &&
     target.matches("button, a, [role=button], input[type=range]");
-}
-
-function keyboardShortcutKey(event: KeyboardEvent): string {
-  if (event.key === " ") return "Space";
-  if (typeof event.key === "string" && event.key.length === 1) return event.key.toLowerCase();
-  return event.code;
 }
 
 /** A session that stopped on screen keeps one working control: Back, which closes the player. */
@@ -268,7 +261,7 @@ function wireBackOnly(host: HTMLElement): void {
   };
 }
 
-function wireControls(host: HTMLElement, mine: number, onNextEpisode?: () => void): void {
+function wireControls(host: HTMLElement, mine: number, current: () => boolean, onNextEpisode?: () => void): void {
   wiredHost = host;
   host.onclick = (event) => {
     if (mine !== session) return;
@@ -293,20 +286,50 @@ function wireControls(host: HTMLElement, mine: number, onNextEpisode?: () => voi
     renderClock(host);
     scheduleClock(host);
   });
+  // The native bridge takes relative deltas. Submit the entire hold in one call on release.
+  const keyboardShortcutKey = playerShortcuts();
+  const discrete = new Set(["Space", "k", "KeyK", "n", "KeyN"]);
+  let pending: { key: PlayerKey; seconds: number } | null = null;
+  const cancel = () => { pending = null; };
+  const allowed = (e: KeyboardEvent) => mine === session && current() && host.isConnected &&
+    !host.classList.contains("hidden") && !document.hidden && !isNativeControlTarget(e.target);
+  const modified = (e: KeyboardEvent) => e.altKey || e.ctrlKey || e.metaKey || e.shiftKey;
+  const seek = (event: KeyboardEvent, delta: number): boolean => {
+    if (event.repeat) {
+      if (!pending || !sameKey(pending.key, event)) return false;
+      pending.seconds += delta;
+    } else pending = { key: playerKey(event), seconds: delta };
+    return true;
+  };
+  const release = (event: KeyboardEvent) => {
+    if (!pending || !sameKey(pending.key, event)) return;
+    const { seconds } = pending;
+    cancel();
+    if (allowed(event) && !event.defaultPrevented && !editingKey(event) && !modified(event)) void seekNative(seconds);
+  };
+  document.addEventListener("keyup", release);
+  document.addEventListener("focusin", cancel);
+  document.addEventListener("visibilitychange", cancel);
+  globalThis.addEventListener?.("blur", cancel);
+  globalThis.addEventListener?.("pagehide", cancel);
+  offKeySeek = () => {
+    cancel();
+    document.removeEventListener("keyup", release);
+    document.removeEventListener("focusin", cancel);
+    document.removeEventListener("visibilitychange", cancel);
+    globalThis.removeEventListener?.("blur", cancel);
+    globalThis.removeEventListener?.("pagehide", cancel);
+  };
   keyHandler = (event: KeyboardEvent) => {
-    if (mine !== session || event.defaultPrevented || event.isComposing) return;
-    // Any key shows the overlay and restarts the wait before it hides.
-    revealChrome(host);
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const shortcut = keyboardShortcutKey(event);
-    const isEscape = shortcut === "Escape";
-    if (isTypingTarget(event.target)) {
-      // Keep a text field's Escape local; the app-level document listener would otherwise close the player.
+    if (mine !== session || event.defaultPrevented) return;
+    const isEscape = event.key === "Escape" || event.code === "Escape";
+    if (editingKey(event)) {
       if (isEscape) event.stopImmediatePropagation();
       return;
     }
-    if (!isEscape && isNativeControlTarget(event.target)) return;
-    const discrete = new Set(["Space", "k", "KeyK", "n", "KeyN"]);
+    revealChrome(host);
+    if (modified(event) || (!isEscape && !allowed(event))) return;
+    const shortcut = keyboardShortcutKey(event);
     if (event.repeat && discrete.has(shortcut)) return;
     let handled = true;
     switch (shortcut) {
@@ -322,12 +345,12 @@ function wireControls(host: HTMLElement, mine: number, onNextEpisode?: () => voi
       case "ArrowLeft":
       case "j":
       case "KeyJ":
-        void seekNative(-SEEK_STEP_SECONDS);
+        handled = seek(event, -SEEK_STEP_SECONDS);
         break;
       case "ArrowRight":
       case "l":
       case "KeyL":
-        void seekNative(SEEK_STEP_SECONDS);
+        handled = seek(event, SEEK_STEP_SECONDS);
         break;
       case "n":
       case "KeyN":
@@ -366,7 +389,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     requestedNext = true;
     options.onNextEpisode?.(current);
   };
-  wireControls(host, mine, options.onNextEpisode ? advance : undefined);
+  wireControls(host, mine, () => started && !requestedNext && current() && (options.canControl?.() ?? true),
+    options.onNextEpisode ? advance : undefined);
   clockStyle = clockStyleFor();
   renderTime(host);
   renderClock(host);

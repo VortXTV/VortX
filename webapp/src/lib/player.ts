@@ -3,6 +3,7 @@ import { clearAnimationManifest, clearFrameRendition } from "./animationScale";
 import type { ErrorData } from "hls.js";
 import { el } from "./dom";
 import { cwPosition, recordProgress, captureProgressAdmission } from "./store";
+import { editingKey, playerShortcuts } from "./playerSeek";
 import { getSettings, type SubtitlesMode } from "./settings";
 import { subtitleInstallation, type SubtitleTrack } from "./addon";
 import { seriesSubtitles } from "./seriesSubtitles";
@@ -1320,11 +1321,6 @@ function endSessionMemory(): void {
   resetBingeStreak();
 }
 
-function isTypingTarget(target: EventTarget | null): boolean {
-  return target instanceof HTMLElement &&
-    (target.isContentEditable || (typeof target.matches === "function" && target.matches("textarea, select, input:not([type=range]), [role=textbox]")));
-}
-
 function isPlayerControlTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && typeof target.matches === "function" &&
     target.matches("button, a, [role=button], [role^=menuitem], input[type=range]");
@@ -1339,12 +1335,6 @@ function changeVolume(video: HTMLVideoElement, delta: number): void {
 }
 
 const KEYBOARD_SEEK_SECONDS = 10;
-
-function keyboardShortcutKey(e: KeyboardEvent): string {
-  if (e.key === " ") return "Space";
-  if (typeof e.key === "string" && e.key.length === 1) return e.key.toLowerCase();
-  return e.code || e.key;
-}
 
 /** A player menu or the subtitle ear bar is open: playback shortcuts wait until it closes. */
 function playerPopupOpen(host: HTMLElement): boolean {
@@ -1378,15 +1368,17 @@ function wireKeyboard(
     button.click();
     return true;
   };
+  const keyboardShortcutKey = playerShortcuts();
   const discreteKeys = new Set(["Space", "k", "KeyK", "c", "KeyC", "m", "KeyM", "f", "KeyF", "p", "KeyP", "n", "KeyN", "s", "KeyS", "t", "KeyT", "i", "KeyI"]);
   keyHandler = (e: KeyboardEvent) => {
     const isEscape = e.code === "Escape" || e.key === "Escape";
-    const shortcut = keyboardShortcutKey(e);
     // Do not steal browser/app shortcuts, text editing, or native control activation. A focused seek
     // slider is a div role=slider, so its arrows intentionally continue to use the player shortcut.
-    if (!isCurrentSource() || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey ||
-        e.shiftKey || isTypingTarget(e.target) || (!isEscape && playerPopupOpen(host)) ||
-        (!isEscape && isPlayerControlTarget(e.target)) || (e.repeat && discreteKeys.has(shortcut))) return;
+    if (!isCurrentSource() || e.defaultPrevented || editingKey(e) || e.altKey || e.ctrlKey || e.metaKey ||
+        e.shiftKey || (!isEscape && playerPopupOpen(host)) ||
+        (!isEscape && isPlayerControlTarget(e.target))) return;
+    const shortcut = keyboardShortcutKey(e);
+    if (e.repeat && discreteKeys.has(shortcut)) return;
     let handled = true;
     switch (shortcut) {
       case "KeyH":

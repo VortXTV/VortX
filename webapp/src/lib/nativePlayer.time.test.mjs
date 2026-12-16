@@ -10,14 +10,14 @@ import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 // any key or pointer movement. The shell bridge, the store and the host lookup are stand-ins; the settings and
 // the time label helpers are the real ones.
 
-const bridge = globalThis.__nativeTime = { progress: null, paused: [] };
+const bridge = globalThis.__nativeTime = { progress: null, paused: [], seeks: [] };
 const mocks = {
   "./desktop": `const s = globalThis.__nativeTime;
     export const torrentFile = stream => stream;
     export const nativePlaybackActive = () => true;
     export const playTorrent = async () => true;
     export const stopTorrent = async () => {};
-    export const seekNative = async () => {};
+    export const seekNative = async value => { s.seeks.push(value); };
     export const setNativePaused = async (value) => { s.paused.push(value); };
     export const nativeStatus = async () => ({ state: s.state ?? "playing" });
     export const onNativeProgress = async (callback) => { s.progress = callback; return () => { s.progress = null; }; };`,
@@ -86,13 +86,13 @@ async function withTimers(run) {
   }
 }
 
-async function open() {
+async function open(canControl) {
   now = NOW;
   const host = dom.document.createElement("div");
   host.id = "player";
   dom.document.body.appendChild(host);
   bridge.host = host;
-  await playNative({ infoHash: "a".repeat(40) }, "Clock", { item: { id: "tt1", type: "movie", name: "Clock" } });
+  await playNative({ infoHash: "a".repeat(40) }, "Clock", { canControl, item: { id: "tt1", type: "movie", name: "Clock" } });
   bridge.progress({ positionMs: 600_000, durationMs: 3_000_000 });
   const chrome = () => host.querySelectorAll(".player-close, .player-title, .native-transport");
   return {
@@ -266,5 +266,57 @@ test("a session that stops unexpectedly shows the overlay again and its Back but
     assert.equal(ui.host.classList.contains("hidden"), true, "Back closes the player");
     assert.equal(ui.host.getAttribute("aria-hidden"), "true");
     ui.host.remove();
+  });
+});
+
+test("native keyboard uses local letters and commits one seek on release, never after focus or source changes", async () => {
+  await withTimers(async () => {
+    await open();
+    bridge.paused.length = bridge.seeks.length = 0;
+    const down = (key, code, repeat = false) => document.body.dispatchEvent(keydown(key, { code, repeat }));
+    const up = (key, code) => document.body.dispatchEvent(new FakeEvent("keyup", { key, code, bubbles: true }));
+    down("л", "KeyK");
+    down("л", "KeyK", true);
+    down("x", "KeyK");
+    assert.deepEqual(bridge.paused, [true]);
+    down("д", "KeyL");
+    down("j", "KeyL", true);
+    up("д", "KeyJ");
+    assert.deepEqual(bridge.seeks, []);
+    up("l", "KeyL");
+    up("l", "KeyL");
+    assert.deepEqual(bridge.seeks, [20]);
+    down("j", "");
+    up("j", "");
+    assert.deepEqual(bridge.seeks, [20, -10]);
+    down("j", "KeyJ");
+    const editor = document.createElement("textarea");
+    document.body.appendChild(editor);
+    editor.focus();
+    try {
+      up("j", "KeyJ");
+      down("k", "KeyK");
+      assert.deepEqual(bridge.paused, [true]);
+    } finally {
+      editor.blur();
+      editor.remove();
+    }
+    down("д", "KeyL");
+    let current = true;
+    await open(() => current);
+    down("l", "KeyL", true);
+    up("l", "KeyL");
+    assert.deepEqual(bridge.seeks, [20, -10]);
+    down("l", "KeyL");
+    current = false;
+    up("l", "KeyL");
+    current = true;
+    down("l", "KeyL");
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    up("l", "KeyL");
+    down("l", "KeyL");
+    await closeNative();
+    up("l", "KeyL");
+    assert.deepEqual(bridge.seeks, [20, -10], "revocation, hiding and close retire pending input");
   });
 });

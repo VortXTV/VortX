@@ -1058,3 +1058,64 @@ test("Stay itself cancels Next even with an overlapping preview countdown", asyn
   end(v);
   assert.equal(advances, 0);
 });
+
+test("a seek keeps its physical key and original direction across layouts, then retires at source change", async () => {
+  const writes = watchSeeks(await playEpisode("keyboard"));
+  const down = (key, code, repeat = false) => document.body.dispatchEvent(keydown(key, { code, repeat }));
+  const up = (key, code) => document.body.dispatchEvent(new FakeEvent("keyup", { key, code, bubbles: true }));
+  down("о", "KeyJ");
+  down("l", "KeyJ", true);
+  up("о", "KeyL");
+  assert.equal(waiting(200), 0);
+  assert.deepEqual(writes, [], "same label on a different key is unrelated");
+  up("x", "KeyJ");
+  assert.deepEqual(writes, [580]);
+  down("д", "KeyL");
+  up("д", "Unidentified");
+  fire(200);
+  assert.deepEqual(writes, [580, 590]);
+  down("j", "KeyL");
+  up("l", "KeyL");
+  fire(200);
+  assert.deepEqual(writes, [580, 590, 580], "Latin remapping wins on press");
+  down("д", "KeyL");
+  const replacement = watchSeeks(await playEpisode("keyboard-replacement"));
+  down("l", "KeyL", true);
+  up("l", "KeyL");
+  assert.equal(waiting(200), 0);
+  assert.deepEqual(replacement, []);
+  assert.deepEqual(writes, [580, 590, 580]);
+});
+
+test("player shortcuts work on non-Latin layouts without taking keys from an editor or composition", async () => {
+  const video = await playEpisode("typing");
+  const pause = (key = "л", init = {}) => {
+    const event = keydown(key, { code: "KeyK", ...init });
+    document.body.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  assert.equal(pause(), true);
+  assert.equal(video.paused, true);
+  assert.equal(pause("л", { repeat: true }), false);
+  for (const key of ["x", "é", "Dead", "Process", "Enter"]) assert.equal(pause(key), false, key);
+  for (const init of [{ isComposing: true }, { keyCode: 229 }, { metaKey: true }, { ctrlKey: true },
+    { altKey: true }, { shiftKey: true }, { code: "" }]) assert.equal(pause("л", init), false);
+  const editor = document.createElement("div");
+  editor.setAttribute("role", "textbox");
+  document.body.appendChild(editor);
+  const child = document.createElement("span");
+  editor.appendChild(child);
+  child.focus();
+  try {
+    assert.equal(pause("k"), false, "retargeted event with an editor focused");
+    const key = keydown("k");
+    child.dispatchEvent(key);
+    assert.equal(key.defaultPrevented, false);
+    assert.equal(video.paused, true);
+  } finally {
+    child.blur();
+    editor.remove();
+  }
+  assert.equal(pause("k", { code: "" }), true);
+  assert.equal(video.paused, false);
+});

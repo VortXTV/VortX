@@ -1036,3 +1036,18 @@ test("Save frame requires a verified clear local HLS picture, including for live
   await ui.play({ url, live: true });
   assert.equal(ui.find("#pl-snap").hidden, true, "managed output has no directly attached blob");
 });
+
+test("mirrored bracket keys and non-Latin H keep their physical positions", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play("keyboard");
+  document.body.dispatchEvent(keydown("[", { code: "BracketRight" }));
+  assert.ok(video.playbackRate > 1);
+  document.body.dispatchEvent(keydown("]", { code: "BracketLeft" }));
+  assert.equal(video.playbackRate, 1);
+  document.body.dispatchEvent(keydown("р", { code: "KeyH" }));
+  assert.equal(video.playbackRate, 2);
+  document.body.dispatchEvent(new FakeEvent("keyup", { key: "h", code: "KeyJ", bubbles: true }));
+  assert.equal(video.playbackRate, 2);
+  document.body.dispatchEvent(new FakeEvent("keyup", { key: "р", code: "", bubbles: true }));
+  assert.equal(video.playbackRate, 1);
+});
