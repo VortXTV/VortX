@@ -18,9 +18,18 @@ struct TrackerCheckInReceipt: Equatable, Sendable {
     private let recheckAt = Date().addingTimeInterval(60)
     let expiresAt: Date?
 
-    func valid(at date: Date = Date()) -> Bool {
-        // Never describe the local confirmation lifetime as a provider-reported expiry.
-        date < (expiresAt ?? recheckAt)
+    // The fallback only bounds the local confirmation. Trakt may still have an active check-in.
+    private var deadline: Date { expiresAt ?? recheckAt }
+
+    func valid(at date: Date = Date()) -> Bool { date < deadline }
+
+    func waitForExpiry() async throws {
+        while true {
+            try Task.checkCancellation()
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return }
+            try await Task.sleep(for: .seconds(min(remaining, 86_400)), tolerance: .milliseconds(20))
+        }
     }
 }
 

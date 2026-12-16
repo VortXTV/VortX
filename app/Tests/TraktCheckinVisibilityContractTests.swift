@@ -21,6 +21,15 @@ enum TraktCheckinVisibilityContractTests {
         precondition(model.contains("self?.active = nil"))
         precondition(chip.contains("TraktCheckinModel.canOffer(isSeries: isSeries, season: season, episode: episode)"))
         precondition(chip.contains("private var enabled = false"))
+        guard model.contains("@Published private(set) var active: Active?"),
+              model.contains("self?.active?.receipt == receipt"),
+              model.contains("try await receipt.waitForExpiry()"),
+              chip.contains("if !(await model.cancelActive("),
+              chip.contains("explainExpiry(active, displayed: displayed)"),
+              chip.contains("explainExpiry(shown.receipt, displayed: displayed)"),
+              chip.contains("TraktCheckinModel.confirmation(key: displayed.item) == displayed"),
+              chip.contains("Check Trakt before trying again.")
+        else { throw NSError(domain: "Missing check-in expiry refresh or stale tap guidance", code: 2) }
         print("PASS Trakt check-in initial connection visibility and retained opt-in/session eligibility")
     }
 }

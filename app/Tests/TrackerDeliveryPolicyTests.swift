@@ -17,6 +17,10 @@ import Foundation
         let unknown = TrackerCheckInReceipt(expiresAt: nil)
         precondition(unknown.valid())
         precondition(!unknown.valid(at: Date().addingTimeInterval(61)))
+        precondition(unknown.expiresAt == nil && unknown.valid(at: Date().addingTimeInterval(59)))
+        let future = Date().addingTimeInterval(120)
+        let reported = TrackerCheckInReceipt(expiresAt: future)
+        precondition(reported.valid(at: future.addingTimeInterval(-1)) && !reported.valid(at: future))
 
         let stop = TrackerSample(.stop, position: 899.9, duration: 1_000)
         precondition(!stop.watched)

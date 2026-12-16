@@ -53,7 +53,19 @@ final class TraktCheckinModel: ObservableObject {
     /// clock. A persisted copy would therefore drift out of agreement with Trakt with no way to notice, and
     /// then two records would disagree about the same fact. Instead Trakt stays the sole authority: this is
     /// dropped on relaunch, and the HTTP 409 corrects us for free whenever we are wrong.
-    @Published private(set) var active: Active?
+    @Published private(set) var active: Active? {
+        didSet {
+            expiryTask?.cancel()
+            guard let receipt = active?.receipt else { expiryTask = nil; return }
+            // Publish the label change even when the detail page stays open. Never contact Trakt here.
+            expiryTask = Task { [weak self] in
+                do { try await receipt.waitForExpiry() } catch { return }
+                guard self?.active?.receipt == receipt else { return }
+                self?.active = nil
+            }
+        }
+    }
+    private var expiryTask: Task<Void, Never>?
 
     /// True while a call is in flight, so the button can disable itself rather than fire twice.
     @Published private(set) var working = false

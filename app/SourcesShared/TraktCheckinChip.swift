@@ -62,7 +62,7 @@ struct TraktCheckinChip: View {
                 } message: { shown in
                     Text(conflictMessage(until: shown.receipt.expiresAt))
                 }
-                .alert("Could not check in", isPresented: $showError) {
+                .alert("Trakt check-in", isPresented: $showError) {
                     Button("OK", role: .cancel) {}
                 } message: {
                     Text(errorMessage ?? "Trakt could not be reached.")
@@ -105,7 +105,9 @@ struct TraktCheckinChip: View {
         request = Task {
             guard !Task.isCancelled, stillDisplayed else { return }
             if let active {
-                await model.cancelActive(confirmation: displayed, receipt: active)
+                if !(await model.cancelActive(confirmation: displayed, receipt: active)) {
+                    explainExpiry(active, displayed: displayed)
+                }
                 return
             }
             let outcome = await model.checkIn(confirmation: displayed, id: meta.id, isSeries: isSeries,
@@ -121,8 +123,19 @@ struct TraktCheckinChip: View {
             guard !Task.isCancelled, stillDisplayed else { return }
             let outcome = await model.replaceActive(confirmation: displayed, receipt: shown.receipt, id: meta.id,
                                                     isSeries: isSeries, season: season, episode: episode)
-            handle(outcome, displayed: displayed)
+            if outcome == .unavailable {
+                explainExpiry(shown.receipt, displayed: displayed)
+            } else {
+                handle(outcome, displayed: displayed)
+            }
         }
+    }
+
+    private func explainExpiry(_ receipt: TrackerCheckInReceipt, displayed: TraktCheckinModel.Confirmation) {
+        guard !receipt.valid(), !Task.isCancelled, stillDisplayed,
+              TraktCheckinModel.confirmation(key: displayed.item) == displayed else { return }
+        errorMessage = "This confirmation is out of date. Check Trakt before trying again."
+        showError = true
     }
 
     private func handle(_ outcome: TraktCheckinOutcome, displayed: TraktCheckinModel.Confirmation) {
