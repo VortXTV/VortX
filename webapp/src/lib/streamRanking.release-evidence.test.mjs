@@ -83,7 +83,7 @@ test("a WEB tag can precede a file size and HDRip alone does not add HDR", () =>
   for (const text of ["1080p WEB 1.8 GiB", "Film.1080p.WEB 760MB", "720p WEB · 2 GB"]) {
     assert.equal(sourceOf(ranking.flavorTags(stream("a", { text }))), "WEB", text);
   }
-  for (const text of ["The.Web.2026.1080p", "1080p Web of Lies", "1080p The Web 1.8 GiB", "1080p WEB 2 GB/s"]) {
+  for (const text of ["The.Web.2026.1080p", "1080p Web of Lies", "1080p The Web 1.8 GiB", "1080p WEB 2 GB/s", "1080p GB Web"]) {
     assert.equal(sourceOf(ranking.flavorTags(stream("a", { text }))), "", text);
   }
   assert.ok(!ranking.flavorTags(stream("a", { text: "Film.1080p.HDRip" })).includes("HDR"));
@@ -91,13 +91,25 @@ test("a WEB tag can precede a file size and HDRip alone does not add HDR", () =>
 });
 
 test("file names keep the same WEB evidence for Watch, ranking, badges and variants", () => {
-  for (const [filename, height] of [["Film.1080p.WEB.mkv", "1080p"], ["720p.WEB.AAC-ÉCLAT\n1.9 GB", "720p"]]) {
+  for (const [filename, height] of [["Film.1080p.WEB.mkv", "1080p"], ["720p.WEB.AAC-ÉCLAT\n1.9 GB", "720p"],
+    ["Film.1080p.WEB.mkv\n💾 1.9 GB", "1080p"], ["1080p 760MB WEB.mkv", "1080p"],
+    ["1080p 760 MB WEB.mkv", "1080p"], ["1080p.WEB.DDP5.1.H.264-NIMBUS.mkv", "1080p"],
+    ["720p.WEB.AAC2.0.x264-GROUP.mkv", "720p"], ["1080p.WEB.H.264", "1080p"]]) {
     const row = { url: "https://media.invalid/watch", behaviorHints: { filename } };
     assert.equal(sourceOf(ranking.flavorTags(row)), "WEB", filename);
     assert.equal(ranking.watchLabel(row), height + " · WEB", filename);
     const options = ranking.variantOptions(ranking.rankedGroups(group([row])), height);
     assert.ok(options[0].label.startsWith("WEB"), filename);
     assert.equal(ranking.score(row), ranking.score({ ...row, behaviorHints: { filename: filename.replace(".mkv", "") } }), filename);
+  }
+});
+
+test("container removal cannot change the grade of a standalone WEB label", () => {
+  for (const text of ["WEB.mkv", "720 MB WEB.mkv"]) {
+    const row = stream("a", { text });
+    assert.equal(sourceOf(ranking.flavorTags(row)), "WEB", text);
+    assert.match(ranking.watchLabel(row), / · WEB$/, text);
+    assert.equal(ranking.score(row), ranking.score(stream("a", { text: text.replace(".mkv", "") })), text);
   }
 });
 

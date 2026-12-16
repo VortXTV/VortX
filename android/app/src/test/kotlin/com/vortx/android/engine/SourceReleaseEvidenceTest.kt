@@ -84,6 +84,12 @@ class SourceReleaseEvidenceTest {
             "Film.1080p.WEB.mkv" to "1080p · WEB",
             "720p.WEB.AAC-ÉCLAT\n1.9 GB" to "720p · WEB",
             "1080p WEB 4 GB English" to "1080p · WEB",
+            "1080p GB Web" to "1080p",
+            "1080p 760MB WEB.mkv" to "1080p · WEB",
+            "1080p.WEB.DDP5.1.H.264-NIMBUS.mkv" to "1080p · WEB",
+            "720p.WEB.AAC2.0.x264-GROUP.mkv" to "720p · WEB",
+            "1080p.WEB.H.264" to "1080p · WEB",
+            "Film.1080p.WEB.mkv\n💾 1.9 GB" to "1080p · WEB",
             "1080p The Web 1.8 GiB" to "1080p",
             "1080p Web of Lies" to "1080p",
             "1080p WEB 2 GB/s" to "1080p",
@@ -96,7 +102,7 @@ class SourceReleaseEvidenceTest {
             val source = label.substringAfterLast(" · ", "")
             assertEquals(text, source, StreamRanking.releaseFlavor(item))
             val variants = StreamRanking.variantOptions(listOf(StreamGroup("Fixture", listOf(item))),
-                if ("1080p" in label) "1080p" else "Others")
+                label.substringBefore(" · ").takeIf { it == "1080p" || it == "720p" } ?: "Others")
             assertEquals(text, source == "WEB", "WEB" in variants.single().first)
         }
     }

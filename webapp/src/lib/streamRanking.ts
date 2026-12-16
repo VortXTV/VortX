@@ -697,7 +697,7 @@ const WEB_DOWNLOAD_RE = boundedPattern("web[ ._-]?(?:dl|hd|cap)");
 const WEB_RIP_RE = boundedPattern("web[ ._-]?rip");
 // A title can contain Web. Keep a standalone label, a service tag or a tag
 // following a height, with an optional codec, container or file size.
-const WEB_RE = /(?<![a-z0-9])(?:^\s*web\s*$|amzn[ ._-]web|[gm]i?b\s+web\s*$|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?=\s*$|[\s._-]+(?:aac|eac3|ac3|dts|ddp?|[xh]26[45]|av1|hevc|atmos|hdr10\+?|dv|mkv|mp4|avi|mov|ts|m2ts|webm)(?![a-z0-9])|[\s·]+[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b(?![a-z0-9]|\s*\/)))(?![a-z0-9])/;
+const WEB_RE = /(?<![a-z0-9])(?:^\s*web\s*$|amzn[ ._-]web|[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b\s+web\s*$|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web(?=\s*$|[\s._-]+(?:(?:aac|eac3|ac3|dts|ddp?)(?:[12567][.][01])?|[xh][._-]?26[45]|av1|hevc|atmos|hdr10\+?|dv)(?![a-z0-9])|[\s·]+(?:💾\s*)?[0-9]{1,6}(?:[.,][0-9]{1,3})?\s*[gm]i?b(?![a-z0-9]|\s*\/)))(?![a-z0-9])/;
 const HDTV_RE = boundedPattern("hdtv");
 const DVD_RIP_RE = boundedPattern("dvd[ ._-]?rip");
 
@@ -710,7 +710,9 @@ function releaseClass(t: string): { tag: string; points: number } {
   if (WEB_DOWNLOAD_RE.test(t)) return { tag: "WEB", points: 100 };
   if (WEB_RIP_RE.test(t)) return { tag: "WEB", points: 40 };
   if (HDTV_RE.test(t)) return { tag: "", points: -150 };
-  if (WEB_RE.test(t)) return { tag: "WEB", points: 100 };
+  // Row facts remove the extension. Apply the same rule to the raw text
+  // used by scoring, the picker and Watch, including a size after a file name.
+  if (t.includes("web") && WEB_RE.test(t.replace(CONTAINER_EXTENSION_RE, ""))) return { tag: "WEB", points: 100 };
   if (DVD_RIP_RE.test(t)) return { tag: "", points: -200 };
   return { tag: "", points: 0 };
 }
