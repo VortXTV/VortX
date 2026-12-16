@@ -26,12 +26,26 @@ import os
         return { fence.live.withLock { $0 } && selection() }
     }
 
+    // @Published emits before ProfileStore updates its stored roster or the
+    // visibility mirror. Apply its inheritance rules to that incoming roster.
+    private static func hidden(for viewer: UserProfile, in roster: [UserProfile]) -> Set<String> {
+        let inherited: [String]
+        if !viewer.isOwner, !viewer.usesOwnAccount, let owner = roster.first(where: \.isOwner) {
+            inherited = owner.addonPreferences?.disabledAddonURLsOverride ?? owner.disabledAddons ?? []
+        } else {
+            inherited = viewer.disabledAddons ?? []
+        }
+        let custom = viewer.addonPreferences == nil ? viewer.disabledAddons
+            : viewer.addonPreferences?.disabledAddonURLsOverride
+        return Set(ProfileAddonPreferencesPolicy.disabled(override: custom, inherited: inherited))
+    }
+
     static func capture() -> ProtectedNzbControl.Current? {
         let profiles = ProfileStore.shared
         guard !profiles.needsPicker, let viewer = profiles.active, !viewer.isKids,
               profiles.activeID == viewer.id else { return nil }
         let fence = UsenetViewerFence()
-        let live = fence.live, id = viewer.id, disabled = viewer.disabledAddons
+        let live = fence.live, id = viewer.id, disabled = hidden(for: viewer, in: profiles.profiles)
         profiles.$activeID.dropFirst().sink { next in
             if next != id { live.withLock { $0 = false } }
         }.store(in: &fence.observers)
@@ -41,7 +55,8 @@ import os
         }.store(in: &fence.observers)
         profiles.$profiles.dropFirst().sink { roster in
             guard let active = roster.first(where: { $0.id == id }), !active.isKids,
-                  active.disabledAddons == disabled, profiles.pickedThisLaunch || roster.count == 1 else {
+                  hidden(for: active, in: roster) == disabled,
+                  profiles.pickedThisLaunch || roster.count == 1 else {
                 live.withLock { $0 = false }
                 return
             }

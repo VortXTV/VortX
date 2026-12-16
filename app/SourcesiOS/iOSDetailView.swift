@@ -8056,6 +8056,7 @@ struct iOSSourceList: View {
               stream.ytId == nil, stream.vortxProvider == nil, stream.servers?.isEmpty != false,
               let grant = UsenetRepairAccess.shared.grant, UsenetRepairAccess.shared.accepts(grant),
               let base = origin.engineBase, UsenetDownloadRepair.validLink(base),
+              !ProfileStore.shared.isAddonDisabledForActive(base: base),
               let meta = playbackMeta, !meta.libraryId.isEmpty, !meta.videoId.isEmpty,
               allowsSourceDownload?(stream) == true else { return nil }
         let links = [stream.nzbUrl].compactMap { $0 } + (stream.nzbUrls ?? [])

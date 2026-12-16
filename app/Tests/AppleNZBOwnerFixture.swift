@@ -47,6 +47,11 @@ final class CredentialScopeRegistry: @unchecked Sendable {
         var id = UUID()
         var isKids = false
         var disabledAddons: [String]?
+        var isOwner = false
+        var usesOwnAccount = false
+        #if VORTX_PROTECTED_CONTROL_TEST
+        var addonPreferences: ProfileAddonPreferences? = .init()
+        #endif
     }
     @Published var profiles: [Profile] = [Profile()]
     @Published var activeID: UUID? {
@@ -67,6 +72,9 @@ final class CredentialScopeRegistry: @unchecked Sendable {
         }
     }
 }
+#if VORTX_PROTECTED_CONTROL_TEST
+typealias UserProfile = ProfileStore.Profile
+#endif
 @MainActor final class CoreBridge {
     static let shared = CoreBridge()
     var generation = UUID()

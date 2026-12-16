@@ -104,6 +104,33 @@ enum AppleDownloadRepairTests {
         profiles.profiles.removeLast()
         precondition(!single(), "a newly required picker retires the original operation")
         profiles.pickedThisLaunch = true
+        var owner = UserProfile()
+        owner.isOwner = true
+        profiles.profiles.append(owner)
+        for change in ["ownerOverride", "ownerLegacy", "activeOverride"] {
+            await enable()
+            guard let grant = access.grant, grant.current() else { preconditionFailure("missing shared grant") }
+            switch change {
+            case "ownerOverride":
+                profiles.profiles[1].addonPreferences?.disabledAddonURLsOverride = ["fixture"]
+                profiles.profiles[1].addonPreferences?.disabledAddonURLsOverride = nil
+            case "ownerLegacy":
+                profiles.profiles[1].disabledAddons = ["fixture"]
+                profiles.profiles[1].disabledAddons = nil
+            default:
+                profiles.profiles[0].addonPreferences?.disabledAddonURLsOverride = ["fixture"]
+                profiles.profiles[0].addonPreferences?.disabledAddonURLsOverride = nil
+            }
+            precondition(!grant.current() && !access.accepts(grant), "stale source visibility after " + change)
+        }
+        profiles.profiles[0].addonPreferences?.disabledAddonURLsOverride = []
+        await enable()
+        guard let explicit = access.grant else { preconditionFailure("missing personal grant") }
+        profiles.profiles[1].addonPreferences?.disabledAddonURLsOverride = ["fixture"]
+        precondition(explicit.current(), "an explicitly empty override does not inherit the owner list")
+        profiles.profiles[0].addonPreferences?.disabledAddonURLsOverride = nil
+        precondition(!explicit.current(), "resuming inheritance hid a source")
+        profiles.profiles.removeLast()
         for change in ["picker", "child", "disabledAddon", "disable", "switch", "providers", "gate", "credential"] {
             await enable()
             guard let grant = access.grant else { preconditionFailure("missing grant") }
