@@ -1,5 +1,5 @@
 import type Hls from "hls.js";
-import { clearAnimationManifest } from "./animationScale";
+import { clearAnimationManifest, clearFrameRendition } from "./animationScale";
 import type { ErrorData } from "hls.js";
 import { el } from "./dom";
 import { cwPosition, recordProgress, captureProgressAdmission } from "./store";
@@ -487,11 +487,26 @@ async function mountAndLoad(
   // native playlist, trailer, protected player and live channel on its normal presentation path.
   const animationRoute = item && (item.type === "movie" || item.type === "series") &&
     !opts.live && opts.sourcePresentation && guard && isHls(url) && /^https:\/\//i.test(url) && opts.animationEligible?.(url);
-  let animationStream: Hls | null = null;
+  let clearStream: Hls | null = null;
+  let attachedPicture = "";
   const file = item && !opts.live && !isLiveType(item.type) && !/\.(?:m3u8|mpd)(?:[?#]|$)/i.test(url)
     ? opts.momentSource?.(url) : null;
+  // A playlist needs positive evidence from the attached hls.js instance. For a direct
+  // picture, use the same listing checks as moments or the current live channel.
+  const playlist = isHls(url);
+  const channel = opts.live || (item && isLiveType(item.type));
+  const capture = guard && (file || ((channel || playlist) && opts.receiverEligible));
   controller = mountControls(host, vid, {
     title,
+    canSaveFrame: capture ? () => {
+      if (!ownsPlay() || !credited() || playedHeight === null ||
+          !(file ? file.current() : opts.receiverEligible?.(url))) return false;
+      if (playlist) return !!clearStream && clearStream === hls && vid.src === attachedPicture &&
+        clearFrameRendition(clearStream, vid);
+      const address = new URL(url);
+      return /^https?:$/.test(address.protocol) && !/\.(?:m3u8|mpd)$/i.test(address.pathname) &&
+        vid.src === address.href && (address.origin === location.origin || vid.crossOrigin != null);
+    } : undefined,
     momentSource: file && item ? {
       url, identity: [item.type, item.id, item.resumeId ?? item.id, opts.subtitleEpisode?.season ?? null,
         opts.subtitleEpisode?.episode ?? null, file.identity],
@@ -501,8 +516,8 @@ async function mountAndLoad(
     receiverSource: opts.receiverEligible && guard ? {
       url, current: () => ownsPlay() && credited() && playedHeight !== null && !!opts.receiverEligible?.(url),
     } : undefined,
-    animationSource: animationRoute ? () => animationStream && animationStream === hls && !dismissLower &&
-      playedHeight !== null && credited() && ownsPlay() ? animationStream : null : undefined,
+    animationSource: animationRoute ? () => clearStream && clearStream === hls && !dismissLower &&
+      playedHeight !== null && credited() && ownsPlay() ? clearStream : null : undefined,
     onShowSources: opts.onShowSources ? () => ownsPlay() && !!opts.onShowSources?.() : undefined,
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
     skipStep: getSettings().skipStep,
@@ -780,19 +795,22 @@ async function mountAndLoad(
       const instance = new HlsCtor({ enableWorker: true, lowLatencyMode: false });
       hls = instance;
       instance.on(HlsCtor.Events.AUDIO_TRACKS_UPDATED, audio.select);
-      if (animationRoute) {
+      if (animationRoute || capture) {
+        let retired = false;
         const deny = () => {
-          animationStream = null;
-          if (isCurrentSource() && hls === instance) controller?.retireAnimation();
+          retired = true;
+          clearStream = null;
+          if (animationRoute && isCurrentSource() && hls === instance) controller?.retireAnimation();
         };
         instance.on(HlsCtor.Events.MANIFEST_LOADED, (_, data) => {
-          if (clearAnimationManifest(data)) animationStream = instance;
+          if (!retired && clearAnimationManifest(data)) clearStream = instance;
           else deny();
         });
         instance.on(HlsCtor.Events.KEY_LOADING, deny);
       }
       instance.loadSource(url);
       instance.attachMedia(vid);
+      if (capture) attachedPicture = vid.src;
       controller.setHls(instance); // wire the Quality + Audio-track menus from this source's levels
       instance.on(HlsCtor.Events.MEDIA_ATTACHED, () => {
         if (ownsPlay() && hls === instance) startPlayback(vid, ownsPlay);

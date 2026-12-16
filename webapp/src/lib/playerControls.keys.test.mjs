@@ -51,6 +51,10 @@ const fire = (ms) => {
 /** Fire every waiting timer of no more than a second, as a second of wall time passing does. */
 const tick = () => { for (const [id, t] of pending()) if (t.ms <= 1000) { timers.delete(id); t.fn(); } };
 
+globalThis.sessionStorage = { getItem: () => null };
+store.set("vortx.web.profiles.v1", JSON.stringify([{ id: "viewer", name: "Viewer", look: {} }]));
+store.set("vortx.web.activeProfile.v1", "viewer");
+(await import("./vault.ts")).startSessionAuthority();
 const { mountControls } = await import("./playerControls.ts");
 const { getSettings, updateSettings } = await import("./settings.ts");
 const label = await import("./playerTimeLabel.ts");
@@ -913,7 +917,8 @@ test("a scrub paints only already decoded frames within one fixed sheet and comm
 
 test("scrub thumbnails stay off for unavailable, encrypted, external, live or unowned pictures", () => {
   for (const options of [{ live: true }, { admitted: false }, { media: { mediaKeys: {} } },
-    { media: { currentSrc: "blob:another" } }, { media: { remote: { state: "connected" } } }]) {
+    { media: { currentSrc: "blob:another" } }, { media: { remote: { state: "connected" } } },
+    { media: { webkitKeys: {} } }, { media: { webkitCurrentPlaybackTargetIsWireless: true } }]) {
     withScrubFrames(({ sample, scrub, draws, frame }) => {
       sample(600);
       scrub("pointermove", 605);
@@ -921,16 +926,18 @@ test("scrub thumbnails stay off for unavailable, encrypted, external, live or un
       assert.equal(draws.length, 0);
     }, options);
   }
-  withScrubFrames(({ ui, sample, scrub, frame, atlases }) => {
-    sample(600);
-    scrub("pointermove", 605);
-    assert.equal(frame.hidden, false);
-    ui.video.dispatchEvent(new Event("encrypted"));
-    sample(660);
-    scrub("pointermove", 660);
-    assert.equal(frame.hidden, true);
-    assert.equal(atlases[0].width, 0);
-  });
+  for (const event of ["encrypted", "waitingforkey", "webkitneedkey", "vortx:profile-changed"]) {
+    withScrubFrames(({ ui, sample, scrub, frame, atlases }) => {
+      sample(600);
+      scrub("pointermove", 605);
+      assert.equal(frame.hidden, false);
+      (event === "vortx:profile-changed" ? window : ui.video).dispatchEvent(new Event(event));
+      sample(660);
+      scrub("pointermove", 660);
+      assert.equal(frame.hidden, true, event);
+      assert.equal(atlases[0].width, 0);
+    });
+  }
 });
 
 test("no frame extraction when the browser requests reduced data, and no thumbnail can trigger a network request", () => {

@@ -5,7 +5,7 @@ import { liveDVR, type LiveChannelLookup, type LiveGuideProgramme } from "./live
 import { icon } from "./icons";
 import { sourceBadgeSummary } from "./sourceBadges";
 import type { SourceRowFacts } from "./streamRanking";
-import { scrubFrames } from "./scrubFrames";
+import { mountFrameSave, scrubFrames } from "./scrubFrames";
 import { chapterAt, createKeySeek } from "./playerSeek";
 import { resolveShoulder, type ControllerInputEvent } from "./gamepad";
 import { escapeHtml } from "./dom";
@@ -15,7 +15,7 @@ import { normalSpeed, setRate, speedChoice, SPEEDS, type SpeedMemory } from "./p
 import { onSessionAuthority } from "./vault";
 import { onProfilesChange } from "./profiles";
 import { savedMoments, type MomentSource } from "./savedMoments";
-import { viewerStorageChanged } from "./viewerLocal";
+import { viewerLocal, viewerStorageChanged } from "./viewerLocal";
 import { captionEditor, captionRows, sample } from "./captionStyle";
 import { mountCaptions } from "./captionRenderer";
 import { captureLegacyTarget, hasRtl, repairLegacyCaptions } from "./legacyCaptions";
@@ -120,6 +120,7 @@ export interface PlayerControlsCtx {
   animationSource?: () => Hls | null;
   sourcePresentation?: () => SourceRowFacts | null;
   momentSource?: MomentSource;
+  canSaveFrame?: () => boolean;
   receiverSource?: ReceiverSource;
   /** Intro / outro segments for a Skip button (empty when none are known). */
   skipSegments?: SkipSegment[];
@@ -340,8 +341,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const handle = $("pl-handle")!;
   const tip = $("pl-tip")!;
   const tipLabel = $("pl-tip-label")!;
-  const frames = ctx.momentSource && !ctx.live
-    ? scrubFrames(video, $<HTMLCanvasElement>("pl-frame")!, ctx.momentSource) : undefined;
+  const frameOwner = ctx.momentSource || ctx.canSaveFrame ? viewerLocal("saved-moments") : null;
+  const frames = frameOwner && ctx.momentSource && !ctx.live
+    ? scrubFrames(video, $<HTMLCanvasElement>("pl-frame")!, {
+      ...ctx.momentSource, current: () => frameOwner.current() && !!ctx.momentSource?.current(),
+    }) : undefined;
   const seekStatus = $("pl-seek-status")!;
   const settingsMenu = $("pl-menu-settings")!;
   const subsMenu = $("pl-menu-subs")!;
@@ -606,7 +610,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   });
   const receiver = mountReceiver(video, $<HTMLButtonElement>("pl-cast")!, ctx.receiverSource,
     () => canSeek() && scrubPointer === null && previewTime === null, () => flash("Receiver unavailable"));
-  const refreshOutput = () => { frames?.clear(); receiver.refresh(); };
+  const frameSave = mountFrameSave(video, $<HTMLButtonElement>("pl-snap")!,
+    frameOwner && ctx.canSaveFrame ? () => canSeek() && scrubPointer === null && previewTime === null &&
+      frameOwner.current() && !!ctx.canSaveFrame?.() : undefined, message => flash(message));
+  const refreshOutput = () => { frameSave?.cancel(); frames?.clear(); receiver.refresh(); };
   const offReceiver = onProfilesChange(refreshOutput);
 
   // ---- next episode ----
@@ -1370,28 +1377,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     noticeEl.textContent = message;
     show(); // reveal the chrome so the notice is visible immediately
   };
-  $("pl-snap")!.addEventListener("click", () => {
-    try {
-      const canvas = document.createElement("canvas");
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      if (!canvas.width || !canvas.height) return;
-      canvas.getContext("2d")?.drawImage(video, 0, 0, canvas.width, canvas.height);
-      canvas.toBlob((blob) => {
-        if (!blob) return;
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `vortx-frame-${Math.floor(video.currentTime)}s.png`;
-        a.click();
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      }, "image/png");
-      flash("Frame saved");
-    } catch {
-      // A canvas tainted by a non-CORS source can't be exported (browser security).
-      flash("Frame grab isn't available for this source");
-    }
-  });
 
   // ---- stage tap / double-tap gestures ----
   // Desktop (fine pointer): click on the bare backdrop toggles play, double-click toggles fullscreen -
@@ -2146,6 +2131,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       offReceiver();
       receiver.dispose();
       frames?.dispose();
+      frameSave?.dispose();
       renderer.dispose();
       window.removeEventListener?.("vortx:addons-changed", checkSource);
       window.removeEventListener?.("vortx:profile-changed", checkSource);

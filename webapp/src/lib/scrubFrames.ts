@@ -27,7 +27,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   function local() {
     const link = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
     return !link?.saveData && !blocked && video.isConnected && !document.hidden && !video.error && !video.ended &&
-      video.src === address && video.currentSrc === address && !video.srcObject && !video.mediaKeys &&
+      video.src === address && video.currentSrc === address && !video.srcObject &&
       output.local() && document.pictureInPictureElement !== video &&
       Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0 && video.videoHeight > 0;
   }
@@ -73,18 +73,107 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   }
   const reset = ["emptied", "loadstart", "durationchange", "ended", "error", "enterpictureinpicture"];
   for (const event of reset) video.addEventListener(event, clear);
-  video.addEventListener("encrypted", retire);
   video.addEventListener("timeupdate", capture);
-  const output = observeOutput(video, clear);
+  const output = pictureOutput(video, clear);
   document.addEventListener("visibilitychange", clear);
   window.addEventListener?.("pagehide", clear);
   return { show, hide, clear, dispose() {
     retire();
     for (const event of reset) video.removeEventListener(event, clear);
-    video.removeEventListener("encrypted", retire);
     video.removeEventListener("timeupdate", capture);
     output.dispose();
     document.removeEventListener("visibilitychange", clear);
     window.removeEventListener?.("pagehide", clear);
+  } };
+}
+
+// A browser can announce protected content before mediaKeys is attached. Protection
+// retires this video for its lifetime, even if a subsequent frame reports no keys.
+function pictureOutput(video: HTMLVideoElement, clear: () => void) {
+  const output = observeOutput(video, clear);
+  const webkit = video as HTMLVideoElement & { webkitKeys?: unknown; webkitCurrentPlaybackTargetIsWireless?: boolean };
+  const protectedMedia = ["encrypted", "waitingforkey", "webkitneedkey"];
+  let protectedPicture = false;
+  function retire() { protectedPicture = true; clear(); }
+  for (const event of protectedMedia) video.addEventListener(event, retire);
+  video.addEventListener("webkitcurrentplaybacktargetiswirelesschanged", clear);
+  return {
+    local() {
+      if (!protectedPicture && (video.mediaKeys || webkit.webkitKeys)) retire();
+      return !protectedPicture && !webkit.webkitCurrentPlaybackTargetIsWireless && output.local();
+    },
+    dispose() {
+      output.dispose();
+      for (const event of protectedMedia) video.removeEventListener(event, retire);
+      video.removeEventListener("webkitcurrentplaybacktargetiswirelesschanged", clear);
+    },
+  };
+}
+
+/** Save only the picture selected by the viewer, never a later frame or a new source.
+ *  PNG encoding is asynchronous. A retired button must not publish its result. */
+export function mountFrameSave(video: HTMLVideoElement, button: HTMLButtonElement,
+  admitted: (() => boolean) | undefined, flash: (message: string) => void) {
+  if (!admitted) {
+    button.hidden = button.disabled = true;
+    return;
+  }
+  let pending: HTMLCanvasElement | undefined;
+  function cancel() {
+    if (pending) pending.width = 0;
+    pending = undefined;
+  }
+  const output = pictureOutput(video, cancel);
+  const available = () => output.local() && button.isConnected && video.isConnected && !document.hidden &&
+    document.pictureInPictureElement !== video && !video.error && !video.ended && !video.seeking &&
+    video.readyState >= 2 && !video.srcObject && !!video.src && video.currentSrc === video.src && admitted();
+  const failed = () => flash("Frame grab isn't available for this source");
+  function save() {
+    if (pending) return;
+    try {
+      const { videoWidth: width, videoHeight: height, currentTime: time, currentSrc: source } = video;
+      if (!available() || !Number.isFinite(time) || time < 0 || !Number.isSafeInteger(width) ||
+          !Number.isSafeInteger(height) || width < 1 || height < 1 || width * height > 8192 * 4320) return failed();
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext("2d");
+      if (!context) return failed();
+      pending = canvas;
+      context.drawImage(video, 0, 0, width, height);
+      canvas.toBlob(blob => {
+        if (canvas !== pending) return;
+        cancel();
+        try {
+          if (source !== video.currentSrc || !available()) return;
+          if (!blob) return failed();
+          const a = document.createElement("a");
+          const url = URL.createObjectURL(blob);
+          try {
+            a.href = url;
+            a.download = `vortx-frame-${Math.floor(time)}s.png`;
+            a.click();
+            flash("Frame download started");
+          } finally { window.setTimeout(() => URL.revokeObjectURL(url), 1000); }
+        } catch { failed(); }
+      }, "image/png");
+    } catch {
+      // A redirect may still have tainted the canvas. Never retry the source.
+      cancel();
+      failed();
+    }
+  }
+  const reset = ["emptied", "loadstart", "ended", "error", "enterpictureinpicture", "seeking"];
+  for (const event of reset) video.addEventListener(event, cancel);
+  document.addEventListener("visibilitychange", cancel);
+  window.addEventListener?.("pagehide", cancel);
+  button.addEventListener("click", save);
+  return { cancel, dispose() {
+    cancel();
+    button.removeEventListener("click", save);
+    for (const event of reset) video.removeEventListener(event, cancel);
+    document.removeEventListener("visibilitychange", cancel);
+    window.removeEventListener?.("pagehide", cancel);
+    output.dispose();
   } };
 }

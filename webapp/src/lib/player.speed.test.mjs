@@ -813,3 +813,168 @@ test("animation upscaling reaches Settings only on an eligible current HLS movie
   assert.equal(releases, 1);
   assert.equal(ui.video().paused, false);
 });
+
+async function frameFixture(t) {
+  const ui = await fixture(t);
+  const drawn = [], pending = [], saved = [], urls = [], revoked = [];
+  const create = document.createElement.bind(document);
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://media.invalid" };
+  t.after(() => { globalThis.location = location; delete globalThis.TestAnimationHls; });
+  t.mock.method(URL, "createObjectURL", blob => { urls.push(blob); return "blob:frame"; });
+  t.mock.method(URL, "revokeObjectURL", url => revoked.push(url));
+  document.createElement = tag => {
+    const el = create(tag);
+    if (tag === "canvas") {
+      el.getContext = () => ({ drawImage: image => drawn.push(image) });
+      el.toBlob = (callback, type) => {
+        assert.equal(type, "image/png");
+        pending.push(callback);
+      };
+    }
+    if (tag === "a") el.click = () => saved.push([el.href, el.download]);
+    return el;
+  };
+  let current = true;
+  const play = async ({ live = false, url = "https://media.invalid/movie.mp4", owned = true } = {}) => {
+    current = true;
+    await ui.player.play(url, "Movie", {
+      item: { id: "movie", type: "movie", name: "Movie" }, live,
+      momentSource: () => owned ? { identity: "item", current: () => current } : null,
+      receiverEligible: () => owned && current,
+      continuity: { current: () => true, automatic: () => true, minimumHeight: null, minimumFloor: 0,
+        choose() {}, measured() {}, audioChanged() {} },
+    });
+    const video = ui.video();
+    Object.assign(video, { currentSrc: video.src, srcObject: null, mediaKeys: null,
+      duration: live ? Infinity : 3600, currentTime: 70.9 });
+    video.dispatchEvent(new FakeEvent("loadedmetadata"));
+    video.dispatchEvent(new FakeEvent("playing"));
+    return video;
+  };
+  const save = () => ui.find("#pl-snap").click();
+  return { ...ui, drawn, pending, saved, urls, revoked, play, save, revoke: () => { current = false; } };
+}
+
+test("Save frame exports only the clicked picture once, leaves playback alone and reports the actual result", async t => {
+  const ui = await frameFixture(t);
+  const video = await ui.play();
+  video.pause();
+  ui.save();
+  ui.save();
+  assert.equal(ui.drawn.length, 1);
+  assert.equal(ui.drawn[0], video);
+  assert.equal(ui.find(".pl-flash"), null, "wait for the encoder");
+  assert.equal(video.currentTime, 70.9);
+  assert.ok(video.paused);
+  video.currentTime = 73;
+  ui.pending.shift()(new Blob());
+  assert.deepEqual(ui.saved, [["blob:frame", "vortx-frame-70s.png"]]);
+  assert.match(ui.find(".pl-flash").textContent, /Frame download started/);
+  for (const job of ui.timers.values()) if (job.ms === 1000) job.fn();
+  assert.deepEqual(ui.revoked, ["blob:frame"]);
+  await ui.play({ live: true });
+  ui.save();
+  ui.pending.shift()(null);
+  assert.equal(ui.saved.length, 1);
+  assert.match(ui.find(".pl-flash").textContent, /unavailable|isn't available/);
+  ui.save();
+  ui.pending.shift()(new Blob());
+  assert.equal(ui.saved.length, 2, "the local live picture is still usable");
+});
+
+test("Save frame drops delayed PNGs across viewer, source, receiver, visibility and playback transitions", async t => {
+  const ui = await frameFixture(t);
+  for (const invalidate of [
+    () => ui.revoke(),
+    video => { video.currentSrc = video.src = "https://media.invalid/replacement.mp4"; },
+    video => video.dispatchEvent(new FakeEvent("loadstart")),
+    video => video.dispatchEvent(new FakeEvent("seeking")),
+    video => video.dispatchEvent(new FakeEvent("encrypted")),
+    video => { video.remote = Object.assign(new EventTarget(), { state: "connected" }); },
+    () => window.dispatchEvent(new Event("vortx:addons-changed")),
+    video => { video.mediaKeys = {}; },
+    video => { video.webkitCurrentPlaybackTargetIsWireless = true; },
+    () => window.dispatchEvent(new Event("pagehide")),
+    () => { ui.profiles.setActiveProfile("second"); ui.profiles.setActiveProfile("first"); },
+    () => ui.play(),
+    () => ui.player.close(),
+  ]) {
+    const video = await ui.play();
+    ui.save();
+    assert.equal(ui.pending.length, 1);
+    await invalidate(video);
+    ui.pending.shift()(new Blob());
+    assert.equal(ui.urls.length, 0, String(invalidate));
+    assert.equal(ui.saved.length, 0);
+  }
+});
+
+test("Save frame cannot read a protected, unowned, unavailable or off-device picture", async t => {
+  const ui = await frameFixture(t);
+  for (const changes of [
+    { mediaKeys: {} }, { srcObject: {} }, { readyState: 1 }, { seeking: true }, { error: {} },
+    { webkitCurrentPlaybackTargetIsWireless: true }, { currentSrc: "https://media.invalid/replaced" },
+  ]) {
+    const video = await ui.play();
+    Object.assign(video, changes);
+    ui.save();
+    assert.equal(ui.drawn.length, 0, JSON.stringify(changes));
+  }
+  for (const event of ["encrypted", "waitingforkey", "webkitneedkey"]) {
+    const video = await ui.play();
+    video.dispatchEvent(new FakeEvent(event));
+    ui.save();
+    assert.equal(ui.drawn.length, 0, event);
+  }
+  await ui.play({ owned: false });
+  ui.save();
+  await ui.play({ url: "https://other.invalid/media.mp4" });
+  ui.save();
+  localStorage.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "first", name: "Viewer", kids: true }]));
+  await ui.play();
+  ui.save();
+  assert.equal(ui.drawn.length, 0);
+});
+
+test("Save frame requires a verified clear local HLS picture, including for live playback", async t => {
+  const ui = await frameFixture(t);
+  const url = "https://media.invalid/live.m3u8";
+  let stream, manifest = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=80000\nlow.m3u8";
+  globalThis.TestAnimationHls = class {
+    static isSupported() { return true; }
+    static Events = { MANIFEST_LOADED: "master", KEY_LOADING: "key", AUDIO_TRACKS_UPDATED: "audio",
+      MEDIA_ATTACHED: "attached", ERROR: "error" };
+    handlers = new Map();
+    config = { emeEnabled: false };
+    latestLevelDetails = { live: true, fragments: [{ encrypted: false }], encryptedFragments: [], m3u8: "#EXTM3U\nclear.ts" };
+    levels = [{ attrs: {}, _attrs: [{}], details: this.latestLevelDetails }];
+    currentLevel = 0;
+    audioTracks = [];
+    on(event, handler) { this.handlers.set(event, handler); }
+    loadSource(url) {
+      this.handlers.get("master")?.("master", { sessionKeys: null, url, levels: this.levels, iframeVariants: [],
+        networkDetails: { responseText: manifest } });
+    }
+    attachMedia(video) { stream = this; this.media = video; video.src = "blob:https://media.invalid/source"; }
+    destroy() {}
+  };
+  const video = await ui.play({ url, live: true });
+  ui.save();
+  assert.equal(ui.drawn.length, 1);
+  assert.equal(ui.drawn[0], video);
+  ui.pending.shift()(new Blob());
+  assert.equal(ui.saved.length, 1);
+  ui.save();
+  stream.handlers.get("key")?.();
+  ui.pending.shift()(new Blob());
+  assert.equal(ui.saved.length, 1, "key loading retires a queued frame");
+  ui.save();
+  await ui.play({ url, live: true });
+  stream.latestLevelDetails.fragments[0].encrypted = true;
+  ui.save();
+  manifest += "\n#EXT-X-SESSION-KEY:METHOD=AES-128";
+  await ui.play({ url, live: true });
+  ui.save();
+  assert.equal(ui.drawn.length, 2);
+});
