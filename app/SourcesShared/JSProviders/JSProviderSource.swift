@@ -81,12 +81,15 @@ final class JSProviderSource: ObservableObject {
         self.runProvider = runProvider
         // Removal, a settings edit, a new manifest or a viewer change retires all previously issued rows.
         gateSubscription = JSProviderStore.shared.$epoch.dropFirst().sink { [weak self] _ in
-            self?.revokeAccess()
+            guard let self else { return }
+            // A store revision retires the shared grant. An unrelated page with no matching providers
+            // below only owns its own results and must leave other pages' playing routes intact.
+            if self.cacheOwner != nil { CommunityStreamGateway.shared.invalidateCommunity() }
+            self.revokeAccess()
         }
     }
 
     private func revokeAccess() {
-        CommunityStreamGateway.shared.invalidateCommunity()
         cacheOwner = nil
         cache.removeAll()
         clearResults()

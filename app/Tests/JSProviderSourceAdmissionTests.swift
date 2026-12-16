@@ -30,12 +30,19 @@ private enum JSProviderSourceAdmissionTests {
         expect(store.invocations == ["first", "second"] && source.groups.count == 2, "initial publication")
         expect(source.groups.first?.streams.first?.communityPlaybackGrant == store.admissionOwner?.lifetime,
                "only issued playback grants are attached to published source rows")
+        let unsupported = JSProviderSource(providersFor: { _ in [] })
+        unsupported.refresh(call: call)
+        expect(unsupported.groups.isEmpty && source.groups.count == 2 && CommunityStreamGateway.shared.invalidations == 0,
+               "an unrelated page with no providers cannot tear down a playing route")
         store.admissionOwner = .init()
         expect(source.publishedTarget == nil, "a prior viewer cannot authorize a later source assembly")
         store.invocations.removeAll()
         source.refresh(call: call)
         await settled(source)
         expect(store.invocations.count == 2, "same title must not replay another viewer's cache")
+        store.epoch += 1
+        expect(source.groups.isEmpty && CommunityStreamGateway.shared.invalidations == 1,
+               "store retirement still clears the active page and its gateway routes")
 
         source.invalidateCachedResult(for: call.resolution)
         store.changeAtLookup = true
@@ -124,4 +131,8 @@ struct JSProviderRuntime {
     }
     func getStreams(_ invocation: Invocation) async -> Result<[[String: Any]], Error> { .success([]) }
 }
-struct CommunityStreamGateway { static let shared = Self(); func invalidateCommunity() {} }
+@MainActor final class CommunityStreamGateway {
+    static let shared = CommunityStreamGateway()
+    private(set) var invalidations = 0
+    func invalidateCommunity() { invalidations += 1 }
+}
