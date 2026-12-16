@@ -46,22 +46,23 @@ enum PlayerTimeChrome {
     static func label(mode: PlayerTimeLabelCore.Mode, position: Double, duration: Double, rate: Double,
                       segments: [PlayerTimeLabelCore.Segment], nowMs: Int64,
                       style: PlayerTimeLabelCore.ClockStyle,
-                      localTime: (Int64) -> PlayerTimeLabelCore.LocalClockTime) -> PlayerTimeLabelCore.LabelText? {
+                      localTime: (Int64) -> PlayerTimeLabelCore.LocalClockTime,
+                      words: PlayerTimeLabelCore.Words = .english) -> PlayerTimeLabelCore.LabelText? {
         Core.timeLabel(Core.Input(mode: mode, positionSeconds: position, durationSeconds: duration, rate: rate,
                                   nowMs: nowMs, segments: segments),
-                       style: style, localTime: localTime)
+                       style: style, localTime: localTime, words: words)
     }
 
     /// The same label in the device's own clock style and time zone.
     static func deviceLabel(mode: PlayerTimeLabelCore.Mode, position: Double, duration: Double, rate: Double,
                             segments: [PlayerTimeLabelCore.Segment], now: Date) -> PlayerTimeLabelCore.LabelText? {
         label(mode: mode, position: position, duration: duration, rate: rate, segments: segments,
-              nowMs: epochMs(now), style: Core.clockStyle(), localTime: { Core.deviceLocalTime($0) })
+              nowMs: epochMs(now), style: Core.clockStyle(), localTime: { Core.deviceLocalTime($0) }, words: .device)
     }
 
     /// The time of day for the clock in the player controls, in the device's own clock style.
     static func deviceClock(now: Date) -> PlayerTimeLabelCore.SpokenText {
-        Core.clockLabel(nowMs: epochMs(now), style: Core.clockStyle(), localTime: { Core.deviceLocalTime($0) })
+        Core.clockLabel(nowMs: epochMs(now), style: Core.clockStyle(), localTime: { Core.deviceLocalTime($0) }, words: .device)
     }
 
     /// Whole epoch milliseconds, rounded down like the web's Date.now().
@@ -70,7 +71,9 @@ enum PlayerTimeChrome {
     }
 
     /// A line of the shared player copy (PlayerTimeLabelCore.copy), or the key itself if it is missing.
-    static func text(_ key: String) -> String { Core.copy[key] ?? key }
+    static func text(_ key: String) -> String { Core.Words.device.text(key) }
+    static func control(_ label: StaticString) -> String { Core.Words.device.control(label) }
+    static func seek(_ delta: Double) -> String { Core.Words.device.seek(delta) }
 
     /// The name of a label mode, as Settings lists it.
     static func modeTitle(_ mode: PlayerTimeLabelCore.Mode) -> String {
@@ -175,7 +178,7 @@ struct PlayerHoldSpeed: Equatable, Sendable {
     }
 
     /// The pill shown, and announced, while the hold plays faster.
-    var pill: PlayerTimeLabelCore.SpokenText { PlayerTimeLabelCore.holdPill(holdRate) }
+    var pill: PlayerTimeLabelCore.SpokenText { PlayerTimeLabelCore.holdPill(holdRate, words: .device) }
 
     private static let rateTolerance = 0.001
 }

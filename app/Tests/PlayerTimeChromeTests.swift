@@ -244,6 +244,41 @@ private let eightPM: Int64 = 1_797_192_000_000
             check("nothing left after a cancel", press.up() == .nothing && !press.holding)
         }
 
+        group("device wording follows the app locale while leaving the clock and position untouched") {
+            let ru = Core.Words(language: "ru-RU")
+            let en = Core.Words(language: "en")
+            let input = Core.Input(mode: .total, positionSeconds: 3600, durationSeconds: 3661, rate: 1,
+                                   nowMs: 0, segments: [.init(kind: "credits", start: 3640)])
+            func label(_ mode: Core.Mode) -> Core.LabelText? {
+                var value = input
+                value.mode = mode
+                return Core.timeLabel(value, style: style24, localTime: utc, words: ru)
+            }
+            check("spoken total", label(.total)?.accessibility == "Всего 1 час 1 минута")
+            check("visible total", label(.total)?.text == "1:01:01")
+            check("spoken remaining", label(.remaining)?.accessibility == "Осталось 1 минута 1 секунда")
+            check("spoken end", label(.endsAt)?.accessibility == "Закончится в 00:01")
+            check("spoken credits", label(.endsAt)?.creditsAccessibility == "Титры начнутся в 00:01")
+            check("clock", Core.clockLabel(nowMs: 0, style: style24, localTime: utc, words: ru).accessibility == "Сейчас 00:00")
+            check("spoken speed", Core.holdPill(1.5, words: ru).accessibility == "Скорость воспроизведения 1,5")
+            check("visible speed", Core.holdPill(1.5, words: ru).text == "1,5×")
+            for (count, value) in [(0, "0 секунд"), (1, "1 секунда"), (2, "2 секунды"), (5, "5 секунд"),
+                                   (11, "11 секунд"), (12, "12 секунд"), (21, "21 секунда"), (22, "22 секунды")] {
+                check("Russian duration " + value, Core.spokenDuration(Double(count), words: ru) == value)
+            }
+            check("Russian player label", ru.control("Play") == "Воспроизвести")
+            check("actual skip duration", en.seek(-30) == "Skip back 30 seconds")
+            check("one second", en.seek(1) == "Skip forward 1 second")
+            check("Russian back seek", ru.seek(-15) == "Назад на 15 секунд")
+            check("Russian forward seek", ru.seek(21) == "Вперёд на 21 секунду")
+            check("existing fallback", Core.Words(language: "zh-Hant").control("Pause") == "Pause")
+            check("remaining minutes", ru.sleep(minutes: 14) == "Таймер сна · 14 мин")
+            check("season and episode", ru.loading(season: 3, episode: 28) == "Загрузка. Сезон 3, серия 28")
+            check("spoken playback position", ru.position("2:19", of: "20:23") == "2:19 из 20:23")
+            check("Russian hint", ru.text("LABEL_HINT").contains("оставшимся временем"))
+            check("fallback accepts no formatting from a title", ru.text("Title 100% %@") == "Title 100% %@")
+        }
+
         group("player words come from the shared copy") {
             check("hint", PlayerTimeChrome.text("LABEL_HINT") == "Switches between total time, time left and the time it ends")
             check("unknown key reads as itself", PlayerTimeChrome.text("NOT_A_KEY") == "NOT_A_KEY")

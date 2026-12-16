@@ -287,9 +287,9 @@ private struct PlayerStyledSeekSlider: View {
         }
         .onDisappear { finishDrag() }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Playback position")
+        .accessibilityLabel(PlayerTimeChrome.control("Playback position"))
         .accessibilityValue(accessibilityTime)
-        .accessibilityHint("Swipe up or down to seek ten seconds")
+        .accessibilityHint(PlayerTimeChrome.control("Swipe up or down to seek ten seconds"))
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: adjust(forward: true)
@@ -802,7 +802,7 @@ private struct PlayerTransportToolbar: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("More playback controls")
+                    .accessibilityLabel(PlayerTimeChrome.control("More playback controls"))
                 }
             }
             .frame(maxWidth: 880)
@@ -815,8 +815,8 @@ private struct PlayerTransportToolbar: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 desktopButtons.fixedSize(horizontal: true, vertical: false)
             }
-            .accessibilityLabel("Playback controls")
-            .accessibilityHint("Scroll for more playback controls")
+            .accessibilityLabel(PlayerTimeChrome.control("Playback controls"))
+            .accessibilityHint(PlayerTimeChrome.control("Scroll for more playback controls"))
         }
         #endif
     }
@@ -1440,7 +1440,7 @@ private struct PlayerPictureZoomOwner: Equatable {
             UIDevice.current.userInterfaceIdiom == .pad
         view.isAccessibilityElement = true
         view.accessibilityTraits = .button
-        view.accessibilityLabel = locked ? "Unlock player controls" : "Show player controls"
+        view.accessibilityLabel = locked ? PlayerTimeChrome.control("Unlock player controls") : PlayerTimeChrome.control("Show player controls")
     }
 
     static func dismantleUIView(_ view: TouchView, coordinator: Coordinator) {
@@ -1986,7 +1986,7 @@ private struct PlayerTouchOptionsPanel: View {
                 HStack {
                     Text("Player options").font(.headline)
                     Spacer()
-                    PlayerTouchIconButton(icon: "xmark", label: "Close options", action: dismiss)
+                    PlayerTouchIconButton(icon: "xmark", label: PlayerTimeChrome.control("Close options"), action: dismiss)
                 }
                 Text("Volume").font(.caption).foregroundStyle(.secondary)
                 volume()
@@ -2020,7 +2020,7 @@ private struct PlayerTouchOptionsButton: View {
     let onVisibilityChanged: (Bool) -> Void
 
     var body: some View {
-        PlayerTouchIconButton(icon: "ellipsis", label: "More player options") { presented = true }
+        PlayerTouchIconButton(icon: "ellipsis", label: PlayerTimeChrome.control("More player options")) { presented = true }
             .popover(isPresented: $presented, arrowEdge: .top) {
                 #if os(iOS)
                 if #available(iOS 16.4, *) {
@@ -2091,7 +2091,7 @@ private struct PlayerTouchTransport: View {
             HStack(spacing: 12) {
                 if let previous { previous }
                 if !live {
-                    PlayerTouchIconButton(icon: "gobackward.\(seekStep)", label: "Skip back \(seekStep) seconds", action: backward)
+                    PlayerTouchIconButton(icon: "gobackward.\(seekStep)", label: PlayerTimeChrome.seek(-(Double(seekStep) ?? 10)), action: backward)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2103,11 +2103,11 @@ private struct PlayerTouchTransport: View {
                     .playerControlSurface(in: Circle(), prominent: true)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(paused ? "Play" : "Pause")
+            .accessibilityLabel(paused ? PlayerTimeChrome.control("Play") : PlayerTimeChrome.control("Pause"))
 
             HStack(spacing: 12) {
                 if !live {
-                    PlayerTouchIconButton(icon: "goforward.\(seekStep)", label: "Skip forward \(seekStep) seconds", action: forward)
+                    PlayerTouchIconButton(icon: "goforward.\(seekStep)", label: PlayerTimeChrome.seek(Double(seekStep) ?? 10), action: forward)
                 }
                 if let next { next }
             }
@@ -3763,7 +3763,7 @@ struct PlayerScreen: View {
                 onHoldBegan: { beginHoldSpeed() },
                 onHoldEnded: { endHoldSpeed() })
                 .ignoresSafeArea()
-                .accessibilityLabel(isLocked ? "Unlock player controls" : "Show player controls")
+                .accessibilityLabel(isLocked ? PlayerTimeChrome.control("Unlock player controls") : PlayerTimeChrome.control("Show player controls"))
                 .accessibilityAction { if isLocked { revealUnlockChip() } else { toggleControls() } }
             #endif
 
@@ -3823,7 +3823,7 @@ struct PlayerScreen: View {
                             .vortxGlassToast(in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Unlock player controls")
+                    .accessibilityLabel(PlayerTimeChrome.control("Unlock player controls"))
                     .padding(.top, 24)
                     Spacer()
                 }
@@ -3876,7 +3876,7 @@ struct PlayerScreen: View {
                         #if os(iOS)
                         .keyboardShortcut(.cancelAction)
                         #endif
-                        .accessibilityLabel("Close player")
+                        .accessibilityLabel(PlayerTimeChrome.control("Close player"))
                         Spacer()
                     }
                     Spacer()
@@ -11433,7 +11433,7 @@ struct PlayerScreen: View {
     private var touchHeader: PlayerTouchHeader {
         PlayerTouchHeader(
             title: curTitle, metadataPills: metadataPills,
-            close: PlayerTouchIconButton(icon: "chevron.down", label: "Close player") { leavePlayback() },
+            close: PlayerTouchIconButton(icon: "chevron.down", label: PlayerTimeChrome.control("Close player")) { leavePlayback() },
             pictureInPicture: {
                 AnyView(HStack(spacing: 4) {
                     #if !CINEMA_UI_SMOKE_RENDERER
@@ -11449,7 +11449,7 @@ struct PlayerScreen: View {
                 select: { applyVideoSize($0) }),
             fullscreen: PlayerTouchIconButton(
                 icon: forcedLandscape ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                label: "Toggle fullscreen") {
+                label: PlayerTimeChrome.control("Toggle fullscreen")) {
                     forcedLandscape.toggle()
                     coordinator.player?.setOrientation(landscape: forcedLandscape)
                     scheduleHide()
@@ -11585,27 +11585,27 @@ struct PlayerScreen: View {
     private var touchOptionsActions: [PlayerTouchOptionAction] {
         var actions: [PlayerTouchOptionAction] = []
         if !isLive {
-            actions.append(PlayerTouchOptionAction(id: "restart", title: "Restart from beginning",
+            actions.append(PlayerTouchOptionAction(id: "restart", title: PlayerTimeChrome.control("Restart from beginning"),
                 icon: "arrow.counterclockwise", action: restartFromBeginning))
         }
-        actions.append(PlayerTouchOptionAction(id: "aspect", title: "Aspect ratio · Fit / Fill / Stretch",
+        actions.append(PlayerTouchOptionAction(id: "aspect", title: PlayerTimeChrome.control("Aspect ratio · Fit / Fill / Stretch"),
             icon: "aspectratio") { openPanel(.video) })
-        actions.append(PlayerTouchOptionAction(id: "sleep", title: sleepArmed ? sleepLabel : "Sleep timer",
+        actions.append(PlayerTouchOptionAction(id: "sleep", title: sleepArmed ? sleepLabel : PlayerTimeChrome.control("Sleep timer"),
             icon: "moon.zzz") { openPanel(.sleep) })
-        actions.append(PlayerTouchOptionAction(id: "grab", title: "Grab frame",
+        actions.append(PlayerTouchOptionAction(id: "grab", title: PlayerTimeChrome.control("Grab frame"),
             icon: "camera.viewfinder") { grabFrame() })
         if let meta = curMeta, SkipEditPolicy.canEdit(isLiveContent: isLive, contentId: meta.libraryId) {
             actions.append(PlayerTouchOptionAction(id: "editor",
-                title: showSkipDBEdit ? "Close skip editor" : "Edit skip segments",
+                title: showSkipDBEdit ? PlayerTimeChrome.control("Close skip editor") : PlayerTimeChrome.control("Edit skip segments"),
                 icon: "checkmark.bubble") {
                     toggleSkipDBEditor()
                 })
         }
         actions.append(PlayerTouchOptionAction(id: "lock", title: "Lock player controls",
             icon: "lock") { engageLock() })
-        actions.append(PlayerTouchOptionAction(id: "settings", title: "Player settings",
+        actions.append(PlayerTouchOptionAction(id: "settings", title: PlayerTimeChrome.control("Player settings"),
             icon: "gearshape") { openPanel(.playerSettings) })
-        actions.append(PlayerTouchOptionAction(id: "external", title: "Play in another app",
+        actions.append(PlayerTouchOptionAction(id: "external", title: PlayerTimeChrome.control("Play in another app"),
             icon: "arrow.up.forward.app") {
                 hideTask?.cancel(); hideTask = nil
                 showExternalChooser = true
@@ -11616,9 +11616,9 @@ struct PlayerScreen: View {
     private var touchTransport: PlayerTouchTransport {
         PlayerTouchTransport(paused: isPaused, live: isLive, seekStep: seekStep,
             previous: isLive ? liveChannelButton(previous: true) : showsPreviousEpisodeControl
-                ? PlayerTouchIconButton(icon: "backward.end.fill", label: "Previous episode") { goToPrevEpisode() } : nil,
+                ? PlayerTouchIconButton(icon: "backward.end.fill", label: PlayerTimeChrome.control("Previous episode")) { goToPrevEpisode() } : nil,
             next: isLive ? liveChannelButton(previous: false) : (showsNextEpisodeControl || hasNext)
-                ? PlayerTouchIconButton(icon: "forward.end.fill", label: "Next episode") {
+                ? PlayerTouchIconButton(icon: "forward.end.fill", label: PlayerTimeChrome.control("Next episode")) {
                     if duration > 0 { reportProgress(currentTime) }
                     if showsNextEpisodeControl { goToNextEpisode() } else { onNext() }
                 } : nil,
@@ -11763,7 +11763,7 @@ struct PlayerScreen: View {
 
     private var legacyTopBar: some View {
         HStack(spacing: 12) {
-            iconButton("chevron.down", label: "Close player") { leavePlayback() }
+            iconButton("chevron.down", label: PlayerTimeChrome.control("Close player")) { leavePlayback() }
             if !curTitle.isEmpty {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(curTitle).font(.headline.weight(.semibold)).foregroundStyle(.white)
@@ -11776,15 +11776,15 @@ struct PlayerScreen: View {
             }
             Spacer()
             if showsPreviousEpisodeControl {
-                iconButton("backward.end.fill", label: "Previous episode") { goToPrevEpisode() }
+                iconButton("backward.end.fill", label: PlayerTimeChrome.control("Previous episode")) { goToPrevEpisode() }
             }
             if showsNextEpisodeControl {
-                iconButton("forward.end.fill", label: "Next episode") {
+                iconButton("forward.end.fill", label: PlayerTimeChrome.control("Next episode")) {
                     if duration > 0 { reportProgress(currentTime) }   // flush before advancing (floor-guarded)
                     goToNextEpisode()
                 }
             } else if hasNext {
-                iconButton("forward.end.fill", label: "Next episode") {
+                iconButton("forward.end.fill", label: PlayerTimeChrome.control("Next episode")) {
                     if duration > 0 { reportProgress(currentTime) }   // flush before advancing (floor-guarded)
                     onNext()
                 }
@@ -11799,7 +11799,7 @@ struct PlayerScreen: View {
             #if os(iOS)
             // Manual landscape lock is an iOS-only affordance (macOS windows don't rotate).
             iconButton(forcedLandscape ? "arrow.down.right.and.arrow.up.left"
-                                       : "arrow.up.left.and.arrow.down.right", label: "Toggle fullscreen") {
+                                       : "arrow.up.left.and.arrow.down.right", label: PlayerTimeChrome.control("Toggle fullscreen")) {
                 forcedLandscape.toggle()
                 coordinator.player?.setOrientation(landscape: forcedLandscape)
                 scheduleHide()
@@ -11810,14 +11810,14 @@ struct PlayerScreen: View {
             // video goes truly edge-to-edge. Discoverable button here + the standard Ctrl-Cmd-F shortcut
             // (the hidden handler lives in mpvBody). The glyph flips to match the current window state.
             iconButton(macIsFullScreen ? "arrow.down.right.and.arrow.up.left"
-                                       : "arrow.up.left.and.arrow.down.right", label: "Toggle fullscreen") {
+                                       : "arrow.up.left.and.arrow.down.right", label: PlayerTimeChrome.control("Toggle fullscreen")) {
                 toggleMacFullScreen()
                 scheduleHide()
             }
             #endif
             if !isLive {
                 // Restart from 0:00 (tvOS parity #5): seek to the start and keep playing.
-                iconButton("arrow.counterclockwise", label: "Restart") {
+                iconButton("arrow.counterclockwise", label: PlayerTimeChrome.control("Restart")) {
                     issueSeek(to: 0, reason: "restart")
                     currentTime = 0
                     // Direct onSeek (a restart-to-0 must bypass reportSeek's resume floor), so the
@@ -11844,7 +11844,7 @@ struct PlayerScreen: View {
             // Submission is keyless via our skip.vortx.tv worker: no third-party key to open or use it.
             if let m = curMeta, SkipEditPolicy.canEdit(isLiveContent: isLive, contentId: m.libraryId) {
                 iconButton(showSkipDBEdit ? "checkmark.bubble.fill" : "checkmark.bubble",
-                           label: showSkipDBEdit ? "Close skip editor" : "Edit skip segments") {
+                           label: showSkipDBEdit ? PlayerTimeChrome.control("Close skip editor") : PlayerTimeChrome.control("Edit skip segments")) {
                     toggleSkipDBEditor()
                 }
             }
@@ -11853,12 +11853,12 @@ struct PlayerScreen: View {
             // Player Lock (touch surfaces): hide the chrome and ignore every tap until the small unlock
             // chip is used, so nothing can accidentally seek/pause. iOS-only affordance (a pointer/remote
             // can't pocket-tap); the state machinery compiles everywhere harmlessly.
-            iconButton("lock.open", label: "Lock player controls") { engageLock() }
+            iconButton("lock.open", label: PlayerTimeChrome.control("Lock player controls")) { engageLock() }
             AirPlayRoutePickerButton()   // start AirPlay from the player overlay (AVPlayer/HLS mirrors video, libmpv routes audio)
             #endif
             volumeControl   // D5: in-player volume slider + mute (libmpv `volume` / AVPlayer.volume), persisted
-            iconButton("gearshape", label: "Player settings") { openPanel(.playerSettings) }   // decoder toggle + playback info (tvOS parity #22)
-            iconButton("arrow.up.forward.app", label: "Play in another app") {       // hand off to Infuse / VLC / Share
+            iconButton("gearshape", label: PlayerTimeChrome.control("Player settings")) { openPanel(.playerSettings) }   // decoder toggle + playback info (tvOS parity #22)
+            iconButton("arrow.up.forward.app", label: PlayerTimeChrome.control("Play in another app")) {       // hand off to Infuse / VLC / Share
                 hideTask?.cancel(); hideTask = nil
                 showExternalChooser = true
             }
@@ -11890,14 +11890,14 @@ struct PlayerScreen: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(playerMuted ? "Unmute" : "Mute")
+            .accessibilityLabel(playerMuted ? PlayerTimeChrome.control("Unmute") : PlayerTimeChrome.control("Mute"))
             #if os(macOS)
             // The macOS system slider ignores the app's tint and drew this in white; ours carries the accent.
             VortXSlider(value: Binding(get: { playerMuted ? 0 : playerVolume },
                                        set: { setPlayerVolume($0) }),
                         range: 0...100, onEditingChanged: setVolumeEditing)
                 .frame(width: 92)
-                .accessibilityLabel("Volume")
+                .accessibilityLabel(PlayerTimeChrome.control("Volume"))
             #else
             Slider(value: Binding(get: { playerMuted ? 0 : playerVolume },
                                   set: { setPlayerVolume($0) }),
@@ -11908,7 +11908,7 @@ struct PlayerScreen: View {
                 #else
                 .frame(width: 92)
                 #endif
-                .accessibilityLabel("Volume")
+                .accessibilityLabel(PlayerTimeChrome.control("Volume"))
             #endif
         }
     }
@@ -11940,7 +11940,7 @@ struct PlayerScreen: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(isPaused ? "Play" : "Pause")
+            .accessibilityLabel(isPaused ? PlayerTimeChrome.control("Play") : PlayerTimeChrome.control("Pause"))
             if isLive { liveChannelButton(previous: false) }
             else {
                 seekButton("goforward.\(seekStep)", by: seekStepSeconds)
@@ -12012,7 +12012,7 @@ struct PlayerScreen: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(delta < 0 ? "Skip back 10 seconds" : "Skip forward 10 seconds")
+        .accessibilityLabel(PlayerTimeChrome.seek(delta))
     }
 
     private var skipEditorTimelineValues: (visible: Bool, start: Double, end: Double) {
@@ -12106,24 +12106,24 @@ struct PlayerScreen: View {
         let partyAvailable = currentWatchPartyContext != nil
         let chatTicket = playerChatTicket(eligible: partyAvailable)
         return PlayerTransportToolbar(
-            speed: controlButton("speedometer", speed == 1.0 ? "Speed" : speedLabel(speed), active: speed != 1.0) { openPanel(.speed) },
-            subtitles: controlButton("captions.bubble", "Subtitles") { openPanel(.subtitles) },
-            audio: audioTracks.isEmpty ? nil : controlButton("waveform", "Audio") { openPanel(.audio) },
-            aspect: controlButton("aspectratio", "Aspect") { openPanel(.video) },
-            quality: StreamRanking.hasMultipleResolutions(sourceGroups) ? controlButton("4k.tv", "Quality") { openPanel(.quality) } : nil,
-            sources: PlayerSourceAvailability.hasAlternates(sourceGroups, playable: { playableURL(for: $0) != nil }) ? controlButton("rectangle.stack", "Sources") { openPanel(.sources) } : nil,
-            episodes: isEpisodePlaybackContext ? controlButton("list.bullet", "Episodes") { openPanel(.episodes) } : nil,
-            chapters: hasChapters ? controlButton("list.bullet.below.rectangle", "Chapters") { openPanel(.chapters) } : nil,
+            speed: controlButton("speedometer", speed == 1.0 ? PlayerTimeChrome.control("Speed") : speedLabel(speed), active: speed != 1.0) { openPanel(.speed) },
+            subtitles: controlButton("captions.bubble", PlayerTimeChrome.control("Subtitles")) { openPanel(.subtitles) },
+            audio: audioTracks.isEmpty ? nil : controlButton("waveform", PlayerTimeChrome.control("Audio")) { openPanel(.audio) },
+            aspect: controlButton("aspectratio", PlayerTimeChrome.control("Aspect")) { openPanel(.video) },
+            quality: StreamRanking.hasMultipleResolutions(sourceGroups) ? controlButton("4k.tv", PlayerTimeChrome.control("Quality")) { openPanel(.quality) } : nil,
+            sources: PlayerSourceAvailability.hasAlternates(sourceGroups, playable: { playableURL(for: $0) != nil }) ? controlButton("rectangle.stack", PlayerTimeChrome.control("Sources")) { openPanel(.sources) } : nil,
+            episodes: isEpisodePlaybackContext ? controlButton("list.bullet", PlayerTimeChrome.control("Episodes")) { openPanel(.episodes) } : nil,
+            chapters: hasChapters ? controlButton("list.bullet.below.rectangle", PlayerTimeChrome.control("Chapters")) { openPanel(.chapters) } : nil,
             watchParty: !partyAvailable
-                ? nil : controlButton("person.2.fill", "Watch Party") { beginWatchParty() },
+                ? nil : controlButton("person.2.fill", PlayerTimeChrome.control("Watch Party")) { beginWatchParty() },
             partyChat: chatTicket.map { ticket in
-                controlButton("bubble.left.and.bubble.right", partyLobby.chatExpanded ? "Hide chat" : "Show chat",
+                controlButton("bubble.left.and.bubble.right", partyLobby.chatExpanded ? PlayerTimeChrome.control("Hide chat") : PlayerTimeChrome.control("Show chat"),
                               active: partyLobby.chatExpanded) {
                     partyLobby.toggleChat(ticket)
                     noteInteraction()
                 }
             },
-            grab: controlButton("camera.viewfinder", "Grab") { grabFrame() },
+            grab: controlButton("camera.viewfinder", PlayerTimeChrome.control("Grab")) { grabFrame() },
             sleep: controlButton(sleepArmed ? "moon.zzz.fill" : "moon.zzz", sleepLabel, active: sleepArmed) { openPanel(.sleep) }
         )
     }
@@ -12577,12 +12577,12 @@ struct PlayerScreen: View {
 
         private var pictureInPictureAccessibilityLabel: String {
             switch controller.pictureInPictureTransition {
-            case .some(.starting): return "Starting Picture in Picture"
-            case .some(.stopping): return "Stopping Picture in Picture"
+            case .some(.starting): return PlayerTimeChrome.control("Starting Picture in Picture")
+            case .some(.stopping): return PlayerTimeChrome.control("Stopping Picture in Picture")
             case nil:
                 return controller.isPictureInPictureActive
-                    ? "Exit Picture in Picture"
-                    : "Enter Picture in Picture"
+                    ? PlayerTimeChrome.control("Exit Picture in Picture")
+                    : PlayerTimeChrome.control("Enter Picture in Picture")
             }
         }
     }
@@ -14523,12 +14523,12 @@ struct PlayerScreen: View {
 
     /// Bottom-bar label for the sleep control: "Sleep", a live "Sleep · 12m" countdown, or "Sleep · End".
     private var sleepLabel: String {
-        if sleepAtEpisodeEnd { return "Sleep · End" }
+        if sleepAtEpisodeEnd { return PlayerTimeChrome.control("Sleep · End") }
         if let d = sleepDeadline {
             let mins = max(0, Int(ceil(d.timeIntervalSinceNow / 60)))
-            return "Sleep · \(mins)m"
+            return PlayerTimeLabelCore.Words.device.sleep(minutes: mins)
         }
-        return "Sleep"
+        return PlayerTimeChrome.control("Sleep")
     }
 
     /// (Re)arm the sleep timer. `minutes` runs a timed auto-pause; `atEpisodeEnd` lets the current episode

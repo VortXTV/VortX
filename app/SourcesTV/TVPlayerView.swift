@@ -15432,14 +15432,15 @@ struct TVPlayerView: View {
                 if selected == control { traits.insert(.selected) }
                 let hint: String?
                 switch control {
-                case .scrub: hint = "Swipe up or down to seek"
-                case .timeLabel: hint = PlayerTimeLabelCore.copy["LABEL_HINT"]
+                case .scrub: hint = PlayerTimeChrome.control("Swipe up or down to seek")
+                case .timeLabel: hint = PlayerTimeChrome.text("LABEL_HINT")
                 default: hint = nil
                 }
                 return .init(
                     id: "control.\(controlAccessibilityID(control))",
                     label: controlAccessibilityLabel(control),
-                    value: control == .scrub ? "\(timeString(scrubbing ? scrubTarget : currentTime)) of \(timeString(duration))" : nil,
+                    value: control == .scrub ? PlayerTimeLabelCore.Words.device.position(
+                        timeString(scrubbing ? scrubTarget : currentTime), of: timeString(duration)) : nil,
                     hint: hint,
                     traits: traits,
                     isAdjustable: control == .scrub
@@ -15490,10 +15491,10 @@ struct TVPlayerView: View {
     /// player's frequent time updates from repeating an announcement while one recovery remains active.
     private var remoteAccessibilityAnnouncement: String? {
         if let pending = pendingAdvance {
-            return "Loading season \(pending.meta.season ?? 0), episode \(pending.meta.episode ?? 0)"
+            return PlayerTimeLabelCore.Words.device.loading(season: pending.meta.season ?? 0, episode: pending.meta.episode ?? 0)
         }
-        if reconnecting { return "Reconnecting playback" }
-        if sourceHops > 0, !hasStartedPlaying { return "Source failed. Trying another source" }
+        if reconnecting { return PlayerTimeChrome.control("Reconnecting playback") }
+        if sourceHops > 0, !hasStartedPlaying { return PlayerTimeChrome.control("Source failed. Trying another source") }
         return nil
     }
 
@@ -15525,27 +15526,27 @@ struct TVPlayerView: View {
 
     private func controlAccessibilityLabel(_ control: Control) -> String {
         switch control {
-        case .close: return "Close player"
-        case .watchParty: return "Watch Party"
-        case .partyChat: return partyLobby.chatExpanded ? "Hide party chat" : "Show party chat"
+        case .close: return PlayerTimeChrome.control("Close player")
+        case .watchParty: return PlayerTimeChrome.control("Watch Party")
+        case .partyChat: return partyLobby.chatExpanded ? PlayerTimeChrome.control("Hide party chat") : PlayerTimeChrome.control("Show party chat")
         case .timeLabel: return timeLabelAccessibility
-        case .scrub: return "Playback position"
-        case .restart: return "Restart from beginning"
-        case .back: return "Skip back \(seekStep) seconds"
-        case .play: return isPaused ? "Resume playback" : "Pause playback"
-        case .fwd: return "Skip forward \(seekStep) seconds"
-        case .audio: return "Audio tracks"
-        case .subs: return "Subtitles"
-        case .aspect: return "Aspect ratio"
-        case .playback: return "Playback speed"
-        case .prev: return "Previous episode"
-        case .next: return "Next episode"
-        case .episodes: return "Episodes"
-        case .chapters: return "Chapters"
-        case .sources: return "Sources"
-        case .quality: return "Quality"
-        case .settings: return "Player settings"
-        case .skipEdit: return "Edit skip segment"
+        case .scrub: return PlayerTimeChrome.control("Playback position")
+        case .restart: return PlayerTimeChrome.control("Restart from beginning")
+        case .back: return PlayerTimeChrome.seek(-seekStepSeconds)
+        case .play: return isPaused ? PlayerTimeChrome.control("Resume playback") : PlayerTimeChrome.control("Pause playback")
+        case .fwd: return PlayerTimeChrome.seek(seekStepSeconds)
+        case .audio: return PlayerTimeChrome.control("Audio tracks")
+        case .subs: return PlayerTimeChrome.control("Subtitles")
+        case .aspect: return PlayerTimeChrome.control("Aspect ratio")
+        case .playback: return PlayerTimeChrome.control("Playback speed")
+        case .prev: return PlayerTimeChrome.control("Previous episode")
+        case .next: return PlayerTimeChrome.control("Next episode")
+        case .episodes: return PlayerTimeChrome.control("Episodes")
+        case .chapters: return PlayerTimeChrome.control("Chapters")
+        case .sources: return PlayerTimeChrome.control("Sources")
+        case .quality: return PlayerTimeChrome.control("Quality")
+        case .settings: return PlayerTimeChrome.control("Player settings")
+        case .skipEdit: return PlayerTimeChrome.control("Edit skip segment")
         }
     }
 
@@ -15651,7 +15652,7 @@ struct TVPlayerView: View {
         guard let label = PlayerTimeChrome.deviceLabel(mode: timeLabelMode, position: scrubbing ? scrubTarget : currentTime,
                                                        duration: duration, rate: playSpeed,
                                                        segments: timeLabelSegments, now: Date()) else {
-            return PlayerTimeLabelCore.copy["MODE_TOTAL"] ?? "Total"
+            return PlayerTimeChrome.text("MODE_TOTAL")
         }
         return [label.accessibility, label.creditsAccessibility].compactMap { $0 }.joined(separator: ", ")
     }
