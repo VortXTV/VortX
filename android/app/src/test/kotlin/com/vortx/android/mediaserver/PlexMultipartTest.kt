@@ -122,6 +122,38 @@ class PlexMultipartTest {
         assertTrue(reads.isEmpty())
     }
 
+    @Test fun paddedMediaClaimRetiresTheSavedEditionButLeavesAnUnrelatedFileSelectable() = runBlocking {
+        val original = resolve(edition()).single()
+        val saved = selection(original)
+        val digest = checkNotNull(saved.editionDigest)
+        val stale = saved.row.copy(nativePlaybackToken = "loaded")
+        val oldPeriod = mount(original).use { it.periods[1].handle }
+        val alias = edition(43, listOf(part(59, 12000))).put("id", "050")
+        val films = resolve(edition(), alias, single())
+        assertEquals(listOf("77"), films.map { it.editionId })
+        val remaining = selection(films.single())
+        assertNotEquals(digest, remaining.editionDigest)
+        assertTrue(remaining.requiresEditionResume)
+        assertNull(remaining.originalDownload(stale) { true })
+        assertThrows(IllegalStateException::class.java) { remaining.resolve(stale) { true } }
+        mount(films.single()).use { file ->
+            assertThrows(IOException::class.java) { file.open(oldPeriod, 10, -1) }
+            assertTrue(reads.isEmpty())
+            code = 206
+            file.release(file.open(file.handle, 10, -1))
+            assertEquals("78", reads.single().url.pathSegments[3])
+            assertEquals("bytes=10-", reads.single().header("Range"))
+        }
+    }
+
+    @Test fun duplicateMediaClaimsCountEvenWhenTheSecondDeclarationCannotPlay() = runBlocking {
+        val broken = JSONObject().put("id", "00050")
+        assertTrue(resolve(broken, edition()).isEmpty())
+        val alias = edition(43, listOf(part(59, 12000))).put("id", "050")
+        assertEquals("77", resolve(single(), alias, edition()).single().editionId)
+        assertTrue(reads.isEmpty())
+    }
+
     @Test fun sameLoginAndEntireOrderAreRequiredForResume() = runBlocking {
         val hit = resolve(edition()).single()
         val initial = checkNotNull(selection(hit).editionDigest)

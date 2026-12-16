@@ -226,7 +226,7 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
         }
         val uniqueItems = items.groupBy { it.ratingKey }.values.mapNotNull { it.singleOrNull() }
         val hits = uniqueItems.flatMap { item ->
-            item.media.groupBy { it.serverId("id") }.values.mapNotNull { versions ->
+            item.media.groupBy { claim(it.serverId("id")) }.values.mapNotNull { versions ->
                 val version = versions.singleOrNull() ?: return@mapNotNull null
                 val parts = version.optJSONArray("Part") ?: return@mapNotNull null
                 if ((0 until parts.length()).any { claims[claim(parts.optJSONObject(it)?.serverId("id"))] != 1 }) null
