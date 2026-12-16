@@ -26,13 +26,15 @@ class NzbIndexerClientTest {
             val primary = "t=tvsearch" in url.query
             actions += if (primary) "tvsearch" else "search"
             val body = if (primary) rss("Other.S02E04", "Other.S02E030", "Other.2x05", "Other.Season 3.Complete",
-                "Example.Season 2 Episode 4", "Example.S02E04-E06", "Example.S02E02E04", "Example.E04")
-            else rss("Example.S02E03", "Other.S02E030", "Example.S02.Pack", "Unmarked")
+                "Example.Season 2 Episode 4", "Example.S02E04-E06", "Example.S02E02E04", "Example.E04",
+                "Example.2x4", "Example.S02E01-720.WEB", "Example.S02E02.S02E04", "Other.S03-S05.Complete")
+            else rss("Example.S02E03", "Other.S02E030", "Example.S02.Pack", "Unmarked", "Other.2x3D",
+                "Example.S01-S03.Complete", "Other.S02E01-720.WEB", "Other.S02E02.S02E04", "Example.S02E02-S02E04")
             NzbHttpResponse(200, body.toByteArray())
         }
         val result = client.search(config, "fixture", episode).getOrThrow()
         assertEquals(listOf("tvsearch", "search"), actions)
-        assertEquals(listOf("Example.S02E03"), result.map { it.title })
+        assertEquals(listOf("Example.S02E03", "Example.S02E02-S02E04"), result.map { it.title })
         actions.clear()
         val restricted = config.copy(searchPlan = NzbSearchPlan(NzbSearchMode.AUTO, NzbSearchSupport(episodeId = true)))
         assertTrue(client.search(restricted, "fixture", episode).getOrThrow().isEmpty())
@@ -49,7 +51,9 @@ class NzbIndexerClientTest {
     @Test fun typedEpisodeKeepsMatchingSeasonAndUnknownWithoutConflictingCoordinates() = runBlocking {
         var calls = 0
         val keep = listOf("Example.S02E03", "Example.2x03", "Example.S02.Complete", "Example.1920x1080",
-            "Example.Season 2 Episode 3", "Example.S02E02-E04", "Example.S02E01E03", "Example.S02E01-04")
+            "Example.2x4K.WEB", "Example.2x720p",
+            "Example.Season 2 Episode 3", "Example.S02E02-E04", "Example.S02E01E03", "Example.S02E01-04",
+            "Example.S02-S03.Complete", "Example.S01-S03.Complete", "Example.2x3", "Example.S02E02-S02E04")
         val client = NzbIndexerClient { _, _ ->
             calls++
             val body = rss("Other.S02E04", "Other.S03.Pack", *keep.toTypedArray())
@@ -57,6 +61,32 @@ class NzbIndexerClientTest {
         }
         assertEquals(keep, client.search(config, "fixture", episode).getOrThrow().map { it.title })
         assertEquals(1, calls)
+    }
+
+    @Test fun conflictingRowsCanSpendOnlyTheUnusedPrimaryBudget() = runBlocking {
+        var now = 0L
+        val limits = mutableListOf<Int>()
+        val client = NzbIndexerClient(clock = { now }) { _, timeout ->
+            limits += timeout
+            now += if (limits.size == 1) 14_880L else 50L
+            NzbHttpResponse(200, rss(if (limits.size == 1) "Other.S02E05" else "Example.S02E03").toByteArray())
+        }
+        assertEquals("Example.S02E03", client.search(config, "fixture", episode).getOrThrow().single().title)
+        assertEquals(listOf(15_000, 120), limits)
+    }
+
+    @Test fun noDispatchOrAcceptanceAfterTheConflictBudgetExpires() = runBlocking {
+        for (elapsed in listOf(15_000L, 14_999L)) {
+            var now = 0L
+            var calls = 0
+            val client = NzbIndexerClient(clock = { now }) { _, _ ->
+                calls++
+                now += if (calls == 1) elapsed else 2L
+                NzbHttpResponse(200, rss(if (calls == 1) "Other.S02E04" else "Example.S02E03").toByteArray())
+            }
+            assertTrue(client.search(config, "fixture", episode).isFailure)
+            assertEquals(if (elapsed == 15_000L) 1 else 2, calls)
+        }
     }
 
     @Test fun withdrawalAfterConflictingRowsStopsTheTitleFallback() = runBlocking {

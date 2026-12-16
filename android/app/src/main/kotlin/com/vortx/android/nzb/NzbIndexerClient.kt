@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.xml.sax.Attributes
 import org.xml.sax.EntityResolver
 import org.xml.sax.InputSource
@@ -34,8 +35,12 @@ internal class NzbSearchReport(val result: Result<List<NzbRelease>>,
 
 /** Small, bounded Newznab RSS client. Request URLs with the API key are never returned or logged. */
 internal class NzbIndexerClient(
-    private val transport: NzbTransport = UrlConnectionNzbTransport,
+    private val clock: () -> Long,
+    private val transport: NzbTransport,
 ) {
+    constructor(transport: NzbTransport = UrlConnectionNzbTransport) :
+        this({ System.nanoTime() / 1_000_000L }, transport)
+
     suspend fun search(
         config: NzbIndexerConfig, apiKey: String, search: NzbSearch, isCurrent: () -> Boolean = { true },
     ): Result<List<NzbRelease>> = searchReport(config, apiKey, search, isCurrent).result
@@ -52,21 +57,33 @@ internal class NzbIndexerClient(
         fun matching(rows: List<NzbRelease>, allowUnmarked: Boolean = false) = if (!search.isEpisode) rows else rows.filter {
             matchesEpisode(it.title, requireNotNull(search.season), requireNotNull(search.episode), allowUnmarked)
         }
-        suspend fun send(target: URI): Response {
+        suspend fun send(target: URI, deadline: Long? = null): Response {
             coroutineContext.ensureActive()
             if (!isCurrent()) throw NzbFailure.Transport
-            return decodeResponse(transport.fetch(target, TIMEOUT_MS))
+            if (deadline == null) return decodeResponse(transport.fetch(target, TIMEOUT_MS))
+
+            // A conflicting list cannot buy another full timeout while source selection waits.
+            val remaining = (deadline - clock()).coerceAtMost(TIMEOUT_MS.toLong())
+            if (remaining <= 0) throw NzbFailure.Transport
+            val response = withTimeoutOrNull(remaining) {
+                transport.fetch(target, remaining.toInt())
+            } ?: throw NzbFailure.Transport
+            if (clock() >= deadline) throw NzbFailure.Transport
+            return decodeResponse(response)
         }
         var releases = emptyList<NzbRelease>()
         var refused = false
         var useTitle = mode == NzbSearchMode.TITLE || mode == NzbSearchMode.BOTH
+        var retryDeadline: Long? = null
         if (auto || (mode != NzbSearchMode.TITLE && hasId)) {
             val typed = request(endpoint, apiKey, search, fallback = false, idOnly = !auto)
+            val started = clock()
             when (val primary = send(typed)) {
                 is Response.Releases -> {
                     releases = matching(primary.releases, allowUnmarked = auto)
-                    // A new episode query needs real conflicting rows, not an empty or unusable response.
+                    // Retry only when every usable episode row explicitly conflicts.
                     if (auto && titleAllowed && search.isEpisode && primary.releases.isNotEmpty() && releases.isEmpty()) {
+                        retryDeadline = started + TIMEOUT_MS
                         useTitle = true
                     }
                 }
@@ -80,7 +97,7 @@ internal class NzbIndexerClient(
         if (useTitle) {
             val fallback = request(endpoint, apiKey, search, fallback = true)
             try {
-                when (val response = send(fallback)) {
+                when (val response = send(fallback, retryDeadline)) {
                     is Response.Releases -> {
                         val text = matching(response.releases)
                         releases = if (mode == NzbSearchMode.BOTH) (releases + text).distinctBy { it.enclosureUrl } else text
@@ -303,14 +320,18 @@ internal class NzbIndexerClient(
         for (hit in episodeLabels.findAll(title)) {
             val fields = hit.groupValues
             when {
-                fields[6].isNotEmpty() -> if (fields[6].toInt() != season) possible = false
-                fields[7].isNotEmpty() -> if (fields[7].toInt() != episode) possible = false
+                fields[6].isNotEmpty() -> {
+                    val start = fields[6].toInt()
+                    val end = fields[7].toIntOrNull() ?: start
+                    if (season !in start..end) possible = false
+                }
+                fields[8].isNotEmpty() -> if (fields[8].toInt() != episode) possible = false
                 else -> {
                     possible = false
                     if (fields[1].ifEmpty { fields[3] }.toInt() != season) continue
                     val episodes = fields[2].ifEmpty { fields[4] }.lowercase().split('e').map { it.toInt() }
                     if (episode in episodes) return true
-                    val end = fields[5].toIntOrNull()
+                    val end = fields[5].lowercase().substringAfterLast('e').toIntOrNull()
                     if (end != null && episode in episodes.last()..end) return true
                 }
             }
@@ -325,11 +346,14 @@ internal class NzbIndexerClient(
         const val MAX_TITLE_BYTES = 8_192
         const val MAX_ENCLOSURE_BYTES = 8_192
 
-        // Prefer a full coordinate (S02E03, Season 2 Episode 3, 2x03), including lists and ranges.
+        // Groups 1 to 4 cover S02E03 and 2x03, 5 ends a range, 6 and 7 describe a season pack,
+        // and 8 is an episode number without a season.
+        // A range can repeat the same season. Bare ends allow two digits to exclude labels like -720.
         private val episodeLabels = Regex(
-            "(?i)(?:s(?:eason)?[ ._-]*([0-9]{1,5})[ ._-]*e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}(?:e[0-9]{1,6})*+)" +
-                "|(?<![a-z0-9])([0-9]{1,2})x([0-9]{2,3}))(?![0-9])(?:-e?([0-9]{1,3})(?![a-z0-9]))?" +
-                "|(?<![a-z0-9])(?:s(?:eason)?[ ._-]*([0-9]{1,5})|e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}))(?![a-z0-9])"
+            "(?i)(?:s(?:eason)?[ ._-]*([0-9]{1,5})[ ._-]*e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}(?:e[0-9]{1,6})*+)(?![0-9])" +
+                "|(?<![a-z0-9])([0-9]{1,2})x([0-9]{1,3})(?![a-z0-9]))" +
+                "(?:-((?:s\\1)?e[0-9]{1,6}|[0-9]{1,2})(?![a-z0-9]))?" +
+                "|(?<![a-z0-9])(?:s(?:eason)?[ ._-]*([0-9]{1,5})(?:-s?([0-9]{1,2}))?|e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}))(?![a-z0-9])"
         )
     }
 }

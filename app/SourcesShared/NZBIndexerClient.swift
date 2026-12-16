@@ -169,12 +169,15 @@ enum NZBIndexerClient {
         }
     }
 
-    // Prefer a full coordinate (S02E03, Season 2 Episode 3, 2x03), including lists and ranges.
+    // Groups 1 to 4 cover S02E03 and 2x03, 5 ends a range, 6 and 7 describe a season pack,
+    // and 8 is an episode number without a season.
+    // A range can repeat the same season. Bare ends allow two digits to exclude labels like -720.
     // A partial label or a pack may disprove a typed result, but cannot prove a text result.
     private static let episodeLabels = try? NSRegularExpression(pattern:
-        #"(?i)(?:s(?:eason)?[ ._-]*([0-9]{1,5})[ ._-]*e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}(?:e[0-9]{1,6})*+)"# +
-        #"|(?<![a-z0-9])([0-9]{1,2})x([0-9]{2,3}))(?![0-9])(?:-e?([0-9]{1,3})(?![a-z0-9]))?"# +
-        #"|(?<![a-z0-9])(?:s(?:eason)?[ ._-]*([0-9]{1,5})|e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}))(?![a-z0-9])"#)
+        #"(?i)(?:s(?:eason)?[ ._-]*([0-9]{1,5})[ ._-]*e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}(?:e[0-9]{1,6})*+)(?![0-9])"# +
+        #"|(?<![a-z0-9])([0-9]{1,2})x([0-9]{1,3})(?![a-z0-9]))"# +
+        #"(?:-((?:s\1)?e[0-9]{1,6}|[0-9]{1,2})(?![a-z0-9]))?"# +
+        #"|(?<![a-z0-9])(?:s(?:eason)?[ ._-]*([0-9]{1,5})(?:-s?([0-9]{1,2}))?|e(?:p(?:isode)?)?[ ._-]*([0-9]{1,6}))(?![a-z0-9])"#)
 
     private static func matchesEpisode(_ title: String, season: Int, episode: Int, allowUnmarked: Bool) -> Bool {
         guard let episodeLabels else { return false }
@@ -185,9 +188,10 @@ enum NZBIndexerClient {
                 let range = hit.range(at: index)
                 return range.location == NSNotFound ? nil : label.substring(with: range)
             }
-            if let partial = field(6) {
-                if Int(partial) != season { possible = false }
-            } else if let partial = field(7) {
+            if let start = field(6).flatMap(Int.init) {
+                let end = field(7).flatMap(Int.init) ?? start
+                if season < start || season > end { possible = false }
+            } else if let partial = field(8) {
                 if Int(partial) != episode { possible = false }
             } else {
                 possible = false
@@ -195,8 +199,8 @@ enum NZBIndexerClient {
                       let values = field(2) ?? field(4) else { continue }
                 let episodes = values.lowercased().split(separator: "e").compactMap { Int($0) }
                 if episodes.contains(episode) { return true }
-                if let end = field(5).flatMap(Int.init), let start = episodes.last,
-                   start < episode && episode <= end { return true }
+                if let suffix = field(5)?.lowercased().split(separator: "e").last, let end = Int(suffix),
+                   let start = episodes.last, start < episode && episode <= end { return true }
             }
         }
         return possible
@@ -227,7 +231,7 @@ enum NZBIndexerClient {
             try Task.checkCancellation()
             do {
                 (releases, unlinked) = try parseCounting(data: await send(primary), indexerHost: endpoint.host)
-                // A new episode query needs real conflicting rows, not an empty or unusable response.
+                // Retry only when every usable episode row explicitly conflicts.
                 if mode == .auto && search.isSeries && releases.isEmpty { return ([], unlinked, false, true) }
                 releases = matchingEpisode(releases, allowUnmarked: mode == .auto)
             } catch Failure.api(203) where titleAllowed && (mode == .auto || mode == .both) {

@@ -241,17 +241,21 @@ import Foundation
             return "<rss><channel>\(items.joined())</channel></rss>"
         }
         let wrong = rss(["Other.S02E04", "Other.S02E030", "Other.2x05", "Other.Season 3.Complete",
-            "Example.Season 2 Episode 4", "Example.S02E04-E06", "Example.S02E02E04", "Example.E04"])
-        let text = rss(["Example.S02E03", "Other.S02E030", "Example.S02.Pack", "Unmarked"])
+            "Example.Season 2 Episode 4", "Example.S02E04-E06", "Example.S02E02E04", "Example.E04",
+            "Example.2x4", "Example.S02E01-720.WEB", "Example.S02E02.S02E04", "Other.S03-S05.Complete"])
+        let text = rss(["Example.S02E03", "Other.S02E030", "Example.S02.Pack", "Unmarked", "Other.2x3D",
+            "Example.S01-S03.Complete", "Other.S02E01-720.WEB", "Other.S02E02.S02E04", "Example.S02E02-S02E04"])
         let retry = EpisodeReplies(wrong, text)
         let result = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: episode) {
             await retry.send($0)
         }
         check(await retry.actions == ["tvsearch", "search"] && result.usedFallback &&
-              result.releases.map(\.title) == ["Example.S02E03"], "wrong episodes cannot suppress the one strict title fallback")
+              result.releases.map(\.title) == ["Example.S02E03", "Example.S02E02-S02E04"], "wrong episodes cannot suppress the one strict title fallback")
 
         let keep = ["Example.S02E03", "Example.2x03", "Example.S02.Complete", "Example.1920x1080",
-            "Example.Season 2 Episode 3", "Example.S02E02-E04", "Example.S02E01E03", "Example.S02E01-04"]
+            "Example.2x4K.WEB", "Example.2x720p",
+            "Example.Season 2 Episode 3", "Example.S02E02-E04", "Example.S02E01E03", "Example.S02E01-04",
+            "Example.S02-S03.Complete", "Example.S01-S03.Complete", "Example.2x3", "Example.S02E02-S02E04"]
         let mixed = EpisodeReplies(rss(["Other.S02E04", "Other.S03.Pack"] + keep))
         let rows = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: episode) {
             await mixed.send($0)
@@ -302,7 +306,7 @@ import Foundation
         let titleOnly = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: episode) {
             await unavailable.send($0)
         }
-        check(await unavailable.actions == ["tvsearch", "search"] && titleOnly.releases.map(\.title) == ["Example.S02E03"],
+        check(await unavailable.actions == ["tvsearch", "search"] && titleOnly.releases.map(\.title) == ["Example.S02E03", "Example.S02E02-S02E04"],
               "an unsupported typed operation keeps the original title fallback")
     }
 
