@@ -1,5 +1,6 @@
 import type Hls from "hls.js";
 import { animationScale } from "./animationScale";
+import { mountReceiver, type ReceiverSource } from "./playerReceiver";
 import type { LiveChannelLookup } from "./liveGuide";
 import { icon } from "./icons";
 import { sourceBadgeSummary } from "./sourceBadges";
@@ -117,6 +118,7 @@ export interface PlayerControlsCtx {
   animationSource?: () => Hls | null;
   sourcePresentation?: () => SourceRowFacts | null;
   momentSource?: MomentSource;
+  receiverSource?: ReceiverSource;
   /** Intro / outro segments for a Skip button (empty when none are known). */
   skipSegments?: SkipSegment[];
   /** Show a Next Episode affordance (series with a following episode). */
@@ -236,9 +238,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let autoMuted = false; // set when the player muted itself for autoplay (drives the tap-for-sound scrim)
   let skipSegments = ctx.skipSegments ?? []; // replaced post-mount via the controller (fetched off the gesture path)
 
-  const remotePlayback = (video as unknown as { remote?: { state?: string } }).remote;
-  const canCast = typeof remotePlayback === "object" && remotePlayback !== null && "watchAvailability" in (remotePlayback as object);
-
   const stageRoot = document.createElement("div");
   stageRoot.className = "pl-stage";
   stageRoot.id = "pl-stage";
@@ -300,7 +299,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
           <button class="pl-icon" id="pl-subs-btn" aria-label="Subtitles" aria-haspopup="true" aria-keyshortcuts="C T" title="Subtitles (C toggles preferred track; T opens menu)">${icon("subtitles") || "CC"}</button>
           <button class="pl-icon" id="pl-snap" aria-label="Save frame">${icon("camera") || "▣"}</button>
           <button class="pl-icon" id="pl-settings-btn" aria-label="Playback settings" aria-haspopup="true" aria-keyshortcuts="I" title="Playback settings (I; Escape closes menus)">${icon("settings") || "⚙"}</button>
-          ${canCast ? `<button class="pl-icon" id="pl-cast" aria-label="Cast">${icon("cast") || "▶"}</button>` : ""}
+          <button class="pl-icon" id="pl-cast" aria-label="Cast" hidden disabled>${icon("cast") || "▶"}</button>
           <button class="pl-icon" id="pl-pip" aria-label="Picture in picture" aria-keyshortcuts="P" title="Picture in picture (P)">${icon("pip") || "⧉"}</button>
           <button class="pl-icon" id="pl-fs" aria-label="Fullscreen" aria-keyshortcuts="F" title="Fullscreen (F)">${icon("fullscreen") || "⤢"}</button>
         </div>
@@ -576,17 +575,26 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   });
 
   // ---- fullscreen / pip / cast ----
-  $("pl-fs")!.addEventListener("click", () => {
+  const fullscreen = $("pl-fs")!, pip = $("pl-pip")!;
+  const fullscreenAvailable = () => document.fullscreenEnabled !== false &&
+    typeof host.requestFullscreen === "function" && typeof document.exitFullscreen === "function";
+  const pipAvailable = () => document.pictureInPictureEnabled && !video.disablePictureInPicture &&
+    typeof video.requestPictureInPicture === "function" && typeof document.exitPictureInPicture === "function";
+  fullscreen.hidden = !fullscreenAvailable();
+  pip.hidden = !pipAvailable();
+  fullscreen.addEventListener("click", () => {
+    if (!canSeek() || !fullscreenAvailable()) return;
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
     else void host.requestFullscreen().catch(() => undefined);
   });
-  $("pl-pip")!.addEventListener("click", () => {
-    if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => undefined);
-    else if (document.pictureInPictureEnabled) void video.requestPictureInPicture().catch(() => undefined);
+  pip.addEventListener("click", () => {
+    if (!canSeek() || !pipAvailable()) return;
+    if (document.pictureInPictureElement === video) void document.exitPictureInPicture().catch(() => undefined);
+    else void video.requestPictureInPicture().catch(() => undefined);
   });
-  $("pl-cast")?.addEventListener("click", () => {
-    (video as unknown as { remote?: { prompt?: () => Promise<void> } }).remote?.prompt?.().catch(() => undefined);
-  });
+  const receiver = mountReceiver(video, $<HTMLButtonElement>("pl-cast")!, ctx.receiverSource,
+    () => canSeek() && scrubPointer === null && previewTime === null, () => flash("Receiver unavailable"));
+  const offReceiver = onProfilesChange(receiver.refresh);
 
   // ---- next episode ----
   $("pl-next")?.addEventListener("click", () => ctx.onNextEpisode?.());
@@ -824,6 +832,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const allowScaling = (source: SourceRowFacts | null | false | undefined) => !!source &&
     !source.pills.some(p => /HDR|^DV$/i.test(p)) && !!scaling?.available() && speed.current();
   const checkSource = () => {
+    receiver.refresh();
     scaling?.retire();
     const section = settingsMenu.querySelector(".pl-source-details");
     if (!section || ctx.sourcePresentation?.()) return;
@@ -1728,6 +1737,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!disposed && !wasReady && !speedReady && openMenu === "settings" && !speed.current()) buildSettingsMenu();
   };
   const refreshViewer = (event: StorageEvent) => {
+    receiver.refresh();
     if (viewerStorageChanged(event) || event.key?.startsWith("vortx.web.addons.v1") ||
         event.key?.startsWith("vortx.web.addon-order.")) scaling?.retire();
     if (event.key?.startsWith("vortx.web.saved-moments.") || event.key?.startsWith("vortx.web.addons.v1")) refreshMoments();
@@ -1744,6 +1754,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   window.addEventListener?.("vortx:profile-changed", refreshSpeed);
   window.addEventListener?.("vortx:addons-changed", refreshSpeed);
   const offSpeed = onSessionAuthority(() => {
+    receiver.refresh();
     scaling?.retire();
     refreshSpeed();
   });
@@ -1964,6 +1975,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       window.removeEventListener?.("vortx:profile-changed", refreshSpeed);
       window.removeEventListener?.("vortx:addons-changed", refreshSpeed);
       offSettings();
+      offReceiver();
+      receiver.dispose();
       renderer.dispose();
       window.removeEventListener?.("vortx:addons-changed", checkSource);
       window.removeEventListener?.("vortx:profile-changed", checkSource);

@@ -1927,6 +1927,13 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     fallbacks,
     badSourceAutoRetry: () => current() && retry?.permitsRetry() === true,
     sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,
+    receiverEligible: owner && meta && !kids ? url => {
+      const row = byUrl.get(url);
+      if (!row || row.url !== url || row.infoHash || row.externalUrl || row.ytId || row.behaviorHints?.notWebReady ||
+          (row.behaviorHints && "proxyHeaders" in row.behaviorHints) || !current() || owner.meta !== meta ||
+          owner.groups !== groupsAtPlay || owner.streamsLoading || !owner.sourcesCurrent?.() || !owner.listingCurrent?.()) return false;
+      return owner.groups.some(group => group.streams.includes(row));
+    } : undefined,
     // A media address alone can belong to different rows. Keep the installation and file
     // description private and require the same unique row throughout this play.
     momentSource: owner && meta && !kids && !liveProgramme ? url => {

@@ -97,6 +97,8 @@ export interface PlayOptions {
   sourceFacts?: ReadonlyMap<string, HopFacts>;
   /** A single current source from Detail. Never persisted or displayed as text. */
   momentSource?: (url: string) => { identity: string; current: () => boolean } | null;
+  /** Receiver authority belongs to this row of the current listing. */
+  receiverEligible?: (url: string) => boolean;
   /** Non-display veto from the selected source, independent of badges. */
   animationEligible?: (url: string) => boolean;
   /** Optional display facts for the current source, requested only by the settings sheet. */
@@ -495,6 +497,9 @@ async function mountAndLoad(
       current: () => ownsPlay() && credited() && playedHeight !== null && file.current(),
     } : undefined,
     canSeek: ownsPlay,
+    receiverSource: opts.receiverEligible && guard ? {
+      url, current: () => ownsPlay() && credited() && playedHeight !== null && !!opts.receiverEligible?.(url),
+    } : undefined,
     animationSource: animationRoute ? () => animationStream && animationStream === hls && !dismissLower &&
       playedHeight !== null && credited() && ownsPlay() ? animationStream : null : undefined,
     onShowSources: opts.onShowSources ? () => ownsPlay() && !!opts.onShowSources?.() : undefined,

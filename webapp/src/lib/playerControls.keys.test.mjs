@@ -65,13 +65,13 @@ class FakeVideo extends EventTarget {
   pause() { if (this.paused) return; this.paused = true; this.dispatchEvent(new Event("pause")); }
 }
 
-function mount({ segments = [], paused = false, duration = 3000, context = {} } = {}) {
+function mount({ segments = [], paused = false, duration = 3000, media = {}, context = {} } = {}) {
   timers = new Map();
   now = NOW;
   store.delete("vortx.web.player.volume.v2");
   const host = dom.document.createElement("div");
   dom.document.body.appendChild(host);
-  const video = new FakeVideo();
+  const video = Object.assign(new FakeVideo(), media);
   video.paused = paused;
   video.duration = duration;
   const controller = mountControls(host, video, { title: "Clock", skipStep: 10, skipSegments: segments, onSelectSubtitle() {}, ...context });
@@ -802,4 +802,41 @@ test("a browser that fixes media volume leaves mute alone and directs viewers to
     updateSettings({ verticalSwipes: false });
     ui.dispose();
   }
+});
+
+test("only a receiver for the mounted source can be invoked and disposal retires its chooser", async () => {
+  let current = true, calls = 0, notify;
+  const src = "https://media.example.com/watch.mp4";
+  const remote = Object.assign(new EventTarget(), {
+    state: "disconnected",
+    async watchAvailability(callback) { notify = callback; return 2; },
+    async cancelWatchAvailability(id) { assert.equal(id, 2); },
+    async prompt() { ++calls; },
+  });
+  const ui = mount({ media: { remote, currentSrc: src, src, readyState: 3, videoWidth: 700, isConnected: true },
+    context: { receiverSource: { url: src, current: () => current } } });
+  const button = ui.host.querySelector("#pl-cast");
+  assert.equal(button.hidden, true);
+  notify(true);
+  assert.equal(button.hidden, false);
+  button.click();
+  assert.equal(calls, 1);
+  await Promise.resolve();
+  current = false;
+  button.click();
+  assert.equal(calls, 1);
+  assert.equal(button.hidden, true);
+  ui.dispose();
+  notify(true);
+  assert.equal(button.hidden, true);
+});
+
+test("unsupported display controls stay hidden and programmatic clicks cannot invoke missing methods", () => {
+  const ui = mount();
+  for (const selector of ["#pl-cast", "#pl-fs", "#pl-pip"]) {
+    const button = ui.host.querySelector(selector);
+    assert.equal(button.hidden, true);
+    button.click();
+  }
+  ui.dispose();
 });
