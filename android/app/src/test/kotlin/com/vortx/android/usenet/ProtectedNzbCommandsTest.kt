@@ -114,6 +114,7 @@ class ProtectedNzbCommandsTest {
         val servers = listOf("nntps://user:password@news.invalid:563/4")
         @Volatile var enabled = true
         @Volatile var known = true
+        @Volatile var limitsAllowed = true
         @Volatile var revision = 0L
         @Volatile var free = 10_000L
         var health = false
@@ -130,7 +131,7 @@ class ProtectedNzbCommandsTest {
         fun runtime(factory: () -> ProtectedNzbCommands) = ProtectedNzbRuntime(
             home = { "/fixture/private" }, enabled = { enabled }, scope = scope,
             healthEnabled = { health }, logHealth = { diagnostics += it },
-            capture = ::capture, factory = factory,
+            capture = ::capture, factory = factory, permitsLimits = { _, _ -> limitsAllowed },
         )
     }
 
@@ -796,6 +797,79 @@ class ProtectedNzbCommandsTest {
             assertEquals(1, f.ops.count { it == "start" })
             assertEquals(2, f.ops.count { it == "attach" })
             assertFalse("forgetMemory" in f.ops)
+        } finally { control.stop(); control.settle(); trial.scope.cancel() }
+    }
+
+    @Test fun nextLaunchRequestIsOneShotOpaqueLocalAndBoundToViewerAndOrderedPolicy() {
+        val directory = kotlin.io.path.createTempDirectory("local-limits").toFile()
+        val file = java.io.File(directory, "request")
+        var now = 1_700_000_000_000L
+        var capable = true
+        val viewer = "a".repeat(64)
+        val other = "b".repeat(64)
+        val primary = UsenetProviderServer("a", "Saved", "news.invalid", 563, "name", "sample", 4, true)
+        val backup = primary.copy(id = "b", host = "saved.invalid", automaticUse = UsenetAutomaticUse.BACKUP)
+        fun policy(vararg rows: UsenetProviderServer) = requireNotNull(NativeNzbInputs.RestrictedSaved.from(rows.toList()))
+        val selected = policy(backup, primary)
+        fun holder() = ProtectedLaunchChoice(file, { capable }) { now }
+        try {
+            val time = now
+            val grant = holder()
+            assertNull(grant.consume())
+            assertFalse(grant.request(viewer, selected) { false })
+            capable = false
+            assertFalse(grant.request(viewer, selected) { true })
+            capable = true
+            assertFalse(file.exists())
+            assertTrue(grant.request(viewer, selected) { true })
+            assertFalse(file.readText().let { "name" in it || "sample" in it || "invalid" in it })
+            assertTrue(grant.queued(viewer, selected))
+            assertFalse(grant.cancel(other, selected))
+            assertTrue(grant.cancel(viewer, selected))
+            assertNull(holder().consume())
+            assertTrue(grant.request(viewer, selected) { true })
+            val current = requireNotNull(holder().consume())
+            assertTrue(current.matches(viewer, selected))
+            assertFalse(current.matches(other, selected))
+            assertFalse(current.matches(viewer, policy(primary, backup)))
+            assertFalse(current.matches(viewer, policy(backup.copy(automaticUse = UsenetAutomaticUse.BLOCKED), primary)))
+            assertFalse(current.matches(viewer, policy(backup.copy(host = "another.invalid"), primary)))
+            assertNull(holder().consume())
+            for (offset in listOf(-1L, 12L * 60 * 60 * 1000)) {
+                now = time
+                assertTrue(grant.request(viewer, selected) { true })
+                now += offset
+                assertNull(holder().consume())
+                assertFalse(file.exists())
+            }
+            file.writeText("invalid")
+            assertNull(holder().consume())
+            assertTrue(grant.request(viewer, selected) { true })
+            capable = false
+            assertNull(holder().consume())
+            capable = true
+            assertNull(holder().consume())
+        } finally {
+            file.delete()
+            assertTrue(directory.delete())
+        }
+    }
+
+    @Test fun negotiatedFlagsAloneCannotAuthoriseAnUnapprovedSavedList() = runBlocking {
+        val trial = Trial().apply { limitsAllowed = false }
+        val f = Fake().apply { launch = { it.replace("\"raw\":true", "\"raw\":true,\"savedProviderEligibility\":1,\"savedProviderBackup\":1") } }
+        val control = trial.runtime { f.adapter() }
+        try {
+            val coordinator = trial.coordinator(listOf("backup", "unmetered"), control)
+            val request = DebridCoordinator.DebridCandidate(nzbUrls = trial.urls)
+            val denied = runCatching { coordinator.resolvePlaybackRef(request) }
+            assertTrue(denied.exceptionOrNull() is NativeNzbTransport.Unavailable)
+            assertFalse("submit" in f.ops)
+            trial.limitsAllowed = true
+            val result = requireNotNull(coordinator.resolvePlaybackRef(request))
+            assertEquals(1, f.ops.count { it == "submit" })
+            result.progressiveSession?.close()
+            Unit
         } finally { control.stop(); control.settle(); trial.scope.cancel() }
     }
 

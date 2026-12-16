@@ -355,7 +355,6 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         // Fail closed until the encrypted session store has produced a definitive account or sign-out.
         // This process-wide binding precedes every lazy repository, resolver, and settings consumer.
         DebridKeys.bindAccountOwnerSource { DebridAccountOwnerState.UnknownOrUnavailable }
-        com.vortx.android.engine.VortxServer.installProtectedTrial(this)
         DebridKeys.bindUsenetOwnerAdmission(null)
         // Stand up the multi-profile core once, before anything touches the engine (the engine session is
         // built lazily on first catalog/auth access, after this). ProfileStore.init makes
@@ -384,6 +383,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         // every feature flag + typed value reads its baked (== shipping) default until a remote value lands.
         runCatching { RemoteConfig.bootstrap(this, applicationScope) }
             .onFailure { Log.w(TAG, "RemoteConfig bootstrap failed; features stay at baked defaults", it) }
+        com.vortx.android.engine.VortxServer.installProtectedTrial(this)
         // Poster artwork (XRDB/ERDB/fanart) reads its flat settings + the secure fanart key through this
         // context; the poster-style presentation prefs seed their live StateFlow; the localized-metadata pool
         // store hydrates its disk cache. All fail-soft and off the critical launch path (XRDB defaults on,

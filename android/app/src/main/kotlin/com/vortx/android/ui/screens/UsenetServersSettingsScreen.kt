@@ -99,8 +99,10 @@ internal fun UsenetServersSettingsScreen(
     val renderedRead = read
     val renderedOwner = renderedRead.owner.takeUnless { renderedRead is UsenetProviderRead.UnavailableOrCorrupt }
     val renderedServers = (renderedRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()
-    val canRequestLimits = VortxServer.protectedTrial && VortxServer.protectedRuntime != null &&
-        RemoteConfig.isFeatureOn("protectedUsenetControl", false)
+    val protectedEnabled = RemoteConfig.isFeatureOn("protectedUsenetControl", false)
+    val limits = remember(renderedServers, protectedEnabled) {
+        if (protectedEnabled) NativeNzbInputs.RestrictedSaved.from(renderedServers) else null
+    }
     var message by remember { mutableStateOf<String?>(null) }
     var editingId by remember { mutableStateOf<String?>(null) }
     var name by remember { mutableStateOf("") }
@@ -261,8 +263,56 @@ internal fun UsenetServersSettingsScreen(
             Text(stringResource(R.string.usenet_usage_intro))
             val grant = RepairOptIn.local.state.collectAsState().value
             val viewer = com.vortx.android.downloads.ServerDownloads.viewer()
-            val epoch = com.vortx.android.player.PlaybackOwnerEpoch.capture()
-            if (showDownloadRepair && renderedOwner != null && epoch != null && viewer != null &&
+            val epoch = shownEpoch
+            var features by remember { mutableStateOf(0) }
+            LaunchedEffect(limits, showDownloadRepair) {
+                if (limits != null || showDownloadRepair) {
+                    features = withContext(Dispatchers.IO) { VortxServer.protectedFeatures }
+                }
+            }
+            val canRequestLimits = VortxServer.protectedTrial && VortxServer.protectedRuntime != null &&
+                limits != null && VortxServer.permitsLimits(viewer, limits)
+            val choice = VortxServer.nextLaunch
+            if (choice != null && limits != null && viewer != null && renderedOwner != null &&
+                features and limits.requiredFlags == limits.requiredFlags &&
+                RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer)) {
+                var queued by remember(renderedRead, viewer, epoch) { mutableStateOf<Boolean?>(null) }
+                var updating by remember(renderedRead, viewer, epoch) { mutableStateOf(false) }
+                LaunchedEffect(renderedRead, viewer, epoch) {
+                    queued = withContext(Dispatchers.IO) { choice.queued(viewer, limits) }
+                }
+                val label = "Use saved server limits on next launch"
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(label)
+                        Text("Restart within 12 hours. Only this profile and list can use backups for that launch. " +
+                            "Metered and blocked servers stay off. Unsupported lists stay paused.")
+                    }
+                    Switch(checked = queued == true, enabled = queued != null && !updating,
+                        modifier = Modifier.semantics { contentDescription = label }, onCheckedChange = { checked ->
+                            fun current() = screenOpen.get() && foreground.value.isAtLeast(Lifecycle.State.RESUMED) &&
+                                RemoteConfig.isFeatureOn("protectedUsenetControl", false) &&
+                                RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer) &&
+                                store.isCurrent(renderedOwner, renderedRead.revision)
+                            if (!updating && isRenderedCurrent() && current()) {
+                                updating = true
+                                scope.launch {
+                                    try {
+                                        val saved = withContext(Dispatchers.IO) {
+                                            if (checked) choice.request(viewer, limits, ::current)
+                                            else current() && choice.cancel(viewer, limits)
+                                        }
+                                        if (isRenderedCurrent() && current()) {
+                                            if (saved) queued = checked
+                                            else message = "Could not change the next launch. Check the servers and try again."
+                                        }
+                                    } finally { updating = false }
+                                }
+                            }
+                        })
+                }
+            }
+            if (showDownloadRepair && renderedOwner != null && features and 4 != 0 && epoch != null && viewer != null &&
                 RepairOptIn.eligible(renderedOwner, epoch, viewer)) {
                 val ready = remember(renderedServers) { NativeNzbInputs.lookupServers(renderedServers).isNotEmpty() }
                 val enabled = RepairOptIn.local.current(grant)

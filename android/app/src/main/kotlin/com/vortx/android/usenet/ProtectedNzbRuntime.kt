@@ -32,6 +32,7 @@ internal class ProtectedNzbRuntime(
     private val healthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", false) },
     private val logHealth: (String) -> Unit = { com.vortx.android.diagnostics.DiagnosticsLog.log("usenet", it) },
     private val factory: () -> ProtectedNzbCommands = { ProtectedNzbCommands() },
+    private val permitsLimits: (Authority, NativeNzbInputs.RestrictedSaved) -> Boolean = { _, _ -> false },
 ) {
     class Authority(
         val epoch: PlaybackOwnerToken,
@@ -244,10 +245,13 @@ internal class ProtectedNzbRuntime(
             completeSet: Boolean = true,
             budget: NativeNzbRouting.LocalBudget = NativeNzbRouting.LocalBudget(timeoutMs),
         ): NativeNzbPlayback {
+            fun permitted() = restricted == null || runCatching { permitsLimits(authority, restricted) }.getOrDefault(false)
             if (restricted != null && (!owner.launch.permits(restricted) || route != ProtectedNzbCommands.Route.SAVED ||
-                    restricted.servers != providers)) throw NativeNzbTransport.Unavailable(UsenetLoginBlock.RESTRICTED.reason)
-            val allowed = { admitted() && current() && lifetime() && budget.remainingMs() > 0 }
-            val operation = Operation(lifetime)
+                    restricted.servers != providers || !permitted())) {
+                throw NativeNzbTransport.Unavailable(UsenetLoginBlock.RESTRICTED.reason)
+            }
+            val allowed = { admitted() && current() && lifetime() && permitted() && budget.remainingMs() > 0 }
+            val operation = Operation { lifetime() && permitted() }
             var missingParts: Int? = null
             var gapBytes: Long? = null
             var received = false

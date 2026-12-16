@@ -26,9 +26,11 @@ internal object RepairOptIn {
             source.usenetUrls.singleOrNull()?.startsWith("https://") == true &&
             !ServerDownloads.requiresConsent(source)
 
-    fun eligible(account: DebridOwnerToken?, epoch: PlaybackOwnerToken?, viewer: String?): Boolean {
-        if (account == null || epoch == null || viewer == null || VortxServer.protectedTrial ||
-            !RemoteConfig.isFeatureOn(FLAG, true) || !PlaybackOwnerEpoch.isCurrent(epoch)) return false
+    fun eligible(account: DebridOwnerToken?, epoch: PlaybackOwnerToken?, viewer: String?): Boolean =
+        !VortxServer.protectedTrial && RemoteConfig.isFeatureOn(FLAG, true) && viewerCurrent(account, epoch, viewer)
+
+    fun viewerCurrent(account: DebridOwnerToken?, epoch: PlaybackOwnerToken?, viewer: String?): Boolean {
+        if (account == null || epoch == null || viewer == null || !PlaybackOwnerEpoch.isCurrent(epoch)) return false
         val id = (account.scope as? DebridOwnerScope.Account)?.id ?: return false
         val roster = ProfileStore.sharedOrNull()?.pickerRoster?.value ?: return false
         return roster.account == SessionOwnerSnapshot.Account(id, account.generation) &&
