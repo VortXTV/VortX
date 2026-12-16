@@ -76,6 +76,7 @@ object RemoteConfig {
             next.isFeatureOn(CommunityJsProviderStore.FEATURE_KEY, RemoteConfigDefaults.FEATURE_COMMUNITY_JS_PLUGINS)
         snapshot = next
         if (communityChanged) CommunityJsProviderStore.rolloutChanged()
+        com.vortx.android.usenet.UsenetReleaseMemory.installed()?.setReleaseOutcomes(next.isFeatureOn("releaseOutcomes", false))
         com.vortx.android.engine.ServerEditionTrial.local.policy(
             next.isFeatureOn(com.vortx.android.engine.ServerEditionTrial.FLAG, true)
         )

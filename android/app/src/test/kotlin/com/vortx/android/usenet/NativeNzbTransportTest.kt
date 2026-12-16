@@ -103,6 +103,7 @@ class NativeNzbTransportTest {
             assertEquals(mirrors, posted.single().getJSONArray("nzbUrls").let { (0 until it.length()).map(it::getString) })
             assertEquals(servers, posted.single().getJSONArray("servers").let { (0 until it.length()).map(it::getString) })
             assertEquals(0, posted.single().getInt("fileIdx"))
+            assertEquals(0, result.selectedFileIdx)
             assertFalse(posted.single().has("fileIdxOrder"))
             assertEquals("/S01E02/i", posted.single().getString("fileMustInclude"))
             assertEquals(2, posted.single().getJSONObject("episode").getInt("episode"))

@@ -76,20 +76,22 @@ object StreamRanking {
 
     /// What this device remembers about a usenet row, null for any other row or a release it never tried.
     fun releaseVerdict(s: StreamSource, releases: UsenetReleaseMemory.Snapshot = installedReleases): UsenetReleaseMemory.Verdict? =
-        if (!s.isUsenet || releases.isEmpty) null else releases.verdict(s.usenetUrls)?.takeUnless {
+        if (!s.isUsenet || releases.isEmpty) null else releases.verdict(s.usenetUrls, s.fileIdx, includesMissing = s.usenetServers.isEmpty())?.takeUnless {
             // A saved-only lookup may have answered a different row sharing this link.
             it == UsenetReleaseMemory.Verdict.DEAD && s.usenetServers.isNotEmpty()
         }
 
     /// The row labels for what this device remembers about a usenet release.
     const val RELEASE_DEAD_LABEL = "Unavailable"
-    const val RELEASE_PLAYED_LABEL = "Played fine"
+    const val RELEASE_PLAYED_LABEL = "Opened"
+    const val RELEASE_STARTED_LABEL = "Playback started"
 
     /// The row's plain label for what this device remembers: [RELEASE_DEAD_LABEL] or [RELEASE_PLAYED_LABEL].
     fun releaseLabel(s: StreamSource, releases: UsenetReleaseMemory.Snapshot = installedReleases): String? =
         when (releaseVerdict(s, releases)) {
             UsenetReleaseMemory.Verdict.DEAD -> RELEASE_DEAD_LABEL
-            UsenetReleaseMemory.Verdict.PLAYED -> RELEASE_PLAYED_LABEL
+            UsenetReleaseMemory.Verdict.OPENED -> RELEASE_PLAYED_LABEL
+            UsenetReleaseMemory.Verdict.PLAYED -> if (releases.releaseOutcomes) RELEASE_STARTED_LABEL else RELEASE_PLAYED_LABEL
             null -> null
         }
 

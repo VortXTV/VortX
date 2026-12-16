@@ -3372,6 +3372,27 @@ fun PlayerScreen(
         }
     })
     val playingRow = sourceSwitchState.currentSource
+    if (playingRow?.isUsenet == true && playingRow.fileIdx != null && currentPlayable.mountIdentity != null &&
+        !awaitingQuality && engine is ExoPlayerEngine && evidenceActive() &&
+        playerState.startupEvidence == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME) {
+        val witness = remember(playbackSessionKey, currentPlayable.mountIdentity, engine) {
+            sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId)
+        }
+        LaunchedEffect(playbackSessionKey, currentPlayable.mountIdentity, engine, playingRow, admission.pending.value) {
+            val memory = com.vortx.android.usenet.UsenetReleaseMemory.installed() ?: return@LaunchedEffect
+            if (!memory.releaseOutcomes) return@LaunchedEffect
+            withCurrentSubtitleOwnerState {
+                if (witness?.invoke() != true || !evidenceActive() || admission.pending.value ||
+                    sourceSwitchState.currentSource !== playingRow || sourceSwitchState.playable !== currentPlayable ||
+                    !currentPlayable.providerIsCurrent() || castManager.state.value.let { it.isConnected && it.owner == castOwner } ||
+                    engine.state.value.startupEvidence != PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME) {
+                    return@withCurrentSubtitleOwnerState false
+                }
+                memory.recordFirstFrame(currentPlayable.url, playingRow.usenetUrls, playingRow.fileIdx)
+                true
+            }
+        }
+    }
     if (trackViewer != null && playingRow != null && currentPlayable.torrentObservation != null &&
         !awaitingQuality && evidenceActive()) {
         val witness = remember(playbackSessionKey, engine) {

@@ -2188,10 +2188,16 @@ struct TVPlayerView: View {
                 fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
                 linkSavedAt: ref != nil ? Date() : nil),
                 profileID: ProfileStore.shared.activeID)
-            // The first frame of a usenet release: the source list marks it "Played fine" for two weeks. Every
-            // route counts, Lite's TorBox route included; without a post hash the mark is kept by NZB link.
             if let played = curSourceStream, played.isUsenet {
-                UsenetReleaseMemory.shared.recordPlayed(nzbURLs: played.usenetURLs, postHash: nil)
+                if UsenetReleaseMemory.shared.releaseOutcomes {
+                    if let player = coordinator.player as? AVPlayerEngineController, player.activeLoadToken == loadToken,
+                       player.playbackStartEvidence.renderedVideoFrame {
+                        UsenetReleaseMemory.shared.recordFirstFrame(playbackURL: u.absoluteString,
+                                                                   nzbURLs: played.usenetURLs, fileIdx: played.fileIdx)
+                    }
+                } else {
+                    UsenetReleaseMemory.shared.recordPlayed(nzbURLs: played.usenetURLs, postHash: nil)
+                }
             }
         }
         if !isCurrentLiveStream, let m = curMeta {

@@ -14,7 +14,7 @@ import org.junit.Test
 
 /**
  * Usenet releases this device remembers: a known-missing release sinks below every other row (never
- * hidden) and reads "Unavailable", a release that played reads "Played fine", and with nothing remembered
+ * hidden) and reads "Unavailable", a release that played reads "Opened", and with nothing remembered
  * the ranking is unchanged. Mirrors the Apple `UsenetReleaseRankingTests`.
  */
 class StreamRankingUsenetVerdictTest {
@@ -47,6 +47,22 @@ class StreamRankingUsenetVerdictTest {
     private fun remembered() = rememberedMemory().snapshot()
 
     @Test
+    fun onlyAnExactRenderedFileReceivesThePlaybackStartedLabel() {
+        val memory = rememberedMemory()
+        memory.setReleaseOutcomes(true)
+        val indexed = fine.copy(fileIdx = 2)
+        memory.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(indexed.usenetUrls.single(), null,
+            UsenetReleaseMemory.Verdict.PLAYED, 1_799_999_999L, 1_800_000_120L)))
+        assertEquals("Opened", StreamRanking.releaseLabel(indexed, memory.snapshot()))
+        memory.admitFirstFrame("native mount", indexed.usenetUrls, 2, memory.engineGeneration)
+        memory.recordFirstFrame("native mount", indexed.usenetUrls, 2)
+        assertEquals("Playback started", StreamRanking.releaseLabel(indexed, memory.snapshot()))
+        assertEquals("Opened", StreamRanking.releaseLabel(fine, memory.snapshot()))
+        memory.setReleaseOutcomes(false)
+        assertEquals("Opened", StreamRanking.releaseLabel(indexed, memory.snapshot()))
+    }
+
+    @Test
     fun anInstalledOrHeldListCannotApplyRetiredLocalOrEngineMarks() {
         for (edit in listOf("forget", "providers", "owner")) {
             val memory = rememberedMemory()
@@ -66,7 +82,7 @@ class StreamRankingUsenetVerdictTest {
                     assertNull(StreamRanking.releaseLabel(row))
                     assertNull(StreamRanking.releaseLabel(row, held))
                 }
-                if (edit == "providers") assertEquals("Played fine", StreamRanking.releaseLabel(fine, memory.snapshot()))
+                if (edit == "providers") assertEquals("Opened", StreamRanking.releaseLabel(fine, memory.snapshot()))
             } finally { StreamRanking.installReleases(UsenetReleaseMemory.Snapshot.EMPTY) }
         }
     }
@@ -81,7 +97,7 @@ class StreamRankingUsenetVerdictTest {
         fun verify(snapshot: UsenetReleaseMemory.Snapshot) {
             assertEquals("Unavailable", StreamRanking.releaseLabel(dead, snapshot))
             assertNull(StreamRanking.releaseLabel(addon, snapshot))
-            assertEquals("Played fine", StreamRanking.releaseLabel(played, snapshot))
+            assertEquals("Opened", StreamRanking.releaseLabel(played, snapshot))
             assertEquals(listOf("addon", "other", "dead"),
                 StreamRanking.rankedFlat(rows, prefs, releases = snapshot).map { it.id })
             assertEquals("addon", StreamRanking.best(rows, prefs, releases = snapshot)?.id)
@@ -92,7 +108,7 @@ class StreamRankingUsenetVerdictTest {
         try {
             assertNull(StreamRanking.releaseLabel(addon))
             assertEquals("Unavailable", StreamRanking.releaseLabel(dead))
-            assertEquals("Played fine", StreamRanking.releaseLabel(played))
+            assertEquals("Opened", StreamRanking.releaseLabel(played))
         } finally {
             StreamRanking.installReleases(UsenetReleaseMemory.Snapshot.EMPTY)
         }
@@ -150,12 +166,12 @@ class StreamRankingUsenetVerdictTest {
     fun rowsSayWhatThisDeviceRemembers() {
         val releases = remembered()
         assertEquals("Unavailable", StreamRanking.releaseLabel(dead, releases))
-        assertEquals("Played fine", StreamRanking.releaseLabel(fine, releases))
+        assertEquals("Opened", StreamRanking.releaseLabel(fine, releases))
         assertNull(StreamRanking.releaseLabel(other, releases))
         assertNull(StreamRanking.releaseLabel(torrent, releases))
         assertNull(StreamRanking.releaseLabel(dead, UsenetReleaseMemory.Snapshot.EMPTY))
         assertTrue(StreamRanking.sourceDetail(dead, releases).first.startsWith("Unavailable · "))
-        assertTrue(StreamRanking.sourceDetail(fine, releases).first.startsWith("Played fine · "))
+        assertTrue(StreamRanking.sourceDetail(fine, releases).first.startsWith("Opened · "))
         assertEquals(StreamRanking.sourceDetail(other), StreamRanking.sourceDetail(other, releases))
     }
 }

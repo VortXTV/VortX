@@ -14,6 +14,11 @@ import Foundation
 
 // MARK: - Minimal app dependency stubs (the only three symbols RemoteConfig.swift reaches for)
 
+enum UsenetReleaseMemory {
+    struct Stub { func setReleaseOutcomes(_ enabled: Bool) {} }
+    static let shared = Stub()
+}
+
 enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
 
 struct SourceIndexLifecycleSnapshot: Hashable, Sendable {
@@ -100,6 +105,7 @@ let escapeHatches: [(key: String, bakedDefault: Bool, site: String)] = [
     ("sourceOrderComparison",     false, "SourceListModel.swift"),
     ("sourceGradeComparison",     false, "SourceOrderComparison.swift"),
     ("protectedUsenetControl",   false, "VortxNativeServer.swift"),
+    ("releaseOutcomes",          false, "UsenetReleaseMemory.swift"),
     ("usenetSegmentHealth",       false, "UsenetProvider.swift"),
 ]
 
@@ -243,7 +249,7 @@ struct RemoteConfigValidationTests {
         }
 
         // A malformed experiment flag must not discard a valid update to another switch.
-        for key in ["sourceOrderComparison", "sourceGradeComparison", "usenetSegmentHealth", "protectedUsenetControl"] {
+        for key in ["sourceOrderComparison", "sourceGradeComparison", "usenetSegmentHealth", "protectedUsenetControl", "releaseOutcomes"] {
             let companion = key == "sourceOrderComparison" ? "usenetSegmentHealth" : "sourceOrderComparison"
             for bad in ["1", #""true""#, "[]", "{}"] {
                 let config = resolved(#"{"master":{"remoteConfigEnabled":false},"features":{"\#(key)":\#(bad),"\#(companion)":false,"plainRemux":false}}"#)
@@ -286,7 +292,7 @@ struct RemoteConfigValidationTests {
         "ambientScreen":false,
         "dvRemuxSubtitles":false,"plainRemux":false,"avPlayerDefault":false,"subtitleUpload":false,
         "languageIndexContribute":false,
-        "bingeFinalTransport":false,"bingePrefetchHandoff":false,"sourceOrderComparison":false,"sourceGradeComparison":false,"usenetSegmentHealth":false,"protectedUsenetControl":false}}
+        "bingeFinalTransport":false,"bingePrefetchHandoff":false,"sourceOrderComparison":false,"sourceGradeComparison":false,"usenetSegmentHealth":false,"protectedUsenetControl":false,"releaseOutcomes":false}}
         """#
         expect(fingerprint(resolved(allOff)) != emptyFingerprint,
                "REGRESSION GUARD: a config turning every one of these switches OFF is no longer identical to an empty config")
@@ -301,7 +307,7 @@ struct RemoteConfigValidationTests {
         "ambientScreen":true,
         "dvRemuxSubtitles":true,"plainRemux":true,"avPlayerDefault":true,"subtitleUpload":true,
         "languageIndexContribute":true,
-        "bingeFinalTransport":true,"bingePrefetchHandoff":true,"sourceOrderComparison":true,"sourceGradeComparison":true,"usenetSegmentHealth":true,"protectedUsenetControl":true}}
+        "bingeFinalTransport":true,"bingePrefetchHandoff":true,"sourceOrderComparison":true,"sourceGradeComparison":true,"usenetSegmentHealth":true,"protectedUsenetControl":true,"releaseOutcomes":true}}
         """#
         for hatch in escapeHatches {
             expect(resolved(allOn).isFeatureOn(hatch.key, default: false) == true,

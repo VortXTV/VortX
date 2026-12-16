@@ -340,15 +340,17 @@ enum StreamRanking {
         // Another row can share this link. A saved-only lookup cannot establish
         // absence on the add-on's original providers, including rejected hints.
         let memory = snapshot ?? UsenetReleaseMemory.readingOverride.get() ?? UsenetReleaseMemory.shared.snapshot()
-        return memory.verdict(forNZBURLs: s.usenetURLs, includesMissing: s.servers?.isEmpty != false)
+        return memory.verdict(forNZBURLs: s.usenetURLs, includesMissing: s.servers?.isEmpty != false, fileIdx: s.fileIdx)
     }
 
-    /// The row label for a remembered release: "Unavailable" when it was missing on every provider, "Played
-    /// fine" when it played on this device.
+    /// Opening the listing and rendering the first frame are different observations.
     static func releaseLabel(_ s: CoreStream, in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> String? {
-        switch releaseVerdict(s, in: snapshot) {
+        guard s.isUsenet else { return nil }
+        let memory = snapshot ?? UsenetReleaseMemory.readingOverride.get() ?? UsenetReleaseMemory.shared.snapshot()
+        switch releaseVerdict(s, in: memory) {
         case .dead?: return "Unavailable"
-        case .played?: return "Played fine"
+        case .opened?: return "Opened"
+        case .played?: return memory.releaseOutcomes ? "Playback started" : "Opened"
         case nil: return nil
         }
     }
@@ -1833,7 +1835,7 @@ enum StreamRanking {
         return (tags.joined(separator: " · "), sizeText(s))
     }
 
-    /// A source row's detail line: the release this device remembers ("Unavailable", "Played fine") first,
+    /// A source row's detail line: the release this device remembers ("Unavailable", "Opened" or "Playback started") first,
     /// then `sourceDetail`. `showsRelease` false leaves the label out (a row that already says it played).
     static func sourceRowDetail(_ s: CoreStream, showsRelease: Bool = true) -> (tags: String, size: String?) {
         let detail = rowParseCache.existingValue(for: ScoreStreamKey(s)).map { parse in

@@ -523,6 +523,11 @@ internal class DebridCoordinator(
                 val result = routed ?: return null
                 if (!current()) throw CancellationException("Usenet playback owner changed")
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                // The strict create keeps its index. A pattern-only retry or cloud route cannot prove it.
+                if (result.isLocal && result.selectedFileIdx != null && memoryGeneration != null &&
+                    result.localAdmission?.invoke() != false) {
+                    releaseMemory?.admitFirstFrame(result.url, candidate.usenetUrls, result.selectedFileIdx, memoryGeneration)
+                }
                 return DebridPlaybackRef(result.url, DebridService.TOR_BOX, owner, "", null, null,
                     candidate.fileIdx, episode, isNativeFile = result.isLocal, progressiveSession = result.lease,
                     localAdmission = if (selection == null) result.localAdmission else {

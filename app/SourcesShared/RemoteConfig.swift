@@ -294,6 +294,7 @@ struct RemoteConfigData: Decodable {
         let trackerReceipts: OptionalSwitch?
         let protectedUsenetControl: OptionalSwitch?
         let torrentSession: OptionalSwitch?
+        let releaseOutcomes: OptionalSwitch?
         let usenetSegmentHealth: OptionalSwitch?
         // Ambient screen (AmbientIdle.remoteFeature). Baked ON (the viewer still has to turn ambient on in
         // Settings); a remote false stops it on every Apple TV without a build. Android reads the same key.
@@ -794,8 +795,11 @@ actor RemoteConfig {
             resolved.isFeatureOn("protectedUsenetControl", default: false) {
             protectedControlRevision = UUID()
         }
+        let strictOutcomes = resolved.isFeatureOn("releaseOutcomes", default: false)
+        let outcomeChanged = _snapshot.isFeatureOn("releaseOutcomes", default: false) != strictOutcomes
         _snapshot = resolved
         snapshotLock.unlock()
+        if outcomeChanged { UsenetReleaseMemory.shared.setReleaseOutcomes(strictOutcomes) }
         let transition = oldValue && !newValue ? SourceIndexLifecycleClock.closeSource() : nil
         return SourceIndexInstallEvent(oldValue: oldValue, newValue: newValue, transition: transition)
     }
@@ -1149,6 +1153,7 @@ actor RemoteConfig {
             put("trackerReceipts", f.trackerReceipts?.value)
             put("protectedUsenetControl", f.protectedUsenetControl?.value)
             put("torrentSession", f.torrentSession?.value)
+            put("releaseOutcomes", f.releaseOutcomes?.value)
             put("usenetSegmentHealth", f.usenetSegmentHealth?.value)
             put("ambientScreen", f.ambientScreen)
         }

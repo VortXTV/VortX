@@ -4527,7 +4527,7 @@ struct PlayerScreen: View {
             }
         }
         rememberAcceptedSeriesChoice()
-        recordLastStream()
+        recordLastStream(loadToken: loadToken)
         publishAcceptedDurationSideEffectsIfNeeded(
             loadToken: loadToken, durationSeconds: duration
         )
@@ -6122,7 +6122,7 @@ struct PlayerScreen: View {
     /// of TVPlayerView's record-on-start. Records the bare `curURL`/`curHeaders` the active source was
     /// launched with (a proxied loopback URL is rebuilt from these on resume), not the internal
     /// `initialPlayback` rewrite. No-op for ad-hoc plays with no `recordMeta` (e.g. paste-a-link).
-    private func recordLastStream() {
+    private func recordLastStream(loadToken: PlayerLoadToken) {
         guard !effectivelyLive, !playbackExited,
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
         // Unified-identity guard (binge-desync fix): this records the (videoId, url) pair Continue Watching
@@ -6149,10 +6149,16 @@ struct PlayerScreen: View {
             fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
             linkSavedAt: ref != nil ? Date() : nil),
             profileID: ProfileStore.shared.activeID)
-        // The first frame of a usenet release: the source list marks it "Played fine" for two weeks, whatever
-        // route played it.
         if let played = currentStream, played.isUsenet {
-            UsenetReleaseMemory.shared.recordPlayed(nzbURLs: played.usenetURLs, postHash: nil)
+            if UsenetReleaseMemory.shared.releaseOutcomes {
+                if let player = coordinator.player as? AVPlayerEngineController, player.activeLoadToken == loadToken,
+                   player.playbackStartEvidence.renderedVideoFrame {
+                    UsenetReleaseMemory.shared.recordFirstFrame(playbackURL: (curURL ?? url).absoluteString,
+                                                               nzbURLs: played.usenetURLs, fileIdx: played.fileIdx)
+                }
+            } else {
+                UsenetReleaseMemory.shared.recordPlayed(nzbURLs: played.usenetURLs, postHash: nil)
+            }
         }
     }
 

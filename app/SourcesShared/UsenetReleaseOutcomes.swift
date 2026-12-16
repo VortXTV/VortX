@@ -3,12 +3,10 @@ import Foundation
 /// Ties the on-device engine's release outcomes (`POST /nzb/outcomes`) to this device's release memory: what one
 /// engine answer means for each listed link, and how a lookup is sent and taken.
 enum UsenetReleaseOutcomes {
-    /// The memory's reading of one engine answer, link by link. Dead comes only from the link's own entry (its
-    /// NZB lists the very articles found missing); played from the link or from its post, since played stands
-    /// for the whole post; a dead hint, a known link or no entry carries no verdict.
+    /// Dead must be direct. Only an unknown link in legacy mode can inherit a positive from its post.
     static func engineAnswers(nzbURLs: [String], knownPostHashes: [String?],
                               outcomes: UsenetNodeClient.ReleaseOutcomes,
-                              postHashes: [String]) -> [UsenetReleaseMemory.EngineAnswer] {
+                              postHashes: [String], releaseOutcomes: Bool = false) -> [UsenetReleaseMemory.EngineAnswer] {
         var posts: [String: UsenetNodeClient.ReleaseOutcome] = [:]
         for (index, hash) in postHashes.enumerated() where index < outcomes.posts.count {
             if let outcome = outcomes.posts[index] { posts[hash] = outcome }
@@ -17,7 +15,8 @@ enum UsenetReleaseOutcomes {
             let link = index < outcomes.links.count ? outcomes.links[index] : nil
             let known = index < knownPostHashes.count ? knownPostHashes[index] : nil
             let hash = link?.postHash ?? known
-            let post = hash.flatMap { posts[$0] }
+            // An opened sibling with the same post hash cannot vouch for this listing.
+            let post = releaseOutcomes || link != nil ? nil : hash.flatMap { posts[$0] }
             switch (link, post) {
             case (.dead(let named, let at, let expires)?, _):
                 return .init(nzbURL: url, postHash: named, verdict: .dead, at: at, expires: expires)
@@ -104,7 +103,7 @@ enum UsenetReleaseOutcomes {
             memory.noteEngineMarksMissing(true)
             memory.applyEngineAnswers(engineAnswers(
                 nzbURLs: lookup.nzbURLs, knownPostHashes: known,
-                outcomes: outcomes, postHashes: lookup.postHashes), generation: asked, lookup: id)
+                outcomes: outcomes, postHashes: lookup.postHashes, releaseOutcomes: memory.releaseOutcomes), generation: asked, lookup: id)
         }
         return result
     }

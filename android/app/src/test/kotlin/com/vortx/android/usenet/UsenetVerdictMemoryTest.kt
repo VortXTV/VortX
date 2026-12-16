@@ -9,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.vortx.android.usenet.UsenetReleaseMemory.Verdict
 
 /**
  * The usenet release memory: the fixed failure vocabulary, the release report an engine that advertises it
@@ -36,6 +37,112 @@ class UsenetVerdictMemoryTest {
     }
 
     private fun memory(saved: Saved = Saved(), now: () -> Long = { start }) = UsenetReleaseMemory(saved, now = now)
+
+    @Test
+    fun sameSecondGapRetiresPersistedFrameAndProofContainsNoUrls() {
+        val saved = Saved()
+        val memory = memory(saved, now = { start + 120 })
+        val urls = listOf("https://one.example/private.nzb")
+        val mount = "private playback mount"
+        memory.setReleaseOutcomes(true)
+        memory.admitFirstFrame(mount, urls, 2, memory.engineGeneration)
+        memory.recordFirstFrame(mount, urls, 2)
+        val encoded = checkNotNull(saved.value)
+        assertFalse(encoded.contains("private"))
+        fun reload() = memory(saved, now = { start + 300 }).also { it.setReleaseOutcomes(true) }
+            .snapshot().verdict(urls, fileIdx = 2)
+        assertEquals(Verdict.PLAYED, reload())
+        memory.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(urls.first(), null, Verdict.DEAD,
+            start / 1000, start / 1000 + 60)))
+        assertEquals(Verdict.DEAD, memory.snapshot().verdict(urls, fileIdx = 2))
+        assertNull(reload())
+        memory.admitFirstFrame(mount, urls, 2, memory.engineGeneration)
+        memory.recordFirstFrame(mount, urls, 2)
+        assertNull("a same-second gap already held must also block persistence", reload())
+        memory.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(urls.first(), hashA, Verdict.DEAD,
+            start / 1000, start / 1000 + 60)))
+        memory.engineAnswersStale(urls)
+        memory.recordOpened(urls, hashB)
+        memory.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(urls.first(), hashB, Verdict.PLAYED,
+            start / 1000, start / 1000 + 60)))
+        assertEquals("a redirected listing must not inherit its old gap", Verdict.OPENED, memory.verdict(urls))
+    }
+
+    @Test
+    fun frameAdmissionsRetireWithTheOwnerAndRedirects() {
+        var account = "a"
+        val memory = UsenetReleaseMemory(Saved(), owner = { account }, now = { start })
+        memory.setReleaseOutcomes(true)
+        val urls = listOf("https://one.example/a", "https://two.example/b")
+        fun admit() = memory.admitFirstFrame("mount", urls, 3, memory.engineGeneration)
+        fun verdict() = memory.snapshot().verdict(urls, fileIdx = 3)
+        admit()
+        account = "b"
+        memory.adoptOwner(account, true)
+        memory.recordFirstFrame("mount", urls, 3)
+        assertNull(verdict())
+        memory.engineForgot(checkNotNull(memory.owedEngineForget))
+        admit()
+        memory.recordFirstFrame("other mount", urls, 3)
+        assertNull(verdict())
+        memory.recordFirstFrame("mount", urls, 3)
+        assertEquals(Verdict.PLAYED, verdict())
+        memory.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(urls.first(), hashB, null, 0, 0)))
+        assertNull(verdict())
+        admit()
+        memory.clearDead()
+        memory.recordFirstFrame("mount", urls, 3)
+        assertNull(verdict())
+    }
+
+    @Test
+    fun firstFrameIsScopedToThatSelectionAndLaterGapsWin() {
+        var clock = start
+        val memory = memory(now = { clock })
+        val a = "https://one.example/one.nzb"
+        val b = "https://two.example/two.nzb"
+        fun answer(link: String, verdict: Verdict?, offset: Long) =
+            UsenetReleaseMemory.EngineAnswer(link, hashA, verdict, start / 1000 + offset, start / 1000 + 120)
+        fun verdict(urls: List<String>, file: Int? = 2) = memory.snapshot().verdict(urls, fileIdx = file)
+        memory.recordPlayed(listOf(a), hashA)
+        memory.link(listOf(b), hashA)
+        assertEquals(Verdict.PLAYED, verdict(listOf(b)))
+        memory.setReleaseOutcomes(true)
+        val generation = memory.engineGeneration
+        memory.applyEngineAnswers(listOf(answer(a, Verdict.PLAYED, 4), answer(b, null, 0)))
+        clock += 10_000
+        assertEquals(Verdict.OPENED, verdict(listOf(a)))
+        assertNull(verdict(listOf(b)))
+        memory.recordPlayed(listOf(b), null)
+        assertNull(verdict(listOf(b)))
+        memory.admitFirstFrame("mount", listOf(a, b), fileIdx = 2, generation = generation)
+        memory.recordFirstFrame("mount", listOf(a, b), fileIdx = 2)
+        assertEquals(Verdict.PLAYED, verdict(listOf(b, a)))
+        assertEquals(Verdict.OPENED, verdict(listOf(a)))
+        assertNull(verdict(listOf(b)))
+        assertTrue(verdict(listOf(a, b), 3) != Verdict.PLAYED)
+        assertTrue(verdict(listOf(a, b), null) != Verdict.PLAYED)
+        memory.admitFirstFrame("mount", listOf(b), fileIdx = null, generation = generation)
+        memory.recordFirstFrame("mount", listOf(b), fileIdx = null)
+        assertNull(verdict(listOf(b), null))
+        clock += 60_000
+        memory.applyEngineAnswers(listOf(answer(a, Verdict.DEAD, 30)))
+        assertNull(verdict(listOf(a, b)))
+        assertEquals(Verdict.DEAD, verdict(listOf(a)))
+        memory.engineAnswersStale(listOf(a))
+        memory.applyEngineAnswers(listOf(answer(a, Verdict.PLAYED, 4)))
+        assertEquals(Verdict.DEAD, verdict(listOf(a)))
+        memory.applyEngineAnswers(listOf(answer(b, Verdict.DEAD, 32)))
+        assertEquals(Verdict.DEAD, verdict(listOf(a, b)))
+        val stale = memory.snapshot()
+        memory.forgetAll()
+        memory.admitFirstFrame("mount", listOf(a), fileIdx = 2, generation = generation)
+        memory.recordFirstFrame("mount", listOf(a), fileIdx = 2)
+        assertTrue(stale.isEmpty)
+        assertNull(verdict(listOf(a)))
+        memory.recordOpened(listOf(a, b), hashB)
+        assertTrue(memory.knownPostHashes(listOf(a, b)).all { it == null })
+    }
 
     @Test
     fun aReleasePlayedThroughTorBoxAfterTheEngineFoundItMissingReadsPlayed() {
@@ -76,7 +183,7 @@ class UsenetVerdictMemoryTest {
     fun theNotePromisesMissingReleasesOnlyWhereTheEngineMarksThem() {
         val played = UsenetReleaseMemory.rememberedReleasesNote(marksMissing = false)
         val full = UsenetReleaseMemory.rememberedReleasesNote(marksMissing = true)
-        assertTrue(played.contains("played for 14 days") && !played.contains("Unavailable") && !played.contains("missing"))
+        assertTrue(played.contains("openings for 14 days") && !played.contains("Unavailable") && !played.contains("missing"))
         assertTrue(full.contains("Unavailable for 30 days") && !full.contains("clears the missing"))
     }
 

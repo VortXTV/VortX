@@ -3845,15 +3845,15 @@ class DetailViewModel(
     private val releasePlayed = UsenetPlayedLatch<StreamSource>()
 
     /**
-     * A progress point from the player: saves it, and remembers a usenet release as played fine once real
-     * playback has moved past its first point. The close flush goes through [recordLastStreamProgress] only, so
-     * a source that never showed a frame is never marked played and a dead verdict is never overwritten.
+     * Only the legacy release memory observes progress. In scoped mode the player must render a frame
+     * for an admitted native create. Close flushes still save progress only.
      */
     fun recordPlaybackProgress(positionMs: Long) {
         recordLastStreamProgress(positionMs)
         val source = lastPlayedSource?.takeIf { it.isUsenet } ?: return
-        if (releasePlayed.progress(source, positionMs)) {
-            UsenetReleaseMemory.installed()?.recordPlayed(source.usenetUrls, null)
+        val memory = UsenetReleaseMemory.installed() ?: return
+        if (!memory.releaseOutcomes && releasePlayed.progress(source, positionMs)) {
+            memory.recordPlayed(source.usenetUrls, null)
         }
     }
 

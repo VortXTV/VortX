@@ -40,7 +40,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal class NativeNzbPlayback(val url: String, val lease: AutoCloseable, val isLocal: Boolean = true,
-    val localAdmission: (() -> Boolean)? = null) {
+    val selectedFileIdx: Int? = null, val localAdmission: (() -> Boolean)? = null) {
     override fun toString(): String = "NativeNzbPlayback(<local lease>)"
 }
 
@@ -172,7 +172,7 @@ internal class NativeNzbTransport(
                     DiagnosticsLog.log("usenet", "native_create result=ready servers=${providers.size} mirrors=${urls.size}")
                     if (requestHealth) missingParts = selectedMissingParts(response.second)
                     checkCurrent(admission)
-                    NativeNzbPlayback("$base/nzb/stream?key=$key", owned)
+                    NativeNzbPlayback("$base/nzb/stream?key=$key", owned, selectedFileIdx = selection.fileIdx)
                 }
             }.also {
                 // Publish only after a successful return through both cancellation boundaries.

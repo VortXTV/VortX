@@ -283,7 +283,7 @@ internal class ProtectedNzbRuntime(
                     if (missingParts != null && completeSet && covered) gapBytes = response.selectedGapBytes
                     checkNotNull(response.lease)
                     NativeNzbPlayback("$origin/nzb/stream?key=${result.getString("key")}", operation,
-                        localAdmission = { mediaCurrent() && operation.open() })
+                        selectedFileIdx = selection.fileIdx, localAdmission = { mediaCurrent() && operation.open() })
                 }
                 if (!allowed() || !operation.open()) throw NativeNzbRouting.ControlUnavailable()
                 currentCoroutineContext().ensureActive()
@@ -302,7 +302,8 @@ internal class ProtectedNzbRuntime(
             }
         }
 
-        suspend fun lookup(memory: UsenetReleaseMemory, generation: Long, urls: List<String>): UsenetOutcomeEngine.Answer {
+        suspend fun lookup(memory: UsenetReleaseMemory, generation: Long, urls: List<String>,
+            lookup: java.util.UUID? = null): UsenetOutcomeEngine.Answer {
             val denied = UsenetOutcomeEngine.Answer.Unreachable
             val allowed = { readable() && admitted() && memory.accepts(this, generation) }
             if (!allowed()) return denied
@@ -311,7 +312,8 @@ internal class ProtectedNzbRuntime(
             val answers = mutableListOf<UsenetReleaseMemory.EngineAnswer>()
             val batches = ArrayDeque(urls.chunked(NativeNzbTransport.OUTCOME_LOOKUP_LIMIT))
             while (batches.isNotEmpty()) {
-                val batch = batches.removeFirst()
+                val batch = batches.removeFirst().filter { lookup == null || memory.isPending(it, lookup) }
+                if (batch.isEmpty()) continue
                 val known = memory.knownPostHashes(batch).filterNotNull().distinct()
                 val request = NativeNzbTransport.outcomeLookup(batch, known, saved)
                 if (request.servers.isEmpty()) return denied
@@ -329,9 +331,9 @@ internal class ProtectedNzbRuntime(
                 val outcomes = NativeNzbTransport.releaseOutcomes(reply.status, reply.body.toString(Charsets.UTF_8), request)
                     ?: return denied
                 answers += UsenetReleaseOutcomes.engineAnswers(request.nzbUrls, memory.knownPostHashes(request.nzbUrls),
-                    outcomes, request.postHashes)
+                    outcomes, request.postHashes, memory.releaseOutcomes)
             }
-            if (!allowed() || answers.isEmpty() || !memory.applyProtected(this, generation, answers)) return denied
+            if (!allowed() || answers.isEmpty() || !memory.applyProtected(this, generation, answers, lookup)) return denied
             return UsenetOutcomeEngine.Answer.Answered(ReleaseOutcomes(emptyList(), emptyList()))
         }
 

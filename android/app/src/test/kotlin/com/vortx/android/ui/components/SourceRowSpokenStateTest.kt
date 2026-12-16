@@ -8,7 +8,7 @@ import java.io.File
 
 /**
  * What TalkBack says about a phone source row. The row's semantics replace its badge texts, so the release label
- * ("Unavailable" or "Played fine") must be in the spoken state, and a known-dead row must never be called available.
+ * ("Unavailable" or "Opened") must be in the spoken state, and a known-dead row must never be called available.
  */
 class SourceRowSpokenStateTest {
     private val dead = StreamRanking.RELEASE_DEAD_LABEL
@@ -19,14 +19,14 @@ class SourceRowSpokenStateTest {
         assertEquals("Unavailable on your providers", spoken)
     }
 
-    @Test fun `a row that played is announced as played fine`() {
-        assertEquals("Played fine", sourceRowStateDescription(enabled = true, cached = false, pinned = false, release = played))
+    @Test fun `a row that played is announced as opened`() {
+        assertEquals("Opened", sourceRowStateDescription(enabled = true, cached = false, pinned = false, release = played))
     }
 
     @Test fun `the release joins the row's other state`() {
         assertEquals("Pinned, unavailable on your providers",
             sourceRowStateDescription(enabled = true, cached = false, pinned = true, release = dead))
-        assertEquals("Cached, played fine", sourceRowStateDescription(enabled = true, cached = true, pinned = false, release = played))
+        assertEquals("Cached, opened", sourceRowStateDescription(enabled = true, cached = true, pinned = false, release = played))
         val waiting = sourceRowStateDescription(enabled = false, cached = false, pinned = false, release = dead)
         assertEquals("Waiting for another source to start, unavailable on your providers", waiting)
     }
@@ -41,7 +41,7 @@ class SourceRowSpokenStateTest {
 
     @Test fun `the ranker's labels are the ones the row speaks`() {
         assertEquals("Unavailable", dead)
-        assertEquals("Played fine", played)
+        assertEquals("Opened", played)
     }
 
     private fun read(relative: String): String = listOf(File(relative), File("app/$relative"), File("android/app/$relative"))
@@ -55,7 +55,7 @@ class SourceRowSpokenStateTest {
 
     @Test fun `the TV row speaks the release in the phone row's words`() {
         assertEquals("Unavailable on your providers", sourceRowSpokenRelease(dead))
-        assertEquals("Played fine", sourceRowSpokenRelease(played))
+        assertEquals("Opened", sourceRowSpokenRelease(played))
         val tv = read("src/main/kotlin/com/vortx/android/ui/tv/TvSourceList.kt")
         val row = tv.substringAfter("private fun TvSourceDepthRow(").substringBefore("DropdownMenu(")
         assertTrue(row.contains("release?.let(::sourceRowSpokenRelease)"))

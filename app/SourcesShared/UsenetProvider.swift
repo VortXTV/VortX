@@ -455,7 +455,7 @@ enum UsenetLocalResolver {
             }
         }
         // This is the same serial/cancellation policy exercised by the injected transport regression test.
-        guard let (route, (created, deadline)) = try await UsenetRoutingPolicy.firstSuccessful(attempts, terminal: { error in
+        guard let (route, (created, deadline, index)) = try await UsenetRoutingPolicy.firstSuccessful(attempts, terminal: { error in
             // A channel refusal is final even when another local provider exists.
             usesProtectedControl && (error as? UsenetNodeClient.ClientError) == .nativeUnavailable
         }, create: { attempt in
@@ -485,8 +485,10 @@ enum UsenetLocalResolver {
             }
             do {
                 let result: UsenetNodeClient.CreatedStream
+                let admittedIndex: Int?
                 do {
                     result = try await create(selection)
+                    admittedIndex = selection.fileIdx
                 } catch let miss as UsenetNodeClient.ClientError where miss.isEpisodeSelectionMiss {
                     // Our episode numbers matched no file. Follow the add-on's own file pattern first (its
                     // episode mapping, e.g. an anime pack numbered differently from the catalogue), then the
@@ -503,11 +505,12 @@ enum UsenetLocalResolver {
                     }
                     guard let retried else { throw miss }
                     result = retried
+                    admittedIndex = nil // The relaxed selector discarded the requested index.
                 }
                 onAttempt(attempt.route, "ready", elapsed())
                 try requireTimely(result, deadline)
                 releases.finish()
-                return (result, deadline)
+                return (result, deadline, admittedIndex)
             } catch {
                 let reason = UsenetNodeClient.failureReason(error)
                 onAttempt(attempt.route, reason, elapsed())
@@ -537,6 +540,10 @@ enum UsenetLocalResolver {
         try requireTimely(created, deadline)
         rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: true, memory: releaseMemory, generation: generation)
         try requireTimely(created, deadline)
+        if let index {
+            releaseMemory.admitFirstFrame(playbackURL: created.url.absoluteString, nzbURLs: validNZBs,
+                                          fileIdx: index, generation: generation)
+        }
         return RoutedStream(url: created.url, route: route, nativeLease: created.lease)
         #endif
     }
