@@ -144,6 +144,16 @@ public final class VortXAetherPlayer {
         return true
     }
 
+    #if os(tvOS)
+    func refreshPictureInPicture() {
+        // AVKit may still retain a controller whose display layer was detached
+        // when the profile picker opened. A live attachment always wins.
+        guard !isStopping, pictureController?.delegate == nil else { return }
+        retirePictureInPicture()
+        schedulePictureInPicture()
+    }
+    #endif
+
     private func retirePictureInPicture() {
         pictureRefresh?.cancel()
         pictureRefresh = nil

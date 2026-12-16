@@ -1006,6 +1006,7 @@ struct TVPlayerView: View {
     /// Session ownership is fixed at presentation. Player callbacks must not re-route writes through
     /// whichever profile is selected after the player has already started.
     @State private var playbackMutationTarget = PlaybackMutationTarget.capture(core: CoreBridge.shared)
+    @State private var pictureInPicturePickerSuspended: PlayerLoadToken?
     // The episode id the engine Player is ACTUALLY loaded for. Progress attribution (the engine's TimeChanged)
     // keys on the engine Player's own stream request, so writing progress while this disagrees with `curMeta`
     // lands it on the wrong episode. Seeded at launch to the launch episode (the detail page loaded the engine
@@ -1609,11 +1610,17 @@ struct TVPlayerView: View {
             if !watchPartyEnabled { invalidateWatchParty() }
         }
         .onReceive(ProfileStore.shared.$profiles.dropFirst().receive(on: DispatchQueue.main)) { _ in
-            if !playbackMutationTarget.stillOwnsCurrentContext(core: core) { retirePictureInPictureForViewerChange() }
+            reconcilePictureInPictureViewer()
             if watchPartyModel?.profileIsCurrent == false { invalidateWatchParty() }
         }
         .onReceive(ProfileStore.shared.$pickedThisLaunch.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            reconcilePictureInPictureViewer()
             if watchPartyModel?.profileIsCurrent == false { invalidateWatchParty() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
+            .merge(with: NotificationCenter.default.publisher(for: CoreBridge.xperienceContextChangedNote))
+            .receive(on: DispatchQueue.main)) { _ in
+            reconcilePictureInPictureViewer()
         }
         .onChange(of: playerChatTicket != nil) { _, available in
             guard !available else { return }
@@ -5273,7 +5280,7 @@ struct TVPlayerView: View {
               !isTorrentPlayback, activeNativeLease == nil, TVPictureInPictureInput.supports(curURL ?? url),
               pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
               avToMPVHandoff == nil, !avToMPVHandoffBlocked,
-              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+              pictureInPictureViewerUnlocked, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
         var state: AVPlayerPictureInPictureState
         let item: UInt64
         if let direct = player as? AVPlayerEngineController {
@@ -5323,7 +5330,32 @@ struct TVPlayerView: View {
         }
     }
 
-    private func retirePictureInPictureForViewerChange() {
+    private var pictureInPictureViewerUnlocked: Bool {
+        !ProfileStore.shared.needsPicker && ProfileStore.shared.pickerPresentation().pinChallenge == nil
+    }
+
+    private func reconcilePictureInPictureViewer() {
+        // The same visible account and profile can receive an entirely new grant.
+        guard !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core) else {
+            retirePictureInPictureForViewerChange()
+            return
+        }
+        guard pictureInPictureViewerUnlocked else {
+            retirePictureInPictureForViewerChange(pickerOnly: true)
+            return
+        }
+        // Unlock only permits a fresh attachment. It never replays a start.
+        guard let suspended = pictureInPicturePickerSuspended else { return }
+        pictureInPicturePickerSuspended = nil
+        guard coordinator.player?.activeLoadToken == suspended else { return }
+        (coordinator.player as? AVPlayerEngineController)?.reconcileTVPictureInPicture()
+        #if VORTX_AETHER_ENGINE
+        (coordinator.player as? AetherEngineController)?.reconcileTVPictureInPicture()
+        #endif
+    }
+
+    private func retirePictureInPictureForViewerChange(pickerOnly: Bool = false) {
+        pictureInPicturePickerSuspended = pickerOnly ? coordinator.player?.activeLoadToken : nil
         (coordinator.player as? AVPlayerEngineController)?.retireTVPictureInPicture()
         #if VORTX_AETHER_ENGINE
         (coordinator.player as? AetherEngineController)?.pictureInPicture.invalidate()

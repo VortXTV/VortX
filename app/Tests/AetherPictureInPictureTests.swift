@@ -170,7 +170,16 @@ final class SoftwarePiPSource {
         check("Profile 7 corrected by the bitstream stays ineligible", mounted == nil)
         engine.dolbyVisionConversion = nil
         await drain()
-        guard let starting = mounted else { fatalError("native rebind after software") }
+        guard let beforePicker = mounted else { fatalError("native rebind after software") }
+        kit.refreshPictureInPicture()
+        await drain()
+        check("unrelated admission events leave live attachments intact", mounted === beforePicker)
+        driver.invalidate()
+        kit.refreshPictureInPicture()
+        await drain()
+        check("an unlocked picker gets a new controller if AVKit retained the old one",
+              mounted !== beforePicker && mounted?.delegate != nil && mounted?.starts == 0)
+        guard let starting = mounted else { fatalError("unlock rebind") }
         starting.isPictureInPicturePossible = true
         await drain()
         check("ready native recovery accepts one request", driver.startPictureInPicture())

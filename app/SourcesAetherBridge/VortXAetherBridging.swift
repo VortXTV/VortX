@@ -77,6 +77,9 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     @objc optional func observePictureInPicture(_ update: @escaping (NSObject?) -> Void)
     @objc optional func setPictureInPictureActive(_ active: Bool, controller: NSObject) -> Bool
     #endif
+    #if os(tvOS)
+    @objc optional func refreshPictureInPicture()
+    #endif
     /// The text of the active subtitle cue at the displayed frame, or nil when none is showing.
     var onSubtitleText: ((String?) -> Void)? { get set }
 

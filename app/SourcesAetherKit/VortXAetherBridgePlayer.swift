@@ -60,6 +60,12 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
         return player.setPictureInPictureActive(active, controller: controller)
     }
     #endif
+    #if os(tvOS)
+    public func refreshPictureInPicture() {
+        guard acceptsCallbacks else { return }
+        player.refreshPictureInPicture()
+    }
+    #endif
 
     private func wire(generation: Int) {
         #if os(iOS) || os(tvOS)

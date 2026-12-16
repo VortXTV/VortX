@@ -17,6 +17,12 @@ final class AetherEngineController: NSObject, PlayerEngine {
     #if os(iOS) || os(tvOS)
     let pictureInPicture = AetherPictureInPicture()
     #endif
+    #if os(tvOS)
+    func reconcileTVPictureInPicture() {
+        guard ownsMount(mount), !pictureInPicture.state.isSupported else { return }
+        player?.refreshPictureInPicture?()
+    }
+    #endif
     weak var playDelegate: MPVPlayerDelegate?
     /// Styled primary text cues. AetherKit owns authored bitmap and independent secondary presentation.
     let subtitleOverlay = SubtitleOverlayView()

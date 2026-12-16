@@ -38,7 +38,7 @@ protocol = block(host, "@MainActor private protocol PlayerPictureInPictureContro
 extension AetherPictureInPicture: PlayerPictureInPictureControlling {}
 extension View { func playerControlSurface(in: Circle) -> some View { self } }
 """+button+"\n")
-kitMethods = block(kit, "    var onPictureInPicture:", "\n    #endif")
+kitMethods = block(kit, "    var onPictureInPicture:", "\n    #endif\n\n    // MARK: Loading")
 (out/"Source.swift").write_text("""
 import Combine
 import Foundation

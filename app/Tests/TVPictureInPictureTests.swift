@@ -38,7 +38,14 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
     }
     func invalidate() { state.invalidate() }
 }
-@MainActor private final class AetherEngineController: TestPlayer { let pictureInPicture = Control() }
+@MainActor private final class AetherEngineController: TestPlayer {
+    let pictureInPicture = Control()
+    func reconcileTVPictureInPicture() {
+        if !pictureInPicture.state.isSupported {
+            pictureInPicture.state.attach(supported: true, possible: true, active: false)
+        }
+    }
+}
 @MainActor private final class AVPlayerEngineController: TestPlayer {
     struct Latch { var hasEmitted = false }
     let player = AVPlayer(), control = Control()
@@ -64,6 +71,13 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
     // Direct controller methods
 }
 
+@MainActor private final class ProfileStore {
+    static let shared = ProfileStore()
+    var needsPicker = false
+    var pinChallenge: Int?
+    func pickerPresentation() -> ProfileStore { self }
+}
+
 @MainActor private final class Panel {
     struct OptionRow {
         let accessibilityID: String
@@ -77,6 +91,7 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
     var player: (any PlayerEngine)?
     var coordinator: Panel { self }
     var playbackMutationTarget = Viewer()
+    var pictureInPicturePickerSuspended: PlayerLoadToken?
     let core = 0
     var sourceSwitchGeneration = 0, episodeSwitchGeneration = 0
     var leftPlayback = false, loadFailed = false, switchingEpisode = false, hasStartedPlaying = true
@@ -92,7 +107,7 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
     func refreshPanelRowsPreservingAccessibilityFocus() {}
     // Player Settings methods
     var row: OptionRow? { pictureInPictureRow() }
-    func changeViewer() { retirePictureInPictureForViewerChange() }
+    func notifyContext() { reconcilePictureInPictureViewer() }
 }
 
 #if !os(tvOS)
@@ -192,8 +207,25 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
         player.isRemuxMounted = false
         player.reconcileTVPictureInPicture()
         check("later native content can bind the same layer again", menu.row != nil)
-        menu.changeViewer()
-        check("retiring a viewer retires AVKit ownership", player.pipController == nil && menu.row == nil)
+        let unlocked = menu.row!
+        ProfileStore.shared.pinChallenge = 1
+        check("an outstanding PIN challenge hides entry immediately", menu.row == nil)
+        menu.notifyContext()
+        check("an outstanding PIN detaches the native layer", player.pipController == nil)
+        ProfileStore.shared.pinChallenge = nil
+        menu.notifyContext()
+        unlocked.action()
+        check("unlock restores the native action without replaying an old press",
+              menu.row != nil && player.control.starts == 1)
+        guard let readmitted = menu.row else { exit(1) }
+        readmitted.action()
+        menu.notifyContext()
+        check("a repeated current grant preserves an in-flight start", player.control.state.isTransitioning)
+        menu.playbackMutationTarget.current = false
+        menu.notifyContext()
+        check("same account and profile, different grant retires a pending AVKit start",
+              player.pipController == nil && menu.row == nil)
+        menu.playbackMutationTarget.current = true
         let aether = AetherEngineController()
         menu.player = aether
         menu.curURL = URL(string: "http://localhost:9999/nzb/stream")
@@ -211,8 +243,20 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
         check("Aether rejects a retired display layer", aether.pictureInPicture.starts == 0)
         menu.row!.action()
         check("Aether uses the same remote gesture", aether.pictureInPicture.starts == 1)
-        menu.changeViewer()
-        check("viewer retirement invalidates Aether pending state", !aether.pictureInPicture.state.isSupported)
+        ProfileStore.shared.needsPicker = true
+        menu.notifyContext()
+        check("picker retires Aether pending state", menu.row == nil && !aether.pictureInPicture.state.isSupported)
+        ProfileStore.shared.needsPicker = false
+        menu.notifyContext()
+        check("picker completion rebinds without automatic start", menu.row != nil && aether.pictureInPicture.starts == 1)
+        let current = aether.pictureInPicture.state.generation
+        aether.pictureInPicture.state.didStart(possible: true, active: true, generation: current)
+        menu.notifyContext()
+        check("a repeated grant preserves the active Aether session", aether.pictureInPicture.state.isActive)
+        menu.playbackMutationTarget.current = false
+        menu.notifyContext()
+        check("a different grant with the same visible identity retires active PiP",
+              !aether.pictureInPicture.state.isSupported && !aether.pictureInPicture.state.isActive)
         if failures > 0 { exit(1) }
     }
 }

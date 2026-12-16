@@ -16,6 +16,9 @@ checks = [
     ("shared TV background mode is audio only", plist.get("UIBackgroundModes") == ["audio"]),
     ("settings presents the native action", "if let row = pictureInPictureRow()" in tv),
     ("profile and account changes retire PiP", tv.count("retirePictureInPictureForViewerChange()") >= 4),
+    ("same-account credentials, native sessions and picker admissions are observed",
+        "VortXSyncManager.credentialScopeDidChangeNote" in tv and "CoreBridge.xperienceContextChangedNote" in tv
+        and tv.count("reconcilePictureInPictureViewer()") >= 4),
     ("Aether admission uses the physical input", "TVPictureInPictureInput.supports(input)" in adapter and
         "wire(generation: generation, input: url)" in adapter and "guard supportsPictureInPicture" in adapter),
     ("reused AVPlayer layers reconcile before item observation", "reconcileTVPictureInPicture()" in
