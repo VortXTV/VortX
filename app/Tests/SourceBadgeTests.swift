@@ -36,6 +36,38 @@ enum SourceBadgeTests {
                 one.json == "{\"audio\":\"#FF0033\",\"size\":\"\(hex.uppercased())\"}", "profile wire round trip")
             check(SourceBadgePatch(from: one, to: one).isEmpty, "identical choice never writes")
         }
+        let accepted = #"{"kind":"profile_features","badgeSettingsVersion":1}"#
+        check(NativeBadgeRecord.accepts(accepted), "exact profile feature")
+        for bad in ["", "{}", accepted.replacingOccurrences(of: ":1", with: ":true"),
+                    accepted.replacingOccurrences(of: ":1", with: ":1.0"),
+                    accepted.replacingOccurrences(of: ":1", with: ":2"),
+                    accepted.replacingOccurrences(of: ":1", with: #":1,"extra":1"#),
+                    accepted.replacingOccurrences(of: ":1", with: #":1,"badgeSettingsVersion":1"#)] {
+            check(!NativeBadgeRecord.accepts(bad), "refuse unknown feature")
+        }
+        let id = UUID().uuidString
+        func snapshot(_ rev: VortxJSON = .integer(0), child: Bool = false, deleted: Bool = false) -> VortxJSON {
+            .object(["activeProfileId": .string(id), "roster": .object(["profiles": .object([id: .object([
+                "id": .string(id), "rev": rev, "deleted": .bool(deleted), "parental": .object(["kids": .bool(child)]),
+                "settings": .object(["badgeStyle": .string("plain"),
+                    "badgeTints": .object(["audio": .string("#ffeedd"), "Audio": .string("#000000")])])
+            ])])])])
+        }
+        let admitted = NativeBadgeRecord(state: snapshot(), id: id)!
+        check(admitted.values.style == "plain" && admitted.values.seen == nil &&
+            admitted.values.tints == ["audio": "#FFEEDD"], "case-sensitive category and replacement colour")
+        check(NativeBadgeRecord(state: snapshot(.integer(1)), id: id) != admitted, "stale profile receipt")
+        check(NativeBadgeRecord(state: snapshot(.integer(-1)), id: id) == nil, "invalid revision")
+        check(NativeBadgeRecord(state: snapshot(.number(1)), id: id) == nil, "float revision")
+        check(NativeBadgeRecord(state: snapshot(child: true), id: id) == nil, "child profile")
+        check(NativeBadgeRecord(state: snapshot(deleted: true), id: id) == nil, "deleted profile")
+        check(NativeBadgeRecord(state: snapshot(), id: UUID().uuidString) == nil, "different profile")
+        check(admitted.action(clear) == .object(["type": .string("patch_profile"), "id": .string(id),
+            "edits": .array([.object(["field": .string("badgeTints"), "value": .object([:])])])]), "typed reset")
+        check(admitted.action(unchanged) == nil, "no implicit profile edit")
+        check(admitted.values.difference(from: admitted.values).isEmpty, "unchanged remote never replaces restore")
+        check(admitted.values.difference(from: clear).applied(to: prior).tints == ["audio": "#FFEEDD"],
+              "new remote replaces old tint")
         let grammar = fixture["pathGrammar"] as! Item
         for vector in grammar["parseVectors"] as! [Item] {
             let d = vector["d"] as! String

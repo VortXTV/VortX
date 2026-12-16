@@ -734,6 +734,7 @@ final class CoreBridge: ObservableObject {
         }
         if let subtitleRetirement { nativePlaybackReadLifetime.completeRetirement(subtitleRetirement) }
         // A profile read is admissible only after its native account generation is published.
+        NativeBadgeProjection.shared.publish(state: state, target: projection)
         SourcePatternStore.shared.refresh()
         if shouldReloadCredentials {
             VortxNativeCredentialSelectionRelay.shared.publish {
@@ -744,6 +745,23 @@ final class CoreBridge: ObservableObject {
         #if os(tvOS)
         facade.didApplyShelfProjection(shelfProjection)
         #endif
+    }
+    @MainActor
+    func saveNativeSourceBadges(_ action: VortxJSON, expected: NativeBadgeRecord, target: PlaybackMutationTarget,
+                                current: @escaping @Sendable () -> Bool) async throws {
+        guard current(), let (facade, _) = nativePlaybackBinding(target), case .native(let binding?) = target,
+              let epoch = binding.accountGeneration, binding.profileID.uuidString == expected.id,
+              action["type"] == .string("patch_profile"), action["id"] == .string(expected.id) else {
+            throw VortxNativeError.superseded
+        }
+        let authority = NativeProfilePreferenceAuthority(core: self, facade: facade,
+            credential: binding.credential, installation: binding.sessionGeneration)
+        try await facade.mutateProfiles([action], hostEdits: [], expectedProfileID: expected.id,
+                                       expectedAccountGeneration: epoch, preferenceAdmission: { state, _ in
+            current() && authority.isCurrent() && NativeBadgeRecord(state: state, id: expected.id) == expected
+        })
+        guard nativePlaybackBinding(target)?.0 === facade else { throw VortxNativeError.superseded }
+        try refreshNativeProfiles()
     }
     @MainActor
     func saveNativeProfile(_ profile: UserProfile, creating: Bool, target: PlaybackMutationTarget,

@@ -89,10 +89,18 @@ enum Keychain {
 """)
 print("Apple source badges: shared drawings, text runs, language names and swatches match")
 PY
+# The native JSON value type is self-contained. Keep engine linkage out of these fixtures.
+{ echo 'import Foundation'; sed -n '/^indirect enum VortxJSON: /,/^}/p' app/SourcesShared/VortxResourceBridge.swift; } > "$dir/NativeJSON.swift"
 xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 \
   app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeRules.swift \
+  app/SourcesShared/OwnerHistoryExactJSON.swift "$dir/NativeJSON.swift" app/SourcesShared/NativeBadgeRecord.swift \
   app/SourcesShared/SourceBadgeColours.swift "$dir/Backup.swift" app/Tests/SourceBadgeTests.swift -o "$dir/badges"
 "$dir/badges"
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 \
+  app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeRules.swift \
+  app/SourcesShared/OwnerHistoryExactJSON.swift "$dir/NativeJSON.swift" app/SourcesShared/NativeBadgeRecord.swift \
+  app/SourcesShared/NativeBadgeProjection.swift app/Tests/SourceBadgeProjectionTests.swift -o "$dir/badge-projection"
+"$dir/badge-projection"
 
 # Use the actual production chrome, motion and playback gate. Only the ranker
 # and profile roster need stubs for this separate cross-SDK type check.
@@ -113,6 +121,12 @@ cat >> "$dir/UIStubs.swift" <<'SWIFT'
 enum StreamRanking {
     static func spokenFacts(_ facts: SourceRowFacts) -> String { facts.factsLine }
     static func spokenPill(_ pill: String) -> String { pill }
+}
+@MainActor final class NativeBadgeProjection: ObservableObject {
+    static let shared = NativeBadgeProjection()
+    var basis: Int? = nil
+    func choose(_ value: SourceBadgeChoice, from previous: SourceBadgeChoice, viewer: SourceBadgeViewer, basis: Int?) {}
+    func reconcile() {}
 }
 @MainActor final class ProfileStore: ObservableObject {
     struct Profile { let id: UUID; let isKids: Bool }

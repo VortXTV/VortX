@@ -342,6 +342,18 @@ struct SourceBadgePatch: Equatable, Sendable {
         tints = previous.tints == next.tints ? nil : next.tints
     }
 
+    private init(style: String?, seen: Bool?, tints: [String: String]?) {
+        self.style = style
+        self.seen = seen
+        self.tints = tints
+    }
+
+    func difference(from previous: Self?) -> Self {
+        .init(style: previous?.style == style ? nil : style,
+              seen: previous?.seen == seen ? nil : seen,
+              tints: previous?.tints == tints ? nil : tints)
+    }
+
     func applied(to previous: SourceBadgeChoice) -> SourceBadgeChoice {
         var choice = previous
         if let style { choice.style = style }

@@ -1,0 +1,118 @@
+import Foundation
+import Combine
+import os
+
+// Synthetic account, picker, native transport and isolated preferences. The projection under test is production code.
+enum ContinueWatchingPreferences { static let selectionEpoch: UInt64 = 1 }
+enum RemoteConfig {
+    static let allow = OSAllocatedUnfairLock(initialState: true)
+    static let snapshot = Snapshot()
+    struct Snapshot {
+        func isFeatureOn(_ key: String, default fallback: Bool) -> Bool {
+            key == "profileBadgeSync" && allow.withLock { $0 }
+        }
+    }
+}
+struct VortxCABI {}
+struct VortxNativeRuntime {
+    init(abi: VortxCABI, ownerID: String, ownerName: String) throws {}
+    func close() -> Bool { true }
+    func resolve(_ query: String) throws -> String {
+        precondition(query == #"{"kind":"profile_features"}"#)
+        return #"{"kind":"profile_features","badgeSettingsVersion":1}"#
+    }
+}
+enum PlaybackMutationTarget: Equatable, Sendable {
+    enum Scope { case account, device }
+    struct Credential: Equatable, Sendable { let scope: Scope; let namespace: String }
+    struct Binding: Equatable, Sendable { let credential: Credential; let profileID: UUID }
+    case native(Binding?)
+}
+@MainActor enum VortXSyncManager {
+    static func suppressHousekeeping(_ writes: @escaping @MainActor () -> Void) { writes() }
+}
+@MainActor final class ProfileStore {
+    static let shared = ProfileStore()
+    struct Viewer { let id: UUID; var isKids: Bool }
+    @Published var profiles: [Viewer] = []
+    @Published var activeID: UUID?
+    @Published var pickedThisLaunch = true
+    var active: Viewer? { profiles.first { $0.id == activeID } }
+    var needsPicker: Bool { !pickedThisLaunch }
+    var sourceBadgeViewer: SourceBadgeViewer?
+    var accepted: PlaybackMutationTarget?
+    func nativePreferenceProjectionMatches(_ target: PlaybackMutationTarget) -> Bool { target == accepted }
+}
+@MainActor final class CoreBridge {
+    static let shared = CoreBridge()
+    var actions = [VortxJSON]()
+    var held: (@Sendable () -> Bool)?
+    func saveNativeSourceBadges(_ action: VortxJSON, expected: NativeBadgeRecord, target: PlaybackMutationTarget,
+                                current: @escaping @Sendable () -> Bool) async throws {
+        precondition(current())
+        held = current
+        actions.append(action)
+    }
+}
+
+@main enum TestProjection {
+    @MainActor static func main() async throws {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ProfileStore.shared
+        let id = UUID()
+        let target = PlaybackMutationTarget.native(.init(credential: .init(scope: .account, namespace: "A"), profileID: id))
+        let viewer = SourceBadgeViewer(profile: id.uuidString, prefix: SourceBadgeChoice.ownerPrefix("A"), epoch: 1)
+        let other = SourceBadgeViewer(profile: id.uuidString, prefix: SourceBadgeChoice.ownerPrefix("B"), epoch: 2)
+        store.profiles = [.init(id: id, isKids: false)]
+        store.activeID = id
+        store.sourceBadgeViewer = viewer
+        store.accepted = target
+        let bridge = NativeBadgeProjection(defaults: defaults)
+        let idString = id.uuidString
+        let state = VortxJSON.object(["activeProfileId": .string(idString), "roster": .object(["profiles": .object([
+            idString: .object(["id": .string(idString), "rev": .integer(1), "deleted": .bool(false),
+                               "parental": .object(["kids": .bool(false)]), "settings": .object(["badgeStyle": .string("plain")])])
+        ])])])
+        func local() -> SourceBadgeChoice { .read(viewer.key, defaults: defaults) }
+        bridge.publish(state: state, target: target)
+        precondition(local().style == "plain" && CoreBridge.shared.actions.isEmpty)
+        let original = local()
+        let basis = bridge.basis
+        var next = original
+        next.answer("tinted")
+        bridge.choose(next, from: original, viewer: viewer, basis: basis)
+        next.tints = ["audio": "#AABBCC"]
+        bridge.choose(next, from: local(), viewer: viewer, basis: basis)
+        try await Task.sleep(for: .milliseconds(300))
+        precondition(local() == next && CoreBridge.shared.actions.count == 1)
+        precondition(CoreBridge.shared.actions[0]["edits"]?.array?.count == 3)
+        store.pickedThisLaunch = false
+        store.pickedThisLaunch = true
+        precondition(CoreBridge.shared.held?() == false)
+        bridge.choose(original, from: local(), viewer: viewer, basis: basis)
+        precondition(local() == next)
+        store.sourceBadgeViewer = other
+        bridge.publish(state: state, target: target)
+        precondition(SourceBadgeChoice.read(other.key, defaults: defaults) == SourceBadgeChoice())
+        precondition(bridge.basis == nil)
+        store.sourceBadgeViewer = viewer
+        store.profiles = [.init(id: id, isKids: true)]
+        bridge.publish(state: state, target: target)
+        precondition(bridge.basis == nil)
+        store.profiles = [.init(id: id, isKids: false)]
+        bridge.publish(state: state, target: target)
+        var last = local()
+        last.answer("classic")
+        bridge.choose(last, from: local(), viewer: viewer, basis: bridge.basis)
+        SourceBadgeChoice.store(original, profile: viewer.key, defaults: defaults)
+        try await Task.sleep(for: .milliseconds(300))
+        precondition(CoreBridge.shared.actions.count == 1 && local() == original)
+        bridge.choose(last, from: local(), viewer: viewer, basis: bridge.basis)
+        RemoteConfig.allow.withLock { $0 = false }
+        try await Task.sleep(for: .milliseconds(300))
+        precondition(CoreBridge.shared.actions.count == 1 && local() == last)
+        print("PASS selected adult, sparse projection, colour coalescing, stale picker, changed account, child, force-off")
+    }
+}
