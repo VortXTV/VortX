@@ -128,9 +128,10 @@ enum VortxNativeSession {
                                     target: newOwner.target, explicit: false) == .refuse)
         precondition(next.switching(from: external, to: external, route: externalRoute,
                                     target: newOwner.target, explicit: false) == .carry)
-        precondition(next.automatic(alternate, candidates: [alternate, fresh], meta: meta, explicit: false, needsChoice: true) == fresh)
+        let automatic = next.automatic(alternate, candidates: [alternate, fresh], meta: meta, explicit: false, needsChoice: true)!
+        precondition(automatic.stream == fresh && automatic.isCurrent())
         precondition(next.automatic(alternate, candidates: [alternate], meta: meta, explicit: false, needsChoice: false) == nil)
-        precondition(next.automatic(alternate, candidates: [alternate, fresh], meta: meta, explicit: true, needsChoice: true) == alternate)
+        precondition(next.automatic(alternate, candidates: [alternate, fresh], meta: meta, explicit: true, needsChoice: true)?.stream == alternate)
         precondition(!ServerEditionPlayback.permitsInitialOffset(for: alternate, explicitLink: false))
         precondition(ServerEditionPlayback.permitsInitialOffset(for: alternate, explicitLink: true))
         precondition(ServerEditionPlayback.permitsInitialOffset(for: external, explicitLink: false))
@@ -150,8 +151,8 @@ enum VortxNativeSession {
         precondition(disabled == 0 && CoreBridge.shared.queries == 2)
         precondition(next.setEnabled(false, for: newOwner))
         RemoteConfig.snapshot.available = true
-        precondition(!open().enabled(newOwner) && !admission())
-        precondition(next.setEnabled(true, for: newOwner) && !admission())
+        precondition(!open().enabled(newOwner) && !admission() && !automatic.isCurrent())
+        precondition(next.setEnabled(true, for: newOwner) && !admission() && !automatic.isCurrent())
         print("PASS exact cut, refreshed route, duplicate tap, stale grants, launch, progress callback and restart")
     }
 }

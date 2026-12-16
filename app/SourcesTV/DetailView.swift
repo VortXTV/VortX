@@ -4946,12 +4946,13 @@ struct CoreStreamList: View {
             sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
-        guard let best = ServerEditionPlayback.shared.automatic(best, candidates: groups.flatMap(\.streams),
+        guard let automatic = ServerEditionPlayback.shared.automatic(best, candidates: groups.flatMap(\.streams),
             meta: meta, explicit: false, needsChoice: mediaServers.needsVersionChoice(best)),
-            mediaServers.admits(best, for: mediaServerTarget) else {
+            mediaServers.admits(automatic.stream, for: mediaServerTarget) else {
             sourcePlaybackMessage = String(localized: "Choose a server version from Sources.")
             return
         }
+        let best = automatic.stream
         // A failed refresh cannot authorise a fresh submission.
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
         let providers = debridCache.providerSnapshot
@@ -5069,7 +5070,7 @@ struct CoreStreamList: View {
             explicitSourceChoice: explicitSourceChoice,
             fromStart: fromStart,
             startProposal: startProposal, trackerResume: trackerResume,
-            randomAttempt: randomAttempt
+            randomAttempt: randomAttempt, automaticChoice: automatic
         )
     }
 
@@ -5085,7 +5086,8 @@ struct CoreStreamList: View {
         enginePreference: PlayerEngineRouter.Override? = nil,
         sourceOrigin: SourceOrigin? = nil,
         randomAttempt: RandomPlayAttempt? = nil,
-        partyLaunch: WatchPartySourceLaunch? = nil
+        partyLaunch: WatchPartySourceLaunch? = nil,
+        automaticChoice: ServerEditionPlayback.Automatic? = nil
     ) async {
         var partyLaunchIsCurrent: Bool {
             guard let partyLaunch else { return true }
@@ -5218,7 +5220,8 @@ struct CoreStreamList: View {
             return
         }
         var serverStart: Double?
-        let editionIsCurrent = ServerEditionPlayback.shared.launchAdmission(stream, meta: meta)
+        let editionIsCurrent = automaticChoice?.isCurrent ?? ServerEditionPlayback.shared.launchAdmission(stream, meta: meta)
+        guard editionIsCurrent() else { return }
         if stream.mediaServerPlaybackURL != nil, !fromStart, trackerResume == nil,
            startProposal.seconds == nil || !ServerEditionPlayback.permitsInitialOffset(for: stream, explicitLink: initialResumeFromLink) {
             serverStart = await ServerEditionPlayback.shared.offset(stream, meta: meta)

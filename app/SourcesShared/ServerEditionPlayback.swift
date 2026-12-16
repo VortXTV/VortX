@@ -51,18 +51,27 @@ final class ServerEditionPlayback {
                                    season: meta.season, episode: meta.episode)
     }
 
+    struct Automatic {
+        let stream: CoreStream
+        let isCurrent: @MainActor () -> Bool
+    }
+
+    /// Capture authority before returning the ranked choice. Resolution itself may suspend.
     func automatic(_ proposed: CoreStream, candidates: [CoreStream], meta: PlaybackMeta?,
-                   explicit: Bool, needsChoice: Bool) -> CoreStream? {
-        guard !explicit, proposed.mediaServerSelectionID != nil else { return proposed }
+                   explicit: Bool, needsChoice: Bool) -> Automatic? {
+        func bind(_ stream: CoreStream) -> Automatic {
+            Automatic(stream: stream, isCurrent: launchAdmission(stream, meta: meta))
+        }
+        guard !explicit, proposed.mediaServerSelectionID != nil else { return bind(proposed) }
         guard available, let owner = MediaServerOwner.current, let key = viewer(owner), let meta, let history
-        else { return needsChoice ? nil : proposed }
+        else { return needsChoice ? nil : bind(proposed) }
         let rows = candidates.filter { $0.mediaServerSelectionID != nil }
         switch history.preferred(viewer: key, video: video(meta), files: rows.map(\.mediaServerEditionDigest)) {
-        case .none: return needsChoice ? nil : proposed
+        case .none: return needsChoice ? nil : bind(proposed)
         case .unavailable: return nil
         case .match(let index):
             let chosen = rows[index]
-            return selection(chosen, meta: meta) != nil ? chosen : nil
+            return selection(chosen, meta: meta) != nil ? bind(chosen) : nil
         }
     }
 

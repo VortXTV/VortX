@@ -3890,7 +3890,7 @@ struct iOSDetailView: View {
         }
         // A4b: no longer gated on `meta != nil`, a hub-opened title with nil/mismatched Cinemeta meta still
         // has a resolved best stream (off the same groups the list renders) and plays off its seed identity.
-        guard !preparing, let stream = movieBest else { return }
+        guard !preparing, let proposedStream = movieBest else { return }
         if let quickWatchScope {
             guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
         }
@@ -3900,16 +3900,17 @@ struct iOSDetailView: View {
         }
         let preparingAttempt = preparation.begin()
         defer { preparation.finish(preparingAttempt) }
-        guard mediaServers.admits(stream, for: mediaServerTarget) else {
+        guard mediaServers.admits(proposedStream, for: mediaServerTarget) else {
             moviePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
-        guard let stream = ServerEditionPlayback.shared.automatic(stream, candidates: sourceList.groups.flatMap(\.streams),
-            meta: moviePlaybackMeta, explicit: false, needsChoice: mediaServers.needsVersionChoice(stream)),
-            mediaServers.admits(stream, for: mediaServerTarget) else {
+        guard let automatic = ServerEditionPlayback.shared.automatic(proposedStream, candidates: sourceList.groups.flatMap(\.streams),
+            meta: moviePlaybackMeta, explicit: false, needsChoice: mediaServers.needsVersionChoice(proposedStream)),
+            mediaServers.admits(automatic.stream, for: mediaServerTarget) else {
             moviePlaybackMessage = String(localized: "Choose a server version from Sources.")
             return
         }
+        let stream = automatic.stream
         // Resume renews the saved source without starting a replacement transfer.
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
         if stream.mediaServerPlaybackURL == nil, let entry = LastStreamStore.entry(for: moviePlaybackMeta.libraryId, profileID: ProfileStore.shared.activeID),
@@ -4074,7 +4075,7 @@ struct iOSDetailView: View {
         let pm = moviePlaybackMeta
         // fromStart: hand the player resume 0 so it starts at the beginning. The stored resume point is NOT
         // cleared here - it stays until normal playback progress overwrites it (D10: play-from-start, not reset).
-        let editionIsCurrent = ServerEditionPlayback.shared.launchAdmission(stream, meta: pm)
+        let editionIsCurrent = automatic.isCurrent
         let resumeProposal = await proposedResume(
             pm,
             fromStart: fromStart,
@@ -6724,7 +6725,8 @@ struct iOSEpisodeStreams: View {
         enginePreference: PlayerEngineRouter.Override? = nil,
         sourceOrigin: SourceOrigin? = nil,
         quickWatchScope: CinemaQuickWatchScope? = nil,
-        partyLaunch: WatchPartySourceLaunch? = nil
+        partyLaunch: WatchPartySourceLaunch? = nil,
+        automaticChoice: ServerEditionPlayback.Automatic? = nil
     ) async {
         if partyLaunch == nil, explicit, quickWatchScope == nil {
             WatchPartyLobby.shared.sources.manualPick(videoID: shownVideo.id)
@@ -6841,7 +6843,7 @@ struct iOSEpisodeStreams: View {
                               name: meta.name, poster: target.thumbnail ?? meta.poster,
                               season: target.season, episode: target.episode)
         guard offeredPlaybackIsCurrent(pm) else { return }
-        let editionIsCurrent = ServerEditionPlayback.shared.launchAdmission(stream, meta: pm)
+        let editionIsCurrent = automaticChoice?.isCurrent ?? ServerEditionPlayback.shared.launchAdmission(stream, meta: pm)
         let resumeProposal = await proposedResume(pm, source: stream)
         guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
         guard partyLaunch?.isCurrent != false, presentation == nil,
@@ -6904,14 +6906,16 @@ struct iOSEpisodeStreams: View {
         }
         let episodeMeta = PlaybackMeta(libraryId: meta.id, videoId: target.id, type: "series",
             name: meta.name, poster: target.thumbnail ?? meta.poster, season: target.season, episode: target.episode)
-        guard let labeledBest = ServerEditionPlayback.shared.automatic(labeledBest, candidates: candidates,
+        guard let automatic = ServerEditionPlayback.shared.automatic(labeledBest, candidates: candidates,
             meta: episodeMeta, explicit: false, needsChoice: mediaServers.needsVersionChoice(labeledBest)),
-            mediaServers.admits(labeledBest, for: mediaServerTarget) else {
+            mediaServers.admits(automatic.stream, for: mediaServerTarget) else {
             episodePlaybackMessage = String(localized: "Choose a server version from Sources.")
             return
         }
+        let labeledBest = automatic.stream
         if labeledBest.mediaServerPlaybackURL != nil {
-            await play(labeledBest, explicit: false, explicitSourceChoice: explicitSourceChoice, quickWatchScope: quickWatchScope)
+            await play(labeledBest, explicit: false, explicitSourceChoice: explicitSourceChoice,
+                       quickWatchScope: quickWatchScope, automaticChoice: automatic)
             return
         }
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
