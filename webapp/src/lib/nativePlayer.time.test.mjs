@@ -7,7 +7,7 @@ import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
 // The desktop shell's native player overlay: the same time label as the in-page player (Total, Time left, Ends
 // at, remembered), the optional clock, and a bar that hides after three seconds of playback and comes back on
-// any key or pointer movement. The shell bridge, the store and the host lookup are stand-ins; the settings and
+// any key or pointer movement. The shell bridge and host lookup are stand-ins. Progress storage, settings and
 // the time label helpers are the real ones.
 
 const bridge = globalThis.__nativeTime = { progress: null, paused: [], seeks: [] };
@@ -22,7 +22,6 @@ const mocks = {
     export const setNativePaused = async (value) => { s.paused.push(value); };
     export const nativeStatus = async () => ({ state: s.state ?? "playing" });
     export const onNativeProgress = async (callback) => { s.progress = callback; return () => { s.progress = null; }; };`,
-  "./store": "export const captureProgressAdmission = () => () => true; export const cwPosition = () => 0; export const recordProgress = () => {};",
   "./dom": `export const el = () => globalThis.__nativeTime.host;
     export const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);`,
 };
@@ -55,6 +54,9 @@ globalThis.localStorage = {
   removeItem: (k) => store.delete(k),
 };
 
+store.set("vortx.web.profiles.v1", JSON.stringify([{ id: "owner", name: "Owner" }]));
+store.set("vortx.web.activeProfile.v1", "owner");
+const { cwPosition, cwResumeId } = await import("./store.ts");
 const { playNative, closeNative } = await import("./nativePlayer.ts");
 const { getSettings, updateSettings } = await import("./settings.ts");
 const label = await import("./playerTimeLabel.ts");
@@ -323,5 +325,26 @@ test("native keyboard uses local letters and commits one seek on release, never 
     await closeNative();
     up("l", "KeyL");
     assert.deepEqual(bridge.seeks, [20, -10], "revocation, hiding and close retire pending input");
+  });
+});
+
+test("desktop progress at 95% clears just the played episode", async () => {
+  await withTimers(async () => {
+    const host = dom.document.createElement("div");
+    bridge.host = host;
+    dom.document.body.appendChild(host);
+    const item = { id: "tt44444", type: "series", name: "Synthetic" };
+    for (const [episode, positionMs] of [[5, 50_000], [2, 95_000]]) {
+      const resumeId = item.id + ":1:" + episode;
+      const file = { infoHash: "a".repeat(40), fileIdx: episode };
+      await playNative(file, "Synthetic", { item: { ...item, resumeId },
+        checkedEpisode: { permits: (row, id) => row === file && id === resumeId } });
+      bridge.progress({ positionMs, durationMs: 100_000 });
+      await closeNative();
+    }
+    host.remove();
+    assert.equal(cwPosition("tt44444:1:2"), 0);
+    assert.equal(cwResumeId(item.id), "tt44444:1:5");
+    assert.equal(cwPosition("tt44444:1:5"), 50);
   });
 });

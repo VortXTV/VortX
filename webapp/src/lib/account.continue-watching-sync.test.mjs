@@ -152,3 +152,42 @@ test("account adapter unions removals, preserves foreign fields, and respects no
     "Apple byProfile removals are folded before web hydration",
   );
 });
+
+test("an overlay finish preserves newer rewatches, unknown fields, other viewers and title-only removal channels", async () => {
+  await account.signOut();
+  const s = {
+    token: "synthetic-cw",
+    account: { id: "acct-finish", email: "finish@example.test", username: "viewer" },
+    dataKey: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const store = await import("./store.ts");
+  local.delete("vortx.web.cw.removed.v1");
+  local.delete("vortx.web.cw.v1");
+  store.recordProgress({ ...remoteEntry(), resumeId: "tt0903747:5:16" }, 95, 100);
+  const [finish] = webProgressTombstones();
+  assert.ok(finish);
+  const newer = new Date(finish.removedAt + 5000).toISOString();
+  const original = {
+    removed: { owner: [{ keys: ["legacy"], removedAt: 1 }], byProfile: { other: [] }, extra: true },
+    finished: { owner: [], byProfile: { other: [{ keys: ["foreign"], removedAt: 1 }] }, extra: "keep" },
+    owner: [remoteEntry({ lastWatched: finish.removedAt - 1 })],
+    byProfile: { other: [remoteEntry()], overlay: [
+      remoteEntry({ lastWatched: newer, future: true }),
+      remoteEntry({ v: "tt0903747:5:17", lastWatched: finish.removedAt - 1 }),
+    ] },
+  };
+  const readServer = await installServer(s, { webProgress: original });
+  await admit(vault, s, account);
+  await __continueWatchingSyncTestHooks.pushWebProgress(s, "overlay", {
+    entries: [remoteEntry({ lastWatched: finish.removedAt, t: 110 })], tombstones: [finish], revision: 1,
+  });
+  const { webProgress: result } = await readServer();
+  assert.deepEqual(result.removed, original.removed);
+  assert.deepEqual(result.owner, original.owner);
+  assert.deepEqual(result.byProfile.other, original.byProfile.other);
+  assert.deepEqual(result.finished, { ...original.finished, byProfile: { ...original.finished.byProfile, overlay: [finish] } });
+  const rewatch = result.byProfile.overlay.find(row => row.v === "tt0903747:5:16");
+  assert.equal(rewatch.future, true);
+  assert.equal(rewatch.t, 900);
+  assert.equal(result.byProfile.overlay.length, 2);
+});

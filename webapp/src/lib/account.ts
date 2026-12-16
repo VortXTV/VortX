@@ -26,6 +26,8 @@ import {
   mergeContinueWatchingForScope,
   mergeContinueWatchingTombstonesForScope,
   mergeCWTombstones,
+  isEpisodeFinish,
+  isTombstoned,
   setNativeAccountProjection,
   blockNativeAccountProjection,
   type CWEntry,
@@ -164,6 +166,13 @@ function asObjArr(v: unknown): Record<string, unknown>[] {
   return Array.isArray(v) ? (v.filter((x) => x && typeof x === "object") as Record<string, unknown>[]) : [];
 }
 
+// All progress decisions compare milliseconds, including older seconds and ISO clocks.
+function progressClock(value: unknown): number {
+  const stamp = typeof value === "string" ? Date.parse(value)
+    : typeof value === "number" ? (value < 1e12 ? value * 1000 : value) : 0;
+  return Number.isFinite(stamp) && stamp > 0 ? stamp : 0;
+}
+
 /** Map synced library items (carrying t/d seconds + lastWatched + v resumeId) to CW entries. Shared by
  *  the owner library and each per-profile (byProfile) library so the logic stays in one place. */
 function cwEntriesFrom(items: unknown): CWEntry[] {
@@ -178,10 +187,7 @@ function cwEntriesFrom(items: unknown): CWEntry[] {
     // lastWatched may be an ISO string OR an epoch (seconds or ms). Missing/unparseable clocks retain
     // source order in the non-positive range. Never synthesize wall-clock freshness: doing that would
     // make an undated stale account row newer than a real local removal tombstone.
-    let updatedAt = NaN;
-    if (typeof it.lastWatched === "string") updatedAt = Date.parse(it.lastWatched);
-    else if (typeof it.lastWatched === "number") updatedAt = it.lastWatched < 1e12 ? it.lastWatched * 1000 : it.lastWatched;
-    if (!Number.isFinite(updatedAt) || updatedAt <= 0) updatedAt = -i;
+    const updatedAt = progressClock(it.lastWatched) || -i;
     out.push({
       ...item,
       resumeId: typeof it.v === "string" && it.v ? it.v : item.id, // overlay items carry the resume episode id
@@ -424,20 +430,16 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
   // seconds (the dashboard + now the web app derive Continue Watching from each item's progress).
   const libraryChanged = mergeLibrary(vortx.library);
 
-  // Apply bilateral timestamped removals BEFORE any live union so stale account/app rows cannot resurrect
-  // a clear or >=95%-finished title. Older documents simply omit webProgress.removed.
+  // Apply markers before live rows. Native clients interpret removed.byProfile as
+  // whole-title dismissals, so played-episode finishes travel in a separate sibling.
   const webProg = doc.webProgress && typeof doc.webProgress === "object" ? (doc.webProgress as Record<string, unknown>) : null;
-  const removed = webProg?.removed && typeof webProg.removed === "object"
-    ? (webProg.removed as Record<string, unknown>)
-    : null;
-  let cwChanged = mergeContinueWatchingTombstonesForScope("", tombstonesFrom(removed?.owner));
-  const removedBy = removed?.byProfile && typeof removed.byProfile === "object"
-    ? (removed.byProfile as Record<string, unknown>)
-    : null;
-  if (removedBy) {
-    for (const pid of Object.keys(removedBy)) {
-      if (mergeContinueWatchingTombstonesForScope(pid, tombstonesFrom(removedBy[pid]))) cwChanged = true;
-    }
+  const removed = markerSlots(webProg?.removed), finished = markerSlots(webProg?.finished);
+  let cwChanged = mergeContinueWatchingTombstonesForScope("", progressMarkers(removed.owner, finished.owner));
+  const viewers = new Set([...Object.keys(removed.byProfile ?? {}), ...Object.keys(finished.byProfile ?? {})]);
+  for (const pid of viewers) {
+    if (!pid) continue;
+    const markers = progressMarkers(removed.byProfile?.[pid], finished.byProfile?.[pid]);
+    if (mergeContinueWatchingTombstonesForScope(pid, markers)) cwChanged = true;
   }
 
   // Continue Watching for the OWNER: derive from the synced library items' t/d progress, plus any explicit
@@ -488,6 +490,17 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
     }
     if (rosterChanged) window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
   }
+}
+
+function markerSlots(value: unknown): { owner?: unknown; byProfile?: Record<string, unknown> } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const { owner, byProfile } = value as Record<string, unknown>;
+  return { owner, byProfile: byProfile && typeof byProfile === "object" && !Array.isArray(byProfile)
+    ? byProfile as Record<string, unknown> : undefined };
+}
+
+function progressMarkers(removed: unknown, finished: unknown): CWTombstone[] {
+  return [...tombstonesFrom(removed), ...tombstonesFrom(finished).filter(isEpisodeFinish)];
 }
 
 function tombstonesFrom(value: unknown): CWTombstone[] {
@@ -1083,9 +1096,11 @@ function restoreIntents(state: SettingsSyncState, onlyOrphans = false): boolean 
       for (const [scope, value] of Object.entries(saved.progress ?? {})) {
         const intent = value as ProgressIntent;
         if (!intent || !Array.isArray(intent.entries) || !Array.isArray(intent.tombstones)) continue;
+        const previous = state.progressIntents[scope];
+        const tombstones = mergeCWTombstones(previous?.tombstones ?? [], tombstonesFrom(intent.tombstones));
         state.progressIntents[scope] = {
-          entries: mergeWebProgress(state.progressIntents[scope]?.entries, intent.entries),
-          tombstones: mergeWebProgressTombstones(state.progressIntents[scope]?.tombstones, tombstonesFrom(intent.tombstones)),
+          entries: mergeWebProgress(previous?.entries, intent.entries, tombstones),
+          tombstones,
           revision: ++state.revision,
           binding: typeof intent.binding === "string" ? intent.binding : undefined,
           scope: typeof intent.scope === "string" ? intent.scope : undefined,
@@ -1717,35 +1732,30 @@ async function pushWebProgress(session: Session,
         : wp.byProfile && typeof wp.byProfile === "object"
           ? (wp.byProfile as Record<string, unknown>)[pid]
           : undefined;
-      const merged = mergeWebProgress(prior, entries);
-      if (owner) {
-        wp.owner = merged;
-      } else {
-        const by: Record<string, unknown> =
-          wp.byProfile && typeof wp.byProfile === "object" ? (wp.byProfile as Record<string, unknown>) : {};
-        by[pid] = merged;
-        wp.byProfile = by;
+      const markers: CWTombstone[] = [];
+      for (const field of ["removed", "finished"] as const) {
+        const source = wp[field];
+        const slots = markerSlots(source);
+        const previous = owner ? slots.owner : slots.byProfile?.[pid];
+        const mine = tombstones.filter((marker) => isEpisodeFinish(marker) === (field === "finished"));
+        const known = field === "finished" ? tombstonesFrom(previous).filter(isEpisodeFinish) : tombstonesFrom(previous);
+        const next = mergeCWTombstones(known, mine);
+        markers.push(...next);
+        if (!mine.length) continue;
+        // Never replace a different version's unrecognized marker channel.
+        if (source != null && (typeof source !== "object" || Array.isArray(source) ||
+            (!owner && "byProfile" in source && source.byProfile != null && !slots.byProfile)) ||
+            (previous != null && (!Array.isArray(previous) || previous.length !== known.length))) {
+          throw new Error("Unrecognized progress markers; intent remains queued.");
+        }
+        wp[field] = { ...(source as object), ...(owner ? { owner: next } : { byProfile: { ...slots.byProfile, [pid]: next } }) };
       }
-      const removed: Record<string, unknown> =
-        wp.removed && typeof wp.removed === "object" ? (wp.removed as Record<string, unknown>) : {};
-      if (owner) {
-        removed.owner = mergeWebProgressTombstones(removed.owner, tombstones);
-      } else {
-        const by: Record<string, unknown> =
-          removed.byProfile && typeof removed.byProfile === "object"
-            ? (removed.byProfile as Record<string, unknown>)
-            : {};
-        by[pid] = mergeWebProgressTombstones(by[pid], tombstones);
-        removed.byProfile = by;
-      }
-      wp.removed = removed;
+      const merged = mergeWebProgress(prior, entries, markers);
+      if (owner) wp.owner = merged;
+      else wp.byProfile = { ...markerSlots(wp).byProfile, [pid]: merged };
       wp.editedAt = Date.now();
       doc.webProgress = wp;
     }, isCurrent);
-}
-
-function mergeWebProgressTombstones(prior: unknown, mine: CWTombstone[]): CWTombstone[] {
-  return mergeCWTombstones(tombstonesFrom(prior), mine);
 }
 
 export const __continueWatchingSyncTestHooks = { pushWebProgress, mergeWebProgress };
@@ -1753,21 +1763,23 @@ export const __continueWatchingSyncTestHooks = { pushWebProgress, mergeWebProgre
 // Union the doc's existing web-progress entries with this device's, keyed by id+played-id, keeping the
 // fresher lastWatched. Without this, a full-array overwrite would let two browsers clobber each other's
 // progress (LWW on the array instead of per title). Pure - returns a new array, never mutates inputs.
-function mergeWebProgress(prior: unknown, mine: ReturnType<typeof webProgressEntries>): ReturnType<typeof webProgressEntries> {
+function mergeWebProgress(prior: unknown, mine: WebProgressEntry[], tombstones: CWTombstone[] = []): WebProgressEntry[] {
   const byKey = new Map<string, (typeof mine)[number]>();
   const take = (e: unknown): void => {
     if (!e || typeof e !== "object") return;
     const r = e as Record<string, unknown>;
     if (typeof r.id !== "string" || typeof r.v !== "string") return;
     const key = `${r.id}|${r.v}`;
-    const lastWatched = typeof r.lastWatched === "number" ? r.lastWatched : 0;
+    const lastWatched = progressClock(r.lastWatched);
+    const type = typeof r.type === "string" ? r.type : "";
+    if (isTombstoned({ id: r.id, type, resumeId: r.v, updatedAt: lastWatched }, tombstones)) return;
     const existing = byKey.get(key);
     if (!existing || lastWatched >= existing.lastWatched) {
       byKey.set(key, {
         ...existing,
         ...r,
         id: r.id,
-        type: typeof r.type === "string" ? r.type : "",
+        type,
         v: r.v,
         t: typeof r.t === "number" ? r.t : 0,
         d: typeof r.d === "number" ? r.d : 0,
@@ -1802,9 +1814,10 @@ registerCwSyncPusher((hint) => {
   const entries = hint.entry ? [{ id: hint.entry.id, type: hint.entry.type, v: hint.entry.resumeId,
     t: hint.entry.position, d: hint.entry.duration, lastWatched: hint.entry.updatedAt,
     name: hint.entry.name, poster: hint.entry.poster }] : [];
+  const tombstones = mergeCWTombstones(prior?.tombstones ?? [], hint.removal ? [hint.removal] : []);
   state.progressIntents[scope] = {
-    entries: mergeWebProgress(prior?.entries, entries),
-    tombstones: mergeWebProgressTombstones(prior?.tombstones, hint.removal ? [hint.removal] : []),
+    entries: mergeWebProgress(prior?.entries, entries, tombstones),
+    tombstones,
     revision: ++state.revision,
     binding, scope,
   };

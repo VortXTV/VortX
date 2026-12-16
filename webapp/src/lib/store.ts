@@ -6,6 +6,8 @@ import { nativeAddonIdentity, type NativeSyncProjection } from "./nativeSyncProj
 import {
   canonicalPlaybackIdentity,
   continueWatchingIdentityKeys,
+  episodeFinishKeys,
+  isEpisodeFinishKey,
   foldContinueWatching,
   identityKeysIntersect,
   type ContinueWatchingIdentity,
@@ -648,11 +650,23 @@ function readCWTombstones(key: string): CWTombstone[] {
   }
 }
 
-function isTombstoned(entry: CWEntry, tombstones: CWTombstone[]): boolean {
-  const keys = continueWatchingIdentityKeys(cwIdentity(entry));
+export function isEpisodeFinish(marker: CWTombstone): boolean {
+  return marker.keys.length > 0 && marker.keys.every(isEpisodeFinishKey);
+}
+
+export function isTombstoned(
+  entry: Pick<CWEntry, "id" | "type" | "resumeId" | "updatedAt">,
+  tombstones: CWTombstone[],
+  pendingDismissals = false,
+): boolean {
+  if (!tombstones.length) return false;
+  const identity = { id: entry.id, type: entry.type };
+  const keys = continueWatchingIdentityKeys({ ...identity, aliases: [entry.resumeId] });
+  for (const key of episodeFinishKeys(identity, entry.resumeId)) keys.add(key);
   const updatedAt = Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0;
   return tombstones.some(
-    (tombstone) => tombstone.removedAt >= updatedAt && identityKeysIntersect(keys, new Set(tombstone.keys)),
+    (marker) => (marker.removedAt >= updatedAt || (pendingDismissals && !isEpisodeFinish(marker))) &&
+      marker.keys.some((key) => keys.has(key)),
   );
 }
 
@@ -706,12 +720,16 @@ function rawCW(target = mediaTarget()): CWEntry[] {
     const view = nativeProjection!;
     const localTombstones = readCWTombstones(keyFor(CW_TOMBSTONE_KEY));
     const tombstones: CWTombstone[] = [...localTombstones,
-      ...(view.watchRemovalsByProfile[profile.id] ?? []).map((row) => ({
-        keys: [...continueWatchingIdentityKeys({ id: row.id, type: row.type, aliases: [row.resumeId, ...row.aliases] })], removedAt: row.removedAt,
-      }))];
+      ...(view.watchRemovalsByProfile[profile.id] ?? []).map((row) => {
+        const played = canonicalPlaybackIdentity(row.resumeId, row.type);
+        const episode = played && !continueWatchingIdentityKeys({ id: row.id, type: row.type }).has(played)
+          ? episodeFinishKeys(row, row.resumeId) : new Set<string>();
+        const keys = episode.size ? episode : continueWatchingIdentityKeys({ ...row, aliases: [row.resumeId, ...row.aliases] });
+        return { keys: [...keys], removedAt: row.removedAt };
+      })];
     const scope = profile.main ? "" : profile.id;
     const pending = nativePending().progress[scope];
-    if (pending) tombstones.push(...pending.tombstones);
+    const pendingRemovals = pending?.tombstones ?? [];
     const remote: CWEntry[] = (view.continueByProfile[profile.id] ?? []).filter((row) => typeof row.type === "string").map((row) => ({
       id: row.id, type: row.type!, name: row.name, poster: row.poster, resumeId: row.resumeId || row.id,
       position: (row.t ?? 0) / 1000, duration: (row.d ?? 0) / 1000, updatedAt: (row.updatedAt ?? 0) * 1000, nativeAccepted: true,
@@ -722,13 +740,13 @@ function rawCW(target = mediaTarget()): CWEntry[] {
     for (const row of [...remote, ...readCWKey(keyFor(CW_KEY), keyFor(CW_TOMBSTONE_KEY)), ...queued]) {
       const key = canonicalPlaybackIdentity(row.resumeId, row.type) ?? row.resumeId;
       const dirty = queued.includes(row);
-      const pendingRemoval = (pending?.tombstones ?? []).some((removal) =>
-        identityKeysIntersect(continueWatchingIdentityKeys(cwIdentity(row)), new Set(removal.keys)) && (!dirty || removal.removedAt >= row.updatedAt));
+      // A pending title dismissal owns the overlay until acknowledged. A finish yields to a newer rewatch.
+      const pendingRemoval = isTombstoned(row, pendingRemovals, !dirty);
       // Native visibility has already applied the exact causal tie rules in the adapter. Only
       // explicit browser removals may overlay it; synthesized native removals filter local rows.
       if (pendingRemoval || (!dirty && isTombstoned(row, row.nativeAccepted ? localTombstones : tombstones))) continue;
       const previous = byKey.get(key);
-      if (!previous || row.updatedAt > previous.updatedAt || queued.includes(row)) byKey.set(key, row);
+      if (!previous || row.updatedAt > previous.updatedAt || dirty) byKey.set(key, row);
     }
     return [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
@@ -816,7 +834,8 @@ export function webProgressEntries(): WebProgressEntry[] {
 
 /** The ACTIVE profile's timestamped removal/finished records for bilateral account sync. */
 export function webProgressTombstones(): CWTombstone[] {
-  return readCWTombstones(scopedKey(CW_TOMBSTONE_KEY));
+  const target = mediaTarget();
+  return target ? readCWTombstones(target.key(CW_TOMBSTONE_KEY)) : [];
 }
 
 export function mergeCWTombstones(left: CWTombstone[], right: CWTombstone[]): CWTombstone[] {
@@ -824,18 +843,21 @@ export function mergeCWTombstones(left: CWTombstone[], right: CWTombstone[]): CW
   for (const candidate of [...left, ...right]) {
     if (!candidate || !Array.isArray(candidate.keys) || !Number.isFinite(candidate.removedAt)) continue;
     const keys = new Set(candidate.keys.filter((key) => typeof key === "string"));
-    if (!keys.size) continue;
+    if (!keys.size || (candidate.keys.some(isEpisodeFinishKey) && !isEpisodeFinish(candidate))) continue;
     let removedAt = candidate.removedAt;
     for (let i = merged.length - 1; i >= 0; i -= 1) {
       const existing = merged[i];
-      if (!identityKeysIntersect(keys, new Set(existing.keys))) continue;
+      if (!existing.keys.some((key) => keys.has(key))) continue;
       existing.keys.forEach((key) => keys.add(key));
       removedAt = Math.max(removedAt, existing.removedAt);
       merged.splice(i, 1);
     }
     merged.push({ keys: [...keys].sort(), removedAt });
   }
-  return merged.sort((a, b) => b.removedAt - a.removedAt).slice(0, 100);
+  // A run through a long season must not evict deliberate title dismissals.
+  let episodes = 0, titles = 0;
+  return merged.sort((a, b) => b.removedAt - a.removedAt)
+    .filter((marker) => isEpisodeFinish(marker) ? ++episodes <= 100 : ++titles <= 100);
 }
 
 function writeCWTombstone(key: string, keys: Set<string>, removedAt: number): void {
@@ -862,39 +884,20 @@ export function recordProgress(
   const resumeId = item.resumeId ?? item.id;
   const resumeKey = canonicalPlaybackIdentity(resumeId, item.type);
   const current = rawCW(target);
-  const previous = current.find((entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) === resumeKey);
-  const others = current.filter((entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) !== resumeKey);
   if (mediaTarget()?.key(CW_KEY) !== key(CW_KEY)) return;
   if (position / duration >= 0.95) {
-    persistCW(key(CW_KEY), others);
-    const seed = previous ?? {
-      id: item.id,
-      type: item.type,
-      name: item.name,
-      poster: item.poster,
-      resumeId,
-      position,
-      duration,
-      updatedAt: Date.now(),
-    };
-    const removalKeys = continueWatchingIdentityKeys(cwIdentity(seed));
-    let expanded = true;
-    while (expanded) {
-      expanded = false;
-      for (const entry of current) {
-        const keys = continueWatchingIdentityKeys(cwIdentity(entry));
-        if (!identityKeysIntersect(removalKeys, keys)) continue;
-        for (const key of keys) {
-          if (!removalKeys.has(key)) { removalKeys.add(key); expanded = true; }
-        }
-      }
-    }
-    const removedAt = Date.now();
-    writeCWTombstone(key(CW_TOMBSTONE_KEY), removalKeys, removedAt);
-    cwSyncPusher?.({ scope, binding, removal: { keys: [...removalKeys], removedAt } });
+    const previous = current.find((entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) === resumeKey);
+    const seed = { id: item.id, type: item.type, aliases: previous ? [previous.id, resumeId] : [resumeId] };
+    const episode = episodeFinishKeys(seed, resumeId);
+    const removalKeys = episode.size ? episode : titleRemovalKeys(seed, current);
+    const removal = { keys: [...removalKeys], removedAt: Date.now() };
+    persistCW(key(CW_KEY), current.filter((row) => !isTombstoned(row, [removal])));
+    writeCWTombstone(key(CW_TOMBSTONE_KEY), removalKeys, removal.removedAt);
+    cwSyncPusher?.({ scope, binding, removal });
     if (typeof window !== "undefined") window.dispatchEvent?.(new Event("vortx:progress-removed"));
     return;
   }
+  const others = current.filter((entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) !== resumeKey);
   const entry: CWEntry = {
     id: item.id,
     type: item.type,
@@ -909,17 +912,8 @@ export function recordProgress(
   cwSyncPusher?.({ scope, binding, entry }); // capture this edit and its scope before a later profile switch
 }
 
-/** Remove a title from Continue Watching (every played-id entry that shares this display id). */
-export function clearProgress(id: string): void {
-  const target = mediaTarget();
-  if (!target) return;
-  const { key, scope, binding } = target;
-  const entries = rawCW(target);
-  const rows = foldContinueWatching(entries, cwIdentity);
-  const visible = rows.find((entry) => entry.id === id) ??
-    rows.find((entry) => entry.id.trim().toLowerCase() === id.trim().toLowerCase());
-  if (!visible) return;
-  const removalKeys = continueWatchingIdentityKeys(cwIdentity(visible));
+function titleRemovalKeys(seed: ContinueWatchingIdentity, entries: CWEntry[]): Set<string> {
+  const removalKeys = continueWatchingIdentityKeys(seed);
   // Complete the alias component before deleting, including a late bridge row.
   let changed = true;
   while (changed) {
@@ -935,6 +929,20 @@ export function clearProgress(id: string): void {
       }
     }
   }
+  return removalKeys;
+}
+
+/** Remove a title from Continue Watching (every played-id entry that shares this display id). */
+export function clearProgress(id: string): void {
+  const target = mediaTarget();
+  if (!target) return;
+  const { key, scope, binding } = target;
+  const entries = rawCW(target);
+  const rows = foldContinueWatching(entries, cwIdentity);
+  const visible = rows.find((entry) => entry.id === id) ??
+    rows.find((entry) => entry.id.trim().toLowerCase() === id.trim().toLowerCase());
+  if (!visible) return;
+  const removalKeys = titleRemovalKeys(cwIdentity(visible), entries);
   if (mediaTarget()?.key(CW_KEY) !== key(CW_KEY)) return;
   persistCW(key(CW_KEY), entries.filter((entry) => !identityKeysIntersect(removalKeys, continueWatchingIdentityKeys(cwIdentity(entry)))));
   const tombstoneKey = key(CW_TOMBSTONE_KEY);
