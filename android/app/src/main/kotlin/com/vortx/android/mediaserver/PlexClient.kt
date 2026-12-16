@@ -319,10 +319,11 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
                 ),
             )
             requireServerAccess(resp.status)
+            if (resp.status == 405 || resp.status == 501) throw MediaServerProviderException.Unsupported
             if (!resp.isSuccess) continue
             workingBase = base
             return runCatching { parseMetadata(resp.body, base) }.getOrElse {
-                throw MediaServerProviderException.ProviderError("Invalid server response.")
+                throw MediaServerProviderException.Malformed
             }
         }
         throw MediaServerProviderException.ProviderError("Server lookup failed.")
@@ -353,8 +354,11 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
 
     private fun parseMetadata(body: String, base: String): List<Metadatum> {
         val mc = JSONObject(body).getJSONObject("MediaContainer")
-        val arr = mc.optJSONArray("Metadata") ?: return emptyList()
-        return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parseMetadatum(it, base) } }
+        if (!mc.has("Metadata") && mc.optInt("size", 0) == 0) return emptyList()
+        val arr = mc.getJSONArray("Metadata")
+        val items = (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parseMetadatum(it, base) } }
+        if (items.isEmpty() && (arr.length() > 0 || mc.optInt("size", 0) > 0)) throw MediaServerProviderException.Malformed
+        return items
     }
 
     private fun parseMetadatum(o: JSONObject, base: String): Metadatum {

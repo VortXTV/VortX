@@ -351,7 +351,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
 
     private suspend fun queryItems(vararg extra: Pair<String, String>): List<Item> {
         if (base.isEmpty() || kind == MediaServerKind.JELLYFIN && userId.isBlank())
-            throw MediaServerProviderException.AuthFailed
+            throw MediaServerProviderException.Unsupported
         val params = extra.toMutableList()
         if (userId.isNotEmpty()) params += "UserId" to userId
         params += "EnableTotalRecordCount" to (kind == MediaServerKind.JELLYFIN).toString()
@@ -362,13 +362,15 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             headers = authHeaders(),
         )
         requireServerAccess(resp.status)
+        if (resp.status == 405 || resp.status == 501) throw MediaServerProviderException.Unsupported
         if (!resp.isSuccess) throw MediaServerProviderException.ProviderError("Server lookup failed.")
         val page = runCatching { JSONObject(resp.body) }.getOrNull()
         val arr = page?.optJSONArray("Items")
-            ?: throw MediaServerProviderException.ProviderError("Invalid server response.")
+            ?: throw MediaServerProviderException.Malformed
         val strict = kind == MediaServerKind.JELLYFIN &&
             runCatching { com.vortx.android.engine.OHJson.Obj(resp.body.toByteArray()) }.isSuccess
         val items = (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parseItem(it, strict) } }
+        if (arr.length() > 0 && items.isEmpty()) throw MediaServerProviderException.Malformed
         // A partial page can hide another edition. Keep ordinary playback and preview available.
         if (!strict) return items
         val type = extra.firstOrNull { it.first == "IncludeItemTypes" }?.second

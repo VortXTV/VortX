@@ -46,6 +46,36 @@ class MediaServerAuthorizationTest {
         val http = MediaServerHttp(calls)
     }
 
+    @Test fun malformedResponsesCannotFallBackToTitleSearchOrLookLikeEmptyLibraries() = runBlocking {
+        for ((kind, body) in listOf(
+            MediaServerKind.PLEX to """{"MediaContainer":{"Metadata":"not an array"}}""",
+            MediaServerKind.PLEX to """{"MediaContainer":{"size":1}}""",
+            MediaServerKind.JELLYFIN to """{"Items":[null]}""",
+            MediaServerKind.EMBY to """{"Items":{}}""",
+        )) {
+            val fixture = Fixture().also { it.body = body }
+            val server = config.copy(kind = kind)
+            val provider = if (kind == MediaServerKind.PLEX) PlexProvider(server, "fixture", fixture.http)
+                else JellyfinProvider(server, fixture.http)
+            var fallback = false
+            val failure = runCatching { provider.editionsByImdb("tt123", null, null) {
+                fallback = true
+                emptyList()
+            } }.exceptionOrNull()
+            assertFalse("$kind attempted a second search after malformed data", fallback)
+            assertSame(MediaServerProviderException.Malformed, failure)
+            assertEquals(1, fixture.requests.size)
+        }
+    }
+
+    @Test fun anIncompleteLocalConfigurationDoesNotExpireCredentials() = runBlocking {
+        val fixture = Fixture()
+        val provider = JellyfinProvider(config.copy(userId = ""), fixture.http)
+        val failure = runCatching { provider.editionsByImdb("tt123", null, null) }.exceptionOrNull()
+        assertSame(MediaServerProviderException.Unsupported, failure)
+        assertTrue(fixture.requests.isEmpty())
+    }
+
     @Test fun jellyfinOnlyUsesMediaBrowser() = runBlocking {
         val fixture = Fixture()
         val client = JellyfinClient(fixture.http)

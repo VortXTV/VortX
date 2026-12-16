@@ -165,6 +165,8 @@ interface MediaServerProvider {
 sealed class MediaServerProviderException(message: String) : Exception(message) {
     data object Denied : MediaServerProviderException("Access denied by the media server.")
     data object AuthFailed : MediaServerProviderException("The server rejected the stored login.")
+    data object Malformed : MediaServerProviderException("Invalid server response.")
+    data object Unsupported : MediaServerProviderException("No compatible server copy.")
     data class ProviderError(val detail: String) : MediaServerProviderException(detail)
 }
 
