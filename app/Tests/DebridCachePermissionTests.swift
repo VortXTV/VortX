@@ -85,7 +85,7 @@ struct DebridProviderSnapshot {
         cache.observeFileHits = { hits in
             observations.append(Set(hits.keys))
             check(hits.values.allSatisfy { $0.service == .torBox && $0.files.count == 1 && $0.files.first?.isVideo == true },
-                  "only confirmed video files reach the file observer")
+                  "the cache forwards the service and file supplied by the fixture")
         }
         refresh(base); await settle()
         check(observations == [[x, kept]], "only the two admitted hashes reach the file observer")
