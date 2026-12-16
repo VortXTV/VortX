@@ -180,33 +180,44 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
 
     override suspend fun editionsByImdb(providerId: String, season: Int?, episode: Int?,
         onMiss: suspend () -> List<MediaServerHit>): List<MediaServerHit> {
-        val guid = plexGuid(providerId) ?: return onMiss()
-        val matches = libraryAll(guid).filter { it.matches(guid, allowAbsent = false) }
-        if (matches.isEmpty()) return onMiss()
+        val search = ServerSearch.current()
+        if (!search.accepts(season, episode)) return emptyList()
+        val guid = plexGuid(providerId) ?: return search.miss(onMiss)
+        val matches = getMetadata(search, "/library/all", listOf("includeGuids" to "1", "guid" to guid), 50)
+            .filter { it.matches(guid, allowAbsent = false) }
+        if (matches.isEmpty()) return search.miss(onMiss)
         if (season == null || episode == null) return editions(matches.filter { it.type == "movie" })
-        val key = matches.singleOrNull { it.type == "show" }?.ratingKey ?: return emptyList()
-        return episode(key, season, episode)
+        val shows = matches.filter { it.type == "show" }
+        if (shows.size > 1) return search.ambiguous()
+        val key = shows.singleOrNull()?.ratingKey ?: return emptyList()
+        return episode(search, key, season, episode)
     }
 
     override suspend fun editionsByTitle(title: String, year: Int?, season: Int?, episode: Int?,
         requestedId: String?): List<MediaServerHit> {
+        val search = ServerSearch.current()
         val term = title.trim()
-        if (term.isEmpty()) return emptyList()
+        if (term.isEmpty() || !search.accepts(season, episode)) return emptyList()
         val type = if (season == null || episode == null) "movie" else "show"
         val expected = requestedId?.let(::plexGuid)
-        val match = search(term).singleOrNull {
+        val matches = getMetadata(search, "/search", listOf("includeGuids" to "1", "query" to term), 20).filter {
             (expected == null || it.matches(expected, allowAbsent = true)) &&
                 it.type == type && it.title?.trim().equals(term, true) && (year == null || it.year == year)
-        } ?: return emptyList()
+        }
+        if (search.incomplete || matches.isEmpty()) return emptyList()
+        val match = matches.singleOrNull() ?: return search.ambiguous()
         if (season == null || episode == null) return editions(listOf(match))
-        return episode(match.ratingKey ?: return emptyList(), season, episode)
+        return episode(search, match.ratingKey ?: return emptyList(), season, episode)
+            .takeUnless { search.incomplete }.orEmpty()
     }
 
-    private suspend fun episode(showRatingKey: String, season: Int, episode: Int): List<MediaServerHit> {
-        val scores = allLeaves(showRatingKey).filter { it.type == "episode" }.groupBy {
-            MediaServerResolve.episodeMatchScore(it.parentIndex, it.index, season, episode)
-        }
-        return editions(scores[2] ?: listOfNotNull(scores[1]?.singleOrNull()))
+    private suspend fun episode(search: ServerSearch, showKey: String, season: Int, episode: Int): List<MediaServerHit> {
+        val leaves = getMetadata(search, "/library/metadata/$showKey/allLeaves", emptyList(), 200)
+        return editions(leaves.filter {
+            val first = it.index ?: return@filter false
+            it.type == "episode" && (it.seriesId == null || it.seriesId == showKey) &&
+                it.parentIndex == season && first > 0 && episode in first..(it.end ?: first)
+        })
     }
 
     private fun editions(items: List<Metadatum>): List<MediaServerHit> {
@@ -230,7 +241,7 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
                 val version = versions.singleOrNull() ?: return@mapNotNull null
                 val parts = version.optJSONArray("Part") ?: return@mapNotNull null
                 if ((0 until parts.length()).any { claims[claim(parts.optJSONObject(it)?.serverId("id"))] != 1 }) null
-                else hit(item, version)
+                else hit(item, version)?.withSpan(item.index, item.end)
             }
         }
         return orderedEditions(hits, items.size > 1)
@@ -292,41 +303,40 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
 
     // MARK: HTTP
 
-    private suspend fun libraryAll(guid: String): List<Metadatum> =
-        getMetadata("/library/all", listOf("includeGuids" to "1", "guid" to guid))
-
-    private suspend fun search(query: String): List<Metadatum> =
-        getMetadata("/search", listOf("includeGuids" to "1", "query" to query))
-
-    private suspend fun allLeaves(showRatingKey: String): List<Metadatum> =
-        getMetadata("/library/metadata/$showRatingKey/allLeaves", emptyList())
-
-    /// Run a Plex GET across the ordered URLs (first success wins, remembered as [workingBase]) and decode the
-    /// `MediaContainer.Metadata` array. Auth via `X-Plex-Token`.
-    private suspend fun getMetadata(path: String, query: List<Pair<String, String>>): List<Metadatum> {
-        if (urls.isEmpty()) return emptyList()
+    /** Once a server answers, later pages and its episode list must come from that same base. */
+    private suspend fun getMetadata(search: ServerSearch, path: String, query: List<Pair<String, String>>,
+                                    limit: Int): List<Metadatum> {
+        if (urls.isEmpty()) throw MediaServerProviderException.Unsupported
         val wb = workingBase
         val ordered = if (wb != null) listOf(wb) + urls.filter { it != wb } else urls
-        for (base in ordered) {
-            val params = (query + ("X-Plex-Token" to token)).joinToString("&") { "${enc(it.first)}=${enc(it.second)}" }
-            val resp = http.request(
-                method = "GET",
-                urlString = "$base$path?$params",
-                headers = mapOf(
-                    "Accept" to "application/json",
-                    "X-Plex-Product" to PlexClient.PRODUCT,
-                    "X-Plex-Client-Identifier" to clientId,
-                ),
-            )
-            requireServerAccess(resp.status)
-            if (resp.status == 405 || resp.status == 501) throw MediaServerProviderException.Unsupported
-            if (!resp.isSuccess) continue
-            workingBase = base
-            return runCatching { parseMetadata(resp.body, base) }.getOrElse {
-                throw MediaServerProviderException.Malformed
+        val params = (query + ("X-Plex-Token" to token)).joinToString("&") { "${enc(it.first)}=${enc(it.second)}" }
+        return search.read(limit, Metadatum::ratingKey) { start ->
+            for ((attempt, base) in (search.plexBase?.let { listOf(it) } ?: ordered).withIndex()) {
+                if (attempt > 0 && !search.allowAlternative()) break
+                search.checkOwner()
+                val resp = http.request(
+                    method = "GET",
+                    urlString = "$base$path?$params",
+                    headers = mapOf(
+                        "Accept" to "application/json",
+                        "X-Plex-Product" to PlexClient.PRODUCT,
+                        "X-Plex-Client-Identifier" to clientId,
+                        "X-Plex-Container-Start" to start.toString(),
+                        "X-Plex-Container-Size" to limit.toString(),
+                    ),
+                )
+                requireServerAccess(resp.status)
+                if (resp.status == 405 || resp.status == 501) throw MediaServerProviderException.Unsupported
+                if (!resp.isSuccess) continue
+                search.checkOwner()
+                workingBase = base
+                search.plexBase = base
+                return@read runCatching { parseMetadata(resp.body, base, limit) }.getOrElse {
+                    throw MediaServerProviderException.Malformed
+                }
             }
+            throw MediaServerProviderException.ProviderError("Server lookup failed.")
         }
-        throw MediaServerProviderException.ProviderError("Server lookup failed.")
     }
 
     // MARK: Parsing
@@ -338,6 +348,8 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
         val year: Int?,
         val index: Int?,
         val parentIndex: Int?,
+        val seriesId: String?,
+        val end: Int?,
         val guids: List<String>,
         val base: String,
         val editionTitle: String?,
@@ -346,19 +358,30 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
         val media: List<JSONObject>,
     ) {
         fun matches(guid: String, allowAbsent: Boolean): Boolean {
-            val namespace = guid.substringBefore("://") + "://"
-            val declared = guids.filter { it.startsWith(namespace, ignoreCase = true) }
-            return if (declared.isEmpty()) allowAbsent else declared.all { it == guid }
+            val namespace = guid.substringBefore("://")
+            var found = false
+            for (raw in guids) {
+                val value = raw.trim()
+                val key = when (val scheme = value.substringBefore(':').lowercase()) {
+                    "com.plexapp.agents.imdb" -> "imdb"
+                    "com.plexapp.agents.themoviedb" -> "tmdb"
+                    else -> scheme
+                }
+                if (key != namespace) continue
+                if (key + value.dropWhile { it != ':' } != guid) return false
+                found = true
+            }
+            return found || allowAbsent
         }
     }
 
-    private fun parseMetadata(body: String, base: String): List<Metadatum> {
+    private fun parseMetadata(body: String, base: String, limit: Int): ServerSearch.Page<Metadatum> {
         val mc = JSONObject(body).getJSONObject("MediaContainer")
-        if (!mc.has("Metadata") && mc.optInt("size", 0) == 0) return emptyList()
-        val arr = mc.getJSONArray("Metadata")
-        val items = (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parseMetadatum(it, base) } }
-        if (items.isEmpty() && (arr.length() > 0 || mc.optInt("size", 0) > 0)) throw MediaServerProviderException.Malformed
-        return items
+        val arr = if (!mc.has("Metadata")) JSONArray() else mc.getJSONArray("Metadata")
+        if (mc.has("size") && mc.serverCoordinate("size") != arr.length()) throw MediaServerProviderException.Malformed
+        val items = (0 until minOf(limit, arr.length())).mapNotNull { i -> arr.optJSONObject(i)?.let { parseMetadatum(it, base) } }
+        if (items.isEmpty() && arr.length() > 0) throw MediaServerProviderException.Malformed
+        return ServerSearch.Page(items, arr.length(), mc.serverCoordinate("offset"), mc.serverCoordinate("totalSize"))
     }
 
     private fun parseMetadatum(o: JSONObject, base: String): Metadatum {
@@ -372,7 +395,9 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
             type = o.opt("type") as? String,
             year = o.serverIndex("year"),
             index = o.serverIndex("index"),
-            parentIndex = o.serverIndex("parentIndex"),
+            parentIndex = o.serverCoordinate("parentIndex"),
+            end = o.serverCoordinate("indexEnd"),
+            seriesId = if (o.isNull("grandparentRatingKey")) null else o.serverId("grandparentRatingKey") ?: "",
             guids = guids + listOfNotNull(o.opt("guid") as? String),
             base = base,
             editionTitle = (o.opt("editionTitle") as? String).serverText(token),

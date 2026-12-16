@@ -215,28 +215,33 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
 
     override suspend fun editionsByImdb(providerId: String, season: Int?, episode: Int?,
         onMiss: suspend () -> List<MediaServerHit>): List<MediaServerHit> {
-        val q = providerQuery(providerId) ?: return onMiss()
+        val search = ServerSearch.current()
+        if (!search.accepts(season, episode)) return emptyList()
+        val q = providerQuery(providerId) ?: return search.miss(onMiss)
         val series = season != null && episode != null
-        val matches = queryItems(
+        val matches = queryItems(search, 50,
             "Recursive" to "true",
             "IncludeItemTypes" to if (series) "Series" else "Movie",
             "Fields" to if (series) "ProviderIds" else fileFields,
             "AnyProviderIdEquals" to q.equals,
-            "Limit" to "50",
         ).filter { q.matches(it, allowAbsent = false) }
-        if (matches.isEmpty()) return onMiss()
+        if (matches.isEmpty()) return search.miss(onMiss)
         val exact = matches.singleOrNull()?.takeIf {
             it.progressIds?.hasProgressProvider(providerId) == true
         }
         if (season == null || episode == null) return editions(matches.filter {
             it.type == null || it.type.equals("Movie", true)
         }).map { if (exact?.type == "Movie") it.copy(progressTitle = providerId) else it }
-        val show = matches.singleOrNull { it.type.equals("Series", true) } ?: return emptyList()
-        return episode(show.id, season, episode, providerId.takeIf { exact === show })
+        val shows = matches.filter { it.type.equals("Series", true) }
+        if (shows.size > 1) return search.ambiguous()
+        val show = shows.singleOrNull() ?: return emptyList()
+        return episode(search, show.id, season, episode, providerId.takeIf { exact === show })
     }
 
     override suspend fun editionsByTitle(title: String, year: Int?, season: Int?, episode: Int?,
         requestedId: String?): List<MediaServerHit> {
+        val search = ServerSearch.current()
+        if (!search.accepts(season, episode)) return emptyList()
         val term = title.trim()
         if (term.isEmpty()) return emptyList()
         val series = season != null && episode != null
@@ -246,30 +251,36 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             "IncludeItemTypes" to type,
             "Fields" to if (series) "ProviderIds" else fileFields,
             "SearchTerm" to term,
-            "Limit" to "20",
         )
         if (year != null) params += "Years" to year.toString()
         val expected = requestedId?.let(::providerQuery)
-        val match = queryItems(*params.toTypedArray()).singleOrNull {
+        val matches = queryItems(search, 20, *params.toTypedArray()).filter {
             expected?.matches(it, allowAbsent = true) != false &&
                 it.name?.trim().equals(term, true) && it.type.equals(type, true) && (year == null || it.year == year)
-        } ?: return emptyList()
+        }
+        if (search.incomplete || matches.isEmpty()) return emptyList()
+        val match = matches.singleOrNull() ?: return search.ambiguous()
         return if (season == null || episode == null) editions(listOf(match))
-            else episode(match.id, season, episode)
+            else episode(search, match.id, season, episode).takeUnless { search.incomplete }.orEmpty()
     }
 
-    private suspend fun episode(seriesId: String, season: Int, episode: Int, progressTitle: String? = null): List<MediaServerHit> {
-        val items = queryItems(
+    private suspend fun episode(search: ServerSearch, seriesId: String, season: Int, episode: Int,
+                                progressTitle: String? = null): List<MediaServerHit> {
+        val items = queryItems(search, 200,
             "ParentId" to seriesId,
             "Recursive" to "true",
             "IncludeItemTypes" to "Episode",
             "Fields" to fileFields,
-            "Limit" to "1000",
-        ).filter { it.type.equals("Episode", true) }
-        val scores = items.groupBy { MediaServerResolve.episodeMatchScore(it.parentIndex, it.index, season, episode) }
-        val selected = scores[2] ?: listOfNotNull(scores[1]?.singleOrNull())
+        )
+        val selected = items.filter {
+            val first = it.index ?: return@filter false
+            val last = it.end ?: first
+            it.type.equals("Episode", true) && (it.seriesId == null || it.seriesId == seriesId) &&
+                it.parentIndex == season && first > 0 && episode in first..last
+        }
         val exact = selected.singleOrNull()?.takeIf {
-            it.progressSeries == seriesId && it.parentIndex == season && it.index == episode
+            !search.incomplete && it.seriesId == seriesId && it.index == episode &&
+                (it.end == null || it.end == episode) && it.verified
         }
         val hits = editions(selected)
         if (progressTitle == null || exact == null) return hits
@@ -281,7 +292,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         val uniqueItems = items.groupBy { it.id }.values.mapNotNull { it.singleOrNull() }
         val hits = uniqueItems.flatMap { item ->
             item.mediaSources.groupBy { it.serverId("Id") }.values.mapNotNull { versions ->
-                versions.singleOrNull()?.let { hit(item, it) }
+                versions.singleOrNull()?.let { hit(item, it)?.withSpan(item.index, item.end) }
             }
         }
         return orderedEditions(hits, items.size > 1)
@@ -349,36 +360,36 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
 
     // MARK: HTTP + parsing
 
-    private suspend fun queryItems(vararg extra: Pair<String, String>): List<Item> {
+    private suspend fun queryItems(search: ServerSearch, limit: Int, vararg extra: Pair<String, String>): List<Item> {
         if (base.isEmpty() || kind == MediaServerKind.JELLYFIN && userId.isBlank())
             throw MediaServerProviderException.Unsupported
         val params = extra.toMutableList()
         if (userId.isNotEmpty()) params += "UserId" to userId
-        params += "EnableTotalRecordCount" to (kind == MediaServerKind.JELLYFIN).toString()
+        params += "EnableTotalRecordCount" to "true"
+        params += "Limit" to limit.toString()
         val query = params.joinToString("&") { "${enc(it.first)}=${enc(it.second)}" }
-        val resp = http.request(
-            method = "GET",
-            urlString = "$base/Items?$query",
-            headers = authHeaders(),
-        )
-        requireServerAccess(resp.status)
-        if (resp.status == 405 || resp.status == 501) throw MediaServerProviderException.Unsupported
-        if (!resp.isSuccess) throw MediaServerProviderException.ProviderError("Server lookup failed.")
-        val page = runCatching { JSONObject(resp.body) }.getOrNull()
-        val arr = page?.optJSONArray("Items")
-            ?: throw MediaServerProviderException.Malformed
-        val strict = kind == MediaServerKind.JELLYFIN &&
-            runCatching { com.vortx.android.engine.OHJson.Obj(resp.body.toByteArray()) }.isSuccess
-        val items = (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parseItem(it, strict) } }
-        if (arr.length() > 0 && items.isEmpty()) throw MediaServerProviderException.Malformed
-        // A partial page can hide another edition. Keep ordinary playback and preview available.
-        if (!strict) return items
         val type = extra.firstOrNull { it.first == "IncludeItemTypes" }?.second
         val parent = extra.firstOrNull { it.first == "ParentId" }?.second
-        val complete = page.opt("TotalRecordCount") == arr.length() && (page.opt("StartIndex") ?: 0) == 0 &&
-            items.size == arr.length() && items.all { it.type == type && (type != "Episode" ||
-                (it.parentIndex != null && it.index != null && it.progressSeries == parent)) }
-        return if (complete) items else items.map { it.copy(progressIds = null, progressSeries = null) }
+        var verified = kind == MediaServerKind.JELLYFIN && !search.incomplete
+        val items = search.read(limit, Item::id) { start ->
+            val resp = http.request(method = "GET", urlString = "$base/Items?$query&StartIndex=$start",
+                headers = authHeaders())
+            requireServerAccess(resp.status)
+            if (resp.status == 405 || resp.status == 501) throw MediaServerProviderException.Unsupported
+            if (!resp.isSuccess) throw MediaServerProviderException.ProviderError("Server lookup failed.")
+            val page = runCatching { JSONObject(resp.body) }.getOrNull()
+            val arr = page?.optJSONArray("Items") ?: throw MediaServerProviderException.Malformed
+            if (verified) verified = page.opt("TotalRecordCount") is Int &&
+                runCatching { com.vortx.android.engine.OHJson.Obj(resp.body.toByteArray()) }.isSuccess
+            val rows = (0 until minOf(limit, arr.length())).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { parseItem(it, verified) }
+            }
+            if (arr.length() > 0 && rows.isEmpty()) throw MediaServerProviderException.Malformed
+            if (verified) verified = rows.all { it.type == type && (type != "Episode" ||
+                (it.parentIndex != null && it.index != null && it.seriesId == parent)) }
+            ServerSearch.Page(rows, arr.length(), page.serverCoordinate("StartIndex"), page.serverCoordinate("TotalRecordCount"))
+        }
+        return if (verified && !search.incomplete) items else items.map { it.copy(progressIds = null, verified = false) }
     }
 
     private fun authHeaders(): Map<String, String> = config.accessHeaders()
@@ -397,7 +408,9 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         val canPlay: Boolean,
         val etag: String?,
         val progressIds: JSONObject?,
-        val progressSeries: String?,
+        val verified: Boolean,
+        val seriesId: String?,
+        val end: Int?,
     )
 
     private fun parseItem(o: JSONObject, strict: Boolean): Item? {
@@ -412,9 +425,11 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             id = id,
             name = o.opt("Name") as? String,
             type = o.opt("Type") as? String,
-            parentIndex = o.serverIndex("ParentIndexNumber"),
+            parentIndex = o.serverCoordinate("ParentIndexNumber"),
+            verified = strict,
             progressIds = if (strict) o.optJSONObject("ProviderIds") else null,
-            progressSeries = if (strict) o.opt("SeriesId") as? String else null,
+            seriesId = if (o.isNull("SeriesId")) null else (o.opt("SeriesId") as? String) ?: "",
+            end = o.serverCoordinate("IndexNumberEnd"),
             index = o.serverIndex("IndexNumber"),
             providerIds = providerIds,
             year = o.serverIndex("ProductionYear"),

@@ -188,7 +188,8 @@ class JellyfinProgressTest {
         assertNull(selection().progressTitle)
         seriesCount = 1
         episodeCount = 1001
-        assertNull(selection().progressTitle)
+        val unproven = selection()
+        assertNull(unproven.progressTitle)
         episodeCount = 1
         val exact = selection()
         mount(file = exact).use { lease ->
@@ -198,18 +199,19 @@ class JellyfinProgressTest {
             show = other
             assertFalse(checkNotNull(lease.checkProgress(duration) { true }).exactTitle)
         }
-        val foreign = selection()
-        show = series
-        parent = null
-        val missingSeason = selection()
-        parent = 3
-        for (row in listOf(foreign, missingSeason)) {
-            mount(file = row).use { lease ->
+        // Refuse contradictory discoveries altogether. A retained partial typed file
+        // from before either change still cannot bind a position or watched mark.
+        for (foreignParent in listOf(true, false)) {
+            show = if (foreignParent) other else series
+            parent = if (foreignParent) 3 else null
+            assertTrue(provider.editionsByImdb(title, 3, 2).isEmpty())
+            mount(file = unproven).use { lease ->
                 lease.bindProgress(context)
                 assertFalse(lease.ownsProgress(context))
                 assertFalse(checkNotNull(lease.checkProgress(duration) { true }).exactTitle)
             }
         }
+        parent = 3
         for (wrong in listOf(context.copy(videoId = "tt111111"), context.copy(season = 2),
             context.copy(episode = 3), context.copy(contentId = "tt999999"))) {
             mount(file = exact).use { lease ->

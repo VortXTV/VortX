@@ -7,16 +7,115 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
+
+/** Scoped to one server in one foreground lookup, including the optional title fallback.
+ * Never reuse an offset across requests, accounts, servers or attempts. */
+internal class ServerSearch(private val allowed: () -> Boolean = { true }) :
+    kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<ServerSearch> {
+        suspend fun current() = currentCoroutineContext()[Key] ?: ServerSearch()
+    }
+
+    var status: MediaServerLookup.Stage? = null
+        private set
+    private var remaining = 12
+    var plexBase: String? = null
+    fun allowAlternative() = remaining-- > 0
+    val incomplete get() = status == MediaServerLookup.Stage.INCOMPLETE
+
+    fun ambiguous(): List<MediaServerHit> {
+        if (!incomplete) status = MediaServerLookup.Stage.AMBIGUOUS
+        return emptyList()
+    }
+
+    fun accepts(season: Int?, episode: Int?): Boolean = (season == null && episode == null) ||
+        (season != null && season >= 0 && episode != null && episode > 0)
+
+    suspend fun checkOwner() {
+        currentCoroutineContext().ensureActive()
+        if (!allowed()) throw CancellationException("Server lookup retired")
+    }
+
+    suspend fun miss(next: suspend () -> List<MediaServerHit>): List<MediaServerHit> {
+        checkOwner()
+        return if (status == null) withContext(this) { next() } else emptyList()
+    }
+
+    class Page<T>(val rows: List<T>, val count: Int, val offset: Int?, val total: Int?)
+
+    /** Advance by the raw number returned, even when some rows are unrelated.
+     * Unpaged legacy responses are usable but never prove uniqueness for history. */
+    suspend fun <T> read(limit: Int, id: (T) -> String?, fetch: suspend (Int) -> Page<T>): List<T> {
+        val retained = mutableListOf<T>()
+        val seen = mutableSetOf<String>()
+        var start = 0
+        var total: Int? = null
+        while (remaining > 0) {
+            checkOwner()
+            remaining--
+            val page = try {
+                fetch(start)
+            } catch (failure: Exception) {
+                if (start == 0 || failure is CancellationException || failure is MediaServerProviderException.AuthFailed ||
+                    failure is MediaServerProviderException.Denied) throw failure
+                checkOwner()
+                break
+            }
+            checkOwner()
+            val ids = page.rows.mapNotNull(id)
+            val overlap = ids.filterTo(mutableSetOf()) { it in seen }
+            if (start > 0) {
+                if ((page.offset != null && page.offset != start) || page.total != total) break
+                if (overlap.isNotEmpty()) {
+                    // A repeated, unnumbered page cannot attest to any more versions.
+                    if (page.offset != null || overlap.size != ids.size) retained.removeAll { id(it) in overlap }
+                    break
+                }
+            }
+            retained.addAll(page.rows.take(limit))
+            if (page.count > limit || page.count != page.rows.size || (page.offset ?: start) != start) break
+            total = page.total
+            if (total == null) {
+                if (page.count < limit) return retained
+                break
+            }
+            start += page.count
+            if (start == total) return retained
+            if (start > total || page.count == 0) break
+            seen.addAll(ids)
+        }
+        status = MediaServerLookup.Stage.INCOMPLETE
+        return retained
+    }
+}
+
+/** Distinguish absent, invalid and a real zero (season zero and page zero are both meaningful). */
+internal fun JSONObject.serverCoordinate(key: String): Int? {
+    if (isNull(key)) return null
+    val value = opt(key)
+    if (value !is Int && value !is Long && value !is String) return -1
+    val digits = value.toString()
+    return digits.toIntOrNull()?.takeIf { it >= 0 && it.toString() == digits } ?: -1
+}
+
+/** One file spanning multiple episodes has neither a separate watched mark nor a single-episode original. */
+internal fun MediaServerHit.withSpan(first: Int?, last: Int?): MediaServerHit {
+    if (type != "episode" || first == null || last == null || first >= last) return this
+    return copy(editionLabel = listOfNotNull("Episodes $first–$last", editionLabel).joinToString(" · "),
+        canDownload = false, hasAlternateCuts = true)
+}
 
 /** One foreground request. Only opaque receipts and product labels leave this object. */
 internal class MediaServerLookup(
     private val targets: List<Target>,
     val current: () -> Boolean = { true },
 ) {
-    enum class Stage { WAITING, READY, EMPTY, RECONNECT, DENIED, UNSUPPORTED, MALFORMED, UNAVAILABLE, CANCELLED }
+    enum class Stage { WAITING, READY, EMPTY, RECONNECT, DENIED, UNSUPPORTED, INCOMPLETE, AMBIGUOUS, MALFORMED, UNAVAILABLE, CANCELLED }
     class Notice(val name: String, val stage: Stage) {
-        val canRetry get() = stage == Stage.MALFORMED || stage == Stage.UNAVAILABLE || stage == Stage.CANCELLED
+        val canRetry get() = stage == Stage.INCOMPLETE || stage == Stage.MALFORMED || stage == Stage.UNAVAILABLE || stage == Stage.CANCELLED
     }
     class Target(val name: String, val blocked: () -> Stage? = { null }, val refuse: (Int) -> Unit = {},
                  val load: suspend () -> List<MediaServerSelection>)
@@ -65,14 +164,15 @@ internal class MediaServerLookup(
                 pending.forEach { index ->
                     launch(Dispatchers.Default) {
                         val target = targets[index]
+                        val search = ServerSearch { current() && admitted() && target.blocked() == null }
                         val result = try {
                             currentCoroutineContext().ensureActive()
                             val blocked = target.blocked()
                             if (!current() || !admitted() || blocked != null)
                                 Reply(Notice(target.name, blocked ?: Stage.CANCELLED))
                             else {
-                                val rows = target.load()
-                                Reply(Notice(target.name, if (rows.isEmpty()) Stage.EMPTY else Stage.READY), rows)
+                                val rows = withContext(search) { target.load() }
+                                Reply(Notice(target.name, search.status ?: if (rows.isEmpty()) Stage.EMPTY else Stage.READY), rows)
                             }
                         } catch (error: Exception) {
                             currentCoroutineContext().ensureActive()
@@ -80,7 +180,7 @@ internal class MediaServerLookup(
                                 MediaServerProviderException.AuthFailed -> Stage.RECONNECT
                                 MediaServerProviderException.Denied -> Stage.DENIED
                                 is MediaServerProviderException.Malformed -> Stage.MALFORMED
-                                is MediaServerProviderException.Unsupported -> Stage.UNSUPPORTED
+                                is MediaServerProviderException.Unsupported -> search.status ?: Stage.UNSUPPORTED
                                 is CancellationException -> Stage.CANCELLED
                                 else -> Stage.UNAVAILABLE
                             }

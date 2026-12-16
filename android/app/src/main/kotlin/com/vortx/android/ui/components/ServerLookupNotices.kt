@@ -22,6 +22,8 @@ import com.vortx.android.ui.viewmodel.DetailViewModel
 
 internal fun MediaServerLookup.Notice.message(): String? = when (stage) {
     Stage.WAITING -> "Checking for files…"
+    Stage.INCOMPLETE -> "Couldn’t check all matches."
+    Stage.AMBIGUOUS -> "Several titles match. Check the year or title ID."
     Stage.EMPTY -> "No matching file."
     Stage.RECONNECT -> "Reconnect in Media Servers."
     Stage.DENIED -> "Access denied by this server."
