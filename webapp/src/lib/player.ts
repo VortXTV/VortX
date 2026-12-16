@@ -9,6 +9,7 @@ import { getSettings, type SubtitlesMode } from "./settings";
 import { subtitleInstallation, type SubtitleTrack } from "./addon";
 import { seriesSubtitles } from "./seriesSubtitles";
 import type { SourceRowFacts } from "./streamRanking";
+import { mountedSkipTimeline, type SkipTimeline } from "./skip";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
 import type { ControllerInputEvent } from "./gamepad";
 import { isLiveType, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
@@ -88,6 +89,8 @@ export interface PlayOptions {
   badSourceAutoRetry?: () => boolean;
   /** Intro / outro segments (seconds) that render a "Skip Intro" / "Skip Outro" button while inside them. */
   skipSegments?: SkipSegment[];
+  /** An already scheduled lookup can provide a later scene even for local chapter credits. */
+  skipTimingPending?: boolean;
   /** Play the next episode; when present the player shows a "Next Episode" affordance (and auto-advances
    *  near the end for a series). Undefined for movies / the last episode. */
   onNextEpisode?: () => void;
@@ -182,6 +185,7 @@ function isHls(url: string): boolean {
  *  <video> itself. Shared by play() (so re-opening or switching source never leaks the previous session)
  *  and close(). Does NOT change the overlay's visibility; the caller owns that. */
 function teardownMedia(host: HTMLElement | null): void {
+  receiveTiming = null;
   releaseKeys?.();
   releaseKeys = null;
   dismissLower?.();
@@ -259,6 +263,9 @@ function keepSource(): void {
 // that replaced it (which would drop a source the user is now watching). playToken alone can't guard this:
 // advanceSource stays within one session and deliberately does NOT bump it.
 let sourceGen = 0;
+// A fallback keeps the play token but cannot inherit delayed cues for a different release.
+let initialSkipSource = 0;
+let receiveTiming: ((timing: SkipTimeline) => void) | null = null;
 
 /** Open the player overlay and play `url`. `title` is shown as thin chrome over the transport. `opts` adds
  *  Continue Watching, subtitles, a source-fallback chain (D6 auto-advance on undecodable audio), skip
@@ -303,6 +310,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   sessionPrepareAsked = false;
   sessionCreditsAsked = false;
 
+  initialSkipSource = sourceGen + 1;
   await mountAndLoad(beginSource(host, myToken, opts.continuity), url, title, opts);
 }
 
@@ -592,6 +600,9 @@ async function mountAndLoad(
   const capture = !protectedPlay && guard && opts.receiverEligible && (file || channel || playlist);
   const clearPicture = () => ownsPlay() && credited() && playedHeight !== null &&
     !!opts.receiverEligible?.(url) && (!file || file.current());
+  const initialSource = sourceGen === initialSkipSource;
+  let timingPending = initialSource && opts.skipTimingPending === true;
+  let protectedUntil = timingPending ? Infinity : 0;
   controller = mountControls(host, vid, {
     title,
     canPreviewFrame: capture && file ? clearPicture : undefined,
@@ -616,11 +627,11 @@ async function mountAndLoad(
     onShowSources: opts.onShowSources ? () => ownsPlay() && !!opts.onShowSources?.() : undefined,
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
     skipStep: getSettings().skipStep,
-    skipSegments: opts.skipSegments ?? [],
+    skipSegments: initialSource && !timingPending ? opts.skipSegments ?? [] : [],
     hasNextEpisode: !!opts.onNextEpisode,
     onNextEpisode: nextEpisode,
     autoAdvance: opts.item && nextEpisode ? {
-      status: () => ownsPlay() ? episodeAdvance : null,
+      status: () => ownsPlay() && vid.currentTime >= protectedUntil ? episodeAdvance : null,
       stay: () => {
         if (ownsPlay() && episodeAdvance === "ready") episodeAdvance = "stay";
       },
@@ -704,9 +715,31 @@ async function mountAndLoad(
     onTimingAction: (action) => ownsPlay() && subtitleTimingAction(action),
   });
 
+  if (item && !opts.live && (item.type === "movie" || item.type === "series")) {
+    let provider: SkipTimeline = { candidates: initialSource ? opts.skipSegments ?? [] : [], stories: [] };
+    const updateTiming = () => {
+      if (!ownsPlay()) return;
+      const timing = mountedSkipTimeline(provider, vid);
+      protectedUntil = timingPending ? Infinity : timing.protectedUntil;
+      controller?.setSkipSegments(timingPending ? timing.segments.map(segment =>
+        segment.kind === "credits" || segment.kind === "preview" ? { ...segment, manualOnly: true } : segment
+      ) : timing.segments);
+    };
+    if (initialSource) receiveTiming = timing => {
+      if (!ownsPlay()) return;
+      timingPending = false;
+      provider = timing;
+      updateTiming();
+    };
+    vid.addEventListener("loadedmetadata", updateTiming);
+    vid.addEventListener("durationchange", updateTiming);
+    vid.textTracks?.addEventListener?.("addtrack", updateTiming);
+    vid.textTracks?.addEventListener?.("removetrack", updateTiming);
+  }
   if (opts.item) {
     wireProgress(vid, opts.item, ownsPlay,
-      () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))));
+      () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
+      () => vid.currentTime < protectedUntil);
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
@@ -1385,7 +1418,7 @@ function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
 /** Record Continue Watching progress for `item` while it plays, and resume from the saved position.
  *  Throttled to once every 5s; passing 95% drops it from Continue Watching (treated as finished). */
 function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boolean,
-  canRecord: () => boolean = () => true): void {
+  canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false): void {
   const token = playToken;
   const requiredResume = !!sessionOptions.continuity && (sessionIndex > 0 || sessionOptions.continuity.requiredStart !== undefined);
   video.addEventListener(
@@ -1403,6 +1436,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
   video.addEventListener("timeupdate", () => {
     const now = Date.now();
     if (now - last < 5000 || !admitted() || !canRecord()) return;
+    if (storyAhead() && video.currentTime >= video.duration * 0.95) return;
     last = now;
     recordProgress(item, video.currentTime, video.duration, admitted);
   });
@@ -1412,6 +1446,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
   let offered = false;
   video.addEventListener("ended", () => {
     if (!admitted() || !canRecord()) return;
+    if (storyAhead() && (!video.ended || !Number.isFinite(video.duration) || video.currentTime + 0.25 < video.duration)) return;
     recordProgress(item, video.duration, video.duration, admitted);
     // A completion write can retire this source. Offer at most one advance, even while a prompt is up.
     if (offered || !admitted()) return;
@@ -2405,14 +2440,8 @@ export function currentPlayToken(): number {
   return playToken;
 }
 
-/** Feed intro/outro skip segments to the live session AFTER playback has started. They are fetched OFF the
- *  click -> play() gesture path (an await there would consume the user activation and force a muted autoplay,
- *  the "no sound" bug), so they arrive a beat late; that is fine because a segment only matters minutes into
- *  playback. `token` must match the session that requested them (see currentPlayToken) so a stale fetch from
- *  a previous title can't push its segments onto the source now playing. Applies to the current source's
- *  chrome and stores them on the session so a source auto-advance rebuild keeps them. */
-export function setSkipSegments(token: number, segments: SkipSegment[]): void {
-  if (token !== playToken || !controller) return; // superseded session, or no live controller
-  sessionOptions = { ...sessionOptions, skipSegments: segments };
-  controller.setSkipSegments(segments);
+/** The original source must still own this lookup when the off-gesture request settles. */
+export function setSkipSegments(token: number, segments: SkipSegment[] | SkipTimeline): void {
+  if (token !== playToken || !controller) return;
+  receiveTiming?.(Array.isArray(segments) ? { candidates: segments, stories: [] } : segments);
 }

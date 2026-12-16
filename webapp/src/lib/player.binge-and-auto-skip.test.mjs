@@ -115,11 +115,11 @@ const press = (key) => {
 };
 
 /** One episode, started the way Detail starts it. `next` stands in for Detail's playEpisodeById. */
-async function playEpisode(name, { next, segments, fallbacks, continuity, sourceFacts, seriesId = "tt0000001" } = {}) {
+async function playEpisode(name, { next, segments, skipTimingPending, fallbacks, continuity, sourceFacts, seriesId = "tt0000001" } = {}) {
   await player.play(`https://media.test/${name}.mp4`, `Show · ${name}`, {
     item: { id: seriesId, type: "series", name: "Show", resumeId: name },
     onNextEpisode: next,
-    skipSegments: segments,
+    skipSegments: segments, skipTimingPending,
     fallbacks, continuity, sourceFacts,
   });
   const v = video();
@@ -1398,4 +1398,72 @@ test("idle Continue can resume the same video over its subtitle menu", async () 
   $("pl-still-go").click();
   assert.equal(v.paused, false);
   assert.equal($("pl-menu-subs").hidden, false);
+});
+
+test("a mounted story holds Up Next and the finish threshold, then genuine EOF still advances", async () => {
+  let next = 0;
+  const v = await playEpisode("Story", { next: () => next++ });
+  v.paused = false;
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  player.setSkipSegments(player.currentPlayToken(), normaliseSkipTimeline({
+    outro: { start_ms: 1410000, end_ms: 1500000 }, post_credit: { start_ms: 1460125, end_ms: null },
+  }));
+  atCredits(v, 1428);
+  playFor(6);
+  assert.equal(v.currentTime, 1434, "an unverified provider cannot automate a seek");
+  assert.equal($("pl-skipseg").textContent, "Skip Credits");
+  assert.equal($("pl-stay").hidden, true);
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 1460.125, "manual action stops at the story");
+  atCredits(v, 1495);
+  assert.equal($("pl-skipseg").hidden, true);
+  assert.deepEqual(state.progress, []);
+  v.dispatchEvent(new FakeEvent("ended"));
+  assert.equal(next, 0, "a truncated signal before the story ends cannot launch the next episode");
+  assert.deepEqual(state.progress, []);
+  end(v);
+  assert.equal(next, 1);
+  assert.deepEqual(state.progress, [["Story", 1500]]);
+});
+
+test("a chapter protects this source only and a late title lookup cannot replace a fallback", async () => {
+  const v = await playEpisode("Story", { next() {}, fallbacks: ["https://media.test/Story.mp4", "https://media.test/other.mp4"] });
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "End credits", startTime: 1310, endTime: 1500 },
+    { text: "Mid-credits scene", startTime: 1450, endTime: 1496 },
+  ] }];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  v.paused = false;
+  atCredits(v, 1400);
+  playFor(6);
+  assert.equal(v.currentTime, 1451, "verified chapter still counts down to the safe boundary");
+  assert.equal($("pl-stay").hidden, true);
+  atCredits(v, 1496);
+  assert.equal($("pl-stay").hidden, false);
+  const token = player.currentPlayToken();
+  v.dispatchEvent(new FakeEvent("error"));
+  assert.notEqual(v, video());
+  player.setSkipSegments(token, normaliseSkipTimeline({ outro: { start_ms: 1300000, end_ms: 1500000 } }));
+  atCredits(video(), 1410);
+  assert.equal($("pl-skipseg").hidden, true);
+});
+
+test("opening a file near the end waits for story timing before spending automatic credits", async () => {
+  const v = await playEpisode("Near", { next() {}, skipTimingPending: true });
+  v.paused = false;
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "Credits", startTime: 1410, endTime: 1500 },
+  ] }];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  atCredits(v, 1428);
+  playFor(6);
+  assert.equal(v.currentTime, 1434);
+  assert.equal($("pl-skipseg").textContent, "Skip Credits");
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  player.setSkipSegments(player.currentPlayToken(), normaliseSkipTimeline({
+    post_credit: { start_ms: 1465000, end_ms: 1500000 },
+  }));
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 1465);
 });

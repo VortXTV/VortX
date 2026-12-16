@@ -2339,7 +2339,13 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   const currentStation = () => current() && owner && owner.meta === meta && owner.groups === groupsAtPlay &&
     !owner.streamsLoading && owner.sourcesCurrent?.() && owner.listingCurrent?.();
   let stationConfirmed = false;
+  // Series projection rejects mismatched public chapter IDs. A partial episode can still play,
+  // but must never start a movie lookup or borrow another episode's timing.
+  const readTiming = !!meta && !liveProgramme && current() && !!owner && owner.id === meta.id && owner.type === meta.type &&
+    ((meta.type === "movie" && !episode) ||
+      (meta.type === "series" && !!episode && episode.season !== undefined && episode.episode !== undefined));
   const playing = play(stream.url, title, {
+    skipTimingPending: readTiming,
     liveProgramme: provider && station?.programme
       ? (url, now) => url === stream.url && currentStation() ? station.programme?.(provider, now) : undefined
       : undefined,
@@ -2483,9 +2489,11 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   // and fed into the live player once resolved. The session token guards against a stale fetch from a prior
   // title landing on the source now playing. Fail-soft: no segments simply means no Skip button.
   const token = currentPlayToken();
-  if (meta) {
+  if (meta && readTiming) {
     void fetchSkipSegments(meta.id, episode?.season, episode?.episode)
-      .then((segs) => setSkipSegments(token, segs))
+      .then((segs) => {
+        if (current() && token === currentPlayToken() && owner?.meta === meta) setSkipSegments(token, segs);
+      })
       .catch(() => undefined);
   }
 

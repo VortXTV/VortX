@@ -104,6 +104,7 @@ const TIMING_NOTICE_MS = NOTICE_SECONDS * 1000;
 /** A known segment in seconds. Its kind controls the skip button label, not playback completion. */
 export interface SkipSegment {
   kind: "intro" | "recap" | "credits" | "preview";
+  manualOnly?: boolean;
   start: number;
   end: number;
 }
@@ -721,7 +722,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       duration: video.duration,
       playbackActive: playbackActive(),
       // Follow the actual segment on screen, but never auto-seek underneath the preview.
-      delaySeconds: previewTime !== null || (activeSeg?.kind === "credits" && ctx.autoAdvance?.status() === "stay")
+      delaySeconds: activeSeg?.manualOnly || previewTime !== null || (activeSeg?.kind === "credits" && ctx.autoAdvance?.status() === "stay")
         ? 0 : getSettings().autoSkipDelaySeconds,
     });
     // Check the viewer at the point of a seek, without reading the profile on every time update.
@@ -765,7 +766,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   skipBtn?.addEventListener("click", () => {
     if (!ownsVideo()) return;
-    if (activeSeg) {
+    if (activeSeg && !skipBtn.hidden && video.currentTime >= activeSeg.start && video.currentTime < activeSeg.end) {
       keepAutoSkip(completeAutoSkip(autoSkip, activeSeg));
       video.currentTime = activeSeg.end;
     }

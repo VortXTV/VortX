@@ -14,7 +14,7 @@ const mocks = {
     export const fetchStreams=(a,t,id)=>globalThis.detailFixture.fetchStreams(id);
     export const fetchSimilar=async()=>[]; export const fetchSubtitles=async()=>[];`,
   "../lib/player": `export const play=async(url,title,options)=>{globalThis.detailFixture.token++;globalThis.detailFixture.played.push({url,title,options});};
-    export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{};
+    export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{globalThis.detailFixture.skipDeliveries++;};
     export const close=()=>{globalThis.detailFixture.token++;globalThis.detailFixture.closed+=1;}; export const isPlayerOpen=()=>false;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
@@ -29,7 +29,9 @@ const mocks = {
     export const getSettings=()=>({...base,...(globalThis.detailSettings??{})});
     export const updateSettings=(patch)=>{globalThis.detailSettings={...(globalThis.detailSettings??{}),...patch};};`,
   "../lib/trailer": `export const resolveBackendTrailer=async()=>null; export const userTrailerLang=()=>"en";`,
-  "../lib/skip": `export const fetchSkipSegments=async()=>[];`,
+  "../lib/skip": `export const fetchSkipSegments=async(...args)=>{
+      const f=globalThis.detailFixture; f.skipRequests.push(args); return f.pendingTiming?.promise??[];
+    };`,
   "./board": `export const posterCard=()=>"";`,
 };
 registerHooks({ resolve(specifier, context, next) {
@@ -83,6 +85,7 @@ function fixture(streamsOf) {
       return Promise.resolve(streamsOf(id));
     },
     played: [],
+    skipRequests: [], skipDeliveries: 0,
     closed: 0,
     account: 1,
     token: 0,
@@ -908,4 +911,25 @@ test("Detail vetoes animation upscaling from original range evidence without cha
       if (label.includes("HLG")) assert.ok(!options.sourcePresentation(url).pills.includes("HLG"));
     } finally { closeDetail(); }
   }
+});
+
+test("timings belong to the mounted episode and cannot follow a changed viewer", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  f.pendingTiming = deferred();
+  await watchEpisode(newHost(), 1);
+  assert.deepEqual(f.skipRequests, [["tt7", 1, 1]]);
+  f.account++;
+  f.pendingTiming.resolve([]);
+  await flush();
+  assert.equal(f.skipDeliveries, 0);
+  closeDetail();
+});
+
+test("partial episode coordinates cannot borrow a film or a neighbouring episode timing", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  f.meta = async () => ({ ...series, videos: [{ ...series.videos[0], episode: undefined }] });
+  await watchEpisode(newHost(), 1);
+  assert.equal(f.played.length, 1);
+  assert.deepEqual(f.skipRequests, []);
+  closeDetail();
 });
