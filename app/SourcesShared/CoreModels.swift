@@ -1693,6 +1693,62 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     let servers: [String]?
     let fileMustInclude: String?
 
+    /// Menu choices only. Never add these files to the player's network inputs when opening a stream.
+    struct StreamSubtitle: Equatable, Sendable {
+        let id: String
+        let url: String
+        let lang: String
+        let label: String?
+        let forced: Bool
+
+        private enum Key: String, CodingKey {
+            case id, url, lang, label, name, subtitleFileName, forced, headers, requestHeaders, proxyHeaders
+        }
+
+        private static func directURL(_ raw: String) -> URL? {
+            guard raw.utf8.count <= 4096, !raw.contains("\\"), !raw.contains(where: \.isWhitespace),
+                  let url = URL(string: raw), url.scheme?.lowercased() == "https",
+                  url.user == nil, url.password == nil, url.port == nil,
+                  url.query == nil, url.fragment == nil,
+                  let host = url.host?.lowercased(), host.contains("."), host.last?.isLetter == true,
+                  ![".local", ".localhost", ".internal", ".lan", ".home.arpa"].contains(where: host.hasSuffix)
+            else { return nil }
+            return url
+        }
+
+        static func read(from decoder: Decoder, stream: String) -> [Self] {
+            guard let media = directURL(stream),
+                  ["mp4", "m4v", "mov", "mkv", "webm"].contains(media.pathExtension.lowercased()),
+                  var rows = try? decoder.unkeyedContainer() else { return [] }
+            var ids = Set<String>(), urls = Set<String>(), result = [Self]()
+            while !rows.isAtEnd && rows.currentIndex < 512 && result.count < 48 {
+                guard let next = try? rows.superDecoder() else { break }
+                guard let row = try? next.container(keyedBy: Key.self),
+                      !row.contains(.headers), !row.contains(.requestHeaders), !row.contains(.proxyHeaders),
+                      let raw = try? row.decode(String.self, forKey: .url),
+                      let url = directURL(raw), url.host?.lowercased() == media.host?.lowercased(),
+                      url.path != media.path, !url.lastPathComponent.isEmpty,
+                      let lang = try? row.decode(String.self, forKey: .lang), lang.utf8.count <= 35,
+                      lang.range(of: #"^[a-zA-Z]{2,3}([-_][a-zA-Z0-9]{2,8}){0,3}$"#, options: .regularExpression) != nil
+                else { continue }
+                let id = (try? row.decode(String.self, forKey: .id)) ?? raw
+                guard !id.isEmpty, id.utf8.count <= 4096, !ids.contains(id), !urls.contains(raw) else { continue }
+                let label = [Key.label, .name, .subtitleFileName].lazy.compactMap {
+                    try? row.decode(String.self, forKey: $0)
+                }.first {
+                    $0.utf8.count <= 128 && !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                        $0.rangeOfCharacter(from: .controlCharacters) == nil &&
+                        $0.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\?@=")) == nil
+                }
+                ids.insert(id); urls.insert(raw)
+                result.append(Self(id: id, url: raw, lang: lang, label: label,
+                                   forced: (try? row.decode(Bool.self, forKey: .forced)) == true))
+            }
+            return result
+        }
+    }
+    var streamSubtitles: [StreamSubtitle] = []
+
     /// VortX provenance marker: the server UUID string on a synthetic MEDIA-SERVER stream (Plex/Jellyfin/Emby),
     /// nil on every engine-decoded stream. This is the STRUCTURAL, text-independent classification hook the
     /// ranker keys on (a media-server stream ranks in its own tier, is exempt from the instant-only filter, and
@@ -1831,6 +1887,7 @@ extension CoreStream {
     private enum CodingKeys: String, CodingKey {
         case url, ytId, infoHash, fileIdx, sources, externalUrl, name, description, title, behaviorHints
         case nzbUrl, nzbUrls, servers, fileMustInclude, vortxProvider
+        case subtitles, headers, requestHeaders, proxyHeaders, drm, drmInfo, license, licenseUrl
     }
 
     /// Many add-ons (Debridio, Torrentio-style debrid add-ons) still put the file name, size and seeders
@@ -1855,6 +1912,12 @@ extension CoreStream {
         servers = try container.decodeIfPresent([String].self, forKey: .servers)
         fileMustInclude = try container.decodeIfPresent(String.self, forKey: .fileMustInclude)
         vortxProvider = try container.decodeIfPresent(String.self, forKey: .vortxProvider)
+        if container.contains(.subtitles), let url, ytId == nil, externalUrl == nil, vortxProvider == nil,
+           infoHash == nil, nzbUrl == nil, nzbUrls == nil, servers == nil, behaviorHints?.proxyHeaders == nil,
+           ![CodingKeys.headers, .requestHeaders, .proxyHeaders, .drm, .drmInfo, .license, .licenseUrl].contains(where: container.contains),
+           let rows = try? container.superDecoder(forKey: .subtitles) {
+            streamSubtitles = StreamSubtitle.read(from: rows, stream: url)
+        }
     }
 }
 

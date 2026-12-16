@@ -597,6 +597,7 @@ struct TVPlayerView: View {
         let query: SubtitleAddonService.QueryIdentity
     }
     @State private var addonSubsOwner: AddonSubtitleFetchOwner?
+    @State private var streamSubtitleSession = UUID()
     @State private var automaticCaptionRequest = UUID()
     @State private var addonSubsLoadLifetime: SubtitlePoolClient.ContributionLoad?
     @State private var addonSubsRequests = SubtitleAddonService.DiscoveryState()
@@ -4466,7 +4467,7 @@ struct TVPlayerView: View {
             // over the video itself. When the opt-in "only preferred languages" toggle is on, non-preferred
             // languages are hidden (unknown-language subs always kept so the list never empties).
             let availableAddon = TrackSelector.keepingPreferredSubtitleLanguages(
-                addonSubs.filter { (!addedSubURLs.contains($0.url) || isAetherEngineActive) }, language: { $0.lang })
+                subtitleMenuFiles.filter { (!addedSubURLs.contains($0.url) || isAetherEngineActive) }, language: { $0.lang })
             // Community-pooled subtitles (P2): other users' extracted subs for this title. Same opt-in
             // preferred-language filter as the add-on rows above.
             let availablePooled = TrackSelector.keepingPreferredSubtitleLanguages(
@@ -4515,7 +4516,7 @@ struct TVPlayerView: View {
                 }
             }
             let languageAddon = TrackSelector.keepingPreferredSubtitleLanguages(
-                addonSubs.filter { (!addedSubURLs.contains($0.url) || isAetherEngineActive) && subtitleLanguageKey($0.lang) == code },
+                subtitleMenuFiles.filter { (!addedSubURLs.contains($0.url) || isAetherEngineActive) && subtitleLanguageKey($0.lang) == code },
                 language: { $0.lang })
             if !languageAddon.isEmpty {
                 rows.append(OptionRow(label: String(localized: "From add-ons"), isHeader: true))
@@ -10125,6 +10126,35 @@ struct TVPlayerView: View {
 
     /// Pull external subtitles for the playing title from the account's subtitle add-ons,
     /// once per episode. Movies query by their id; episodes by id:season:episode.
+    private func streamSubtitleChoices(excluding indexed: [AddonSubtitle]) -> [AddonSubtitle] {
+        guard !leftPlayback, !isCurrentLiveStream, !isTrailer, !curIsTorrent,
+              downloadedPlayback == nil, pendingAdvance == nil, curDebridRef == nil, curHeaders?.isEmpty != false,
+              let meta = curMeta, let owner = addonSubsOwner, let player = coordinator.player,
+              ObjectIdentifier(player) == owner.player, player.activeLoadToken == owner.load,
+              addonSubsLoadLifetime?.isCurrent == true, player.subtitleAlignmentRevision != nil,
+              owner.query == .init(type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId),
+              owner.target == playbackMutationTarget, owner.target.stillOwnsCurrentContext(core: core),
+              CredentialScopeRegistry.shared.isCurrent(owner.credential),
+              LegacyWatchOwnership.applicationEpochIsCurrent(owner.applicationEpoch),
+              ProfileStore.shared.active?.isKids == false, !ProfileStore.activeIsKids(),
+              let url = curURL, let stream = currentStream, !stream.streamSubtitles.isEmpty,
+              stream.url == url.absoluteString, stream.mediaServerPlaybackURL == nil else { return [] }
+        let groups = mountedSourceEvidence
+        guard curSourceStream != nil || groups.lazy.flatMap(\.streams).filter({ $0.url == stream.url }).prefix(2).count == 1,
+              let base = engineAddonBase(for: stream, groups: groups) else { return [] }
+        return StreamSubtitleChoices.offered(by: stream, base: base, installed: core.addons,
+            disabled: ProfileStore.activeDisabledAddons(), session: streamSubtitleSession, excluding: indexed)
+    }
+
+    private var subtitleMenuFiles: [AddonSubtitle] {
+        streamSubtitleChoices(excluding: addonSubs) + addonSubs
+    }
+
+    private func ownsStreamSubtitle(_ sub: AddonSubtitle) -> Bool {
+        sub.streamSession == nil || (sub.streamSession == streamSubtitleSession &&
+            streamSubtitleChoices(excluding: []).contains(sub))
+    }
+
     private func fetchAddonSubtitles(retryFailures: Bool = false) {
         guard !leftPlayback, let m = curMeta, let player = coordinator.player, let load = player.activeLoadToken,
               let applicationEpoch = LegacyWatchOwnership.captureApplicationEpoch() else { return }
@@ -10139,6 +10169,7 @@ struct TVPlayerView: View {
             query: .init(type: m.type, libraryID: m.libraryId, videoID: m.videoId))
         if addonSubsOwner != owner || addonSubsLoadLifetime?.isCurrent == false {
             addonSubsOwner = owner; addonSubsLoadLifetime = loadLifetime
+            streamSubtitleSession = UUID()
             mountedForcedFiles = .init()
             addonSubsRequests.reset(); addonSubsKey = ""
             addonSubsResolution.reset(); addonSubsResolveTried = false
@@ -10891,8 +10922,9 @@ struct TVPlayerView: View {
         }
         let task = Task { @MainActor in
             do {
+                guard ownsStreamSubtitle(subtitle) else { throw CancellationError() }
                 let file = try await AddonSubtitleFileClient.fetch(subtitle, permit: permit)
-                let current = !cancellation.isCancelled
+                let current = !cancellation.isCancelled && ownsStreamSubtitle(subtitle)
                     && subtitleAlignmentPresentation?.id == presentation.id
                     && subtitlePresentationEpoch == presentation.id
                     && subtitleLoadingURL == subtitle.url
@@ -10923,7 +10955,7 @@ struct TVPlayerView: View {
                 onPrepared(source, cancellation)
             } catch {
                 guard subtitleAlignmentPresentation?.id == presentation.id else { return }
-                let current = !cancellation.isCancelled
+                let current = !cancellation.isCancelled && ownsStreamSubtitle(subtitle)
                     && subtitlePresentationEpoch == presentation.id
                     && subtitleLoadingURL == subtitle.url
                     && player === coordinator.player
@@ -10970,6 +11002,9 @@ struct TVPlayerView: View {
     /// Normal manual and preferred-language picks share the same original selection transaction.
     /// Capture owner/load/presentation before alignment or ordinary mounting can change the primary.
     private func selectAddonSubtitle(_ sub: AddonSubtitle, automatic: Bool = false) {
+        if sub.streamSession != nil {
+            guard !automatic, ownsStreamSubtitle(sub), subtitleMenuFiles.contains(sub) else { return }
+        }
         if automatic {
             guard !autoAddonSubTried, !userPickedSubtitle, subtitleLoadingURL == nil else { return }
         } else {
@@ -11010,17 +11045,19 @@ struct TVPlayerView: View {
             userPickedSubtitle = true
             pendingSubtitleReapply = nil
             seriesSubtitleHold.clear()
-            let series = seriesSubtitleMemoryKey
-            SeriesSubtitleMemory.recordOn(seriesKey: series ?? "", language: sub.lang, kind: .addon,
-                forced: AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced),
-                forcedInstallation: PlayerAutomaticCaptionChoice.forcedInstallation(sub, series: series))
+            if sub.streamSession == nil {
+                let series = seriesSubtitleMemoryKey
+                SeriesSubtitleMemory.recordOn(seriesKey: series ?? "", language: sub.lang, kind: .addon,
+                    forced: AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced),
+                    forcedInstallation: PlayerAutomaticCaptionChoice.forcedInstallation(sub, series: series))
+            }
         }
         let video = curMeta?.videoId
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url,
             selectsRequestedFile: true)
         subtitlePresentationEpoch = presentation.id
         subtitleAlignmentPresentation = presentation
-        if restoringForced { subtitlePoolRequests.invalidateSelection() }
+        if restoringForced || sub.streamSession != nil { subtitlePoolRequests.invalidateSelection() }
         else { subtitlePoolRequests.invalidate() }
         if !automatic { suppressRapidBufferingRecovery(reason: "user external subtitle") }
         subtitleLoadingURL = sub.url
@@ -11041,7 +11078,7 @@ struct TVPlayerView: View {
                 // The first run belongs to this pick's preparation; a later run (back to automatic) needs only
                 // this pick to still own the player, the load and the subtitle presentation.
                 let mount: SubtitleTimingMountAction = { attempt, done in
-                    guard player === self.coordinator.player,
+                    guard player === self.coordinator.player, self.ownsStreamSubtitle(sub),
                           self.permitsSubtitlePublication(loadToken: load, videoID: video,
                             presentationID: presentation.id) else {
                         done(false)
@@ -11051,7 +11088,7 @@ struct TVPlayerView: View {
                         title: sub.displayTitle, lang: sub.lang, owner: owner, load: load,
                         player: player, attempt: attempt) { result in
                         let firstRun = self.subtitleAlignmentPresentation?.id == presentation.id
-                        let mayPublish = !cancellation.isCancelled
+                        let mayPublish = !cancellation.isCancelled && self.ownsStreamSubtitle(sub)
                             && player === self.coordinator.player
                             && self.permitsSubtitlePublication(loadToken: load, videoID: video,
                                 presentationID: presentation.id)
@@ -11067,7 +11104,7 @@ struct TVPlayerView: View {
                         done(result.succeeded)
                         if case .selectedWithoutAlignment = result {
                             self.addedSubURLs.insert(sub.url)
-                            if !restoringForced {
+                            if !restoringForced && sub.streamSession == nil {
                                 self.subtitlePoolRequests.invalidate()
                                 self.fetchPooledSubtitles()
                             }
@@ -11084,7 +11121,7 @@ struct TVPlayerView: View {
                     }
                 }
                 let mounted: @MainActor () -> Void = {
-                    if player === self.coordinator.player, loadLifetime.isCurrent {
+                    if sub.streamSession == nil, player === self.coordinator.player, loadLifetime.isCurrent {
                         self.mountedForcedFiles.record(sub, identity: source.identityURL, key: subtitleKey,
                             series: self.seriesSubtitleMemoryKey, player: player, lifetime: loadLifetime)
                     }
@@ -11096,7 +11133,7 @@ struct TVPlayerView: View {
                 let prepare = self.subtitleTimingPreparedMount(player: player, title: sub.displayTitle, lang: sub.lang,
                                                                permits: permits)
                 let candidates: SubtitleCandidateProvider = {
-                    guard !restoringForced else { return [] }
+                    guard !restoringForced, sub.streamSession == nil else { return [] }
                     return SubtitleTimingGates.candidates(failedKey: subtitleKey, language: sub.lang, addon: self.addonSubs,
                         pooled: self.pooledSubs, communityContentKey: self.communityContentKey, player: player, load: load)
                 }

@@ -16,6 +16,8 @@ struct AddonSubtitle: Identifiable, Equatable, Sendable {
     let installedBaseURL: URL
     var releaseName: String? = nil
     var forced = false
+    /// Non-nil only for a viewer-selected file on one physical stream. Never an index or a series choice.
+    var streamSession: UUID? = nil
 
     var displayTitle: String {
         guard let releaseName, !releaseName.isEmpty else { return addonName }
