@@ -197,4 +197,22 @@ class SubtitleAppearanceTest {
         assertTrue(narrow >= 16 && narrow * 8 + 8 <= 196f && narrow * 2.8f <= 136f)
         assertTrue(captionPreviewSize(SubtitleStyle.defaults().exoTextSizeFraction, 196f, 136f) < narrow)
     }
+
+    @Test fun showingTheMeasuredTransportTemporarilyLiftsBottomTextWithoutOverridingTop() {
+        for ((width, height, control) in listOf(Triple(1280, 720, 170), Triple(320, 180, 55), Triple(320, 700, 150))) {
+            val original = old.placement(width, height, height, 1.78f, true)
+            val shown = old.placement(width, height, height, 1.78f, true, control)
+            assertTrue(shown.bottomPadding * height >= control)
+            assertTrue(shown.bottomPadding >= original.bottomPadding)
+            assertTrue(shown.bottomPadding + shown.textFraction * 2.8f < 1)
+            assertEquals(original, old.placement(width, height, height, 1.78f, true))
+            assertEquals(top.placement(width, height, height, 1.78f, true),
+                top.placement(width, height, height, 1.78f, true, control))
+            assertTrue(raised.placement(width, height, height, 1.78f, true, control).bottomPadding >=
+                raised.placement(width, height, height, 1.78f, true).bottomPadding)
+        }
+        assertEquals(old.placement(640, 360, 720, 1.78f, true),
+            old.placement(640, 360, 720, 1.78f, true, 140))
+        assertTrue(old.placement(640, 360, 360, 1.78f, false, Int.MAX_VALUE).bottomPadding <= .48f)
+    }
 }

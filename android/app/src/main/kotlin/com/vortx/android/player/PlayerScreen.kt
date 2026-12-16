@@ -3982,6 +3982,7 @@ fun PlayerScreen(
             // Also withheld in PiP: the tiny window gets video only (the system draws the PiP
             // controls; ours would be unreachable dead pixels under them).
             controlsVisible = controlsVisible && !controlsLocked && !pip.isInPip,
+            onCaptionTransportHeight = remember(engine) { (engine as? ExoPlayerEngine)?.let { it::setCaptionTransportHeight } },
             // Continuous interactions the chrome owns internally (scrubber drags, sheet opens) re-arm
             // the auto-hide timer through this seam; the discrete actions below re-arm via [showControls].
             onInteraction = { showControls() },

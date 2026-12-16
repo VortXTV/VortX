@@ -84,6 +84,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -92,6 +93,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -219,6 +221,7 @@ internal fun PlayerChrome(
     /// auto-hide tick, and an error must always be visible. The host owns the show/hide/auto-hide
     /// policy; defaults to always-visible so the chrome stays usable in isolation.
     controlsVisible: Boolean = true,
+    onCaptionTransportHeight: ((Int) -> Unit)? = null,
     /// Reported for chrome-internal continuous interactions (scrubber drags, sheet opens) so the host
     /// can re-arm its auto-hide timer. No-op by default.
     onInteraction: () -> Unit = {},
@@ -643,6 +646,7 @@ internal fun PlayerChrome(
             tvHeaderFocus = tvChromeFocus,
             modifier = Modifier
                 .fillMaxWidth()
+                .captionClearance(onCaptionTransportHeight)
                 .align(Alignment.BottomCenter),
         )
 
@@ -3394,4 +3398,13 @@ fun displaySupportsDolbyVision(context: Context): Boolean {
     @Suppress("DEPRECATION")
     val hdr = display?.hdrCapabilities ?: return false
     return hdr.supportedHdrTypes.contains(Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION)
+}
+
+@Composable
+private fun Modifier.captionClearance(report: ((Int) -> Unit)?): Modifier {
+    if (report == null) return this
+    var measured by remember { mutableIntStateOf(0) }
+    DisposableEffect(report) { onDispose { report(0) } }
+    LaunchedEffect(report, measured) { report(measured) }
+    return onSizeChanged { measured = it.height }
 }

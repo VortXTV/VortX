@@ -25,6 +25,8 @@ import androidx.media3.extractor.metadata.id3.ChapterFrame
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
@@ -222,7 +224,10 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                 ownedSubtitleClock.reset()
             }
             val update = ownedSubtitleClock.sample(owned.presentation, player.currentPosition.coerceAtLeast(0L), overlayDelayMs)
-            if (update.changed) ownedSubtitleView?.setCues(update.cues)
+            if (update.changed) {
+                updateCaptionClearance(update.cues, owned = true)
+                ownedSubtitleView?.setCues(update.cues)
+            }
             mainHandler.postDelayed(this, 50L)
         }
     }
@@ -268,6 +273,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) = publish()
+        override fun onCues(cueGroup: CueGroup) = updateCaptionClearance(cueGroup.cues, owned = false)
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = publish()
         override fun onTracksChanged(tracks: Tracks) {
             selectPendingSidecar()
@@ -1535,6 +1541,25 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     }
 
     private var captionStyle = SubtitleStyle.defaults()
+    private var captionTransportHeight = 0
+    private var liftNativeCaption = false
+    private var liftOwnedCaption = false
+
+    internal fun setCaptionTransportHeight(height: Int) {
+        if (subtitleReleased || height == captionTransportHeight) return
+        captionTransportHeight = height.coerceAtLeast(0)
+        placeCaptions()
+    }
+
+    private fun updateCaptionClearance(cues: List<Cue>, owned: Boolean) {
+        if (subtitleReleased) return
+        val cue = cues.singleOrNull()
+        val lift = cue?.text != null && cue.bitmap == null && cue.line == Cue.DIMEN_UNSET &&
+            cue.verticalType == Cue.TYPE_UNSET
+        if (lift == (if (owned) liftOwnedCaption else liftNativeCaption)) return
+        if (owned) liftOwnedCaption = lift else liftNativeCaption = lift
+        if (captionTransportHeight > 0) placeCaptions()
+    }
 
     // Recompute only the geometry on rotation, letterboxing and zoom. The native view can already be
     // sized to the picture. The external overlay fills the entire host, including any letterbox bars.
@@ -1543,8 +1568,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         val video = player.videoSize
         val aspect = video.width * video.pixelWidthHeightRatio / video.height.coerceAtLeast(1)
         for (view in listOfNotNull(native.subtitleView, ownedSubtitleView)) {
+            val lift = if (view === ownedSubtitleView) liftOwnedCaption else liftNativeCaption
             val placement = captionStyle.placement(view.width, view.height, native.height, aspect,
-                native.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT)
+                native.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT, if (lift) captionTransportHeight else 0)
             view.setFractionalTextSize(placement.textFraction)
             view.setBottomPaddingFraction(placement.bottomPadding)
         }
