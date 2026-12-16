@@ -249,7 +249,8 @@ class LiveTVPreferencesTest {
     @Test fun staleTilesCannotWriteARecentForTheReplacementViewer() {
         for (name in listOf("screens/LiveScreen", "tv/TvLiveScreen")) {
             val screen = read("src/main/kotlin/com/vortx/android/ui/$name.kt")
-            assertTrue("live.recordOpened(openedFor, listing.channel.key, listing.channel.legacyKey)" in screen)
+            assertTrue("live.isCurrent(openedFor)" in screen)
+            assertFalse("recordOpened(" in screen)
         }
     }
 

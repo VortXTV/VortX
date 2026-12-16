@@ -8,7 +8,7 @@ import com.vortx.android.mediaserver.ServerSegmentReader
 
 import android.app.Activity
 import com.vortx.android.engine.ArchiveReplayPolicy
-import com.vortx.android.iptv.LivePlayerChannel
+import com.vortx.android.iptv.LivePlayerChannels
 import com.vortx.android.iptv.isGuideChannel
 import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
@@ -239,7 +239,7 @@ fun PlayerScreen(
     onQueueNaturalEnd: (() -> Boolean)? = null,
     queueCount: Int = 0,
     onShowQueue: (() -> Unit)? = null,
-    liveChannels: List<LivePlayerChannel> = emptyList(),
+    liveChannels: LivePlayerChannels? = null,
     /// Called ONCE when the live source is judged BAD -- the engine's own hasError, the stall
     /// watchdog, or the runtime-mismatch verdict below (a file implausibly shorter than the title's
     /// expected runtime, e.g. a ~10s junk file standing in for a removed episode). The host is
@@ -3405,6 +3405,15 @@ fun PlayerScreen(
         builtEngine === engine && engineHolder.get() === engine &&
         !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
 
+    if (liveChannels != null && playerState.hasPlaybackReceipt() && evidenceActive()) {
+        LaunchedEffect(liveChannels.visit, playbackSessionKey, engine) {
+            if (sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && evidenceActive() &&
+                currentPlayable.providerIsCurrent() && sourceSwitchState.playable === currentPlayable) {
+                liveChannels.confirmPlayback(currentPlayable, engine.state.value)
+            }
+        }
+    }
+
     val restartScope = rememberCoroutineScope()
     var delayedMount by remember(playbackSessionKey, engine) {
         mutableStateOf<ArchiveReplayPolicy.Mount?>(null)
@@ -4113,11 +4122,11 @@ fun PlayerScreen(
                 else -> null
             },
             onLiveRestart = restartLive,
-            liveChannels = if (liveChannels.isEmpty() || !evidenceActive() || pip.isInPip || controlsLocked)
-                emptyList() else liveChannels.filter { currentPlayable.isGuideChannel(it.from) },
+            liveChannels = if (liveChannels == null || liveChannels.steps.isEmpty() || !evidenceActive() || pip.isInPip || controlsLocked)
+                emptyList() else liveChannels.steps.filter { currentPlayable.isGuideChannel(it.from, liveChannels.visit.owner) },
             onLiveChannel = { channel ->
                 if (sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && evidenceActive() &&
-                    sourceSwitchState.playable.isGuideChannel(channel.from) && !pip.isInPip && !controlsLocked &&
+                    liveChannels != null && sourceSwitchState.playable.isGuideChannel(channel.from, liveChannels.visit.owner) && !pip.isInPip && !controlsLocked &&
                     lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
                     withCurrentSubtitleOwnerState { true }) channel.open(::exitPlayer)
             },

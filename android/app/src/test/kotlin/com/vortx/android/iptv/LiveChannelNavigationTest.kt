@@ -8,6 +8,9 @@ import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
+import com.vortx.android.player.PlaybackStartupEvidence
+import com.vortx.android.player.PlayerState
 import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,13 +59,14 @@ class LiveChannelNavigationTest {
     }
 
     @Test fun onlyTheExactMountedChannelCanOfferAStep() {
-        assertTrue(playing.isGuideChannel(b))
-        assertFalse(playing.isGuideChannel(c))
-        assertFalse(playing.isGuideChannel(b.copy(type = MediaType.MOVIE)))
-        assertFalse(playing.copy(isLive = false).isGuideChannel(b))
-        assertFalse(playing.copy(isTrailer = true).isGuideChannel(b))
-        assertFalse(playing.copy(watchPartyVideoId = "recording").isGuideChannel(b))
-        assertFalse(playing.copy(playbackLease = AutoCloseable {}).isGuideChannel(b))
+        val owner = ContinueWatchingOwner("viewer", "slot", "person", true, 1)
+        assertTrue(playing.isGuideChannel(b, owner))
+        assertFalse(playing.isGuideChannel(c, owner))
+        assertFalse(playing.isGuideChannel(b.copy(type = MediaType.MOVIE), owner))
+        assertFalse(playing.copy(isLive = false).isGuideChannel(b, owner))
+        assertFalse(playing.copy(isTrailer = true).isGuideChannel(b, owner))
+        assertFalse(playing.copy(watchPartyVideoId = "recording").isGuideChannel(b, owner))
+        assertFalse(playing.copy(playbackLease = AutoCloseable {}).isGuideChannel(b, owner))
     }
 
     @Test fun guidePreviewUsesOnlyAttributedAndUnambiguousCurrentAndNextSlots() {
@@ -148,6 +152,100 @@ class LiveChannelNavigationTest {
         assertNull("an on-demand card keeps normal episode resolution", ordinary.selectionFor(11, movie))
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun recentsRequireCurrentOutputForTheExactStationAndViewer() = runTest {
+        val owner = ContinueWatchingOwner("viewer", "slot", "person", true, 1)
+        val update = HomeUpdate(listOf(row(b)), profileId = owner.profileId, owner = owner)
+        val updates = MutableStateFlow(update)
+        var viewer = owner
+        var permitted = true
+        var mounted = true
+        val repo = object : CatalogRepository by PreviewCatalogRepository(0) {
+            override fun homeUpdates() = updates
+            override fun continueWatchingOwner() = viewer
+            override fun admitClientHomeRows(rows: List<Catalog>, expectedOwner: ContinueWatchingOwner) =
+                Result.success(if (permitted && viewer == expectedOwner) rows else emptyList())
+        }
+        val storage = object : LiveTVStorage {
+            val fields = mutableMapOf<String, String>()
+            override fun read(key: String) = fields[key]
+            override fun write(key: String, value: String?) {
+                if (value == null) fields.remove(key) else fields[key] = value
+            }
+            override fun clear() = fields.clear()
+        }
+        fun memory() = LiveTVPreferences(storage, owner.profileId, 100, owner = { "account" })
+        val prefs = memory()
+        val vm = LiveViewModel(repo, backgroundScope)
+        runCurrent()
+        fun route(key: String? = null) = LivePlayerChannels(
+            requireNotNull(vm.channelVisit(b, 4, key)), emptyList(), prefs, prefs.state.value,
+        ) { mounted }
+        val output = PlayerState(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+        val first = route()
+        for (state in listOf(
+            PlayerState(positionMs = 5000), output.copy(startupEvidence = PlaybackStartupEvidence.AWAITING),
+            output.copy(isBuffering = true), output.copy(hasError = true), output.copy(hasEnded = true)
+        )) first.confirmPlayback(playing, state)
+        for (bad in listOf(playing.copy(isLive = false), playing.copy(isTrailer = true),
+            playing.copy(watchPartyVideoId = "other"))) first.confirmPlayback(bad, output)
+        mounted = false
+        first.confirmPlayback(playing, output)
+        mounted = true
+        permitted = false
+        first.confirmPlayback(playing, output)
+        permitted = true
+        viewer = owner.copy(revision = 2)
+        first.confirmPlayback(playing, output)
+        viewer = owner
+        assertTrue(prefs.state.value.recents.isEmpty())
+        val key = LiveGuidePolicy.channels(update.rows).single().key
+        val oldProfile = route()
+        prefs.bind("other")
+        oldProfile.confirmPlayback(playing, output)
+        assertTrue(prefs.state.value.recents.isEmpty())
+        prefs.bind(owner.profileId)
+        oldProfile.confirmPlayback(playing, output)
+        assertTrue(prefs.state.value.recents.isEmpty())
+        prefs.recordOpened("tv|b")
+        val confirmed = route()
+        // A resolved NativeCatalogRepository station always carries this context, even when it has no schedule.
+        val context = PlaybackContext(PlaybackContext.Owner(owner.profileId, true), b.id, b.id, b.type.id,
+            null, null, b.name, null, PlaybackContext.Provenance("List", null, false, null, null), owner.revision)
+        val resolved = playing.copy(playbackContext = context)
+        for (mismatch in listOf(context.copy(type = "movie"), context.copy(contentId = "other"),
+            context.copy(videoId = "recording"), context.copy(season = 1), context.copy(episode = 2),
+            context.copy(nativeSessionRevision = null), context.copy(nativeSessionRevision = 8),
+            context.copy(owner = context.owner.copy(profileId = "other")))) {
+            confirmed.confirmPlayback(playing.copy(playbackContext = mismatch), output)
+        }
+        confirmed.confirmPlayback(resolved.copy(isTorrent = true), output)
+        confirmed.confirmPlayback(resolved.copy(url = "file:///download.ts"), output)
+        confirmed.confirmPlayback(resolved.copy(playbackContext = context.copy(
+            owner = context.owner.copy(usesEngineHistory = false))), output)
+        assertEquals(listOf("tv|b"), prefs.state.value.recents)
+        confirmed.confirmPlayback(resolved, output)
+        assertEquals(listOf(key), memory().state.value.recents)
+        val late = route()
+        val sameId = listOf(row(b), row(b, base = "two"))
+        updates.value = update.copy(rows = sameId, sequence = 1)
+        runCurrent()
+        val otherKey = LiveGuidePolicy.channels(sameId).last().key
+        assertTrue(key != otherKey)
+        route(otherKey).confirmPlayback(playing,
+            output.copy(startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK))
+        late.confirmPlayback(playing, output)
+        confirmed.confirmPlayback(playing, output)
+        assertEquals(listOf(otherKey, key), memory().state.value.recents)
+        val next = route(key)
+        next.confirmPlayback(playing, output.copy(startupEvidence = PlaybackStartupEvidence.AUDIO_ONLY))
+        route(otherKey).confirmPlayback(playing, output)
+        next.confirmPlayback(playing, output)
+        assertEquals(listOf(otherKey, key), memory().state.value.recents)
+        assertEquals(key, memory().state.value.previousKey)
+        assertTrue(storage.fields.values.none { "manifest" in it || "https" in it })
+    }
+
     @Test fun phoneAndTvRequireExplicitPlayerAndGuideActions() {
         fun source(path: String) = listOf("", "app/", "android/app/").map {
             File(it + "src/main/kotlin/com/vortx/android/" + path + ".kt")
@@ -167,7 +265,14 @@ class LiveChannelNavigationTest {
         for (guide in listOf("ui/screens/LiveGuideScreen", "ui/tv/TvLiveGuideScreen")) {
             assertTrue(guide, "LiveGuidePolicy.preview(channel" in source(guide))
         }
-        assertTrue("channel.open(::exitPlayer)" in source("player/PlayerScreen"))
+        val player = source("player/PlayerScreen")
+        val controls = source("ui/components/LiveTVControls")
+        assertTrue("channel.open(::exitPlayer)" in player)
+        assertFalse("recordOpened(" in controls)
+        assertFalse("if (neighbours.isEmpty())" in controls)
+        assertTrue("liveChannels.confirmPlayback(" in player && "playerState.hasPlaybackReceipt()" in player)
+        assertTrue("sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId)" in player)
+        assertTrue("eligible() && ownsMount()" in controls)
         assertTrue("openSheet == ControlSheet.MORE &&" in source("player/PlayerChrome"))
     }
 }

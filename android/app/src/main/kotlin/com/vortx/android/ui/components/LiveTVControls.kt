@@ -46,6 +46,7 @@ import com.vortx.android.iptv.key
 import com.vortx.android.iptv.legacyKey
 import com.vortx.android.iptv.LiveChannelVisit
 import com.vortx.android.iptv.LivePlayerChannel
+import com.vortx.android.iptv.LivePlayerChannels
 import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.iptv.isGuideChannel
 import com.vortx.android.iptv.liveNeighbours
@@ -93,31 +94,31 @@ internal fun playerChannelSteps(
     onRoute: (Long) -> Boolean,
     ownsMount: () -> Boolean,
     open: (LiveViewModel, MetaItem) -> Unit,
-): List<LivePlayerChannel> {
-    if (visit == null || detail == null || profiles == null || !playable.isGuideChannel(detail) ||
-        visit.owner != owner || visit.item.id != detail.id || visit.item.type != detail.type) return emptyList()
+): LivePlayerChannels? {
+    if (visit == null || detail == null || profiles == null || !playable.isGuideChannel(detail, visit.owner) ||
+        visit.owner != owner || visit.item.id != detail.id || visit.item.type != detail.type) return null
     val board by visit.vm.state.collectAsStateWithLifecycle()
-    if (board !== visit.board) return emptyList()
+    if (board !== visit.board) return null
     val live = rememberLiveTVPreferences()
-    val original = live.state.collectAsStateWithLifecycle().value
-    val profile = profiles.active ?: return emptyList()
-    val access = profiles.preparedPlaybackAccess ?: return emptyList()
+    val original = remember(visit) { live.state.value }
+    val profile = profiles.active ?: return null
+    val access = profiles.preparedPlaybackAccess ?: return null
     fun eligible() = profiles.preparedPlaybackAccess === access && !profile.isKids && profiles.active == profile &&
         profile.id == visit.owner.profileId && original.profileId == profile.id && live.isCurrent(original) &&
         onRoute(visit.generation)
-    if (!eligible()) return emptyList()
+    if (!eligible()) return null
     val neighbours = remember(visit) { liveNeighbours(visit.board.data, visit.item) }
-    if (neighbours.isEmpty()) return emptyList()
     val stations = remember(visit) { LiveStationBoard(visit.board.data) }
-    return neighbours.mapNotNull { (forward, item) ->
-        val channel = stations.byKey.values.firstOrNull { it.item === item }?.channel ?: return@mapNotNull null
+    val steps = neighbours.mapNotNull { (forward, item) ->
+        if (stations.byKey.values.none { it.item === item }) return@mapNotNull null
         LivePlayerChannel(forward, item.name, visit.item) { exit ->
             if (eligible() && ownsMount() && visit.vm.admitsChannel(visit, item) && eligible() && ownsMount()) {
                 exit()
-                if (eligible() && visit.current() && live.recordOpened(original, channel.key, channel.legacyKey) && eligible()) open(visit.vm, item)
+                if (eligible() && visit.current() && eligible()) open(visit.vm, item)
             }
         }
     }
+    return LivePlayerChannels(visit, steps, live, original) { eligible() && ownsMount() }
 }
 
 /** Retire outstanding schedule reads with the station list or viewer that issued them. */

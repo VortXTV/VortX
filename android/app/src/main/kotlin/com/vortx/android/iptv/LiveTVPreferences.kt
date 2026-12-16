@@ -14,7 +14,7 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 
-// The Live TV memory each profile keeps on this device: favourite channels, the last ten channels opened (and so
+// The Live TV memory each profile keeps on this device: favourite channels, the last ten channels played (and so
 // the previous channel), and reminders for programmes in the guide. The same rules, limits and storage keys as
 // Apple (LiveTVPreferences.swift) and the web (liveGuide.ts). Nothing here syncs: it lives in its own
 // preferences file, which the settings backup does not list and Android backup and device transfer leave out.
@@ -396,7 +396,7 @@ class LiveTVPreferences(
         mutableState.value = state.copy(favourites = favourites)
     }
 
-    /** Files a channel the viewer just opened in the recents. */
+    /** Remembers a confirmed station on this device. */
     @Synchronized
     fun recordOpened(key: String, legacy: String? = null) {
         val state = owned() ?: return

@@ -101,10 +101,9 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                 val board = remember(s.data) { LiveStationBoard(s.data) }
                 val openedFor = live.state.collectAsStateWithLifecycle().value
                 val current = { viewModel.state.value === s }
-                // Every way of opening a channel (tile, guide, number, previous, reminder) files it in the recents.
+                // The tile, guide, Previous and reminders all lead to source selection.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
-                    if (current() && live.recordOpened(openedFor, listing.channel.key, listing.channel.legacyKey) &&
-                        current()) onItem(listing.item, listing.channel.key)
+                    if (current() && live.isCurrent(openedFor) && current()) onItem(listing.item, listing.channel.key)
                 }
                 var showGuide by remember { mutableStateOf(false) }
                 // Channel numbers are positions in the guide's list, so the wall and the guide agree.
