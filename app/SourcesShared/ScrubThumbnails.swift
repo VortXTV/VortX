@@ -57,6 +57,24 @@ struct TrickplayCaptureSource: Equatable, Sendable {
     }
 }
 
+extension CoreStream {
+    /// Match the actual selection, never a refreshed source-list row that happens to share a URL.
+    /// A native provider's chosen file can differ from its source index and is excluded by both hosts.
+    @MainActor func hostedPreviewEdition(playing mountedURL: URL, isEpisode: Bool) -> HostedScrubPreview.Edition? {
+        guard vortxProvider == nil, mediaServerPlaybackURL == nil, mediaServerSelectionID == nil,
+              mediaServerLinkedFile != true, ytId == nil, externalUrl == nil,
+              nzbUrl == nil, nzbUrls == nil, servers == nil,
+              let scheme = mountedURL.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              mountedURL.host?.isEmpty == false, mountedURL.user == nil, mountedURL.password == nil,
+              !["m3u", "m3u8", "mpd"].contains(mountedURL.pathExtension.lowercased()),
+              let edition = HostedScrubPreview.Edition(
+                torrent: isTorrent, videoHash: behaviorHints?.videoHash, videoSize: behaviorHints?.videoSize,
+                infoHash: infoHash, fileIdx: fileIdx),
+              playableURL(isEpisode: isEpisode)?.absoluteString == mountedURL.absoluteString else { return nil }
+        return edition
+    }
+}
+
 /// A self-hosted preview is authorised for one accepted viewer, title and physical load.
 struct HostedScrubClaim: Equatable, Sendable {
     let grantID: UUID
@@ -68,12 +86,14 @@ struct HostedScrubClaim: Equatable, Sendable {
     let episodeGeneration: Int
 
     @MainActor init?(target: PlaybackMutationTarget, metadata: PlaybackMeta, source: TrickplayCaptureSource,
-                     duration: Double, playbackSessionID: String, sourceGeneration: Int, episodeGeneration: Int) {
+                     duration: Double, edition: HostedScrubPreview.Edition, playbackSessionID: String,
+                     sourceGeneration: Int, episodeGeneration: Int) {
         guard let grant = HostedPreviewConsent.shared.grant, grant.viewer.target == target,
               grant.viewer == HostedPreviewConsent.Viewer.current(),
               let preview = HostedScrubPreview(origin: grant.origin, type: metadata.type, id: metadata.libraryId,
                                                video: metadata.videoId, season: metadata.season,
-                                               episode: metadata.episode, duration: duration) else { return nil }
+                                               episode: metadata.episode, duration: duration,
+                                               edition: edition) else { return nil }
         grantID = grant.id
         self.preview = preview
         localKey = "v:\(metadata.libraryId):\(metadata.videoId)"

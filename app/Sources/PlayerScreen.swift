@@ -5694,15 +5694,18 @@ struct PlayerScreen: View {
             guard HostedPreviewConsent.shared.grant != nil,
                   !playbackExited, !effectivelyLive, !castOwnsPlayback, !skipEditActive,
                   !loadFailed, !reconnecting, !switchingEpisode, hasStartedPlaying, !isTrailer,
-                  downloadedPlayback == nil, !(curURL ?? url).isFileURL, curSourceStream?.mediaServerPlaybackURL == nil,
+                  downloadedPlayback == nil, curDebridRef == nil,
                   !hasUncommittedIssuedMedia, !persistenceBlockedForExit, pendingAdvance == nil, supersededAdvance == nil,
                   let metadata = curMeta, let load = coordinator.player?.activeLoadToken,
                   callbackBelongsToCommittedMedia(load), assetSanityAttempt.isAccepted(owner: load),
                   audioAllowsEffects(load), let source = TrickplayCaptureSource(player: coordinator.player, loadToken: load),
                   let duration = automaticHistoryDuration(owner: load),
-                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core),
+                  let edition = curSourceStream?.hostedPreviewEdition(playing: curURL ?? url,
+                                                                      isEpisode: isEpisodePlaybackContext) else { return nil }
             return HostedScrubClaim(target: playbackMutationTarget, metadata: metadata, source: source, duration: duration,
-                                    playbackSessionID: playbackSessionID, sourceGeneration: sourceSwitchGeneration,
+                                    edition: edition, playbackSessionID: playbackSessionID,
+                                    sourceGeneration: sourceSwitchGeneration,
                                     episodeGeneration: episodeSwitchGeneration)
         }
     }
