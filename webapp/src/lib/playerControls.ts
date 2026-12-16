@@ -159,7 +159,7 @@ export interface PlayerController {
   gamepadTarget(): HTMLElement | null;
   gamepad(event: ControllerInputEvent): boolean;
   isPrompting(): boolean;
-  retireAnimation(): void;
+  retirePicture(): void;
   holdKey(event: KeyboardEvent): boolean;
   stepSpeed(direction: 1 | -1): boolean;
   seekKey(event: KeyboardEvent, delta: number): boolean;
@@ -614,7 +614,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const frameSave = mountFrameSave(video, $<HTMLButtonElement>("pl-snap")!,
     frameOwner && ctx.canSaveFrame ? () => frameOwner.current() && !!ctx.canSaveFrame?.() : undefined,
     () => canSeek() && scrubPointer === null && previewTime === null, message => flash(message));
-  const refreshOutput = () => { frameSave?.cancel(); frames?.clear(); receiver.refresh(); };
+  const refreshOutput = () => { frameSave?.refresh(); frames?.clear(); receiver.refresh(); };
   const offReceiver = onProfilesChange(refreshOutput);
 
   // ---- next episode ----
@@ -2056,7 +2056,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     holdKey,
     stepSpeed,
     seekKey: keys.press,
-    retireAnimation() { scaling?.retire(); },
+    retirePicture() { frameSave?.hide(); scaling?.retire(); },
     setHls(next: Hls | null) {
       if (hls && next !== hls) scaling?.retire();
       hls = next;

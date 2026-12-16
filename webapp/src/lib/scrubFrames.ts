@@ -121,18 +121,32 @@ export function mountFrameSave(video: HTMLVideoElement, button: HTMLButtonElemen
     if (pending) pending.width = 0;
     pending = undefined;
   }
-  const output = pictureOutput(video, cancel);
+  let generation = 0;
+  function hide() {
+    generation++;
+    cancel();
+    button.hidden = button.disabled = true;
+  }
+  function refresh() {
+    hide();
+    if (!document.hidden) offer();
+  }
+  const output = pictureOutput(video, refresh);
   const available = () => output.local() && button.isConnected && video.isConnected && !document.hidden &&
     document.pictureInPictureElement !== video && !video.error && !video.ended && !video.seeking &&
     video.readyState >= 2 && !video.srcObject && !!video.src && video.currentSrc === video.src && admitted();
   // The player accepts its first measured picture later in the same event. Until then
   // keep the action out of the tab order, including for native or managed playlists.
-  const offer = () => {
-    if (!button.hidden) return;
+  function offer() {
+    const revision = ++generation;
     queueMicrotask(() => {
-      try { if (available()) button.hidden = button.disabled = false; } catch { /* No readable picture. */ }
+      if (revision !== generation) return;
+      try {
+        if (available()) button.hidden = button.disabled = false;
+        else hide();
+      } catch { hide(); }
     });
-  };
+  }
   const failed = () => flash("Frame grab isn't available for this source");
   function save() {
     if (pending || button.hidden || !interactive()) return;
@@ -170,20 +184,21 @@ export function mountFrameSave(video: HTMLVideoElement, button: HTMLButtonElemen
     }
   }
   const reset = ["emptied", "loadstart", "ended", "error", "enterpictureinpicture", "seeking"];
-  for (const event of reset) video.addEventListener(event, cancel);
-  document.addEventListener("visibilitychange", cancel);
-  window.addEventListener?.("pagehide", cancel);
+  const ready = ["playing", "seeked", "leavepictureinpicture"];
+  for (const event of reset) video.addEventListener(event, hide);
+  for (const event of ready) video.addEventListener(event, offer);
+  document.addEventListener("visibilitychange", refresh);
+  window.addEventListener?.("pagehide", hide);
+  window.addEventListener?.("pageshow", offer);
   button.addEventListener("click", save);
-  video.addEventListener("playing", offer);
-  video.addEventListener("seeked", offer);
-  return { cancel, dispose() {
-    cancel();
-    video.removeEventListener("playing", offer);
-    video.removeEventListener("seeked", offer);
+  return { refresh, hide, dispose() {
+    hide();
     button.removeEventListener("click", save);
-    for (const event of reset) video.removeEventListener(event, cancel);
-    document.removeEventListener("visibilitychange", cancel);
-    window.removeEventListener?.("pagehide", cancel);
+    for (const event of ready) video.removeEventListener(event, offer);
+    for (const event of reset) video.removeEventListener(event, hide);
+    document.removeEventListener("visibilitychange", refresh);
+    window.removeEventListener?.("pagehide", hide);
+    window.removeEventListener?.("pageshow", offer);
     output.dispose();
   } };
 }

@@ -825,6 +825,7 @@ async function frameFixture(t) {
   t.mock.method(URL, "revokeObjectURL", url => revoked.push(url));
   document.createElement = tag => {
     const el = create(tag);
+    if (tag === "video") el.remote = Object.assign(new EventTarget(), { state: "disconnected" });
     if (tag === "canvas") {
       el.getContext = () => ({ drawImage: image => drawn.push(image) });
       el.toBlob = (callback, type) => {
@@ -903,6 +904,34 @@ test("losing the row's clear transport withdraws a cached thumbnail even when th
   ui.save();
   assert.equal(ui.drawn.length, 1, "only the original admitted cell was captured");
   assert.equal(ui.pending.length, 0);
+});
+
+test("Save frame follows a hidden first picture, output changes and late protection without another seek", async t => {
+  const ui = await frameFixture(t);
+  document.hidden = true;
+  const video = await ui.play();
+  const button = ui.find("#pl-snap");
+  assert.ok(button.hidden && button.disabled);
+  document.hidden = false;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  await Promise.resolve();
+  assert.ok(!button.hidden && !button.disabled, "already playing in the visible tab");
+  video.remote.state = "connected";
+  video.remote.dispatchEvent(new Event("connect"));
+  assert.ok(button.hidden && button.disabled);
+  video.remote.state = "disconnected";
+  video.remote.dispatchEvent(new Event("disconnect"));
+  await Promise.resolve();
+  assert.ok(!button.hidden && !button.disabled);
+  video.dispatchEvent(new FakeEvent("encrypted"));
+  await Promise.resolve();
+  assert.ok(button.hidden && button.disabled);
+  assert.equal(ui.drawn.length, 0);
+  await ui.play();
+  ui.restrict();
+  window.dispatchEvent(new Event("vortx:addons-changed"));
+  await Promise.resolve();
+  assert.ok(ui.find("#pl-snap").hidden);
 });
 
 test("Save frame drops delayed PNGs across viewer, source, receiver, visibility and playback transitions", async t => {
@@ -991,6 +1020,7 @@ test("Save frame requires a verified clear local HLS picture, including for live
   assert.equal(ui.saved.length, 1);
   ui.save();
   stream.handlers.get("key")?.();
+  assert.ok(ui.find("#pl-snap").hidden, "the playlist now requires a key");
   ui.pending.shift()(new Blob());
   assert.equal(ui.saved.length, 1, "key loading retires a queued frame");
   ui.save();

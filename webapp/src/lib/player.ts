@@ -801,7 +801,7 @@ async function mountAndLoad(
         const deny = () => {
           retired = true;
           clearStream = null;
-          if (animationRoute && isCurrentSource() && hls === instance) controller?.retireAnimation();
+          if (isCurrentSource() && hls === instance) controller?.retirePicture();
         };
         instance.on(HlsCtor.Events.MANIFEST_LOADED, (_, data) => {
           if (!retired && clearAnimationManifest(data)) clearStream = instance;
