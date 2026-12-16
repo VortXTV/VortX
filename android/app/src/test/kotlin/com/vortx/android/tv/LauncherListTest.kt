@@ -3,16 +3,19 @@ package com.vortx.android.tv
 import com.vortx.android.home.*
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import kotlinx.coroutines.runBlocking
+import java.net.HttpURLConnection
 import org.junit.Assert.*
 import org.junit.Test
 
 class LauncherListTest {
     private val trending = PublicTVList(DiscoverList.TRENDING, MediaType.MOVIE)
     private val popular = PublicTVList(DiscoverList.POPULAR, MediaType.SERIES)
-    private fun item(id: Int, type: MediaType = MediaType.MOVIE) = MetaItem(
+    // EdgeCollectionsHubSource.page routes every result before the UI sees it.
+    private fun item(id: Int, type: MediaType = MediaType.MOVIE) = requireNotNull(CollectionsHubItemPolicy.routeItem(MetaItem(
         "tmdb:" + (if (type == MediaType.MOVIE) "movie:" else "tv:") + id, type, "Title $id",
         poster = "https://image.tmdb.org/t/p/w342/A$id.jpg",
-    )
+    )))
     private fun page(vararg ids: Int, list: PublicTVList = trending): CollectionsHubBrowseState {
         val tab = CollectionsHubCategory(if (list.type == MediaType.MOVIE) "movies" else "shows", 0)
         return CollectionsHubBrowseState(CollectionsHubTarget.Discover(list.list), listOf(tab), tab,
@@ -31,6 +34,29 @@ class LauncherListTest {
         assertEquals(LaunchResult.Pinned, model.pin(gate, page(1, 2, 3)))
         assertEquals(1, fake.channels.size)
         assertEquals(3, fake.cards.size)
+    }
+
+    @Test fun allPublicListsUseTheRealCollectionsPageAndDetailIdentifiers() = runBlocking {
+        val feed = EdgeCollectionsHubSource(CollectionsHubHttpTransport("https://catalog.example.invalid") { url ->
+            object : HttpURLConnection(url) {
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun usingProxy() = false
+                override fun getResponseCode() = HTTP_OK
+                override fun getInputStream() =
+                    """{"results":[{"id":8,"title":"Title 8","poster_path":"/A8.jpg"}]}""".byteInputStream()
+            }
+        })
+        for (list in DiscoverList.entries) {
+            for (type in listOf(MediaType.MOVIE, MediaType.SERIES)) {
+                val state = page(list = PublicTVList(list, type))
+                val data = feed.page(requireNotNull(state.target), requireNotNull(state.selectedCategory), "GB", 1, false)
+                val actual = state.copy(items = data.items, hasMore = data.hasMore)
+                assertEquals(LaunchResult.Pinned, model.pin(gate, actual))
+                assertEquals(1, fake.channels.size)
+                assertEquals(item(8, type), model.resolve(gate, fake.cards.single().token))
+            }
+        }
     }
 
     @Test fun ownerAndDeviceVisibilityAreBothMandatory() {
@@ -127,7 +153,7 @@ class LauncherListTest {
         pin()
         val row = fake.channels.single()
         val first = fake.cards.first { it.title == "Title 1" }
-        assertEquals("tmdb:movie:1", model.resolve(gate, first.token)?.id)
+        assertEquals(item(1), model.resolve(gate, first.token))
         assertFalse(first.token.contains("private"))
         assertFalse(first.token.contains("tmdb"))
         assertFalse(row.tag.contains("viewer"))
@@ -147,7 +173,7 @@ class LauncherListTest {
         assertEquals(3, fake.cards.size)
         assertEquals(LaunchResult.Pinned, model.pin(gate, page(1, list = popular)))
         assertNull(model.resolve(gate, current))
-        assertEquals("tmdb:tv:1", model.resolve(gate, fake.cards.single().token)?.id)
+        assertEquals(item(1, MediaType.SERIES), model.resolve(gate, fake.cards.single().token))
         model.refresh(gate, page(list = popular))
         assertTrue(fake.channels.isEmpty() && fake.cards.isEmpty())
         assertNull(saved)
@@ -189,6 +215,17 @@ class LauncherListTest {
         service().audit(gate)
         assertTrue(fake.channels.isEmpty())
         assertNull(saved)
+    }
+
+    @Test fun externalCardMetadataCannotRedirectTheDetailOrLoadPrivateArtwork() {
+        pin()
+        val original = fake.cards.first()
+        fake.cards[0] = original.copy(poster = "https://private.invalid/session.jpg")
+        assertNull(model.resolve(gate, original.token))
+        fake.cards[0] = original.copy(title = "vortx://open/path")
+        assertNull(model.resolve(gate, original.token))
+        fake.cards[0] = original
+        assertEquals(item(1), model.resolve(gate, original.token))
     }
 
     @Test fun malformedAndEmptyPartialPagesLeavePublishedCardsAlone() {

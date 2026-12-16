@@ -12,15 +12,19 @@ import java.util.UUID
 
 /** Only the fixed public TMDB Discover routes can leave the app. Never accept a user-supplied list name. */
 internal data class PublicTVList(val list: DiscoverList, val type: MediaType) {
-    val prefix = if (type == MediaType.MOVIE) "tmdb:movie:" else "tmdb:tv:"
     fun visible(enabled: Boolean, hiddenRows: Set<String>, hiddenTiles: Set<String>): Boolean =
         enabled && HomeRail.COLLECTIONS_HUB.key !in hiddenRows && HubCategoryKey.SECTION_DISCOVER !in hiddenTiles &&
             CollectionsHubTarget.Discover(list).id !in hiddenTiles
 
+    /** EdgeCollectionsHubSource.page normalizes both kinds to tmdb:<number> and carries type separately. */
     fun validID(id: String): Boolean {
-        val value = id.removePrefix(prefix).toIntOrNull() ?: return false
-        return value > 0 && id == prefix + value
+        val value = id.removePrefix("tmdb:").toIntOrNull() ?: return false
+        return value > 0 && id == "tmdb:$value"
     }
+
+    fun accepts(item: MetaItem): Boolean =
+        item.type == type && validID(item.id) && item.name.isNotBlank() && item.name.length <= 160 &&
+            !item.name.contains("://") && item.name.none(Char::isISOControl) && artwork.matches(item.poster.orEmpty())
 
     companion object {
         const val LIMIT = 10
@@ -42,10 +46,8 @@ internal data class PublicTVList(val list: DiscoverList, val type: MediaType) {
     fun items(state: CollectionsHubBrowseState): List<MetaItem>? {
         if (state.loading || state.error != null || state.page < 1 || from(state) != this ||
             (state.items.isEmpty() && state.hasMore)) return null
-        return state.items.asSequence().filter {
-            it.type == type && validID(it.id) && it.name.isNotBlank() && it.name.length <= 160 &&
-                !it.name.contains("://") && it.name.none(Char::isISOControl) && artwork.matches(it.poster.orEmpty())
-        }.distinctBy { it.id }.take(LIMIT).toList().takeUnless { it.isEmpty() && state.items.isNotEmpty() }
+        return state.items.asSequence().filter(::accepts).distinctBy { it.id }.take(LIMIT).toList()
+            .takeUnless { it.isEmpty() && state.items.isNotEmpty() }
     }
 }
 
@@ -227,8 +229,9 @@ internal class LauncherList(
         if (gate == null || !gate.allows(grant)) return null
         val id = grant.ids.singleOrNull { grant.source.validID(it) && grant.token(it) == token } ?: return null
         val channel = channel(grant) ?: return null
-        if (provider.programs().none { it.channel == channel && it.token == token } || !gate.allows(grant)) return null
-        return MetaItem(id, grant.source.type, id)
+        val card = provider.programs().singleOrNull { it.channel == channel && it.token == token } ?: return null
+        val item = MetaItem(id, grant.source.type, card.title ?: return null, poster = card.poster)
+        return item.takeIf { grant.source.accepts(it) && gate.allows(grant) }
     }
 
     fun remove(expectedNonce: String? = null) {
