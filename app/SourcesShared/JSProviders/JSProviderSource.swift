@@ -128,7 +128,8 @@ final class JSProviderSource: ObservableObject {
         if let prior = cacheOwner, prior != owner { revokeAccess() }
         let mediaType = Self.mediaType(for: target)
         let providers = providersFor(mediaType)
-        guard !providers.isEmpty, Set(providers.map(\.id)).count == providers.count else {
+        guard !providers.isEmpty, Set(providers.map(\.id)).count == providers.count,
+              let grant = JSProviderStore.shared.playbackGrant(for: owner) else {
             revokeAccess()
             return
         }
@@ -198,7 +199,12 @@ final class JSProviderSource: ObservableObject {
                 let raw = await self.runProvider(provider, tmdbId, mediaType, season, episode, settings)
                 guard admitted() else { return }
                 if let group = JSProviderStreamMapping.group(from: raw, provider: provider) {
-                    built.append(group)
+                    let streams = group.streams.map { stream in
+                        var admitted = stream
+                        admitted.communityPlaybackGrant = grant
+                        return admitted
+                    }
+                    built.append(CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: streams))
                 }
             }
 

@@ -33,7 +33,13 @@ final class JSProviderStore: ObservableObject {
 
     // Persist each approval under the confirmed account and adult profile. A record predating owner
     // binding has no proven approver and cannot be inherited by the next viewer of the device.
-    @Published private(set) var epoch = 0
+    @Published private(set) var epoch = 0 {
+        willSet {
+            if let issuedGrant { JSProviderPlaybackAuthority.shared.revoke(issuedGrant.id) }
+            issuedGrant = nil
+        }
+    }
+    private var issuedGrant: (owner: Owner, id: UUID)?
     @Published private(set) var isInstalling = false
     private var installID: UUID?
     private var ownerSubscription: AnyCancellable?
@@ -118,6 +124,19 @@ final class JSProviderStore: ObservableObject {
     }
 
     var admissionOwner: Owner? { currentOwner() }
+
+    func playbackGrant(for owner: Owner) -> UUID? {
+        guard currentOwner() == owner, isFeatureEnabled else { return nil }
+        if let issuedGrant, issuedGrant.owner == owner { return issuedGrant.id }
+        let key = Self.remoteFlagKey
+        let id = JSProviderPlaybackAuthority.shared.issue { [session = owner.session, generation = owner.generation] in
+            LegacyWatchOwnership.captureApplicationEpoch() == session &&
+                CredentialScopeRegistry.shared.capture().generation == generation &&
+                RemoteConfig.snapshot.isFeatureOn(key, default: RemoteConfigDefaults.featureCommunityJSPlugins)
+        }
+        issuedGrant = (owner, id)
+        return id
+    }
 
     // MARK: Gate
 

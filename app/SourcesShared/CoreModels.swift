@@ -1680,6 +1680,8 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     var waitingObservedAt: Date?
     var waitingSeeders: Int?
     var waitingAgeSeconds: Int?
+    /// Only the local script source can issue this. Never decode it from a stream or persist it.
+    var communityPlaybackGrant: UUID?
 
     /// Community JavaScript results must use the guarded routing contract before any direct URL reaches a
     /// player, download, subtitle, or warm path. Other stream classes preserve their established routing.

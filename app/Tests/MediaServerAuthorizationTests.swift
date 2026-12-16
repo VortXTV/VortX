@@ -91,6 +91,7 @@ enum CinemetaPreviewResolver {
 }
 enum DiagnosticsLog { static func log(_ category: String, _ message: String) { fatalError("unexpected log") } }
 struct CoreStream {
+    var communityPlaybackGrant: UUID?
     let isCommunityJavaScriptProvider: Bool
     let requestHeaders: [String: String]?
     let vortxProvider: String?

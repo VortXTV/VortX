@@ -9,6 +9,7 @@ enum DiagnosticsLog {
 // Minimal product-model seam required by CommunityStreamGateway's convenience adapter. These tests exercise
 // register + the real loopback listener directly, without compiling the rest of the application model graph.
 struct CoreStream {
+    var communityPlaybackGrant: UUID?
     let isCommunityJavaScriptProvider: Bool
     let requestHeaders: [String: String]?
     let vortxProvider: String?
@@ -25,6 +26,10 @@ private final class MockOrigin: @unchecked Sendable {
                 onBody: @escaping @Sendable (Data) async throws -> Void) async throws {
         record(Hit(url: request.url, headers: request.headers))
         switch request.url.path {
+        case "/provider.m3u8":
+            let playlist = Data("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:1,\nsegment.ts\n".utf8)
+            try await onHead(.init(statusCode: 200, headers: ["content-type": "application/x-mpegurl"]))
+            try await onBody(playlist)
         case "/same-start":
             try await onHead(.init(statusCode: 302, headers: [
                 "location": "https://origin.example/final",
@@ -129,6 +134,42 @@ private struct CommunityStreamGatewayBehaviorTests {
             }
             fatalError("gateway start: \(error)")
         }
+        let playbackURL = URL(string: "https://origin.example/provider.m3u8")!
+        let forged = CoreStream(communityPlaybackGrant: UUID(), isCommunityJavaScriptProvider: true,
+                                requestHeaders: nil, vortxProvider: "jsplugin:fixture")
+        guard gateway.localURLIfReady(for: forged, upstream: playbackURL) == nil else {
+            print("FAIL a stale or unissued community grant cannot create a fresh route")
+            exit(1)
+        }
+        let retiringGrant = JSProviderPlaybackAuthority.shared.issue {
+            _ = JSProviderPlaybackAuthority.shared.issue { true }
+            return true
+        }
+        guard !JSProviderPlaybackAuthority.shared.accepts(retiringGrant) else {
+            print("FAIL a grant replaced during a viewer check must be denied")
+            exit(1)
+        }
+        let grant = JSProviderPlaybackAuthority.shared.issue { true }
+        var retained = forged
+        retained.communityPlaybackGrant = grant
+        let playlist = gateway.localURLIfReady(for: retained, upstream: playbackURL)!
+        let playlistWire = try! await loopbackRequest(playlist)
+        let playlistText = String(decoding: playlistWire, as: UTF8.self)
+        let children = playlistText.components(separatedBy: CharacterSet(charactersIn: "\"\r\n"))
+            .filter { $0.hasPrefix("http://127.0.0.1:") }.compactMap(URL.init(string:))
+        expect(status(playlistWire) == 200 && children.count == 2, "key and media child use the live local grant")
+        let firstSegment = try! await loopbackRequest(children[1])
+        expect(status(firstSegment) == 200, "an approved child can play")
+        let priorHits = origin.snapshot().hits.count
+        JSProviderPlaybackAuthority.shared.revoke(grant)
+        let replacement = JSProviderPlaybackAuthority.shared.issue { true }
+        expect(gateway.localURLIfReady(for: retained, upstream: playbackURL) == nil, "a retained row cannot mint a replacement")
+        for route in [playlist] + children {
+            let wire = try! await loopbackRequest(route)
+            expect(status(wire) == 404, "withdrawal retires an issued route and each child")
+        }
+        expect(origin.snapshot().hits.count == priorHits, "no stale fetch reached the origin")
+        JSProviderPlaybackAuthority.shared.revoke(replacement)
         let addonHeaders = [
             "Authorization": "Bearer origin-secret",
             "Cookie": "session=origin-cookie",

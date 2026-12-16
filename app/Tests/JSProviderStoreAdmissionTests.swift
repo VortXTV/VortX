@@ -51,6 +51,12 @@ private enum JSProviderStoreAdmissionTests {
         expect(!initial.failed && store.enabledProviders.isEmpty, "manual installation does not enable execution")
         store.userEnabled = true
         expect(store.enabledProviders == [provider], "admitted owner can opt in")
+        LegacyWatchOwnership.current = original.session
+        guard let proof = store.playbackGrant(for: original) else { throw CocoaError(.fileReadUnknown) }
+        expect(JSProviderPlaybackAuthority.shared.accepts(proof), "a current playback proof stays live without a source")
+        store.userEnabled = false
+        store.userEnabled = true
+        expect(!JSProviderPlaybackAuthority.shared.accepts(proof), "a toggle revokes retained player routes without a source")
         store.setSettingsJSON("{\"custom\":true}", for: "sample")
 
         owner = nil
@@ -128,7 +134,8 @@ private enum JSProviderStoreAdmissionTests {
 // Minimal host interfaces for this standalone fixture only.
 enum LegacyWatchOwnership {
     static let sessionDidChange = Notification.Name("fixtureSessionDidChange")
-    static func captureApplicationEpoch() -> UUID? { nil }
+    nonisolated(unsafe) static var current: UUID?
+    static func captureApplicationEpoch() -> UUID? { current }
 }
 enum ProfileStore {
     struct Profile { let id: UUID; let isKids: Bool }
@@ -136,12 +143,12 @@ enum ProfileStore {
 }
 struct CredentialScopeRegistry {
     static let shared = Self()
-    func capture() -> (namespace: String, generation: UInt64) { ("fixture", 0) }
+    func capture() -> (namespace: String, generation: UInt64) { ("fixture", 1) }
 }
 struct RemoteConfig {
     static let snapshot = Self()
     static let didInstall = Notification.Name("fixtureConfigDidInstall")
-    @MainActor static var enabled = true
-    @MainActor func isFeatureOn(_ key: String, default: Bool) -> Bool { Self.enabled }
+    nonisolated(unsafe) static var enabled = true
+    func isFeatureOn(_ key: String, default: Bool) -> Bool { Self.enabled }
 }
 enum RemoteConfigDefaults { static let featureCommunityJSPlugins = false }

@@ -37,6 +37,8 @@ final class CommunityStreamGateway: @unchecked Sendable {
         let providerID: String?
         var linkedFile: LinkedFile?
         var bufferedFile: BufferedFile?
+        var communityGrant: UUID?
+        var authorized: Bool { communityGrant.map(JSProviderPlaybackAuthority.shared.accepts) ?? true }
     }
 
     private let lock = NSLock()
@@ -251,7 +253,9 @@ final class CommunityStreamGateway: @unchecked Sendable {
     }
 
     private func register(upstream: URL, headers: [String: String], providerID: String?, scope: RouteScope,
-                          linkedFile: LinkedFile? = nil, bufferedFile: BufferedFile? = nil, now: Date = Date()) throws -> URL {
+                          linkedFile: LinkedFile? = nil, bufferedFile: BufferedFile? = nil,
+                          communityGrant: UUID? = nil, now: Date = Date()) throws -> URL {
+        guard communityGrant.map(JSProviderPlaybackAuthority.shared.accepts) != false else { throw Failure.expired }
         switch scope {
         case .jellyfin: guard linkedFile?.file.url == upstream else { throw Failure.invalidStream }
         case .buffered: guard bufferedFile != nil else { throw Failure.invalidStream }
@@ -264,7 +268,7 @@ final class CommunityStreamGateway: @unchecked Sendable {
         if let token = routes.first(where: {
             $0.value.upstream == upstream && $0.value.headers == safeHeaders(headers)
                 && $0.value.providerID == providerID && $0.value.scope == scope && $0.value.linkedFile == linkedFile
-                && $0.value.bufferedFile == bufferedFile
+                && $0.value.bufferedFile == bufferedFile && $0.value.communityGrant == communityGrant
         })?.key {
             return URL(string: "http://127.0.0.1:\(port)/\(scope.rawValue)/\(token)")!
         }
@@ -277,15 +281,17 @@ final class CommunityStreamGateway: @unchecked Sendable {
         }
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         routes[token] = Route(upstream: upstream, headers: safeHeaders(headers), scope: scope, expiresAt: now.addingTimeInterval(routeLifetime),
-                              hardExpiresAt: now.addingTimeInterval(maximumRouteLifetime), providerID: providerID, linkedFile: linkedFile, bufferedFile: bufferedFile)
+                              hardExpiresAt: now.addingTimeInterval(maximumRouteLifetime), providerID: providerID, linkedFile: linkedFile,
+                              bufferedFile: bufferedFile, communityGrant: communityGrant)
         return URL(string: "http://127.0.0.1:\(port)/\(scope.rawValue)/\(token)")!
     }
 
     /// Adapts only streams carrying the community-provider provenance marker. This is the integration seam for
     /// iOS, macOS, tvOS, download, subtitle, and warm callers without altering other provider behavior.
     func localURL(for stream: CoreStream, upstream: URL, now: Date = Date()) throws -> URL? {
-        guard stream.isCommunityJavaScriptProvider else { return nil }
-        return try register(upstream: upstream, headers: stream.requestHeaders ?? [:], providerID: stream.vortxProvider, now: now)
+        guard stream.isCommunityJavaScriptProvider, let grant = stream.communityPlaybackGrant else { return nil }
+        return try register(upstream: upstream, headers: stream.requestHeaders ?? [:], providerID: stream.vortxProvider,
+                            scope: .community, communityGrant: grant, now: now)
     }
 
     /// Compatibility bridge for the existing synchronous `CoreStream.playableURL` contract. Launch starts
@@ -387,7 +393,7 @@ final class CommunityStreamGateway: @unchecked Sendable {
     }
 
     private func serve(_ connection: NWConnection, request: ClientRequest) async {
-        guard let route = route(for: request.token), route.scope == request.scope else { reply(connection, status: "404 Not Found"); return }
+        guard let route = route(for: request.token), route.scope == request.scope, route.authorized else { reply(connection, status: "404 Not Found"); return }
         if request.scope == .jellyfin || request.scope == .buffered {
             let state = ForwardState(method: request.method, upstream: route.upstream, headers: [:], maximumPlaylistBytes: 0)
             do {
@@ -463,6 +469,7 @@ final class CommunityStreamGateway: @unchecked Sendable {
         var currentURL = route.upstream
         var currentHeaders = headers
         for hop in 0...3 {
+            guard route.authorized else { throw Failure.expired }
             let state = ForwardState(method: request.method, upstream: currentURL, headers: currentHeaders,
                                      maximumPlaylistBytes: maximumPlaylistBytes)
             do {
@@ -470,22 +477,23 @@ final class CommunityStreamGateway: @unchecked Sendable {
                     .init(url: currentURL, method: request.method, headers: currentHeaders,
                           allowsInsecureHTTP: route.scope == .debrid),
                     { [weak self] head in
-                        guard let self else { throw Failure.unavailable }
+                        guard let self, route.authorized else { throw Failure.unavailable }
                         if (300...399).contains(head.statusCode) { throw RedirectReceived(head: head) }
                         try await state.accept(head: head, send: { status, responseHeaders in
                             try await self.sendHead(connection, status: status, headers: responseHeaders)
                         })
                     },
                     { [weak self] bytes in
-                        guard let self else { throw Failure.unavailable }
+                        guard let self, route.authorized else { throw Failure.unavailable }
                         try await state.accept(bytes: bytes, send: { body in
                             try await self.sendBody(connection, body: body)
                         })
                     }
                 )
+                guard route.authorized else { throw Failure.expired }
                 if let body = try state.finish(rewrite: { body, base, routeHeaders, responseHeaders in
                     try self.rewritePlaylistIfNeeded(body, upstream: base, routeHeaders: routeHeaders,
-                                                     responseHeaders: responseHeaders, scope: route.scope)
+                                                     responseHeaders: responseHeaders, route: route)
                 }) {
                     let sent = request.method == "HEAD" ? Data() : body
                     try await sendHead(connection, status: state.status,
@@ -548,19 +556,19 @@ final class CommunityStreamGateway: @unchecked Sendable {
     }
 
     private func rewritePlaylistIfNeeded(_ body: Data, upstream: URL, routeHeaders: [String: String], responseHeaders: [String: String],
-                                         scope: RouteScope) throws -> Data {
+                                         route: Route) throws -> Data {
         let contentType = responseHeaders["content-type"]?.lowercased() ?? ""
         guard contentType.contains("mpegurl") || upstream.path.lowercased().hasSuffix(".m3u8"),
               let playlist = String(data: body, encoding: .utf8) else { return body }
         let rewritten = try playlist.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { line -> String in
             let text = String(line)
-            if text.hasPrefix("#") { return try rewriteURIAttributes(in: text, upstream: upstream, headers: routeHeaders, scope: scope) }
-            return try rewriteChild(text, upstream: upstream, headers: routeHeaders, scope: scope)
+            if text.hasPrefix("#") { return try rewriteURIAttributes(in: text, upstream: upstream, headers: routeHeaders, route: route) }
+            return try rewriteChild(text, upstream: upstream, headers: routeHeaders, route: route)
         }.joined(separator: "\n")
         return Data(rewritten.utf8)
     }
 
-    private func rewriteURIAttributes(in line: String, upstream: URL, headers: [String: String], scope: RouteScope) throws -> String {
+    private func rewriteURIAttributes(in line: String, upstream: URL, headers: [String: String], route: Route) throws -> String {
         // RFC 8216 URI attributes occur on KEY, MAP, MEDIA, I-FRAME-STREAM-INF, RENDITION-REPORT,
         // PRELOAD-HINT and SESSION-KEY variants. Match the attribute grammar rather than a small tag list.
         let expression = try? NSRegularExpression(pattern: "(?i)URI=(?:\\\"([^\\\"]*)\\\"|'([^']*)'|([^,\\s]*))")
@@ -573,21 +581,23 @@ final class CommunityStreamGateway: @unchecked Sendable {
                 let r = match.range(at: index); return r.location == NSNotFound ? nil : Range(r, in: output)
             }.first
             guard let captured else { continue }
-            output.replaceSubrange(captured, with: try rewriteChild(String(output[captured]), upstream: upstream, headers: headers, scope: scope))
+            output.replaceSubrange(captured, with: try rewriteChild(String(output[captured]), upstream: upstream, headers: headers, route: route))
         }
         return output
     }
 
-    private func rewriteChild(_ value: String, upstream: URL, headers: [String: String], scope: RouteScope) throws -> String {
+    private func rewriteChild(_ value: String, upstream: URL, headers: [String: String], route: Route) throws -> String {
         guard !value.isEmpty, let child = URL(string: value, relativeTo: upstream)?.absoluteURL else {
-            if scope == .debrid { throw PinnedHTTPClient.Failure.unsafeResolution }
+            if route.scope == .debrid || (!value.isEmpty && route.communityGrant != nil) {
+                throw PinnedHTTPClient.Failure.unsafeResolution
+            }
             return value
         }
         do {
             return try register(upstream: child, headers: CommunityGatewayTransportPolicy.childHeaders(headers, parent: upstream, child: child),
-                                providerID: nil, scope: scope).absoluteString
+                                providerID: nil, scope: route.scope, communityGrant: route.communityGrant).absoluteString
         } catch {
-            if scope == .debrid { throw PinnedHTTPClient.Failure.unsafeResolution }
+            if route.scope == .debrid || route.communityGrant != nil { throw PinnedHTTPClient.Failure.unsafeResolution }
             return value
         }
     }

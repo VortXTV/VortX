@@ -28,6 +28,8 @@ private enum JSProviderSourceAdmissionTests {
         source.refresh(call: call)
         await settled(source)
         expect(store.invocations == ["first", "second"] && source.groups.count == 2, "initial publication")
+        expect(source.groups.first?.streams.first?.communityPlaybackGrant == store.admissionOwner?.lifetime,
+               "only issued playback grants are attached to published source rows")
         store.admissionOwner = .init()
         expect(source.publishedTarget == nil, "a prior viewer cannot authorize a later source assembly")
         store.invocations.removeAll()
@@ -66,6 +68,7 @@ final class JSProviderStore {
     static let shared = JSProviderStore()
     struct Owner: Equatable { let lifetime = UUID() }
     var admissionOwner: Owner? = .init()
+    func playbackGrant(for owner: Owner) -> UUID? { admissionOwner == owner ? owner.lifetime : nil }
     @Published var epoch = 0
     @Published var userEnabled = true
     var isFeatureEnabled: Bool { userEnabled }
@@ -99,7 +102,11 @@ enum SourceIndexIdentity {
     static func mergeAuthorization(published: PublicationTarget?, page: TargetResolution) -> MergeAuthorization? { .init() }
 }
 enum AuxiliarySourcePipeline { struct Call { let resolution: SourceIndexIdentity.TargetResolution } }
-struct CoreStream: Equatable, Sendable { let url: String?; let requestHeaders: [String: String]? }
+struct CoreStream: Equatable, Sendable {
+    let url: String?
+    let requestHeaders: [String: String]?
+    var communityPlaybackGrant: UUID?
+}
 struct CoreStreamSourceGroup: Sendable { let id: String; let addon: String; let streams: [CoreStream] }
 enum JSProviderStreamMapping {
     static func group(from raw: [[String: Any]], provider: JSInstalledProvider) -> CoreStreamSourceGroup? {
