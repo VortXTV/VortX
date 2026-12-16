@@ -685,3 +685,40 @@ test("unsupported genre, required second extras and unsupported resource type ca
     assert.ok(!f.requests.some(url => url.includes("/meta/") || url.includes("genre=")), unsupported);
   }
 });
+
+test("a failed opt-out write still aborts the pending seed and turns suggestions off in this tab", async () => {
+  const f = await setup(["one"]);
+  f.store.toggleLibrary(item("seed"));
+  const held = deferred();
+  f.replies.set("seed", held.promise);
+  await f.load(); f.enable(); await flush();
+  const pending = f.reads.at(-1).signal;
+  f.local.fault = (stage, key) => {
+    if (stage === "before-set" && key.startsWith("vortx.web.home.")) throw new Error("quota");
+  };
+  f.el("home-taste").click();
+  assert.equal(pending.aborted, true);
+  assert.equal(f.el("home-taste").getAttribute("aria-pressed"), "false");
+  assert.match(document.body.textContent, /Could not save/);
+  held.resolve({ meta: { ...item("seed"), genres: ["Drama"] } }); await flush();
+  await f.load(); await flush();
+  assert.ok(!f.requests.some(url => url.includes("genre=")));
+  assert.equal(f.el("home-taste").getAttribute("aria-pressed"), "false");
+});
+
+test("a new opt-in in another tab cannot revive the previous grant's pending seed", async () => {
+  const f = await setup(["one"]);
+  f.store.toggleLibrary(item("seed"));
+  const held = deferred();
+  f.replies.set("seed", held.promise);
+  await f.load(); f.enable(); await flush();
+  const second = (await import("./homeChoices.ts?auth-fixture=home" + realm)).openHomeChoices();
+  assert.ok(second?.allowsTaste());
+  assert.ok(second.save({ ...second.choices, tasteEnabled: false }));
+  assert.ok(second.save({ ...second.choices, tasteEnabled: true }));
+  held.resolve({ meta: { ...item("seed"), genres: ["Drama"] } }); await flush();
+  assert.ok(!f.requests.some(url => url.includes("genre=")));
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: second.key }));
+  await flush();
+  assert.equal(f.requests.filter(url => url.includes("genre=")).length, 1, "only the fresh grant starts new work");
+});

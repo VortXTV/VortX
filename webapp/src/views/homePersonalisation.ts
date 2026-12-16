@@ -78,6 +78,7 @@ export function personaliseBoard(
   function save(next: HomeChoices): boolean {
     if (!current()) return false;
     if (!viewer?.save(next)) {
+      controls();
       if (status) status.textContent = "Could not save these choices. Reload Home to try again.";
       return false;
     }
@@ -139,7 +140,9 @@ export function personaliseBoard(
 
   if (viewer) {
     taste?.addEventListener("click", () => {
-      if (save({ ...viewer.choices, tasteEnabled: !viewer.choices.tasteEnabled })) refreshPicks();
+      const disabling = viewer.choices.tasteEnabled === true;
+      if (disabling) metadata.abort();
+      if (save({ ...viewer.choices, tasteEnabled: !disabling }) || disabling) refreshPicks();
     });
     auto?.addEventListener("click", () => {
       if (save({ ...viewer.choices, featured: [] })) paintFeatured();
@@ -179,11 +182,11 @@ export function personaliseBoard(
     if (!key || (!viewer && (key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1"))) {
       retire();
     } else if (viewer && key === viewer.key) {
-      const enabled = viewer.choices.tasteEnabled;
+      const grant = viewer.choices.tasteGrant;
       if (!current() || !viewer.reload()) { retire(); return; }
       controls();
       paintFeatured();
-      if (enabled !== viewer.choices.tasteEnabled) refreshPicks();
+      if (grant !== viewer.choices.tasteGrant) refreshPicks();
       else paintPicks();
     } else if (key.startsWith("vortx.web.")) check();
   };
