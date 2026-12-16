@@ -124,7 +124,7 @@ private final class NativeFieldNotifications: @unchecked Sendable {
             let changed = Set(events.drain().flatMap { $0 })
             check(changed.contains("native_playback") && changed.contains("continue_watching_preview") && changed.contains("native_state"))
             check(changed.isDisjoint(with: ["ctx", "board", "search", "meta_details"]))
-            check(facade.cachedResumeSeconds(id: "notification-series:1:1") == Double(position) / 1000)
+            check(facade.cachedResumeSeconds(id: "notification-series:1:1", expected: facade.watchlistBinding!) == Double(position) / 1000)
             _ = try await facade.mergeSyncDocument(nil); check(events.drain().isEmpty)
         }
         let addLibrary: VortxJSON = .object(["action": .string("Ctx"), "args": .object(["action": .string("AddToLibrary"),
@@ -406,8 +406,9 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         }
         check(try watchedOnlyLibrary() == ["unsaved-kid"])
         check(try field("continue_watching_preview")["items"]?.array?.first?["state"]?["video_id"] == .string("opaque-kid-episode"))
-        check(facade.cachedResumeSeconds(id: "opaque-kid-episode") == 3.001)
-        check(try await facade.resumeSeconds(id: "opaque-kid-episode", profileID: "kid", expectedAccountGeneration: facade.accountGeneration) == 3.001)
+        let kidResumeReader = facade.watchlistBinding!
+        check(facade.cachedResumeSeconds(id: "opaque-kid-episode", expected: kidResumeReader) == 3.001)
+        check(try await facade.resumeSeconds(id: "opaque-kid-episode", expected: kidResumeReader) == 3.001)
         let watchedMovie: VortxJSON = .object(["type": .string("mark_watched"), "metaId": .string("unsaved-movie"), "name": .string("Watched without saving"),
                                               "metadata": .object(["type": .string("movie")])])
         check(facade.dispatchForProfile(watchedMovie, profileID: "kid", expectedAccountGeneration: facade.accountGeneration)); await facade.settled()

@@ -413,13 +413,20 @@ final class CoreBridge: ObservableObject {
             return (facade, binding.profileID)
         }
     }
+    @MainActor private func cachedNativeResumeSeconds(for meta: PlaybackMeta) -> Double? {
+        let id = meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId
+        guard let reader = captureNativeWatchlistTarget(),
+              let value = reader.facade.cachedResumeSeconds(id: id, expected: reader.binding),
+              nativeWatchlistTargetIsCurrent(reader) else { return nil }
+        return value
+    }
     @MainActor
     func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget,
                              edition: VortxNativeSession.ServerEdition? = nil) async -> Double {
-        guard let (facade, profile) = nativePlaybackBinding(target), case .native(let binding?) = target, let epoch = binding.accountGeneration else { return 0 }
         let id = meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId
-        guard let value = try? await facade.resumeSeconds(id: id, profileID: profile.uuidString, expectedAccountGeneration: epoch, edition: edition),
-              nativePlaybackBinding(target)?.0 === facade else { return 0 }
+        guard let reader = captureNativeWatchlistTarget(), nativePlaybackBinding(target)?.0 === reader.facade,
+              let value = try? await reader.facade.resumeSeconds(id: id, expected: reader.binding, edition: edition),
+              nativeWatchlistTargetIsCurrent(reader), nativePlaybackBinding(target)?.0 === reader.facade else { return 0 }
         return value
     }
     func reportNativeProgress(for meta: PlaybackMeta, positionSeconds: Double, durationSeconds: Double,
@@ -4131,7 +4138,7 @@ final class CoreBridge: ObservableObject {
     /// nil to mean "consult the account fallback" and 0 to mean "genuinely start fresh". Once that
     /// lands, the caller reverts to trusting any non-nil answer.
     @MainActor func engineResumeSeconds(for meta: PlaybackMeta) -> Double? {
-        if usesNativeProfileState { return nativeFacade?.cachedResumeSeconds(id: meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId) }
+        if usesNativeProfileState { return cachedNativeResumeSeconds(for: meta) }
         // Overlay (non-owner) profile: the engine library item belongs to the owner account, so its saved
         // resume position is not this profile's. Decline here so the caller falls back to account.resumeOffset,
         // which reads the active overlay profile's own history. Mirrors the activeUsesEngineHistory guard used
@@ -4167,7 +4174,7 @@ final class CoreBridge: ObservableObject {
     /// mirroring `engineResumeSeconds`.
     @MainActor
     func engineResumeSecondsByLibraryId(for meta: PlaybackMeta) -> Double? {
-        if usesNativeProfileState { return nativeFacade?.cachedResumeSeconds(id: meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId) }
+        if usesNativeProfileState { return cachedNativeResumeSeconds(for: meta) }
         guard ProfileStore.shared.activeUsesEngineHistory else { return nil }   // overlay: not this profile's item
         // The engine's own library item for this id: the loaded meta, else the published CW, else the RAW preview
         // (which still includes finished movies / mid-series roll-forwards the published CW prunes), else the

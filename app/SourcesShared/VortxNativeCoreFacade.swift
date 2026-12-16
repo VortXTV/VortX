@@ -357,20 +357,23 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     var lastFailure: String? { lock.withLock { failure } }
     var isAvailable: Bool { lock.withLock { !closed && !checkpointReopenRequired } }
     var requiresCheckpointReopen: Bool { lock.withLock { !closed && checkpointReopenRequired } }
-    func cachedResumeSeconds(id: String) -> Double? {
-        lock.withLock {
-            guard !closed, pendingProfileTransitions == 0, let value = playback?["resumeById"]?[id] else { return nil }
-            if value == .null { return 0 }
-            guard let offset = try? value["offsetMs"]?.decode(UInt64.self) else { return nil }
-            return Double(offset) / 1000
-        }
+    func cachedResumeSeconds(id: String, expected: WatchlistBinding) -> Double? {
+        guard let value = playbackSnapshot(expected: expected)?["resumeById"]?[id] else { return nil }
+        if value == .null { return 0 }
+        guard let offset = try? value["offsetMs"]?.decode(UInt64.self) else { return nil }
+        return Double(offset) / 1000
     }
-    func resumeSeconds(id: String, profileID: String, expectedAccountGeneration: UUID,
+    func resumeSeconds(id: String, expected: WatchlistBinding,
                        edition: VortxNativeSession.ServerEdition? = nil) async throws -> Double {
-        let accepted = lock.withLock { !closed && accountEpoch == expectedAccountGeneration && pendingProfileTransitions == 0 && values["native_state"]?["activeProfileId"] == .string(profileID) }
-        guard accepted else { throw VortxNativeError.superseded }
-        let seconds = try await session.resumeSeconds(id: id, profileID: profileID, edition: edition)
-        guard lock.withLock({ !closed && accountEpoch == expectedAccountGeneration && pendingProfileTransitions == 0 && values["native_state"]?["activeProfileId"] == .string(profileID) }) else { throw VortxNativeError.superseded }
+        func requireResumeOwner() throws {
+            try lock.withLock {
+                guard !checkpointReopenRequired else { throw VortxNativeError.checkpointUncertain }
+                guard pendingProfileTransitions == 0, watchlistBinding == expected else { throw VortxNativeError.superseded }
+            }
+        }
+        try requireResumeOwner()
+        let seconds = try await session.resumeSeconds(id: id, profileID: expected.profileID, edition: edition)
+        try requireResumeOwner()
         return seconds
     }
     func dispatchForProfile(_ action: VortxJSON, profileID: String, expectedAccountGeneration: UUID,
@@ -587,7 +590,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// serialize the whole projection, nor cross a queued transition or profile/account ABA.
     func playbackSnapshot(expected: WatchlistBinding) -> VortxJSON? {
         lock.withLock {
-            guard !closed, pendingProfileTransitions == 0, expected.scope == session.scope,
+            guard !closed, !checkpointReopenRequired, pendingProfileTransitions == 0, expected.scope == session.scope,
                   expected.accountGeneration == accountEpoch,
                   expected.profileGeneration == watchlistProfileGeneration,
                   values["native_state"]?["activeProfileId"] == .string(expected.profileID) else { return nil }

@@ -65,6 +65,18 @@ private func member(_ source: String, _ marker: String) -> String {
     return String(source[start.lowerBound..<end.upperBound])
 }
 
+let cachedResume = member(bridge, "private func cachedNativeResumeSeconds(")
+let resolvedResume = member(bridge, "func nativeResumeSeconds(")
+check(bridge.components(separatedBy: "if usesNativeProfileState { return cachedNativeResumeSeconds(for: meta) }").count == 3
+      && !bridge.contains("nativeFacade?.cachedResumeSeconds(")
+      && cachedResume.contains("let reader = captureNativeWatchlistTarget()")
+      && cachedResume.contains("reader.facade.cachedResumeSeconds(id: id, expected: reader.binding)")
+      && cachedResume.contains("nativeWatchlistTargetIsCurrent(reader)")
+      && resolvedResume.contains("nativePlaybackBinding(target)?.0 === reader.facade")
+      && resolvedResume.contains("reader.facade.resumeSeconds(id: id, expected: reader.binding)")
+      && resolvedResume.contains("nativeWatchlistTargetIsCurrent(reader)"),
+      "both native resume previews and the player stay bound to one account, installation and profile generation")
+
 let stremioCard = source("SourcesShared/StremioConnectCard.swift")
 let accountSource = source("SourcesShared/StremioAccount.swift")
 let syncSource = source("SourcesShared/VortXSyncManager.swift")

@@ -1165,10 +1165,17 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
                 check(completion.value == 1 && accepted.value == 1 && settled.value == 1)
                 let acknowledged = nativeState()!
                 let checkpointBefore = try store.read(scope: scope)!
+                let resumeReader = facade.watchlistBinding!
+                check(facade.cachedResumeSeconds(id: "opaque-video", expected: resumeReader) == 120.001)
                 store.failWrites(afterInstall: afterInstall)
                 do { try await mutate(false); check(false) } catch VortxNativeError.checkpointUncertain {}
                 check(!facade.isAvailable && facade.requiresCheckpointReopen)
                 check(nativeState() == acknowledged && facade.profileSnapshot() != nil)
+                check(facade.cachedResumeSeconds(id: "opaque-video", expected: resumeReader) == nil)
+                do {
+                    _ = try await facade.resumeSeconds(id: "opaque-video", expected: resumeReader)
+                    check(false)
+                } catch VortxNativeError.checkpointUncertain {}
                 check(accepted.value == 1)
                 let authoritative = try store.read(scope: scope)!
                 check((authoritative != checkpointBefore) == afterInstall)
@@ -1480,12 +1487,19 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         // Acknowledged A -> B -> A does not revive the original read.
         do {
             let (facade, _, _, _, _) = try await mount("profile-aba")
+            let previousReader = facade.watchlistBinding!
             let source = FIFOTestSource(), read = try capture(facade, source)
             check(facade.dispatch(data: try action("switch_profile", id: "kid"), field: nil))
             await facade.settleNativeMutations()
             check(facade.dispatch(data: try action("switch_profile", id: "owner"), field: nil))
             await facade.settleNativeMutations()
             try rejected { try read.withActive {} }
+            check(facade.cachedResumeSeconds(id: "opaque-video", expected: previousReader) == nil)
+            do {
+                _ = try await facade.resumeSeconds(id: "opaque-video", expected: previousReader)
+                check(false)
+            } catch VortxNativeError.superseded {}
+            check(facade.cachedResumeSeconds(id: "opaque-video", expected: facade.watchlistBinding!) == 120.001)
             try capture(facade, source).withActive {}
             await facade.shutdown()
         }
@@ -2039,17 +2053,18 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
             Set((rows?.array ?? []).compactMap { row -> String? in if case .string(let id)? = row["_id"] { return id }; return nil })
         }
         check(!ids(nativeCW["items"]).isEmpty && ids(nativeCW["items"]).isSubset(of: ids(nativeLibrary["catalog"])))
-        check(facade.cachedResumeSeconds(id: "opaque-video") == 120.001)
-        check(facade.cachedResumeSeconds(id: "finished") == 0)
-        check(facade.cachedResumeSeconds(id: "unknown") == nil)
-        check(try await facade.resumeSeconds(id: "unknown", profileID: "owner", expectedAccountGeneration: facade.accountGeneration) == 3.001)
+        let resumeReader = facade.watchlistBinding!
+        check(facade.cachedResumeSeconds(id: "opaque-video", expected: resumeReader) == 120.001)
+        check(facade.cachedResumeSeconds(id: "finished", expected: resumeReader) == 0)
+        check(facade.cachedResumeSeconds(id: "unknown", expected: resumeReader) == nil)
+        check(try await facade.resumeSeconds(id: "unknown", expected: resumeReader) == 3.001)
         let edition = VortxNativeSession.ServerEdition(digest: String(repeating: "a", count: 64),
             offset: 20001, duration: 100000, updated: 1700000000)
-        check(try await facade.resumeSeconds(id: "movie", profileID: "owner",
-            expectedAccountGeneration: facade.accountGeneration, edition: edition) == 20.001)
+        check(try await facade.resumeSeconds(id: "movie", expected: resumeReader,
+            edition: edition) == 20.001)
         for id in ["stale", "malformed", "floating", "unsupported"] {
-            let offset = try? await facade.resumeSeconds(id: id, profileID: "owner",
-                expectedAccountGeneration: facade.accountGeneration, edition: edition)
+            let offset = try? await facade.resumeSeconds(id: id, expected: resumeReader,
+                edition: edition)
             check(offset == nil)
         }
         check(facade.reorderAddonURLs([], profileID: "owner"))
@@ -2060,6 +2075,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         await withCheckedContinuation { done in DispatchQueue.global().async { precondition(transitionStore.entered.wait(timeout: .now() + 5) == .success); done.resume() } }
         check(!facade.dispatch(data: Data(#"{"action":"Ctx","args":{"action":"AddToLibrary","args":{"id":"tt-old","type":"movie","name":"Old"}}}"#.utf8), field: nil))
         check(facade.lastFailure == "profile_transition_pending")
+        check(facade.cachedResumeSeconds(id: "opaque-video", expected: resumeReader) == nil)
         check(!facade.dispatchForProfile(.object(["type": .string("report_progress")]), profileID: "owner", expectedAccountGeneration: facade.accountGeneration))
         check(facade.dispatch(data: Data(#"{"action":"Vortx","args":{"type":"get_state"}}"#.utf8), field: nil))
         transitionStore.release.signal(); await facade.settled()
