@@ -6,7 +6,9 @@ import com.vortx.android.singularity.SourceIndexAuthorization
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.singularity.SourceIndexLifecycle
 import com.vortx.android.sources.SourceRequestFence
+import com.vortx.android.ui.viewmodel.DetailAutoPickIntent
 import com.vortx.android.ui.viewmodel.SourceIndexPublicationBridge
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -41,7 +43,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 /**
- * Source-only candidate tests, UNRUN. Real repository, source participant, native-session ownership and
+ * Real repository, source participant, native-session ownership and
  * resource envelopes; only runtime bindings, provider replies, authorization facts and resolver are fake.
  * These fixtures neither open a URL nor construct JNI, the legacy engine or a platform player.
  */
@@ -233,6 +235,246 @@ class NativeSourceIndexRepositoryTest {
             assertTrue(repo.resolve(external, episode).isFailure)
             assertTrue(repo.resolve(external.copy(nativePlaybackToken = UUID.randomUUID().toString()), episode).isFailure)
             assertTrue(resolved.isEmpty())
+        }
+    }
+
+    private fun detailViewModelSource() = listOf("", "app/", "android/app/").map {
+        File(it + "src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt")
+    }.first(File::isFile).readText()
+
+    @Test fun smartSourceAndExplicitSwitchPassThePreferenceWithoutReprobingOnTimeout() {
+        val source = detailViewModelSource()
+        val load = source.substringAfter("private suspend fun loadSources(").substringBefore("private fun buildContext(")
+        assertTrue("pendingAutoPick -> sourceSticky.preference(id)?.addon" in load)
+        assertTrue("forceRefresh ||" in load && "wantedAddon = wantedAddon" in load.substringAfter("else repo.streamUpdates("))
+        assertTrue("startSourceLoad(target.id, switchAddon = if (automatic) null else bingePreference()?.addon)" in source)
+        assertTrue("selection?.eligible(groups) ?: groups" in source)
+        val check = load.substringAfter("if (update.selectionOnly) {").substringBefore("} else {")
+        assertTrue("sourcePublicationBridge.publicationId(request)" in check && "sourcePublicationBridge.currentGroups(request)" in check)
+        val repaint = load.substringAfter("if (!update.selectionOnly) {").substringBefore("if (update.selectionReady)")
+        assertTrue("sourceModel.setRawGroups(raw)" in repaint && "runCacheCheck(" in repaint)
+    }
+
+    @Test fun acceptingAnEarlyManualRowRetiresBothWaitingAndConsumedSmartPicks() {
+        val source = detailViewModelSource()
+        val play = source.substringAfter("private fun play(").substringBefore("val stickyWrite =")
+        val best = source.substringAfter("private fun playBest(").substringBefore("_playback.value = Playback.Resolving")
+        val release = source.substringAfter("private fun retireAutomaticSourcePick() {", "").substringBefore("}")
+        assertTrue("pendingAutoPick = false" in release && "pendingAdvanceHint = null" in release)
+        assertTrue("episodeBudgetJob?.cancel()" in release && "automaticEpisodeBudget = null" in release)
+        assertTrue(play.indexOf("if (manualPick) retireAutomaticSourcePick()") > play.indexOf("sourceRequestFence.accepts(request,"))
+        assertTrue(best.indexOf("if (userPlay) retireAutomaticSourcePick()") > best.indexOf("val best = bestSource() ?: return"))
+        for (consumed in listOf(false, true)) {
+            val intent = DetailAutoPickIntent().apply { setArmed(true) }
+            val waiting = intent.consume(consumed)
+            intent.setArmed(false)
+            if (waiting != null) assertFalse(intent.accepts(waiting))
+            assertNull(intent.consume(true))
+        }
+    }
+
+    @Test fun aLatePreferredPoolKeepsTheOneShotSelectionWithoutDelayingOrdinaryRows() = runBlocking {
+        SourceIndexLifecycle.invalidate()
+        val transport = Transport()
+        val release = CompletableDeferred<Unit>()
+        val addons = List(8) { "https://fixture$it.invalid/manifest.json" }
+        open(transport, Runtime(addons)).use { session -> PoolFixture({ session }, { _, _ ->
+            release.await()
+            listOf(pooled())
+        }).use { pool ->
+            val repo = repository(pool, { session })
+            val intent = DetailAutoPickIntent().apply { setArmed(true) }
+            val updates = Channel<StreamLoadUpdate>(Channel.UNLIMITED)
+            val job = async(Dispatchers.Default) {
+                repo.streamUpdates(MediaType.SERIES, "tt123456", episode.id, "1080p", SourceIndexClient.GROUP_ADDON)
+                    .collect { updates.send(it) }
+            }
+            try {
+                val all = updates.until {
+                    if (it.loaded < 16) assertFalse(it.selectionReady)
+                    it.loaded == 16
+                }
+                assertEquals(8, all.groups.ordinary().size)
+                assertFalse(all.terminal)
+                assertNull("Do not spend the one-shot intent before the selected pool returns",
+                    intent.consume(all.selectionReady))
+                release.complete(Unit)
+                val selected = updates.until { it.selectionReady }
+                assertEquals(hash(0), selected.groups.pool().single().infoHash)
+                assertNotNull(intent.consume(selected.selectionReady))
+                withTimeout(2_000) { job.await() }
+                assertNull(intent.consume(true))
+                assertEquals(8, transport.streamCalls.get())
+                assertEquals(listOf("tt123456:1:2"), pool.queries)
+            } finally { release.complete(Unit); job.cancelAndJoin() }
+        } }
+    }
+
+    @Test fun thePreferenceClockStartsWithTheFirstPlayableRowAndNeverShortensRequiredWork() = runBlocking {
+        SourceIndexLifecycle.invalidate()
+        val gate = CountDownLatch(1)
+        val slow = "https://slow.invalid/manifest.json"
+        val transport = Transport().also { it.beforeLoad = { input ->
+            if (input.getJSONObject("request").getString("resource") == "stream" &&
+                input.getJSONArray("addons").getJSONObject(0).getString("transportUrl") == slow) check(gate.await(4, TimeUnit.SECONDS))
+        } }
+        open(transport, Runtime(defaultAddons + slow)).use { session -> PoolFixture({ session }, { _, _ ->
+            awaitCancellation()
+        }).use { pool ->
+            val started = CompletableDeferred<Unit>()
+            val repo = NativeCatalogRepository(sourceIndexSource = pool.source, awaitPreferredPoolDeadline = {
+                check(started.complete(Unit))
+            }, sessionProvider = { session })
+            val updates = Channel<StreamLoadUpdate>(Channel.UNLIMITED)
+            val job = async(Dispatchers.Default) {
+                repo.streamUpdates(MediaType.SERIES, "tt123456", episode.id, wantedAddon = SourceIndexClient.GROUP_ADDON)
+                    .collect { updates.send(it) }
+            }
+            try {
+                val first = updates.until { it.groups.ordinary().isNotEmpty() }
+                assertFalse(first.selectionReady)
+                withTimeout(2_000) { started.await() }
+                gate.countDown()
+                val ready = updates.until { it.selectionReady }
+                assertEquals(2, ready.groups.ordinary().size)
+                assertEquals(2, transport.streamCalls.get())
+            } finally { gate.countDown(); job.cancelAndJoin() }
+        } }
+    }
+
+    @Test fun deadlineReleasesExistingRowsOnceAndStillShowsALatePoolWithMediaServersConfigured() = runBlocking {
+        SourceIndexLifecycle.invalidate()
+        val transport = Transport()
+        val elapsed = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        open(transport).use { session -> PoolFixture({ session }, { _, _ ->
+            release.await()
+            listOf(pooled())
+        }).use { pool ->
+            val repo = NativeCatalogRepository(sourceIndexSource = pool.source, awaitPreferredPoolDeadline = {
+                elapsed.await()
+            }, sessionProvider = { session })
+            val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(episode))
+            val lookups = AtomicInteger()
+            val intent = DetailAutoPickIntent().apply { setArmed(true) }
+            val updates = Channel<StreamLoadUpdate>(Channel.UNLIMITED)
+            val job = async(Dispatchers.Default) {
+                repo.mediaServerStreams(detail, episode.id, wantedAddon = SourceIndexClient.GROUP_ADDON) { _, _, _, _, _ ->
+                    lookups.incrementAndGet()
+                    emptyList()
+                }.collect { updates.send(it) }
+            }
+            try {
+                val early = updates.until { it.loaded == 2 }
+                assertFalse(early.selectionReady)
+                elapsed.complete(Unit)
+                val due = updates.until { it.selectionOnly }
+                assertTrue(due.selectionReady)
+                assertFalse(due.terminal)
+                assertEquals(early.sourcePublicationId, due.sourcePublicationId)
+                assertEquals(early.groups, due.groups)
+                assertNotNull(intent.consume(due.selectionReady))
+                release.complete(Unit)
+                val terminal = updates.until { it.terminal }
+                assertEquals(hash(0), terminal.groups.pool().single().infoHash)
+                assertNull(intent.consume(terminal.selectionReady))
+                withTimeout(2_000) { job.await() }
+                assertEquals(1, lookups.get())
+                assertEquals(1, transport.streamCalls.get())
+                assertEquals(1, pool.queries.size)
+            } finally { release.complete(Unit); job.cancelAndJoin() }
+        } }
+    }
+
+    @Test fun qualityOnlyOtherProviderAndRefreshNeverWaitForAnOptionalPool() = runBlocking {
+        SourceIndexLifecycle.invalidate()
+        val transport = Transport()
+        open(transport).use { session -> PoolFixture({ session }, { _, _ -> awaitCancellation() }).use { pool ->
+            val repo = NativeCatalogRepository(sourceIndexSource = pool.source, awaitPreferredPoolDeadline = {
+                error("Optional source started a preference timer")
+            }, sessionProvider = { session })
+            val cases = listOf(null to false, "Ordinary" to false, SourceIndexClient.GROUP_ADDON to true)
+            for ((addon, refresh) in cases) {
+                val ready = withTimeout(2_000) {
+                    repo.streamUpdates(MediaType.SERIES, "tt123456", episode.id, "1080p", addon, refresh)
+                        .first { it.selectionReady }
+                }
+                assertFalse(ready.terminal)
+                assertFalse(ready.selectionOnly)
+                assertEquals(1, ready.groups.ordinary().size)
+            }
+            assertEquals(cases.size, transport.streamCalls.get())
+        } }
+    }
+
+    @Test fun withdrawnConsentFailureAndTerminalEmptyReleasePreferredSelectionWithoutASecondLookup() = runBlocking {
+        for (outcome in listOf("withdrawn", "failure", "empty")) {
+            SourceIndexLifecycle.invalidate()
+            val transport = Transport()
+            if (outcome == "empty") transport.contentOverride = { request, _ ->
+                if (request.getString("resource") == "stream") JSONObject().put("streams", JSONArray()) else null
+            }
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            open(transport).use { session -> PoolFixture({ session }, { _, _ ->
+                started.complete(Unit)
+                release.await()
+                if (outcome == "failure") error("Simulated pool failure")
+                emptyList()
+            }).use { pool ->
+                val repo = repository(pool, { session })
+                val updates = Channel<StreamLoadUpdate>(Channel.UNLIMITED)
+                val job = async(Dispatchers.Default) {
+                    repo.streamUpdates(MediaType.SERIES, "tt123456", episode.id, wantedAddon = SourceIndexClient.GROUP_ADDON)
+                        .collect { updates.send(it) }
+                }
+                try {
+                    withTimeout(2_000) { started.await() }
+                    assertFalse(updates.until { it.loaded == 2 }.selectionReady)
+                    if (outcome == "withdrawn") pool.optOut() else release.complete(Unit)
+                    val final = updates.until { it.terminal }
+                    assertTrue(final.selectionReady)
+                    assertFalse(final.selectionOnly)
+                    assertEquals(if (outcome == "empty") 0 else 1, final.groups.ordinary().size)
+                    withTimeout(2_000) { job.await() }
+                    assertEquals(1, pool.queries.size)
+                    assertEquals(1, transport.streamCalls.get())
+                } finally { release.complete(Unit); job.cancelAndJoin() }
+            } }
+        }
+    }
+
+    @Test fun retiringAViewerOrCancellingTheRequestCannotSpendItsHeldSelection() = runBlocking {
+        for (switchProfile in listOf(true, false)) {
+            SourceIndexLifecycle.invalidate()
+            val started = CompletableDeferred<Unit>()
+            val stopped = CompletableDeferred<Unit>()
+            open().use { session -> PoolFixture({ session }, { _, _ ->
+                started.complete(Unit)
+                try { awaitCancellation() } finally { stopped.complete(Unit) }
+            }).use { pool ->
+                val updates = CopyOnWriteArrayList<StreamLoadUpdate>()
+                val held = CompletableDeferred<Unit>()
+                val job = async(Dispatchers.Default) {
+                    runCatching {
+                        repository(pool, { session }).streamUpdates(MediaType.SERIES, "tt123456", episode.id,
+                            wantedAddon = SourceIndexClient.GROUP_ADDON).collect {
+                            updates += it
+                            if (it.loaded == 2) held.complete(Unit)
+                        }
+                    }
+                }
+                try {
+                    withTimeout(2_000) { started.await(); held.await() }
+                    if (switchProfile) {
+                        session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")))
+                        assertTrue(withTimeout(2_000) { job.await() }.isFailure)
+                    } else job.cancelAndJoin()
+                    withTimeout(2_000) { stopped.await() }
+                    assertFalse(updates.any { it.selectionReady || it.selectionOnly })
+                    assertEquals(1, pool.queries.size)
+                } finally { job.cancelAndJoin() }
+            } }
         }
     }
 

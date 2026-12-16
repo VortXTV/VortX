@@ -356,7 +356,7 @@ class ServerEditionResumeTest {
         assertTrue("editionResume.selected(read.owner, captured, binding.server, automatic)" in repository)
         assertTrue("playable.copy(playbackContext = captured, startPositionMs = offset)" in repository)
         val detail = source("ui/viewmodel/DetailViewModel")
-        assertTrue("repo.mediaServerStreams(detail, episodeId)" in detail)
+        assertTrue("repo.mediaServerStreams(detail, episodeId, wantedAddon = wantedAddon)" in detail)
         assertTrue("repo.resolveExplicitPick(source, episode)" in detail)
     }
 }

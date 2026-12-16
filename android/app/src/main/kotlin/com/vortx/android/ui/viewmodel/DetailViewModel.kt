@@ -1705,6 +1705,7 @@ class DetailViewModel(
         episodeId: String?,
         forceRefresh: Boolean = false,
         randomPlay: RandomEpisodePlayTarget? = null,
+        switchAddon: String? = null,
     ) {
         dismissServerDownload()
         // A non-random request may never inherit the outgoing random auto-play latch.
@@ -1753,7 +1754,7 @@ class DetailViewModel(
         episodeBudgetJob?.cancel()
         automaticEpisodeBudget = null
         if (forceRefresh) torbox.reset(token.generation, clearCache = true)
-        sourceLoadJob = viewModelScope.launch { loadSources(episodeId, token, forceRefresh) }
+        sourceLoadJob = viewModelScope.launch { loadSources(episodeId, token, forceRefresh, switchAddon) }
         if (pendingAutoPick && episodeId != null) armAutomaticEpisodeBudget(token)
     }
 
@@ -1986,7 +1987,12 @@ class DetailViewModel(
     /// contributor lanes + the account cache badge fold in a beat later through the coalescer, the "sources
     /// stream in behind the hero" shape. Fail-soft: an add-on-load failure surfaces as [UiState.Error] and
     /// leaves any still-arriving contributor lane to be handled on the next load.
-    private suspend fun loadSources(episodeId: String?, request: SourceRequestFence.Token, forceRefresh: Boolean = false) {
+    private suspend fun loadSources(
+        episodeId: String?,
+        request: SourceRequestFence.Token,
+        forceRefresh: Boolean,
+        switchAddon: String?,
+    ) {
         try {
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         if (choosingDownloadSource && !isRouteAdmissionCurrent()) return
@@ -2013,6 +2019,14 @@ class DetailViewModel(
         // rebuild ranks against the real user prefs/pin (never the empty default, which would clobber the
         // globally-installed reading) and merges every lane in one pass.
         val advanceHint = pendingAdvanceHint
+        // Only a pending choice can wait for a preferred source. Browsing and explicit refresh
+        // keep their normal first-playable timing, including when media servers are configured.
+        val wantedAddon = when {
+            forceRefresh || episodeId == null || type != MediaType.SERIES -> null
+            advanceHint != null -> bingePreference()?.addon
+            pendingAutoPick -> sourceSticky.preference(id)?.addon
+            else -> switchAddon
+        }
         if (contentId != null) {
             torbox.refresh(imdb, season, episodeNum, request.generation)
         } else {
@@ -2048,13 +2062,13 @@ class DetailViewModel(
                 checkNotNull(repo as? NativeCatalogRepository).manualEpisodeStreams(detail, selected)
             } else if (repo is NativeCatalogRepository && detail != null && detail.id == metaId &&
                 detail.type == type && MediaServerRepository.hasServers) {
-                repo.mediaServerStreams(detail, episodeId)
+                repo.mediaServerStreams(detail, episodeId, wantedAddon = wantedAddon)
             } else repo.streamUpdates(
                 type = type,
                 id = metaId,
                 episodeId = episodeId,
                 rememberedQuality = advanceHint?.first,
-                wantedAddon = advanceHint?.let { bingePreference()?.addon },
+                wantedAddon = wantedAddon,
                 forceRefresh = forceRefresh,
             )
             updates.collect { update ->
@@ -2065,24 +2079,34 @@ class DetailViewModel(
                     episodeId == _selectedEpisodeId.value &&
                     sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
                 ) {
-                    // Keep locally bound server rows out of add-on contribution, pooling and cache probes.
-                    val (servers, providers) = update.groups.partition { group -> group.streams.any { it.isMediaServer } }
-                    sourceModel.setMediaServerGroups(servers)
-                    val raw = sourcePublicationBridge.accept(request, update.sourcePublicationId, providers)
+                    val raw = if (update.selectionOnly) {
+                        // A deadline releases the current choice. Keep the latest cache decorations
+                        // and never reintroduce revoked rows or run a second cache probe.
+                        if (update.sourcePublicationId == null ||
+                            sourcePublicationBridge.publicationId(request) != update.sourcePublicationId) return@collect
+                        sourcePublicationBridge.currentGroups(request) ?: return@collect
+                    } else {
+                        // Keep locally bound server rows out of add-on contribution, pooling and cache probes.
+                        val (servers, providers) = update.groups.partition { group -> group.streams.any { it.isMediaServer } }
+                        sourceModel.setMediaServerGroups(servers)
+                        sourcePublicationBridge.accept(request, update.sourcePublicationId, providers)
+                    }
                     // Immediate paint and the once-latched Smart Source pick share the same captured
                     // admission/title-match policy as the coalescer. Keep [raw] for model/capture/cache:
                     // contribution capture intentionally precedes viewer-only display filtering.
                     val displayRaw = SourceListModel.displayGroups(raw, ctx)
-                    if (displayRaw.isNotEmpty() || update.terminal) {
-                        sourcesReady = true
-                        _streams.value = UiState.Success(displayRaw)
+                    if (!update.selectionOnly) {
+                        if (displayRaw.isNotEmpty() || update.terminal) {
+                            sourcesReady = true
+                            _streams.value = UiState.Success(displayRaw)
+                        }
+                        sourceModel.setRawGroups(raw)
+                        partySettlement.value = request.takeIf { update.terminal && !update.timedOut && update.loaded == update.total }
+                        if (raw.isNotEmpty()) {
+                            runCacheCheck(raw, episodeId, season, episodeNum, request, ctx.contentId)
+                        }
                     }
-                    sourceModel.setRawGroups(raw)
-                    partySettlement.value = request.takeIf { update.terminal && !update.timedOut && update.loaded == update.total }
                     if (update.selectionReady) sourceSettlement.value = EpisodeSourceSettlement(request, settled = true)
-                    if (raw.isNotEmpty()) {
-                        runCacheCheck(raw, episodeId, season, episodeNum, request, ctx.contentId)
-                    }
                     // Smart Source Selection auto-pick (viewer opt-in, once per episode tap): play the
                     // best-ranked source of the FRESH raw groups straight away. Ranked directly (not via
                     // [bestSource]) because the assembly coalescer may still hold the previous episode's
@@ -2529,6 +2553,15 @@ class DetailViewModel(
         _selectedSeason.value = season
     }
 
+    // An explicit pick wins while a preferred provider is still loading, and after automatic
+    // selection has consumed its intent but is still waiting for the assembled ranking.
+    private fun retireAutomaticSourcePick() {
+        pendingAutoPick = false
+        pendingAdvanceHint = null
+        episodeBudgetJob?.cancel()
+        automaticEpisodeBudget = null
+    }
+
     /// Resolve a chosen source to a [Playable] and request playback. Drives a Resolving -> Ready /
     /// Failed transition so the row can show progress and a resolve failure surfaces instead of
     /// silently doing nothing.
@@ -2616,6 +2649,7 @@ class DetailViewModel(
             if (!manualPick || request.targetId != _selectedEpisodeId.value) return
             it.supplementalEpisodes.singleOrNull { row -> row.id == request.targetId } ?: return
         }
+        if (manualPick) retireAutomaticSourcePick()
         if (freshPlayback) resetPlaybackAudioIntent()
         if (freshPlayback) {
             failedHandlesByTarget.remove(_selectedEpisodeId.value ?: id)
@@ -2860,7 +2894,7 @@ class DetailViewModel(
         _selectedSeason.value = target.season
         pendingAutoPick = false
         pendingAdvanceHint = null
-        startSourceLoad(target.id)
+        startSourceLoad(target.id, switchAddon = if (automatic) null else bingePreference()?.addon)
         val request = sourceRequestFence.currentToken()
             ?: return Result.failure(IllegalStateException())
         val actionOwner = debridKeys.ownerToken()
@@ -3333,6 +3367,7 @@ class DetailViewModel(
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         if ((_streams.value as? UiState.Success)?.data == null) return
         val best = bestSource() ?: return
+        if (userPlay) retireAutomaticSourcePick()
         if (freshPlayback) resetPlaybackAudioIntent()
         if (freshPlayback) {
             failedHandlesByTarget.remove(_selectedEpisodeId.value ?: id)

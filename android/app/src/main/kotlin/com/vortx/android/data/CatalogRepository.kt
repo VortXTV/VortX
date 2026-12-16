@@ -152,6 +152,8 @@ data class StreamLoadUpdate(
     val selectionReady: Boolean = terminal || groups.isNotEmpty(),
     /** Opaque repository context for matching read-only invalidations; conveys no native binding authority. */
     val sourcePublicationId: String? = null,
+    /** The same publication just reached its preferred-source deadline. Do not submit its rows again. */
+    val selectionOnly: Boolean = false,
 )
 
 /// The seam between the UI and the engine. The Compose screens depend only on this interface, so the
@@ -430,10 +432,8 @@ interface CatalogRepository {
     /// [rememberedQuality] and manually chosen [wantedAddon], allowing a bounded wait for that provider;
     /// ordinary detail loads leave both null and keep the original first-playable timing.
     ///
-    /// [forceRefresh] drives "Re-find sources": the engine caches a title's stream groups, so a plain
-    /// re-Load of the same meta is a no-op with zero add-on HTTP. With it set the engine impl unloads the
-    /// MetaDetails model FIRST, so the Load re-queries every stream add-on fresh and expired/dead sources
-    /// are replaced. Default off: an ordinary detail load never pays that cost.
+    /// [forceRefresh] drives "Re-find sources". The native repository already starts a new
+    /// provider slot on every request. Refresh never inherits an automatic provider wait.
     suspend fun streams(
         type: MediaType,
         id: String,

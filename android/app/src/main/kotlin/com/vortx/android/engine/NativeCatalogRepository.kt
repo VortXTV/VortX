@@ -39,6 +39,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
@@ -221,6 +222,9 @@ internal class NativeCatalogRepository(
     private val addonVisibilityDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val editionResume: ServerEditionResume = ServerEditionResume(),
     private val addonRoutes: AddonUsenetStore? = null,
+    private val awaitPreferredPoolDeadline: suspend () -> Unit = {
+        delay((StreamRanking.WANTED_SOURCE_DEADLINE_SECONDS * 1_000).toLong())
+    },
     private val sessionProvider: () -> VortxNativeSession,
 ) : CatalogRepository, AuthRepository, PagedCatalogSearch {
     private data class CatalogSpec(val addon: VortxResourceAddon, val catalog: JSONObject) {
@@ -309,6 +313,7 @@ internal class NativeCatalogRepository(
         data class Indexer(val result: Result<NzbSourceAggregation>) : StreamEvent
         data class Pool(val result: NativeSourceIndexResult?) : StreamEvent
         data object PoolRevoked : StreamEvent
+        data object PoolPreferenceElapsed : StreamEvent
         data object ProvidersFinished : StreamEvent
     }
     // A foreground replacement (including adoption/rollback) retires pending downloads.
@@ -1530,7 +1535,10 @@ internal class NativeCatalogRepository(
     }
 
     override fun streamUpdates(type: MediaType, id: String, episodeId: String?, rememberedQuality: String?, wantedAddon: String?, forceRefresh: Boolean): Flow<StreamLoadUpdate> = flow {
-        sourceUpdates(sourceContext(type, id, episodeId, null, prepared = false)).collect { emit(it) }
+        // Every native load starts a new provider slot. A manual refresh has no inherited automatic
+        // preference. Remembered quality stays in ranking and cannot itself authorise a pool wait.
+        sourceUpdates(sourceContext(type, id, episodeId, null, prepared = false),
+            wantedAddon = wantedAddon.takeUnless { forceRefresh }).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 
     /** A tap supplies a constraint, never authority. Use the normal foreground request and
@@ -1597,7 +1605,7 @@ internal class NativeCatalogRepository(
 
     /** Keep server discovery on the foreground detail path. An opaque row gets exactly the
      * same native title, owner, episode and retirement checks as an add-on source. */
-    internal fun mediaServerStreams(detail: MetaDetail, episodeId: String?,
+    internal fun mediaServerStreams(detail: MetaDetail, episodeId: String?, wantedAddon: String? = null,
         lookup: suspend (String, Int?, Int?, String, Int?) -> List<MediaServerSelection> = MediaServerRepository::selections,
     ): Flow<StreamLoadUpdate> = flow {
         check(!detail.hasEpisodeChoices)
@@ -1613,12 +1621,13 @@ internal class NativeCatalogRepository(
         else emptyList()
         if (selections.isNotEmpty()) editionResume.prepare(context.read.owner)
         check(context.isCurrent()) { "Media server owner changed" }
-        sourceUpdates(context, servers = selections, serverEpisode = episode).collect { emit(it) }
+        sourceUpdates(context, servers = selections, serverEpisode = episode, wantedAddon = wantedAddon).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 
     private fun sourceUpdates(context: SourceContext, shown: MetaDetail? = null,
                               servers: List<MediaServerSelection> = emptyList(),
-                              serverEpisode: Episode? = null): Flow<StreamLoadUpdate> = flow {
+                              serverEpisode: Episode? = null,
+                              wantedAddon: String? = null): Flow<StreamLoadUpdate> = flow {
         synchronized(this@NativeCatalogRepository) {
             check(!context.started && !context.closed) { "Native source consumer already used" }
             context.started = true
@@ -1892,6 +1901,27 @@ internal class NativeCatalogRepository(
             var indexerJob: Job? = null
             var poolStarted = false
             var poolFinished = context.poolAdmission() == null
+            val wantsPool = type == MediaType.SERIES && !episodeId.isNullOrBlank() &&
+                wantedAddon.equals(com.vortx.android.singularity.SourceIndexClient.GROUP_ADDON, ignoreCase = true)
+            var preferenceTimer: Job? = null
+            var preferredWindowClosed = false
+            var held: StreamLoadUpdate? = null
+            suspend fun present(snapshot: StreamLoadUpdate) {
+                // Only the explicitly preferred participant may hold an otherwise ready decision.
+                // Its receipt, never a matching display name, releases the request. Paint every partial.
+                val waiting = wantsPool && !poolFinished && !preferredWindowClosed
+                // Required providers can spend this window too. Never start another 12 seconds
+                // when the final required provider or indexer finishes.
+                if (waiting && preferenceTimer == null &&
+                    (snapshot.selectionReady || snapshot.groups.any { group -> group.streams.any { !it.isYouTubeTrailer } })) {
+                    preferenceTimer = launch {
+                        awaitPreferredPoolDeadline()
+                        events.send(StreamEvent.PoolPreferenceElapsed)
+                    }
+                }
+                held = snapshot.takeIf { waiting && it.selectionReady }
+                emit(if (held != null) snapshot.copy(selectionReady = false) else snapshot)
+            }
             context.poolRevoked = { coordinatorScope.launch { runCatching { events.send(StreamEvent.PoolRevoked) } } }
             val ownerWatcher = launch {
                 session.updates.first { !session.accepts(read.owner) || sessionProvider() !== session }
@@ -1946,7 +1976,7 @@ internal class NativeCatalogRepository(
                                     }
                                 }
                             }
-                            snapshot?.let { emit(it) }
+                            snapshot?.let { present(it) }
                             event.accepted.complete(Unit)
                         }
                         is StreamEvent.Indexer -> { direct = event.result.getOrThrow(); indexerFinished = true }
@@ -1955,6 +1985,22 @@ internal class NativeCatalogRepository(
                             poolFinished = true
                         }
                         StreamEvent.PoolRevoked -> { context.poolResult = null; poolFinished = true }
+                        StreamEvent.PoolPreferenceElapsed -> {
+                            preferredWindowClosed = true
+                            val snapshot = held ?: continue
+                            held = null
+                            // Release only the decision from the latest admitted receipt. Rebuilding
+                            // the projection would repeat contribution and cache work. A later pool
+                            // response can still appear in the list without spending a second intent.
+                            val ticket = lastTicket ?: continue
+                            check(context.isCurrent()) { "Native source owner changed" }
+                            session.publishIfLatestReceipt(slot, read.owner, lastUpdate.pages, ticket) {
+                                coroutine.ensureActive()
+                                check(sessionProvider() === session && synchronized(this@NativeCatalogRepository) { !context.closed })
+                                snapshot.copy(selectionOnly = true)
+                            }?.let { emit(it) }
+                            continue
+                        }
                         StreamEvent.ProvidersFinished -> {
                             providersFinished = true
                             // No current approved metadata: suppress, rather than retarget, the query.
@@ -1967,11 +2013,12 @@ internal class NativeCatalogRepository(
                         // Defer that one partial; the queued callback will publish the retained direct
                         // result with the newer receipt. Slot/owner replacement still throws.
                         lastTicket?.let { ticket ->
-                            publish(lastUpdate, ticket, providersFinished && indexerFinished && poolFinished)?.let { emit(it) }
+                            publish(lastUpdate, ticket, providersFinished && indexerFinished && poolFinished)?.let { present(it) }
                         }
                     }
                 }
             } finally {
+                preferenceTimer?.cancel()
                 providers.cancel(); indexerJob?.cancel(); ownerWatcher.cancel(); events.cancel()
                 context.poolJob?.cancel()
                 context.poolRevoked = null
