@@ -551,6 +551,10 @@ enum EmbeddedNzbIntegration {
     }
 
     static func main() async throws {
+        if ProcessInfo.processInfo.arguments.contains("--fixture-recovery") {
+            try await AppleDownloadRepairTests.run()
+            return
+        }
         if let mode = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--fixture-limits-") }) {
             try await localLaunch(mode)
             return

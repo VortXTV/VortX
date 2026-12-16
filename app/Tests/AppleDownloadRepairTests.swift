@@ -1,0 +1,165 @@
+import Foundation
+import CryptoKit
+import os
+
+extension UsenetProviderStore {
+    static func loadEnabledServers(ownerCapture capture: CredentialScopeRegistry.Capture) -> [UsenetProviderServer]? {
+        // SwiftUI form is type-checked here. Session probes never read user credentials.
+        preconditionFailure("session probe read credentials")
+    }
+}
+
+enum AppleDownloadRepairTests {
+    private final class Fake: Sendable {
+        let mode: String
+        let events = OSAllocatedUnfairLock(initialState: [String]())
+        let live = OSAllocatedUnfairLock(initialState: true)
+        let key = String(repeating: "a", count: 32), post = String(repeating: "c", count: 64)
+        let movie = Data([0, 0, 0, 0, 102, 116, 121, 112] + Array(repeating: UInt8(3), count: 120))
+        var digest: String { SHA256.hash(data: movie).map { String(format: "%02x", $0) }.joined() }
+        init(_ mode: String) { self.mode = mode }
+        var calls: [String] { events.withLock { $0 } }
+        func record(_ event: String) { events.withLock { $0.append(event) } }
+        func control(_ input: Data, _ body: Data) -> Data? {
+            let request = try! JSONSerialization.jsonObject(with: input) as! [String: Any]
+            let op = request["op"] as! String
+            record(op)
+            func json(_ object: [String: Any]) -> Data { try! JSONSerialization.data(withJSONObject: object) }
+            switch op {
+            case "startRecovery":
+                precondition(Set(request.keys) == ["op", "version", "challenge"] && body.isEmpty)
+                return json(["kind": "launched", "port": 0, "version": 1, "runtime": String(repeating: "1", count: 48),
+                             "challenge": request["challenge"]!, "capabilities": ["downloadRecovery": mode == "old" ? 2 : 1,
+                                  "selectedGapBytes": 1], "operations": ["attach", "stop", "retire", "poll", "cancel",
+                                  "submit", "abandon", "remove"]])
+            case "attach": return json(["kind": "attached", "owner": String(repeating: "2", count: 16)])
+            case "submit":
+                precondition(request["route"] as? String == "saved" && request["requestedBytes"] as? Int == 0 &&
+                             request["freeBytes"] == nil)
+                let fields = try! JSONSerialization.jsonObject(with: body) as! [String: Any]
+                precondition(Set(fields.keys) == ["operationId", "downloadRecovery", "nzbUrl", "servers", "segmentHealth", "fileIdx"])
+                precondition(fields["downloadRecovery"] as? Int == 1 && fields["fileIdx"] as? Int == 3)
+                var reply: [String: Any] = ["key": key, "postHash": mode == "post" ? "wrong" : post,
+                    "segmentHealth": ["missingParts": mode == "healthy" ? 0 : 1], "selectedGapBytes": mode == "oversize" ? 128 : 4]
+                if mode == "no-gap" { reply["selectedGapBytes"] = nil }
+                if mode == "fraction" { reply["selectedGapBytes"] = 4.5 }
+                return json(["kind": "reply", "status": 200, "body": reply])
+            case "remove": return json(["kind": mode == "remove" ? "unknown" : "removed"])
+            case "cancel": return json(["kind": "cancelled"])
+            case "retire": return json(["kind": "retired"])
+            case "stop": return json(["kind": mode == "stop" ? "unknown" : "stopped"])
+            default: preconditionFailure("unexpected operation")
+            }
+        }
+
+        func repair(_ data: Data, _ original: Data, _ parity: Data) -> Data? {
+            record("solve")
+            let fields = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+            precondition(Set(fields.keys) == ["version", "runtime", "owner", "operationId", "key", "postHash",
+                                             "sha256", "requestedBytes", "freeBytes"])
+            precondition(fields["sha256"] as? String == digest && fields["postHash"] as? String == post)
+            precondition(original.count == movie.count && parity.count == 64)
+            if mode == "revoked" { live.withLock { $0 = false } }
+            return mode == "corrupt" ? original : movie
+        }
+    }
+
+    @MainActor
+    static func sessionChecks() async {
+        let access = UsenetRepairAccess.shared
+        let fake = Fake("success")
+        let service = UsenetDownloadRepair {
+            ProtectedNzbControl(recovery: fake.repair, call: fake.control)
+        }
+        let credentials = CredentialScopeRegistry.shared.capture()
+        MobileProbe.setEnabled(false)
+        await access.enable(credentials, service: service)
+        precondition(access.grant == nil && fake.calls.isEmpty)
+        MobileProbe.setEnabled(true)
+        if ProcessInfo.processInfo.arguments.contains("-stremiox-no-server") {
+            await access.enable(credentials, service: service)
+            precondition(access.grant == nil && fake.calls.isEmpty, "server disable must suppress repair")
+            return
+        }
+        let profiles = ProfileStore.shared
+        profiles.active?.isKids = true
+        await access.enable(credentials, service: service)
+        precondition(access.grant == nil && fake.calls.isEmpty)
+        profiles.active?.isKids = false
+        for change in ["disable", "switch", "providers", "gate", "credential"] {
+            await access.enable(credentials, service: service)
+            guard let grant = access.grant else { preconditionFailure("missing grant") }
+            precondition(access.accepts(grant) && grant.current())
+            switch change {
+            case "disable": access.disable()
+            case "switch": LegacyWatchOwnership.epoch.withLock { $0 = UUID() }
+            case "providers": UsenetLocalResolver.providersChanged()
+            case "gate": MobileProbe.setEnabled(false); MobileProbe.setEnabled(true)
+            default: CredentialScopeRegistry.shared.retire()
+            }
+            precondition(!grant.current() && !access.accepts(grant))
+        }
+        precondition(!fake.calls.contains("submit"))
+        access.disable()
+    }
+
+    static func run() async throws {
+        await sessionChecks()
+        if ProcessInfo.processInfo.arguments.contains("-stremiox-no-server") {
+            print("PASS server disable prevents any local repair probe")
+            return
+        }
+        precondition(!UsenetDownloadRepair.validSelection(.init()))
+        precondition(!UsenetDownloadRepair.validSelection(.init(fileIdx: -1)))
+        precondition(!UsenetDownloadRepair.validSelection(.init(fileMustInclude: "  ")))
+        precondition(!UsenetDownloadRepair.validSelection(.init(episode: .init(season: 1, episode: 0))))
+        precondition(UsenetDownloadRepair.validSelection(.init(fileIdx: 0)))
+        precondition(UsenetDownloadRepair.validSelection(.init(episode: .init(season: 0, episode: 1))))
+        let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]!)
+        let sample = root.appendingPathComponent("original")
+        let alias = root.appendingPathComponent("alias")
+        let bytes = Data(repeating: 7, count: 64)
+        try bytes.write(to: sample)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: sample)
+        precondition(UsenetDownloadRepair.readLocal(sample) { $0 == 64 } == bytes)
+        precondition(UsenetDownloadRepair.readLocal(sample) { _ in false } == nil)
+        precondition(UsenetDownloadRepair.readLocal(alias) { _ in true } == nil)
+        precondition(UsenetDownloadRepair.readLocal(root) { _ in true } == nil)
+        let nonlocal = URL(string: "https://fixture.invalid/document")!
+        precondition(UsenetDownloadRepair.readLocal(nonlocal) { _ in true } == nil)
+        try FileManager.default.removeItem(at: alias)
+        try FileManager.default.removeItem(at: sample)
+        for mode in ["old", "no-gap", "fraction", "oversize", "post", "healthy", "healthy-file", "read-failure",
+                     "full", "bad-parity", "revoked", "corrupt", "remove", "stop", "success"] {
+            let fake = Fake(mode)
+            let recovery = UsenetDownloadRepair {
+                ProtectedNzbControl(recovery: fake.repair, call: fake.control)
+            }
+            let result = await recovery.repair(
+                link: "https://index.invalid/file", servers: ["nntps://u:p@news.invalid:563/2"],
+                selection: .init(fileIdx: 3), digest: fake.digest,
+                read: { parity, accepts in
+                    guard accepts(parity ? 64 : 128) else { return nil }
+                    fake.record(parity ? "parity" : "original")
+                    if parity {
+                        return mode == "bad-parity" ? Data(count: 64) : Data("PAR2\0PKT".utf8) + Data(count: 56)
+                    }
+                    if mode == "read-failure" { return nil }
+                    return mode == "healthy-file" ? fake.movie : Data(count: 128)
+                }, disk: { (nil, mode == "full" ? 32 : 4000) }, current: { fake.live.withLock { $0 } })
+            precondition((result != nil) == (mode == "success"), "incorrect result for \(mode)")
+            if let result { precondition(result.data == fake.movie && result.container == "mp4") }
+            if ["old", "no-gap", "fraction", "oversize", "post", "healthy", "full"].contains(mode) {
+                precondition(!fake.calls.contains("original"), "early read for \(mode)")
+            }
+            if ["healthy-file", "read-failure"].contains(mode) { precondition(!fake.calls.contains("parity")) }
+            if fake.calls.contains("startRecovery") { precondition(fake.calls.contains("stop")) }
+            if fake.calls.contains("submit") { precondition(fake.calls.contains("retire")) }
+            if mode == "success" {
+                precondition(fake.calls == ["startRecovery", "attach", "submit", "original", "parity",
+                                             "solve", "remove", "retire", "stop"])
+            }
+        }
+        print("PASS Apple local recovery, strict capability, selected damage, lazy documents and verified teardown")
+    }
+}

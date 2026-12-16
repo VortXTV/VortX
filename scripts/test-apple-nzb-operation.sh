@@ -227,9 +227,12 @@ if [[ $protected_test == 1 ]]; then
     app/SourcesShared/NativeTransportPolicy.swift "$nzb_operation_dir/client.swift" "${additional_sources[@]}" \
     app/SourcesShared/OwnerHistoryExactJSON.swift app/SourcesShared/ProtectedNzbControl.swift app/SourcesShared/ProtectedNzbSession.swift \
     "$nzb_operation_dir/ProtectedFixture.swift" "$nzb_operation_dir/MobileServer.swift" \
-    app/Tests/AppleProtectedNzbIntegrationTests.swift -o "$nzb_operation_dir/embedded"
+    app/SourcesShared/UsenetDownloadRepair.swift app/SourcesiOS/UsenetRepairView.swift \
+    app/Tests/AppleDownloadRepairTests.swift app/Tests/AppleProtectedNzbIntegrationTests.swift -o "$nzb_operation_dir/embedded"
   export VORTX_TEST_NATIVE_CACHES="$PWD/$nzb_operation_dir"
   "$nzb_operation_dir/embedded"
+  "$nzb_operation_dir/embedded" --fixture-recovery
+  "$nzb_operation_dir/embedded" --fixture-recovery -stremiox-no-server
   "$nzb_operation_dir/embedded" --fixture-limits-request
   "$nzb_operation_dir/embedded" --fixture-limits-consume
   "$nzb_operation_dir/embedded" --fixture-limits-spent

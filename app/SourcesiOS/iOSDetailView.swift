@@ -3107,6 +3107,7 @@ struct iOSDetailView: View {
             sessionAudioLanguages: sourceList.sessionAudioLanguages,
             onSessionAudioLanguageChange: { sourceList.sessionAudioLanguages = $0 },
             download: movieDownloadHandler,
+            allowsSourceDownload: { sourcesOwner.allows($0) },
             isSuspended: suspended,
             refind: refindEnabled ? { refindMovieSources() } : nil,
             quickFilters: sourceList.quickFilters,
@@ -6573,6 +6574,7 @@ struct iOSEpisodeStreams: View {
             onSessionAudioLanguageChange: { sourceList.sessionAudioLanguages = $0 },
             download: episodeDownloadHandler,
             downloadWithAddon: episodeDownloadWithAddonHandler,
+            allowsSourceDownload: { sourcesOwner.allows($0) },
             isSuspended: presentation != nil,
             refind: refindEnabled ? { refindEpisodeSources() } : nil,
             quickFilters: sourceList.quickFilters,
@@ -8011,6 +8013,8 @@ struct iOSSourceList: View {
     /// affordance renders. `url` is resolved by the caller EXACTLY as the play path resolves it.
     var download: ((CoreStream, URL) -> Void)? = nil
     var downloadWithAddon: ((CoreStream, URL, String) -> Void)? = nil
+    /// Recheck the owner that requested this list. A later sign-in cannot authorise old sources.
+    var allowsSourceDownload: ((CoreStream) -> Bool)? = nil
     /// Set true by the detail page while a full-screen player (or trailer) cover is up. On macOS the detail
     /// tree stays MOUNTED behind the player (MacRootPlayerOverlay only sets opacity 0 + disabled, it does not
     /// unmount), and on tvOS the equivalent shell stays mounted too, so this hidden list keeps re-evaluating
@@ -8028,6 +8032,43 @@ struct iOSSourceList: View {
     var refind: (() -> Void)? = nil
     var quickFilters = SourceQuickFilterPolicy.Selection()
     var onQuickFiltersChange: (@MainActor (SourceQuickFilterPolicy.Selection) -> Void)? = nil
+
+    #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+    private struct RepairChoice: Identifiable {
+        let id = UUID()
+        let grant: UsenetRepairAccess.Grant
+        let origin: SourceOrigin
+        let stream: CoreStream
+        let meta: PlaybackMeta
+        let link: String
+        let selection: UsenetNodeClient.Selection
+    }
+    @State private var repairChoice: RepairChoice?
+
+    private func repairChoice(for stream: CoreStream, origin: SourceOrigin) -> RepairChoice? {
+        guard !isSuspended, stream.isUsenet, stream.infoHash == nil, stream.externalUrl == nil,
+              stream.ytId == nil, stream.vortxProvider == nil, stream.servers?.isEmpty != false,
+              let grant = UsenetRepairAccess.shared.grant, UsenetRepairAccess.shared.accepts(grant),
+              let base = origin.engineBase, UsenetDownloadRepair.validLink(base),
+              let meta = playbackMeta, !meta.libraryId.isEmpty, !meta.videoId.isEmpty,
+              allowsSourceDownload?(stream) == true else { return nil }
+        let links = [stream.nzbUrl].compactMap { $0 } + (stream.nzbUrls ?? [])
+        guard links.count == 1, let link = links.first, UsenetDownloadRepair.validLink(link) else { return nil }
+        var file = UsenetNodeClient.Selection(fileIdx: stream.fileIdx, fileMustInclude: stream.fileMustInclude)
+        if isEpisode {
+            guard meta.type == "series", let season = meta.season, let episode = meta.episode else { return nil }
+            file.episode = .init(season: season, episode: episode)
+        } else if meta.type != "movie" { return nil }
+        guard UsenetDownloadRepair.validSelection(file) else { return nil }
+        return RepairChoice(grant: grant, origin: origin, stream: stream, meta: meta, link: link, selection: file)
+    }
+
+    private func isSelected(_ choice: RepairChoice) -> Bool {
+        !isSuspended && choice.meta == playbackMeta && download != nil && allowsSourceDownload?(choice.stream) == true
+            && UsenetRepairAccess.shared.accepts(choice.grant)
+            && SourceOrigin.current(for: choice.stream, clicked: choice.origin, groups: groups) != nil
+    }
+    #endif
 
     @FocusState private var sourceSearchFocused: Bool
     @StateObject private var cloudSession = CloudSourceSession()
@@ -8372,6 +8413,12 @@ struct iOSSourceList: View {
             }
             selectedSourceAddon = sourceFilter
         }
+        #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+        .sheet(item: $repairChoice) { choice in
+            UsenetRepairView(grant: choice.grant, link: choice.link, selection: choice.selection,
+                             selected: isSelected(choice))
+        }
+        #endif
         .alert("External player unavailable", isPresented: $showExternalPlayerError) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -8806,6 +8853,14 @@ struct iOSSourceList: View {
                             if let downloadWithAddon { downloadWithAddon(stream, url, addon) }
                             else { download(stream, url) }
                         } label: { Label("Download", systemImage: "arrow.down.circle") }
+                        #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+                        if let choice = repairChoice(for: stream, origin: origin) {
+                            Button {
+                                guard isSelected(choice) else { return }
+                                repairChoice = choice
+                            } label: { Label("Repair a local download…", systemImage: "wrench.and.screwdriver") }
+                        }
+                        #endif
                     }
                 }
                 // A visible per-row Download affordance (the context menu carries the same action for

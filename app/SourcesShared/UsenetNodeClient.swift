@@ -303,7 +303,7 @@ enum UsenetNodeClient {
 
     /// Reject malformed names and prohibited literals before building a partial
     /// route. The transport must still enforce its own DNS and connection policy.
-    private static func eligibleHost(_ raw: String) -> Bool {
+    static func eligibleHost(_ raw: String) -> Bool {
         var host = raw.lowercased()
         if host.hasSuffix(".") { host.removeLast() }
         guard !host.isEmpty, host.utf8.count <= 253,
