@@ -7,6 +7,9 @@ import org.json.JSONObject
 /** Queries may veto work. The host keeps all credentials, leases and source identities. */
 internal object SourceDecisions {
     val orderingEnabled get() = RemoteConfig.isFeatureOn("sourceOrderPolicy", false)
+    val creationEnabled get() = RemoteConfig.isFeatureOn("ownedResolution", false)
+    val repairEnabled get() = RemoteConfig.isFeatureOn("playbackRepair", false)
+    val warmingEnabled get() = RemoteConfig.isFeatureOn("directMediaWarm", false)
 
     private inline fun permits(key: String, action: String, input: () -> JSONObject): Boolean {
         if (!RemoteConfig.isFeatureOn(key, false)) return true

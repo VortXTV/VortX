@@ -1,6 +1,7 @@
 package com.vortx.android.debrid
 
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.engine.SourceDecisions
 import com.vortx.android.usenet.AddonUsenetSelection
 import kotlin.coroutines.EmptyCoroutineContext
 import android.util.Log
@@ -369,6 +370,8 @@ internal class DebridResolver(
         }
         return withContext(Dispatchers.IO + ProviderCredential(DebridService.TOR_BOX, snapshot) +
             (routes ?: EmptyCoroutineContext)) {
+            if (SourceDecisions.repairEnabled && !SourceDecisions.renew(source.current(), proof.transfer, proof.file.id,
+                    sameSource = hashes.any { it.equals(proof.hash, true) })) throw DebridException.NotCached
             retainAdmission(proof.owner, proof.revision)
             val item = requestForOwner(proof.owner) { usenetItem(usenetBase, snapshot.key, proof.transfer, proof.hash) }
             val files = usenetLook(item, null).files ?: throw DebridException.NotReady
@@ -395,6 +398,8 @@ internal class DebridResolver(
         val credential = credential(service, expectedOwner)
         if (credential.revision != expectedCredentialRevision) throw DebridException.OwnerChanged
         return withContext(Dispatchers.IO + ProviderCredential(service, credential)) {
+            if (SourceDecisions.repairEnabled && !SourceDecisions.renew(keys.isCurrent(expectedOwner), torrentId, fileId,
+                    sameSource = expectedFile == null || expectedFile.id == fileId)) throw DebridException.NotCached
             withBreaker(service.id, hash, ProviderCircuitBreaker.Phase.DOWNLOAD) {
                 val item = requestForOwner(expectedOwner) { torBoxItem(TORBOX_BASE, credential.key, torrentId) }
                 val selected = torBoxSelection(item, hash, torrentId, episode, fileIdx, expectedFile?.id)
@@ -410,9 +415,15 @@ internal class DebridResolver(
         buildMagnet(infoHash.trim().lowercase(), trackers)
 
     private suspend fun reserveCreate(kind: String, hash: String?, episode: Episode?, fileIdx: Int?, pattern: String? = null) {
-        if (!claimProviderPlay()) throw DebridException.NotCached
+        val explicit = claimProviderPlay()
+        if (!explicit) throw DebridException.NotCached
         val context = currentCoroutineContext()
         val credential = context[ProviderCredential] ?: throw DebridException.OwnerChanged
+        // Existing jobs never enter this path. A positive answer still has to claim the
+        // exact request atomically in the vault, which is authoritative for pending work.
+        if (SourceDecisions.creationEnabled && !SourceDecisions.create(
+                current = context[ProviderPlay]?.current?.invoke() == true,
+                explicit = explicit, pending = false, owned = false)) throw DebridException.NotCached
         // Without a supplied NZB identifier use a conservative file/episode veto. A link may contain credentials.
         val release = ProviderSubmissionReceipt.digest(kind, hash, episode?.season, episode?.episode, fileIdx, pattern)
         if (!keys.reserveSubmission(credential.service, credential.snapshot, context[ProviderPlay]?.profile, release))

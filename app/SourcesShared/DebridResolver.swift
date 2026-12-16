@@ -307,6 +307,13 @@ enum DebridSubmissionReceipt {
             guard let saved = try? JSONDecoder().decode([String: TimeInterval].self, from: Data(text.utf8)) else { return false }
             receipts = saved.filter { $0.value > now }
         }
+        #if canImport(VortxEngine)
+        if SourceDecisions.creationEnabled {
+            // A grant is installed only for a deliberate play, after the existing-job route.
+            guard SourceDecisions.create(current: current(), explicit: DebridResolve.submissionOwner != nil,
+                                         pending: receipts[target] != nil, owned: false) else { return false }
+        }
+        #endif
         guard receipts[target] == nil else { return false }
         receipts[target] = now + 5 * 60
         guard let data = try? JSONEncoder().encode(receipts) else { return false }
@@ -576,6 +583,14 @@ actor TorBoxResolver: DebridResolving {
                        episode: DebridEpisode?, requiresSemanticSelection: Bool) async throws -> DebridPlaybackRef {
         let hash = infoHash.lowercased()
         guard !hash.isEmpty, fileId == nil || torrentId != nil else { throw DebridError.noMatchingFile }
+        #if canImport(VortxEngine)
+        if SourceDecisions.repairEnabled, let torrentId, let fileId {
+            try await DebridResolve.validateContinuation()
+            guard SourceDecisions.renew(current: !Task.isCancelled, transfer: torrentId, file: fileId,
+                                        sameSource: !hash.isEmpty) else { throw DebridError.notCached }
+            try await DebridResolve.validateContinuation()
+        }
+        #endif
         let item: Item?
         if let torrentId {
             item = try await fetchItem(id: torrentId)

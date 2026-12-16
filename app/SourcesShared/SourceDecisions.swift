@@ -4,6 +4,8 @@ import Foundation
 enum SourceDecisions {
     static var orderingEnabled: Bool { enabled("sourceOrderPolicy") }
     static var warmingEnabled: Bool { enabled("directMediaWarm") }
+    static var creationEnabled: Bool { enabled("ownedResolution") }
+    static var repairEnabled: Bool { enabled("playbackRepair") }
 
     private static func enabled(_ key: String) -> Bool {
         RemoteConfig.snapshot.isFeatureOn(key, default: false)
