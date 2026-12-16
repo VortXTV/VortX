@@ -2344,6 +2344,7 @@ class DetailViewModel(
                     else -> return@launch
                 }
                 fun current() = sourceModel.state.value === sample && sourcesReady && isRouteAdmissionCurrent() &&
+                    ProfileStore.sharedOrNull()?.activeIsKids == false &&
                     episodeId == _selectedEpisodeId.value && cacheCheckGate.isCurrent(cacheGeneration) &&
                     sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
                     PlaybackOwnerEpoch.isCurrent(playbackOwner) && debridKeys.isCurrent(owner) &&

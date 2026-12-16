@@ -524,6 +524,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             }.value
             guard let message, let self, let core, let debridCache, VXProbe.enabled, SourceDecisions.settlementEnabled,
                   self.generation == generation, self.core === core, self.debridCache === debridCache,
+                  !self.context.isKids, !ProfileStore.activeIsKids(),
                   self.publishedIdentity == self.outputIdentity(for: self.context),
                   core.streamsEpoch == signature.streamsEpoch, debridCache.fileHitGeneration == cacheGeneration,
                   DebridKeys.shared.revision == revision, target.stillOwnsCurrentContext(core: core) else { return }
