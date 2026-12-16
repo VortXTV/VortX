@@ -411,8 +411,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
             runCatching {
                 val preferences = getSharedPreferences(UsenetReleaseMemory.PREFERENCES_FILE, Context.MODE_PRIVATE)
                 val memory = UsenetReleaseMemory(UsenetReleaseMemory.PreferencesStorage(preferences))
-                UsenetReleaseMemory.install(memory)
-                memory.setReleaseOutcomes(RemoteConfig.isFeatureOn("releaseOutcomes", false))
+                RemoteConfig.installReleaseMemory(memory)
                 installUsenetOutcomeLookups(memory)
             }.onFailure { Log.w(TAG, "Usenet release memory unavailable; sources rank as before") }
         }

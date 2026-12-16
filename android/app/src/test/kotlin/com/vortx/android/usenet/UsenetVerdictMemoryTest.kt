@@ -1,5 +1,7 @@
 package com.vortx.android.usenet
 
+import org.json.JSONObject
+import com.vortx.android.config.RemoteConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -37,6 +39,46 @@ class UsenetVerdictMemoryTest {
     }
 
     private fun memory(saved: Saved = Saved(), now: () -> Long = { start }) = UsenetReleaseMemory(saved, now = now)
+
+    @Test
+    fun installingAConfigReconcilesEachLocalFeatureAndRevokesPendingRepair() {
+        val validate = RemoteConfig::class.java.getDeclaredMethod("validate", JSONObject::class.java)
+            .apply { isAccessible = true }
+        val install = RemoteConfig::class.java.getDeclaredMethod("installSnapshot", RemoteConfig.Snapshot::class.java)
+            .apply { isAccessible = true }
+        val before = RemoteConfig.current()
+        val previousMemory = UsenetReleaseMemory.installed()
+        fun update(key: String? = null) {
+            val features = JSONObject()
+            if (key != null) features.put(key, false)
+            install.invoke(RemoteConfig, validate.invoke(RemoteConfig, JSONObject().put("features", features)))
+        }
+        try {
+            val memory = UsenetReleaseMemory(Saved(), nativeFeatures = 7)
+            update("releaseOutcomes")
+            RemoteConfig.installReleaseMemory(memory)
+            assertFalse(memory.releaseOutcomes)
+            update()
+            assertTrue(memory.releaseOutcomes)
+            update("releaseOutcomes")
+            assertFalse(memory.releaseOutcomes)
+            update()
+            assertTrue(memory.releaseOutcomes)
+            for (key in listOf("verifiedArchiveRepair", "protectedUsenetControl", RepairOptIn.FLAG)) {
+                val previous = RepairOptIn.local.revision()
+                update(key)
+                assertTrue(key, previous !== RepairOptIn.local.revision())
+                assertFalse(RepairOptIn.enabled(RemoteConfig.current()))
+                val revoked = RepairOptIn.local.revision()
+                update()
+                assertTrue(RepairOptIn.enabled(RemoteConfig.current()))
+                assertTrue(revoked === RepairOptIn.local.revision())
+            }
+        } finally {
+            UsenetReleaseMemory.install(previousMemory)
+            install.invoke(RemoteConfig, before)
+        }
+    }
 
     @Test
     fun scopedPlaybackNeedsACapableLocalEngineAndAnEnabledSwitch() {
