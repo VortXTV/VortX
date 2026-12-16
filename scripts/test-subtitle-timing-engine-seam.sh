@@ -157,6 +157,15 @@ for (const forbidden of ['setSubtitleTrack(', 'MPVProperty.sid', '"sid"', 'mount
 expect('a new load forgets the automatic raw tracks',
   body(mpv, '    private func resetSubtitleTimingSeam()').includes('automaticSubtitleTracks = [:]'));
 
+// Off can retire preparation after the raw track appeared, before alignment finishes.
+const mountedIdentity = body(mpv, '    func isMountedAddonSubtitle(');
+const adoptedAt = mountedIdentity.indexOf('mountedSubtitleTracks[SubtitleMountID(subtitleKey: key, base: .original)]');
+expect('the current load and its adopted original take priority over a saved receipt',
+  mountedIdentity.includes('activeLoadToken == load') && adoptedAt >= 0 &&
+  adoptedAt < mountedIdentity.indexOf('originalSubtitleMounts.reusable('));
+expect('identifying an existing track never consults the cancelled preparation or opens its bytes',
+  !/snapshot|permitsUse|externalBytes|localFile/.test(mountedIdentity));
+
 // Review fix: an attempt on the raw file this load already mounted (Back to automatic timing) selects that track
 // again and never adds the file a second time; the kept mount is recorded before the mounted announcement and a
 // new load forgets it.

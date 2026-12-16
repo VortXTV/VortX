@@ -6528,11 +6528,12 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func isMountedAddonSubtitle(track: Int, load: PlayerLoadToken, url: URL, key: String) -> Bool {
-        guard activeLoadToken == load else { return false }
-        if let receipt = originalSubtitleMounts.reusable(url: url.absoluteString, load: load) {
-            return receipt.trackID == Int64(track) && receipt.snapshot.permitsUse()
+        guard track >= 0, activeLoadToken == load else { return false }
+        // Off can stop alignment after the row is mounted. This identifies the track only.
+        if let adopted = mountedSubtitleTracks[SubtitleMountID(subtitleKey: key, base: .original)] {
+            return adopted == track
         }
-        return mountedSubtitleTracks[SubtitleMountID(subtitleKey: key, base: .original)] == track
+        return originalSubtitleMounts.reusable(url: url.absoluteString, load: load)?.trackID == Int64(track)
     }
 
     func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool {
