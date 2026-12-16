@@ -1578,7 +1578,16 @@ enum StreamRanking {
             }
         }
         // The optional fallback can restore only rows admitted by all ordinary/parental filters.
-        let groups = titleMatched(admitted, target: titleMatch, threshold: titleMatchThreshold)
+        var groups = titleMatched(admitted, target: titleMatch, threshold: titleMatchThreshold)
+        if !manualOnlyGroups.isEmpty, groups.allSatisfy({ manualOnlyGroups.contains($0.id) }) {
+            // Without the pending file every settled row missed the optional
+            // title filter. Preserve that fallback until all servers reply.
+            let matched = groups
+            groups = admitted.compactMap { group in
+                guard manualOnlyGroups.contains(group.id) else { return group }
+                return matched.first { $0.id == group.id }
+            }
+        }
         let releases = preferences.releases
         let ranked: [CoreStreamSourceGroup]
         if prefs.useAddonOrder { ranked = knownDeadLast(groups, in: releases) }

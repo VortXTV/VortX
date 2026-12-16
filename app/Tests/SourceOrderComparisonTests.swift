@@ -295,6 +295,14 @@ struct VortxCABI: VortxRuntimeABI {
             preferences: displayWorker, continuity: nil, pin: nil, sticky: nil,
             providerPenalty: nil, debridCachedHashes: [], manualOnlyGroups: ["waiting"])
         require(mixed.0.count == 2 && mixed.1 == first, "the waiting server leaves eligible settled picks intact")
+        let fallback = try row("Unrelated.Movie.2021.1080p.WEB-DL")
+        let matching = try row("Ocean.Festival.2026.2160p.WEB-DL")
+        let strict = StreamRanking.capturedPresentation([group([fallback]), group([matching], id: "pending")],
+            preferences: displayWorker, continuity: nil, pin: nil, sticky: nil,
+            providerPenalty: nil, debridCachedHashes: [],
+            titleMatch: SourceTitleMatch.Target(title: "Private Ocean Festival", year: 2026),
+            titleMatchThreshold: 90, manualOnlyGroups: ["pending"])
+        require(strict.0.count == 2 && strict.1 == fallback, "a provisional title match cannot hide the only settled fallback")
         let third = try row("1080p WEB-DL", file: 3, hash: "instant")
         let hidden = try row("hidden 2160p")
         let cam = try row("1080p CAM")
