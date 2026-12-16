@@ -422,7 +422,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             canDownload = o.opt("CanDownload") as? Boolean,
             canPlay = o.opt("PlayAccess") == "Full" && (!o.has("MediaSourceCount") ||
                 o.opt("MediaSourceCount") == sources?.length()),
-            etag = if (kind == MediaServerKind.JELLYFIN) (o.opt("Etag") as? String)?.takeIf { it.isNotBlank() } else null,
+            etag = (o.opt("Etag") as? String)?.takeIf { it.isNotBlank() },
         )
     }
 

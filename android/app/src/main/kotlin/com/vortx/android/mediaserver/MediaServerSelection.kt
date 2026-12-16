@@ -10,11 +10,14 @@ import org.json.JSONArray
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
+internal val serverItemGuid = Regex("[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
 /** Process-only evidence for rechecking the original against the current server and its download policy. */
 internal class MediaServerOriginal(
     val config: MediaServerConfig,
     val hit: MediaServerHit,
     val rowId: String,
+    val plex: PlexDownloadPart?,
     val current: () -> Boolean,
     val refusal: (Int) -> Unit,
 ) {
@@ -57,11 +60,22 @@ internal class MediaServerSelection(
             config.id == hit.serverId && config.kind == hit.kind && hit.partCount == 1 && current() && mounted()
 
     fun originalDownload(source: StreamSource, mounted: () -> Boolean): MediaServerOriginal? {
-        if (!accepts(source, mounted) || config.kind != MediaServerKind.JELLYFIN ||
-            hit.canDownload != true || hit.mediaSourceCount != 1 || hit.sizeBytes == null || hit.sizeBytes <= 0 ||
-            hit.itemId != hit.mediaSourceId || hit.itemId != hit.editionId || hit.itemId != hit.partId ||
-            hit.streamUrl != JellyfinProvider(config).streamUrl(hit.itemId, hit.mediaSourceId, hit.container)) return null
-        return MediaServerOriginal(config, hit, row.id, { current() && mounted() }, refusal)
+        if (!accepts(source, mounted) || (hit.sizeBytes ?: 0) <= 0 || !validServerField(config.apiKey)) return null
+        val plex = if (config.kind == MediaServerKind.PLEX) {
+            PlexDownloadPart.selected(config, hit) ?: return null
+        } else {
+            val selected = hit.mediaSourceId ?: return null
+            val count = hit.mediaSourceCount ?: return null
+            if (hit.canDownload != true || hit.itemVersion.isNullOrBlank() || count !in 1..32 ||
+                selected != hit.editionId || selected != hit.partId ||
+                hit.streamUrl != JellyfinProvider(config).streamUrl(hit.itemId, selected, hit.container)) return null
+            if (count == 1 && hit.itemId != selected) return null
+            // Jellyfin versions have their own item IDs. Emby only documents an item-level download.
+            if (count > 1 && (config.kind != MediaServerKind.JELLYFIN || (hit.durationTicks ?: 0) <= 0 ||
+                    !serverItemGuid.matches(hit.itemId) || !serverItemGuid.matches(selected))) return null
+            null
+        }
+        return MediaServerOriginal(config, hit, row.id, plex, { current() && mounted() }, refusal)
     }
 
     fun resolve(source: StreamSource, mounted: () -> Boolean): Playable {
