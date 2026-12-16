@@ -243,6 +243,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stageRoot.className = "pl-stage";
   stageRoot.id = "pl-stage";
   stageRoot.innerHTML = `
+      <div class="pl-touch-seek" id="pl-touch-seek" aria-hidden="true" hidden></div>
       <div class="pl-touch-volume" id="pl-touch-volume" aria-hidden="true" hidden></div>
       <div class="pl-spinner" id="pl-spinner" aria-hidden="true"></div>
       <div class="pl-toptint" aria-hidden="true"></div>
@@ -321,9 +322,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => host.querySelector<T>("#" + id);
   const stage = $("pl-stage")!;
+  const touchSeek = $("pl-touch-seek")!;
   const touchVolume = $("pl-touch-volume")!;
   touchVolume.hidden = !getSettings().verticalSwipes;
-  const picture = (target: EventTarget | null) => target === stage || (target === touchVolume && !touchVolume.hidden);
+  const picture = (target: EventTarget | null) => target === stage ||
+    (target === touchSeek && !touchSeek.hidden) || (target === touchVolume && !touchVolume.hidden);
   // OK launches from a still-mounted button on TV. Start on a neutral surface so the next key
   // reaches playback, while buttons and sliders keep their own keys when focused deliberately.
   stage.tabIndex = -1;
@@ -442,8 +445,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     tip.style.opacity = time === null ? "" : "1";
     renderProgress();
   };
-  const keys = createKeySeek(video, () => scrubPointer === null && canSeek(), preview);
+  const keys = createKeySeek(video, () => scrubPointer === null && !holdFrom && canSeek(), preview);
   function cancelSeek(): boolean {
+    if (holdFrom?.swipe && holdFrom.dragging) { endHold(); return true; }
     if (scrubPointer === null) return keys.cancel();
     const pointer = scrubPointer;
     scrubPointer = null;
@@ -452,7 +456,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return true;
   }
   seek.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || e.isPrimary === false || scrubPointer !== null || !canSeek()) return;
+    if (e.button !== 0 || e.isPrimary === false || holdFrom || scrubPointer !== null || !canSeek()) return;
     const time = pointerTime(e.clientX);
     if (time === null) return;
     keys.cancel();
@@ -1352,7 +1356,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let lastTap = 0;
   let tapTimer = 0;
   const seekBy = (delta: number) => {
-    video.currentTime = Math.min(video.duration || Infinity, Math.max(0, video.currentTime + delta));
+    if (!onDemand() || !canGesture() || !Number.isFinite(delta)) return;
+    video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + delta));
     flash(delta < 0 ? `« ${Math.abs(delta)}s` : `${delta}s »`);
   };
   stage.addEventListener("click", (e) => {
@@ -1439,6 +1444,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const syncSpeed = (starting = false) => {
     if (disposed) return;
     const ready = onDemand() && speedCurrent();
+    touchSeek.hidden = !ready;
     if (ready === speedReady && !(starting && ready && heldRate === null)) return;
     speedReady = ready;
     endHold();
@@ -1480,13 +1486,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return true;
   };
 
-  // A single press can become a speed hold or a vertical volume drag, never both. The right-side
-  // surface leaves menus, sliders, the left half and pinch zoom to their normal browser behavior.
+  // Lock a touch to one action. The opt-in right-side volume surface takes priority.
+  // A horizontal drag previews one skip step per tenth of the picture's width.
   const ratePill = $("pl-rate")!;
   const rateStatus = $("pl-rate-status")!;
   let holdTimer = 0;
   let holdFrom: {
     id: number; x: number; y: number; volume: number | null; dragging: boolean; height: number;
+    swipe?: { start: number; secondsPerPixel: number; src: string; duration: number };
   } | null = null;
   let heldRate: number | null = null;
   let heldCode = "";
@@ -1495,8 +1502,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const speedAvailable = () => onDemand() && !video.paused && !video.seeking && (video.readyState ?? 4) >= 2;
   const endHold = () => {
     window.clearTimeout(holdTimer);
-    if (holdFrom && (holdFrom.dragging || heldRate !== null)) suppressClick = true;
+    const press = holdFrom;
+    if (press && (press.dragging || heldRate !== null)) suppressClick = true;
     holdFrom = null;
+    if (press?.swipe && press.dragging) {
+      if (touchSeek.hasPointerCapture?.(press.id)) touchSeek.releasePointerCapture(press.id);
+      preview(null);
+    }
     heldCode = "";
     ratePill.hidden = true;
     if (heldRate === null) return;
@@ -1540,13 +1552,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // Hiding Stay here on press can retarget the release click to the bare picture.
     suppressClick = e.target === stayBtn && stayBtn?.hidden === true;
     if (!picture(e.target) || e.button !== 0 || !canGesture()) return;
-    const swipe = e.pointerType === "touch" && e.target === touchVolume;
+    const volume = e.pointerType === "touch" && e.target === touchVolume;
+    const width = e.pointerType === "touch" && e.target === touchSeek && onDemand()
+      ? stage.getBoundingClientRect().width : 0;
+    const swipe = width > 0 && Number.isFinite(video.currentTime) && Number.isFinite(ctx.skipStep) && ctx.skipStep > 0
+      ? { start: video.currentTime, secondsPerPixel: ctx.skipStep * 10 / width, src: video.src, duration: video.duration } : undefined;
     const speedAllowed = speedAvailable();
-    if (!speedAllowed && !swipe) return;
-    const target = swipe ? touchVolume : stage;
+    if (!speedAllowed && !swipe && !volume) return;
+    const target = volume ? touchVolume : swipe ? touchSeek : stage;
     holdFrom = {
       id: e.pointerId, x: e.clientX, y: e.clientY, dragging: false,
-      volume: swipe ? video.volume : null, height: swipe ? stage.getBoundingClientRect().height : 0,
+      volume: volume ? video.volume : null, height: volume ? stage.getBoundingClientRect().height : 0, swipe,
     };
     if (!speedAllowed) return;
     holdTimer = window.setTimeout(() => {
@@ -1567,11 +1583,24 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!press.dragging) {
       if (Math.hypot(dx, dy) <= HOLD_SLOP_PX) return;
       window.clearTimeout(holdTimer);
-      if (press.volume === null || press.height <= 0 || Math.abs(dy) <= Math.abs(dx)) return endHold();
-      try { touchVolume.setPointerCapture(e.pointerId); } catch { return endHold(); }
+      if (press.swipe ? Math.abs(dx) <= Math.abs(dy) :
+          press.volume === null || press.height <= 0 || Math.abs(dy) <= Math.abs(dx)) return endHold();
+      const target = press.swipe ? touchSeek : touchVolume;
+      try {
+        target.setPointerCapture(e.pointerId);
+        if (target.hasPointerCapture?.(e.pointerId) === false) return endHold();
+      } catch { return endHold(); }
       press.dragging = true;
       lastTap = 0;
       window.clearTimeout(tapTimer);
+    }
+    if (press.swipe) {
+      const { start, secondsPerPixel, src, duration } = press.swipe;
+      const time = start + dx * secondsPerPixel;
+      if (!canSeek() || !speed.current() || !onDemand() || src !== video.src || duration !== video.duration ||
+          video.seeking || video.ended || !Number.isFinite(time)) return endHold();
+      preview(Math.max(0, Math.min(duration, time)));
+      return;
     }
     if (press.volume === null) return;
     if (!canGesture() || touchVolume.hidden) return endHold();
@@ -1590,7 +1619,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     ratePill.hidden = false;
   };
   const releasePointer = (e: PointerEvent) => {
-    if (holdFrom && e.pointerId === holdFrom.id) endHold();
+    const press = holdFrom;
+    if (!press || e.pointerId !== press.id) return;
+    const commit = press.swipe && press.dragging && e.type === "pointerup" && canSeek() && speed.current() &&
+      onDemand() && press.swipe.src === video.src && press.swipe.duration === video.duration &&
+      !video.seeking && !video.ended && touchSeek.hasPointerCapture?.(press.id) !== false ? previewTime : null;
+    endHold();
+    if (commit !== null) video.currentTime = commit;
   };
   const focusChanged = (e: FocusEvent) => { if (e.target !== stage) endHold(); };
   stage.addEventListener("pointerdown", onHoldDown);

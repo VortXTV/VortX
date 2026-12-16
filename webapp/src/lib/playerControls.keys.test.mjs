@@ -994,3 +994,85 @@ test("foreign storage updates preserve a frame while a receiver replacement reti
   }, { media: { remote } });
   assert.ok(removed.filter(name => name === "connecting").length >= 2);
 });
+
+test("a horizontal picture swipe previews relative to the press, reverses and commits exactly once", () => {
+  const ui = mount({paused:true,media:{readyState:4,src:"play-1"}});
+  try {
+    ui.stage.getBoundingClientRect=()=>({left:0,width:1000,height:500});
+    const target=ui.host.querySelector("#pl-touch-seek");
+    assert.ok(target);
+    const move=(type,clientX)=>ui.pointer(type,{target,pointerType:"touch",clientX,clientY:200});
+    const writes=[];
+    Object.defineProperty(ui.video,"currentTime",{get:()=>600,set:t=>writes.push(t)});
+    move("pointerdown",500);
+    move("pointermove",700);
+    assert.equal(ui.host.querySelector("#pl-seek").getAttribute("aria-valuenow"),"620");
+    move("pointermove",300);
+    assert.equal(ui.host.querySelector("#pl-seek").getAttribute("aria-valuenow"),"580");
+    assert.equal(ui.controller.gamepadTarget(),null);
+    assert.deepEqual(writes,[]);
+    move("pointerup",300);
+    move("pointerup",300);
+    target.dispatchEvent(new FakeEvent("click",{bubbles:true,detail:1}));
+    assert.equal(ui.video.paused,true);
+    assert.deepEqual(writes,[580]);
+  } finally {ui.dispose();}
+});
+
+test("source, owner, modal, pinch, capture and visibility changes discard a pending picture swipe", () => {
+  let admitted=true;
+  const ui=mount({media:{readyState:4,src:"play-1"},context:{canSeek:()=>admitted}});
+  try {
+    ui.stage.getBoundingClientRect=()=>({left:0,width:1000,height:500});
+    const target=ui.host.querySelector("#pl-touch-seek");
+    assert.ok(target);
+    const move=(type,extra={})=>ui.pointer(type,{target,pointerType:"touch",clientX:400,clientY:200,...extra});
+    for (const cancel of [
+      ()=>move("pointercancel"),
+      ()=>move("lostpointercapture"),
+      ()=>move("pointerdown",{isPrimary:false,pointerId:2}),
+      ()=>{ui.video.src="play-2";},
+      ()=>{admitted=false;},
+      ()=>ui.controller.dismissSurface(),
+      ()=>window.dispatchEvent(new Event("blur")),
+      ()=>ui.video.dispatchEvent(new Event("durationchange")),
+      ()=>ui.host.querySelector("#pl-settings-btn").click(),
+    ]) {
+      admitted=true;
+      ui.video.src="play-1";
+      move("pointerdown");
+      move("pointermove",{clientX:600});
+      assert.equal(pending(450).length,0);
+      assert.equal(ui.host.querySelector("#pl-seek").getAttribute("aria-valuenow"),"620");
+      cancel();
+      move("pointerup",{clientX:600});
+      assert.equal(ui.video.currentTime,600);
+      assert.equal(ui.host.querySelector("#pl-seek").getAttribute("aria-valuenow"),"600");
+    }
+  } finally {ui.dispose();}
+});
+
+test("picture swipes never take a live timeline, vertical drag, speed hold or mouse pointer", () => {
+  for (const live of [false,true]) {
+    const ui=mount({context:{live}});
+    try {
+      ui.stage.getBoundingClientRect=()=>({width:1000,height:500});
+      const target=ui.host.querySelector("#pl-touch-seek");
+      assert.ok(target);
+      assert.equal(target.hidden,live);
+      const move=(type,extra={})=>ui.pointer(type,{target,pointerType:"touch",clientX:400,clientY:200,...extra});
+      move("pointerdown");
+      move("pointermove",{clientY:350});
+      move("pointerup",{clientX:600});
+      move("pointerdown",{pointerType:"mouse"});
+      move("pointermove",{pointerType:"mouse",clientX:600});
+      move("pointerup",{pointerType:"mouse",clientX:600});
+      move("pointerdown");
+      if(!live)fire(450);
+      move("pointermove",{clientX:600});
+      move("pointerup",{clientX:600});
+      assert.equal(ui.video.currentTime,600);
+      assert.equal(ui.video.playbackRate,1);
+    } finally {ui.dispose();}
+  }
+});
