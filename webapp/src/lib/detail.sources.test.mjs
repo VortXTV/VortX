@@ -1007,3 +1007,16 @@ test("ordinary attribution and explicit clear declarations never become protecti
   assert.equal(f.played[0]?.url, row.url);
   closeDetail();
 });
+
+test("a nested licence declaration is not ordinary text attribution", async () => {
+  for (const fields of [{ license: { keySystem: "widevine", licenseUrl: "opaque" } },
+    { behaviorHints: { licence: { type: "unknown" } } }]) {
+    const f = fixture(movie, async () => [{ ...group("a"), streams: [identified(0, fields)] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("play-best");
+    assert.equal(f.played.length, 0);
+    assert.match(host.innerHTML, /protected.*another source/i);
+    closeDetail();
+  }
+});

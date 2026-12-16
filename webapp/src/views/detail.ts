@@ -2483,6 +2483,9 @@ function declaresProtection(row: Stream): boolean {
         if (value !== false) return true;
       } else if (key === "drmfree") {
         if (value !== true) return true;
+      } else if (key === "license" || key === "licence") {
+        // Allow ordinary text attribution, never a structured policy or licence endpoint.
+        if (typeof value !== "string" || /^https?:\/\//i.test(value.trim())) return true;
       } else if (key.startsWith("drm") || /^(?:contentprotection|protection|keysystems?|widevine|fairplay|playready|clearkey|pssh)$/.test(key) ||
                  /^(?:encryption|protection)scheme$/.test(key) || /^licen[cs]e(?:type|server|(?:server)?(?:url|uri|key|headers?))$/.test(key)) {
         return true;
