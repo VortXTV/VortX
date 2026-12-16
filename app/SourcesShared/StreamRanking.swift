@@ -1517,6 +1517,7 @@ enum StreamRanking {
                                      providerPenalty: (@Sendable (String) -> Bool)?,
                                      debridCachedHashes: Set<String>,
                                      titleMatch: SourceTitleMatch.Target? = nil, titleMatchThreshold: Int = 0,
+                                     orderRows: (([Int], [Int]) -> [Int]?)? = nil,
                                      observeOrder: (([CoreStreamSourceGroup],
                                          [(addon: String, groupID: String, stream: CoreStream)]) -> Void)? = nil)
         -> ([CoreStreamSourceGroup], CoreStream?, [String], [(label: String, stream: CoreStream)]) {
@@ -1541,13 +1542,29 @@ enum StreamRanking {
         let ranked: [CoreStreamSourceGroup]
         if prefs.useAddonOrder { ranked = knownDeadLast(groups, in: releases) }
         else {
+            func value(_ stream: CoreStream, _ group: CoreStreamSourceGroup) -> Int {
+                score(stream, debridCachedHashes: debridCachedHashes,
+                      preferredAudioLanguages: audio, preferences: scorePreferences)
+                    + releaseSink(stream, in: releases)
+                    + pinBonus(stream, addon: group.addon, groupID: group.id, pin: pin)
+            }
+            // Submit one batch of scores after filtering. Manual ordering and auto-pick stay independent.
+            var scores: [Int] = []
+            var order: [Int]?
+            if let orderRows, (2...4096).contains(groups.reduce(0) { $0 + $1.streams.count }) {
+                scores = groups.flatMap { group in group.streams.map { value($0, group) } }
+                order = orderRows(scores, groups.map { $0.streams.count })
+            }
+            var offset = 0
             ranked = groups.map { group in
+                defer { offset += group.streams.count }
+                if let order {
+                    let streams = group.streams.indices.map { group.streams[order[offset + $0] - offset] }
+                    return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: streams)
+                }
                 var scored: [(stream: CoreStream, score: Int, index: Int)] = []
                 for (index, stream) in group.streams.enumerated() {
-                    scored.append((stream, score(stream, debridCachedHashes: debridCachedHashes,
-                        preferredAudioLanguages: audio, preferences: scorePreferences)
-                        + releaseSink(stream, in: releases)
-                        + pinBonus(stream, addon: group.addon, groupID: group.id, pin: pin), index))
+                    scored.append((stream, scores.isEmpty ? value(stream, group) : scores[offset + index], index))
                 }
                 scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
                 return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: scored.map(\.stream))

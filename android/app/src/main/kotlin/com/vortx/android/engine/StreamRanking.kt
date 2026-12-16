@@ -122,18 +122,28 @@ object StreamRanking {
         prefs: SourcePrefsSnapshot = installedReading,
         pin: ResolvedPin? = null,
         releases: UsenetReleaseMemory.Snapshot = installedReleases,
+        orderRows: ((List<Int>, List<Int>) -> List<Int>?)? = null,
     ): List<StreamGroup> {
         val filtered = applyUserFilters(groups, prefs)
         if (prefs.useAddonOrder) {
             return if (releases.isEmpty) filtered else filtered.map { it.copy(streams = knownDeadLast(it.streams, releases)) }
         }
+        fun value(stream: StreamSource, group: StreamGroup) =
+            score(stream, prefs) + pinBonus(stream, group.addon, pin) + releaseSink(stream, releases)
+        val scores = if (orderRows != null && filtered.sumOf { it.streams.size } in 2..4096)
+            filtered.flatMap { group -> group.streams.map { value(it, group) } } else null
+        val order = scores?.let { orderRows?.invoke(it, filtered.map { group -> group.streams.size }) }
+        var offset = 0
         val ranked = filtered.map { group ->
-            val sorted = group.streams
+            val sorted = if (order != null) {
+                group.streams.indices.map { group.streams[order[offset + it] - offset] }
+            } else group.streams
                 .mapIndexed { index, s ->
-                    ScoredStream(s, score(s, prefs) + pinBonus(s, group.addon, pin) + releaseSink(s, releases), index)
+                    ScoredStream(s, scores?.get(offset + index) ?: value(s, group), index)
                 }
                 .sortedWith(compareByDescending<ScoredStream> { it.score }.thenBy { it.index })
                 .map { it.stream }
+            offset += group.streams.size
             group.copy(streams = sorted)
         }
         return ranked.sortedByDescending { g ->

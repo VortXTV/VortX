@@ -614,6 +614,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     continuity: ctx.continuity, pin: ctx.pin, sticky: sticky,
                     providerPenalty: providerPenalty, debridCachedHashes: cachedHashes,
                     titleMatch: ctx.titleMatch, titleMatchThreshold: ctx.titleMatchThreshold,
+                    orderRows: SourceDecisions.orderingEnabled ? SourceDecisions.order : nil,
                     observeOrder: comparisonOwner != nil ? { admitted, eligible in
                         comparison = SourceOrderComparison.Input(groups: admitted, ranked: eligible,
                             cachedHashes: cachedHashes, episode: ctx.streamId != nil)

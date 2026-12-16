@@ -423,7 +423,8 @@ class SourceListModel(
             // store, mirroring Apple's task-local prefs binding.
             StreamRanking.installReading(ctx.prefs)
             StreamRanking.installReleases(releases)
-            val ranked = StreamRanking.rankedGroups(assembled, prefs = ctx.prefs, pin = ctx.pin, releases = releases)
+            val ranked = StreamRanking.rankedGroups(assembled, prefs = ctx.prefs, pin = ctx.pin, releases = releases,
+                orderRows = if (SourceDecisions.orderingEnabled) SourceDecisions::order else null)
             val best = StreamRanking.best(
                 ranked,
                 continuity = ctx.continuity,
