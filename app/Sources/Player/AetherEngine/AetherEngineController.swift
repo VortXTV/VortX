@@ -1,6 +1,6 @@
 #if VORTX_AETHER_ENGINE
 import Foundation
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 import AVKit
 #endif
@@ -14,7 +14,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     /// chrome answers by handing the source to libmpv.
     let player: (any VortXAetherBridging)?
     private let startError: String?
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     let pictureInPicture = AetherPictureInPicture()
     #endif
     weak var playDelegate: MPVPlayerDelegate?
@@ -97,7 +97,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
 
     private func wire(generation: UInt64) {
         guard let player else { return }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         player.observePictureInPicture? { [weak self] opaque in
             guard let self, generation == mount else { return }
             guard ownsMount(generation), let controller = opaque as? AVPictureInPictureController else {
@@ -208,7 +208,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         let autoplay = !holdsNextLoadPaused
         holdsNextLoadPaused = false
         mount &+= 1
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         pictureInPicture.invalidate()
         #endif
         trace?.retire("retired"); trace = nil; pendingInput = nil
@@ -295,7 +295,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
 
     func invalidateLoadToken() {
         mount &+= 1
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         pictureInPicture.invalidate()
         #endif
         trace?.retire("retired"); trace = nil; pendingInput = nil
@@ -386,7 +386,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     }
     func stop() {
         mount &+= 1
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         pictureInPicture.invalidate()
         #endif
         trace?.retire("retired"); trace = nil; pendingInput = nil

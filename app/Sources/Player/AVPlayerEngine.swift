@@ -431,6 +431,17 @@ final class AVPlayerPiPDelegateBridge: NSObject, AVPictureInPictureControllerDel
     }
 }
 
+#if os(tvOS)
+extension AVPictureInPictureController {
+    /// On tvOS a stop request can also stop another app's PiP. Release our
+    /// own layer even if a pending start has not yet made it into AVKit.
+    @MainActor func retireTVPictureInPicture(stopping: Bool) {
+        if !stopping, isPictureInPictureActive { stopPictureInPicture() }
+        contentSource = nil
+    }
+}
+#endif
+
 // A main-actor owner for the existing non-Sendable PlayerEngine completion API.
 // The worker receives this owner, never the raw caller closure or UI controller.
 @MainActor private final class AVPlayerFrameCaptureCompletion {
@@ -5343,7 +5354,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         let retiredController = pipController
         let retiredDelegate = pipDelegate
         retiredDelegate?.retire()
+        #if os(tvOS)
+        let stopping = pipState.transition == .stopping
+        #else
         let shouldStop = retiredController?.isPictureInPictureActive == true || pipState.isTransitioning
+        #endif
         pipObservations.forEach { $0.invalidate() }
         pipObservations.removeAll()
         retiredController?.delegate = nil
@@ -5351,7 +5366,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         pipController = nil
         pipState.invalidate()
         publishPictureInPictureState()
+        #if os(tvOS)
+        retiredController?.retireTVPictureInPicture(stopping: stopping)
+        #else
         if shouldStop { retiredController?.stopPictureInPicture() }
+        #endif
     }
 
     private func publishPictureInPictureState() {

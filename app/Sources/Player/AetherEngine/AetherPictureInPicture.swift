@@ -1,4 +1,4 @@
-#if os(iOS) && VORTX_AETHER_ENGINE
+#if (os(iOS) || os(tvOS)) && VORTX_AETHER_ENGINE
 import AVKit
 import Combine
 
@@ -28,8 +28,10 @@ final class AetherPictureInPicture: ObservableObject {
         delegate = callback
         self.update = update
         source.delegate = callback
+        #if os(iOS)
         // Explicit starts only. Background audio outside PiP keeps its own setting.
         source.canStartPictureInPictureAutomaticallyFromInline = false
+        #endif
         let generation = state.attach(supported: true, possible: source.isPictureInPicturePossible,
                                       active: source.isPictureInPictureActive)
         callback.activate(generation: generation)
@@ -45,7 +47,11 @@ final class AetherPictureInPicture: ObservableObject {
 
     func invalidate() {
         guard let source = controller else { return }
+        #if os(tvOS)
+        let stopping = state.transition == .stopping
+        #else
         let shouldStop = source.isPictureInPictureActive || state.isTransitioning
+        #endif
         delegate?.retire()
         observations.forEach { $0.invalidate() }
         observations.removeAll()
@@ -56,7 +62,11 @@ final class AetherPictureInPicture: ObservableObject {
         update = nil
         state.invalidate()
         _ = retiredUpdate?(source, false)
+        #if os(tvOS)
+        source.retireTVPictureInPicture(stopping: stopping)
+        #else
         if shouldStop { source.stopPictureInPicture() }
+        #endif
     }
 
     func startPictureInPicture() -> Bool {

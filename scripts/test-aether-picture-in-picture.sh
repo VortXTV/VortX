@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Real AVKit typecheck on iOS + deterministic callback replay on the local host.
+# Real AVKit typecheck on both Apple platforms and deterministic callback replay.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p app/build
@@ -30,18 +30,19 @@ require("Kit observes source changes, first frames and physical retirement",
         "engine.$softwarePiPSource" in kit and kit.count("retirePictureInPicture()") >= 4
         and "schedulePictureInPicture()" in block(kit, "engine.$hasFirstFrameReadyForDisplay", ".store(in:"))
 mailbox = block(av, "final class AVPlayerPiPDelegateBridge:", "// A main-actor owner")
-(out/"Mailbox.swift").write_text("import Foundation\nimport os\n#if os(iOS)\nimport AVKit\n#endif\n"+mailbox)
+(out/"Mailbox.swift").write_text("import Foundation\nimport os\n#if os(iOS) || os(tvOS)\nimport AVKit\n#endif\n"+
+                                 mailbox.replace("os(tvOS)", "os(tvOS) || TV_PIP_FIXTURE"))
 button = block(host, "private struct AVPlayerPictureInPictureButton", "\n    #endif")
 protocol = block(host, "@MainActor private protocol PlayerPictureInPictureControlling", "extension AVPlayerEngineController:")
 (out/"Button.swift").write_text("import SwiftUI\n"+protocol+"""
 extension AetherPictureInPicture: PlayerPictureInPictureControlling {}
 extension View { func playerControlSurface(in: Circle) -> some View { self } }
 """+button+"\n")
-kitMethods = block(kit, "    var onPictureInPicture:", "    #endif")
+kitMethods = block(kit, "    var onPictureInPicture:", "\n    #endif")
 (out/"Source.swift").write_text("""
 import Combine
 import Foundation
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import AVKit
 @MainActor final class SoftwarePiPSource {
     func makePictureInPictureController() -> AVPictureInPictureController? { nil }
@@ -54,6 +55,9 @@ import AVKit
     @Published var videoRoute: Route = .none
     @Published var currentAVPlayer: AVPlayer?
     @Published var currentAVPlayerItem: AVPlayerItem?
+    enum Conversion { case profile7ToProfile81 }
+    @Published var sourceDVProfile: Int?
+    @Published var dolbyVisionConversion: Conversion?
     var nativePlayerLayer: AVPlayerLayer?
     var state = State.playing
     var hasFirstFrameReadyForDisplay = true
@@ -66,7 +70,7 @@ import AVKit
     var subscriptions = Set<AnyCancellable>()
 """ + kitMethods + """
     func install() {
-""" + block(kit, "        engine.$videoRoute.combineLatest", "        #endif") + """
+""" + block(kit, "        engine.$videoRoute.combineLatest", "\n        engine.$state").rsplit("#endif", 1)[0] + """
     }
     func refresh() { schedulePictureInPicture() }
     func stop() { observationGeneration += 1; retirePictureInPicture() }
@@ -79,18 +83,31 @@ fixtures = fixtures.replace("import AppKit", "import UIKit\nimport AVKit\nimport
     var isStopping = false
     let engine = FixtureEngine()
     let view = UIView()
-""" + kitMethods) + "\nenum PlaybackSettings { static let keepPlayingInBackground = false }\n")
+""" + kitMethods) + """
+enum PlaybackSettings { static let keepPlayingInBackground = false }
+@MainActor func pictureDriver(_ engine: AetherEngineController) -> AetherPictureInPicture {
+    engine.pictureInPicture
+}
+""")
 driver = pathlib.Path("app/Sources/Player/AetherEngine/AetherPictureInPicture.swift").read_text()
-(out/"Driver.swift").write_text(driver.replace("#if os(iOS) && VORTX_AETHER_ENGINE", "#if true").replace("import AVKit", "import Foundation"))
+(out/"Driver.swift").write_text(driver.replace("os(iOS)", "!TV_PIP_FIXTURE").replace("os(tvOS)", "TV_PIP_FIXTURE").replace("import AVKit", "import Foundation"))
+source = (out/"Source.swift").read_text().replace("#if os(iOS) || os(tvOS)", "#if !os(macOS)")
+(out/"HostSource.swift").write_text(source.replace("os(tvOS)", "TV_PIP_FIXTURE").replace("os(iOS)", "!TV_PIP_FIXTURE"))
 PY
-flags=(-swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library)
+flags=(-swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library -D VORTX_AETHER_ENGINE)
 shared=("$dir/State.swift" "$dir/Mailbox.swift" "$dir/Source.swift")
-xcrun --sdk iphoneos swiftc -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios16.0 \
-  -D VORTX_AETHER_ENGINE -typecheck "${flags[@]}" "${shared[@]}" "$dir/Button.swift" \
-  "$player/AetherEngine/AetherPictureInPicture.swift" app/SourcesAetherBridge/VortXAetherBridging.swift \
-  "$dir/IOSFixtures.swift" "$player/AetherEngine/AetherEngineController.swift" \
-  "$player/PlaybackMetadataFacts.swift" "$player/AetherEngine/AetherPlaybackTrace.swift" \
-  app/Tests/AetherSubtitleControllerFixtures.swift app/SourcesAetherKit/VortXAetherBridgePlayer.swift
-echo "PASS actual iOS AVKit control, mailbox, source binding and runtime protocol"
-xcrun swiftc "${flags[@]}" "${shared[@]}" "$dir/Driver.swift" app/Tests/AetherPictureInPictureTests.swift -o "$dir/replay"
-"$dir/replay"
+sources=("$player/AetherEngine/AetherPictureInPicture.swift" app/SourcesAetherBridge/VortXAetherBridging.swift
+         "$dir/IOSFixtures.swift" "$player/AetherEngine/AetherEngineController.swift"
+         "$player/PlaybackMetadataFacts.swift" "$player/AetherEngine/AetherPlaybackTrace.swift"
+         app/Tests/AetherSubtitleControllerFixtures.swift app/SourcesAetherKit/VortXAetherBridgePlayer.swift)
+for sdk in iphoneos appletvos; do
+  if [[ "$sdk" == iphoneos ]]; then target=ios16.0; extras=("$dir/Button.swift")
+  else target=tvos18.0; extras=(-D TV_PIP_FIXTURE); fi
+  xcrun --sdk "$sdk" swiftc -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "arm64-apple-$target" \
+    -typecheck "${flags[@]}" "${shared[@]}" "${sources[@]}" "${extras[@]}"
+  echo "PASS $sdk AVKit mailbox, source binding and runtime protocol"
+  if [[ "$sdk" == iphoneos ]]; then extras=(-D IOS_PIP_FIXTURE); fi
+  xcrun swiftc "${flags[@]}" "${extras[@]}" "$dir/State.swift" "$dir/Mailbox.swift" "$dir/HostSource.swift" \
+    "$dir/Driver.swift" app/Tests/AetherPictureInPictureTests.swift -o "$dir/replay"
+  "$dir/replay"
+done

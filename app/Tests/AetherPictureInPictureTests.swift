@@ -12,6 +12,7 @@ final class AVPictureInPictureController: NSObject {
     weak var delegate: AVPlayerPiPDelegateBridge?
     @objc dynamic var isPictureInPicturePossible = false
     @objc dynamic var isPictureInPictureActive = false
+    var contentSource: NSObject? = NSObject()
     var canStartPictureInPictureAutomaticallyFromInline = true
     var starts = 0, stops = 0
     init(playerLayer: AVPlayerLayer? = nil) {}
@@ -117,8 +118,12 @@ final class SoftwarePiPSource {
         check("a controller alone is insufficient", !driver.isPictureInPicturePossible && !driver.startPictureInPicture())
         native.isPictureInPicturePossible = true
         await drain()
+        #if TV_PIP_FIXTURE
+        check("native player is eligible on Apple TV", driver.isPictureInPicturePossible)
+        #else
         check("ready on the current native layer with explicit start only",
               driver.isPictureInPicturePossible && !native.canStartPictureInPictureAutomaticallyFromInline)
+        #endif
         check("start arms Aether synchronously and latches", driver.startPictureInPicture()
               && engine.pictureInPictureActive && !driver.startPictureInPicture() && native.starts == 1)
         callbacks.pictureInPictureController(native, failedToStartPictureInPictureWithError: CocoaError(.featureUnsupported))
@@ -150,6 +155,43 @@ final class SoftwarePiPSource {
         engine.currentAVPlayer = nil
         engine.currentAVPlayerItem = nil
         await drain()
+        #if TV_PIP_FIXTURE
+        check("no tvOS sample-buffer start, even when SDK accepts it", mounted == nil && software.creations == 0)
+        engine.videoRoute = .loopback
+        engine.softwarePiPSource = nil
+        engine.currentAVPlayer = player
+        engine.currentAVPlayerItem = thirdItem
+        engine.sourceDVProfile = 7
+        await drain()
+        check("native Profile 7 cannot offer Apple TV PiP", mounted == nil)
+        engine.sourceDVProfile = 5
+        engine.dolbyVisionConversion = .profile7ToProfile81
+        await drain()
+        check("Profile 7 corrected by the bitstream stays ineligible", mounted == nil)
+        engine.dolbyVisionConversion = nil
+        await drain()
+        guard let starting = mounted else { fatalError("native rebind after software") }
+        starting.isPictureInPicturePossible = true
+        await drain()
+        check("ready native recovery accepts one request", driver.startPictureInPicture())
+        let late = starting.delegate
+        engine.sourceDVProfile = 7
+        await drain()
+        check("a pending start detaches its layer without stopping another app",
+              mounted == nil && starting.contentSource == nil && starting.delegate == nil
+              && starting.stops == 0 && !engine.pictureInPictureActive)
+        engine.sourceDVProfile = nil
+        await drain()
+        guard let interrupted = mounted else { fatalError("fresh native recovery") }
+        late?.pictureInPictureControllerDidStartPictureInPicture(starting)
+        interrupted.isPictureInPicturePossible = true
+        await drain()
+        check("retired delegate cannot rearm a new source",
+              !engine.pictureInPictureActive && !driver.isPictureInPictureActive && driver.startPictureInPicture())
+        interrupted.isPictureInPictureActive = true
+        interrupted.delegate?.pictureInPictureControllerDidStartPictureInPicture(interrupted)
+        await drain()
+        #else
         guard let sw = mounted else { fatalError("software attachment") }
         sw.isPictureInPicturePossible = true
         kit.refresh()
@@ -174,6 +216,7 @@ final class SoftwarePiPSource {
         await drain()
         check("active software PiP uses the current controller",
               driver.isPictureInPictureActive && engine.pictureInPictureActive)
+        #endif
         engine.state = .loading
         kit.refresh()
         await drain()

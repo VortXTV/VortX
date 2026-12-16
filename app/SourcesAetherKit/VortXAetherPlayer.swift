@@ -1,5 +1,5 @@
 import AVFoundation
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import AVKit
 #endif
 import Combine
@@ -94,7 +94,7 @@ public final class VortXAetherPlayer {
         observe()
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     var onPictureInPicture: ((NSObject?) -> Void)?
     private weak var pictureSource: AnyObject?
     private weak var pictureItem: AVPlayerItem?
@@ -104,15 +104,22 @@ public final class VortXAetherPlayer {
     /// Aether already owns playback. Use its *presenting* layer or its software
     /// content source, never another player, capture surface or audio session.
     private var presentingSource: AnyObject? {
+        #if os(tvOS)
+        // A native layer is the only verified Apple TV presentation route.
+        // A conversion can reveal a Profile 7 bitstream behind a Profile 5 record.
+        guard engine.sourceDVProfile != 7, engine.dolbyVisionConversion != .profile7ToProfile81 else { return nil }
+        #endif
         switch engine.videoRoute {
         case .loopback, .remoteBypass:
             guard let layer = engine.nativePlayerLayer, let player = engine.currentAVPlayer,
                   layer.player === player, let item = engine.currentAVPlayerItem,
                   player.currentItem === item, engine.softwarePiPSource == nil else { return nil }
             return layer
+        #if os(iOS)
         case .software:
             guard engine.currentAVPlayer == nil, engine.currentAVPlayerItem == nil else { return nil }
             return engine.softwarePiPSource
+        #endif
         default: return nil
         }
     }
@@ -172,7 +179,11 @@ public final class VortXAetherPlayer {
             if let layer = source as? AVPlayerLayer {
                 controller = AVPictureInPictureController(playerLayer: layer)
             } else {
+                #if os(iOS)
                 controller = engine.softwarePiPSource?.makePictureInPictureController()
+                #else
+                return
+                #endif
             }
             guard let controller else { return }
             pictureSource = source
@@ -189,7 +200,7 @@ public final class VortXAetherPlayer {
     public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool = true,
                      audioDelaySeconds: Double = 0) async throws {
         observationGeneration &+= 1
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         retirePictureInPicture()
         #endif
         resetPositionObservation()
@@ -209,7 +220,7 @@ public final class VortXAetherPlayer {
     public func stop() {
         observationGeneration &+= 1
         isStopping = true
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         retirePictureInPicture()
         #endif
         resetPositionObservation()
@@ -348,16 +359,21 @@ public final class VortXAetherPlayer {
     // MARK: Observation
 
     private func observe() {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         engine.$videoRoute.combineLatest(engine.$softwarePiPSource, engine.$currentAVPlayer, engine.$currentAVPlayerItem)
             .dropFirst().sink { [weak self] _ in self?.schedulePictureInPicture() }
             .store(in: &subscriptions)
+        #if os(tvOS)
+        engine.$sourceDVProfile.combineLatest(engine.$dolbyVisionConversion)
+            .dropFirst().sink { [weak self] _ in self?.schedulePictureInPicture() }
+            .store(in: &subscriptions)
+        #endif
         #endif
         engine.$state.removeDuplicates().sink { [weak self] state in
             guard let self else { return }
             // A same-source audio/background rebuild also has a new readiness phase.
             if case .loading = state { resetPositionObservation() }
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             switch state {
             case .playing, .paused, .seeking: schedulePictureInPicture()
             default: retirePictureInPicture()
@@ -389,7 +405,7 @@ public final class VortXAetherPlayer {
         }.store(in: &subscriptions)
         engine.$hasFirstFrameReadyForDisplay.removeDuplicates().sink { [weak self] ready in
             guard let self else { return }
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             schedulePictureInPicture()
             #endif
             if ready { onFirstFrame?() } else { positionIsSettled = false }

@@ -71,7 +71,7 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     var onBufferedPosition: ((Double) -> Void)? { get set }
     var onTracksChanged: (() -> Void)? { get set }
     var onFirstFrame: (() -> Void)? { get set }
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     /// An opaque system AVKit controller for an actual display layer. Older
     /// kits without these selectors simply expose no Picture in Picture.
     @objc optional func observePictureInPicture(_ update: @escaping (NSObject?) -> Void)
