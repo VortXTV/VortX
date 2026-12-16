@@ -454,7 +454,10 @@ object DownloadManager {
             val visible = ServerDownloads.visibleRows(DownloadStore.records.value)
             if (visible.none(file::matches)) return
             DownloadStore.updateIf(expected.id, predicate = { live ->
+                // A paused peer can only be replaced by a fresh transfer. Even a lookup from
+                // before the pause must leave that exact chooser row in place.
                 file.matches(live) && live.state != DownloadState.FAILED &&
+                    !(live.state == DownloadState.PAUSED && live.remoteURL == PeerDownload.MARKER) &&
                     live.type == expected.type && live.contentId == expected.contentId &&
                     live.videoId == expected.videoId && live.season == expected.season && live.episode == expected.episode &&
                     live.seasonBoundary == expected.seasonBoundary &&

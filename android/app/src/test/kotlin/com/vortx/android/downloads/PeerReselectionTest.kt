@@ -25,12 +25,20 @@ class PeerReselectionTest {
             isAccessible = true
             get(DownloadStore) as MutableStateFlow<List<DownloadRecord>>
         }
+        val gate = DownloadStore::class.java.getDeclaredField("hydrationGate").run {
+            isAccessible = true
+            get(DownloadStore) as OneTimeHydrationGate
+        }
+        val hydrated = OneTimeHydrationGate::class.java.getDeclaredField("hydrated").apply { isAccessible = true }
+        val wasHydrated = hydrated.getBoolean(gate)
         val before = index.value
         try {
+            gate.hydrate { }
             index.value = listOf(shown)
             test()
         } finally {
             index.value = before
+            hydrated.setBoolean(gate, wasHydrated)
         }
     }
 
@@ -48,6 +56,25 @@ class PeerReselectionTest {
 
     @Test fun staleEqualRowDoesNotAdoptANewMount() = withRow(row) {
         assertNull(DownloadStore.retryAction(row.copy()))
+    }
+
+    @Test fun aLateSeasonUpdateCannotReplaceThePausedRowWhileChoosingSources() {
+        val series = "tt0123456"
+        val boundary = DownloadedSeasonBoundary(series, "$series:1:2", 1, 2, "$series:2:1", 123, series, 102, 201)
+        val paused = row.copy(contentId = series, videoId = boundary.originVideoId, season = 1, seasonBoundary = boundary)
+        val earlier = paused.copy(state = DownloadState.DOWNLOADING, transferGeneration = "old")
+        withRow(paused) {
+            val owner = checkNotNull(PlaybackOwnerEpoch.capture())
+            val admission = checkNotNull(PeerReselection.open(paused, owner, viewer)?.continueWatchingAdmission)
+            DownloadManager.rememberSeasonBoundary(earlier, null) { true }
+            assertTrue(admission.isCurrent())
+            assertSame(paused, DownloadStore.record(paused.id))
+        }
+        val ordinary = paused.copy(remoteURL = "https://example.invalid/direct", isTorrent = false)
+        withRow(ordinary) {
+            DownloadManager.rememberSeasonBoundary(ordinary, null) { true }
+            assertNull(DownloadStore.record(ordinary.id)?.seasonBoundary)
+        }
     }
 
     private val viewer = DownloadedPolicyWitness { true }

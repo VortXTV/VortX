@@ -1629,7 +1629,8 @@ class DetailViewModel(
 
     private fun publishMeta(detail: MetaDetail): MetaDetail {
         _meta.value = UiState.Success(detail)
-        if (detail.type == MediaType.SERIES) refreshOfflineSeasonBoundary(detail.id, PlaybackOwnerEpoch.capture())
+        if (detail.type == MediaType.SERIES && !choosingDownloadSource)
+            refreshOfflineSeasonBoundary(detail.id, PlaybackOwnerEpoch.capture())
         return detail
     }
 
