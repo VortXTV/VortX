@@ -4361,17 +4361,7 @@ struct TVPlayerView: View {
         case .audio:
             let offered = audioTracks, owner = coordinator.player?.activeLoadToken
             var rows = groupedTrackRows(audioTracks) { id in
-                guard let owner, coordinator.player?.activeLoadToken == owner,
-                      let row = offered.first(where: { $0.id == id && $0.isSelectable }),
-                      let track = audioTracks.first(where: {
-                          $0.isSelectable && $0.id == id && $0.lang == row.lang && $0.title == row.title
-                      }) else { return }
-                issuedAudio = .init(owner: owner, track: track)
-                pendingAudioReapply = nil
-                pendingAutomaticAudioLanguage = nil
-                suppressRapidBufferingRecovery(reason: "user audio track")
-                optimisticSelect(type: "audio", id: id); coordinator.player?.setAudioTrack(id); refreshTracksSoon()
-                rememberSeriesAudio(track.lang, explicit: true)
+                selectPlaybackAudio(id, offered: offered, owner: owner)
             }
             // Keep the drill-in reachable on AVPlayer so its unsupported session presets are explicit.
             // Track selection itself remains unchanged on both engines.
@@ -9955,12 +9945,20 @@ struct TVPlayerView: View {
         }
     }
 
-    private func selectPlaybackAudio(_ id: Int) {
+    @discardableResult
+    private func selectPlaybackAudio(_ id: Int, offered: [MPVTrack], owner: PlayerLoadToken?) -> Bool {
+        guard let owner, coordinator.player?.activeLoadToken == owner,
+              let row = offered.first(where: { $0.id == id && $0.isSelectable }),
+              let track = audioTracks.first(where: {
+                  $0.isSelectable && $0.id == id && $0.lang == row.lang && $0.title == row.title
+              }) else { return false }
+        issuedAudio = .init(owner: owner, track: track)
+        pendingAudioReapply = nil
+        pendingAutomaticAudioLanguage = nil
         suppressRapidBufferingRecovery(reason: "user audio track")
         optimisticSelect(type: "audio", id: id); coordinator.player?.setAudioTrack(id); refreshTracksSoon()
-        if let track = audioTracks.first(where: { $0.id == id && $0.isSelectable }) {
-            rememberSeriesAudio(track.lang, explicit: true)
-        }
+        rememberSeriesAudio(track.lang, explicit: true)
+        return true
     }
 
     private func selectPrimarySubtitleTrack(_ id: Int, language: String) {
@@ -14818,6 +14816,7 @@ struct TVPlayerView: View {
               subtitleAlignmentPresentation == nil, subtitleLoadingURL == nil, pendingSubtitleReapply == nil,
               currentTime.isFinite, duration.isFinite, currentTime >= 0, currentTime < duration,
               duration <= 86_400, let player = coordinator.player else { return nil }
+        let audioOwner = player.activeLoadToken
         let tracks = player.audioAndSubtitleTracks()
         let secondary = player.supportsSecondarySubtitles ? player.secondarySubtitleID : -1
         let primary = player.supportsSecondarySubtitles ? player.primarySubtitleID : nil
@@ -14842,7 +14841,7 @@ struct TVPlayerView: View {
             switch choice {
             case .audio(let id):
                 guard audioTracks == tracks.audio else { return false }
-                selectPlaybackAudio(id)
+                return selectPlaybackAudio(id, offered: tracks.audio, owner: audioOwner)
             case .subtitle(let id):
                 guard subtitleTracks == tracks.subtitles,
                       let track = subtitleTracks.first(where: { $0.id == id && $0.isSelectable }) else { return false }

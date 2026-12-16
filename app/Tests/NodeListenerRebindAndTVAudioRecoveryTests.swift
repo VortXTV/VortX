@@ -178,6 +178,16 @@ private enum NativeServerAndTVAudioRecoveryTests {
         }
 
         let tvSourcePath = "app/SourcesTV/TVPlayerView.swift"
+        if let tv = try? String(contentsOfFile: tvSourcePath, encoding: .utf8) {
+            check("a paired phone and the track picker commit through the same checked TV audio action",
+                  sourceContainsInOrder(tv, ["groupedTrackRows(audioTracks) { id in",
+                    "selectPlaybackAudio(id, offered: offered, owner: owner)",
+                    "private func selectPlaybackAudio(", "coordinator.player?.activeLoadToken == owner",
+                    "issuedAudio = .init(owner: owner, track: track)", "pendingAudioReapply = nil",
+                    "pendingAutomaticAudioLanguage = nil", "coordinator.player?.setAudioTrack(id)",
+                    "private func watchPartyPhoneTV()", "let audioOwner = player.activeLoadToken",
+                    "guard audioTracks == tracks.audio", "return selectPlaybackAudio(id, offered: tracks.audio, owner: audioOwner)"]))
+        }
         guard let tvSource = try? String(contentsOfFile: tvSourcePath, encoding: .utf8),
               let start = tvSource.range(of: "private func healLoopbackMountOnForeground"),
               let end = tvSource.range(of: "private func recoverFromStall", range: start.upperBound..<tvSource.endIndex) else {
