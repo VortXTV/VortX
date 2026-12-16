@@ -402,6 +402,39 @@ class VortxRankingShadowTest {
         assertSame(baseline.best, observed.best)
     }
 
+    @Test fun oversizedMixedPagesNeedAtLeastTwoNonTrailerRowsToReportASkip() = runBlocking {
+        val previous = StreamRanking.reading()
+        val fake = Fake { error("A mixed oversized page must not query a prefix") }
+        try {
+            for (grade in listOf(false, true)) {
+                val reports = mutableListOf<String>()
+                val shadow = VortxRankingShadow({ true }, fake, reports::add, gradeEnabled = { grade })
+                for (playable in 0..2) {
+                    val trailers = List(65 - playable) { StreamSource("clip-$it", "two", "Trailer", ytId = "clip-$it") }
+                    val files = List(playable) { instant.copy(id = "file-$it", url = "private-$it") }
+                    val raw = listOf(StreamGroup("two", trailers + files))
+                    var accepted = emptyList<StreamGroup>()
+                    val observed = SourceListModel.assemble(raw, emptyList(), emptyList(), emptyList(), emptyList(),
+                        SourceListModel.Context(), onEligible = { accepted = it })
+                    assertEquals(65, observed.groups.sumOf { it.streams.size })
+                    assertEquals(playable, observed.groups.sumOf { it.streams.count { row -> !row.isYouTubeTrailer } })
+                    val sample = VortxRankingShadow.capture(accepted, observed.groups,
+                        checkNotNull(PlaybackOwnerEpoch.capture()), checkNotNull(shadow.mode()), MediaType.MOVIE, null)
+                    sample?.let {
+                        var currentReads = 0
+                        shadow.compare(this, it) { ++currentReads == 1 }?.join()
+                        shadow.compare(this, it) { true }?.join()
+                    }
+                    assertEquals(if (playable == 2) 1 else 0, reports.size)
+                }
+                assertEquals(if (grade) "source_grade skipped=over_limit" else "source_order skipped=over_limit", reports.single())
+            }
+            assertEquals(0, fake.opens)
+        } finally {
+            StreamRanking.installReading(previous)
+        }
+    }
+
     @Test fun wholeBatchesKeepTheLatePreferredReleaseAndOnlyReportOversizeAfterPublication() = runBlocking {
         val reports = mutableListOf<String>()
         val fake = Fake { error("A skipped comparison must not reach the runtime") }

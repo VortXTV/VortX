@@ -97,7 +97,12 @@ internal class VortxRankingShadow(
             if (!admitted() || !current()) return@launch
             val category = if (input.mode == Mode.GRADE) "source_grade" else "source_order"
             if (input.overLimit) {
-                report("$category skipped=over_limit")
+                // Trailers are never ranked. Look only for a pair, off the publication thread.
+                val comparable = withContext(Dispatchers.Default) {
+                    input.displayed.asSequence().flatMap { it.streams.asSequence() }
+                        .filterNot { it.isYouTubeTrailer }.take(2).count() == 2
+                }
+                if (comparable && admitted() && current()) report("$category skipped=over_limit")
                 return@launch
             }
             // The publication witness belongs to the caller. Keep the timeout job when hopping back.
