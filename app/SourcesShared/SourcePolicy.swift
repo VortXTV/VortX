@@ -6,7 +6,7 @@ enum SourcePolicy {
 
     static func resolve(action: String, input: [String: Any]) -> OwnerHistoryExactJSON.Object? {
         switch action {
-        case "order", "warm", "create", "renew", "settle", "scrobble": break
+        case "order", "warm", "create", "renew", "settle", "scrobble", "homeProjection": break
         default: return nil
         }
         let request: [String: Any] = ["kind": "source_policy", "version": 1, "action": action, "input": input]

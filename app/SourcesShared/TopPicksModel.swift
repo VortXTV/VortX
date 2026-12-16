@@ -14,7 +14,7 @@ final class TopPicksModel: ObservableObject {
     @Published private(set) var items: [MetaPreview] = []
 
     /// At most this many recent titles seed the recommender (newest first), keeping the fan-out small.
-    private static let maxSeeds = 5
+    private static let maxSeeds = 4
     /// At most this many cards in the rail.
     private static let maxItems = 20
 
@@ -29,6 +29,7 @@ final class TopPicksModel: ObservableObject {
         let ownerKey: String
         let owner: CredentialScopeRegistry.Capture
         let key: String
+        let permit: HomeTaste.Permit
         let seeds: [SeedIdentity]
         let owned: Set<String>
     }
@@ -46,28 +47,32 @@ final class TopPicksModel: ObservableObject {
     func refresh(profileID: UUID?, cw: [CoreCWItem], library: [CoreCWItem], ownerKey: String = "") {
         // TMDB recommendations are the recommender; with no key there is nothing to surface.
         let owner = CredentialScopeRegistry.shared.capture()
-        guard let key = ApiKeys.tmdbKey(), CredentialScopeRegistry.shared.isCurrent(owner) else {
+        guard let permit = HomeTaste.shared.permit(.topPicks, profile: profileID),
+              let key = ApiKeys.tmdbKey(), CredentialScopeRegistry.shared.isCurrent(owner) else {
             clear(); return
         }
 
         // Seed from Continue Watching first (most recent intent), then fill from the library, keeping
         // only IMDb ids (the recommender resolves IMDb ids) and de-duplicating.
         var seen = Set<String>()
-        let seeds = (cw + library)
-            .filter { $0.id.hasPrefix("tt") && $0.removed != true }
-            .filter { seen.insert($0.id).inserted }
+        let available = (cw + library).filter { $0.removed != true && $0.temp != true }
+        let seeds = available
+            .filter { item in
+                guard let identity = HomeProjection.identity(type: item.type, id: item.id) else { return false }
+                return seen.insert(identity).inserted
+            }
             .prefix(Self.maxSeeds)
             .map { (id: $0.id, type: $0.type) }
 
         guard !seeds.isEmpty else { clear(); return }
 
         // Exclude anything the profile already has (CW + library) so we never recommend owned titles.
-        let owned = Set((cw + library).map(\.id))
+        let owned = Set(available.compactMap { HomeProjection.identity(type: $0.type, id: $0.id) })
         let signature = RequestSignature(profileID: profileID, ownerKey: ownerKey, owner: owner, key: key,
-                                         seeds: seeds.map { SeedIdentity(id: $0.id, type: $0.type) },
+                                         permit: permit, seeds: seeds.map { SeedIdentity(id: $0.id, type: $0.type) },
                                          owned: owned)
         if let previous = inFlightSignature ?? lastSignature,
-           previous.profileID != profileID || previous.ownerKey != ownerKey || previous.owner != owner || previous.key != key {
+           previous != signature {
             items = []
             lastSignature = nil
         }
@@ -89,8 +94,8 @@ final class TopPicksModel: ObservableObject {
         loadTask?.cancel()
         inFlightSignature = signature
         loadTask = Task { [weak self] in
-            let recommendations = await Self.fetch(seeds: Array(seeds), owned: owned)
-            guard let self, !Task.isCancelled, self.requestGeneration == generation,
+            let recommendations = await Self.fetch(seeds: Array(seeds), owned: owned, permit: permit)
+            guard let self, !Task.isCancelled, self.requestGeneration == generation, permit.current(),
                   CredentialScopeRegistry.shared.isCurrent(owner), ApiKeys.tmdbKey() == key else { return }
             self.inFlightSignature = nil
             self.loadTask = nil
@@ -110,7 +115,7 @@ final class TopPicksModel: ObservableObject {
     /// the Home change observer has refreshed it. This checks ownership without starting a fetch.
     func currentItems(profileID: UUID?, ownerKey: String) -> [MetaPreview] {
         guard let signature = lastSignature, signature.profileID == profileID,
-              signature.ownerKey == ownerKey, CredentialScopeRegistry.shared.isCurrent(signature.owner),
+              signature.ownerKey == ownerKey, signature.permit.current(), CredentialScopeRegistry.shared.isCurrent(signature.owner),
               ApiKeys.tmdbKey() == signature.key else { return [] }
         return items
     }
@@ -128,11 +133,11 @@ final class TopPicksModel: ObservableObject {
     /// Fetch "more like this" for every seed in parallel, then merge preserving seed order (a recommend
     /// from the most-recent title outranks one from an older title), de-duplicate, drop owned titles, and
     /// cap. Network child tasks run concurrently; the bounded merge remains on this model's main actor.
-    private static func fetch(seeds: [(id: String, type: String)], owned: Set<String>) async -> [MetaPreview] {
+    private static func fetch(seeds: [(id: String, type: String)], owned: Set<String>, permit: HomeTaste.Permit) async -> [MetaPreview] {
         let perSeed: [[MetaPreview]] = await withTaskGroup(of: (Int, [MetaPreview]).self) { group in
             for (index, seed) in seeds.enumerated() {
                 group.addTask {
-                    (index, await AddonClient.tmdbSimilar(type: seed.type, imdbID: seed.id))
+                    (index, await AddonClient.tmdbSimilar(type: seed.type, imdbID: seed.id, current: { permit.current() }))
                 }
             }
             var buckets = [[MetaPreview]](repeating: [], count: seeds.count)
@@ -140,7 +145,6 @@ final class TopPicksModel: ObservableObject {
             return buckets
         }
 
-        let seedIDs = Set(seeds.map(\.id))
         var merged: [MetaPreview] = []
         var added = Set<String>()
         // Round-robin across the seed titles (one pick from each recent watch in rotation) instead of
@@ -150,8 +154,8 @@ final class TopPicksModel: ObservableObject {
         outer: for depth in 0..<maxDepth {
             for bucket in perSeed where depth < bucket.count {
                 let preview = bucket[depth]
-                guard !owned.contains(preview.id), !seedIDs.contains(preview.id),
-                      added.insert(preview.id).inserted else { continue }
+                guard let identity = HomeProjection.identity(type: preview.type, id: preview.id),
+                      !owned.contains(identity), added.insert(identity).inserted else { continue }
                 merged.append(preview)
                 if merged.count >= maxItems { break outer }
             }

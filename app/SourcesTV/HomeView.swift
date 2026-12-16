@@ -20,6 +20,7 @@ struct HomeView: View {
     @StateObject private var focusModels = HomeFocusModels()   // owned, not observed: focus re-renders only the hero layers
     private var focusModel: FocusedItemModel { focusModels.focus }
     private var heroTrailer: HomeHeroTrailerModel { focusModels.trailer }
+    @ObservedObject private var homeTaste = HomeTaste.shared
     @StateObject private var topPicks = TopPicksModel()   // local recommendations from this profile's history
     @StateObject private var becauseYouWatched = BecauseYouWatchedModel()   // "Because you watched <title>" rail, seeded from recent watches
     @StateObject private var traktRails = TraktRailsModel()   // Trakt watchlist as a client-side rail (dormant with empty creds)
@@ -351,6 +352,8 @@ struct HomeView: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshReleaseCalendar() }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refreshReleaseCalendar() }
         .onChange(of: account.isSignedIn) { refreshTopPicks() }
+        .onChange(of: homeTaste.revision) { refreshHistorySuggestions() }
+        .onChange(of: railPrefs.hidden) { refreshHistorySuggestions() }
         .onChange(of: becauseYouWatchedOwnerKey) { refreshTopPicks() }
         // StremioAccount deliberately suppresses true -> true isSignedIn publication during a same-slot
         // replacement. Email is published by the successful sign-in path, so observe that event directly.
@@ -423,8 +426,17 @@ struct HomeView: View {
         interestsPresentation = ForYouInterestsPresentation(firstRun: false, session: session)
     }
 
-    /// Recompute the "Top Picks for you" rail from the profile-aware Continue Watching + library.
-    /// The model no-ops when the seed set is unchanged, so this is cheap to call on every re-emit.
+    /// Rank only the authenticated rows in their current display order.
+    private var homeSuggestions: HomeTaste.Visible {
+        let top = topPicks.currentItems(profileID: profiles.activeID, ownerKey: becauseYouWatchedOwnerKey)
+        let watched = becauseYouWatched.currentRail(profileID: profiles.activeID, ownerKey: becauseYouWatchedOwnerKey)
+        guard !top.isEmpty || watched != nil else { return .init() }
+        let interests = forYouEnabled && !railPrefs.isHidden(.forYou)
+            ? forYouRows.currentInterestItems(profileID: profiles.activeID, interests: forYou.interests) : []
+        return homeTaste.visible(top: top, watched: watched, interests: interests,
+                                 order: railPrefs.arrange(HomeRail.tvDefaultOrder))
+    }
+
     private func refreshTopPicks() {
         refreshForYou()
         // These independently owned rails do not require the engine-history recommendation receipt.
@@ -432,6 +444,16 @@ struct HomeView: View {
         traktRails.refresh()
         simklRails.refresh()
         mediaServerRails.refresh()
+        refreshHistorySuggestions()
+    }
+
+    private func refreshHistorySuggestions() {
+        guard homeTaste.permit(.topPicks, profile: profiles.activeID) != nil ||
+              homeTaste.permit(.becauseYouWatched, profile: profiles.activeID) != nil else {
+            topPicks.clear()
+            becauseYouWatched.clear()
+            return
+        }
         let usesEngineHistory = profiles.activeUsesEngineHistory
         let activeKeychainAccount = profiles.activeKeychainAccount
         let historySnapshot = becauseYouWatchedHistorySnapshot
@@ -553,8 +575,7 @@ struct HomeView: View {
                 interests: forYou.interests).map(HomeSurpriseItem.init)
         }
         if profiles.active?.isKids != true, !railPrefs.isHidden(.topPicks) {
-            pool.recommendations += topPicks.currentItems(profileID: profiles.activeID,
-                ownerKey: becauseYouWatchedOwnerKey).map(HomeSurpriseItem.init)
+            pool.recommendations += homeSuggestions.top.map(HomeSurpriseItem.init)
         }
         if !railPrefs.isHidden(.addonCatalogs) {
             // Re-apply current visibility at action time: preference changes may precede the
@@ -594,12 +615,13 @@ struct HomeView: View {
             }
         case .topPicks:
             // Local recommendations seeded from this profile's recent watch history (#0.3.9).
-            if !topPicks.items.isEmpty {
-                TopPicksRow(items: topPicks.items, focusModel: focusModel)
+            let picks = homeSuggestions.top
+            if !picks.isEmpty {
+                TopPicksRow(items: picks, focusModel: focusModel)
             }
         case .becauseYouWatched:
             // "Because you watched <title>": recommendations named after the most recent seed.
-            if let rail = becauseYouWatched.rail {
+            if let rail = homeSuggestions.watched {
                 StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel)
             }
         case .traktWatchlist:
@@ -1899,6 +1921,7 @@ struct LoadingRail: View {
 /// Done chip) closes it.
 struct TVHomeRailEditorView: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var homeTaste = HomeTaste.shared
     @ObservedObject private var prefs = HomeRailPreferences.shared
     private let defaults = HomeRail.tvDefaultOrder
 
@@ -1917,6 +1940,18 @@ struct TVHomeRailEditorView: View {
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                     .padding(.horizontal, Theme.Space.screenEdge).padding(.bottom, Theme.Space.sm)
 
+                if let viewer = homeTaste.viewer {
+                    let enabled = homeTaste.enabled(viewer)
+                    Button { homeTaste.setEnabled(!enabled, for: viewer) } label: {
+                        Label("Use my history and Library for recommendations",
+                              systemImage: enabled ? "checkmark.circle.fill" : "circle")
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: enabled))
+                    .padding(.horizontal, Theme.Space.screenEdge)
+                    Text("Uses title IDs with TMDB and Cinemeta, plus Kitsu for anime, on this device. Top Picks requires your TMDB key.")
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        .padding(.horizontal, Theme.Space.screenEdge)
+                }
                 let rails = prefs.arrange(defaults)
                 LazyVStack(alignment: .leading, spacing: Theme.Space.sm) {
                     ForEach(Array(rails.enumerated()), id: \.element.id) { index, rail in

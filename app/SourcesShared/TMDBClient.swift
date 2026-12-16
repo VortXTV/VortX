@@ -9,13 +9,18 @@ enum TMDBClient {
     /// IMDb ids recommended for the given IMDb id. `type` is the stremio type ("movie" or "series").
     /// Recommendations whose ORIGIN/language matches the source are surfaced first, so a Korean drama
     /// suggests Korean, a Bollywood film suggests Bollywood, not just same-genre Hollywood.
-    static func recommendations(imdbID: String, type: String) async -> [String] {
-        guard imdbID.hasPrefix("tt") else { return [] }
+    static func recommendations(imdbID: String, type: String,
+                                current: @escaping @MainActor @Sendable () -> Bool) async -> [String] {
+        guard HomeProjection.identity(type: type, id: imdbID) != nil, !Task.isCancelled,
+              await current() else { return [] }
         let key = ApiKeys.effectiveTMDBKey()
         let media = (type == "series") ? "tv" : "movie"
         guard let found = await get("/find/\(imdbID)?external_source=imdb_id&api_key=\(key)"),
-              let first = (found[media == "tv" ? "tv_results" : "movie_results"] as? [[String: Any]])?.first,
-              let tmdbID = first["id"] as? Int else { return [] }
+              let matches = found[media == "tv" ? "tv_results" : "movie_results"] as? [[String: Any]],
+              matches.count == 1, let first = matches.first,
+              first["media_type"] == nil || first["media_type"] as? String == media,
+              let tmdbID = HomeProjection.providerID(first["id"]), !Task.isCancelled, await current()
+        else { return [] }
         let srcLang = first["original_language"] as? String
         guard let recs = await get("/\(media)/\(tmdbID)/recommendations?api_key=\(key)"),
               let results = recs["results"] as? [[String: Any]] else { return [] }
@@ -25,13 +30,17 @@ enum TMDBClient {
             let bm = ((b.element["original_language"] as? String) == srcLang) ? 0 : 1
             return am != bm ? am < bm : a.offset < b.offset
         }.map { $0.element }
-        let ids = ranked.compactMap { $0["id"] as? Int }.prefix(12)
+        let ids = ranked.filter { $0["media_type"] == nil || $0["media_type"] as? String == media }
+            .compactMap { HomeProjection.providerID($0["id"]) }.prefix(12)
         // Map each TMDB id back to an IMDb id (concurrently, capped) so results play through the engine.
         return await withTaskGroup(of: (Int, String)?.self) { group in
             for (i, id) in ids.enumerated() {
                 group.addTask {
-                    guard let ext = await get("/\(media)/\(id)/external_ids?api_key=\(key)"),
-                          let imdb = ext["imdb_id"] as? String, imdb.hasPrefix("tt") else { return nil }
+                    guard !Task.isCancelled, await current(),
+                          let ext = await get("/\(media)/\(id)/external_ids?api_key=\(key)"),
+                          HomeProjection.providerID(ext["id"]) == id,
+                          let imdb = ext["imdb_id"] as? String,
+                          HomeProjection.identity(type: type, id: imdb) != nil else { return nil }
                     return (i, imdb)
                 }
             }
@@ -1786,12 +1795,16 @@ enum TMDBClient {
     /// rest of TMDBClient. Typed TMDB IDs honor their explicit media kind. Untyped TMDB IDs try the
     /// caller's media guess and then the other kind. TVDB IDs first map through TMDB `/find`, then use
     /// the returned TMDB media and ID for `/external_ids`.
-    static func imdbID(forCatalogID cid: String, type: String) async -> String? {
+    static func imdbID(forCatalogID cid: String, type: String,
+                       recommendation: (@MainActor @Sendable () -> Bool)? = nil) async -> String? {
+        // A detail can recover a mistyped route. A history suggestion must never use another namespace.
+        let strict = recommendation != nil
+        guard !Task.isCancelled, await recommendation?() != false else { return nil }
         let key = ApiKeys.effectiveTMDBKey()
 
         let guessedPrimary: DetailMetaRecoveryPolicy.TMDBMedia = type == "series" ? .tv : .movie
         let guessedSecondary: DetailMetaRecoveryPolicy.TMDBMedia = guessedPrimary == .tv ? .movie : .tv
-        var mediaOrder = [guessedPrimary, guessedSecondary]
+        var mediaOrder = strict ? [guessedPrimary] : [guessedPrimary, guessedSecondary]
         let tmdbID: Int
 
         // A Kitsu id names nothing TMDB can look up, so map it to a shape that does FIRST and resolve that
@@ -1800,6 +1813,7 @@ enum TMDBClient {
         var shape = DetailMetaRecoveryPolicy.catalogIDShape(cid)
         if case .kitsu(let kitsuID) = shape {
             guard let mapped = await kitsuMappedShape(forKitsuID: kitsuID) else { return nil }
+            guard !Task.isCancelled, await recommendation?() != false else { return nil }
             shape = mapped
         }
 
@@ -1809,16 +1823,17 @@ enum TMDBClient {
         case .tmdb(let id, let explicitMedia):
             tmdbID = id
             if let explicitMedia {
-                mediaOrder = [explicitMedia, explicitMedia == .tv ? .movie : .tv]
+                guard !strict || explicitMedia == guessedPrimary else { return nil }
+                if !strict { mediaOrder = [explicitMedia, explicitMedia == .tv ? .movie : .tv] }
             }
         case .tvdb(let tvdbID):
             guard let match = await tmdbMatch(
                 forTVDBID: tvdbID,
                 mediaOrder: mediaOrder,
-                key: key
+                key: key, strict: strict
             ) else { return nil }
             tmdbID = match.id
-            mediaOrder = [match.media, match.media == .tv ? .movie : .tv]
+            if !strict { mediaOrder = [match.media, match.media == .tv ? .movie : .tv] }
         case .kitsu:
             return nil   // unreachable: mapped to a TMDB-answerable shape above, or already bailed
         case .unsupported:
@@ -1826,7 +1841,9 @@ enum TMDBClient {
         }
 
         for media in mediaOrder {
+            guard !Task.isCancelled, await recommendation?() != false else { return nil }
             if let ext = await get("/\(media.rawValue)/\(tmdbID)/external_ids?api_key=\(key)"),
+               !strict || HomeProjection.providerID(ext["id"]) == tmdbID,
                let imdb = ext["imdb_id"] as? String, imdb.hasPrefix("tt") {
                 return imdb
             }
@@ -1892,7 +1909,7 @@ enum TMDBClient {
     private static func tmdbMatch(
         forTVDBID tvdbID: Int,
         mediaOrder: [DetailMetaRecoveryPolicy.TMDBMedia],
-        key: String
+        key: String, strict: Bool
     ) async -> (id: Int, media: DetailMetaRecoveryPolicy.TMDBMedia)? {
         guard let result = await get(
             "/find/\(tvdbID)?external_source=tvdb_id&api_key=\(key)"
@@ -1900,8 +1917,9 @@ enum TMDBClient {
 
         for media in mediaOrder {
             let resultKey = media == .tv ? "tv_results" : "movie_results"
-            guard let first = (result[resultKey] as? [[String: Any]])?.first,
-                  let id = first["id"] as? Int else { continue }
+            guard let matches = result[resultKey] as? [[String: Any]], let first = matches.first,
+                  !strict || (matches.count == 1 && (first["media_type"] == nil || first["media_type"] as? String == media.rawValue)),
+                  let id = HomeProjection.providerID(first["id"]) else { continue }
             return (id, media)
         }
         return nil

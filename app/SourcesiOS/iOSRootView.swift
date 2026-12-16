@@ -1340,6 +1340,7 @@ struct iOSHomeView: View {
     @State private var homeSurpriseRoute: HomeSurpriseRoute?
     @StateObject private var hero = FeaturedHeroModel()
     @State private var homeHeroTint: FeaturedHeroTintSnapshot<Color>?
+    @ObservedObject private var homeTaste = HomeTaste.shared
     @StateObject private var topPicks = TopPicksModel()   // local recommendations from this profile's history
     @StateObject private var becauseYouWatched = BecauseYouWatchedModel()   // "Because you watched <title>" rail, seeded from recent watches
     @StateObject private var traktRails = TraktRailsModel()   // Trakt watchlist as a client-side rail (dormant with empty creds)
@@ -1507,7 +1508,8 @@ struct iOSHomeView: View {
         // A remote Trakt row stays keyboard-focusable, but never enters the generic hero enrichment pool.
         let continueWatching = continueWatchingRenderSnapshot
         var out = continueWatching.provenance.source.isPrivate ? [] : continueWatching.items
-        out += topPicks.items.map { RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0) }
+        let suggestions = homeSuggestions
+        out += (suggestions.top + (suggestions.watched?.items ?? [])).map { RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0) }
         out += core.boardRows.flatMap { $0.items }.map {
             RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0,
                      background: $0.background, description: $0.description, releaseInfo: $0.releaseInfo,
@@ -1528,6 +1530,7 @@ struct iOSHomeView: View {
         // Walk the SAME arranged, non-hidden order the body renders so keyboard traversal matches the screen.
         // Only the keyboard-navigable card rails contribute (the hub/upcoming/etc. rails were never in this
         // nav model); the rest are skipped, exactly as before, just now honoring order + hidden.
+        let suggestions = homeSuggestions
         for section in railPrefs.arrange(HomeRail.iOSDefaultOrder) where !railPrefs.isHidden(section) {
             switch section {
             case .forYou:
@@ -1535,7 +1538,9 @@ struct iOSHomeView: View {
             case .smartCollections:
                 for row in forYouRows.collectionRows { rails.append((row.title, row.items.map(\.id))) }
             case .topPicks:
-                if !topPicks.items.isEmpty { rails.append((String(localized: "Top Picks for you"), topPicks.items.map(\.id))) }
+                if !suggestions.top.isEmpty { rails.append((String(localized: "Top Picks for you"), suggestions.top.map(\.id))) }
+            case .becauseYouWatched:
+                if let rail = suggestions.watched { rails.append((rail.title, rail.items.map(\.id))) }
             case .addonCatalogs:
                 for row in core.boardRows where !row.items.isEmpty { rails.append((row.title, row.items.map(\.id))) }
             case .editorialCollections:
@@ -1576,7 +1581,7 @@ struct iOSHomeView: View {
 
     /// Changes whenever the Home rails gain/lose content, so focus-seeding can retry once rails hydrate.
     private var macRailSeedKey: Int {
-        continueWatchingItems.count + topPicks.items.count + core.boardRows.count
+        continueWatchingItems.count + homeSuggestions.top.count + (homeSuggestions.watched?.items.count ?? 0) + core.boardRows.count
             + (showCuratedRails ? curated.collections.count : 0) + railPrefs.hidden.count
     }
 
@@ -2114,6 +2119,8 @@ struct iOSHomeView: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshReleaseCalendar() }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refreshReleaseCalendar() }
         .onValueChange(of: account.isSignedIn) { _ in refreshTopPicks() }
+        .onValueChange(of: homeTaste.revision) { _ in refreshHistorySuggestions() }
+        .onValueChange(of: railPrefs.hidden) { _ in refreshHistorySuggestions() }
         .onValueChange(of: becauseYouWatchedOwnerKey) { _ in refreshTopPicks() }
         // StremioAccount deliberately suppresses true -> true isSignedIn publication during a same-slot
         // replacement. Email is published by the successful sign-in path, so observe that event directly.
@@ -2202,7 +2209,7 @@ struct iOSHomeView: View {
     /// phone builds do not have to solve its nested optional/map/view-builder types in that expression.
     @ViewBuilder
     private var becauseYouWatchedHomeRail: some View {
-        if let rail = becauseYouWatched.rail {
+        if let rail = homeSuggestions.watched {
             let items: [RailItem] = rail.items.map {
                 RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0)
             }
@@ -2306,8 +2313,7 @@ struct iOSHomeView: View {
                 interests: forYou.interests).map(HomeSurpriseItem.init)
         }
         if profiles.active?.isKids != true, !railPrefs.isHidden(.topPicks) {
-            pool.recommendations += topPicks.currentItems(profileID: profiles.activeID,
-                ownerKey: becauseYouWatchedOwnerKey).map(HomeSurpriseItem.init)
+            pool.recommendations += homeSuggestions.top.map(HomeSurpriseItem.init)
         }
         if !railPrefs.isHidden(.addonCatalogs) {
             // Re-apply current visibility at action time: preference changes may precede the
@@ -2355,10 +2361,11 @@ struct iOSHomeView: View {
     private var topPicksHomeRail: some View {
         // Local recommendations seeded from this profile's recent watch history (#0.3.9). Hidden when
         // there's no TMDB key, no history to seed from, or no results.
-        if !topPicks.items.isEmpty {
+        let picks = homeSuggestions.top
+        if !picks.isEmpty {
             homeRail(PosterRail(title: String(localized: "Top Picks for you"),
                                 eyebrow: String(localized: "Based on what you watch"),
-                                items: topPicks.items.map {
+                                items: picks.map {
                                     RailItem(id: $0.id, type: $0.type, name: $0.name,
                                              poster: $0.poster, progress: 0)
                                 },
@@ -2590,8 +2597,17 @@ struct iOSHomeView: View {
         )
     }
 
-    /// Recompute the "Top Picks for you" rail from the profile-aware Continue Watching + library.
-    /// The model no-ops when the seed set is unchanged, so this is cheap to call on every re-emit.
+    /// Rank only the authenticated rows in their current display order.
+    private var homeSuggestions: HomeTaste.Visible {
+        let top = topPicks.currentItems(profileID: profiles.activeID, ownerKey: becauseYouWatchedOwnerKey)
+        let watched = becauseYouWatched.currentRail(profileID: profiles.activeID, ownerKey: becauseYouWatchedOwnerKey)
+        guard !top.isEmpty || watched != nil else { return .init() }
+        let interests = forYouEnabled && !railPrefs.isHidden(.forYou)
+            ? forYouRows.currentInterestItems(profileID: profiles.activeID, interests: forYou.interests) : []
+        return homeTaste.visible(top: top, watched: watched, interests: interests,
+                                 order: railPrefs.arrange(HomeRail.iOSDefaultOrder))
+    }
+
     private func refreshTopPicks() {
         refreshForYou()
         // These independently owned rails do not require the engine-history recommendation receipt.
@@ -2599,6 +2615,16 @@ struct iOSHomeView: View {
         traktRails.refresh()
         simklRails.refresh()
         mediaServerRails.refresh()
+        refreshHistorySuggestions()
+    }
+
+    private func refreshHistorySuggestions() {
+        guard homeTaste.permit(.topPicks, profile: profiles.activeID) != nil ||
+              homeTaste.permit(.becauseYouWatched, profile: profiles.activeID) != nil else {
+            topPicks.clear()
+            becauseYouWatched.clear()
+            return
+        }
         let usesEngineHistory = profiles.activeUsesEngineHistory
         let activeKeychainAccount = profiles.activeKeychainAccount
         let historySnapshot = becauseYouWatchedHistorySnapshot
@@ -2775,12 +2801,24 @@ struct iOSHomeView: View {
 /// and is intentionally not listed. Presented as a sheet, so it carries its own NavigationStack + Done.
 struct HomeRailEditorView: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var homeTaste = HomeTaste.shared
     @ObservedObject private var prefs = HomeRailPreferences.shared
     private let defaults = HomeRail.iOSDefaultOrder
 
     var body: some View {
         NavigationStack {
             List {
+                if let viewer = homeTaste.viewer {
+                    Section {
+                        Toggle("Use my history and Library for recommendations", isOn: Binding(
+                            get: { homeTaste.enabled(viewer) },
+                            set: { homeTaste.setEnabled($0, for: viewer) }
+                        ))
+                        .listRowBackground(Color.clear.vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control)))
+                    } footer: {
+                        Text("Uses title IDs with TMDB and Cinemeta, plus Kitsu for anime, on this device. Top Picks requires your TMDB key.")
+                    }
+                }
                 Section {
                     ForEach(prefs.arrange(defaults)) { rail in
                         railRow(rail)

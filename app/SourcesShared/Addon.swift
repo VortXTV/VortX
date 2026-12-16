@@ -176,20 +176,27 @@ struct AddonClient {
 
     /// TMDB-recommended titles as previews, key-gated and fail-soft. Resolves each recommended IMDb id
     /// to a Cinemeta meta so the results play through the engine. Returns [] when no TMDB key is set.
-    static func tmdbSimilar(type: String, imdbID: String) async -> [MetaPreview] {
-        let ids = await TMDBClient.recommendations(imdbID: imdbID, type: type)
-        guard !ids.isEmpty else { return [] }
+    static func tmdbSimilar(type: String, imdbID: String,
+                            current: @escaping @MainActor @Sendable () -> Bool = { true }) async -> [MetaPreview] {
+        guard !Task.isCancelled, await current() else { return [] }
+        let ids = await TMDBClient.recommendations(imdbID: imdbID, type: type, current: current)
+        guard !ids.isEmpty, !Task.isCancelled, await current() else { return [] }
         let client = AddonClient()
-        return await withTaskGroup(of: MetaPreview?.self) { group in
-            for recId in ids {
+        return await withTaskGroup(of: (Int, MetaPreview?).self) { group in
+            for (slot, id) in ids.enumerated() {
                 group.addTask {
-                    guard let m = try? await client.meta(type: type, id: recId) else { return nil }
-                    return MetaPreview(id: m.id, type: m.type, name: m.name, poster: m.poster, posterShape: nil, popularity: nil)
+                    guard !Task.isCancelled, await current(),
+                          let m = try? await client.meta(type: type, id: id),
+                          m.id == id, m.type == type, !m.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    else { return (slot, nil) }
+                    return (slot, MetaPreview(id: id, type: type, name: m.name, poster: m.poster,
+                                              posterShape: nil, popularity: nil))
                 }
             }
-            var out: [MetaPreview] = []
-            for await preview in group { if let preview { out.append(preview) } }
-            return out
+            var ordered = [MetaPreview?](repeating: nil, count: ids.count)
+            for await (slot, preview) in group { ordered[slot] = preview }
+            guard !Task.isCancelled, await current() else { return [] }
+            return ordered.compactMap { $0 }
         }
     }
 
