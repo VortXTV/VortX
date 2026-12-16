@@ -340,6 +340,58 @@ test("account and browser labels distinguish mixed presets, language scope and a
   assert.equal(document.activeElement, row('[data-action="toggle-keyword-patterns"]'));
 });
 
+test("account management goes to the profile list without sending a viewer or a playback route", () => {
+  const link = () => get(".profile-row").closest(".settings-section").querySelector("a");
+  assert.equal(link(), null);
+  globalThis.session = account;
+  renderSettings(host);
+  for (const native of [false, true]) {
+    if (native) {
+      profiles.setNativeProfiles("fixture", [
+        { id: "open", name: "PrivateViewer", look: {}, binding: "one", restricted: false },
+      ]);
+      renderSettings(host);
+    }
+    const manage = link();
+    assert.ok(manage, "signed-in adults can find the profile manager");
+    assert.equal(manage.getAttribute("href"), "https://vortx.tv/dashboard#profiles-list");
+    assert.equal(manage.getAttribute("rel"), "noopener noreferrer");
+    assert.equal(manage.getAttribute("target"), "_blank");
+    apply("manage account profiles");
+    assert.deepEqual(visible(), ["Profiles"]);
+    get("[data-settings-go]").click();
+    assert.equal(document.activeElement, manage.closest(".settings-row"));
+    assert.match(document.activeElement.textContent, /same account/i);
+  }
+  for (const blocked of [{ kids: true, restricted: true }, { restricted: true }, { binding: "" }]) {
+    profiles.setNativeProfiles("fixture", [
+      { id: "open", name: "PrivateViewer", look: {}, binding: "one", restricted: false, ...blocked },
+    ]);
+    renderSettings(host);
+    assert.equal(link(), null, "no management route from a protected or pending profile");
+  }
+  profiles.blockNativeProfiles("fixture");
+  renderSettings(host);
+  assert.equal(link(), null);
+});
+
+test("local profile changes name the affected viewer scope, including the secondary delete action", () => {
+  const owner = profiles.activeProfileId();
+  const local = "This profile on this browser";
+  for (const session of [null, account]) {
+    globalThis.session = session;
+    renderSettings(host);
+    assert.equal(scope("#profile-name"), local);
+    assert.equal(scope('[data-action="set-avatar"]'), local);
+    action("add-profile").click();
+    for (const control of [get("#profile-name"), action("set-avatar"), action("delete-profile")]) {
+      assert.equal(document.getElementById(control.getAttribute("aria-describedby"))?.textContent, local);
+    }
+    action("delete-profile").click();
+    assert.equal(profiles.activeProfileId(), owner);
+  }
+});
+
 test("synced profiles explain management without enabling protected or unavailable actions", () => {
   globalThis.session = account;
   profiles.setNativeProfiles("fixture", [

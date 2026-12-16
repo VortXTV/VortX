@@ -186,7 +186,7 @@ export function renderSettings(target: HTMLElement): void {
         <span class="settings-footer" role="status" data-settings-status></span>
         <button type="button" class="chip" data-settings-return hidden>Back to search</button>
       </div>
-      ${profilesSection()}
+      ${profilesSection(!unavailable && !active.kids && !!currentSession())}
       ${accountSection()}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
       ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled)}
@@ -241,7 +241,7 @@ function row(label: string, control: string, sub?: string, note?: string, public
     </div>`;
 }
 
-function profilesSection(): string {
+function profilesSection(canManageAccount: boolean): string {
   const list = profiles();
   const activeId = activeProfileId();
   const chips = list
@@ -270,10 +270,13 @@ function profilesSection(): string {
       ${isOwnerProfile(active.id) ? "" : row("", `<button class="chip chip-danger" data-action="delete-profile" data-id="${escapeHtml(active.id)}">Delete this profile</button>`, undefined, undefined, "Delete this profile")}
     </div>`;
 
+  const manage = canManageAccount ? row("Manage account profiles",
+    '<a class="chip" href="https://vortx.tv/dashboard#profiles-list" target="_blank" rel="noopener noreferrer" aria-label="Open dashboard to manage account profiles in a new tab">Open dashboard</a>',
+    "Check that you’re signed in to the same account on the dashboard.") : "";
   return group(
     "Profiles",
-    `<div class="profile-row">${chips}${add}</div>${hasNativeProfiles() ? "" : editor}`,
-    hasNativeProfiles() ? "Account profiles are managed in the VortX app. Open Profiles there to add, rename or remove a profile. PIN-protected, Kids and pending profiles cannot be opened here."
+    `<div class="profile-row">${chips}${add}</div>${hasNativeProfiles() ? "" : editor}${manage}`,
+    hasNativeProfiles() ? "Open Profiles in the VortX app to add, rename or remove a profile. PIN-protected, Kids and pending profiles cannot be opened here."
       : "Profiles you add here stay on this browser. Each has its own look, languages, Library and Continue Watching. To manage account profiles, open Profiles in the VortX app.",
   );
 }
