@@ -1,5 +1,7 @@
 package com.vortx.android.sources
 
+import com.vortx.android.singularity.SourceIndexClient
+import com.vortx.android.torbox.TorBoxSearch
 import org.json.JSONObject
 import java.net.URI
 import java.util.Base64
@@ -33,6 +35,9 @@ data class SourcePinOrigin private constructor(
     }
 
     companion object {
+        // A pre-binding preference could have come from either native group even when it returned no rows.
+        private val localLabels = setOf(SourceIndexClient.GROUP_ADDON.lowercase(), TorBoxSearch.GROUP_ADDON.lowercase())
+
         /** Includes disabled installations and add-ons that returned no rows. A visible subset cannot prove uniqueness. */
         internal fun installed(viewer: String, descriptors: List<JSONObject>): Map<String, SourcePinOrigin> {
             if (viewer.isBlank() || viewer == SourcePinStore.DEFAULT_PROFILE) return emptyMap()
@@ -51,7 +56,7 @@ data class SourcePinOrigin private constructor(
                 for (candidate in all) {
                     val token = candidate.token ?: continue
                     if (tokens[token] != 1) continue
-                    val unique = candidate.aliases.filterTo(mutableSetOf()) { names[it] == 1 }
+                    val unique = candidate.aliases.filterTo(mutableSetOf()) { names[it] == 1 && it !in localLabels }
                     put(candidate.url, SourcePinOrigin(viewer, token, unique))
                 }
             }
@@ -60,7 +65,7 @@ data class SourcePinOrigin private constructor(
         /** Called by local group producers, never from a stream's provider-controlled display name. */
         internal fun local(id: String): SourcePinOrigin? {
             val valid = when {
-                id == "vortx.torbox.search" || id == "vortx.singularity.sources" -> true
+                id == TorBoxSearch.GROUP_ID || id == SourceIndexClient.GROUP_ID -> true
                 id.startsWith("jsplugin:") -> id.substringAfter(':').isNotBlank()
                 id.startsWith("mediaserver:") || id.startsWith("nzbindexer:") -> {
                     val uuid = id.substringAfter(':')

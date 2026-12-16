@@ -1,11 +1,21 @@
 package com.vortx.android.sources
 
 import android.content.SharedPreferences
+import com.vortx.android.engine.SourceListModel
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.singularity.SourceIndexServeSource
+import com.vortx.android.torbox.TorBoxSearchSource
 import com.vortx.android.ui.tv.TvSourceItem
 import com.vortx.android.ui.tv.tvSourceWindow
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -104,6 +114,42 @@ class SourcePinInstallationTest {
             old.put("installation", JSONObject.NULL)
             values[key] = JSONObject().put("global", old).toString()
             assertFalse(SourcePinStore.matches(first, unique.getValue(one), requireNotNull(store().effectivePin(active))))
+        }
+    }
+
+    @Test fun changingBetweenIdenticalLabelsUpdatesBestAndOrderOnAnAlreadyOpenList() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val torbox = TorBoxSearchSource(scope = scope, fetchStreams = { _, _, _, _ -> error("Unexpected provider") })
+        val index = SourceIndexServeSource(scope = scope, fetchStreams = { _, _ -> error("Unexpected provider") }, testMarker = Unit)
+        val model = SourceListModel(scope, coalesceMs = 0L)
+        val pins = store()
+        try {
+            model.setRawGroups(groups)
+            for ((indexInList, group) in listOf(a, b, a).withIndex()) {
+                val row = group.streams.single()
+                pins.pin(row, group, SourcePinScope.ENTRY, active)
+                model.setContext(SourceListModel.Context(metaId = active.metaId, pin = pins.effectivePin(active)))
+                if (indexInList == 0) model.bind(torbox, index)
+                val result = withTimeout(5_000L) { model.state.first { it.best === row } }
+                assertSame(row, result.groups.first().streams.first())
+            }
+        } finally {
+            model.close()
+            torbox.close()
+            index.close()
+            scope.cancel()
+        }
+    }
+
+    @Test fun legacyLocalLabelsNeverGiveAnInstalledImpostorPreference() {
+        for (label in listOf("Singularity", "TorBox Search")) {
+            val origin = SourcePinOrigin.installed(viewer, listOf(descriptor(one, label))).getValue(one)
+            val old = SourcePin(label.uppercase(), "1080p", "")
+            for (scope in SourcePinScope.entries) {
+                assertFalse(SourcePinStore.matches(first, origin, ResolvedPin(old, scope, viewer)))
+                val explicit = old.copy(installation = requireNotNull(origin.token(viewer)))
+                assertTrue(SourcePinStore.matches(first, origin, ResolvedPin(explicit, scope, viewer)))
+            }
         }
     }
 

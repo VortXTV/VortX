@@ -646,6 +646,7 @@ private fun TvSourceResultsList(
                             previewFacts = preview?.takeIf { it.first == entry }?.second,
                             release = StreamRanking.releaseLabel(entry.source, releases) ?: animeMatches?.label(entry.source),
                             pinned = pinned,
+                            canPin = entry.pinOrigin != null,
                             resolving = resolving,
                             pin = pin,
                             entryNoun = entryNoun,
@@ -1049,6 +1050,7 @@ private fun TvSourceDepthRow(
     // the caller from the list state it renders.
     release: String?,
     pinned: Boolean,
+    canPin: Boolean,
     resolving: Boolean,
     pin: DetailViewModel.PinUi,
     entryNoun: String,
@@ -1243,14 +1245,16 @@ private fun TvSourceDepthRow(
                     },
                 )
             }
-            DropdownMenuItem(
-                text = { Text("Pin for this $entryNoun") },
-                onClick = { onDismissMenu(); onPin(source, SourcePinScope.ENTRY) },
-            )
-            DropdownMenuItem(
-                text = { Text("Pin everywhere") },
-                onClick = { onDismissMenu(); onPin(source, SourcePinScope.GLOBAL) },
-            )
+            if (canPin) {
+                DropdownMenuItem(
+                    text = { Text("Pin for this $entryNoun") },
+                    onClick = { onDismissMenu(); onPin(source, SourcePinScope.ENTRY) },
+                )
+                DropdownMenuItem(
+                    text = { Text("Pin everywhere") },
+                    onClick = { onDismissMenu(); onPin(source, SourcePinScope.GLOBAL) },
+                )
+            }
             if (pin.hasEntry) {
                 DropdownMenuItem(
                     text = { Text("Unpin this $entryNoun") },

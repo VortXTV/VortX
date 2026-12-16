@@ -329,6 +329,7 @@ class SourceListModel(
             singularityEpoch = singularitySnapshot.epoch,
             communityJsEpoch = jsSnapshot.epoch,
             inputsHash = inputsHash(ctx),
+            pin = ctx.pin,
             releasesRevision = releases.revision,
         )
         if (signature == publishedSignature) return // published output already correct: skip the assembly
@@ -353,7 +354,7 @@ class SourceListModel(
         _state.value = assembled
     }
 
-    /// A stable hash of exactly the ranking inputs that move the assembly, mirroring Apple's `Hasher.combine`
+    /// A stable hash of the non-pin ranking inputs, mirroring Apple's `Hasher.combine`
     /// fold. Uses [SourcePrefsSnapshot.cacheTag] (a stable string) rather than the snapshot's identity, so an
     /// equal-but-rebuilt preference snapshot does not force a spurious rebuild.
     private fun inputsHash(ctx: Context): Int = listOf(
@@ -362,7 +363,6 @@ class SourceListModel(
         ctx.requestGeneration,
         ctx.continuity,
         ctx.binge,
-        ctx.pin?.let { "${it.scope}:${it.pin.label}:${it.pin.bingeGroup}" },
         ctx.sticky?.addon,
         ctx.sticky?.bingeGroup,
         ctx.sticky?.resolution,
@@ -387,6 +387,8 @@ class SourceListModel(
         val singularityEpoch: Int,
         val communityJsEpoch: Int,
         val inputsHash: Int,
+        // Two installations may share every visible field. Compare the full preference on an open list.
+        val pin: ResolvedPin?,
         val releasesRevision: Long,
     )
 
