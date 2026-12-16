@@ -63,6 +63,8 @@ fun MergedDiscoverSearchScreen(
                 query = query,
                 items = (searchState.content as? UiState.Success)?.data.orEmpty(),
                 isLoading = searchState.isLoading,
+                pageActions = searchState.pageActions,
+                onPage = searchViewModel::loadSearchPage,
                 onItem = openItem,
                 modifier = contentModifier,
                 errorMessage = (searchState.content as? UiState.Error)?.message,

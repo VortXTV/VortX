@@ -5,6 +5,9 @@ import android.content.ContextWrapper
 import android.content.SharedPreferences
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.PreviewCatalogRepository
+import com.vortx.android.data.PagedCatalogSearch
+import com.vortx.android.data.SearchPageAction
+import com.vortx.android.data.SearchPageSnapshot
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.search.SearchHistoryStore
@@ -91,6 +94,46 @@ class SearchViewModelBehaviorTest {
                 UiState.Success(listOf(MetaItem("dune", MediaType.MOVIE, "dune"))),
                 viewModel.state.value,
             )
+        } finally {
+            scope.cancel()
+            runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `a source action belongs to the visible settled query including a repeated search`() = runTest {
+        val main = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(SupervisorJob() + main)
+        Dispatchers.setMain(main)
+        try {
+            val accepted = mutableListOf<SearchPageAction>()
+            val repo = object : CatalogRepository by PreviewCatalogRepository(latencyMs = 0L), PagedCatalogSearch {
+                override fun searchPages(query: String, requests: Flow<SearchPageAction>) = flow {
+                    if (query.length < 2) {
+                        emit(SearchPageSnapshot(emptyList(), false))
+                        return@flow
+                    }
+                    val action = SearchPageAction(java.util.UUID.randomUUID(), "Test", false)
+                    emit(SearchPageSnapshot(emptyList(), false, listOf(action)))
+                    requests.collect { accepted += it }
+                }
+            }
+            val viewModel = SearchViewModel(repo, SearchHistoryStore(SearchTestContext()), scope)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.screenState.collect() }
+            viewModel.onQueryChange("bird")
+            advanceUntilIdle()
+            val old = viewModel.screenState.value.pageActions.single()
+            viewModel.onQueryChange("fish")
+            viewModel.loadSearchPage(old)
+            advanceUntilIdle()
+            viewModel.onQueryChange("bird")
+            advanceUntilIdle()
+            val current = viewModel.screenState.value.pageActions.single()
+            viewModel.loadSearchPage(old)
+            viewModel.loadSearchPage(current)
+            runCurrent()
+            assertEquals(listOf(current), accepted)
         } finally {
             scope.cancel()
             runCurrent()

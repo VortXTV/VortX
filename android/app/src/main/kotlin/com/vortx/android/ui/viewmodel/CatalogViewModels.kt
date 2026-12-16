@@ -15,6 +15,8 @@ import com.vortx.android.ui.tv.TvLibraryFocus
 import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.data.ContinueWatchingSnapshot
 import com.vortx.android.data.HomeUpdate
+import com.vortx.android.data.SearchPageAction
+import com.vortx.android.data.searchPagesForDisplay
 import com.vortx.android.home.BecauseYouWatchedModel
 import com.vortx.android.home.CollectionsHubBrowseState
 import com.vortx.android.home.CollectionsHubCategory
@@ -89,6 +91,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -1500,6 +1504,7 @@ internal data class SearchScreenState(
     val query: String,
     val content: UiState<List<MetaItem>>,
     val isLoading: Boolean = false,
+    val pageActions: List<SearchPageAction> = emptyList(),
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -1515,6 +1520,7 @@ class SearchViewModel(
     private data class SearchRequest(val text: String, val debounce: Boolean)
 
     private val _request = MutableStateFlow(SearchRequest("", debounce = true))
+    private val pageRequests = Channel<SearchPageAction>(capacity = 1)
     val query: StateFlow<String> = _request
         .map { it.text }
         .stateIn(scopeOverride ?: viewModelScope, SharingStarted.Eagerly, "")
@@ -1531,7 +1537,14 @@ class SearchViewModel(
         // its current value immediately on collect, so the first emission is a harmless no-op reload.
         ProfileStore.sharedOrNull()?.let { store ->
             stateScope.launch {
-                store.activeProfile.collect { _history.value = historyStore.load() }
+                var profileID = store.activeID
+                store.activeProfile.collect {
+                    if (profileID != store.activeID) {
+                        profileID = store.activeID
+                        onQueryChange("")
+                    }
+                    _history.value = historyStore.load()
+                }
             }
         }
     }
@@ -1547,14 +1560,14 @@ class SearchViewModel(
                     if (request.debounce) delay(SEARCH_DEBOUNCE_MS)
                 }
                 emitAll(
-                    repo.searchUpdates(q)
-                        .map { (items, isLoading) ->
+                    repo.searchPagesForDisplay(q, pageRequests.receiveAsFlow())
+                        .map { (items, isLoading, actions) ->
                             val content = if (isLoading && items.isEmpty()) {
                                 UiState.Loading
                             } else {
                                 UiState.Success(items)
                             }
-                            SearchScreenState(rawQuery, content, isLoading)
+                            SearchScreenState(rawQuery, content, isLoading, actions)
                         }
                         .catch { error ->
                             emit(
@@ -1617,6 +1630,13 @@ class SearchViewModel(
             homeBoard = board,
         )
     }.stateIn(stateScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    internal fun loadSearchPage(action: SearchPageAction) {
+        val screen = screenState.value
+        if (!screen.isLoading && screen.query == _request.value.text && action in screen.pageActions) {
+            pageRequests.trySend(action)
+        }
+    }
 
     fun onQueryChange(value: String) {
         _request.value = SearchRequest(value, debounce = true)

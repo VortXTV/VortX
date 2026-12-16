@@ -1,5 +1,11 @@
 package com.vortx.android.engine
 
+import com.vortx.android.data.SearchPageAction
+import com.vortx.android.data.SearchPageSnapshot
+import com.vortx.android.data.searchPagesForDisplay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import com.vortx.android.model.CatalogPagePrompt
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
@@ -98,6 +104,7 @@ class VortxNativeSessionTest {
         var failedStreams = false
         var failedCatalog = ""
         val catalogVisits = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String?>>())
+        val catalogQueries = java.util.Collections.synchronizedList(mutableListOf<String>())
         var catalogPage: ((String?) -> JSONArray)? = null
         val catalogSkips = java.util.Collections.synchronizedList(mutableListOf<String>())
         override fun makeCancellation() = object : VortxResourceCancellation { override fun cancel() {}; override fun close() {} }
@@ -105,7 +112,14 @@ class VortxNativeSessionTest {
             val input = JSONObject(requestJson); val request = input.getJSONObject("request")
             if (request.getString("id") == "slow" || request.getJSONArray("extra").toString().contains("slow")) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
             val skip = request.getJSONArray("extra").let { extras -> (0 until extras.length()).map { extras.getJSONArray(it) }.find { it.getString(0) == "skip" }?.getString(1) }
-            if (request.getString("resource") == "catalog") catalogVisits += request.getString("id") to skip
+            if (request.getString("resource") == "catalog") {
+                catalogVisits += request.getString("id") to skip
+                val extras = request.getJSONArray("extra")
+                for (i in 0 until extras.length()) {
+                    val extra = extras.getJSONArray(i)
+                    if (extra.getString(0) == "search") catalogQueries += extra.getString(1)
+                }
+            }
             if (skip != null) catalogSkips += skip
             val content = when {
                 request.getString("resource") != "catalog" -> fixture.getJSONObject(request.getString("resource"))
@@ -523,6 +537,85 @@ class VortxNativeSessionTest {
             assertEquals(listOf("first", "last"), repo.discoverNextPage().getOrThrow().items.map { it.id })
             assertFalse(repo.discoverNextPage().getOrThrow().filters.hasNextPage)
             assertEquals(listOf("1", "1", "3", "4"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `Search can advance a healthy source and retry an unavailable peer without replaying either page`() = runBlocking {
+        val transport = Transport().apply {
+            failedCatalog = "broken"
+            catalogPage = { skip -> when (skip) {
+                null -> catalogTitles("first", "hidden")
+                "2" -> catalogTitles("hidden2", "movie:first")
+                else -> catalogTitles("movie:first", "first")
+            } }
+        }
+        catalogFixture(transport, setOf("hidden", "hidden2")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val requests = Channel<SearchPageAction>(Channel.UNLIMITED)
+            val updates = Channel<SearchPageSnapshot>(Channel.UNLIMITED)
+            val observing = launch { repo.searchPagesForDisplay(" bird ", requests.receiveAsFlow()).collect { updates.send(it) } }
+            suspend fun settled() = withTimeout(3000) {
+                var value = updates.receive()
+                while (value.loading) value = updates.receive()
+                value
+            }
+            try {
+                val initial = settled()
+                assertEquals(listOf(false, true), initial.actions.map { it.retry })
+                assertEquals(2, initial.actions.map { it.title }.distinct().size)
+                assertTrue(initial.actions.none { it.title.contains("fixture.invalid") })
+                assertEquals(listOf("first"), initial.items.map { it.id })
+                val healthy = initial.actions.first()
+                val broken = initial.actions.last()
+                transport.catalogVisits.clear()
+                transport.failedCatalog = "popular"
+                requests.send(healthy)
+                val failed = settled()
+                assertEquals(initial.items, failed.items)
+                assertTrue(failed.actions.first().retry)
+                transport.failedCatalog = "broken"
+                requests.send(failed.actions.first())
+                val more = settled()
+                assertEquals(listOf(MediaType.SERIES, MediaType.MOVIE), more.items.map { it.type })
+                assertEquals(broken, more.actions.last())
+                requests.send(healthy)
+                requests.send(more.actions.first())
+                assertEquals(listOf(broken), settled().actions)
+                transport.failedCatalog = ""
+                requests.send(broken)
+                assertTrue(settled().actions.isEmpty())
+                assertEquals(listOf("popular" to "2", "popular" to "2", "popular" to "4", "broken" to null), transport.catalogVisits)
+                assertEquals(List(6) { "bird" }, transport.catalogQueries)
+            } finally { observing.cancel() }
+        }
+    }
+
+    @Test fun `Search ignores a stale source action when an identical query replaces its session`() = runBlocking {
+        val transport = Transport().apply { catalogPage = { catalogTitles("first") } }
+        catalogFixture(transport).use { original ->
+            catalogFixture(transport).use { replacement ->
+                var current = original
+                val repo = NativeCatalogRepository { current }
+                val requests = Channel<SearchPageAction>(Channel.UNLIMITED)
+                val updates = Channel<SearchPageSnapshot>(Channel.UNLIMITED)
+                val observing = async {
+                    runCatching {
+                        repo.searchPagesForDisplay("bird", requests.receiveAsFlow()).collect { updates.send(it) }
+                    }
+                }
+                try {
+                    val old = withTimeout(3000) {
+                        var value = updates.receive()
+                        while (value.loading) value = updates.receive()
+                        value.actions.single()
+                    }
+                    current = replacement
+                    repo.search("bird").getOrThrow()
+                    requests.send(old)
+                    assertTrue(withTimeout(3000) { observing.await() }.isFailure)
+                    assertTrue(transport.catalogSkips.isEmpty())
+                } finally { observing.cancel() }
+            }
         }
     }
 

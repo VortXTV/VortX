@@ -570,6 +570,8 @@ fun SearchScreen(
             query = query,
             items = (state as? UiState.Success)?.data.orEmpty(),
             isLoading = searchState.isLoading,
+            pageActions = searchState.pageActions,
+            onPage = viewModel::loadSearchPage,
             onItem = openItem,
             modifier = Modifier.weight(1f),
             listState = listState,

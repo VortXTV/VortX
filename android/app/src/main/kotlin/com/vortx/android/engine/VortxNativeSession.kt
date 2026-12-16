@@ -1996,6 +1996,11 @@ internal class VortxNativeSession private constructor(
         !closed && !requiresRecovery() && owner.revision == revision &&
             slots["meta"]?.let { it.ticket == ticket && it.owner == owner } == true
 
+    /** A source continuation belongs to the exact search batch, including a repeated query. */
+    @Synchronized internal fun retainsSearchTicket(owner: VortxNativeOwner, ticket: UUID): Boolean =
+        !closed && !requiresRecovery() && owner.revision == revision &&
+            slots["search"]?.let { it.ticket == ticket && it.owner == owner } == true
+
     /** Parsing may occur off-lock; publication must still belong to the exact latest consumer load. */
     @Synchronized fun <T> publish(name: String, owner: VortxNativeOwner, pages: List<VortxResourceSnapshot>, action: () -> T): T =
         publish(name, owner, pages, null, action)

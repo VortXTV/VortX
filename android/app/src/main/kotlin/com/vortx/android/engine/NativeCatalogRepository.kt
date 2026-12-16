@@ -218,7 +218,7 @@ internal class NativeCatalogRepository(
     private val editionResume: ServerEditionResume = ServerEditionResume(),
     private val addonRoutes: AddonUsenetStore? = null,
     private val sessionProvider: () -> VortxNativeSession,
-) : CatalogRepository, AuthRepository {
+) : CatalogRepository, AuthRepository, PagedCatalogSearch {
     private data class CatalogSpec(val addon: VortxResourceAddon, val catalog: JSONObject) {
         val type: String get() = catalog.getString("type")
         val id: String get() = catalog.getString("id")
@@ -1266,18 +1266,86 @@ internal class NativeCatalogRepository(
         searchUpdates(query).collect { (items, _) -> result = items }
         result
     }
-    override fun searchUpdates(query: String): Flow<Pair<List<MetaItem>, Boolean>> = flow {
+    override fun searchUpdates(query: String): Flow<Pair<List<MetaItem>, Boolean>> =
+        searchSettlements(query, null).map { it.items to it.loading }
+
+    override fun searchPages(query: String, requests: Flow<SearchPageAction>): Flow<SearchPageSnapshot> =
+        searchSettlements(query, requests)
+
+    private class SearchSource(index: Int, val spec: CatalogSpec, val cursor: CatalogCursor?, failed: Boolean) {
+        val action: SearchPageAction
+
+        init {
+            val provider = spec.addon.manifestJson?.let { JSONObject(it).optString("name") }.orEmpty()
+            val catalog = spec.catalog.optStringOrNull("name") ?: "Catalog ${index + 1}"
+            val title = listOf(provider, catalog, spec.type).filter(String::isNotBlank).distinct().joinToString(" · ")
+            action = SearchPageAction(java.util.UUID.randomUUID(), title, failed)
+        }
+    }
+
+    /** Source state lives only in the collecting query. Legacy one-shot searches still terminate. */
+    private fun searchSettlements(query: String, requests: Flow<SearchPageAction>?): Flow<SearchPageSnapshot> = flow {
         val session = session(); val read = session.read(); val text = query.trim()
-        val addons = if (text.length >= 2) registry(read) else emptyList()
+        val addons = if (text.length >= 2) registry(session, read) else emptyList()
         val specs = catalogs(addons).filter { it.accepts("search") && canLoad(it, setOf("search")) }
-        if (text.length >= 2) emit(emptyList<MetaItem>() to true)
+        val queryExtra = listOf("search" to text)
+        val sources = linkedMapOf<Int, SearchSource>()
+        var batch: java.util.UUID? = null
+        var items = emptyList<MetaItem>()
+        fun snapshot(loading: Boolean) = SearchPageSnapshot(items, loading, sources.values.map { it.action })
+        if (text.length >= 2) emit(snapshot(true))
         // An empty query starts an empty batch too, revoking the preceding native consumer slot.
-        session.loadIncrementally("search", read.owner, specs.map { it.request(listOf("search" to text)) to listOf(it.addon) }) { pages, pending, ticket ->
-            if (!pending) requireAnySettled(pages)
-            val items = session.publish("search", read.owner, pages, ticket) {
+        session.loadIncrementally("search", read.owner, specs.map { it.request(queryExtra) to listOf(it.addon) }) { pages, pending, ticket ->
+            if (!pending && requests == null) requireAnySettled(pages)
+            items = session.publish("search", read.owner, pages, ticket) {
+                check(sessionProvider() === session) { "Search session changed" }
                 EngineState.parseCatalogs(board(pages, addons, read, "search")).flatMap { it.items }.distinctBy { it.type to it.id }
             }
-            emit(items to pending)
+            if (!pending && requests != null) {
+                batch = ticket
+                // A thrown leg is absent from the incremental result. Recover by trusted source
+                // and request identity, never by the shifted position of its neighbour.
+                val responses = pages.groupBy { it.sourceUrls.keys.singleOrNull() to it.request }
+                specs.forEachIndexed { index, spec ->
+                    val matches = responses[spec.addon.id to spec.request(queryExtra)].orEmpty()
+                    if (matches.size > 1) return@forEachIndexed
+                    val page = matches.singleOrNull()
+                    val failed = page == null || page.groups.none { it.status == "ready" }
+                    val cursor = if (failed) null else CatalogCursor(session, spec, checkNotNull(page))
+                    if (failed || cursor?.more == true) sources[index] = SearchSource(index, spec, cursor, failed)
+                }
+            }
+            emit(snapshot(pending))
+        }
+        val ticket = batch ?: return@flow
+        if (sources.isEmpty() || requests == null) return@flow
+        fun current() = sessionProvider() === session && session.retainsSearchTicket(read.owner, ticket)
+        requests.collect { requested ->
+            val (index, source) = sources.entries.singleOrNull { it.value.action == requested } ?: return@collect
+            check(current()) { "Search changed" }
+            emit(snapshot(true))
+            val extras = source.cursor?.let { queryExtra + ("skip" to it.offset.toString()) } ?: queryExtra
+            val spec = source.spec
+            val slot = "search-page"
+            check(current()) { "Search changed" }
+            try {
+                val page = session.load(slot, read.owner, listOf(spec.request(extras) to listOf(spec.addon))).single()
+                requireSettled(page)
+                session.publish(slot, read.owner, listOf(page)) {
+                    check(current()) { "Search changed" }
+                    val next = EngineState.parseCatalogs(board(listOf(page), listOf(spec.addon), read, slot)).flatMap { it.items }
+                    val cursor = CatalogCursor(session, spec, page, source.cursor)
+                    items = (items + next).distinctBy { it.type to it.id }
+                    if (cursor.more) sources[index] = SearchSource(index, spec, cursor, false) else sources.remove(index)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (!current()) throw error
+                sources[index] = SearchSource(index, spec, source.cursor, true)
+            }
+            check(current()) { "Search changed" }
+            emit(snapshot(false))
         }
     }.flowOn(Dispatchers.IO)
 
