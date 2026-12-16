@@ -9,9 +9,12 @@ final class NextVideoInput {
     fileprivate let url: URL
     private(set) var adopted = false
 
-    fileprivate init(source: URL, url: URL) {
+    private var mayClaim: (@MainActor (NextVideoInput) -> Bool)?
+
+    fileprivate init(source: URL, url: URL, mayClaim: @escaping @MainActor (NextVideoInput) -> Bool) {
         self.source = source
         self.url = url
+        self.mayClaim = mayClaim
     }
 
     func take(source: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
@@ -28,12 +31,17 @@ final class NextVideoInput {
 
     private func claim(source: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?) -> URL? {
         guard !adopted, source == self.source, headers?.isEmpty ?? true, !live, audioSidecar == nil else { return nil }
+        // An engine may still hold this object after a newer opening or profile took over.
+        let permits = mayClaim
+        mayClaim = nil
+        guard permits?(self) == true else { return nil }
         adopted = true
         return url
     }
 
     // A seek or audio change can remount inside AVPlayer without going through the screen.
     func retire() {
+        mayClaim = nil
         #if !CINEMA_UI_SMOKE_RENDERER
         if adopted { CommunityStreamGateway.shared.retireBufferedFile(url) }
         #endif
@@ -446,6 +454,7 @@ final class NextVideoPreloader {
     typealias Prepare = @MainActor @Sendable (URL, Int64?, @escaping NextVideoBuffer.Current) async throws -> NextVideoBuffer
 
     struct Ready {
+        fileprivate let ticket = UUID()
         fileprivate let key: Key
         fileprivate let issued: Date
         fileprivate var checked: Date
@@ -476,6 +485,7 @@ final class NextVideoPreloader {
     private var task: Task<Void, Never>?
     private var attempt: Key?
     private var ready: Ready?
+    private var handoff: (key: Key, ticket: UUID)?
     private var opening: NextVideoInput?
     private var active: URL?
     var busy: Bool { task != nil }
@@ -493,6 +503,13 @@ final class NextVideoPreloader {
 
     func update(_ key: Key, position: Double, duration: Double, eligible: Bool, expectedSize: Int64?,
                 authorized: @escaping Owner = { true }, allow: () -> Bool, current: @escaping Owner) {
+        if let handoff {
+            if handoff.key == key {
+                if !current() || !authorized() { self.handoff = nil }
+                return
+            }
+            self.handoff = nil
+        }
         if attempt != nil && attempt != key { invalidate() }
         guard attempt == nil || (authorized() && current()) else {
             task?.cancel()
@@ -579,12 +596,15 @@ final class NextVideoPreloader {
     }
 
     func take(_ key: Key?) -> Ready? {
-        defer { invalidate() }
-        guard let ready, key == ready.key, fresh(ready) else { return nil }
-        return ready
+        let candidate = ready
+        invalidate()
+        guard let candidate, key == candidate.key, fresh(candidate) else { return nil }
+        handoff = (candidate.key, candidate.ticket)
+        return candidate
     }
 
     func invalidate() {
+        handoff = nil
         task?.cancel()
         task = nil
         ready = nil
@@ -592,11 +612,18 @@ final class NextVideoPreloader {
     }
 
     func open(_ ready: Ready?, episode: String, source: URL) -> URL? {
-        guard let ready, episode == ready.key.episode, source == ready.key.source, fresh(ready) else { return nil }
+        // A copied value or another preloader must not open the prepared transport twice.
+        guard let ready, ready.ticket == handoff?.ticket, episode == ready.key.episode,
+              source == ready.key.source else { return nil }
+        handoff = nil
+        guard fresh(ready) else { return nil }
         discardOpening()
         let current = ready.current
         guard let url = try? ready.video.mount(on: .shared, current: { await current() }) else { return nil }
-        opening = NextVideoInput(source: source, url: url)
+        opening = NextVideoInput(source: source, url: url) { [weak self] candidate in
+            guard let self else { return false }
+            return opening === candidate && fresh(ready)
+        }
         return url
     }
 

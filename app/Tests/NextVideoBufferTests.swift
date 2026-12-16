@@ -255,9 +255,18 @@ private enum NextVideoBufferTests {
         tick(822)
         try await settle()
         let prepared = slot.take(key)
-        check(prepared != nil && slot.take(key) == nil, "single use")
+        check(prepared != nil, "current generation can pass its receipt to playback")
+        func renewedReceipt() async throws -> NextVideoPreloader.Ready {
+            tick(822)
+            try await settle()
+            return slot.take(key)!
+        }
         check(slot.open(prepared, episode: "episode-3", source: source) == nil, "wrong episode")
         check(slot.open(prepared, episode: key.episode, source: target) == nil, "wrong URL")
+        let countBeforeHandoff = viewer.opens
+        tick(822)
+        try await settle()
+        check(viewer.opens == countBeforeHandoff, "a delayed tick cannot warm the handed-off episode again")
         let local = slot.open(prepared, episode: key.episode, source: key.source)!
         check(slot.openingInput(matching: target) == nil, "a redirect is not a buffered remux input")
         check(slot.openingInput(matching: nil) == nil, "a normal retry does not consume the opening")
@@ -277,19 +286,41 @@ private enum NextVideoBufferTests {
         check(consume(key.source) == local && input.adopted, "the plain remuxer gets exactly the mounted file")
         check(consume(key.source) == nil, "no implicit reuse on retry")
         slot.didLoad(local)
+        check(slot.open(prepared, episode: key.episode, source: key.source) == nil,
+              "a copied receipt cannot mount a second transport")
+        check(slot.take(key) == nil, "single use")
         check(slot.openingInput(matching: local) == nil, "a mounted input is no longer an opening")
         let started = try await get(local, "0-10")
         check(started.1 == 206, "adopted generation is independent of the old preparation")
         gateway.invalidateCommunity()
         check(try await get(local, "0-1").1 == 206, "provider refresh kept active playback")
-        let refused = slot.open(prepared, episode: key.episode, source: key.source)!
+        let refused = slot.open(try await renewedReceipt(), episode: key.episode, source: key.source)!
+        let discarded = slot.openingInput(matching: refused)!
         slot.discardOpening()
+        check(discarded.takeForAether(active: true, source: key.source, headers: nil, live: false,
+                                     audioSidecar: nil) == nil, "captured input cannot revive a discarded opening")
+        let changed = slot.open(try await renewedReceipt(), episode: key.episode, source: key.source)!
+        let staleInput = slot.openingInput(matching: changed)!
+        viewer.valid = false
+        check(staleInput.takeForAether(active: true, source: key.source, headers: nil, live: false,
+                                  audioSidecar: nil) == nil, "owner must still match at actual Aether claim")
+        slot.discardOpening()
+        viewer.valid = true
+        let held = try await renewedReceipt()
+        slot.invalidate()
+        check(slot.open(held, episode: key.episode, source: key.source) == nil,
+              "revoked receipt cannot mount even at identical episode and source")
         check(try await get(refused, "0-1").1 == 404, "rejected candidate removed")
         check(try await get(local, "0-1").1 == 206, "rejected candidate kept previous playback")
         slot.didLoad(nil)
         let gone = try await get(local, "0-10")
         check(gone.1 == 404, "next load retired the previous file")
-        let remount = slot.open(prepared, episode: key.episode, source: key.source)!
+        let older = try await renewedReceipt()
+        slot.update(other, position: 822, duration: 1000, eligible: false, expectedSize: nil,
+                    allow: { true }, current: { true })
+        check(slot.open(older, episode: key.episode, source: key.source) == nil,
+              "a changed episode generation revokes an unopened same-URL handoff")
+        let remount = slot.open(try await renewedReceipt(), episode: key.episode, source: key.source)!
         let attached = slot.openingInput(matching: remount)!
         check(attached.take(source: key.source, headers: nil, live: false, audioSidecar: nil,
                             plainRemux: true, localMount: true) == remount, "local input adopted")
@@ -297,7 +328,9 @@ private enum NextVideoBufferTests {
         check(try await get(remount, "0-1").1 == 206, "mounted HLS can keep reading the input")
         attached.retire()
         check(try await get(remount, "0-1").1 == 404, "internal audio or seek remount releases its input")
-        let aether = slot.open(prepared, episode: key.episode, source: key.source)!
+        let accepted = try await renewedReceipt()
+        let reads = await origin.calls.count
+        let aether = slot.open(accepted, episode: key.episode, source: key.source)!
         let direct = slot.openingInput(matching: aether)!
         func consumeDirect(_ source: URL, active: Bool = true, headers: [String: String]? = nil,
                            live: Bool = false, sidecar: URL? = nil) -> URL? {
@@ -314,6 +347,7 @@ private enum NextVideoBufferTests {
                           plainRemux: true, localMount: true) == nil, "no remux reuse after direct playback")
         slot.didLoad(aether)
         check(try await get(aether, "0-1").1 == 206, "Aether input survives the handoff")
+        check(await origin.calls.count == reads, "reading the prepared Aether prefix opens no second origin request")
         tick(835)
         try await settle()
         slot.didLoad(nil)
