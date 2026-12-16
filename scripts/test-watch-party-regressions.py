@@ -274,12 +274,12 @@ def verify_player_entries(sources):
         unique(panel, marker)
     if b'Pasteboard.general' in panel or b'Text(invite.absoluteString)' in panel:
         raise RuntimeError("only explicit system paste and private sharing are allowed")
-    for marker in (b'controlButton("person.2.fill", "Watch Party") { beginWatchParty() }',
+    for marker in (b'controlButton("person.2.fill", PlayerTimeChrome.control("Watch Party")) { beginWatchParty() }',
                    b'.sheet(isPresented: $showWatchParty, onDismiss: closeWatchPartyPanel)',
                    b'guard room.owns(watchPartyOwnerGeneration) else { return }'):
         unique(player, marker)
     for marker in (b'if canOpenWatchParty { ctrlButton(.watchParty, "person.2.fill") }',
-                   b'case .watchParty: openWatchPartyPanel()', b'case .watchParty: return "Watch Party"',
+                   b'case .watchParty: openWatchPartyPanel()', b'case .watchParty: return PlayerTimeChrome.control("Watch Party")',
                    b'if canOpenWatchParty { c.append(.watchParty) }', b'case .watchParty: return "watch-party"',
                    b'controls.append(contentsOf: buttonRow)', b'let phone = model.phoneCodeURL'):
         unique(tv, marker)
