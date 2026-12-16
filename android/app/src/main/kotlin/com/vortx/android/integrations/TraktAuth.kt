@@ -186,7 +186,10 @@ object TraktAuth {
         })
     }
 
-    internal fun playbackPost(account: SessionOwnerSnapshot.Account, checkInEpoch: Long? = null): PlaybackPost? {
+    internal fun playbackPost(
+        account: SessionOwnerSnapshot.Account, checkInEpoch: Long? = null,
+        onConflict: ((TraktCheckIn.Conflict) -> Unit)? = null,
+    ): PlaybackPost? {
         if (!isConfigured) return null
         val persistence = tokenStore ?: return null
         val snapshot = tokenMutations.snapshotForOwner(account) {
@@ -204,11 +207,15 @@ object TraktAuth {
                 }
                 return@post null
             }
-            ProviderMirrorTransport.postPlayback(snapshot.operation, {
+            val response = ProviderMirrorTransport.postPlayback(snapshot.operation, {
                 current() && (checkInEpoch == null || currentSessionEpoch() == checkInEpoch) &&
                     !original.token.isExpired && currentStoredToken()?.lineage == original.lineage
             }, API_BASE + action.path, TraktSyncSupport.headers(original.token.accessToken),
-                if (action == TrackerCall.DELETE) null else body)?.status
+                if (action == TrackerCall.DELETE) null else body) ?: return@post null
+            if (action == TrackerCall.CHECK_IN && response.status == 409) {
+                onConflict?.invoke(TraktCheckIn.Conflict.from(response.body))
+            }
+            response.status
         }
     }
 

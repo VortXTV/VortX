@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.json.JSONObject
+import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -141,7 +142,7 @@ class PlaybackScrobblerTest {
     @Test fun manualConflictNeedsConfirmationAndPlaybackCannotClearACheckIn() {
         val recorder = Recorder().apply { result = { if (it == TrackerCall.CHECK_IN) 409 else 201 } }
         runBlocking {
-            assertEquals(409, TraktCheckIn.submit(recorder.route, "{}", replaceActive = false))
+            assertEquals(409, TraktCheckIn.submit(recorder.route, "{}").status)
             val play = player(trakt = recorder)
             play.start(at(0.0))
             play.stop(at(100.0))
@@ -160,7 +161,7 @@ class PlaybackScrobblerTest {
                         } else 201
                     }
                 }
-                val result = runBlocking { TraktCheckIn.submit(recorder.route, "{}", replaceActive = true) }
+                val result = runBlocking { TraktCheckIn.submit(recorder.route, "{}", TraktCheckIn.Conflict.from("{}")).status }
                 if (!retired && (status == 204 || status == 404)) {
                     assertEquals(listOf(TrackerCall.DELETE, TrackerCall.CHECK_IN), recorder.actions)
                     assertEquals(201, result)
@@ -174,9 +175,40 @@ class PlaybackScrobblerTest {
 
     @Test fun relinkOrDisposalBeforeFirstIoRejectsEvenAConfirmedDelete() {
         val old = Recorder().apply { beforeIo = { current = false } }
-        val result = runBlocking { TraktCheckIn.submit(old.route, "{}", replaceActive = true) }
+        val result = runBlocking { TraktCheckIn.submit(old.route, "{}", TraktCheckIn.Conflict.from("{}")).status }
         assertNull(result)
         assertTrue(old.sent.isEmpty())
+    }
+
+    @Test fun aSecondConflictPreservesSuccessfulDeletionAndRequiresAFreshConfirmation() {
+        val recorder = Recorder().apply { result = { if (it == TrackerCall.DELETE) 204 else 409 } }
+        val offer = TraktCheckIn.Conflict.from("{}")
+        runBlocking {
+            val result = TraktCheckIn.submit(recorder.route, "{}", offer)
+            assertEquals(409, result.status)
+            assertTrue(result.previousRemoved)
+            assertNull(TraktCheckIn.submit(recorder.route, "{}", offer).status)
+        }
+        assertEquals(listOf(TrackerCall.DELETE, TrackerCall.CHECK_IN), recorder.actions)
+    }
+
+    @Test fun aKnownOrUnreportedExpiryCannotAuthoriseALateDelete() {
+        val recorder = Recorder()
+        val expired = TraktCheckIn.Conflict.from("""{"expires_at":"2000-01-01T12:00:00.000Z"}""")
+        val unknown = TraktCheckIn.Conflict.from("{}", Instant.EPOCH)
+        runBlocking {
+            assertNull(TraktCheckIn.submit(recorder.route, "{}", expired).status)
+            assertNull(TraktCheckIn.submit(recorder.route, "{}", unknown).status)
+        }
+        assertTrue(recorder.sent.isEmpty())
+    }
+
+    @Test fun timePassingWhileTheDeleteIsQueuedInvalidatesItsConsent() {
+        var now = Instant.parse("2026-12-01T09:00:00Z")
+        val recorder = Recorder().apply { beforeIo = { now = now.plusSeconds(1) } }
+        val offer = TraktCheckIn.Conflict.from("""{"expires_at":"2026-12-01T09:00:01Z"}""", now)
+        runBlocking { assertNull(TraktCheckIn.submit(recorder.route, "{}", offer) { now }.status) }
+        assertTrue(recorder.sent.isEmpty())
     }
 
     @Test fun unknownProgressNeverMarksHistory() {

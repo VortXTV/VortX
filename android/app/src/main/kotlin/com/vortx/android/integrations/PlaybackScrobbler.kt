@@ -28,8 +28,8 @@ internal class TrackerRoute(
         false
     }
 
-    suspend fun send(action: TrackerCall, body: String): Int? = try {
-        if (!current()) null else post(action, body, current)?.takeIf { current() }
+    suspend fun send(action: TrackerCall, body: String, permit: () -> Boolean = { true }): Int? = try {
+        if (!current() || !permit()) null else post(action, body) { current() && permit() }?.takeIf { current() }
     } catch (error: CancellationException) {
         throw error
     } catch (_: Exception) {
