@@ -3,7 +3,7 @@ package com.vortx.android.ui.foryou
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.data.ContinueWatchingSnapshot
 import com.vortx.android.foryou.ForYouQuery
-import com.vortx.android.foryou.ForYouRowsModel
+import com.vortx.android.foryou.ForYouTmdb.Discovery
 import com.vortx.android.foryou.ForYouSource
 import com.vortx.android.foryou.SmartCollection
 import com.vortx.android.foryou.SmartCollectionRules
@@ -28,11 +28,11 @@ internal data class SmartCollectionRow(val status: SmartResult, val items: List<
 internal class SmartCollectionCatalogue(
     private val day: LocalDate,
     val current: () -> Boolean,
-    private val fetch: suspend (String?, String?) -> List<MetaItem>,
+    private val fetch: suspend (String?, String?) -> Discovery,
 ) {
     data class Data(
         internal val publisher: Any,
-        val rows: Map<ForYouSource.Discover, List<MetaItem>?> = emptyMap(),
+        val rows: Map<ForYouSource.Discover, Discovery?> = emptyMap(),
         val loading: ForYouSource.Discover? = null,
         val watched: SmartWatched? = null,
     )
@@ -59,7 +59,10 @@ internal class SmartCollectionCatalogue(
             key in snapshot.rows -> SmartResult.FAILED
             else -> SmartResult.UNREQUESTED
         })
-        val visible = rules.visibleTitles(raw, snapshot.watched) ?: return SmartCollectionRow(SmartResult.HISTORY_UNAVAILABLE)
+        val visible = rules.visibleTitles(raw.items, snapshot.watched) ?: return SmartCollectionRow(SmartResult.HISTORY_UNAVAILABLE)
+        if (raw.incomplete && visible.isEmpty()) {
+            return SmartCollectionRow(if (snapshot.loading == key) SmartResult.LOADING else SmartResult.FAILED)
+        }
         return SmartCollectionRow(SmartResult.READY, visible)
     }
 
@@ -71,11 +74,11 @@ internal class SmartCollectionCatalogue(
         val key = query(rules)
         if (!valid(rules) || !current() || !requested()) return@withLock
         val rows = data.value.rows
-        if (key in rows && (!retryFailed || rows[key] != null)) return@withLock
+        if (key in rows && (!retryFailed || row(rules).status != SmartResult.FAILED)) return@withLock
         data.update { it.copy(loading = key) }
         try {
             val items = try {
-                ForYouRowsModel.titles(rules, fetch, day)
+                fetch(key.movie, key.tv)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {

@@ -30,21 +30,18 @@ internal object ForYouTmdb {
     private data class Row(val tmdbId: Int, val series: Boolean, val name: String, val poster: String?,
                            val background: String?, val year: String?)
 
+    /** Keep failures attached to the pool even when some matches survive initial discovery. */
+    data class Discovery(val items: List<MetaItem>, val incomplete: Boolean = false)
+
     suspend fun ruleTitles(movieQuery: String?, tvQuery: String?, limit: Int = 20,
-                           read: suspend (String) -> JSONObject = transport::getJson): List<MetaItem> = coroutineScope {
+                           read: suspend (String) -> JSONObject = transport::getJson): Discovery = coroutineScope {
         val (movie, tv) = awaitAll(
             async { attempt { movieQuery?.let { page("movie", it, read) }.orEmpty() } },
             async { attempt { tvQuery?.let { page("tv", it, read) }.orEmpty() } },
         )
         val candidates = interleave(movie.getOrNull().orEmpty(), tv.getOrNull().orEmpty())
         val resolved = resolve(candidates, limit, read)
-        resolved.cards(limit).also { items ->
-            if (items.isEmpty()) {
-                movie.getOrThrow()
-                tv.getOrThrow()
-                resolved.forEach { it.getOrThrow() }
-            }
-        }
+        Discovery(resolved.cards(limit), movie.isFailure || tv.isFailure || resolved.any { it.isFailure })
     }
 
     private suspend fun <T> attempt(fetch: suspend () -> T): Result<T> = try {

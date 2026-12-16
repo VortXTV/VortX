@@ -36,7 +36,7 @@ data class ForYouRows(val interest: List<ForYouInterestRow> = emptyList(), val c
  */
 internal class ForYouRowsModel(
     private val scope: CoroutineScope,
-    private val ruleTitles: suspend (String?, String?) -> List<MetaItem> = { movie, tv -> ForYouTmdb.ruleTitles(movie, tv) },
+    private val ruleTitles: suspend (String?, String?) -> List<MetaItem> = { movie, tv -> ForYouTmdb.ruleTitles(movie, tv).items },
     private val personTitles: suspend (Int) -> List<MetaItem> = { ForYouTmdb.personTopTitles(it) },
     private val today: () -> LocalDate = { LocalDate.now(ZoneOffset.UTC) },
     private val onRows: (ForYouRows) -> Unit,
@@ -172,7 +172,7 @@ internal class ForYouRowsModel(
 
         /** Titles for one collection's rules (also the builder's live preview). */
         suspend fun titles(rules: SmartCollectionRules,
-                           ruleTitles: suspend (String?, String?) -> List<MetaItem> = { movie, tv -> ForYouTmdb.ruleTitles(movie, tv) },
+                           ruleTitles: suspend (String?, String?) -> List<MetaItem> = { movie, tv -> ForYouTmdb.ruleTitles(movie, tv).items },
                            day: LocalDate = LocalDate.now(ZoneOffset.UTC)): List<MetaItem> {
             val source = ForYouQuery.collectionSource(rules, day)
             return ruleTitles(source.movie, source.tv)

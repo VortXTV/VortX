@@ -81,10 +81,11 @@ internal fun rememberSmartCollectionsState(): SmartCollectionsScreenState {
                 repository.continueWatchingOwner().also { check(continueWatchingOwnerIsKnown(it, viewer.profile)) }
             } else null
             check(current())
-            val rows = ForYouTmdb.ruleTitles(movie, tv)
-            if (owner == null) rows else withContext(Dispatchers.IO) {
-                repository.admitClientHomeRows(listOf(Catalog("smartCollection", "", rows, readOnly = true)), owner)
+            val pool = ForYouTmdb.ruleTitles(movie, tv)
+            if (owner == null) pool else withContext(Dispatchers.IO) {
+                val visible = repository.admitClientHomeRows(listOf(Catalog("smartCollection", "", pool.items, readOnly = true)), owner)
                     .getOrThrow().single().items
+                pool.copy(items = visible)
             }
         }
     }
