@@ -266,28 +266,21 @@ enum SourceOrderComparison {
 
     /// The release parser stays on the host. Only the fixed grade vocabulary leaves it.
     private static func grade(_ stream: CoreStream, confirmed: Set<String>) -> (title: String, cached: Bool) {
-        let fields = [stream.name, stream.description, stream.behaviorHints?.filename]
-        let raw = StreamRanking.stripTemplateBlobs(fields.compactMap { $0 }.joined(separator: " "))
-        let text = raw.lowercased().replacingOccurrences(of: "\u{FE0F}", with: "")
+        let text = StreamRanking.signature(stream)
         func has(_ pattern: String) -> Bool { StreamRanking.boundedMatch(text, pattern) }
         let quality = StreamRanking.qualityLabel(stream)
         var tokens = [quality == "4K" ? "2160p" : quality]
-        switch StreamRanking.sourceGrade(StreamRanking.signature(stream)) {
+        switch StreamRanking.sourceGrade(text) {
         case .remux: tokens.append("Remux")
         case .bluRay: tokens.append("BluRay")
-        case .webDL:
-            // Keep title-cased "Web" by itself out of the comparison.
-            if has("web[ ._-]?(dl|hd|cap)|amzn[ ._-]web") ||
-                StreamRanking.matches(raw, #"(?<![A-Za-z0-9])WEB(?![A-Za-z0-9])"#) { tokens.append("WEB-DL") }
+        case .webDL: tokens.append("WEB-DL")
         case .webRip: tokens.append("WebRip")
         case .hdtv: tokens.append("HDTV")
         case .dvdRip, .tvRip, nil: break
         }
         if StreamRanking.isDolbyVisionDisplay(text) { tokens.append("DV") }
-        if has(#"hdr10(?:\+|p|plus)"#) { tokens.append("HDR10+") }
-        else if has("hdr10") { tokens.append("HDR10") }
-        else if has("hdr") { tokens.append("HDR") }
-        if has("atmos") { tokens.append("Atmos") }
+        if let hdr = StreamRanking.hdrTag(text) { tokens.append(hdr) }
+        if StreamRanking.hasAtmos(text) { tokens.append("Atmos") }
         if has(#"hevc|[xh]\.?265"#) { tokens.append("HEVC") }
         else if has("av1") { tokens.append("AV1") }
         else if has(#"[xh]\.?264|avc"#) { tokens.append("H.264") }
@@ -299,9 +292,7 @@ enum SourceOrderComparison {
             cached = !hash.isEmpty && confirmed.contains(hash.lowercased())
         } else {
             cached = stream.url?.contains(where: { !$0.isWhitespace }) == true &&
-                !has(#"(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|available|ready)|cached[\s:=._()\[\]-]+false"#) &&
-                !StreamRanking.matches(text, #"\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]"#) &&
-                !["⏳", "⬇", "🎟", "❌"].contains(where: { text.contains($0) })
+                !StreamRanking.deniesInstant(stream, text)
         }
         return (tokens.joined(separator: " "), cached)
     }

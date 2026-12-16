@@ -253,7 +253,9 @@ enum StreamRanking {
         (.hdtv, "hdtv"),
         (.dvdRip, #"dvd[ ._-]?rip"#),
         (.tvRip, "tvrip|satrip|pdtv"),
-        (.webDL, "web")
+        // A bare Web in a title carries no class. Keep a standalone tag, a service
+        // tag and a terminal WEB directly after a height.
+        (.webDL, #"^\s*web\s*$|amzn[ ._-]web|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)p?)[\s._-]+web\s*$"#)
     ].map { ($0, regex(boundedPattern($1))) }
 
     static func sourceGrade(_ text: String) -> SourceGrade? {
@@ -325,8 +327,12 @@ enum StreamRanking {
             if tag == "Remux" { bonus += 500 }
             else if tag == "WEB" { bonus += 300 }
         }
-        let hdrTokens = ["hdr", "dovi", "dolby vision", "dolbyvision"]
-        if hdrTokens.contains(where: hint.contains), hdrTokens.contains(where: text.contains) { bonus += 300 }
+        // Keep the watched signature's original vocabulary. A plain DV token
+        // can inform the HDR filter without tightening automatic next admission.
+        func continuityHDR(_ value: String) -> Bool {
+            hdrTag(value) != nil || (!deniesDolbyVision(value) && boundedMatch(value, "dovi|dolby ?vision"))
+        }
+        if continuityHDR(hint), continuityHDR(text) { bonus += 300 }
         return bonus
     }
 
@@ -859,9 +865,10 @@ enum StreamRanking {
         // HDR10 file cannot overtake DV on file size alone. +45 still sits well below the source and
         // resolution tiers (remux +230, bluray +150, and the resolution ladder), so a 1080p DV source
         // never leapfrogs a 4K HDR10 remux: DV stays a within-tier preference, not a cross-tier override.
-        if StreamRanking.isDolbyVision(text) { score += 45 }
-        else if text.contains("hdr10+") || text.contains("hdr10plus") { score += 24 }
-        else if text.contains("hdr") || text.contains("hlg") { score += 18 }
+        if (isDolbyVision(text) || (text.contains("_") && isDolbyVisionDisplay(text))),
+           !deniesDolbyVision(text) { score += 45 }
+        else if boundedMatch(text, #"hdr10(?:\+|plus)"#) { score += 24 }
+        else if hdrTag(text) != nil || boundedMatch(text, "hlg") { score += 18 }
         // File size is now a SMALL final tiebreaker (cap +12), not a primary signal: it only orders
         // otherwise-equal streams (same resolution, source, and features) toward the bigger, higher-
         // bitrate file. It used to score up to +600 and could lift a big WEB-DL over a smaller remux
@@ -871,7 +878,7 @@ enum StreamRanking {
         // realistic sizes score identically to the old min(Int(...), 12).
         score += Int(min(sizeGB(text) * 0.15, 12))
         // Audio quality ladder (object-based > lossless > lossy), additive with the video range above.
-        if text.contains("atmos") { score += 26 }
+        if hasAtmos(text) { score += 26 }
         else if text.contains("dts:x") || text.contains("dtsx") || text.contains("dts-x") { score += 24 }
         else if text.contains("truehd") || text.contains("true-hd") { score += 20 }
         else if text.contains("dts-hd ma") || text.contains("dts-hd.ma") || text.contains("dts-ma") { score += 16 }
@@ -1422,7 +1429,7 @@ enum StreamRanking {
         if prefs.hideDeadTorrents, sourceType(s, text) == .torrent,
            let seeders = seederCount(text), seeders == 0 { return false }               // explicitly-dead swarm
         if prefs.excludeAV1, boundedMatch(text, "av1") { return false }                 // no Apple AV1 hw decode
-        if prefs.hdrOnly, !text.contains("hdr"), !isDolbyVisionDisplay(text) { return false }
+        if prefs.hdrOnly, !advertisedHDR(text) { return false }
         if prefs.maxResolution > 0, resolution(text) > prefs.maxResolution { return false }  // cap known resolutions
         if prefs.minResolution > 0, let res = knownResolution(text),
            res < prefs.minResolution { return false }   // floor KNOWN resolutions; unlabelled sources are kept (#117)
@@ -1747,11 +1754,11 @@ enum StreamRanking {
             var tags = [qualityLabel(s)]
             if isDolbyVisionDisplay(t) {
                 tags.append("Dolby Vision")
-            } else if t.contains("hdr") {
+            } else if hdrTag(t) != nil {
                 tags.append("HDR")
             }
             if let tag = sourceGrade(t)?.displayTag { tags.append(tag) }
-            if t.contains("atmos") { tags.append("Atmos") }
+            if hasAtmos(t) { tags.append("Atmos") }
             else if t.contains("truehd") { tags.append("TrueHD") }
             else if t.contains("dts-hd") || t.contains("dts hd") { tags.append("DTS-HD") }
             if s.mediaServerSelectionID != nil, let name = s.name { tags.insert(name, at: 0) }
@@ -1787,11 +1794,11 @@ enum StreamRanking {
             var tags: [String] = []
             if isDolbyVisionDisplay(t) {
                 tags.append("Dolby Vision")
-            } else if t.contains("hdr") {
+            } else if hdrTag(t) != nil {
                 tags.append("HDR")
             }
             if let tag = sourceGrade(t)?.displayTag { tags.append(tag) }
-            if t.contains("atmos") { tags.append("Atmos") }
+            if hasAtmos(t) { tags.append("Atmos") }
             else if t.contains("truehd") { tags.append("TrueHD") }
             else if t.contains("dts-hd") || t.contains("dts hd") { tags.append("DTS-HD") }
             if s.mediaServerSelectionID != nil, let name = s.name { tags.insert(name, at: 0) }
@@ -1847,11 +1854,9 @@ enum StreamRanking {
         // The DV tag uses the display test, not the router's wide `isDolbyVision`, so a bare profile token
         // ("x264 p5") draws no DV.
         if isDolbyVisionDisplay(t) { tags.append("DV") }
-        if t.contains("hdr10+") || t.contains("hdr10plus") || boundedMatch(t, "hdr10p") { tags.append("HDR10+") }
-        else if t.contains("hdr10") { tags.append("HDR10") }
-        else if t.contains("hdr") { tags.append("HDR") }
+        if let hdr = hdrTag(t) { tags.append(hdr) }
         // Audio format (one, best-first)
-        if t.contains("atmos") { tags.append("Atmos") }
+        if hasAtmos(t) { tags.append("Atmos") }
         else if t.contains("truehd") || t.contains("true-hd") { tags.append("TrueHD") }
         else if matches(t, #"dts[ .-]?hd[ .-]?ma"#) { tags.append("DTS-HD MA") }
         else if t.contains("dts-hd") || t.contains("dts hd") || t.contains("dtshd") { tags.append("DTS-HD") }
@@ -1872,7 +1877,7 @@ enum StreamRanking {
             tags.append("H.264")
         }
         // The viewer's own media server plays directly from their server, so it reads Direct, never Cached.
-        let marker = s.vortxProvider == nil ? cacheMarker(t) : nil
+        let marker = s.vortxProvider == nil ? cacheMarker(s, t) : nil
         if s.vortxProvider != nil { tags.append("Direct") }
         else if marker ?? (s.url != nil && s.infoHash == nil) { tags.append("Cached") }
         // Why this source sits at the bottom. `score` sinks a junk name on a media server too, so it shows there.
@@ -2153,7 +2158,10 @@ enum StreamRanking {
         ].compactMap { regex("(?i)" + $0) }
     }()
     private static let heights = [2160, 1440, 1080, 720, 576, 540, 480]
-    private static let heightPattern = regex(boundedPattern(#"(?:[0-9]{3,5}\s*[x×]\s*)?(2160|1440|1080|720|576|540|480)p?"#))
+    // Consume a complete dimension even when its height is unknown. A following
+    // x264 or x265 is a codec, so it must not erase a preceding bare height.
+    private static let heightPattern = regex(boundedPattern(
+        #"(?:[0-9]{3,5}\s*(?:x(?!26[45]\b)|×)\s*)?([0-9]{3,5})p?"#))
 
     /// Most labels have an explicit 'p' suffix and ordinary measurements. Only run
     /// the measurement regex when a number could change a resolution decision.
@@ -2189,7 +2197,7 @@ enum StreamRanking {
         var highest = 0
         heightPattern?.enumerateMatches(in: label, range: range) { match, _, stop in
             guard let match, let digits = Range(match.range(at: 1), in: label),
-                  let height = Int(label[digits]) else { return }
+                  let height = Int(label[digits]), heights.contains(height) else { return }
             highest = max(highest, height)
             if highest == 2160 { stop.pointee = true }
         }
@@ -2222,7 +2230,7 @@ enum StreamRanking {
         let t = qualityText(s)
         var tags = [qualityLabel(s)]
         if isDolbyVisionDisplay(t) { tags.append("DV") }
-        else if t.contains("hdr") { tags.append("HDR") }
+        else if hdrTag(t) != nil { tags.append("HDR") }
         if let tag = sourceGrade(t)?.displayTag { tags.append(tag) }
         if s.mediaServerSelectionID != nil, let name = s.name { tags.append(name) }
         return tags.joined(separator: " · ")
@@ -2282,7 +2290,27 @@ enum StreamRanking {
     /// with its FEL / MEL layer ("p7 fel"), so "x264 p5", "| p8" or "s01e05.p7" never draw a DV pill. Routing
     /// and the ranking bonus keep `isDolbyVision`, where a false positive is harmless.
     static func isDolbyVisionDisplay(_ text: String) -> Bool {
-        boundedMatch(text.lowercased(), #"dolby[ ._-]?vision|dovi(?:hdr)?|dv(?:hdr)?|bl\+?rpu|dv[ ._-]?p?[578]|p(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)"#)
+        let text = text.lowercased()
+        return !deniesDolbyVision(text) && boundedMatch(text, #"dolby[ ._-]?vision|dovi(?:hdr)?|dv(?:hdr)?|bl\+?rpu|dv[ ._-]?p?[578]|p(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)"#)
+    }
+
+    private static func deniesDolbyVision(_ text: String) -> Bool {
+        boundedMatch(text, #"(?:no|not|non|without)[ ._-]+(?:dv|dovi|dolby[ ._-]?vision)"#)
+    }
+
+    static func hdrTag(_ text: String) -> String? {
+        guard text.contains("hdr") else { return nil }
+        if boundedMatch(text, #"hdr10(?:\+|plus|p)"#) { return "HDR10+" }
+        if boundedMatch(text, "hdr10") { return "HDR10" }
+        return boundedMatch(text, "(?:dv|dovi)?hdr") ? "HDR" : nil
+    }
+
+    private static func advertisedHDR(_ text: String) -> Bool {
+        hdrTag(text) != nil || isDolbyVisionDisplay(text)
+    }
+
+    static func hasAtmos(_ text: String) -> Bool {
+        text.contains("atmos") && boundedMatch(text, #"(?:dolby|truehd|e-?ac3|ddp|dd\+)?atmos(?:[257]\.[01])?"#)
     }
 
     private static func qualityText(_ s: CoreStream) -> String {
@@ -2301,8 +2329,19 @@ enum StreamRanking {
         // so only a real dot-extension token disappears.
         // The variation selector comes off first: add-ons emit "⚡️" (U+26A1 U+FE0F), and Swift's
         // grapheme-cluster contains() would never match a bare "⚡" against it.
-        var text = fields.compactMap { $0 }.joined(separator: " ").lowercased()
-            .replacingOccurrences(of: "\u{FE0F}", with: "")
+        // A count or negation in one field cannot consume evidence in another.
+        // A wrapped count inside one field remains a count.
+        var text = ""
+        for case let field? in fields {
+            if !text.isEmpty {
+                let numeric = field.first(where: { !$0.isWhitespace })?.isNumber == true
+                let afterCount = numeric && matches(text, #"(?i)(?:👤\uFE0F?|(?<![a-z0-9])(?:seed(?:er)?s?|peers?|leech(?:er)?s?))\s*(?:[:=]\s*)?$"#)
+                let afterNegation = matches(text, #"(?i)(?<![a-z0-9])(?:no|not|non|without)[ ._-]*$"#)
+                text += afterCount || afterNegation ? " | " : " "
+            }
+            text += field
+        }
+        text = text.lowercased().replacingOccurrences(of: "\u{FE0F}", with: "")
         // Strip add-on TEMPLATE BLOBS first (H6): a failed add-on template can leak a raw expression like
         // "{cannot_apply_modifier_to_null(replace('2160p','4k'))}" into the stream text. Its literal "2160p"/
         // "4k" then POISONS resolution classification (a 720p file mislabelled 4K and auto-picked). Any
@@ -2371,19 +2410,24 @@ enum StreamRanking {
            debridCachedHashes.contains(hash) {
             return true
         }
-        return cacheMarker(text) ?? (s.url != nil && s.infoHash == nil)
+        return cacheMarker(s, text) ?? (s.url != nil && s.infoHash == nil)
     }
 
-    private static func cacheMarker(_ text: String) -> Bool? {
-        // "[RD download]" forms, "⏳" hourglass, "⬇" download arrow, "❌ not ready", "🎟" ticket.
-        // "download" is only a cache signal inside a bracketed service tag ([PM download]); the bare
-        // word appears in ordinary release names ("Download.2005") and must not force uncached.
-        if text.contains("⏳") || text.contains("⬇") || text.contains("uncached")
-            || text.contains("not ready") || text.contains("🎟")
-            || matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]"#) {
-            return false
-        }
+    private static func cacheMarker(_ stream: CoreStream, _ text: String) -> Bool? {
+        if deniesInstant(stream, text) { return false }
         return advertisesCache(text) ? true : nil
+    }
+
+    static func deniesInstant(_ stream: CoreStream, _ text: String) -> Bool {
+        // Preserve a literal negative status before template cleanup. A formatter
+        // expression mentioning a possible status is not an actual status.
+        if [stream.name, stream.description, stream.behaviorHints?.filename].contains(where: { field in
+            guard let field, field.utf8.contains(123) else { return false }
+            return matches(field, #"(?i)\{\s*(?:uncached|not[ ._-]+cached)\s*\}"#)
+        }) { return true }
+        return text.contains("⏳") || text.contains("⬇") || text.contains("🎟") || text.contains("❌")
+            || boundedMatch(text, #"(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|available|ready)|cached[\s:=._()\[\]-]+false"#)
+            || matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]"#)
     }
 
     private static func advertisesCache(_ text: String) -> Bool {

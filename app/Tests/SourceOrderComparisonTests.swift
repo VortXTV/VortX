@@ -220,8 +220,11 @@ struct VortxCABI: VortxRuntimeABI {
                       ("x1080p 540 seeds", "Other"), ("480p HDR avc", "480p HDR H.264"),
                       ("Edition.1440.AMZN.WEB", "1440p WEB-DL"), ("UHD 1080 2160 seeders", "1080p"),
                       ("720 × 576 HDTV", "576p HDTV"), ("540p WEBHD", "540p WEB-DL"),
-                      ("BDRemux DVHDR", "Other Remux DV"), ("Film.1080p.BDRip", "1080p BluRay"),
-                      ("1080p WEB", "1080p WEB-DL"), ("2160p P7 FEL", "2160p DV")]
+                      ("BDRemux DVHDR", "Other Remux DV HDR"), ("Film.1080p.BDRip", "1080p BluRay"),
+                      ("1080p WEB", "1080p WEB-DL"), ("2160p P7 FEL", "2160p DV"),
+                      ("720 × 404", "Other"), ("Film.1080p.SDR.No.DV", "1080p"),
+                      ("Film_DV_1080p", "1080p DV"), ("The.Web.2024.1080p", "1080p"),
+                      ("1080p DolbyAtmos HDR10+", "1080p HDR10+ Atmos")]
         for episode in [false, true] {
             for examples in [vectors, extras] {
                 let streams = try examples.enumerated().map { try row($0.element.0, file: $0.offset) }
@@ -241,11 +244,13 @@ struct VortxCABI: VortxRuntimeABI {
             }
         }
         let direct = ["1080p", "1080p not cached ⚡", "1080p non-cached", "1080p [RD download]",
-                      "1080p not instant", "1080p cached ❌", "1080p cached false", "1080p ⏳"]
+                      "1080p not instant", "1080p cached ❌", "1080p cached false", "1080p ⏳", "2160p {uncached}"]
         var streams = try direct.map { name in
             let data = try JSONSerialization.data(withJSONObject: ["url": "https://fixture.invalid/opaque", "name": name])
             return try JSONDecoder().decode(CoreStream.self, from: data)
         }
+        streams.append(try JSONDecoder().decode(CoreStream.self, from: Data(
+            #"{"name":"No","behaviorHints":{"filename":"DV.1080p.mkv"},"infoHash":"split"}"#.utf8)))
         streams.append(try row("1080p ⚡ [RD+] cached"))
         streams.append(try stream(#"{"name":"1080p ⚡","infoHash":"unconfirmed"}"#))
         let group = CoreStreamSourceGroup(id: "A", addon: "private", streams: streams)
@@ -254,10 +259,12 @@ struct VortxCABI: VortxRuntimeABI {
         let report = await gradeReports(sample) { request in
             let fields = try OwnerHistoryExactJSON.Object(Data(request.utf8))
             let flags = try JSONDecoder().decode([Bool].self, from: fields.required("cached"))
-            precondition(flags == [true] + Array(repeating: false, count: 9))
-            return #"{"kind":"compare_streams","version":1,"order":[0,1,2,3,4,5,6,7,8,9]}"#
+            let titles = try JSONDecoder().decode([[String: String]].self, from: fields.required("streams"))
+            precondition(titles[direct.count]["title"] == "1080p DV")
+            precondition(flags == [true] + Array(repeating: false, count: 11))
+            return #"{"kind":"compare_streams","version":1,"order":[0,1,2,3,4,5,6,7,8,9,10,11]}"#
         }
-        precondition(report.first?.agreement == 10)
+        precondition(report.first?.agreement == 12)
     }
 
     @MainActor static func main() async throws {

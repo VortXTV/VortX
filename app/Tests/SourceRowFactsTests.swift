@@ -287,6 +287,67 @@ private func checkResolutionMeasurements(_ failures: inout Failures) {
     failures.check("add-on", "tiny 4k file", StreamRanking.implausibleForResolution("2160p 200 mb"), true)
 }
 
+private func checkReleaseBoundaries(_ failures: inout Failures) throws {
+    func direct(_ name: String, _ id: String = "row") -> CoreStream {
+        stream(["name": name, "url": "https://media.invalid/\(id).mp4"])
+    }
+    let plain = direct("1080p")
+    let broadcast = direct("The.Web.1080p.HDTV")
+    failures.check("HDTV", "only the resolution matches", StreamRanking.continuityBonus(broadcast, hint: "1080p.amzn.web"), 800)
+    for title in ["The Web 2024 1080p", "Web.2024.1080p", "1080p The Web"] {
+        failures.check(title, "not a release class", StreamRanking.releaseFlavor(direct(title)), "")
+    }
+    for label in ["WEB", "1080p WEB", "Film.1080p.AMZN.WEB.x264", "1080p.web"] {
+        failures.check(label, "web release", StreamRanking.releaseFlavor(direct(label)), "WEB")
+    }
+    for label in ["720 × 404", "720 x 404", "720×404", "720x404"] {
+        failures.check(label, "width is not a height", StreamRanking.qualityLabel(direct(label)), "Other")
+    }
+    let split = try JSONDecoder().decode(CoreStream.self, from: Data(
+        #"{"name":"Seeders:","behaviorHints":{"filename":"2160.mkv"},"url":"https://media.invalid/s.mp4"}"#.utf8))
+    failures.check("fields", "filename keeps its own height", StreamRanking.qualityLabel(split), "4K")
+    failures.check("fields", "rank", StreamRanking.resolutionRank(split), 4000)
+    let namedNo = try JSONDecoder().decode(CoreStream.self, from: Data(
+        #"{"name":"No","behaviorHints":{"filename":"DV.1080p.mkv"},"url":"https://media.invalid/d.mp4"}"#.utf8))
+    failures.check("fields", "unrelated name does not negate filename", StreamRanking.flavorTags(namedNo).contains("DV"), true)
+    failures.check("fields", "filename DV score", StreamRanking.score(namedNo) - StreamRanking.score(plain), 45)
+    let counted = direct("1080p 👤️: 480")
+    let auto = StreamRanking.automaticEpisodeGroups([.init(id: "a", addon: "a", streams: [counted])],
+                                                   qualityFloor: 1080, keepInstantSource: false)
+    failures.check("variation selector", "auto quality", StreamRanking.resolutionRank(counted), 1080)
+    failures.check("variation selector", "auto admission", auto.first?.streams, [counted])
+    for label in ["Atmospheric 1080p", "SomeHDRTitle 1080p", "Film.1080p.SDR.No.DV"] {
+        let row = direct(label)
+        failures.check(label, "tag", StreamRanking.flavorTags(row), StreamRanking.flavorTags(plain))
+        failures.check(label, "score", StreamRanking.score(row), StreamRanking.score(plain))
+        SourcePreferences.readingOverride.withValue(plainPreferences(filter: .hdrOnly)) {
+            failures.check(label, "HDR only", StreamRanking.passesUserFilters(row), false)
+        }
+    }
+    for label in ["Dolby.Atmos", "DolbyAtmos", "Atmos7.1", "TrueHD.Atmos", "Atmos"] {
+        let row = direct("1080p " + label)
+        failures.check(label, "audio", StreamRanking.flavorTags(row).contains("Atmos"), true)
+        failures.check(label, "audio bonus", StreamRanking.score(row) - StreamRanking.score(plain), 26)
+    }
+    for label in ["HDR10+", "HDR10Plus", "HDR10P"] {
+        failures.check(label, "range", StreamRanking.flavorTags(direct("1080p " + label)).contains("HDR10+"), true)
+    }
+    let waiting = direct("2160p {uncached}", "waiting")
+    failures.check("uncached", "no instant claim", StreamRanking.isCachedSource(waiting), false)
+    failures.check("uncached", "no cache badge", StreamRanking.rowFacts(waiting).showsCached, false)
+    let conditional = direct("1080p {if(uncached,2160p,720p)}")
+    failures.check("template", "ignore branch text", StreamRanking.isCachedSource(conditional), true)
+    let dv = direct("Film_DV_1080p", "dv")
+    let hdr = direct("Film_1080p_HDR10", "hdr")
+    for (winner, other) in [(plain, waiting), (dv, hdr)] {
+        for rows in [[winner, other], [other, winner]] {
+            let group = CoreStreamSourceGroup(id: "a", addon: "a", streams: rows)
+            failures.check(winner.name ?? "", "first", StreamRanking.rankedGroups([group]).first?.streams.first, winner)
+            failures.check(winner.name ?? "", "best", StreamRanking.best([group]), winner)
+        }
+    }
+}
+
 private func checkServerEditions(_ failures: inout Failures) {
     let neutral = plainPreferences()
     for type in SourceType.allCases {
@@ -502,7 +563,7 @@ private func checkReuse(_ failures: inout Failures) {
         var failures = Failures()
         failures.check("fixture", "schemaVersion", fixture.schemaVersion, 1)
         let cases = fixture.cases.filter { $0.platforms.contains("apple") }
-        SourcePreferences.readingOverride.withValue(plainPreferences()) {
+        try SourcePreferences.readingOverride.withValue(plainPreferences()) {
             for item in cases {
                 TrackPreferences.$audioLanguagesOverride.withValue(
                     item.viewerAudioLanguages ?? fixture.conventions.viewerAudioLanguages) {
@@ -512,6 +573,7 @@ private func checkReuse(_ failures: inout Failures) {
             checkReuse(&failures)
             checkSwarmPresentation(&failures)
             checkResolutionMeasurements(&failures)
+            try checkReleaseBoundaries(&failures)
             checkServerEditions(&failures)
             checkPlayerReuse(&failures)
         }
