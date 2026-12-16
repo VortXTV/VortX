@@ -293,10 +293,21 @@ enum VortxAccountFileAccess { enum Failure: Error { case fixture } }
             let capture = authority.capture()
             let grant = ProfilePickerToolsDiagnosticGrant(allowed: true, credential: capture, admission: { policy.allowed })
             try await grant.requireForExport(); check(grant.permitsExport, "current captured diagnostic admission permits staging")
+            let admission = ProfilePickerToolsRouteAdmission(isForeground: true)
+            let granted = ProfilePickerToolsRoute(diagnostics: grant, focusDiagnostics: false, admission: admission)
+            let recovery = ProfilePickerToolsRoute(diagnostics: .init(allowed: true, credential: capture,
+                recoveryOnly: true, admission: { true }), focusDiagnostics: true, admission: admission)
+            check(granted.permitsPlaybackSummary && recovery.diagnostics.permitsExport &&
+                  !recovery.permitsPlaybackSummary, "recovery exports never authorize the device playback summary")
+            admission.setForeground(false)
+            check(!granted.permitsPlaybackSummary, "a hidden Tools route cannot reveal playback")
+            admission.setForeground(true)
             policy.allowed = false
+            check(!granted.permitsPlaybackSummary, "a newly protected roster hides playback")
             do { try await grant.requireForExport(); preconditionFailure("revoked PIN/failure admission accepted") }
             catch { check(true, "same credential with revoked PIN/failure policy denies staged export") }
             policy.allowed = true; authority.generation += 1
+            check(!granted.permitsPlaybackSummary, "credential ABA denies the playback summary")
             check(!grant.permitsExport, "credential ABA cannot revive a prior diagnostic grant")
             let denied = ProfilePickerToolsDiagnosticGrant(allowed: false, credential: authority.capture(), admission: { true })
             check(!denied.permitsExport, "captured refusal cannot become a diagnostic grant after navigation")

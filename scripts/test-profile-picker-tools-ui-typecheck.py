@@ -15,7 +15,7 @@ def request_stop(signum, _frame):
 ROOT = Path(__file__).resolve().parents[1]
 WHOLE = [
     'app/SourcesShared/' + name + '.swift' for name in (
-        'ProfilePickerToolsAccess', 'ProfilePickerToolsController', 'ProfilePickerToolsView',
+        'ProfilePickerToolsAccess', 'ProfilePickerToolsController', 'ProfilePickerToolsView', 'RecentPlayback',
         'ProfilePickerToolsServices', 'ProfilePickerToolsRestoreAction', 'DiagnosticLogExportButton',
         'VortxAccountFileAccess', 'ChipButtonStyle', 'ReducedMotion', 'VisualEffects',
         'ValueChangeObservation', 'ProfilePickerToolsTransferPolicy', 'ProfilePickerToolsTransferPhonePage',
@@ -24,6 +24,8 @@ WHOLE = [
 ] + ['app/Tests/ProfilePickerToolsUITypecheckFixture.swift']
 # Exact non-View declaration/header seams from actual source, not mirrored API types.
 RECIPE = [
+    ('app/SourcesShared/Profiles.swift', '@MainActor\nfinal class ProfileStore: ObservableObject {', 'guard', ''),
+    ('app/SourcesShared/Profiles.swift', '    static let shared = ProfileStore()', 'line', 'profiles'),
     ('app/SourcesShared/Theme.swift', 'enum Theme {', 'declaration', ''),
     ('app/SourcesShared/CredentialScope.swift', 'final class CredentialScopeRegistry: @unchecked Sendable {', 'guard', ''),
     ('app/SourcesShared/VortXSyncManager.swift', '@MainActor\nfinal class VortXSyncManager: ObservableObject {', 'guard', ''),
@@ -90,7 +92,8 @@ for(const [file,anchor,kind,group] of recipe){
  if(kind==='header')selected+=' preconditionFailure("typecheck-only app collaborator") }';
  if(!groups.has(group))groups.set(group,[]); groups.get(group).push(selected);
 }
-const wrap={registry:'final class CredentialScopeRegistry: @unchecked Sendable {\n    static let shared = CredentialScopeRegistry()\n',
+const wrap={profiles:'@MainActor final class ProfileStore: ObservableObject {\n',
+ registry:'final class CredentialScopeRegistry: @unchecked Sendable {\n    static let shared = CredentialScopeRegistry()\n',
  manager:'@MainActor final class VortXSyncManager: ObservableObject {\n',converter:'enum VortxAccountBackupRepair {\n',
  repair:'enum VortxAccountFileRepairService {\n',restore:'enum VortxAccountFileRestore {\n',diagnostic:'final class VXDiagExport: @unchecked Sendable {\n',backup:'enum VortxAccountBackupFile {\n'};
 let generated='import SwiftUI\nimport Foundation\n\n';

@@ -3273,7 +3273,11 @@ struct PlayerScreen: View {
         // fullscreen player, so signal "a player is up" for as long as this screen is mounted - the hero
         // views unmount their looping libmpv clip on it, instead of decoding a 1080p trailer beneath the
         // whole movie (micro stutter + audio crackle on every stream).
-        .onAppear { FullscreenPlaybackGate.shared.playerDidAppear(playbackGateToken); LoopbackPlaybackAssertion.begin(for: url) }
+        .onAppear {
+            FullscreenPlaybackGate.shared.playerDidAppear(playbackGateToken)
+            if !isTrailer { RecentPlayback.shared.record(.begin, screen: playbackGateToken) }
+            LoopbackPlaybackAssertion.begin(for: url)
+        }
     }
 
     private var playerSceneWithPartyIdentityObservers: some View {
@@ -3446,6 +3450,7 @@ struct PlayerScreen: View {
             embeddedContributionLoad?.retire(); embeddedContributionLoad = nil
             embeddedContributionTask?.cancel(); embeddedContributionTask = nil
             FullscreenPlaybackGate.shared.playerDidDisappear(playbackGateToken)
+            RecentPlayback.shared.record(.closed, screen: playbackGateToken)
             LoopbackPlaybackAssertion.end()
         }
     }
@@ -4983,6 +4988,7 @@ struct PlayerScreen: View {
                     cancelAVReplacementFirstFrameDeadlineIfOwned(by: event.loadToken)
                     directAVNoFrameRecovery = nil
                     firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime
+                    RecentPlayback.shared.record(.started, screen: playbackGateToken)
                     midPlayFailureResume = nil   // a mount that is playing owns its own position again
                     // Deferred libmpv resume seek: the pipeline is now warm (first frame rendered), so this lands
                     // as an ordinary scrub instead of the cold pre-first-frame seek that wedged video output.
@@ -6313,6 +6319,7 @@ struct PlayerScreen: View {
             reusing: loadToken
         )
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
+        if issuedToken != nil { RecentPlayback.shared.record(.load, screen: playbackGateToken) }
         if issuedToken == nil { avSurfaceResumeOrigin = priorSurfaceResumeOrigin }
         if let issuedToken {
             opensFinalTransport = opensFinalTransport || bufferedInput?.adopted == true
@@ -6997,6 +7004,7 @@ struct PlayerScreen: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
+        RecentPlayback.shared.record(.failed, screen: playbackGateToken)
         pendingAdvance?.debridRef?.nativeUsenetLease?.close()
         curDebridRef?.nativeUsenetLease?.close()
         deferredResumeAttempt.invalidate()
@@ -8284,6 +8292,7 @@ struct PlayerScreen: View {
             srcProbeLoadStart = Date()
             bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; bufferedTime = 0
             avToMPVHandoff = nil
+            RecentPlayback.shared.record(.load, screen: playbackGateToken)
             avEngineFailed = true
             avDemotedAt = Date()
             if !silent, StreamRanking.isDolbyVision(curHint ?? "") {
@@ -8418,6 +8427,7 @@ struct PlayerScreen: View {
             firstFrameRenderedAt = nil; pendingLibmpvResumeSeek = nil
             bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; bufferedTime = 0
             avDemotedAt = Date()
+            RecentPlayback.shared.record(.load, screen: playbackGateToken)
             aetherLatch = true
             aetherEngineFailed = false
             engineLatch = false
@@ -8564,6 +8574,7 @@ struct PlayerScreen: View {
         engineSurfaceHeadersOverride = curHeaders
         engineSurfaceUsesActiveTuple = true
         avSurfaceResumeOrigin = resume
+        RecentPlayback.shared.record(.load, screen: playbackGateToken)
         aetherLatch = toAether
         if toAether {
             aetherEngineFailed = false
@@ -8650,6 +8661,7 @@ struct PlayerScreen: View {
         engineSurfaceHeadersOverride = curHeaders
         engineSurfaceUsesActiveTuple = true
         avSurfaceResumeOrigin = resume
+        RecentPlayback.shared.record(.load, screen: playbackGateToken)
         aetherEngineFailed = true           // useAetherEngine now reads false: playerSurface mounts libmpv
         avDemotedAt = Date()                // grace window swallows a stale event from the outgoing engine
         appliedSize = false; appliedVolume = false; appliedAutoTracks = false

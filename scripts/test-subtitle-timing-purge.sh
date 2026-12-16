@@ -36,6 +36,7 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -parse-as-library \
   app/SourcesShared/PreparedEpisodePickStore.swift \
   app/SourcesShared/LastStreamStore.swift \
   app/SourcesShared/InfuseReturn.swift \
+  app/SourcesShared/RecentPlayback.swift \
   app/SourcesShared/DevicePlaybackMemory.swift \
   app/SourcesShared/UsenetReleaseMemory.swift \
   app/SourcesShared/VerifiedTrackFacts.swift \

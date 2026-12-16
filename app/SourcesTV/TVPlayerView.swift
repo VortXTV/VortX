@@ -1421,6 +1421,7 @@ struct TVPlayerView: View {
             // onDisappear. Depth-counted so a nested mount cannot clear it early.
             core.setPlayerActive(true)
             FullscreenPlaybackGate.shared.playerDidAppear(progressUploadHoldToken)
+            if !isTrailer { RecentPlayback.shared.record(.begin, screen: progressUploadHoldToken) }
             // Progress-only sync uploads wait while this player plays; pause and close flush them.
             VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken)
             if let downloadedPlayback {
@@ -2392,6 +2393,7 @@ struct TVPlayerView: View {
         let integrityOwner = exitAcceptedLoadToken ?? coordinator.player?.activeLoadToken
         let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: integrityOwner)
         FullscreenPlaybackGate.shared.playerDidDisappear(progressUploadHoldToken)
+        RecentPlayback.shared.record(.closed, screen: progressUploadHoldToken)
         core.setPlayerActive(false)   // balance the onAppear +1; re-enables the In-Library re-decode
         VortXSyncManager.shared.releasePlaybackProgressUploads(
             owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
@@ -2820,6 +2822,7 @@ struct TVPlayerView: View {
                     directAVNoFrameRecovery = nil
                     libmpvStartupNudgeIssued = false
                     firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime
+                    RecentPlayback.shared.record(.started, screen: progressUploadHoldToken)
                     // Deferred libmpv resume seek: the pipeline is now warm (first frame rendered), so this lands
                     // as an ordinary scrub instead of the cold pre-first-frame seek that wedged video output.
                     // AVPlayer never stashes one (its resume is a pre-mount remux origin), so this is a no-op there.
@@ -5557,6 +5560,7 @@ struct TVPlayerView: View {
             )
         }
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
+        if issuedToken != nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
         DiagnosticsLog.log(
             "playback",
             "source attempt route=\(route) headers=\(safeHeaderReceipt(headers)) issued=\(issuedToken != nil) hop=\(sourceHops)"
@@ -7763,6 +7767,7 @@ struct TVPlayerView: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
+        RecentPlayback.shared.record(.failed, screen: progressUploadHoldToken)
         pendingAdvance?.debridRef?.nativeUsenetLease?.close()
         curDebridRef?.nativeUsenetLease?.close()
         cancelEmptySourceRecovery()
@@ -8147,6 +8152,7 @@ struct TVPlayerView: View {
             }
             bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; bufferedTime = 0
             avToMPVHandoff = nil
+            RecentPlayback.shared.record(.load, screen: progressUploadHoldToken)
             avEngineFailed = true
             engineSwitchedAt = Date()
             DiagnosticsLog.log("playback", "fallback attempt=\(handoff.attemptID) stage=teardown outcome=ack next=mpv-mount")
@@ -8291,6 +8297,7 @@ struct TVPlayerView: View {
             firstFrameRenderedAt = nil; pendingLibmpvResumeSeek = nil
             bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; bufferedTime = 0
             engineSwitchedAt = Date()
+            RecentPlayback.shared.record(.load, screen: progressUploadHoldToken)
             aetherLatch = true
             aetherEngineFailed = false
             engineLatch = false
@@ -8464,6 +8471,7 @@ struct TVPlayerView: View {
         engineSurfaceHeadersOverride = curHeaders
         engineSurfaceUsesActiveTuple = true
         avSurfaceResumeOrigin = reconcileResume
+        RecentPlayback.shared.record(.load, screen: progressUploadHoldToken)
         aetherLatch = toAether
         if toAether {
             aetherEngineFailed = false
@@ -8555,6 +8563,7 @@ struct TVPlayerView: View {
         engineSurfaceHeadersOverride = curHeaders
         engineSurfaceUsesActiveTuple = true
         avSurfaceResumeOrigin = reconcileResume
+        RecentPlayback.shared.record(.load, screen: progressUploadHoldToken)
         aetherEngineFailed = true           // useAetherEngine now reads false: playerSurface mounts libmpv
         engineSwitchedAt = Date()           // grace window swallows a stale event from the outgoing engine
         hasStartedPlaying = false; buffering = true; appliedVolume = false; appliedSize = false; appliedResume = false

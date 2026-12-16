@@ -7,6 +7,20 @@ import hashlib,json,pathlib,subprocess
 root=pathlib.Path.cwd()
 out=root/'app/build/profile-picker-tools'
 out.mkdir(parents=True,exist_ok=True)
+for source, token in [('Sources/PlayerScreen.swift','playbackGateToken'),('SourcesTV/TVPlayerView.swift','progressUploadHoldToken')]:
+    host=(root/'app'/source).read_text()
+    for event in ('begin', 'load', 'started', 'failed', 'closed'):
+        assert f'RecentPlayback.shared.record(.{event}, screen: {token})' in host, f'{source} missing {event} checkpoint'
+    # Swapping a physical engine bypasses the in-place decoder load function.
+    for newEngine in ('avEngineFailed = true', 'aetherEngineFailed = true', 'aetherLatch = true', 'aetherLatch = toAether'):
+        assert host.count(newEngine) == 1
+        assert f'RecentPlayback.shared.record(.load, screen: {token})' in host.split(newEngine)[0].splitlines()[-2], f'{source} {newEngine} missing remount'
+summary=(root/'app/SourcesShared/RecentPlayback.swift').read_text()
+assert 'DiagnosticsLog' not in summary and 'UserDefaults' not in summary
+subprocess.run(['nice','-n','15','swiftc','-swift-version','6','-strict-concurrency=complete',
+                '-warnings-as-errors','-parse-as-library','app/SourcesShared/RecentPlayback.swift',
+                'app/Tests/RecentPlaybackTests.swift','-o',str(out/'recent')],check=True,timeout=90)
+subprocess.run([str(out/'recent'),str(out)],check=True,timeout=30)
 sources=['app/SourcesShared/ProfilePickerToolsTransferPolicy.swift',
          'app/SourcesShared/ProfilePickerToolsTVTransfer.swift',
          'app/SourcesShared/ProfilePickerToolsAccess.swift',
@@ -24,6 +38,13 @@ view=(root/'app/SourcesShared/ProfilePickerToolsView.swift').read_text()
 profiles=(root/'app/SourcesShared/ProfilesView.swift').read_text()
 settings=(root/'app/SourcesShared/SyncSettingsView.swift').read_text()
 export=(root/'app/SourcesShared/DiagnosticLogExportButton.swift').read_text()
+assert view.index('RecentPlaybackSection(route: route)') < view.index('accountFileActions')
+assert 'route.diagnostics.permitsExport' in view and 'route.permitsPlaybackSummary' in view
+section=view[view.index('private struct RecentPlaybackSection'):view.index('private struct ProfilePickerToolsFilePicker')]
+assert '@ObservedObject private var roster = ProfileStore.shared' in section
+assert '@ObservedObject private var sync = VortXSyncManager.shared' in section
+assert 'guard !Task.isCancelled, route.permitsPlaybackSummary else' in section.split('await RecentPlayback.shared.read()')[1]
+assert 'profile-tools-recent-playback' in view and 'profile-tools-clear-playback' in view
 assert '.fileImporter(isPresented:' in view and 'allowsMultipleSelection: false' in view
 assert '[.folder] : [.json, .data]' in view and 'completion(request, result)' in view
 assert 'ProfilePickerToolsFilePicker(request: request)' in view and '.id(request.id)' in view

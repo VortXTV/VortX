@@ -377,7 +377,17 @@ struct DevicePlaybackMemoryTests {
             engineForgets.add(owed: UsenetReleaseMemory(defaults: .standard).engineForgetOwed)
             return engineForgets.confirming
         }
-        DevicePlaybackMemory.purge(defaults: defaults)
+        // A previous launch left a playback checkpoint. No player or Tools screen opened on this launch.
+        let checkpoint = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: checkpoint) }
+        let previous = RecentPlayback(file: checkpoint)
+        previous.record(.begin, screen: UUID())
+        let stored = await previous.read()
+        expect(stored?.value.stage == .opening, "the prior launch left a playback checkpoint")
+        DevicePlaybackMemory.purge(defaults: defaults, recentPlayback: RecentPlayback(file: checkpoint))
+        expect(!FileManager.default.fileExists(atPath: checkpoint.path),
+               "a cold account purge removes the prior playback summary before the next account claim")
         for _ in 0..<200 where engineForgets.current == 0 { try? await Task.sleep(for: .milliseconds(10)) }
         expect(engineForgets.current == 1,
                "the account purge asks the local engine to forget its device-wide book of releases")
