@@ -80,7 +80,11 @@ const REQUIRED_MPV_SECURITY_ARGS: [&str; 7] = [
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PlayerState {
     /// No mpv running. `reason` is the last stop/idle detail, for diagnostics.
-    Idle { reason: String },
+    Idle {
+        reason: String,
+        #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
     /// mpv spawned and the IPC socket is connected; transport commands will reach it.
     Playing,
     /// mpv failed to spawn or its IPC never came up. `reason` explains why, for the empty-state UI.
@@ -105,6 +109,7 @@ static NEXT_PLAYER_GENERATION: AtomicU64 = AtomicU64::new(1);
 static STATE: Lazy<RwLock<PlayerState>> = Lazy::new(|| {
     RwLock::new(PlayerState::Idle {
         reason: "not started".to_owned(),
+        session_id: None,
     })
 });
 
@@ -482,17 +487,17 @@ fn play_native(
     // `loadfile <url> replace` starts playback immediately (mpv was launched paused-less). Quoting is
     // handled by JSON encoding of the command array, so a URL with odd characters is safe.
     let load = json!({ "command": ["loadfile", url, "replace"] });
-    if let Err(e) = send_ipc(&ipc_path, &load) {
+    let (_, stream, events) = send_and_observe(&ipc_path, &load).map_err(|e| {
         stop_locked();
         let reason = format!("failed to load the stream in mpv: {e}");
         set_state(PlayerState::Failed {
             reason: reason.clone(),
         });
-        return Err(reason);
-    }
+        reason
+    })?;
 
     set_state(PlayerState::Playing);
-    if let Err(reason) = spawn_player_monitor(generation, supervisor) {
+    if let Err(reason) = spawn_player_monitor(generation, supervisor, Some((stream, events))) {
         stop_locked();
         set_state(PlayerState::Failed {
             reason: reason.clone(),
@@ -644,6 +649,7 @@ fn stop_locked() {
 
     set_state(PlayerState::Idle {
         reason: "stopped".to_owned(),
+        session_id: None,
     });
 }
 
@@ -683,6 +689,7 @@ fn terminate_player(player: Player) {
 fn spawn_player_monitor(
     generation: u64,
     supervisor: Arc<Mutex<Option<SupervisedChild>>>,
+    mut playback: Option<(IpcStream, PlaybackEvents)>,
 ) -> Result<(), String> {
     std::thread::Builder::new()
         .name("vortx-mpv-monitor".to_owned())
@@ -695,21 +702,35 @@ fn spawn_player_monitor(
                     Some(child) => match child.try_wait() {
                         Ok(Some(status)) => {
                             slot.take();
-                            Some(format!("mpv supervisor exited ({status})"))
+                            Some((
+                                status.success(),
+                                format!("mpv supervisor exited ({status})"),
+                            ))
                         }
                         Ok(None) => None,
                         Err(error) => {
                             if let Some(child) = slot.take() {
                                 child.shutdown_and_wait();
                             }
-                            Some(format!("mpv supervisor wait failed: {error}"))
+                            Some((false, format!("mpv supervisor wait failed: {error}")))
                         }
                     },
                     None => return,
                 }
             };
-            if let Some(reason) = exit {
-                handle_player_exit(generation, &supervisor, reason);
+            if let Some((stream, events)) = playback.as_mut() {
+                events.poll(stream);
+            }
+            if let Some((clean, reason)) = exit {
+                let state = if clean && playback.is_some_and(|(_, events)| events.natural_end()) {
+                    PlayerState::Idle {
+                        reason: "eof".to_owned(),
+                        session_id: Some(generation.to_string()),
+                    }
+                } else {
+                    PlayerState::Failed { reason }
+                };
+                handle_player_exit(generation, &supervisor, state);
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -721,7 +742,7 @@ fn spawn_player_monitor(
 fn handle_player_exit(
     generation: u64,
     supervisor: &Arc<Mutex<Option<SupervisedChild>>>,
-    reason: String,
+    state: PlayerState,
 ) {
     run_lifecycle(&PLAYER_LIFECYCLE, || {
         let removed = {
@@ -737,7 +758,7 @@ fn handle_player_exit(
             }
         };
         if removed.is_some() {
-            set_state(PlayerState::Failed { reason });
+            set_state(state);
         }
     });
 }
@@ -753,17 +774,130 @@ fn run_lifecycle<T>(lock: &Mutex<()>, operation: impl FnOnce() -> T) -> T {
 // has no cross-platform abstraction for these, so each platform has a small connect helper; the
 // request/response framing (one JSON line out, one line back) is shared.
 
-/// Write one JSON command line and read one reply line over the IPC endpoint.
+/// mpv sends these events over the same connection as loadfile, sometimes in the
+/// same read as the reply. Only one unambiguous file is eligible for automatic Next.
+#[derive(Debug, Default, PartialEq)]
+enum FilePhase {
+    #[default]
+    Waiting,
+    Loading(u64),
+    Loaded(u64),
+    Ended(u64),
+    Invalid,
+}
+
+#[derive(Debug, Default)]
+struct PlaybackEvents {
+    pending: Vec<u8>,
+    phase: FilePhase,
+    expected: Option<u64>,
+    closed: bool,
+}
+
+impl PlaybackEvents {
+    fn event(&mut self, message: &Value) {
+        use FilePhase::*;
+        let id = message.get("playlist_entry_id").and_then(Value::as_u64);
+        self.phase = match (message.get("event").and_then(Value::as_str), &self.phase) {
+            (Some("start-file"), Waiting) => id.filter(|&id| id > 0).map_or(Invalid, Loading),
+            (Some("file-loaded"), Loading(id)) => Loaded(*id),
+            (Some("end-file"), Loaded(active))
+                if Some(*active) == id
+                    && message["reason"] == "eof"
+                    && message.get("file_error").is_none()
+                    && message.get("playlist_insert_id").is_none() =>
+            {
+                Ended(*active)
+            }
+            (Some("start-file" | "file-loaded" | "end-file"), _) | (None, _) => Invalid,
+            _ => return,
+        };
+    }
+
+    /// Retain incomplete lines between reads. A broken or oversized event makes
+    /// completion uncertain, but never prevents an ordinary command reply.
+    fn receive(&mut self, bytes: &[u8], reply: &mut Option<Value>) {
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            if self.pending.len() + part.len() > IPC_RESPONSE_LIMIT {
+                self.phase = FilePhase::Invalid;
+                self.pending.clear();
+                return;
+            }
+            self.pending.extend_from_slice(part);
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            let parsed = serde_json::from_slice::<Value>(&self.pending);
+            self.pending.clear();
+            match parsed {
+                Ok(message) if message.get("event").is_some() => self.event(&message),
+                Ok(message) if reply.is_none() => *reply = Some(message),
+                _ => self.phase = FilePhase::Invalid,
+            }
+        }
+    }
+
+    /// Called on the existing supervisor tick. The socket is nonblocking, and
+    /// each tick has a fixed read budget even if a peer keeps writing.
+    fn poll(&mut self, stream: &mut IpcStream) {
+        if self.closed || self.phase == FilePhase::Invalid {
+            return;
+        }
+        let mut chunk = [0; 4096];
+        for _ in 0..IPC_RESPONSE_LIMIT / chunk.len() {
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    self.closed = true;
+                    return;
+                }
+                Ok(n) => {
+                    let mut unexpected = None;
+                    self.receive(&chunk[..n], &mut unexpected);
+                    if unexpected.is_some() {
+                        self.phase = FilePhase::Invalid;
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.phase = FilePhase::Invalid;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn natural_end(&self) -> bool {
+        self.closed
+            && self.pending.is_empty()
+            && matches!(self.phase, FilePhase::Ended(id) if self.expected.is_none_or(|expected| id == expected))
+    }
+}
+
 fn send_ipc(ipc_path: &Path, value: &Value) -> Result<Value, String> {
+    send_and_observe(ipc_path, value).map(|(reply, _, _)| reply)
+}
+
+fn send_and_observe(
+    ipc_path: &Path,
+    value: &Value,
+) -> Result<(Value, IpcStream, PlaybackEvents), String> {
     let deadline = Instant::now() + IPC_IO_TIMEOUT;
     let mut stream = try_connect(ipc_path)?;
     configure_ipc_deadline_mode(&stream)?;
     let mut line = serde_json::to_string(value).map_err(|e| format!("encode command: {e}"))?;
     line.push('\n');
     write_ipc_request(&mut stream, line.as_bytes(), deadline)?;
-    let reply = read_reply(&mut stream, deadline)?;
+    let (reply, mut events) = read_reply(&mut stream, deadline)?;
+    if let Some(id) = reply["data"].get("playlist_entry_id") {
+        match id.as_u64() {
+            Some(n) if n > 0 => events.expected = Some(n),
+            _ => events.phase = FilePhase::Invalid,
+        }
+    }
     match reply.get("error").and_then(Value::as_str) {
-        Some("success") => Ok(reply),
+        Some("success") => Ok((reply, stream, events)),
         Some(error) => Err(format!("mpv IPC command failed: {error}")),
         None => Err("mpv IPC reply did not contain a result".to_owned()),
     }
@@ -771,24 +905,14 @@ fn send_ipc(ipc_path: &Path, value: &Value) -> Result<Value, String> {
 
 /// Read newline-delimited JSON replies until we get one that is NOT an async event (mpv interleaves
 /// `{"event":...}` notifications with command replies). Returns the first non-event JSON object.
-fn read_reply(stream: &mut IpcStream, deadline: Instant) -> Result<Value, String> {
+fn read_reply(
+    stream: &mut IpcStream,
+    deadline: Instant,
+) -> Result<(Value, PlaybackEvents), String> {
     configure_ipc_deadline_mode(stream)?;
-    let mut pending = Vec::new();
+    let mut events = PlaybackEvents::default();
     let mut received = 0usize;
     loop {
-        while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
-            let mut remainder = pending.split_off(newline + 1);
-            std::mem::swap(&mut pending, &mut remainder);
-            remainder.pop();
-            let parsed: Value = match serde_json::from_slice(&remainder) {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
-            if parsed.get("event").is_none() {
-                return Ok(parsed);
-            }
-        }
-
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|duration| !duration.is_zero())
@@ -802,7 +926,11 @@ fn read_reply(stream: &mut IpcStream, deadline: Instant) -> Result<Value, String
                 if received > IPC_RESPONSE_LIMIT {
                     return Err("mpv IPC response exceeded its size limit".to_owned());
                 }
-                pending.extend_from_slice(&chunk[..read]);
+                let mut reply = None;
+                events.receive(&chunk[..read], &mut reply);
+                if let Some(reply) = reply {
+                    return Ok((reply, events));
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(remaining.min(Duration::from_millis(5)));
@@ -1177,9 +1305,95 @@ mod tests {
             .write_all(b"{\"event\":\"property-change\"}\n{\"error\":\"success\",\"data\":42}\n")
             .expect("write IPC replies");
         drop(writer);
-        let reply = read_reply(&mut reader, Instant::now() + Duration::from_secs(1))
+        let (reply, _) = read_reply(&mut reader, Instant::now() + Duration::from_secs(1))
             .expect("bounded IPC reply");
         assert_eq!(reply.get("data").and_then(Value::as_i64), Some(42));
+    }
+
+    #[test]
+    fn native_end_needs_one_loaded_file_and_an_intact_final_line() {
+        let start = json!({"event":"start-file", "playlist_entry_id":17});
+        let loaded = json!({"event":"file-loaded"});
+        let end = json!({"event":"end-file", "playlist_entry_id":17, "reason":"eof"});
+        let mut events = PlaybackEvents::default();
+        events.event(&start);
+        events.event(&loaded);
+        events.event(&end);
+        assert!(!events.natural_end());
+        events.closed = true;
+        assert!(events.natural_end());
+        events.expected = Some(15);
+        assert!(!events.natural_end());
+        events.expected = Some(17);
+        events.receive(b"{", &mut None);
+        assert!(!events.natural_end());
+
+        let mut broken = end.clone();
+        broken["file_error"] = json!("decode");
+        for sequence in [
+            vec![&end],
+            vec![&start, &end],
+            vec![&start, &start, &loaded, &end],
+            vec![&start, &loaded, &broken],
+            vec![&start, &loaded, &end, &start],
+            vec![&start, &loaded, &end, &end],
+        ] {
+            let mut events = PlaybackEvents::default();
+            for message in sequence {
+                events.event(message);
+            }
+            events.closed = true;
+            assert!(!events.natural_end());
+        }
+        for reason in ["stop", "error", "quit", "redirect", "unknown"] {
+            let mut events = PlaybackEvents::default();
+            events.event(&start);
+            events.event(&loaded);
+            events.event(&json!({"event":"end-file", "playlist_entry_id":17, "reason":reason}));
+            events.closed = true;
+            assert!(!events.natural_end());
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn native_events_survive_interleaved_reply_and_partial_reads() {
+        for (before, after) in [(true, false), (false, true), (false, false)] {
+            let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let start = b"{\"event\":\"start-file\",\"playlist_entry_id\":2}\n";
+            if before {
+                writer.write_all(start).unwrap();
+            }
+            writer.write_all(b"{\"error\":\"success\"}\n").unwrap();
+            if after {
+                writer.write_all(&start[..8]).unwrap();
+            }
+            let (reply, mut events) =
+                read_reply(&mut reader, Instant::now() + Duration::from_secs(1)).unwrap();
+            assert_eq!(reply["error"], "success");
+            if !before {
+                writer
+                    .write_all(if after { &start[8..] } else { start })
+                    .unwrap();
+            }
+            writer.write_all(b"{\"event\":\"file-loaded\"}\n{\"event\":\"end-file\",\"playlist_entry_id\":2,\"reason\":\"eof\"}\n").unwrap();
+            drop(writer);
+            events.poll(&mut reader);
+            assert!(events.natural_end());
+        }
+    }
+
+    #[test]
+    fn native_events_reject_oversized_or_damaged_input() {
+        for bad in [
+            vec![b'x'; IPC_RESPONSE_LIMIT + 1],
+            b"not an event\n".to_vec(),
+        ] {
+            let mut events = PlaybackEvents::default();
+            events.receive(&bad, &mut None);
+            assert_eq!(events.phase, FilePhase::Invalid);
+            assert!(events.pending.len() <= IPC_RESPONSE_LIMIT);
+        }
     }
 
     #[test]
@@ -1419,7 +1633,7 @@ mod tests {
             },
         );
         set_state(PlayerState::Playing);
-        spawn_player_monitor(generation, supervisor).expect("start crash monitor");
+        spawn_player_monitor(generation, supervisor, None).expect("start crash monitor");
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
@@ -1451,7 +1665,10 @@ mod tests {
         handle_player_exit(
             generation.saturating_sub(1),
             &stale_supervisor,
-            "stale monitor exit".to_owned(),
+            PlayerState::Idle {
+                reason: "eof".to_owned(),
+                session_id: Some(generation.saturating_sub(1).to_string()),
+            },
         );
 
         let parked_generation = PLAYER
