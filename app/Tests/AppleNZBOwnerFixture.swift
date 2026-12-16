@@ -28,7 +28,11 @@ enum DiagnosticsLog {
 }
 
 final class CredentialScopeRegistry: @unchecked Sendable {
-    struct Capture: Sendable, Equatable { let generation: UUID }
+    enum Scope: Equatable, Sendable { case signedOutDevice, account(UUID) }
+    struct Capture: Sendable, Equatable {
+        let generation: UUID
+        var scope: Scope = .account(UUID(uuidString: "10000000-0000-0000-0000-000000000000")!)
+    }
     static let shared = CredentialScopeRegistry()
     private let lock = NSLock()
     private var generation = UUID()
@@ -38,6 +42,9 @@ final class CredentialScopeRegistry: @unchecked Sendable {
 }
 @MainActor final class ProfileStore {
     static let shared = ProfileStore()
+    struct Profile { var isKids = false }
+    var active: Profile? = Profile()
+    var needsPicker = false
     var activeID: UUID? = UUID()
 }
 @MainActor final class CoreBridge {

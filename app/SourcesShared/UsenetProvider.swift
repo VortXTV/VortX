@@ -283,6 +283,7 @@ enum UsenetLocalResolver {
         fileprivate var providerFence: ProtectedNzbControl.Current?
         #endif
         fileprivate var providers: UUID?
+        fileprivate var limitsViewer: String?
 
         func forUsenet() -> Self {
             guard let providers else { return self }
@@ -290,12 +291,13 @@ enum UsenetLocalResolver {
                 if let stale = await failedCheck() { return stale }
                 #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
                 if providerFence?() == false { return "provider_revision" }
+                if let limitsViewer, await VortxNativeServer.limitsViewer(credential) != limitsViewer { return "profile" }
                 #endif
                 return await UsenetLocalResolver.providerRevision == providers ? nil : "provider_revision"
             }
             #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
             return Self(credential: credential, isCurrent: { await failure() == nil },
-                        failedCheck: failure, admission: admission)
+                        failedCheck: failure, admission: admission, limitsViewer: limitsViewer)
             #else
             return Self(credential: credential, isCurrent: { await failure() == nil }, failedCheck: failure)
             #endif
@@ -331,6 +333,7 @@ enum UsenetLocalResolver {
                            }, providers: providerRevision)
         #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
         var owner = captured
+        if VortxNativeServer.protectedSession != nil { owner.limitsViewer = VortxNativeServer.limitsViewer(credential) }
         owner.providerFence = VortxNativeServer.protectedSession?.providerFence()
         if coherent, let session = VortxNativeServer.protectedSession,
            let epoch = LegacyWatchOwnership.captureApplicationEpoch(),
@@ -351,6 +354,14 @@ enum UsenetLocalResolver {
     static var usesProtectedControl: Bool {
         #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
         return VortxNativeServer.protectedSession != nil
+        #else
+        return false
+        #endif
+    }
+
+    private static func permitsLimits(_ owner: NativeOwner?, servers: [UsenetProviderServer]) -> Bool {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        return VortxNativeServer.permitsLimits(owner?.limitsViewer, servers: servers)
         #else
         return false
         #endif
@@ -408,7 +419,8 @@ enum UsenetLocalResolver {
                                                          excluding: excluding)
         // Eligibility addresses every enabled account in its original position,
         // including duplicates. Never send a subset or an unlabelled retry.
-        if restricted, usesProtectedControl, representable, !excluding.contains(.savedNNTP),
+        if restricted, usesProtectedControl, representable, permitsLimits(owner, servers: enabled),
+           !excluding.contains(.savedNNTP),
            enabled.contains(where: { $0.usage == .unmetered }) {
             attempts.append(.init(route: .savedNNTP, servers: saved.usable))
         }
@@ -618,6 +630,10 @@ struct UsenetProviderView: View {
 
     @State private var statusMessage: String?
     @State private var isError = false
+    #if (os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER
+    @State private var limitsRequested = false
+    @State private var limitsViewer: String?
+    #endif
     @State private var rememberedReleases = 0
     @State private var forgetOrigin: (@Sendable () -> Bool)?
 
@@ -736,15 +752,41 @@ struct UsenetProviderView: View {
     // MARK: Saved server list
 
     private var canRequestLimits: Bool {
-        #if VORTX_NO_EMBEDDED_SERVER
-        return false
+        #if (os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER
+        return VortxNativeServer.permitsLimits(VortxNativeServer.limitsViewer(ownerCapture), servers: servers)
         #else
-        return UsenetLocalResolver.usesProtectedControl && RemoteConfig.protectedUsenetGate != nil
+        return false
         #endif
     }
 
+    #if (os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER
+    private func updateLimits(_ requested: Bool, viewer: String) {
+        guard viewer == VortxNativeServer.limitsViewer(ownerCapture),
+              let stored = UsenetProviderStore.loadServerList(ownerCapture: ownerCapture)?.servers,
+              stored.map({ row in var copy = row; copy.password = ""; return copy }) == servers else {
+            load()
+            return
+        }
+        let updated = requested ? VortxNativeServer.requestLimits(ownerCapture, servers: stored)
+                                : VortxNativeServer.cancelLimits(ownerCapture, servers: stored)
+        if updated { limitsRequested = requested }
+        isError = !updated
+        statusMessage = updated ? nil : "Could not change the next launch. Check the saved servers and try again."
+    }
+    #endif
+
     private var serverList: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
+            #if (os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER
+            if let viewer = limitsViewer, viewer == VortxNativeServer.limitsViewer(ownerCapture),
+               limitsRequested || VortxNativeServer.mayRequestLimits(servers) {
+                Toggle("Use saved server limits on next launch", isOn: Binding(
+                    get: { limitsRequested }, set: { updateLimits($0, viewer: viewer) }))
+                Text("Open the app again within 12 hours. Only this profile and list can use backups for that launch. Metered and blocked servers stay off. Unsupported lists stay paused.")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+            }
+            #endif
             if servers.contains(where: { $0.usage != .unmetered }),
                let note = UsenetProviderCopy.restrictionNote(
                    canRequestLimits: canRequestLimits, active: servers.contains { $0.enabled && $0.usage != .unmetered }) {
@@ -948,6 +990,13 @@ struct UsenetProviderView: View {
             }
         }
         #endif
+        #if (os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER
+        let active = stored.filter(\.enabled)
+        let eligible = active.count <= UsenetNodeClient.providerLimit && active.allSatisfy(\.canConnect)
+            && active.contains { $0.usage == .unmetered } && active.contains { $0.usage != .unmetered }
+        limitsViewer = eligible ? VortxNativeServer.limitsViewer(ownerCapture) : nil
+        limitsRequested = eligible && VortxNativeServer.hasRequestedLimits(ownerCapture, servers: active)
+        #endif
         rememberedReleases = UsenetReleaseMemory.shared.recordCount
         storedPasswordIDs = Set(stored.filter { !$0.password.isEmpty }.map(\.id))
         servers = stored.map { var redacted = $0; redacted.password = ""; return redacted }
@@ -1126,6 +1175,10 @@ struct UsenetProviderView: View {
     }
 
     private func boundaryReset() {
+        #if (os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER
+        limitsViewer = nil
+        limitsRequested = false
+        #endif
         servers = []
         storedPasswordIDs = []
         pendingUndo = nil

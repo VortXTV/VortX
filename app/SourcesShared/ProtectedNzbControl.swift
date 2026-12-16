@@ -72,6 +72,19 @@ final class ProtectedNzbControl: @unchecked Sendable {
         }
     }
 
+    /// A local inventory only. A request still needs the exact versions in its launch receipt.
+    static var protectedFeatures: UInt32 {
+        guard let image = dlopen(nil, RTLD_LAZY) else { return 0 }
+        defer { dlclose(image) }
+        guard let probe = dlsym(image, "vortx_server_protected_capabilities_v1"),
+              let release = dlsym(image, "vortx_string_free") else { return 0 }
+        var feature = Dl_info(), disposer = Dl_info()
+        guard dladdr(probe, &feature) != 0, dladdr(release, &disposer) != 0,
+              feature.dli_fbase == disposer.dli_fbase else { return 0 }
+        let bits = unsafeBitCast(probe, to: (@convention(c) () -> UInt32).self)()
+        return bits <= 7 ? bits : 0
+    }
+
     /// Older slices can lack the protected entry. A stripped static symbol is unavailable too.
     static func linked() -> ProtectedNzbControl? {
         guard let image = dlopen(nil, RTLD_LAZY) else { return nil }

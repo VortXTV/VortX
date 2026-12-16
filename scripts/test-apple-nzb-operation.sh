@@ -180,7 +180,7 @@ fi
 if [[ $protected_test == 1 ]]; then
   # Keep production lifecycle, owner checks, provider routing and request parsing. Only the
   # linked C ABI, filesystem root and the surrounding app services are inert on the host.
-  sed '1d;$d;/^import VortxEngine$/d;s/ProtectedNzbControl.linked()/MobileProbe.linked()/g;s/NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first/ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]/g' \
+  sed '1d;$d;/^import VortxEngine$/d;s/ProtectedNzbControl.linked()/MobileProbe.linked()/g;s/ProtectedNzbControl.protectedFeatures/MobileProbe.protectedFeatures/g;s/NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first/ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]/g' \
     app/SourcesShared/VortxNativeServer.swift > "$nzb_operation_dir/MobileServer.swift"
   {
     printf '%s\n' 'import Foundation' 'import os'
@@ -230,6 +230,9 @@ if [[ $protected_test == 1 ]]; then
     app/Tests/AppleProtectedNzbIntegrationTests.swift -o "$nzb_operation_dir/embedded"
   export VORTX_TEST_NATIVE_CACHES="$PWD/$nzb_operation_dir"
   "$nzb_operation_dir/embedded"
+  "$nzb_operation_dir/embedded" --fixture-limits-request
+  "$nzb_operation_dir/embedded" --fixture-limits-consume
+  "$nzb_operation_dir/embedded" --fixture-limits-spent
   "$nzb_operation_dir/embedded" --vortx-protected-usenet-control -stremiox-no-server
   "$nzb_operation_dir/embedded" --vortx-protected-usenet-control
   exit 0

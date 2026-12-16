@@ -70,6 +70,8 @@ enum MobileProbe {
         var linked = true, loseStop = false, held = "", active = false
         var pause = "", abandoned = 0, dropCancels = 0
     }
+    static let advertised = OSAllocatedUnfairLock<UInt32>(initialState: 7)
+    static var protectedFeatures: UInt32 { advertised.withLock { $0 } }
     static let enabled = OSAllocatedUnfairLock(initialState: false)
     static let gate = OSAllocatedUnfairLock(initialState: UUID())
     static func setEnabled(_ value: Bool) {
@@ -151,7 +153,10 @@ enum MobileProbe {
                     precondition(payload["preparationBudgetMs"] == nil, "unsupported launches retain the original create body")
                 }
                 let first = snapshot.routes.count
-                if first < 2 {
+                let ordinaryLaunch = ProcessInfo.processInfo.arguments.contains("--fixture-limits-consume")
+                if ordinaryLaunch {
+                    precondition(payload["fileIdx"] == nil && payload["episode"] == nil && payload["fileMustInclude"] == nil)
+                } else if first < 2 {
                     precondition((payload["fileIdx"] != nil) == (first == 0))
                     precondition((payload["episode"] != nil) == (first == 0))
                     precondition(payload["fileMustInclude"] as? String == "sample")
@@ -168,8 +173,9 @@ enum MobileProbe {
                 if ordinals?.contains("backup") == true {
                     precondition(snapshot.capability == "1" && snapshot.backupCapability == "1")
                     let urls = payload["servers"] as! [String]
-                    precondition(urls.compactMap { URL(string: $0)?.host } ==
-                        ["backup-one.invalid", "blocked.invalid", "first.invalid", "metered.invalid", "backup-two.invalid", "second.invalid"],
+                    let expected = ordinaryLaunch ? ["backup.invalid", "primary.invalid"] :
+                        ["backup-one.invalid", "blocked.invalid", "first.invalid", "metered.invalid", "backup-two.invalid", "second.invalid"]
+                    precondition(urls.compactMap { URL(string: $0)?.host } == expected,
                         "provider order must stay aligned with the eligibility ordinals")
                 }
                 let health = payload["segmentHealth"] as? Bool == true
@@ -450,7 +456,105 @@ enum EmbeddedNzbIntegration {
         print("PASS protected preparation budget, exact capability, selector retries and independent saved route")
     }
 
+    // Each invocation is a new process. The only shared state is an isolated cache directory.
+    static func localLaunch(_ mode: String) async throws {
+        let profile = UUID(uuidString: "20000000-0000-0000-0000-000000000000")!
+        ProfileStore.shared.activeID = profile
+        var primary = UsenetProviderServer(id: "a", name: "A", host: "primary.invalid", port: 563,
+                                           username: "fixture", password: "sample", maxConnections: 2, useSSL: true)
+        var backup = primary
+        backup.id = "b"
+        backup.host = "backup.invalid"
+        backup.usage = .backup
+        let servers = [backup, primary]
+        let capture = CredentialScopeRegistry.shared.capture()
+        func request() -> Bool { VortxNativeServer.requestLimits(capture, servers: servers) }
+        if mode == "--fixture-limits-request" {
+            precondition(VortxNativeServer.protectedSession == nil && !request())
+            MobileProbe.setEnabled(true)
+            MobileProbe.state.withLock { $0.linked = false }
+            precondition(!request())
+            MobileProbe.state.withLock { $0.linked = true }
+            for insufficient: UInt32 in [0, 1, 2, 4] {
+                MobileProbe.advertised.withLock { $0 = insufficient }
+                precondition(!request(), "missing backup capability")
+            }
+            MobileProbe.advertised.withLock { $0 = 7 }
+            ProfileStore.shared.active?.isKids = true
+            precondition(!request())
+            ProfileStore.shared.active?.isKids = false
+            ProfileStore.shared.needsPicker = true
+            precondition(!request())
+            ProfileStore.shared.needsPicker = false
+            var other = capture
+            other.scope = .signedOutDevice
+            precondition(!VortxNativeServer.requestLimits(other, servers: servers))
+            precondition(!VortxNativeServer.requestLimits(capture, servers: [backup]))
+            precondition(!VortxNativeServer.requestLimits(capture, servers: [primary]))
+            primary.useSSL = false
+            precondition(!VortxNativeServer.requestLimits(capture, servers: [backup, primary]))
+            precondition(request() && VortxNativeServer.hasRequestedLimits(capture, servers: servers))
+            precondition(VortxNativeServer.cancelLimits(capture, servers: servers))
+            precondition(!VortxNativeServer.hasRequestedLimits(capture, servers: servers))
+            precondition(request() && VortxNativeServer.protectedSession == nil && MobileProbe.snapshot.launches == 0)
+            let path = ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]!
+            let marker = URL(fileURLWithPath: path).appendingPathComponent("usenet-next-launch")
+            let original = try Data(contentsOf: marker)
+            var payload = try JSONSerialization.jsonObject(with: original) as! [String: Any]
+            precondition(Set(payload.keys) == ["created", "required", "fingerprint"] && payload["required"] as? Int == 3)
+            for offset in [-43201.0, 3600.0] {
+                payload["created"] = Date.timeIntervalSinceReferenceDate + offset
+                try JSONSerialization.data(withJSONObject: payload).write(to: marker)
+                precondition(!VortxNativeServer.hasRequestedLimits(capture, servers: servers))
+            }
+            try original.write(to: marker)
+            print("PASS explicit local request, expiry and cancellation without an in-process listener change")
+            return
+        }
+        MobileProbe.setEnabled(true)
+        if mode == "--fixture-limits-spent" {
+            precondition(VortxNativeServer.protectedSession == nil)
+            print("PASS the launch authorisation cannot be replayed")
+            return
+        }
+        precondition(VortxNativeServer.protectedSession != nil)
+        precondition(!VortxNativeServer.hasRequestedLimits(capture, servers: servers))
+        MobileProbe.state.withLock { $0.capability = "1"; $0.backupCapability = "1" }
+        VortxNativeServer.startIfNeeded()
+        try await waitFor { VortxNativeServer.publishedPort == 4123 }
+        let local = FixtureStream(usenetURLs: ["https://fixture.invalid/example"], usenetServers: [],
+                                  fileIdx: nil, fileMustInclude: nil)
+        func attempt(_ rows: [UsenetProviderServer]) async -> DebridPlaybackRef? {
+            await CoordinatorFixture(savedServers: rows).resolvedPlaybackRef(for: local)
+        }
+        ProfileStore.shared.activeID = UUID()
+        let wrongViewer = await attempt(servers)
+        ProfileStore.shared.activeID = profile
+        let reordered = await attempt([primary, backup])
+        let approvedOwner = UsenetLocalResolver.captureNativeOwner().forUsenet()
+        ProfileStore.shared.active?.isKids = true
+        let stale = await approvedOwner.isCurrent()
+        precondition(!stale, "a child profile inherited a previously captured approval")
+        let child = await attempt(servers)
+        ProfileStore.shared.active?.isKids = false
+        precondition(wrongViewer == nil && reordered == nil && child == nil && MobileProbe.snapshot.routes.isEmpty)
+        let opened = await attempt(servers)
+        precondition(opened?.usenetRoute == .savedNNTP && MobileProbe.snapshot.eligibility == ["backup", "unmetered"])
+        opened?.nativeUsenetLease?.close()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        MobileProbe.setEnabled(false)
+        let killed = await attempt(servers)
+        precondition(killed == nil && MobileProbe.snapshot.routes.count == 1)
+        VortxNativeServer.stopOnBackground()
+        try await waitFor { !MobileProbe.snapshot.active }
+        print("PASS single-launch restricted routing, exact list and profile, child and kill switch")
+    }
+
     static func main() async throws {
+        if let mode = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--fixture-limits-") }) {
+            try await localLaunch(mode)
+            return
+        }
         if !ProcessInfo.processInfo.arguments.contains("--vortx-protected-usenet-control") {
             MobileProbe.setEnabled(true)
             precondition(VortxNativeServer.protectedSession == nil)
