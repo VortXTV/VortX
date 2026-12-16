@@ -211,6 +211,7 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
 
     private fun editions(items: List<Metadatum>): List<MediaServerHit> {
         // Count even unusable declarations. A fragment of a rejected stack is never a standalone film.
+        fun claim(id: String?) = id?.toLongOrNull()?.toString() ?: id
         val claims = mutableMapOf<String, Int>()
         for (item in items) for (version in item.media) {
             val parts = version.optJSONArray("Part") ?: continue
@@ -220,7 +221,7 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
                 // A corrupt declaration can still identify a file by its key.
                 val pathId = (part.opt("key") as? String)?.takeIf { it.startsWith("/library/parts/") }
                     ?.removePrefix("/library/parts/")?.substringBefore('/')
-                for (claimed in setOfNotNull(id, pathId)) claims[claimed] = (claims[claimed] ?: 0) + 1
+                for (claimed in setOfNotNull(claim(id), claim(pathId))) claims[claimed] = (claims[claimed] ?: 0) + 1
             }
         }
         val uniqueItems = items.groupBy { it.ratingKey }.values.mapNotNull { it.singleOrNull() }
@@ -228,7 +229,7 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
             item.media.groupBy { it.serverId("id") }.values.mapNotNull { versions ->
                 val version = versions.singleOrNull() ?: return@mapNotNull null
                 val parts = version.optJSONArray("Part") ?: return@mapNotNull null
-                if ((0 until parts.length()).any { claims[parts.optJSONObject(it)?.serverId("id")] != 1 }) null
+                if ((0 until parts.length()).any { claims[claim(parts.optJSONObject(it)?.serverId("id"))] != 1 }) null
                 else hit(item, version)
             }
         }
