@@ -234,19 +234,32 @@ async function prepareTorrent(base: string, file: TorrentIntent, check?: AbortSi
 
 const TORRENT_MEDIA = /\.(?:mp4|m4v|mkv|avi|mov|webm|mpg|mpeg|m2ts|ts|wmv|ogv)$/i;
 
-// The array index is the server's file number, including artwork and empty rows.
-async function checkedFiles(owner: Server, intent: TorrentIntent, signal: AbortSignal) {
+type PackMember = { name: string; path?: string; length: number };
+
+// The array index is the server's file number, including artwork and empty files.
+async function checkedFiles(owner: Server, intent: TorrentIntent, signal: AbortSignal): Promise<PackMember[] | null> {
   const result = await prepareTorrent(owner.base, intent, signal) as { infoHash?: unknown; files?: unknown } | undefined;
   if (signal.aborted || owner !== currentServer() || typeof result?.infoHash !== "string" ||
       result.infoHash.toLowerCase() !== intent.infoHash || !Array.isArray(result.files) ||
-      result.files.length > MAX_PACK_FILES || result.files.some((row, i) => row && typeof row === "object" &&
-        (("fileIdx" in row && row.fileIdx !== i) || ("index" in row && row.index !== i)))) return null;
+      result.files.length > MAX_PACK_FILES) return null;
+  for (const [index, row] of result.files.entries()) {
+    if (!row || typeof row !== "object" || Array.isArray(row) ||
+        ("fileIdx" in row && row.fileIdx !== index) || ("index" in row && row.index !== index) ||
+        !Number.isSafeInteger(row.length) || row.length < 0 ||
+        ("offset" in row && (!Number.isSafeInteger(row.offset) || row.offset < 0 ||
+          !Number.isSafeInteger(row.offset + row.length)))) return null;
+    const name = row.name, path = row.path === undefined ? name : row.path;
+    if (typeof name !== "string" || typeof path !== "string" || path.length > 4096 ||
+        /[\\\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(path) ||
+        path.split("/").some(part => !part.trim() || /^[a-z]:/i.test(part) || part === "." || part === "..") ||
+        path.slice(path.lastIndexOf("/") + 1) !== name) return null;
+  }
   return result.files;
 }
 
 function sampleMedia(path: string): boolean {
   const leaf = path.slice(path.lastIndexOf("/") + 1).normalize("NFKC");
-  return /(?:^|[^\p{L}\p{N}]|\p{Nd}[pi]?)samples?(?:clip)?(?:\p{Nd}+[pi]?|nn)?(?![\p{L}\p{N}])/iu.test(leaf);
+  return /(?:^|[^\p{L}\p{N}]|\p{Nd}[pik]?)samples?(?:clip)?(?:\p{Nd}+[pik]?|nn)?(?![\p{L}\p{N}])/iu.test(leaf);
 }
 
 function mediaLabel(title?: string): string | undefined {
@@ -255,12 +268,12 @@ function mediaLabel(title?: string): string | undefined {
 }
 
 // A renamed source is inconclusive. A name pointing at a different slot contradicts the index.
-function namesAnotherFile(files: readonly { name?: unknown; path?: unknown }[], index: number, hint?: string): boolean {
+function namesAnotherFile(files: readonly PackMember[], index: number, hint?: string): boolean {
   if (!hint) return false;
   const path = hint.replace(/\\/g, "/"), leaf = path.slice(path.lastIndexOf("/") + 1);
   const selected = files[index];
   return path !== selected.name && path !== selected.path && files.some((row, i) =>
-    i !== index && (row?.path === path || (leaf !== selected.name && row?.name === leaf)));
+    i !== index && (row.path === path || (leaf !== selected.name && row.name === leaf)));
 }
 
 export interface CheckedTorrentFile {
@@ -313,15 +326,9 @@ export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: 
   const files = await checkedFiles(owner, exact, signal);
   if (!files || signal.aborted || owner !== currentServer()) return null;
   const selected = files[fileIdx];
-  if (!selected || !Number.isSafeInteger(selected.length) || selected.length <= 0 ||
-      typeof selected.name !== "string" || !selected.name.trim() || /[\\/]/.test(selected.name)) return null;
+  if (!selected?.length) return null;
   if (namesAnotherFile(files, fileIdx, declaredName) || namesAnotherFile(files, fileIdx, label)) return null;
-  if ("offset" in selected && (!Number.isSafeInteger(selected.offset) || selected.offset < 0 ||
-      !Number.isSafeInteger(selected.offset + selected.length))) return null;
-  const path = selected.path === undefined ? selected.name : selected.path;
-  if (typeof path !== "string" || path.length > 4096 || /[\\\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(path) ||
-      path.split("/").some(part => !part.trim() || /^[a-z]:/i.test(part) || part === "." || part === "..") ||
-      path.slice(path.lastIndexOf("/") + 1) !== selected.name) return null;
+  const path = selected.path ?? selected.name;
   const decision = episodeName(path, season, episode);
   if (!decision) return null;
   return { index: fileIdx, length: selected.length, path, needsChoice: decision === "choose", permits: (next, videoId) =>
@@ -362,15 +369,8 @@ export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal
   const options: CheckedTorrentFile[] = [];
   const heights = [...new Set(movieHeight(movieTags([declared, stream.name, stream.title, stream.description].join("\n"))))];
   for (const [index, row] of files.entries()) {
-    if (!row || typeof row !== "object" || !Number.isSafeInteger(row.length) || row.length < 0 ||
-        ("offset" in row && (!Number.isSafeInteger(row.offset) || row.offset < 0 ||
-          !Number.isSafeInteger(row.offset + row.length)))) return [];
-    const name = row.name, path = row.path === undefined ? name : row.path;
-    if (typeof name !== "string" || typeof path !== "string" || path.length > 4096 ||
-        /[\\\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(path) ||
-        path.split("/").some(part => !part.trim() || /^[a-z]:/i.test(part) || part === "." || part === "..") ||
-        path.slice(path.lastIndexOf("/") + 1) !== name) return [];
     if (exact && index !== exact.fileIdx) continue;
+    const name = row.name, path = row.path ?? name;
     if (!row.length || !TORRENT_MEDIA.test(name) || sampleMedia(name)) continue;
     const tags = movieTags(path);
     if (MOVIE_EPISODE.test(tags) || (!exact && MOVIE_EXTRA.test(tags))) continue;

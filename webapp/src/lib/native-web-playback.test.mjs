@@ -1330,7 +1330,8 @@ for (const kind of ["episode", "movie", "indexed movie"]) {
     const episode = kind === "episode";
     await open(episode ? episodeLink : filmLink);
     const stem = episode ? "Show.S01E01" : "Movie";
-    const samples = ["sample12", "01sample", "Samples", "SampleClip", "sample720p", "Ｓａｍｐｌｅ０１", "sampleNN"];
+    const samples = ["sample12", "01sample", "Samples", "SampleClip", "sample720p", "Ｓａｍｐｌｅ０１", "sampleNN",
+      "SampleClip01", "4KSample", "Sample4K"];
     for (const token of samples) {
       const pack = filmFiles(kind === "movie" ? "Cover.jpg" : stem+".mkv", stem+"."+token+".mkv");
       f.manifest = () => Response.json(pack);
@@ -1357,21 +1358,54 @@ test("a sample joined to episode digits or resolution never becomes a playable e
   const file = name => { f.manifest = () => Response.json(filmFiles("Cover.jpg", name)); };
   const admitted = [];
   for (const name of ["Show.S01E02Sample.mkv", "Show.S01E02.1080pSample.mkv",
-    "Show.WEB.1080pSample.S01E02.mkv", "Show.S01E02.Cut2Sample.mkv"]) {
+    "Show.WEB.1080pSample.S01E02.mkv", "Show.S01E02.Cut2Sample.mkv",
+    "Show.4KSample.S01E02.mkv", "Show.Sample4K.S01E02.mkv", "Show.SampleClip01.S01E02.mkv"]) {
     file(name);
     if (await desktop.checkEpisodeFile(torrent,video,signal)) admitted.push(name);
   }
-  for (const name of ["Movie.Cut2Sample.mkv", "Movie.1080pSample.mkv"]) {
+  for (const name of ["Movie.Cut2Sample.mkv", "Movie.1080pSample.mkv", "Film.4KSample.mkv",
+    "Film.Sample4K.mkv", "Film.SampleClip01.mkv"]) {
     file(name);
     for (const source of [torrent,unindexed]) {
       if ((await desktop.checkMovieFiles(source,movie,signal)).length) admitted.push(name);
     }
   }
   assert.deepEqual(admitted,[]);
-  file("Show.1080pSampler.resampled.S01E02.mkv");
+  file("Show.1080pSampler.4KSampler.resampled.S01E02.mkv");
   assert.equal((await desktop.checkEpisodeFile(torrent,video,signal))?.needsChoice,false);
   file("Movie.Cut2Sampler.resampled.mkv");
   assert.equal((await desktop.checkMovieFiles(torrent,movie,signal))[0]?.needsChoice,false);
+});
+
+test("episode selection validates each positional entry, keeping artwork, zero bytes and Unicode filenames", async () => {
+  const f = await setup();
+  const signal = new AbortController().signal;
+  const video = {id:"tt9:1:2",season:1,episode:2};
+  const check = async (files,fileIdx = 1) => {
+    f.manifest = () => Response.json({infoHash:torrent.infoHash,files});
+    return desktop.checkEpisodeFile({...torrent,fileIdx},video,signal);
+  };
+  const film = {name:"Show.S01E02.mkv",length:1};
+  const artwork = {name:"Cover.jpg",path:"📀/Cover.jpg",offset:0,length:1024};
+  const empty = {name:"README",path:"📀/README",offset:1024,length:0};
+  const episode = {name:"Show.🎥.S01E02.mkv",path:"📀/Show.🎥.S01E02.mkv",offset:1024,length:1024};
+  const selected = await check([artwork,empty,episode],2);
+  assert.equal(selected?.index,2);
+  assert.equal(selected.path,episode.path);
+  assert.equal(selected.needsChoice,false);
+  assert.equal((await check([{name:"Cover.jpg",length:0},film]))?.index,1);
+  const admitted = [];
+  for (const [reason,files] of [
+    ["null sibling",[null,film]], ["array sibling",[[],film]], ["missing name",[{length:1},film]],
+    ["invalid offset",[{...artwork,offset:-1},film]], ["invalid length",[{...artwork,length:1.5},film]],
+    ["overlarge range",[{...artwork,offset:Number.MAX_SAFE_INTEGER},film]],
+    ["mismatched sibling",[{...artwork,path:"Other.jpg"},film]], ["malformed path",[artwork,film,{...empty,path:"../README"}]],
+    ["broken sibling",[{name:"\ud800.jpg",length:1},film]], ["broken filename",[artwork,{...film,name:"\udc00.S01E02.mkv"}]],
+    ["broken folder",[artwork,{...film,path:"\ud800/"+film.name}]],
+  ]) {
+    if (await check(files)) admitted.push(reason);
+  }
+  assert.deepEqual(admitted,[]);
 });
 
 test("an indexed film checks the precise slot before changing playback, never substituting a sibling", async () => {
