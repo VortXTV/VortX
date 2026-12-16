@@ -1422,6 +1422,38 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.equal(server.puts.length, 0);
   });
 
+  for (const inProgress of [false, true]) await t.test(`a promoted opaque finish follows only its native source when IMDb disappears (browser progress ${inProgress})`, async () => {
+    await clean();
+    const s = makeSession(), doc = hostDoc(s), owner = doc.nativeSync.ownerProfileId;
+    const watch = doc.nativeSync.watches[owner], stamp = Math.floor(now / 1000) - 120;
+    const tmdb = "tmdb:565656", imdb = "tt565656", earlier = imdb + ":1:2", later = "video-five";
+    const context = { type: "series", name: "Synthetic", metaId: tmdb, durationMs: 100000, updatedAt: stamp };
+    watch.identityLinks = [[tmdb, imdb, "tmdb:999999"]];
+    watch.log = { [later]: { resume_ms: 41000, resume_at: stamp }, [earlier]: { resume_ms: 31000, resume_at: stamp + 30 } };
+    watch.contexts = { [later]: { ...context, videoId: later }, [earlier]: { ...context, metaId: imdb, videoId: earlier } };
+    const server = await startNative(s, doc);
+    store.recordProgress({ ...context, id: imdb, resumeId: earlier }, 95, 100);
+    assert.equal(store.cwResumeId(imdb), later);
+    store.recordProgress({ ...context, id: "tt414141", resumeId: later }, 95, 100);
+    assert.equal(store.cwResumeId(imdb), later, "another title using the same video ID cannot borrow this promotion");
+    if (inProgress) store.recordProgress({ ...context, id: imdb, resumeId: later }, 67, 100);
+    store.recordProgress({ ...context, id: imdb, resumeId: later }, 95, 100);
+    assert.equal(store.cwPosition(later), 0);
+    delete watch.log[earlier];
+    assert.ok(account.applySyncDoc(doc));
+    assert.equal(store.cwPosition(later), 0, "the original TMDB record must remain finished after promotion ends");
+    for (const id of ["tmdb:999999", "tt717171"]) {
+      const other = structuredClone(doc);
+      other.nativeSync.watches[owner].contexts[later].metaId = id;
+      account.applySyncDoc(other);
+      assert.equal(store.cwPosition(later), 41, "a shared opaque label or an unused alias is not the played episode");
+    }
+    watch.log[later].resume_at = Math.floor(now / 1000) + 2;
+    account.applySyncDoc(doc);
+    assert.equal(store.cwPosition(later), 41, "a fresh rewatch still supersedes the paired finish");
+    assert.equal(server.puts.length, 0);
+  });
+
   const progressSlots = (s) => ["03-own-A", "04-own-B"].map((prefix) => {
     const sample = nativeFixture.ownSlotCases.find(row => row.source.startsWith(prefix));
     const doc = structuredClone(sample.document), owner = doc.nativeSync.ownerProfileId, viewer = sample.playback.profileId;

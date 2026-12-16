@@ -712,7 +712,7 @@ function rememberHomeProgress(key: string, rows: CWEntry[]): void {
 }
 
 /** Every stored progress entry (one per played id), most-recently-watched first. */
-function rawCW(target = mediaTarget()): CWEntry[] {
+function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWEntry[] {
   if (nativeBlockedScope || !target) return [];
   const { profile, key: keyFor } = target;
   if (profile) {
@@ -751,7 +751,10 @@ function rawCW(target = mediaTarget()): CWEntry[] {
         if (original.id !== row.id && (isTombstoned(original, localTombstones) ||
             isTombstoned(original, pendingRemovals, true))) continue;
         const next = { ...original, id: row.id };
-        if (!isTombstoned(next, finishes)) { remote.push(next); break; }
+        if (isTombstoned(next, finishes)) continue;
+        if (original.id !== next.id) promotedFrom?.set(next, original.id);
+        remote.push(next);
+        break;
       }
     }
     const queued: CWEntry[] = (pending?.entries ?? []).map((row) => ({ id: row.id, type: row.type, name: row.name || row.id,
@@ -769,7 +772,15 @@ function rawCW(target = mediaTarget()): CWEntry[] {
       // explicit browser removals may overlay it; synthesized native removals filter local rows.
       if (pendingRemoval || (!dirty && isTombstoned(row, row.nativeAccepted ? localTombstones : tombstones))) continue;
       const previous = byKey.get(key);
-      if (!previous || row.updatedAt > previous.updatedAt || dirty) byKey.set(key, row);
+      if (!previous || row.updatedAt > previous.updatedAt || dirty) {
+        // A live browser position can supersede the native offset for that exact episode.
+        // Keep its source only during this read, never from local or journal metadata.
+        if (promotedFrom && previous && previous.id === row.id && previous.type === row.type && previous.resumeId === row.resumeId) {
+          const source = promotedFrom.get(previous);
+          if (source) promotedFrom.set(row, source);
+        }
+        byKey.set(key, row);
+      }
     }
     return [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
@@ -906,12 +917,20 @@ export function recordProgress(
   const { key, scope, binding } = target;
   const resumeId = item.resumeId ?? item.id;
   const resumeKey = canonicalPlaybackIdentity(resumeId, item.type);
-  const current = rawCW(target);
+  const finished = position / duration >= 0.95;
+  const promotedFrom = finished && target.profile ? new Map<CWEntry, string>() : undefined;
+  const current = rawCW(target, promotedFrom);
   if (mediaTarget()?.key(CW_KEY) !== key(CW_KEY)) return;
-  if (position / duration >= 0.95) {
+  if (finished) {
     const previous = current.find((entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) === resumeKey);
     const seed = { id: item.id, type: item.type, aliases: previous ? [previous.id, resumeId] : [resumeId] };
     const episode = episodeFinishKeys(seed, resumeId);
+    // The native winner can disappear after the browser finishes its promoted sibling.
+    // Bind only the selected source and display title, never the entire identity group.
+    if (previous?.id === item.id && previous.type === item.type && previous.resumeId === resumeId) {
+      const original = promotedFrom?.get(previous);
+      if (original) for (const key of episodeFinishKeys({ id: original, type: item.type }, resumeId)) episode.add(key);
+    }
     const removalKeys = episode.size ? episode : titleRemovalKeys(seed, current);
     const removal = { keys: [...removalKeys], removedAt: Date.now() };
     persistCW(key(CW_KEY), current.filter((row) => !isTombstoned(row, [removal])));
