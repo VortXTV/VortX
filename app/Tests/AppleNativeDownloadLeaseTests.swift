@@ -116,7 +116,8 @@ enum AppleNativeDownloadLeaseTests {
                            "private func boundaryPlan(", "private func disown(", "private func forgetAddress(",
                            "private func boundaryItem(", "private func mayTransfer(", "private func awaitsReconnection(", "private func admitAfterBoundary(",
                            "private var credentialOwnerAccountID:", "private func credentialOwnerDidChange(", "private func resumeHeld(",
-                           "func retryAction(for record:", "private func recoveryCandidate(", "private func reconnectRecordID(",
+                           "func retryAction(for record:", "func perform(_ action: DownloadRetryAction",
+                           "private func recoveryCandidate(", "private func reconnectRecordID(",
                            "private func reconcileByteTasks(", "private func reconcileStuckDownloading(",
                            "private func discardUnrecordedFile(",
                            "private func retryDownloadsAwaitingUnlock("] {
@@ -539,6 +540,10 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         manager.pause(id: row.id)
         check("a current peer with a resumable lease does not offer a fresh selection",
               manager.peerReturn(for: manager.store.record(id: row.id)!) == nil)
+        guard let displayed = manager.retryAction(for: manager.store.record(id: row.id)!) else {
+            check("the active peer shows its normal button before retirement", false)
+            return
+        }
         NodeServer.nativeDownloadPublication = UUID()
         let paused = manager.store.record(id: row.id)!
         check("reusing a port cannot recover old peer authority", manager.retryAction(for: paused) == nil)
@@ -552,6 +557,8 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         profiles.active = .init()
         check("another profile on the same account cannot select the source",
               manager.peerReturn(for: paused) == nil && manager.peerTitle(for: route) == nil)
+        manager.perform(displayed, for: paused)
+        check("a stale button on another profile cannot change a transfer", manager.store.record(id: row.id) == paused)
         profiles.active = viewer
         profiles.needsPicker = true
         check("the picker retires open downloads", manager.peerTitle(for: route) == nil)
@@ -571,6 +578,10 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
             check("no selection after ownership, transport or state changed", manager.peerReturn(for: replaced) == nil)
         }
         manager.store.update(id: row.id) { $0 = paused }
+        manager.perform(displayed, for: paused)
+        check("a stale visible action offers reselection without reopening a listener",
+              manager.store.record(id: row.id)?.state == .failed && manager.nativeSources[row.id] == nil &&
+              manager.peerReturn(for: manager.store.record(id: row.id)!) != nil && manager.taskForRecord[row.id] == nil)
         manager.resume(id: row.id)
         check("a stale button cannot restart a peer", manager.taskForRecord[row.id] == nil &&
               manager.store.record(id: row.id)?.state == .failed)

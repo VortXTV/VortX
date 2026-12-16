@@ -980,7 +980,14 @@ final class DownloadManager: NSObject, ObservableObject {
 
     /// A stale button must not requeue a replacement or turn a displayed Resume into a known restart.
     func perform(_ action: DownloadRetryAction, for record: DownloadRecord) {
-        guard store.record(id: record.id) == record, retryAction(for: record) == action else { return }
+        guard !Task.isCancelled, store.record(id: record.id) == record else { return }
+        // The listener may retire without publishing a row change. Reveal the replacement action
+        // for this viewer, without interpreting the old tap as consent to choose a new source.
+        if record.state == .paused, peerReturn(for: record) != nil {
+            failNativeSource(id: record.id)
+            return
+        }
+        guard retryAction(for: record) == action else { return }
         resume(id: record.id)
     }
 

@@ -57,6 +57,11 @@ final class ButtonHost {
     var resumeData: [UUID: Data] = [:]
     var nativeSources: [UUID: Source] = [:]
     var attempts: [UUID] = []
+    var retirements: [UUID] = []
+    func peerReturn(for record: DownloadRecord) -> UUID? {
+        viewerMayTransfer && record.remoteURL == Self.peerSourceMarker && nativeSources[record.id] == nil ? record.id : nil
+    }
+    func failNativeSource(id: UUID) { retirements.append(id) }
     enum Mode { case byte, hls }
     struct AssetTask {
         enum State { case suspended, completed }
@@ -138,6 +143,10 @@ enum DownloadQueueActionTests {
         host.current = row
         host.perform(.resume, for: row)
         precondition(host.attempts == [row.id] && host.retryAction(for: row) == nil)
+        row.remoteURL = ButtonHost.peerSourceMarker
+        host.current = row
+        host.perform(.resume, for: row)
+        precondition(host.retirements == [row.id] && host.attempts == [row.id])
         print("PASS no stale, held or expired-source retry and one deliberate action")
         host.viewerMayTransfer = false
         row.remoteURL = "byte"
