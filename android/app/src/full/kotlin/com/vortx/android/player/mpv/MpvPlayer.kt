@@ -1504,11 +1504,15 @@ class MpvPlayer private constructor(
             if (!isSubtitleSelectionCurrentLocked(request) || !permitsUse()) return PlayerSubtitleMountResult.SUPERSEDED
             if (subtitleMounts.reselect(subtitlePort, subtitleKey, base) != null) return PlayerSubtitleMountResult.RESELECTED
         }
-        val file = withContext(Dispatchers.IO) {
-            if (permitsUse()) writeCanonicalAddonSubtitle(srt) else null
-        } ?: return if (permitsUse()) PlayerSubtitleMountResult.FAILED else PlayerSubtitleMountResult.SUPERSEDED
+        var preparedFile: File? = null
         var retained = false
         try {
+            val file = withContext(Dispatchers.IO) {
+                if (!permitsUse()) return@withContext null
+                // Cancellation can discard the return value before the caller receives it.
+                writeCanonicalAddonSubtitle(srt)?.also { preparedFile = it }
+            } ?: return if (permitsUse()) PlayerSubtitleMountResult.FAILED else PlayerSubtitleMountResult.SUPERSEDED
+            currentCoroutineContext().ensureActive()
             return synchronized(subtitleGenerationGate) {
                 if (!isSubtitleSelectionCurrentLocked(request) || !permitsUse() || !retainsDisplay()) {
                     return@synchronized PlayerSubtitleMountResult.SUPERSEDED
@@ -1525,7 +1529,7 @@ class MpvPlayer private constructor(
             }
         } finally {
             // A file admitted to native stays until teardown; only a never-admitted file is unlinked here.
-            if (!retained) file.delete()
+            if (!retained) preparedFile?.delete()
         }
     }
 
