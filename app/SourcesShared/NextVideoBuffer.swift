@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A one-load handoff from an owned opening to a local player or remuxer.
 /// No caller can construct one from an arbitrary final URL or HLS playlist.
@@ -120,6 +121,7 @@ final class NextVideoBuffer: Sendable {
     private let start: Data
     private let end: Data
     private let stream: Stream?
+    private let available = OSAllocatedUnfairLock(initialState: true)
     var byteCount: Int { start.count + end.count }
 
     private init(delivery: URL, file: File, start: Data, end: Data, stream: Stream?) {
@@ -210,13 +212,23 @@ final class NextVideoBuffer: Sendable {
     }
 
     private static func read(_ url: URL, range: Range<Int>, expectedSize: Int64?, expected: File?,
-                             stream: Stream?, current: @escaping Current, sink: Sink? = nil) async throws -> (File, Data) {
+                             stream: Stream?, current: @escaping Current, sink: Sink? = nil,
+                             rejectFile: @escaping @Sendable () -> Void = {}) async throws -> (File, Data) {
         guard !Task.isCancelled, await current() else { throw Refusal.expired }
         let part = Part()
         let request = request(url, range, file: expected)
         let receiveHead: @Sendable (Head) async throws -> Void = { head in
             guard !Task.isCancelled, await current() else { throw Refusal.expired }
-            try await part.accept(head, range: range, expectedSize: expectedSize, expected: expected)
+            do {
+                try await part.accept(head, range: range, expectedSize: expectedSize, expected: expected)
+            } catch {
+                // Once the delivery no longer matches, its old index and opening must not
+                // survive as cache hits. A timeout or busy server alone proves no change.
+                if expected != nil, (200...399).contains(head.statusCode) || [401, 403, 404, 410, 416].contains(head.statusCode) {
+                    rejectFile()
+                }
+                throw error
+            }
         }
         let receiveBody: Sink = { bytes in
             guard !Task.isCancelled, await current() else { throw Refusal.expired }
@@ -273,15 +285,21 @@ final class NextVideoBuffer: Sendable {
     fileprivate func revalidate(current: @escaping Current) async throws {
         guard file.length > byteCount else { return }
         let check = try await Self.read(delivery, range: 0..<16, expectedSize: Int64(file.length),
-                                        expected: file, stream: stream, current: current).1
-        guard check.elementsEqual(start.prefix(16)) else { throw Refusal.invalid }
+                                        expected: file, stream: stream, current: current,
+                                        rejectFile: { [self] in available.withLock { $0 = false } }).1
+        guard check.elementsEqual(start.prefix(16)) else {
+            available.withLock { $0 = false }
+            throw Refusal.invalid
+        }
     }
 
     func mount(on gateway: CommunityStreamGateway, current: @escaping Current) throws -> URL {
+        guard available.withLock({ $0 }) else { throw Refusal.invalid }
         let route = CommunityStreamGateway.BufferedFile { [self] live in
             { [self] request, head, body in
                 try await serve(method: request.method, field: request.headers["Range"],
-                                current: { await current() && live() }, head: head, body: body)
+                                current: { [self] in await current() && live() && available.withLock { $0 } },
+                                head: head, body: body)
             }
         }
         return try gateway.registerBufferedFile(upstream: delivery, file: route)
@@ -323,7 +341,8 @@ final class NextVideoBuffer: Sendable {
         let missing = range.clamped(to: start.count..<tailOffset)
         if !missing.isEmpty {
             _ = try await Self.read(delivery, range: missing, expectedSize: Int64(file.length), expected: file,
-                                    stream: stream, current: current, sink: body)
+                                    stream: stream, current: current, sink: body,
+                                    rejectFile: { [self] in available.withLock { $0 = false } })
         }
         let suffix = range.clamped(to: tailOffset..<file.length)
         if !suffix.isEmpty {

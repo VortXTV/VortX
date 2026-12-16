@@ -15,6 +15,7 @@ private actor Origin {
     var calls: [PinnedHTTPClient.Request] = []
     var revokeDuringBody = false
     var switched = false
+    var busy = false
     var useDate = false
     var dateAge = 0
     var playlist = false
@@ -30,6 +31,7 @@ private actor Origin {
     init(_ fault: Fault? = nil) { self.fault = fault }
     func revoke() { valid = false }
     func replace() { fault = .changed; switched = true }
+    func busy(_ value: Bool) { busy = value }
 
     var stream: CommunityStreamGateway.StreamOperation {
         get {
@@ -55,6 +57,10 @@ private actor Origin {
             default: break
             }
             try await head(.init(statusCode: 302, headers: ["location": location]))
+            return
+        }
+        if busy {
+            try await head(.init(statusCode: 503, headers: [:]))
             return
         }
         let range = req.headers["Range"]!.dropFirst(6).split(separator: "-").compactMap { Int($0) }
@@ -484,11 +490,24 @@ private enum NextVideoBufferTests {
               && continuation.headers["If-Range"] == tag, "continue only missing bytes with the same validator")
         let span = try await get(local, "60-71")
         check(span.0 == content.subdata(in: 60..<72), "overlapping range")
+        await origin.busy(true)
+        _ = try? await get(local, "88-99")
+        await origin.busy(false)
+        check(try await get(local, "0-8").0 == content.prefix(9), "a busy origin does not retire proven bytes")
+        check(try await get(local, "88-99").0 == content[88...99], "a transient failure allows a fresh seek")
         await origin.replace()
         do {
             let changed = try await get(local, "88-99")
             check(changed.1 >= 400, "changed bytes delivered")
         } catch { check(true, "truncated changed response") }
+        let hits = await origin.calls.count
+        check(try await get(local, "0-8").1 >= 400, "a changed file invalidates the cached prefix")
+        check(try await get(local, "-12").1 >= 400, "a changed file invalidates the cached tail")
+        _ = try? await get(local, "90-109")
+        check(await origin.calls.count == hits, "a rejected file never reopens on a later seek")
+        let stale = try? video.mount(on: gateway, current: { true })
+        check(stale == nil, "a rejected opening cannot be mounted on a fresh route")
+        if let stale { gateway.retireBufferedFile(stale) }
         await origin.revoke()
         let after = try await get(local, "0-8")
         check(after.1 >= 400, "old viewer cannot reuse even a local hit")
