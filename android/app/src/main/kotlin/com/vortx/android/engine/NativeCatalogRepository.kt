@@ -1866,7 +1866,8 @@ internal class NativeCatalogRepository(
                         }
                     val origin = if (matched != null) context.pinOrigins[group.base]
                         else group.pinOrigin ?: SourcePinOrigin.local(group.base)
-                    group.copy(pinOrigin = origin, streams = group.streams.map { source ->
+                    group.copy(pinOrigin = origin, streams = group.streams.map row@ { source ->
+                        if (source.archive != null) return@row source // no playback token for a display-only refusal
                         // Only the separately admitted repository pool is a standalone torrent.
                         // A missing or ambiguous transport is never resolved by its display name.
                         val installation = matched ?: if (source.isTorrent &&
@@ -1997,7 +1998,7 @@ internal class NativeCatalogRepository(
                 // Required providers can spend this window too. Never start another 12 seconds
                 // when the final required provider or indexer finishes.
                 if (waiting && preferenceTimer == null &&
-                    (snapshot.selectionReady || snapshot.groups.any { group -> group.streams.any { !it.isYouTubeTrailer } })) {
+                    (snapshot.selectionReady || snapshot.groups.any { group -> group.streams.any { it.isFeatureCandidate } })) {
                     preferenceTimer = launch {
                         awaitPreferredPoolDeadline()
                         events.send(StreamEvent.PoolPreferenceElapsed)
@@ -3043,6 +3044,7 @@ internal class NativeCatalogRepository(
     private suspend fun resolveForeground(source: StreamSource, episode: Episode?,
         permitsUsenetFallbackCreate: Boolean, download: Boolean = false,
         serverStart: ServerStart? = null): Result<Playable> = resolveAttempt {
+        check(source.archive == null) { "Archive playback is unavailable" }
         val session = session(); val read = session.read()
         val context = synchronized(this) { foregroundSources }
         val binding = synchronized(this) { context?.bindings?.get(source.nativePlaybackToken) }

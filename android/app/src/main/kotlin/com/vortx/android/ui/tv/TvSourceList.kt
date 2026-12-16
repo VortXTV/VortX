@@ -6,6 +6,7 @@ import com.vortx.android.ui.badges.LocalBadgeArt
 import com.vortx.android.ui.badges.SourceBadge
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -1067,6 +1068,16 @@ private fun TvSourceDepthRow(
     onFocused: () -> Unit,
 ) = key(SourcePressKey(source)) {
     val colors = VortXTheme.colors
+    val notice = source.archiveNotice
+    if (notice != null) {
+        var focused by remember { mutableStateOf(false) }
+        Text(notice, color = if (focused) colors.accentBright else colors.textSecondary,
+            modifier = Modifier.fillMaxWidth().onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) onFocused()
+            }.focusable().padding(12.dp))
+        return@key
+    }
     val art = LocalBadgeArt.current
     // One reading per row, recomputed only when the source or the installed preference reading changes.
     val reading = StreamRanking.reading()

@@ -81,7 +81,7 @@ internal fun interface NativePlaybackResolver {
 }
 
 internal fun nativeDirectPlayable(source: StreamSource): Playable? {
-    if (source.isTorrent || source.isUsenet) return null
+    if (source.archive != null || source.isTorrent || source.isUsenet) return null
     val url = source.directPlaybackUrl(source.id.substringBefore('#')) ?: return null
     val proof = source.communityJsAdmission
     if (source.communityJsTransport != (proof != null) || proof?.invoke(source) == false) return null
@@ -144,6 +144,7 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
 
     private suspend fun resolveInstalled(source: StreamSource, episode: Episode?, isCurrent: () -> Boolean,
         playbackIsCurrent: () -> Boolean, permitsUsenetFallbackCreate: Boolean): Playable {
+        check(source.archive == null) { "Archive playback is unavailable" }
         if (!isCurrent()) throw CancellationException("Playback owner changed")
         val guarded = VortxServer.protectedRuntime
         val epoch = if (guarded != null || source.isTorrent) PlaybackOwnerEpoch.capture() else null

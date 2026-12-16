@@ -2725,7 +2725,12 @@ private fun SourcesSection(
                             .let { library?.filter?.promote(it) ?: it }
                         val take = page.shown
                         shownRows += take
-                        sorted.take(take).forEach { source ->
+                        sorted.take(take).forEach row@ { source ->
+                            val notice = source.archiveNotice
+                            if (notice != null) {
+                                Text(notice, modifier = Modifier.fillMaxWidth().padding(12.dp))
+                                return@row
+                            }
                             val facts = remember(source, reading, countRevision) { StreamRanking.badgeFacts(source, reading) }
                             if (previewFacts == null) previewFacts = facts
                             val pinned = pin.resolved?.let { SourcePinStore.matches(source, group.pinOrigin, it) } == true

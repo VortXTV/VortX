@@ -688,7 +688,7 @@ internal object EngineState {
             val content = entry.readyArray("content") ?: continue
             val sources = mutableListOf<StreamSource>()
             for (s in 0 until content.length()) {
-                content.optJSONObject(s)?.let { sources += parseStream(it, addon, transport) }
+                content.optJSONObject(s)?.let { sources += parseStream(it, addon, transport, s) }
             }
             if (sources.isNotEmpty()) {
                 // base = the add-on's transport URL, the stable identity the per-profile
@@ -1047,7 +1047,9 @@ internal object EngineState {
     private fun parseTrailerYouTubeId(meta: JSONObject): String? {
         meta.optJSONArray("trailerStreams")?.let { streams ->
             for (i in 0 until streams.length()) {
-                val yt = streams.optJSONObject(i)?.optStringOrNull("ytId")
+                val row = streams.optJSONObject(i) ?: continue
+                if (archiveKeys.keys.any(row::has)) continue
+                val yt = row.optStringOrNull("ytId")
                 if (!yt.isNullOrEmpty()) return yt
             }
         }
@@ -1081,7 +1083,64 @@ internal object EngineState {
         return out
     }
 
-    private fun parseStream(obj: JSONObject, addon: String, transport: String?): StreamSource {
+    private val archiveKeys = mapOf("rarUrls" to "RAR", "zipUrls" to "ZIP", "7zipUrls" to "7z",
+        "tgzUrls" to "TGZ", "tarUrls" to "TAR")
+
+    private fun exactNumber(value: Any?): Long? = when (value) {
+        is Int -> value.toLong()
+        is Long -> value
+        else -> null
+    }
+
+    private fun volumeLengths(parts: JSONArray?): List<Long?>? {
+        if (parts == null || parts.length() !in 1..128) return null
+        val seen = HashSet<String>()
+        val lengths = ArrayList<Long?>(parts.length())
+        var budget = 65536
+        var total = 0L
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONArray(i) ?: return null
+            if (part.length() !in 1..2) return null
+            val handle = part.opt(0) as? String ?: return null
+            if (handle.length !in 1..8192 || handle != handle.trim() || handle.any { it.isISOControl() } ||
+                !seen.add(handle)) return null
+            val bytes = handle.toByteArray().size
+            if (bytes > 8192 || bytes > budget) return null
+            budget -= bytes
+            val length = if (part.length() == 1 || part.isNull(1)) null else exactNumber(part.opt(1)) ?: return null
+            if (length != null) {
+                if (length <= 0 || total > Long.MAX_VALUE - length) return null
+                total += length
+            }
+            lengths += length
+        }
+        return lengths
+    }
+
+    private fun archiveSource(obj: JSONObject, addon: String, ordinal: Int, key: String): StreamSource {
+        val lengths = volumeLengths(obj.optJSONArray(key))
+        val member = exactNumber(obj.opt("fileIdx"))?.takeIf { it in 0..65535 }?.toInt()
+        val hint = obj.optJSONObject("behaviorHints")?.optJSONObject("vortx")
+        val conflicting = hint != null && !hint.isNull("fileIdx") &&
+            (member == null || exactNumber(hint.opt("fileIdx")) != member.toLong())
+        val reason = when {
+            conflicting || archiveKeys.keys.any { it != key && obj.has(it) } ||
+                listOf("url", "infoHash", "ytId", "externalUrl", "nzbUrl", "nzbUrls").any { !obj.isNull(it) } ->
+                "The source gives conflicting archive details."
+            lengths == null -> "The archive parts are missing or invalid."
+            (!obj.isNull("fileIdx") && member == null) ||
+                (!obj.isNull("fileMustInclude") && obj.optJSONArray("fileMustInclude")?.length() != 0) ->
+                "The requested archive filter or file number is unsupported."
+            key == "rarUrls" || key == "7zipUrls" -> "This player cannot open archive members."
+            else -> "This archive format is unsupported."
+        }
+        return StreamSource(id = "archive:$ordinal:$key", addon = addon, title = "${archiveKeys.getValue(key)} archive",
+            description = "Unavailable · $reason", archive = StreamSource.Archive(ordinal, member, lengths.orEmpty()))
+    }
+
+    private fun parseStream(obj: JSONObject, addon: String, transport: String?, ordinal: Int): StreamSource {
+        // Even null or malformed declarations veto all competing routes before transport decoding.
+        archiveKeys.keys.firstOrNull(obj::has)?.let { return archiveSource(obj, addon, ordinal, it) }
         val url = obj.optStringOrNull("url")
         val infoHash = obj.optStringOrNull("infoHash")
         val externalUrl = obj.optStringOrNull("externalUrl")

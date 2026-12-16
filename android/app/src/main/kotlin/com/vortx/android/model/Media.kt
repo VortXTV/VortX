@@ -574,7 +574,13 @@ data class StreamSource(
     // Issued only after a community script was admitted for this viewer and exact request.
     @Transient internal val communityJsAdmission: ((StreamSource) -> Boolean)? = null,
     @Transient internal val streamSubtitles: List<StreamSubtitle> = emptyList(),
+    @Transient val archive: Archive? = null,
 ) {
+    /** Refusal only. No volume handles, playback metadata or add-on filters. */
+    data class Archive(val ordinal: Int, val member: Int?, val lengths: List<Long?>)
+    val isFeatureCandidate: Boolean get() = archive == null && !isYouTubeTrailer
+    val archiveNotice: String? get() = archive?.let { "$addon · ${it.ordinal + 1} · $title\n$description" }
+
     internal val hasServerDecoders: Boolean get() = isMediaServer && !nativePlaybackToken.isNullOrBlank() &&
         !vortxProvider.isNullOrBlank() && serverDecoderRow == id
 
@@ -625,6 +631,7 @@ data class StreamSource(
     /// which is not wired on Android) and when [torrentsDisabled] gates it out. This is the pure
     /// URL-construction half; the live resolve path applies its own debrid/torrent resolution.
     fun playableUrl(torBoxConfigured: Boolean, torrentsDisabled: Boolean = false): String? {
+        if (archive != null) return null
         url?.let { return it }
         if (isUsenet && torBoxConfigured) usenetUrls.firstOrNull()?.let { return it }
         if (!ytId.isNullOrEmpty()) return "$TRAILER_RESOLVER_BASE/yt/$ytId"

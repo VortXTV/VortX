@@ -461,14 +461,14 @@ object StreamRanking {
         if (!wantedAddon.isNullOrEmpty()) {
             val wantedReady = groups.any { group ->
                 group.addon.equals(wantedAddon, ignoreCase = true) &&
-                    group.streams.any { !it.isYouTubeTrailer }
+                    group.streams.any { it.isFeatureCandidate }
             }
             return wantedReady || secondsSinceFirstPlayable > WANTED_SOURCE_DEADLINE_SECONDS
         }
         val torrentOK = prefs.useAddonOrder || prefs.typeOrder.firstOrNull() == SourceType.TORRENT
         val qualityReady = groups.any { group ->
             group.streams.any { s ->
-                !s.isYouTubeTrailer && continuityBonus(s, hint) > 0 && (torrentOK || !s.isTorrent)
+                s.isFeatureCandidate && continuityBonus(s, hint) > 0 && (torrentOK || !s.isTorrent)
             }
         }
         return qualityReady || secondsSinceFirstPlayable > 16
@@ -480,13 +480,13 @@ object StreamRanking {
     /// loses which add-on it came from, which a `global`/provider pin keys on). Excludes YouTube-trailer
     /// sources (a trailer is never the feature auto-pick). Mirrors Apple `playablePairs`.
     ///
-    /// Note the Android predicate is `!isYouTubeTrailer`, where Apple's is `playableURL != nil &&
+    /// Note the Android predicate is `isFeatureCandidate`, where Apple's is `playableURL != nil &&
     /// !isYouTubeTrailer`: on Android a raw torrent has no pre-resolved playable URL (it resolves through
     /// the debrid path at play time, not a local streaming server), yet is still rankable + playable, so
     /// requiring a URL here would wrongly drop every torrent.
     private fun playablePairs(groups: List<StreamGroup>): List<PlayablePair> =
         groups.flatMap { g -> g.streams.map { PlayablePair(g.addon, it, g.pinOrigin) } }
-            .filter { !it.stream.isYouTubeTrailer }
+            .filter { it.stream.isFeatureCandidate }
 
     /// The first playable stream that matches a pin, in add-on/list order. Used by the add-on-order path.
     /// Mirrors Apple `firstPinned`.
@@ -669,7 +669,7 @@ object StreamRanking {
 
     internal fun downloadSizeHint(source: StreamSource): String {
         if (source.isMediaServer) return "Download unavailable"
-        if (source.isYouTubeTrailer || (!source.isTorrent && source.url?.let(DownloadManager::isHLSPlaylistURL) == true))
+        if (!source.isFeatureCandidate || (!source.isTorrent && source.url?.let(DownloadManager::isHLSPlaylistURL) == true))
             return "Size unknown"
         source.videoSize?.let { bytes ->
             if (bytes <= 0) return "Size unknown"
@@ -873,7 +873,7 @@ object StreamRanking {
     /// The best stream per distinct resolution label (4K, 1080p, …), best-first. Mirrors Apple
     /// `resolutionOptions`.
     fun resolutionOptions(groups: List<StreamGroup>): List<Pair<String, StreamSource>> {
-        val playable = groups.flatMap { it.streams }.filter { !it.isYouTubeTrailer }
+        val playable = groups.flatMap { it.streams }.filter { it.isFeatureCandidate }
         val bestByLabel = HashMap<String, StreamSource>()
         for (s in playable) {
             val label = qualityLabel(s)
@@ -887,7 +887,7 @@ object StreamRanking {
     /// Distinct choices for the visible quality picker: the best stream per resolution-and-flavor
     /// combination, labelled "4K · Dolby Vision · Remux" etc. Best-first. Mirrors Apple `qualityOptions`.
     fun qualityOptions(groups: List<StreamGroup>): List<Pair<String, StreamSource>> {
-        val playable = groups.flatMap { it.streams }.filter { !it.isYouTubeTrailer }
+        val playable = groups.flatMap { it.streams }.filter { it.isFeatureCandidate }
         val best = HashMap<String, Pair<Int, StreamSource>>()
         for (s in playable) {
             val label = pickerLabel(s)
@@ -902,7 +902,7 @@ object StreamRanking {
     /// The resolution tiers that actually have playable sources, in fixed order, for the first level of the
     /// quality picker. Everything that is not 4K/1080p/720p lands in "Others". Mirrors Apple `tiers`.
     fun tiers(groups: List<StreamGroup>): List<String> {
-        val playable = groups.flatMap { it.streams }.filter { !it.isYouTubeTrailer }
+        val playable = groups.flatMap { it.streams }.filter { it.isFeatureCandidate }
         val present = HashSet<String>()
         for (s in playable) present += tier(s)
         return listOf("4K", "1080p", "720p", "Others").filter { present.contains(it) }
@@ -912,7 +912,7 @@ object StreamRanking {
     /// variant of each, best-first, capped at 8. Mirrors Apple `variantOptions`.
     fun variantOptions(groups: List<StreamGroup>, wantedTier: String): List<Pair<String, StreamSource>> {
         val playable = groups.flatMap { it.streams }
-            .filter { !it.isYouTubeTrailer && tier(it) == wantedTier }
+            .filter { it.isFeatureCandidate && tier(it) == wantedTier }
         val best = HashMap<String, Pair<Int, StreamSource>>()
         for (s in playable) {
             val t = qualityText(s)
@@ -997,7 +997,7 @@ object StreamRanking {
         var best = 0
         for (group in groups) {
             for (s in group.streams) {
-                if (s.isYouTubeTrailer) continue
+                if (!s.isFeatureCandidate) continue
                 val text = qualityText(s)
                 if (!isCached(s, text)) continue
                 best = maxOf(best, resolution(text))
@@ -1325,6 +1325,7 @@ object StreamRanking {
 
     /// A score is reusable only when the fields read by computeScore and the preferences agree.
     fun score(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): Int {
+        if (source.archive != null) return -1_000_000
         // Add-ons may reuse a handle for a changed title. Never reuse a demotion after a list match changes.
         val demoted = prefs.patterns.active && prefs.avoidBehavior == "rank" && prefs.patterns.matches(qualityText(source))
         val key = ScoreKey(
