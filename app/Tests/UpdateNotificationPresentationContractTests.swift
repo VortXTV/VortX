@@ -49,6 +49,12 @@ let checks = [
     (iOSRootSource.contains("!showSeedingNag") && iOSRootSource.contains("updates.prompt == nil") && iOSRootSource.contains("guard !playbackGate.playerActive, updates.prompt == nil else { return false }") && iOSRootSource.contains(".sheet(item: updatePromptBinding, onDismiss:") && iOSRootSource.contains("Task { await armSeedingNag() }"), "iOS and macOS give updates and seeding one symmetric accepted modal slot"),
     (iOSRootSource.contains("UpdateCheckFeedback") && iOSRootSource.contains(".alert(item: $updateCheckFeedback)"), "macOS menu checks have visible current and failure feedback"),
     (promptSource.contains(".accessibilityHidden(true)") && promptSource.contains(".accessibilityAddTraits(.isHeader)"), "update prompt exposes a clean accessibility hierarchy"),
+    (promptSource.contains("release.notesPreview") && promptSource.contains("expandedNotesKey == release.key") &&
+        promptSource.contains("Text(verbatim: expanded ? release.notes : preview)") &&
+        promptSource.contains("Full release notes") && promptSource.contains("Show less"),
+        "compact highlights expand to the exact plain-text release notes for the same build"),
+    (promptSource.contains("return release.installURL") && promptSource.contains("guard let url = installDestination") &&
+        !promptSource.contains("Link("), "the summary adds no download links or separate install route"),
     (promptSource.contains("Open release page") && promptSource.contains("Apple TV cannot install an IPA from inside VortX"), "tvOS prompt does not claim that opening a page installs an IPA"),
     (promptSource.contains("return release.releasePageURL") && !promptSource.contains("/releases/latest"), "tvOS links to the selected release"),
     (promptSource.contains("openURL(url) { @Sendable [self] accepted in\n            Task { @MainActor in\n                guard openRequest == request else { return }"), "background open completion switches to the main actor before checking or changing UI state"),
