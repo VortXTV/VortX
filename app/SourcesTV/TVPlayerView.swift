@@ -12389,6 +12389,8 @@ struct TVPlayerView: View {
     /// two-way mirror is deliberately excluded because it can require a remote
     /// library fetch and must not delay an admitted warm source.
     private func localPreparedResumeOffset(for meta: PlaybackMeta) -> Double {
+        // Every native viewer has their own history, including viewers sharing Main's add-ons.
+        if core.usesNativeProfileState { return core.engineResumeSeconds(for: meta) ?? 0 }
         if !ProfileStore.shared.activeUsesEngineHistory {
             return ProfileStore.shared.resumeOffset(for: meta)
         }
