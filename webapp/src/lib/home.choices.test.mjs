@@ -600,8 +600,10 @@ test("an unavailable first rail stays retryable and a replaced owner cannot appe
   const retry = body.querySelector(".catalog-more");
   assert.equal(retry.textContent, "Retry");
   f.replies.set("one", { metas: [item("one")] });
+  retry.focus();
   retry.click();
   await flush();
+  assert.equal(document.activeElement, body.querySelector("a.poster"));
   assert.equal(f.requests[0], f.requests[1]);
   assert.equal(f.pin(0).hidden, false);
   const held = deferred();

@@ -255,7 +255,10 @@ export function catalogPages(ref: CatalogRef, query?: string) {
         const data = await fetchJson<CatalogResponse>(catalogUrl(ref, Object.keys(extra).length ? extra : undefined));
         if (!current()) return null;
         if (!Array.isArray(data?.metas)) { failed = true; return []; }
-        const fresh = distinctTitles(validMetas(data.metas), seen);
+        // A malformed card must not reserve a valid sibling's ID or break the renderer.
+        const cards = validMetas(data.metas).map(item => detailMeta(item, item.type, item.id))
+          .filter(item => item !== null);
+        const fresh = distinctTitles(cards, seen);
         failed = false;
         skip += data.metas.length;
         done = !supportsSkip || !fresh.length || !Number.isSafeInteger(skip);

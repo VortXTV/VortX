@@ -1,6 +1,6 @@
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
-import { catalogRefs, detailMeta, catalogPages, type CatalogRef } from "../lib/addon";
+import { catalogRefs, catalogPages, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { icon } from "../lib/icons";
@@ -160,8 +160,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         if (!pending.length) {
           const rows = await pages.read(mounted);
           if (!rows || !mounted()) return;
-          const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type))
-            .map(item => detailMeta(item, item.type, item.id)).filter(item => item !== null);
+          const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type));
           if (!painted && metas.length) board.offer(i, metas);
           for (const meta of metas) pending.push(meta);
         }
@@ -171,6 +170,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         if (!painted) {
           body.innerHTML = html;
           painted = !!html;
+          if (focused && painted) body.querySelector<HTMLElement>("a.poster")?.focus();
         } else if (html) {
           const batch = document.createElement("div");
           batch.innerHTML = html;

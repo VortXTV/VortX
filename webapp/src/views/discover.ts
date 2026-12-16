@@ -113,6 +113,8 @@ async function loadSelectedCatalog(): Promise<void> {
   const ref = refs.find((r) => catalogKey(r) === curKey) ?? refs[0];
   const grid = document.getElementById("discover-grid");
   const wrap = document.getElementById("discover-more-wrap");
+  cat = null;
+  if (grid) mountFeatured([]);
   if (!grid || !ref) {
     if (grid) grid.innerHTML = `<p class="muted">No catalogs for this type. Add a catalog add-on.</p>`;
     if (wrap) wrap.innerHTML = "";

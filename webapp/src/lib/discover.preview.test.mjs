@@ -103,6 +103,31 @@ afterEach(() => {
   document.activeElement = document.body;
 });
 
+test("switching to an unavailable catalogue clears the previous featured title and action", async () => {
+  await setup();
+  const hero = document.getElementById("featured");
+  assert.ok(!hero.hidden && hero.querySelector("a.btn-primary"));
+  const next = host.querySelectorAll(".catalog-switch .chip")[1];
+  const held = Promise.withResolvers();
+  globalThis.fetch = () => held.promise;
+  const selection = selectDiscoverCatalog(next.dataset.key);
+  const cleared = hero.hidden && !hero.querySelector("a.btn-primary");
+  held.resolve(new Response("", { status: 503 }));
+  await selection;
+  const retired = hero.hidden && !hero.querySelector("a.btn-primary");
+  globalThis.fetch = async () => Response.json({ metas: [film] });
+  await selectDiscoverCatalog(host.querySelectorAll(".catalog-switch .chip")[0].dataset.key);
+  assert.ok(cleared && retired);
+});
+
+test("a malformed title cannot hide a later valid copy or corrupt the raw offset", async () => {
+  await setup([{ ...film, name: 5 }, { ...film, poster: 4, genres: [false] }]);
+  assert.equal(triggers().length, 1);
+  await loadMoreDiscover();
+  assert.ok(requests[1].endsWith("/skip=2.json"));
+  assert.equal(triggers().length, 1);
+});
+
 test("a retired Discover button cannot advance the new selection", async () => {
   await setup();
   const retired = document.getElementById("discover-more-wrap").querySelector("button");
