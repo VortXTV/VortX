@@ -117,9 +117,8 @@ internal fun rememberDownloadCaptions(
             }
         }
 
-        val selected = selectedFile?.takeIf { it.format == ViewerSubtitleFile.Format.SRT }
         return DownloadCaptionActions(exists, busy,
-            keep = selected?.let { file -> {
+            keep = selectedFile?.let { file -> {
                 if (engine.hasUnlistedPrimarySubtitle && host.ui.value.isActive(file.subtitleKey)) act { choice ->
                     withContext(Dispatchers.IO) {
                         slot.keep(file, expected) {

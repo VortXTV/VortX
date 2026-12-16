@@ -1009,7 +1009,7 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
-                    if (!isTvPlayer && downloadCaptions != null) {
+                    if (downloadCaptions != null) {
                         addDownloadCaptions(context, downloadCaptions, subtitleTiming, controlSheet)
                     }
                     if (onAddSubtitleFile != null) {

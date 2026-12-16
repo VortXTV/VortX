@@ -2224,7 +2224,7 @@ fun PlayerScreen(
                 subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
                 subtitleTimingHost.mount(key, kind, eligible = true, record = savedSubtitleTiming(key),
                     request = original, admit = admitMount,
-                    localDownload = ownFile != null && !isTvPlayer && engine is ExoPlayerEngine &&
+                    localDownload = ownFile != null && engine is ExoPlayerEngine &&
                         currentPlayable.downloadedPlaybackAdmission != null) {
                     val result = mountAddonSubtitleRaw(sub, key, original, permitsUse, preparationCancelled, ownFile)
                     subtitleTimingHost.mountEnded(original, result)
@@ -4100,7 +4100,7 @@ fun PlayerScreen(
             },
             // The viewer's own files (design S6); the add row only when a document picker can answer.
             ownSubtitleFiles = ownSubtitleFiles,
-            downloadCaptions = if (isTvPlayer || !downloadedFileMounted || pip.isInPip || !evidenceActive()) null else
+            downloadCaptions = if (!downloadedFileMounted || pip.isInPip || !evidenceActive()) null else
                 rememberDownloadCaptions(currentPlayable, engine, playerState.startupEvidence, trackViewer, subtitleTimingHost,
                     ownSubtitleFiles.singleOrNull { subtitleTimingUi.isActive(it.subtitleKey) && engine.hasUnlistedPrimarySubtitle },
                     partySession,
