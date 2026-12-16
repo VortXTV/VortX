@@ -127,8 +127,11 @@ for (const path of paths.slice(2, 4)) {
       '(isAVPlayerActive ? .avPlayer : .vortxPlayer))') &&
     !rows.includes('avPlayerUnavailable') &&
     rows.includes('isEnabled: unavailable == nil'), 'same shared three presets, the note names the player in use');
-  assert(rows.includes('(coordinator.player as? MPVMetalViewController)?.setSessionAudioPreset(preset)'),
-    'activation resolves current controller rather than a captured retired engine');
+  for (const marker of ['coordinator.player as? MPVMetalViewController', 'current === engine',
+      'current.activeLoadToken == load', 'playbackSessionID == session', 'playbackMutationTarget == viewer',
+      'current.setSessionAudioPreset(preset)', 'sessionAudioPresetDetail(for: preset)']) {
+    assert(rows.includes(marker), 'session preset activation must recheck ' + marker);
+  }
   assert(rows.includes('rows.append(contentsOf: savedAudioPresetRows)'), 'explicit saved choices in both live sound menus');
   const savedRows = declaration(source, 'private var savedAudioPresetRows:');
   for (const marker of ['SavedPlayerAudioPreset.choices(', 'playbackSessionID == session', 'playbackMutationTarget == viewer',

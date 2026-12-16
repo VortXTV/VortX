@@ -36,11 +36,21 @@ enum PlayerSessionAudioPreset: String, CaseIterable, Sendable {
         graph.map { "lavfi=[\($0)]" }
     }
 
-    /// The fixed recipes are single chains. Also require the graph endpoints and format converter.
-    func hasRequiredFilters(_ contains: (String) -> Bool) -> Bool {
-        guard let graph else { return true }
+    /// When the standard limiter is missing, shape speech by cutting the surrounding bands.
+    /// Linear gain stays in 0.60...0.85. The short, symmetric FIR compensates its own latency.
+    /// No volume, channel or manual delay controls are changed.
+    private static let speechEQ = "firequalizer=gain=0.6+0.25*exp(-((f-1800)*(f-1800))/810000):scale=linlin:delay=0.002:accuracy=80:zero_phase=on"
+
+    func availableFilter(_ contains: (String) -> Bool) -> String? {
+        guard let graph, ["abuffer", "abuffersink", "aresample"].allSatisfy(contains) else { return nil }
         let stages = graph.split(separator: ",").map { String($0.prefix { $0 != "=" }) }
-        return (["abuffer", "abuffersink", "aresample"] + stages).allSatisfy(contains)
+        if stages.allSatisfy(contains) { return filter }
+        guard self == .dialogue, contains("firequalizer"), contains("aformat") else { return nil }
+        return "lavfi=[\(Self.speechEQ)]"
+    }
+
+    func hasRequiredFilters(_ contains: (String) -> Bool) -> Bool {
+        self == .normal || availableFilter(contains) != nil
     }
 }
 
@@ -98,6 +108,7 @@ struct PlayerSessionAudioPresetState: Sendable {
     mutating func apply(
         _ requested: PlayerSessionAudioPreset,
         unavailableReason: String?,
+        hasFilter: (String) -> Bool = { _ in true },
         command: ([String]) -> Int32,
         restore: () -> Int32
     ) -> Bool {
@@ -108,13 +119,15 @@ struct PlayerSessionAudioPresetState: Sendable {
             message = nil
             return true
         }
+        let filter = requested.availableFilter(hasFilter)
+        guard requested == .normal || filter != nil else { return refuse("Audio filter unavailable") }
         let previous = selected
         // Do not remove an absent own label on the first selection. Never use af set/clr, which
         // would discard custom filters; Normal removes only the label this controller owns.
         if selected != .normal, command(["remove", Self.filterLabel]) < 0 {
             return rejected(previous: previous, restore: restore)
         }
-        if let filter = requested.filter,
+        if let filter,
            command(["add", "\(Self.filterLabel):\(filter)"]) < 0 {
             return rejected(previous: previous, restore: restore)
         }

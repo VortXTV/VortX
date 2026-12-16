@@ -183,8 +183,33 @@ enum PresetPanelFit {
         engine.startMuted = true
         precondition(!engine.setSessionAudioPreset(.dialogue) && engine.calls.isEmpty, "decorative previews never process audio")
         engine.startMuted = false
+        let reduced = AudioPresetControllerFixture()
+        reduced.missingFilters = ["alimiter", "acompressor"]
+        precondition(reduced.sessionAudioPresetUnavailableReason(for: .dialogue) == nil,
+                     "the bundled speech EQ can run without a limiter")
+        precondition(reduced.sessionAudioPresetUnavailableReason(for: .night) != nil)
+        precondition(reduced.setSessionAudioPreset(.dialogue))
+        precondition(reduced.calls.count == 1 && reduced.calls[0][0] == "add")
+        let speech = reduced.calls[0][1]
+        // Pin the graph exercised with PCM, including its peak headroom and timestamp compensation.
+        precondition(speech == "\(label):lavfi=[firequalizer=gain=0.6+0.25*exp(-((f-1800)*(f-1800))/810000):scale=linlin:delay=0.002:accuracy=80:zero_phase=on]")
+        precondition(file.forbiddenGraphFilters.allSatisfy { !speech.contains("\($0)=") })
+        precondition(!reduced.setSessionAudioPreset(.night) && reduced.calls.count == 1)
+        precondition(reduced.setSessionAudioPreset(.dialogue) && reduced.calls.count == 1)
+        precondition(reduced.setSessionAudioPreset(.normal) && reduced.calls.last == ["remove", label])
+        reduced.calls = []
+        reduced.spdif = "ac3"
+        precondition(!reduced.setSessionAudioPreset(.dialogue) && reduced.calls.isEmpty)
+        reduced.spdif = ""
+        reduced.missingFilters.insert("aformat")
+        precondition(!reduced.setSessionAudioPreset(.dialogue) && reduced.calls.isEmpty)
+        reduced.missingFilters.remove("aformat")
+        reduced.statuses = [-1]
+        let beforeReject = MPVPlaybackProfileOption.restoreCount
+        precondition(!reduced.setSessionAudioPreset(.dialogue) && reduced.sessionAudioPreset.selected == .normal)
+        precondition(MPVPlaybackProfileOption.restoreCount == beforeReject + 1)
         for missing in ["equalizer", "alimiter", "acompressor", "abuffer", "abuffersink", "aresample"] {
-            engine.missingFilters = [missing]
+            engine.missingFilters = [missing, "firequalizer"]
             let blocked: Preset = missing == "acompressor" ? .night : .dialogue
             precondition(engine.sessionAudioPresetUnavailableReason(for: blocked) != nil,
                          "UI must withhold a graph missing \(missing)")

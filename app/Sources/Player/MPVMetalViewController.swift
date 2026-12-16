@@ -6733,6 +6733,12 @@ final class MPVMetalViewController: PlatformViewController {
         #endif
     }
 
+    func sessionAudioPresetDetail(for preset: PlayerSessionAudioPreset) -> String {
+        if preset == .dialogue, let filter = preset.availableFilter({ hasSessionAudioFilter($0) }),
+           filter != preset.filter { return "Speech EQ · softer overall" }
+        return preset.detail
+    }
+
     /// Presets are session-only and concrete-MPV-only; AVPlayer exposes no equivalent DSP path.
     /// Re-evaluated on every menu/action so route/output changes cannot use a cached eligibility claim.
     func sessionAudioPresetUnavailableReason(for preset: PlayerSessionAudioPreset) -> String? {
@@ -6775,7 +6781,8 @@ final class MPVMetalViewController: PlatformViewController {
             sessionAudioPreset = next
             return accepted
         }
-        let accepted = next.apply(preset, unavailableReason: unavailable, command: { args in
+        let accepted = next.apply(preset, unavailableReason: unavailable,
+                                  hasFilter: { hasSessionAudioFilter($0) }, command: { args in
             var status: Int32 = -1 // command() on an absent handle must never imply acceptance
             command("af", args: args.map { Optional($0) }, checkForErrors: false) { status = $0 }
             return status

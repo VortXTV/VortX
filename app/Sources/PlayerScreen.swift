@@ -14438,19 +14438,25 @@ struct PlayerScreen: View {
     /// Both Apple player surfaces use the same session policy/recipes; no track/volume/sync writes.
     private var audioPresetRows: [Row] {
         let engine = coordinator.player as? MPVMetalViewController
+        let load = engine?.activeLoadToken, session = playbackSessionID, viewer = playbackMutationTarget
         var rows = [Row(label: String(localized: "Audio preset · this session"), isHeader: true)]
         for preset in PlayerSessionAudioPreset.allCases {
             let unavailable = engine?.sessionAudioPresetUnavailableReason(for: preset)
                 ?? (engine == nil ? PlayerSessionAudioPresetState.unavailableNote(on: isAetherEngineActive ? .aetherEngine : (isAVPlayerActive ? .avPlayer : .vortxPlayer)) : nil)
             rows.append(Row(
                 label: Self.l10n(preset.label),
-                detail: Self.l10n(unavailable ?? preset.detail),
+                detail: Self.l10n(unavailable ?? engine?.sessionAudioPresetDetail(for: preset) ?? preset.detail),
                 selected: engine?.sessionAudioPreset.selected == preset,
                 isEnabled: unavailable == nil,
                 accessibilityHint: String(localized: "Applies only to this player session")
-            ) {
-                // Resolve the current controller at activation, not the engine captured by an old row.
-                (coordinator.player as? MPVMetalViewController)?.setSessionAudioPreset(preset)
+            ) { [weak engine] in
+                #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+                guard !googleCast.state.connecting, !googleCast.state.owned, !googleCast.state.suspended else { return }
+                #endif
+                guard !playbackExited, !switchingEpisode, playbackSessionID == session, playbackMutationTarget == viewer,
+                      let current = coordinator.player as? MPVMetalViewController, current === engine,
+                      current.activeLoadToken == load else { return }
+                current.setSessionAudioPreset(preset)
             })
         }
         if let message = engine?.sessionAudioPreset.message {

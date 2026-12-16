@@ -4185,6 +4185,7 @@ struct TVPlayerView: View {
 
     private var audioPresetRows: [OptionRow] {
         let engine = coordinator.player as? MPVMetalViewController
+        let load = engine?.activeLoadToken, session = playbackSessionID, viewer = playbackMutationTarget
         var rows = [OptionRow(accessibilityID: "audio.preset.header",
                               label: String(localized: "Audio preset · this session"), isHeader: true)]
         for preset in PlayerSessionAudioPreset.allCases {
@@ -4193,11 +4194,14 @@ struct TVPlayerView: View {
             rows.append(OptionRow(
                 accessibilityID: "audio.preset.\(preset.rawValue)",
                 label: Self.l10n(preset.label),
-                detail: Self.l10n(unavailable ?? preset.detail),
+                detail: Self.l10n(unavailable ?? engine?.sessionAudioPresetDetail(for: preset) ?? preset.detail),
                 isSelected: engine?.sessionAudioPreset.selected == preset,
                 isEnabled: unavailable == nil
-            ) {
-                (coordinator.player as? MPVMetalViewController)?.setSessionAudioPreset(preset)
+            ) { [weak engine] in
+                guard !leftPlayback, !switchingEpisode, playbackSessionID == session, playbackMutationTarget == viewer,
+                      let current = coordinator.player as? MPVMetalViewController, current === engine,
+                      current.activeLoadToken == load else { return }
+                current.setSessionAudioPreset(preset)
             })
         }
         if let message = engine?.sessionAudioPreset.message {
