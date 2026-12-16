@@ -212,8 +212,8 @@ internal class DebridCoordinator(
     /// additionally wrapped so even an unexpected throw hides only that provider and never cancels its
     /// siblings ([supervisorScope]). Real-Debrid contributes nothing (it removed its instant cache-check).
     /// Empty with no key. Mirrors the Apple `DebridCoordinator.cacheCheck` `withTaskGroup` + priority merge.
-    suspend fun cacheCheck(
-        hashes: List<String>,
+    internal suspend fun cacheCheck(
+        hashes: TorrentProbeBatch,
         expectedOwner: DebridOwnerToken? = keys.ownerToken(),
     ): Map<String, CacheHit> {
         val owner = expectedOwner ?: return emptyMap()
@@ -225,7 +225,11 @@ internal class DebridCoordinator(
             val deferreds = services.map { service ->
                 service to async(Dispatchers.IO) {
                     try {
-                        resolver.checkCache(service, hashes, owner)
+                        val requested = hashes.hashes(service)
+                        if (requested.isEmpty()) emptyMap() else withProviderSource(hashes::current, null) {
+                            val permitted = requested.toHashSet()
+                            resolver.checkCache(service, requested, owner).filterKeys { it in permitted }
+                        }
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (error: Exception) {
@@ -240,8 +244,8 @@ internal class DebridCoordinator(
             collected
         }
 
-        val hits = mergeTorrentCacheHits(hashes, maps)
-        return hits.takeIf { keys.isCurrent(owner) }.orEmpty()
+        val hits = mergeTorrentCacheHits(hashes.requested, maps)
+        return hits.takeIf { keys.isCurrent(owner) && hashes.current() }.orEmpty()
     }
 
     /// Which of [nzbMd5s] the user's TorBox usenet account has cached (drives the usenet cache badge). The
@@ -407,7 +411,7 @@ internal class DebridCoordinator(
             throw IllegalStateException("Usenet routes changed. Select the source again.")
         }
         val routes = selection?.routes ?: AddonUsenetRoutes()
-        if (!routes.addon && !routes.saved && !routes.torBox)
+        if (!routes.addon && !routes.saved && !routes.permitsCloudNzb)
             throw IllegalStateException("Usenet routes are off for this add-on. Change them in Add-ons.")
         if ((nativeUsenetEnabled || protectedRuntime != null) && !candidate.hasDirectUrl && candidate.usenetUrls.isNotEmpty()) {
             // This branch is exclusive: native mode never falls through to Kotlin NntpClient/ProgressiveSession.
@@ -464,7 +468,7 @@ internal class DebridCoordinator(
                     savedServers = saved,
                     savedLoginBlock = loginBlock,
                     confirmedCached = confirmedUsenetURLs,
-                    torBoxConfigured = routes.torBox && keys.isConfigured(DebridService.TOR_BOX, owner),
+                    torBoxConfigured = routes.permitsCloudNzb && keys.isConfigured(DebridService.TOR_BOX, owner),
                     allLocalRoutes = allLocalRoutes,
                     timeoutMs = usenetRouteTimeoutMs(usenetWait),
                     isCurrent = current,
@@ -544,7 +548,7 @@ internal class DebridCoordinator(
                 ?: UsenetLoginBlock.TLS_REQUIRED.takeIf {
                     routes.addon && NativeNzbInputs.hasPlainLogin(candidate.orderedUsenetServers)
                 }
-            val cloudAllowed = routes.torBox && (confirmedUsenetURLs == null || candidate.nzbUrl in confirmedUsenetURLs)
+            val cloudAllowed = routes.permitsCloudNzb && (confirmedUsenetURLs == null || candidate.nzbUrl in confirmedUsenetURLs)
             if (routes.saved && providerStore != null && providerRead is UsenetProviderRead.Available) {
                 try {
                     val result = UsenetProviderFallbackPolicy.firstReady(
@@ -625,7 +629,7 @@ internal class DebridCoordinator(
             if (loginBlock != null && (torBoxFailure == null || torBoxFailure === DebridResolver.DebridException.NotCached)) {
                 throw NativeNzbTransport.Unavailable(loginBlock.reason)
             }
-            if (nativeFailure != null && torBoxFailure == null && (!routes.torBox || !keys.isConfigured(DebridService.TOR_BOX, owner))) {
+            if (nativeFailure != null && torBoxFailure == null && (!routes.permitsCloudNzb || !keys.isConfigured(DebridService.TOR_BOX, owner))) {
                 throw nativeFailure
             }
             torBoxFailure?.let { throw it }
@@ -640,21 +644,23 @@ internal class DebridCoordinator(
         if (confirmedCachedHashes != null && candidate.confirmedCachedService == null) return null
         val service = torrentResolveService(
             candidate.confirmedCachedService,
-            keys.configuredServices(owner),
+            keys.configuredServices(owner).filter { candidate.source?.permitsDebrid(it) != false },
         ) ?: return null
         val magnet = candidate.magnet?.takeIf { it.isNotBlank() } ?: resolver.magnet(hash, candidate.trackers)
 
         return withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
             try {
-                val link = resolver.resolveWithIds(
-                    service,
-                    hash,
-                    magnet,
-                    candidate.fileIdx,
-                    episode,
-                    candidate.trackers,
-                    owner,
-                )
+                val link = withTorrentInstallation(candidate.source) {
+                    resolver.resolveWithIds(
+                        service,
+                        hash,
+                        magnet,
+                        candidate.fileIdx,
+                        episode,
+                        candidate.trackers,
+                        owner,
+                    )
+                }
                 if (!keys.isCurrent(owner)) return@withTimeoutOrNull null
                 DebridPlaybackRef(
                     url = link.url,

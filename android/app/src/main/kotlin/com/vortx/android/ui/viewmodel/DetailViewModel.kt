@@ -20,6 +20,8 @@ import com.vortx.android.debrid.ProviderRenewal
 import com.vortx.android.debrid.DebridService
 import com.vortx.android.debrid.TorrentCacheOrder
 import com.vortx.android.debrid.TorrentRoutePlan
+import com.vortx.android.debrid.TorrentProbeBatch
+import com.vortx.android.debrid.permitsDebrid
 import com.vortx.android.debrid.TorrentRoutePreference
 import com.vortx.android.debrid.providerPlayIsCurrent
 import com.vortx.android.debrid.torrentRouteHash
@@ -2277,13 +2279,14 @@ class DetailViewModel(
             // torrents self-badge from the index's own check_cache tag, so they need no account round trip here.
             val laneStreams = sourcePublicationBridge.visibleGroups(request, raw).flatMap { it.streams } +
                 torbox.streamsFor(contentId)
-            val hashes = laneStreams
-                .mapNotNull { it.infoHash?.trim()?.lowercase()?.takeIf { h -> h.isNotEmpty() } }
-                .distinct()
+            val hashes = TorrentProbeBatch(laneStreams) {
+                playbackOwner != null && PlaybackOwnerEpoch.isCurrent(playbackOwner) &&
+                    cacheCheckGate.isCurrent(cacheGeneration)
+            }
             if (hashes.isEmpty()) return@launch
             val hits = debrid.cacheCheck(hashes, owner)
             if (
-                episodeId != _selectedEpisodeId.value ||
+                !hashes.current() || episodeId != _selectedEpisodeId.value ||
                 !sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) ||
                 !cacheCheckGate.isCurrent(cacheGeneration) ||
                 !debridKeys.isCurrent(owner) ||
@@ -2317,7 +2320,7 @@ class DetailViewModel(
             if (
                 episodeId == _selectedEpisodeId.value &&
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
-                cacheCheckGate.isCurrent(cacheGeneration) &&
+                cacheCheckGate.isCurrent(cacheGeneration) && hashes.current() &&
                 debridKeys.isCurrent(owner) &&
                 debridKeys.currentCredentialRevision() == credentialRevision &&
                 DebridKeys.credentialRevision.value == cacheDisplayRevision
@@ -3466,7 +3469,9 @@ class DetailViewModel(
         val owner = debridKeys.readDownloadOwner() ?: return null
         val revision = debridKeys.currentCredentialRevision().takeIf { it >= 0 } ?: return null
         val route = torrentRoutePlan() ?: return null
-        val rows = candidates.filter { it.cloudLibraryFile()?.let { file -> route.service(file.hash) } == DebridService.TOR_BOX }
+        val rows = candidates.filter { row ->
+            row.cloudLibraryFile()?.let { file -> route.service(file.hash, row) } == DebridService.TOR_BOX
+        }
         if (rows.isEmpty()) return null
         val unseen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<StreamSource, Boolean>())
         unseen.addAll(rows)
@@ -3475,7 +3480,8 @@ class DetailViewModel(
             if (unseen.isEmpty()) break
         }
         if (unseen.isNotEmpty()) return null
-        fun current() = route.isCurrent() && PlaybackOwnerEpoch.isCurrent(epoch) &&
+        fun current() = route.isCurrent() && rows.all { it.permitsDebrid(DebridService.TOR_BOX) } &&
+            PlaybackOwnerEpoch.isCurrent(epoch) &&
             isRouteAdmissionCurrent() && debridKeys.isCurrent(owner) &&
             _streams.value === displayed && sourceRequestFence.currentToken() === request &&
             profiles.preparedPlaybackAccess === viewer && !profiles.activeIsKids &&
@@ -3494,10 +3500,10 @@ class DetailViewModel(
         if (owner == null || evidence.owner != owner || hash !in evidence.competing ||
             currentCoroutineContext()[ProviderRenewal] != null || !providerPlayIsCurrent()) return action()
         val plan = torrentRoutePlan() ?: return action()
-        val preferred = plan.preferred(hash) ?: return action()
+        val preferred = plan.preferred(hash, source) ?: return action()
         val profile = evidence.request?.profileId ?: return action()
         val preference = TorrentRoutePreference(preferred, owner, evidence.credentialRevision, profile, hash) {
-            debridCacheEvidence === evidence && plan.isCurrent()
+            debridCacheEvidence === evidence && plan.isCurrent() && source.permitsDebrid(preferred)
         }
         return kotlinx.coroutines.withContext(preference) { action() }
     }

@@ -473,7 +473,10 @@ data class LibraryItemInfo(
 }
 
 /** Opaque process-local object. The repository creates a new one for each owner and installed configuration. */
-class SourceInstallation internal constructor(internal val usenetRouteSlot: String? = null)
+class SourceInstallation internal constructor(
+    internal val usenetRouteSlot: String? = null,
+    internal val serviceRoutes: com.vortx.android.usenet.AddonUsenetSelection? = null,
+)
 
 /// A single playable source for a title, mirroring the engine's `CoreStream`. The UI shows
 /// [addon] (which add-on returned it), the human [title]/[description] the add-on wrote, and the

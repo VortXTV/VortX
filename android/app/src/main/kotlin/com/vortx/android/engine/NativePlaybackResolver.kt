@@ -125,6 +125,12 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
         playbackIsCurrent: () -> Boolean): Playable = resolve(source, episode, isCurrent, playbackIsCurrent, false)
 
     override suspend fun resolve(source: StreamSource, episode: Episode?, isCurrent: () -> Boolean,
+        playbackIsCurrent: () -> Boolean, permitsUsenetFallbackCreate: Boolean): Playable =
+        com.vortx.android.debrid.withTorrentInstallation(source) {
+            resolveInstalled(source, episode, isCurrent, playbackIsCurrent, permitsUsenetFallbackCreate)
+        }
+
+    private suspend fun resolveInstalled(source: StreamSource, episode: Episode?, isCurrent: () -> Boolean,
         playbackIsCurrent: () -> Boolean, permitsUsenetFallbackCreate: Boolean): Playable {
         if (!isCurrent()) throw CancellationException("Playback owner changed")
         val guarded = VortxServer.protectedRuntime
@@ -144,7 +150,8 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                 } else {
                     check(source.isTorrent)
                     val target = source.debridResolveTarget(source.id.substringBefore('#'), episode)
-                    resolver.renewPlaying(retry, false, listOf(target.infoHash), target.episode, target.fileIdx, null)
+                    resolver.renewPlaying(retry, false, listOf(target.infoHash), target.episode, target.fileIdx, null,
+                        source.sourceInstallation?.usenetRouteSlot)
                 }
                 Playable(renewed, source.title)
             }

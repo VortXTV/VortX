@@ -269,6 +269,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                 manager::captureLocalLibraryMutationAdmission) }
         },
         withReclaimLifecycle = { action -> DownloadManager.withWatchedReclaimAdmission(this, action) },
+        addonRoutes = com.vortx.android.usenet.AddonUsenetStore.instance(this),
         sourceIndexSource = com.vortx.android.engine.NativeSourceIndexSource(applicationScope,
             ::captureNativeSourceIndexAuthorization),
         captureAddonPublication = { session, update ->

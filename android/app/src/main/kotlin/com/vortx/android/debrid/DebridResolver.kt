@@ -293,7 +293,10 @@ internal class DebridResolver(
                 resolveWithIds(preference.service, infoHash, magnet, fileIdx, episode, trackers, owner).url
             }
         }
-        val chosen = service ?: keys.configuredServices(owner).firstOrNull() ?: return null
+        val selection = currentCoroutineContext()[TorrentInstallation]
+        val configured = keys.configuredServices(owner)
+        val chosen = service ?: configured.firstOrNull { selection?.permits(it) != false }
+            ?: if (configured.isEmpty()) return null else throw DebridException.OwnerChanged
         return resolveWithIds(chosen, infoHash, magnet, fileIdx, episode, trackers, owner).url
     }
 
@@ -316,6 +319,7 @@ internal class DebridResolver(
         trackers: List<String> = emptyList(),
         expectedOwner: DebridOwnerToken? = null,
     ): ResolvedLink {
+        if (currentCoroutineContext()[TorrentInstallation]?.permits(service) == false) throw DebridException.OwnerChanged
         val owner = expectedOwner ?: keys.ownerToken() ?: throw DebridException.NoKey
         val hash = infoHash.trim().lowercase()
         require(hash.matches(Regex("[0-9a-f]{40}"))) { "Invalid torrent identity" }
@@ -338,7 +342,10 @@ internal class DebridResolver(
         val source = currentCoroutineContext()[ProviderSource] ?: return
         val store = keys
         val routes = currentCoroutineContext()[AddonUsenetSelection]
-        source.admission = { routes?.admitsCloud() != false && store.isCurrent(owner) && store.currentCredentialRevision() == revision }
+        val torrent = currentCoroutineContext()[TorrentInstallation]
+        val service = currentCoroutineContext()[ProviderCredential]?.service ?: DebridService.TOR_BOX
+        source.admission = { routes?.admitsCloud() != false && torrent?.permits(service) != false &&
+            store.isCurrent(owner) && store.currentCredentialRevision() == revision }
     }
 
     private suspend fun rememberPlaying(owner: DebridOwnerToken, usenet: Boolean, hash: String,
@@ -349,7 +356,7 @@ internal class DebridResolver(
         val revision = context[ProviderCredential]?.snapshot?.revision ?: return
         if (usenet) retainAdmission(owner, revision)
         source.renewal = ProviderRenewal(owner, revision, profile, usenet, hash, episode, index, pattern, id, file,
-            if (usenet) context[AddonUsenetSelection] else null)
+            if (usenet) context[AddonUsenetSelection] else context[TorrentInstallation]?.selection)
     }
 
     /** A player retry cannot adopt a replacement transfer simply because its release hash also matches. */
@@ -357,7 +364,14 @@ internal class DebridResolver(
                              episode: Episode?, index: Int?, pattern: String?, addonSlot: String? = null): String {
         val source = currentCoroutineContext()[ProviderSource] ?: throw DebridException.OwnerChanged
         val routes = proof.addonSelection
-        if (routes?.slot != addonSlot || routes?.admitsCloud() == false) throw DebridException.OwnerChanged
+        if (routes?.slot != addonSlot) throw DebridException.OwnerChanged
+        if (usenet) {
+            if (routes?.admitsCloud() == false) throw DebridException.OwnerChanged
+        } else {
+            val torrent = currentCoroutineContext()[TorrentInstallation]
+            if (routes !== torrent?.selection || torrent?.permits(DebridService.TOR_BOX) == false)
+                throw DebridException.OwnerChanged
+        }
         if (!source.current() || source.profile != proof.profile || proof.usenet != usenet ||
             hashes.none { it.equals(proof.hash, true) } || episode != proof.episode ||
             index != proof.index || pattern != proof.pattern) throw DebridException.OwnerChanged
@@ -1695,6 +1709,7 @@ internal class DebridResolver(
         if (credential != null && keys.credentialSnapshot(credential.service) != credential.snapshot)
             throw DebridException.OwnerChanged
         if (context[ProviderPlay]?.current?.invoke() == false ||
+            context[TorrentInstallation]?.let { credential == null || !it.permits(credential.service) } == true ||
             context[AddonUsenetSelection]?.admitsCloud() == false ||
             context[ProviderSource]?.current?.invoke() == false) throw DebridException.OwnerChanged
     }
@@ -1818,6 +1833,7 @@ internal class DebridResolver(
                 if (!cont.isActive) return@Runnable
                 val outcome = runCatching {
                     if (cont.context[ProviderPlay]?.current?.invoke() == false ||
+                        cont.context[TorrentInstallation]?.let { credential == null || !it.permits(credential.service) } == true ||
                         cont.context[AddonUsenetSelection]?.admitsCloud() == false ||
                         cont.context[ProviderSource]?.current?.invoke() == false ||
                         (credential != null && keys.credentialSnapshot(credential.service) != credential.snapshot))

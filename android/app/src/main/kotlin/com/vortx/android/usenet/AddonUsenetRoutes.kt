@@ -1,6 +1,7 @@
 package com.vortx.android.usenet
 
 import android.content.Context
+import com.vortx.android.debrid.DebridService
 import com.vortx.android.engine.VortxNativeOwner
 import java.io.File
 import java.io.FileOutputStream
@@ -18,14 +19,33 @@ internal data class AddonUsenetRoutes(
     val addon: Boolean = true,
     val saved: Boolean = true,
     val torBox: Boolean = true,
+    val services: Set<DebridService> = DebridService.entries.toSet(),
 ) {
-    fun encode() = listOf(addon, saved, torBox).joinToString("") { if (it) "1" else "0" }
+    val permitsCloudNzb get() = torBox && DebridService.TOR_BOX in services
+
+    fun encode(): String {
+        val nzb = listOf(addon, saved, torBox).joinToString("") { if (it) "1" else "0" }
+        if (services == DebridService.entries.toSet()) return nzb
+        return "v1:" + nzb + wireOrder.joinToString("") { if (it in services) "1" else "0" }
+    }
 
     companion object {
-        fun decode(value: String?): AddonUsenetRoutes? = when {
-            value == null -> AddonUsenetRoutes()
-            value.length != 3 || value.any { it != '0' && it != '1' } -> null
-            else -> AddonUsenetRoutes(value[0] == '1', value[1] == '1', value[2] == '1')
+        val blocked = AddonUsenetRoutes(false, false, false, emptySet())
+        // Fixed storage order, independent of resolver preference and enum declaration order.
+        private val wireOrder = listOf(DebridService.REAL_DEBRID, DebridService.ALL_DEBRID,
+            DebridService.PREMIUMIZE, DebridService.TOR_BOX)
+
+        fun decode(value: String?): AddonUsenetRoutes? {
+            if (value == null) return AddonUsenetRoutes()
+            val bits = when {
+                value.length == 3 -> value // Existing per-install NZB choices.
+                value.length == 10 && value.startsWith("v1:") -> value.substring(3)
+                else -> return null
+            }
+            if (bits.any { it != '0' && it != '1' }) return null
+            val allowed = if (bits.length == 3) DebridService.entries.toSet()
+                else wireOrder.filterIndexed { i, _ -> bits[i + 3] == '1' }.toSet()
+            return AddonUsenetRoutes(bits[0] == '1', bits[1] == '1', bits[2] == '1', allowed)
         }
     }
 }
@@ -38,7 +58,7 @@ internal class AddonUsenetSelection(
     val replacingDamagedRecord: Boolean = false,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<AddonUsenetSelection>
-    fun admitsCloud() = routes.torBox && current()
+    fun admitsCloud() = routes.permitsCloudNzb && current()
     override fun toString() = "AddonUsenetSelection(<private>)"
 }
 
@@ -58,7 +78,7 @@ internal class AddonUsenetStore(
     }
 
     @Synchronized fun capture(slot: String): AddonUsenetSelection? {
-        val routes = if (slot in uncertain) AddonUsenetRoutes(false, false, false)
+        val routes = if (slot in uncertain) AddonUsenetRoutes.blocked
             else try { AddonUsenetRoutes.decode(read(slot)) } catch (_: Exception) { null }
         if (routes == null) {
             generations.remove(slot)
@@ -74,7 +94,7 @@ internal class AddonUsenetStore(
     @Synchronized fun edit(slot: String): AddonUsenetSelection? {
         capture(slot)?.let { return it }
         if (!damaged(slot)) return null
-        return AddonUsenetSelection(slot, AddonUsenetRoutes(false, false, false), witness(slot),
+        return AddonUsenetSelection(slot, AddonUsenetRoutes.blocked, witness(slot),
             replacingDamagedRecord = true)
     }
 
@@ -107,7 +127,7 @@ internal class AddonUsenetStore(
         }
 
         // Only a known-absent record means default routes. A corrupt XML preference file can appear
-        // empty on Android, so read the three bytes for this one slot directly and replace atomically.
+        // empty on Android, so read this one slot directly and replace atomically.
         internal fun files(root: () -> File): AddonUsenetStore {
             fun target(slot: String): File {
                 require(slot.length == 64 && slot.all { it in '0'..'9' || it in 'a'..'f' })
@@ -121,7 +141,10 @@ internal class AddonUsenetStore(
                     Files.notExists(file, LinkOption.NOFOLLOW_LINKS) -> null
                     else -> {
                         check(Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
-                        if (Files.size(file) != 3L) "" else Files.readAllBytes(file).toString(Charsets.US_ASCII)
+                        when (Files.size(file)) {
+                            3L, 10L -> Files.readAllBytes(file).toString(Charsets.US_ASCII)
+                            else -> ""
+                        }
                     }
                 }
             }) { slot, value ->

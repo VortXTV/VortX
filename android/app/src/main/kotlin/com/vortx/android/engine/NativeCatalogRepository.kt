@@ -214,6 +214,7 @@ internal class NativeCatalogRepository(
     private val captureAddonPublication: ((VortxNativeSession, Long) -> ((() -> Unit) -> Boolean)?)? = null,
     private val addonVisibilityDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val editionResume: ServerEditionResume = ServerEditionResume(),
+    private val addonRoutes: AddonUsenetStore? = null,
     private val sessionProvider: () -> VortxNativeSession,
 ) : CatalogRepository, AuthRepository {
     private data class CatalogSpec(val addon: VortxResourceAddon, val catalog: JSONObject) {
@@ -276,7 +277,7 @@ internal class NativeCatalogRepository(
     private val durableWatchReceipts = java.util.IdentityHashMap<DurableWatchedPlaybackReceipt, DurableWatchProof>()
     private class SourceBinding(val owner: VortxNativeOwner, @Volatile var context: PlaybackContext,
         val pooled: NativeSourceIndexBinding? = null, val server: MediaServerSelection? = null,
-        val usenet: StreamSource? = null) {
+        val usenet: StreamSource? = null, val torrent: StreamSource? = null) {
         @Volatile var liveGuide: LivePublication? = null
     }
     private class LivePublication(
@@ -1461,6 +1462,13 @@ internal class NativeCatalogRepository(
         val metaRequest = VortxResourceRequest(VortxResourceRequest.Resource.META, type.id, id)
         val legs = addons.map { NativeProviderLeg(metaRequest, it) } + addons.map { NativeProviderLeg(stream, it) }
         val coroutine = currentCoroutineContext()
+        // Capture once on the request's IO lane, before issuing resource requests. Never
+        // substitute a newer permission during partial updates of this same selection.
+        val unresolvedInstallation = SourceInstallation()
+        val serviceSlots = addons.associate { addon ->
+            val route = AddonUsenetStore.slot(read.owner, addon.id)
+            addon.id to SourceInstallation(route, addonRoutes?.capture(route))
+        }
         val tokens = mutableMapOf<List<Any?>, String>()
         var initializedBindings = false
         var checkedSelection = false
@@ -1602,11 +1610,19 @@ internal class NativeCatalogRepository(
                     installations.clear()
                 }
                 groups.map { group ->
-                    val installation = if (group.base.isBlank()) null else addons.singleOrNull { it.transportUrl == group.base }
-                        ?.let { addon -> installations.getOrPut(addon.id) {
-                            SourceInstallation(AddonUsenetStore.slot(read.owner, addon.id))
-                        } }
+                    val matched = if (group.base.isBlank()) null else addons.singleOrNull { it.transportUrl == group.base }
+                        ?.let { addon ->
+                            val captured = serviceSlots.getValue(addon.id)
+                            val original = installations[addon.id]
+                            if (original != null && (addonRoutes == null || original.serviceRoutes?.current() == true) &&
+                                (addonRoutes == null || captured.serviceRoutes?.current() == true)) original
+                            else captured.also { if (it.serviceRoutes?.current() != false) installations[addon.id] = it }
+                        }
                     group.copy(streams = group.streams.map { source ->
+                        // Only the separately admitted repository pool is a standalone torrent.
+                        // A missing or ambiguous transport is never resolved by its display name.
+                        val installation = matched ?: if (source.isTorrent &&
+                            group.base != com.vortx.android.singularity.SourceIndexClient.GROUP_ID) unresolvedInstallation else null
                         // A later partial must not revoke the source token already being resolved.
                         val poolBinding = if (group.base == com.vortx.android.singularity.SourceIndexClient.GROUP_ID)
                             requireNotNull(pooled?.binding(source)) { "Unadmitted pooled source" } else null
@@ -1627,7 +1643,8 @@ internal class NativeCatalogRepository(
                             PlaybackContext.Provenance(source.addon, source.quality, false, null, null), nativeSessionRevision = read.owner.revision)
                         val binding = context.bindings.getOrPut(token) {
                             SourceBinding(read.owner, playbackContext, poolBinding, server,
-                                source.takeIf { it.isUsenet }?.copy(sourceInstallation = installation))
+                                source.takeIf { it.isUsenet }?.copy(sourceInstallation = installation),
+                                source.takeIf { it.isTorrent }?.copy(sourceInstallation = installation))
                         }
                         if (poolBinding != null) context.poolTokens += token
                         check(binding.owner == read.owner && binding.context.identityKey == playbackContext.identityKey) { "Native source identity changed" }
@@ -2673,6 +2690,14 @@ internal class NativeCatalogRepository(
         val sourceCurrent = { try { session.owned(read.owner) { requireCurrent(); true } } catch (_: Exception) { false } }
         val playable = try {
             val server = binding?.server
+            if (binding != null && (binding.torrent != null || source.isTorrent)) {
+                val original = checkNotNull(binding.torrent) { "Torrent installation expired" }
+                check(source.isTorrent && original.sourceInstallation === source.sourceInstallation &&
+                    original.infoHash == source.infoHash && original.fileIdx == source.fileIdx &&
+                    original.url == source.url && original.id.substringBefore('#') == source.id.substringBefore('#')) {
+                    "Torrent installation changed"
+                }
+            }
             if (binding?.usenet != null || source.isUsenet) {
                 val original = checkNotNull(binding?.usenet) { "Usenet installation expired" }
                 check(source.isUsenet && original.sourceInstallation === source.sourceInstallation &&

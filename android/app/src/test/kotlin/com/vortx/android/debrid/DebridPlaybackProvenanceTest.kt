@@ -1,5 +1,8 @@
 package com.vortx.android.debrid
 
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.usenet.AddonUsenetRoutes
+import com.vortx.android.usenet.AddonUsenetStore
 import com.vortx.android.engine.debridResolveTarget
 import com.vortx.android.engine.usenetPlaybackFailure
 import com.vortx.android.engine.usenetResolveTarget
@@ -533,6 +536,8 @@ class DebridPlaybackProvenanceTest {
         var onOpen: (String) -> Unit = {}
         var onRequest: (String) -> Unit = {}
         var status: (String) -> Int = { 200 }
+        var cacheReply = JSONArray()
+        val cacheQueries = mutableListOf<String>()
         var listed = true
         var success = true
         var duplicate = false
@@ -562,6 +567,10 @@ class DebridPlaybackProvenanceTest {
                             check(url.query.contains("torrent_id=35&file_id=7&redirect=false"))
                             readyLink
                         }
+                        "checkcached" -> {
+                            cacheQueries += url.query
+                            cacheReply
+                        }
                         "createtorrent" -> accepted
                         else -> error("unexpected dispatch")
                     }
@@ -572,6 +581,71 @@ class DebridPlaybackProvenanceTest {
 
         suspend fun renew(id: Int? = 35, fileId: Int? = 7) =
             resolver.reresolveLink(DebridService.TOR_BOX, hash, id, fileId, 19, episode, owner, revision)
+    }
+
+    @Test fun installedSourceOnlyUsesItsAllowedServiceAndWrongServiceNeverOpensASocket() = runBlocking {
+        val fake = TorrentFixture()
+        check(fake.keys.setKey(DebridService.ALL_DEBRID, "fixture-ad"))
+        var stored: String? = null
+        val store = AddonUsenetStore({ stored }) { _, value -> stored = value; true }
+        val restrict = AddonUsenetRoutes(torBox = false, services = setOf(DebridService.TOR_BOX))
+        check(store.save(requireNotNull(store.capture("a")), restrict))
+        val policy = requireNotNull(store.capture("a"))
+        val source = StreamSource("id", "Same", "Episode", isTorrent = true, infoHash = fake.hash,
+            sourceInstallation = SourceInstallation("a", policy))
+        assertFalse(policy.admitsCloud()) // The separate explicit NZB choice still applies.
+        val link = withTorrentInstallation(source) {
+            fake.resolver.resolve(fake.hash, episode = fake.episode)
+        }
+        assertEquals(fake.link, link)
+        assertEquals(listOf("mylist", "requestdl"), fake.calls)
+        fake.calls.clear()
+        fake.onOpen = { error("blocked provider must not open a connection") }
+        assertTrue(runCatching { withTorrentInstallation(source) {
+            fake.resolver.resolveWithIds(DebridService.ALL_DEBRID, fake.hash)
+        } }.exceptionOrNull() is DebridResolver.DebridException.OwnerChanged)
+        check(store.save(policy, restrict.copy(services = emptySet())))
+        val denied = source.copy(sourceInstallation = SourceInstallation("a", store.capture("a")))
+        for (row in listOf(source, denied, source.copy(sourceInstallation = SourceInstallation("b", policy)))) {
+            assertTrue(runCatching { withTorrentInstallation(row) {
+                fake.resolver.resolve(fake.hash, episode = fake.episode)
+            } }.isFailure)
+        }
+        assertTrue(fake.calls.isEmpty())
+    }
+
+    @Test fun probeSendsOnlyTheAllowedHashAndDropsUnexpectedProviderRows() = runBlocking {
+        val fake = TorrentFixture()
+        val coordinator = DebridCoordinator(fake.resolver, fake.keys, protectedRuntime = null)
+        val denied = "b".repeat(40)
+        fake.cacheReply.put(fake.row).put(JSONObject(fake.row.toString()).put("hash", denied))
+        val store = AddonUsenetStore({ slot -> if (slot == "a") "111" else "v1:1110000" }) { _, _ -> false }
+        fun row(slot: String, hash: String) = StreamSource("id", "Same", "Film", isTorrent = true, infoHash = hash,
+            sourceInstallation = SourceInstallation(slot, store.capture(slot)))
+        val rows = listOf(row("a", fake.hash), row("a", denied), row("b", denied))
+        val hits = coordinator.cacheCheck(TorrentProbeBatch(rows), fake.owner)
+        assertEquals(setOf(fake.hash), hits.keys)
+        assertEquals(listOf("hash=" + fake.hash + "&format=list&list_files=true"), fake.cacheQueries)
+        var active = true
+        fake.onRequest = { active = false }
+        assertTrue(coordinator.cacheCheck(TorrentProbeBatch(rows) { active }, fake.owner).isEmpty())
+        assertTrue(coordinator.cacheCheck(TorrentProbeBatch(listOf(row("b", denied))), fake.owner).isEmpty())
+        assertEquals(listOf("checkcached", "checkcached"), fake.calls)
+    }
+
+    @Test fun editingAllowedServicesRetiresAReadBeforeItCanCreateOrLink() = runBlocking {
+        val fake = TorrentFixture().apply { listed = false }
+        var stored: String? = null
+        val store = AddonUsenetStore({ stored }) { _, value -> stored = value; true }
+        val policy = requireNotNull(store.capture("a"))
+        val source = StreamSource("id", "Same", "Episode", isTorrent = true, infoHash = fake.hash,
+            sourceInstallation = SourceInstallation("a", policy))
+        fake.onRequest = { check(store.save(policy, policy.routes.copy(services = emptySet()))) }
+        val result = runCatching { withProviderPlay({ true }) { withTorrentInstallation(source) {
+            fake.resolver.resolve(fake.hash, episode = fake.episode)
+        } } }
+        assertTrue(result.isFailure)
+        assertEquals(listOf("mylist"), fake.calls)
     }
 
     @Test fun renewalReadsTheExactOwnedTransferAndNeverSubmitsAgain() = runBlocking {
