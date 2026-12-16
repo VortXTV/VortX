@@ -253,7 +253,7 @@ actor PlexProvider: MediaServerProviding {
             durationMS: (part.duration ?? media.duration).flatMap { $0 > 0 ? $0 : nil }, externalSubtitleCount: subtitles,
             formatDetails: MediaServerResolve.format(width: media.width, height: media.height,
                 range: range, profile: profile, bitrate: bps?.partialValue, subtitles: subtitles, token: token))
-            .boundEdition(token: token, user: userId, part: String(partNumber), version: nil)
+            .boundEdition(token: token, user: userId, part: String(partNumber), version: nil, count: item.media?.count)
     }
 
     private func streamURL(base: String, partKey: String) -> URL? {

@@ -85,10 +85,16 @@ struct MediaServerHit: Sendable, Equatable {
     let externalSubtitleCount: Int
     let formatDetails: [String]
     var editionDigest: String?
+    var originalPart: String?
+    var originalRevision: String?
+    var originalCount: Int?
+    var originalTicks: Int64?
+    var originalDownloadAllowed: Bool?
 
     /// Both providers have already rejected split and ambiguous parts. The credential binds the
     /// remaining file to this particular grant, including servers without a separate user id.
-    func boundEdition(token: String, user: String, part: String, version: String?) -> Self {
+    func boundEdition(token: String, user: String, part: String, version: String?,
+                      count: Int? = nil, ticks: Int64? = nil, canDownload: Bool? = nil) -> Self {
         guard !token.isEmpty, !part.isEmpty, !itemId.isEmpty, !editionID.isEmpty,
               kind == .plex || !user.isEmpty, let sizeBytes, sizeBytes > 0,
               let durationMS, durationMS > 0,
@@ -100,6 +106,11 @@ struct MediaServerHit: Sendable, Equatable {
             type, itemId, editionID, part, String(sizeBytes), String(durationMS), fileName, container, version]
         guard let bytes = try? JSONEncoder().encode(fields) else { return self }
         var copy = self
+        copy.originalPart = part
+        copy.originalRevision = version
+        copy.originalCount = count
+        copy.originalTicks = ticks
+        copy.originalDownloadAllowed = canDownload
         copy.editionDigest = HMAC<SHA256>.authenticationCode(for: bytes, using: SymmetricKey(data: Data(token.utf8)))
             .map { String(format: "%02x", $0) }.joined()
         return copy
@@ -307,6 +318,17 @@ actor JellyfinProvider: MediaServerProviding {
     /// `GET /Items` envelope.
     private struct ItemsResponse: Decodable { let items: [Item]?; enum CodingKeys: String, CodingKey { case items = "Items" } }
 
+    private struct DownloadPermission: Decodable {
+        let allowed: Bool
+        init(from decoder: Decoder) {
+            allowed = (try? decoder.singleValueContainer().decode(Bool.self)) == true
+        }
+    }
+
+    private var fileFields: String {
+        kind == .jellyfin ? "ProviderIds,Path,MediaSources,Etag,CanDownload,PlayAccess" : "ProviderIds,Path,MediaSources"
+    }
+
     private struct Item: Decodable {
         var completePage = false
 
@@ -330,10 +352,12 @@ actor JellyfinProvider: MediaServerProviding {
         let playAccess: String?
         let etag: String?
         let sourceCount: Int?
+        let canDownload: DownloadPermission?
         enum CodingKeys: String, CodingKey {
             case sourceCount = "MediaSourceCount"
             case id = "Id", name = "Name", type = "Type"
             case parentIndexNumber = "ParentIndexNumber", indexNumber = "IndexNumber", seriesID = "SeriesId"
+            case canDownload = "CanDownload"
             case providerIds = "ProviderIds", mediaSources = "MediaSources", year = "ProductionYear"
             case partCount = "PartCount", videoType = "VideoType", isPlaceHolder = "IsPlaceHolder", playAccess = "PlayAccess", etag = "Etag"
         }
@@ -366,12 +390,14 @@ actor JellyfinProvider: MediaServerProviding {
         let size, bitrate, ticks: Int64?
         let partCount: Int?
         let direct, opening, closing: Bool?
+        let canDownload: DownloadPermission?
         let requiredHeaders: [String: String]?
         let mediaStreams: [MediaStream]?
         enum CodingKeys: String, CodingKey {
             case id = "Id", name = "Name", container = "Container", path = "Path", size = "Size"
             case mediaStreams = "MediaStreams", bitrate = "Bitrate", ticks = "RunTimeTicks"
             case videoType = "VideoType", partCount = "PartCount", isoType = "IsoType"
+            case canDownload = "CanDownload"
             case direct = "SupportsDirectPlay", opening = "RequiresOpening", closing = "RequiresClosing"
             case requiredHeaders = "RequiredHttpHeaders"
         }
@@ -536,7 +562,9 @@ actor JellyfinProvider: MediaServerProviding {
             formatDetails: MediaServerResolve.format(width: video?.width, height: video?.height,
                 range: video?.rangeType ?? video?.range, profile: video?.profile, bitrate: source.bitrate,
                 subtitles: subtitles, token: apiKey))
-            .boundEdition(token: apiKey, user: userId, part: id, version: item.etag)
+            .boundEdition(token: apiKey, user: userId, part: id, version: item.etag,
+                          count: item.mediaSources?.count, ticks: source.ticks,
+                          canDownload: item.canDownload?.allowed == true && source.canDownload?.allowed != false)
     }
 
     /// The Jellyfin locator carries no credential, including before route registration.

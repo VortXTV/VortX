@@ -296,6 +296,11 @@ struct MediaServerIdentityBoundaryTests {
         let restored = cuts.groups[0].streams[1]
         expect(first[1].url == restored.url && !cuts.admits(first[1], for: validMedia) &&
                cuts.admits(restored, for: validMedia), "returning to cached A cannot revive an old tap")
+        expect(cuts.originalHit(restored, for: validMedia) == longer &&
+               cuts.originalHit(first[1], for: validMedia) == nil &&
+               cuts.originalHit(restored, for: fallback) == nil &&
+               cuts.originalHit(first[2], for: validMedia) == nil,
+               "only the fresh exact row can request download permission for that cut")
         cuts.invalidateCache()
         longer.playbackRoute = URL(string: "http://127.0.0.1:18000/jellyfin/retired")!
         MediaServerCoordinator.shared.hits = [cinema, longer, sibling]

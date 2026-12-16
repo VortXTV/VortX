@@ -607,11 +607,25 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         check(MediaServerCoordinator.shared.watchSelection(route: picked, owner: owner) == nil,
               "stale route cannot sync after server grants rotate")
         let (first, omitted) = await load(item([unavailable, b, a]))
+        let fields = ServerFixture.edit { $0.requests.last?.url }.flatMap {
+            URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "Fields" }?.value
+        }
+        check(["Etag", "CanDownload", "PlayAccess"].allSatisfy { fields?.contains($0) == true },
+              "Jellyfin must request the revision and separate download policy before offering a server original")
         check(first.map(\.editionID) == ["v1", "v2"] && omitted, "unavailable first copy leaves both versions")
         guard let cinema = first.first, let route = cinema.playbackRoute,
               let linked = CommunityStreamGateway.shared.linkedFileForFixture(route) else { throw URLError(.badURL) }
         check(cinema.editionDigest?.count == 64 && first[1].editionDigest == nil,
               "a missing file size or duration cannot establish a resume proof")
+        let eligible = await load(item([a, b], extra: #","Etag":"revision","CanDownload":true"#))
+        check(eligible.0.first?.originalDownloadAllowed == true && eligible.0.first?.originalCount == 2 &&
+              eligible.0.first?.originalTicks == 72000000000 && eligible.0.first?.originalRevision == "revision",
+              "file proof carries the declared version, bytes and exact permission")
+        let denied = a.replacingOccurrences(of: #""Id":"v1""#, with: #""Id":"v1","CanDownload":false"#)
+        check((await load(item([denied], extra: #","Etag":"revision","CanDownload":true"#))).0.first?.originalDownloadAllowed == false,
+              "a per-source refusal survives a title-wide permission")
+        check((await load(item([a], extra: #","Etag":"revision","CanDownload":"true""#))).0.first?.originalDownloadAllowed == false,
+              "string-valued permissions cannot enable download")
         let changedRevision = await load(item([a], extra: #","Etag":"revision-2""#))
         check(changedRevision.0.first?.editionDigest != cinema.editionDigest, "server revision changes the file witness")
         check(cinema.resolution == 1080 && cinema.formatDetails.contains("HLG") &&

@@ -35,6 +35,7 @@ final class MediaServerSource: ObservableObject {
     private var inFlightKey: String?
     /// Session cache keyed by "id|season|episode|title|year"; a hit re-publishes with no network.
     private var cache: [String: [CoreStreamSourceGroup]] = [:]
+    private var hitsByPage: [String: [MediaServerHit]] = [:]
     private var omitted = Set<String>()
     private var task: Task<Void, Never>?
     private var expiry: AnyCancellable?
@@ -45,6 +46,7 @@ final class MediaServerSource: ObservableObject {
         expiry = MediaServerOwner.credentialRejected.sink { [weak self] id in
             guard let self, let owner = self.owner, owner == MediaServerOwner.current else { return }
             let key = "mediaserver:\(id.uuidString)"
+            self.hitsByPage = self.hitsByPage.mapValues { $0.filter { $0.serverId != id } }
             self.cache = self.cache.mapValues { $0.filter { $0.id != key } }
             if self.groups.contains(where: { $0.id == key }) {
                 self.groups.removeAll { $0.id == key }
@@ -76,6 +78,17 @@ final class MediaServerSource: ObservableObject {
               url == nil || route.absoluteString == url?.absoluteString,
               groups.contains(where: { $0.streams.contains(stream) }) else { return false }
         return stream.mediaServerLinkedFile != true || CommunityStreamGateway.shared.isCurrentJellyfinRoute(route)
+    }
+
+    /// Resolve only the still-published tap. A display label or a cached URL cannot select a download.
+    func originalHit(_ stream: CoreStream, for target: SourceIndexIdentity.MediaServerTarget?) -> MediaServerHit? {
+        guard admits(stream, for: target), let key = shownKey, let digest = stream.mediaServerEditionDigest,
+              let rows = hitsByPage[key], let route = stream.mediaServerPlaybackURL else { return nil }
+        let matches = rows.filter {
+            $0.editionDigest == digest && $0.serverId.uuidString == stream.vortxProvider &&
+                ($0.playbackRoute ?? $0.streamURL) == route
+        }
+        return matches.count == 1 ? matches.first : nil
     }
 
     func settlementState(for contentID: String?) -> SourceContributorSettlement {
@@ -160,7 +173,9 @@ final class MediaServerSource: ObservableObject {
             }
             self.inFlightKey = nil
             self.task = nil
-            let built = Self.buildGroups(from: hits.filter { current.allows($0.serverId) }, revision: current.revision)
+            let admitted = hits.filter { current.allows($0.serverId) }
+            self.hitsByPage[fetchKey] = admitted
+            let built = Self.buildGroups(from: admitted, revision: current.revision)
             if unavailable { self.omitted.insert(fetchKey) }
             self.cache[fetchKey] = built
             self.groups = built
@@ -186,6 +201,7 @@ final class MediaServerSource: ObservableObject {
     /// holds this one screen's title/episodes), and the dormancy gate (no server -> no network) and every
     /// other protection are untouched. Only the per-title result cache is invalidated.
     func invalidateCache() {
+        hitsByPage.removeAll()
         cache.removeAll()
         omitted.removeAll()
         clearResults()
