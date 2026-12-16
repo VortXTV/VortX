@@ -23,7 +23,13 @@ struct ProbeValue<Value>: Sendable {
     }
 }
 
-struct PlaybackMeta { var type = "series"; var libraryId = "tt-probe"; var season: Int? = 1; var episode: Int? = 2 }
+struct PlaybackMeta {
+    var type = "series"
+    var libraryId = "tt1234567"
+    var videoId = "tt1234567:1:2"
+    var season: Int? = 1
+    var episode: Int? = 2
+}
 enum ProbePanel: String { case speed, subtitles, audio, video, quality, sources, episodes, chapters, sleep, playerSettings }
 final class ProbeEffects {
     var events: [String] = []
@@ -49,7 +55,33 @@ final class ProbeWatchedDwell { private(set) var resets = 0; func reset() { rese
 /// Signature stand-ins for the engine models the extracted controls name (CoreModels.swift is app-bound).
 struct CoreStream {}
 struct CoreStreamSourceGroup { var streams: [CoreStream] = [] }
-struct PlayerLoadToken: Equatable {}
+struct PlayerLoadToken: Hashable, Sendable {}
+
+@MainActor
+enum SkipTimestampService {
+    static var recordedEndMs: Int? = 60_000
+    static func cachedIntroEnd(for owner: SkipLookupRequestOwner<PlayerLoadToken>) async -> Int? {
+        recordedEndMs
+    }
+}
+
+enum SkipDBClient {
+    struct Editor {
+        let id = UUID()
+        let meta = PlaybackMeta()
+        let destinations = ["primary", "community"]
+    }
+    struct Report {
+        let stored = false
+        let message = "Primary rejected, community accepted"
+    }
+    @MainActor static func submit(_ request: SkipEditPolicy.Submission, to destinations: [String],
+                                  current: () -> Bool, lookupDuration: Double) async -> Report {
+        precondition(current() && request.issue == nil)
+        SkipTimestampService.recordedEndMs = nil
+        return Report()
+    }
+}
 
 /// Watch Party ships dark: these probes join no party and the remote flag keeps its default (off), so the
 /// control bar must omit the Watch Party button exactly as a production build does.
@@ -133,9 +165,21 @@ struct PlayerScreen {
     @ProbeValue var skipDBPreviewReturnPosition: Double? = nil
     @ProbeValue var skipDBPreviewWasPaused = false
     @ProbeValue var skipDBPreviewOwner: UUID? = nil
-    var skipDBSubmitting = false
-    var skipDBSubmittedKeys: Set<String> = []
-    var skipDBIntroEndMs: Int? = 60_000
+    @ProbeValue var skipDBSubmitting = false
+    @ProbeValue var skipDBSubmittedKeys: Set<String> = []
+    @ProbeValue var skipDBIntroEndMs: Int? = 60_000
+    @ProbeValue var skipDBEditor: SkipDBClient.Editor? = .init()
+    let skipFetchOwner = SkipLookupRequestOwner(metaId: "tt1234567", season: 1, episode: 2,
+                                                durationSeconds: 2700, sourceGeneration: 1, loadToken: PlayerLoadToken())
+    var currentSkipLookupOwner: SkipLookupRequestOwner<PlayerLoadToken>? { skipFetchOwner }
+    let skipFetchAttempt: UUID? = UUID()
+    let skipSubmissionFallbackRuntimeSeconds: Double? = nil
+    let downloadedPlayback: Bool? = nil
+    func skipDBCurrent(_ editor: SkipDBClient.Editor) -> Bool {
+        showSkipDBEdit && skipDBEditor?.id == editor.id
+    }
+    func invalidateSkipLookup() { effects.events.append("invalidate") }
+    func fetchSkipTimestamps() { effects.events.append("fetch") }
     func timeString(_ time: Double) -> String { "\(Int(time))" }
     func speedLabel(_ speed: Double) -> String { "\(speed)x" }
     func issueSeek(to time: Double, reason: String) { effects.seek(to: time); effects.events.append(reason) }
@@ -164,7 +208,6 @@ struct PlayerScreen {
     func restartFromBeginning() { effects.events.append("restart") }
     func seedSkipDBEditor() { effects.events.append("seed-editor") }
     func engageLock() { effects.events.append("lock") }
-    func doSkipDBSubmit(meta: PlaybackMeta) { effects.events.append("submit") }
     func trickplayPopup(time: Double) -> some View { Text("\(time)") }
     func trickplayBubbleOffset(sliderWidth: CGFloat) -> CGFloat { 0 }
 }
@@ -192,6 +235,25 @@ enum PlayerBottomBarConstructionProbe {
         controller.view.setNeedsLayout()
         controller.view.layoutIfNeeded()
         #endif
+    }
+
+    static func verifyCommunityEditRetiresOffer() async {
+        let screen = PlayerScreen()
+        screen.showSkipDBEdit = true
+        precondition(screen.skipDBIntroEndMs == 60_000)
+        screen.doSkipDBSubmit(meta: screen.curMeta!)
+        for _ in 0..<200 where screen.skipDBSubmitting { await Task.yield() }
+        precondition(screen.skipDBReceipt == "Primary rejected, community accepted")
+        screen.skipDBReceipt = nil
+        guard screen.skipDBIntroEndMs == nil, screen.effects.events.isEmpty else {
+            print("FAIL community edit retained the old intro or retried a provider")
+            exit(1)
+        }
+        screen.toggleSkipDBEditor()
+        screen.skipDBIntroEndMs = 60_000
+        screen.toggleSkipDBEditor()
+        precondition(screen.skipDBIntroEndMs == nil)
+        print("PASS community edit and fresh opening retire stale timestamps")
     }
 
     static func run() {
@@ -252,7 +314,7 @@ enum PlayerBottomBarConstructionProbe {
                     screen.skipDBSubmitting = status == 1
                     screen.skipDBSubmitResult = status == 2 ? true : nil
                     screen.skipDBSubmitError = status == 0 ? "Probe submit error" : nil
-                    screen.skipDBSubmittedKeys = ["tt-probe:1:2:\(type.rawValue)"]
+                    screen.skipDBSubmittedKeys = ["tt1234567:1:2:\(type.rawValue)"]
                     let editor = screen.bottomSkipEditor!
                     host(editor.typeControls()); host(editor.timeControls()); host(editor.actions())
                     host(screen.bottomBar)
@@ -523,8 +585,9 @@ struct ProbeTouchChrome: View {
 #if os(macOS)
 @main
 struct PlayerSeekTimelineConstructionTests {
-    @MainActor static func main() {
+    @MainActor static func main() async {
         _ = NSApplication.shared
+        await PlayerBottomBarConstructionProbe.verifyCommunityEditRetiresOffer()
         PlayerBottomBarConstructionProbe.run()
     }
 }

@@ -12337,21 +12337,22 @@ struct PlayerScreen: View {
         )
     }
 
-    private func applyRecordedIntroEnd(_ timestamp: Int, to draft: SkipEditPolicy.Submission,
-                                       editor: SkipDBClient.Editor, owner: SkipLookupRequestOwner<PlayerLoadToken>) {
+    private func refreshRecordedIntroEnd(for editor: SkipDBClient.Editor, owner: SkipLookupRequestOwner<PlayerLoadToken>,
+                                         applying offer: (draft: SkipEditPolicy.Submission, timestampMs: Int)? = nil) {
         guard let attempt = skipFetchAttempt else { return }
         Task { @MainActor in
             @MainActor func current() -> Bool {
-                !skipDBSubmitting && skipDBReceipt == nil && skipDBCurrent(editor) &&
-                    skipFetchAttempt == attempt && skipFetchOwner == owner && currentSkipLookupOwner == owner &&
-                    skipDBIntroEndMs == timestamp && skipSubmission(editor.meta) == draft
+                guard !skipDBSubmitting, skipDBReceipt == nil, skipDBCurrent(editor), skipFetchAttempt == attempt,
+                      skipFetchOwner == owner, currentSkipLookupOwner == owner else { return false }
+                guard let offer else { return true }
+                return skipDBIntroEndMs == offer.timestampMs && skipSubmission(editor.meta) == offer.draft
             }
             guard current() else { return }
             let latest = await SkipTimestampService.cachedIntroEnd(for: owner)
             guard current() else { return }
             // An expired offer disappears. A replacement needs its own explicit tap.
             skipDBIntroEndMs = latest
-            if latest == timestamp, let end = draft.suggestedIntroEnd(timestampMs: latest) {
+            if let offer, latest == offer.timestampMs, let end = offer.draft.suggestedIntroEnd(timestampMs: latest) {
                 skipDBEditEnd = end
             }
         }
@@ -12408,7 +12409,7 @@ struct PlayerScreen: View {
                         let draft = skipSubmission(editor.meta)
                         if let suggestedEnd = draft.suggestedIntroEnd(timestampMs: recordedEnd) {
                             Button {
-                                applyRecordedIntroEnd(recordedEnd, to: draft, editor: editor, owner: owner)
+                                refreshRecordedIntroEnd(for: editor, owner: owner, applying: (draft, recordedEnd))
                             } label: {
                                 HStack(spacing: 3) {
                                     Image(systemName: "wand.and.stars").font(.caption2)
@@ -12451,7 +12452,11 @@ struct PlayerScreen: View {
             showSkipDBEdit = false
         } else {
             seedSkipDBEditor()
+            skipDBIntroEndMs = nil
             showSkipDBEdit = true
+            if let editor = skipDBEditor, let owner = skipFetchOwner {
+                refreshRecordedIntroEnd(for: editor, owner: owner)
+            }
         }
     }
 
@@ -12613,6 +12618,8 @@ struct PlayerScreen: View {
         guard let editor = skipDBEditor, !skipDBSubmitting, skipDBReceipt == nil, skipDBIssue(meta) == nil else { return }
         let request = skipSubmission(meta)
         let cut = duration
+        // A community edit can retire the cached span even if the primary submission fails.
+        skipDBIntroEndMs = nil
         skipDBSubmitting = true
         Task { @MainActor in
             let report = await SkipDBClient.submit(request, to: editor.destinations, current: { skipDBCurrent(editor) }, lookupDuration: cut)
@@ -12937,10 +12944,9 @@ struct PlayerScreen: View {
             apiSkipCandidates = found
             refreshSkipSegments()
             #if !os(tvOS)
-            let recordedEnd = await SkipTimestampService.cachedIntroEnd(for: owner)
-            guard skipFetchAttempt == attempt, skipFetchOwner == owner,
-                  owner.canPublish(current: currentSkipLookupOwner, isCancelled: Task.isCancelled) else { return }
-            skipDBIntroEndMs = recordedEnd
+            if showSkipDBEdit, let editor = skipDBEditor {
+                refreshRecordedIntroEnd(for: editor, owner: owner)
+            }
             #endif
             completed = true
         }

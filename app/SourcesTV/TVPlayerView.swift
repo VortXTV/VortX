@@ -4747,8 +4747,9 @@ struct TVPlayerView: View {
         rows.append(OptionRow(label: "Length", detail: String(format: "%.1fs", segLen), isHeader: true))
 
         if !skipEditSubmitting, skipEditReport == nil, let owner = skipFetchOwner, owner == currentSkipLookupOwner,
-           let timestamp = skipEditorIntroEndMs, let end = edit.suggestedIntroEnd(timestampMs: timestamp) {
-            rows.append(OptionRow(accessibilityID: "skip.useRecordedEnd", label: "Use recorded intro end", detail: timeString(end)) {
+           let timestamp = skipEditorIntroEndMs, edit.suggestedIntroEnd(timestampMs: timestamp) != nil {
+            let detail = String(format: "%d:%02d.%03d", timestamp / 60_000, timestamp / 1000 % 60, timestamp % 1000)
+            rows.append(OptionRow(accessibilityID: "skip.useRecordedEnd", label: "Use recorded intro end", detail: detail) {
                 refreshRecordedIntroEnd(for: editor, owner: owner, applying: (edit, timestamp))
             })
         }
@@ -4857,6 +4858,8 @@ struct TVPlayerView: View {
         guard !skipEditSubmitting, skipEditReport == nil, current(), edit.issue == nil else { return }
         let cut = duration
         let key = skipSubmitKey(meta, type: skipEditType)
+        // Each provider invalidates its accepted edit independently of the primary receipt.
+        skipEditorIntroEndMs = nil
         skipEditSubmitting = true
         refreshPanelRowsPreservingAccessibilityFocus()
         Task { @MainActor in
