@@ -130,24 +130,22 @@ enum StremioServer {
     /// only at its published address, never at a guessed conventional port. Validates the /settings body
     /// shape so a foreign local listener can never be mistaken for ours.
     static func isOnline() async -> Bool {
-        guard isCustom else {
-            guard let nativeBase = nativeTransportBase else { return false }
-            return await respondsAsServer("\(nativeBase)/settings")
+        let custom = isCustom
+        guard let endpoint = custom ? base : nativeTransportBase else { return false }
+        return await respondsAsServer("\(endpoint)/settings") {
+            isCustom == custom && (custom ? base : nativeTransportBase) == endpoint
         }
-        return await respondsAsServer("\(base)/settings")
     }
 
     /// True only when `urlString` answers /settings with HTTP 200 AND a settings body (a top-level
     /// `values` object). The body check keeps an unrelated local listener from being mistaken for our
     /// embedded server.
-    private static func respondsAsServer(_ urlString: String) async -> Bool {
+    private static func respondsAsServer(_ urlString: String, current: @Sendable () -> Bool = { true }) async -> Bool {
         guard let url = URL(string: urlString) else { return false }
         var req = URLRequest(url: url)
         req.timeoutInterval = StreamingServerConnectionPolicy.timeoutSeconds
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse else { return false }
-        return StreamingServerConnectionPolicy.accepts(statusCode: http.statusCode, body: data)
+        return await StreamingServerConnectionPolicy.probe(req, current: current)
     }
 
     /// The playable URL for a stream, its direct URL, or the local server's file endpoint for a

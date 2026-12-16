@@ -1,7 +1,35 @@
 import Foundation
+import os
+
+private final class SettingsFixture: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        let moved = URL(string: "https://fixture.invalid/actual/settings")!
+        precondition(url != moved, "a settings redirect must never be requested")
+        let redirected = url.path.hasPrefix("/redirect/")
+        let response = HTTPURLResponse(url: url.path.hasPrefix("/wrong/") ? moved : url,
+                                       statusCode: redirected ? 302 : 200, httpVersion: nil,
+                                       headerFields: redirected ? ["Location": moved.absoluteString] : nil)!
+        if redirected {
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: moved), redirectResponse: response)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"values":{}}"#.utf8))
+        if url.path.hasPrefix("/huge/") {
+            client?.urlProtocol(self, didLoad: Data(repeating: 32, count: 65_536))
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
 
 @main enum StreamingServerConnectionPolicyTests {
-    static func main() {
+    static func main() async {
         typealias P = StreamingServerConnectionPolicy
         precondition(P.normalizedBase("  192.168.1.50:11470///\n") == "http://192.168.1.50:11470")
         precondition(P.normalizedBase("https://server.example/stremio/") == "https://server.example/stremio")
@@ -14,11 +42,33 @@ import Foundation
             precondition(!P.accepts(statusCode: 200, body: Data(body.utf8)))
         }
         precondition(!P.accepts(statusCode: 503, body: Data(#"{"values":{}}"#.utf8)))
+        let settings = Data(#"{"values":{}}"#.utf8)
+        let full = settings + Data(repeating: 32, count: 65_536 - settings.count)
+        precondition(P.accepts(statusCode: 200, body: full))
+        precondition(!P.accepts(statusCode: 200, body: full + Data([32])), "settings must fit the probe budget")
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = 2
+        config.protocolClasses = [SettingsFixture.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        for path in ["Media", "wrong", "huge", "redirect"] {
+            let request = URLRequest(url: URL(string: "https://fixture.invalid/\(path)/settings")!)
+            let ok = await P.probe(request, session: session)
+            precondition(ok == (path == "Media"), "unexpected response for \(path)")
+        }
+        let request = URLRequest(url: URL(string: "https://fixture.invalid/Media/settings")!)
+        let checks = OSAllocatedUnfairLock(initialState: 0)
+        let stale = await P.probe(request, session: session) {
+            checks.withLock { count in count += 1; return count == 1 }
+        }
+        precondition(!stale && checks.withLock { $0 } == 2, "the listener changed during the request")
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let server = try! String(contentsOf: app.appendingPathComponent("SourcesShared/StremioServer.swift"), encoding: .utf8)
         let view = try! String(contentsOf: app.appendingPathComponent("SourcesShared/ServerConfigView.swift"), encoding: .utf8)
         precondition(server.contains("return await respondsAsServer(\"\\(b)/settings\")"))
         precondition(server.contains("req.timeoutInterval = StreamingServerConnectionPolicy.timeoutSeconds"))
+        precondition(server.contains("return await StreamingServerConnectionPolicy.probe(req, current: current)"))
+        precondition(server.contains("isCustom == custom") && server.contains("nativeTransportBase) == endpoint"))
         precondition(view.contains("probe(saveIfReachable: true)") && view.contains("probe(saveIfReachable: false)"))
         precondition(view.contains("guard trimmed == entered else { return }"))
         precondition(view.contains("guard probeGeneration == generation else { return }"))

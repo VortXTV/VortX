@@ -3,6 +3,49 @@ import Foundation
 /// Test, Save & Use, and active-server status must recognize the same endpoint and server contract.
 enum StreamingServerConnectionPolicy {
     static let timeoutSeconds: TimeInterval = 6
+    private static let settingsLimit = 64 * 1024
+
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForResource = timeoutSeconds
+        return URLSession(configuration: config)
+    }()
+
+    /// Both the settings and transfer samplers must observe the requested listener itself.
+    /// Bound bytes as they arrive, including responses with no length or a compressed body.
+    static func read(_ request: URLRequest, limit: Int, session: URLSession = session) async -> Data? {
+        guard !Task.isCancelled else { return nil }
+        do {
+            let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirect())
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  http.url == request.url, response.expectedContentLength <= limit else { return nil }
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < limit, !Task.isCancelled else { return nil }
+                data.append(byte)
+            }
+            return Task.isCancelled ? nil : data
+        } catch { return nil }
+    }
+
+    static func probe(_ request: URLRequest, session: URLSession = session,
+                      current: @Sendable () -> Bool = { true }) async -> Bool {
+        guard current(), let data = await read(request, limit: settingsLimit, session: session),
+              accepts(statusCode: 200, body: data) else { return false }
+        return !Task.isCancelled && current()
+    }
 
     static func normalizedBase(_ raw: String?) -> String? {
         guard var value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
@@ -17,7 +60,7 @@ enum StreamingServerConnectionPolicy {
     }
 
     static func accepts(statusCode: Int, body: Data) -> Bool {
-        guard statusCode == 200,
+        guard statusCode == 200, body.count <= settingsLimit,
               let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               object["values"] is [String: Any] else { return false }
         return true
