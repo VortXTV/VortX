@@ -76,6 +76,14 @@ enum AppleNativeDownloadLeaseTests {
         if baseline.isEmpty {
             source += try read("app/SourcesShared/DownloadAccountBoundary.swift") + "\n"
             source += try read("app/SourcesShared/VortXLink.swift") + "\n"
+            source += try function(read("app/SourcesShared/EpisodeReturnIdentityPolicy.swift"),
+                                   "enum EpisodeReturnIdentityPolicy") + "\n"
+            let tv = try section(read("app/SourcesTV/DetailView.swift"), "struct CoreEpisodeStreams: View",
+                                 "/// Season/episode, air date, then the show-level facts")
+            source += episodePage
+            source += try function(movie, "private func reanchorToEngineEpisode()") + "\n"
+            source += try function(tv, "private func resolvedResumeVideoID(") + "\n"
+            source += try function(tv, "private func reanchorPageToEngineEpisode(") + "\n}\n"
             source += try function(manager, "enum HLSBackgroundRecoveryPolicy") + "\n"
         }
         source += try section(manager, "enum DownloadStartDisposition:", "/// The file-writing core")
@@ -165,6 +173,44 @@ enum AppleNativeDownloadLeaseTests {
             print("PASS  persisted download model carries no operation lease")
         }
     }
+
+    /// Inert hosts with two available episodes. The viewer is selecting E2 and previously watched E3.
+    static let episodePage = #"""
+@MainActor final class EpisodePage {
+    struct Row { let id: String }
+    struct Series {
+        let id = "tt1234567"
+        let videos: [Row]? = [Row(id: "tt1234567:1:2"), Row(id: "tt1234567:1:3")]
+    }
+    struct History { let videoId = "tt1234567:1:3" }
+    struct Item { let state = History() }
+    struct Details { let libraryItem: Item? = Item(); let meta: Series? = Series() }
+    final class Core {
+        let metaDetails: Details? = Details()
+        var requests: [String] = []
+        func loadMeta(type: String, id: String, streamType: String, streamId: String) { requests.append(streamId) }
+    }
+    struct Profiles { let activeUsesEngineHistory = true; let watch: [String: History] = [:] }
+    struct Receipt { var meta: PlaybackMeta? }
+    struct ReturnTarget { func isCurrent(core: Core, account: Int) -> Bool { true } }
+    struct Presenter {
+        var playbackCloseReceipt: PlaybackMeta?, playbackCloseAttempt: PlaybackMeta?
+        var request: Int?
+    }
+    let meta = Series(), core = Core(), profiles = Profiles(), account = 1
+    var playbackReturnTarget: ReturnTarget? = ReturnTarget()
+    var playbackReturnReceipt: (closedReceipt: Receipt?, closedAttempt: Receipt?) = (nil, nil)
+    var presentation: Int?, initialTraktNextEpisodeOffer: Int?
+    var presenter = Presenter()
+    var sourcesOwner = NativeDownloadOwner()
+    var episodeTargetGeneration = 0
+    var currentVideo = Row(id: "tt1234567:1:2")
+    var shownVideo: Row { currentVideo }
+    var episodes: [Row] { meta.videos! }
+    var seasonEpisodes: [Row] { episodes }
+    var keepsDownloadEpisode = false
+
+"""#
 
     static let dependencies = #"""
 let mediaURL = URL(string: "http://127.0.0.1:11470/nzb/stream?key=synthetic-operation")!
@@ -465,6 +511,25 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
     static func bytes(_ name: String) throws -> URL { let url = fixtureRoot.appendingPathComponent(name); try Data([0, 0, 0, 24, 102, 116, 121, 112]).write(to: url); return url }
     #if !BASELINE
     static func peerCases() async throws {
+        for tv in [false, true] {
+            for closed in [false, true] {
+                for fixed in [false, true] {
+                    let host = EpisodePage()
+                    host.keepsDownloadEpisode = fixed
+                    if closed {
+                        let receipt = PlaybackMeta(libraryId: host.meta.id, videoId: "tt1234567:1:3", type: "series",
+                                                   name: "Series", poster: nil, season: 1, episode: 3)
+                        host.presenter.playbackCloseReceipt = receipt
+                        host.playbackReturnReceipt.closedReceipt = .init(meta: receipt)
+                    }
+                    if tv { host.reanchorPageToEngineEpisode(preferPlaybackCloseReceipt: closed) }
+                    else { host.reanchorToEngineEpisode() }
+                    check("exact download episode preserved only on reselection, tv=\(tv), close=\(closed), fixed=\(fixed)",
+                          host.currentVideo.id == (fixed ? "tt1234567:1:2" : "tt1234567:1:3") &&
+                          host.core.requests == (fixed ? [] : ["tt1234567:1:3"]))
+                }
+            }
+        }
         let hash = String(repeating: "a", count: 40)
         let peer = URL(string: "\(StremioServer.embedded)/\(hash)/2")!
         var stream = CoreStream()

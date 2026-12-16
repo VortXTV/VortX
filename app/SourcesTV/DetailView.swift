@@ -2998,6 +2998,7 @@ struct CoreEpisodeStreams: View {
     var randomPlayIntent: RandomPickPlayIntent? = nil
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
     var suppressPreferenceAutoPlay = false
+    var keepsDownloadEpisode = false
     var episodes: [CoreVideo] = []
     var initialStartAtSeconds: Double? = nil
     var initialResumeFromLink = false
@@ -3034,7 +3035,8 @@ struct CoreEpisodeStreams: View {
         autoPlayOnAppear: Bool = false,
         randomPlayIntent: RandomPickPlayIntent? = nil,
         playbackQueueToken: PlaybackTitleQueue.Token? = nil,
-        suppressPreferenceAutoPlay: Bool = false
+        suppressPreferenceAutoPlay: Bool = false,
+        keepsDownloadEpisode: Bool = false
     ) {
         self.meta = meta
         self.video = video
@@ -3049,6 +3051,7 @@ struct CoreEpisodeStreams: View {
         self.randomPlayIntent = randomPlayIntent
         self.playbackQueueToken = playbackQueueToken
         self.suppressPreferenceAutoPlay = suppressPreferenceAutoPlay
+        self.keepsDownloadEpisode = keepsDownloadEpisode
         _currentVideo = State(initialValue: video)
     }
 
@@ -3222,6 +3225,7 @@ struct CoreEpisodeStreams: View {
     /// the live player's engine slot alone) and on a real move to a known episode, so a no-op close
     /// (paused, same episode) leaves the page untouched.
     private func reanchorPageToEngineEpisode(preferPlaybackCloseReceipt: Bool) {
+        guard !keepsDownloadEpisode else { return }
         guard initialTraktNextEpisodeOffer == nil else { return }
         let committed = preferPlaybackCloseReceipt ? presenter.playbackCloseReceipt : nil
         let attempted = preferPlaybackCloseReceipt ? presenter.playbackCloseAttempt : nil

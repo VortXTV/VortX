@@ -270,6 +270,7 @@ enum DownloadQueueActionTests {
         let destination = storeSource.components(separatedBy: "struct PeerDownloadDestination: View {").last ?? ""
         require(destination.contains("manager.peerTitle(for: selection)") && destination.contains("selection.episodeIndex(") &&
                 destination.contains("CoreEpisodeStreams(") && destination.contains("iOSEpisodeStreams(") &&
+                destination.components(separatedBy: "keepsDownloadEpisode: true").count == 3 &&
                 destination.components(separatedBy: "suppressPreferenceAutoPlay: true").count >= 4 &&
                 tvDetails.contains("suppressPreferenceAutoPlay: suppressPreferenceAutoPlay || randomPlayIntent != nil"),
                 "a fresh selection could choose an unrelated episode or auto-play")

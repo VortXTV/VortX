@@ -674,10 +674,12 @@ struct PeerDownloadDestination: View {
                     if let resolved {
                         #if os(tvOS)
                         CoreEpisodeStreams(meta: resolved.meta, video: resolved.video, season: episode.season,
-                                           episodes: resolved.ordered, suppressPreferenceAutoPlay: true)
+                                           episodes: resolved.ordered, suppressPreferenceAutoPlay: true,
+                                           keepsDownloadEpisode: true)
                         #else
                         iOSEpisodeStreams(meta: resolved.meta, video: resolved.video, season: episode.season,
-                                          seasonEpisodes: resolved.ordered, suppressPreferenceAutoPlay: true)
+                                          seasonEpisodes: resolved.ordered, suppressPreferenceAutoPlay: true,
+                                          keepsDownloadEpisode: true)
                         #endif
                     } else {
                         VStack(spacing: Theme.Space.md) {

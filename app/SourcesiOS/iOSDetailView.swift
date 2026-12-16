@@ -5835,6 +5835,7 @@ struct iOSEpisodeStreams: View {
     var randomPickPlayIntent: RandomPickPlayIntent? = nil
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
     var suppressPreferenceAutoPlay: Bool = false
+    var keepsDownloadEpisode = false
     @Environment(\.watchPartyPage) private var watchPartyPage
     @VisibleCore private var core   // not observed while the player covers it (EngineObservation.swift)
     @EnvironmentObject private var account: StremioAccount
@@ -6219,6 +6220,7 @@ struct iOSEpisodeStreams: View {
     /// Return to the admitted player identity before consulting asynchronous history. This is navigation
     /// only: a failed attempt is never persisted as watched/progress, and another profile cannot reuse it.
     private func reanchorToEngineEpisode() {
+        guard !keepsDownloadEpisode else { return }
         guard initialTraktNextEpisodeOffer == nil else { return }
         guard presentation == nil else { return }
         let engineID = core.detailEpisodePosition(id: meta.id, type: meta.type)?.videoId
