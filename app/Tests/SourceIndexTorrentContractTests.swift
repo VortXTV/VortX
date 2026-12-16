@@ -827,10 +827,15 @@ struct SourceIndexTorrentContractTests {
     @MainActor
     static func testContributionAcknowledgements() async {
         let valid = #"{"ok":true,"accepted":2,"rejected":0}"#
-        let invalid = [
-            "", " ", "{}", "[]", #"{"ok":true,"accepted":0,"rejected":2}"#,
-            #"{"ok":false,"accepted":0,"reason":"error"}"#, #"{"ok":true,"accepted":1,"rejected":1}"#,
-            #"{"ok":true,"accepted":2,"rejected":1}"#, #"{"ok":1,"accepted":2,"rejected":0}"#,
+        let refused: [String: SourceIndexTransportError] = [
+            #"{"ok":true,"accepted":0,"rejected":2}"#: .refusedAcknowledgement(status: 200, accepted: 0, rejected: 2),
+            #"{"ok":true,"accepted":1,"rejected":1}"#: .refusedAcknowledgement(status: 200, accepted: 1, rejected: 1),
+            #"{"ok":true,"accepted":2,"rejected":1}"#: .refusedAcknowledgement(status: 200, accepted: 2, rejected: 1),
+            #"{"ok":false,"accepted":0,"rejected":0}"#: .refusedAcknowledgement(status: 200, accepted: 0, rejected: 0),
+        ]
+        let invalid = refused.keys.sorted() + [
+            "", " ", "{}", "[]", #"{"ok":false,"accepted":0,"reason":"error"}"#,
+            #"{"ok":true,"accepted":1,"rejected":0}"#, #"{"ok":1,"accepted":2,"rejected":0}"#,
             #"{"ok":true,"accepted":true,"rejected":0}"#, #"{"ok":true,"accepted":2,"rejected":false}"#,
             #"{"ok":true,"accepted":2.0,"rejected":0}"#, #"{"ok":true,"accepted":2e0,"rejected":0}"#,
             #"{"ok":true,"accepted":-2,"rejected":0}"#, #"{"ok":true,"accepted":02,"rejected":0}"#,
@@ -870,8 +875,13 @@ struct SourceIndexTorrentContractTests {
                 try await transport.acknowledgeContribution(for: request)
                 expect(false, "real transport must reject semantic 200 failure")
             } catch {
-                expect((error as? SourceIndexTransportError) == .invalidAcknowledgement,
-                       "real transport rejects semantic 200 failure explicitly")
+                let expected = refused[body] ?? .invalidAcknowledgement
+                expect((error as? SourceIndexTransportError) == expected,
+                       "transport distinguishes a counted refusal from a malformed acknowledgement")
+                if refused[body] != nil {
+                    expect(SourceIndexClient.contributionFailureKind(for: error) == .permanent,
+                           "a parsed worker refusal cannot replay the same batch")
+                }
             }
         }
         let cap = SourceIndexContract.maxContributionAcknowledgementBytes
@@ -887,14 +897,15 @@ struct SourceIndexTorrentContractTests {
             catch { expect(SourceIndexClient.contributionFailureKind(for: error) == .transient, "ACK bound failure stays retryable") }
         }
         expect(SourceIndexClient.contributionFailureKind(for: SourceIndexTransportError.invalidAcknowledgement) == .transient,
-               "partial, truncated, oversized and unknown-shape ACKs release/retry, never terminally reject descriptors")
+               "unrecognised acknowledgements release the reservation for a bounded retry")
 
         let oldPlayback = SourceIndexClient.playbackActiveProvider
         let oldConsent = MoatConsent.contributeAndConsume
         SourceIndexClient.playbackActiveProvider = { false }
         MoatConsent.contributeAndConsume = true
         defer { SourceIndexClient.playbackActiveProvider = oldPlayback; MoatConsent.contributeAndConsume = oldConsent }
-        for first in [#"{"ok":true,"accepted":1,"rejected":1}"#, #"{"ok":false,"accepted":0,"reason":"error"}"#] {
+        let retryable = [#"{"ok":true,"accepted":1,"rejected":0}"#, #"{"ok":false,"accepted":0,"reason":"error"}"#]
+        for first in refused.keys.sorted() + retryable {
             AcknowledgementURLProtocol.reset([.init(body: Data(first.utf8)), .init(body: Data(valid.utf8))])
             let store = MemoryContributionReceiptStore()
             let clock = LockedNanosecondClock()
@@ -906,9 +917,17 @@ struct SourceIndexTorrentContractTests {
                 transport: { request in requests.record(request); try await transport.acknowledgeContribution(for: request) })
             let outcome = await SourceIndexClient.contribute(contentID: "tt1234567", descriptors: [descriptor, descriptor, other], runtime: runtime)
             let sent = requests.values()
-            expect(outcome == .acceptedByProcess && sent.count == 2 && sent[0] == sent[1]
-                   && SourceIndexContract.contributedSourceCount(in: sent[0]) == 2 && store.state()?.delivered.count == 2,
-                   "semantic 200 failure retries the entire identical encoded batch before storing delivery receipts")
+            if refused[first] != nil {
+                // Process-level completion stops retries without persisting either delivery or rejection.
+                _ = await SourceIndexClient.contribute(contentID: "tt1234567", descriptors: [descriptor, other], runtime: runtime)
+                expect(outcome == .acceptedByProcess && sent.count == 1 && requests.values().count == 1
+                       && SourceIndexContract.contributedSourceCount(in: sent[0]) == 2 && store.state() == nil,
+                       "a counted refusal stops retries for this lifecycle and records no delivery")
+            } else {
+                expect(outcome == .acceptedByProcess && sent.count == 2 && sent[0] == sent[1]
+                       && SourceIndexContract.contributedSourceCount(in: sent[0]) == 2 && store.state()?.delivered.count == 2,
+                       "an unrecognised response retries the identical batch before storing delivery receipts")
+            }
         }
         AcknowledgementURLProtocol.reset([.init(body: Data("{}".utf8)), .init(body: Data("{}".utf8))])
         let exhaustedStore = MemoryContributionReceiptStore()
