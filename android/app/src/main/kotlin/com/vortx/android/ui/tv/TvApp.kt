@@ -903,6 +903,11 @@ fun TvApp(
                     cancelPreload()
                     if (ownsReplacement()) launchedPlayerViewModel?.notePlaybackAudioIntent(intent)
                 },
+                onServerSourceSwitched = { replacement, acceptedRevision ->
+                    if (ownsReplacement()) {
+                        historyIdentity = advancePlayerEpisodeHistory(historyIdentity, replacement, acceptedRevision)
+                    }
+                },
                 onEpisodeSwitched = { replacement, acceptedRevision, automatic ->
                     autoAdvanceStreak[0] = if (automatic) autoAdvanceStreak[0] + 1 else 0
                     historyIdentity = advancePlayerEpisodeHistory(

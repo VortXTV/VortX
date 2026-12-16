@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamGroup
@@ -22,6 +23,76 @@ import org.junit.Test
 import java.io.File
 
 class PlayerSourceSwitchingTest {
+    private fun serverFile(edition: String): Playable {
+        val lease = MediaServerPlayback("vortx-server://media/$edition", "", null, { true }, {},
+            editionHandle = edition)
+        return Playable(lease.handle, "Same title", playbackLease = lease, mountIdentity = Any())
+    }
+
+    @Test fun serverHistoryRotatesOnlyAtAnAcceptedSourceSwitchIncludingSameFileRetry() = runBlocking {
+        val coordinator = PlayerSourceSwitchCoordinator()
+        val initial = serverFile("a")
+        var state = PlayerSourceSwitchState(coordinator.replaceOuterSession(), initial, null)
+        var history = PlayerEpisodeHistoryIdentity(initial)
+        val mounts = mutableListOf<Playable>()
+        suspend fun switch(to: Playable, accept: Boolean = true) {
+            val row = StreamSource("row-${mounts.size}", "Server", "Version")
+            state = requestPlayerSourceSwitch(state, row, coordinator)
+            val pending = requireNotNull(state.pendingSwitch)
+            resolveAndApplyPlayerSourceSwitch(coordinator, pending, resolver = {
+                Result.success(PlayerSourceSwitchResolution(to, commitGate = PlayerSourceSwitchCommitGate(),
+                    commitAuthorityIsCurrent = { accept }, commitAccepted = {}))
+            }, currentState = { state }, latestPositionMs = { 42000L }, publishState = { replacement, acknowledge ->
+                val previous = state
+                state = replacement
+                acknowledge()
+                ServerSwitchHistory.publish(previous, replacement) { playable, revision ->
+                    history = advancePlayerEpisodeHistory(history, playable, revision)
+                    mounts += playable
+                }
+            })
+        }
+        switch(serverFile("stale"), accept = false)
+        assertSame(initial, history.playable)
+        assertTrue(mounts.isEmpty())
+        switch(serverFile("b"))
+        assertSame(state.playable, history.playable)
+        assertEquals(0L, history.playable.startPositionMs)
+        val first = history
+        switch(serverFile("b"))
+        assertSame(state.playable, history.playable)
+        assertEquals(42000L, history.playable.startPositionMs)
+        assertSame(history, advancePlayerEpisodeHistory(history, first.playable, first.acceptedRevision))
+        switch(serverFile("a"))
+        assertEquals(0L, history.playable.startPositionMs)
+        switch(Playable("https://fixture.invalid/one", "Other source"))
+        assertSame(state.playable, history.playable)
+        val ordinary = history
+        switch(Playable("https://fixture.invalid/two", "Another source"))
+        assertSame(ordinary, history)
+        switch(serverFile("a"))
+        assertSame(state.playable, history.playable)
+        assertEquals(5, mounts.size)
+        (mounts + initial).forEach { it.playbackLease?.close() }
+    }
+
+    @Test fun onlyAFreshServerFrameMayFeedTheReplacementClock() {
+        val first = PlayerPlaybackSessionKey(7L, serverFile("a"), 1L)
+        val next = PlayerPlaybackSessionKey(7L, serverFile("b"), 2L)
+        val ordinary = PlayerPlaybackSessionKey(7L, Playable("https://fixture.invalid/one", "Other"), 0L)
+        val frame = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME
+        assertFalse(ServerSwitchHistory.admits(first, next, true, frame))
+        assertFalse(ServerSwitchHistory.admits(ordinary, next, true, frame))
+        assertFalse(ServerSwitchHistory.admits(next, next, false, frame))
+        assertFalse(ServerSwitchHistory.admits(next, next, true, PlaybackStartupEvidence.AWAITING))
+        assertFalse(ServerSwitchHistory.admits(next, next, true, PlaybackStartupEvidence.UNAVAILABLE))
+        assertTrue(ServerSwitchHistory.admits(next, next, true, frame))
+        assertTrue(ServerSwitchHistory.admits(next, next, true, PlaybackStartupEvidence.SAME_MEDIA_REMOUNT))
+        assertTrue(ServerSwitchHistory.admits(ordinary, ordinary, false, PlaybackStartupEvidence.UNAVAILABLE))
+        first.playable.playbackLease?.close()
+        next.playable.playbackLease?.close()
+    }
+
     @Test
     fun aChildOnlyCancellationReleasesBothPendingSwitchesWithoutPublishingAnIncomingPlayer() = runBlocking {
         for (episode in listOf(false, true)) {

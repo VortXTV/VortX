@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import com.vortx.android.mediaserver.serverAccessEnded
+import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.mediaserver.serverPlaybackIssue
 import com.vortx.android.mediaserver.serverSegmentReader
 import com.vortx.android.mediaserver.ServerSegmentReader
@@ -265,6 +266,8 @@ fun PlayerScreen(
     /// Fired when an episode switch is ACCEPTED, so the host can advance its own history identity (a new
     /// engine playback session for the new episode) even when the replacement Playable is value-equal.
     onEpisodeSwitched: (Playable, acceptedRevision: Long, automatic: Boolean) -> Unit = { _, _, _ -> },
+    /// A confirmed change into or out of a server file has its own playback context and progress clock.
+    onServerSourceSwitched: (Playable, acceptedRevision: Long) -> Unit = { _, _ -> },
     episodeHandoffRequest: PlayerEpisodeHandoffRequest? = null,
     onEpisodeHandoffQueued: (sequence: Long) -> Unit = {},
     onAudioIntentChanged: (PlaybackAudioIntent) -> Unit = {},
@@ -315,6 +318,7 @@ fun PlayerScreen(
     val currentOnEpisodeSources by rememberUpdatedState(onEpisodeSources)
     val currentOnSwitchEpisode by rememberUpdatedState(onSwitchEpisode)
     val currentOnEpisodeSwitched by rememberUpdatedState(onEpisodeSwitched)
+    val currentOnServerSourceSwitched by rememberUpdatedState(onServerSourceSwitched)
     val currentOnEpisodeHandoffQueued by rememberUpdatedState(onEpisodeHandoffQueued)
     val currentOnAudioIntentChanged by rememberUpdatedState(onAudioIntentChanged)
     val currentOnWarmNext by rememberUpdatedState(onWarmNext)
@@ -1338,6 +1342,7 @@ fun PlayerScreen(
             currentState = { sourceSwitchState },
             latestPositionMs = { admission.position.positionMs },
             publishState = { replacement, acknowledgePublished ->
+                val previous = sourceSwitchState
                 // Keep the old frame alive while resolving, then cut its audio at the linearized
                 // accepted replacement boundary. An already-paused viewer remains paused.
                 if (replacement.revision > sourceSwitchState.revision) {
@@ -1348,6 +1353,7 @@ fun PlayerScreen(
                 }
                 sourceSwitchState = replacement
                 acknowledgePublished()
+                ServerSwitchHistory.publish(previous, replacement, currentOnServerSourceSwitched)
             },
         )
     }
@@ -1549,7 +1555,8 @@ fun PlayerScreen(
     val progressTimeline = remember(castOwner) {
         PlayerProgressTimeline(castOwner, originalPlaybackOwner,
             admitted = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
-                !currentPlayable.serverAccessEnded() },
+                !currentPlayable.serverAccessEnded() && ServerSwitchHistory.admits(playbackSessionKey,
+                    sourceSwitchState.sessionKey, engineHolder.get() === engine, engine.state.value.startupEvidence) },
             valid = { pos, dur -> !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
                 canReportPlayerProgress(currentPlayable, pos, dur) },
             emit = { currentOnProgress(it) })
@@ -5073,6 +5080,26 @@ private fun PlaybackScrobbleEffect(
 private fun rememberPlayerAdmission(key: PlayerPlaybackSessionKey, playable: Playable, localSession: Boolean): PlayerMountAdmission {
     val sessionAudio = remember(key.outerSessionId) { mutableStateOf<PlaybackAudioIntent?>(null) }
     return remember(key) { PlayerMountAdmission(playable, localSession, sessionAudio) }
+}
+
+/** A rejected switch keeps the original history session. A server retry gets a fresh session even on the same file. */
+internal object ServerSwitchHistory {
+    fun publish(previous: PlayerSourceSwitchState, replacement: PlayerSourceSwitchState, notify: (Playable, Long) -> Unit) {
+        if (previous.pendingSwitch == null || replacement.pendingSwitch != null ||
+            previous.outerSessionId != replacement.outerSessionId || replacement.revision != previous.revision + 1) return
+        if (previous.playable.playbackLease is MediaServerPlayback || replacement.playable.playbackLease is MediaServerPlayback)
+            notify(replacement.playable, replacement.revision)
+    }
+
+    /** The old clock can still fire between accepting a switch and updating the host's Compose callbacks. */
+    fun admits(expected: PlayerPlaybackSessionKey, current: PlayerPlaybackSessionKey, engineMatches: Boolean,
+               evidence: PlaybackStartupEvidence): Boolean {
+        if (expected.playable.playbackLease !is MediaServerPlayback) return current.playable.playbackLease !is MediaServerPlayback
+        if (expected.outerSessionId != current.outerSessionId || expected.revision != current.revision ||
+            expected.playable !== current.playable || !engineMatches) return false
+        return evidence == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME ||
+            evidence == PlaybackStartupEvidence.SAME_MEDIA_REMOUNT || evidence == PlaybackStartupEvidence.AUDIO_ONLY
+    }
 }
 
 /** Per mounted revision, shared by live, cast, exit and end-of-file consumers. */

@@ -401,10 +401,24 @@ class NativeDurableWatchReceiptJniTest {
                 assertNull(repo.preferredServerCopy(selected, null, listOf(selected, selected)))
                 assertTrue(repo.resolve(alternative, null).isFailure)
                 val again = repo.resolve(selected, null).getOrThrow()
-                try { assertEquals(if (expected) 20001L else 0L, again.startPositionMs) }
-                finally { again.playbackLease?.close() }
-                val switch = repo.resolveExplicitPick(alternative, null).getOrThrow()
-                try { assertEquals(0L, switch.startPositionMs) } finally { switch.playbackLease?.close() }
+                try {
+                    assertEquals(if (expected) 20001L else 0L, again.startPositionMs)
+                    val owner = repo.continueWatchingOwner()
+                    val old = repo.beginPlaybackSession(again.playbackContext, owner).getOrThrow()
+                    val switch = repo.resolveExplicitPick(alternative, null).getOrThrow()
+                    try {
+                        assertEquals(0L, switch.startPositionMs)
+                        // The shell resolves first, then serializes the old final report before beginning the new cut.
+                        repo.endPlaybackSession(old, 32000, 100000).getOrThrow()
+                        val next = repo.beginPlaybackSession(switch.playbackContext, owner).getOrThrow()
+                        repo.reportProgress(old, 87000, 100000).getOrThrow()
+                        repo.endPlaybackSession(next, 21234, 100000).getOrThrow()
+                        assertEquals(alternative, repo.preferredServerCopy(selected, null, rows))
+                        val reopened = repo.resolve(alternative, null).getOrThrow()
+                        try { assertEquals(if (expected) 21234L else 0L, reopened.startPositionMs) }
+                        finally { reopened.playbackLease?.close() }
+                    } finally { switch.playbackLease?.close() }
+                } finally { again.playbackLease?.close() }
                 fixture.current = false
                 assertNull(repo.preferredServerCopy(selected, null, rows))
             }
