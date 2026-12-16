@@ -1697,3 +1697,164 @@ test("a sole catalogue station can still use independent metadata and streams un
   await handleDetailClick(oldChoice);
   assert.equal(globalThis.episodePlays?.length ?? 0, before, "no stale shared source can play after the listing leaves");
 });
+
+async function openRetryGuide(t, fetchGuide, providers = [C]) {
+  const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
+  const original = { fetch: globalThis.fetch, hash: location.hash, interval: window.setInterval,
+    timeout: window.setTimeout, clock: Date.now };
+  let now = 1_800_000_000_000, poll;
+  Date.now = () => now;
+  globalThis.fetch = fetchGuide;
+  window.setTimeout = () => 1;
+  window.setInterval = fn => { poll = fn; return 1; };
+  t.after(() => {
+    renderLive(host, []);
+    globalThis.fetch = original.fetch;
+    location.hash = original.hash;
+    window.setInterval = original.interval;
+    window.setTimeout = original.timeout;
+    Date.now = original.clock;
+  });
+  const open = async () => {
+    allow(providers);
+    location.hash = "#/live";
+    renderLive(host, providers);
+    await loadLive(providers);
+    click('[data-action="live-view"][data-view="guide"]');
+    await tick();
+  };
+  await open();
+  return {
+    after(ms) { now += ms; poll(); },
+    async revisit() { for (let i = 0; i < 8; i++) click('[data-action="live-page"][data-step="0"]'); await tick(); },
+    open, liveChannelLookup,
+  };
+}
+
+test("Live guide retries a failed visible station from completion without disturbing a duplicate provider", async t => {
+  const reads = [], slow = Promise.withResolvers();
+  t.after(async () => { slow.resolve(); await tick(); });
+  const guide = await openRetryGuide(t, async url => {
+    const { hostname, pathname } = new URL(url);
+    if (pathname.includes("/catalog/")) return Response.json({ metas: [{ type: "tv", id: "same", name: hostname }] });
+    reads.push(hostname);
+    if (hostname === "charlie.invalid" && reads.length === 1) { await slow.promise; return new Response("", { status: 503 }); }
+    return Response.json({ meta: { type: "tv", id: "same", videos: [
+      { id: "show", title: "Today on " + hostname, released: "2027-01-15T08:00:00Z" },
+    ] } });
+  }, [C, make("Delta", "tv")]);
+  guide.after(25_000);
+  slow.resolve();
+  await tick();
+  guide.after(29_999);
+  await guide.revisit();
+  assert.deepEqual(reads, ["charlie.invalid", "delta.invalid"]);
+  guide.after(1);
+  await tick();
+  assert.deepEqual(reads, ["charlie.invalid", "delta.invalid", "charlie.invalid"]);
+  await guide.revisit();
+  assert.equal(reads.length, 3);
+  const tracks = host.querySelectorAll(".live-track");
+  assert.match(tracks[0].textContent, /Today on charlie/);
+  assert.match(tracks[1].textContent, /Today on delta/);
+});
+
+test("Live guide refresh retains only unexpired rows on timeouts, mismatches and old catalogues", async t => {
+  let reads = 0;
+  const held = Promise.withResolvers();
+  t.after(async () => { held.resolve(); await tick(); });
+  const guide = await openRetryGuide(t, async url => {
+    if (String(url).includes("/catalog/")) return Response.json({ metas: [{ type: "tv", id: "one", name: "News" }] });
+    reads++;
+    if (reads === 2) { await held.promise; throw Error("timeout"); }
+    if (reads === 5) return new Response("", { status: 503 });
+    return Response.json({ meta: { type: "tv", id: reads === 3 ? "elsewhere" : "one", videos: [
+      { id: "early", title: "Earlier", released: "2027-01-15T08:00:00Z" },
+      { id: "news", title: reads === 1 ? "Current" : "Unrelated", released: "2027-01-15T08:10:00Z" },
+    ].map(row => reads === 4 ? { ...row, released: row.released.replace("2027-", "2026-") } : row) } });
+  });
+  guide.after(15 * 60_000);
+  await guide.revisit();
+  assert.equal(reads, 2);
+  assert.match(find(".live-track").textContent, /Current/, "a late response cannot flash a blank row");
+  held.resolve();
+  await tick();
+  for (let i = 2; i <= 4; i++) {
+    if (i > 2) { guide.after(30_000); await guide.revisit(); }
+    assert.equal(reads, i);
+    assert.match(find(".live-track").textContent, /Current/);
+    assert.doesNotMatch(find(".live-track").textContent, /Earlier|Unrelated/);
+    location.hash = "#/detail/tv/one";
+    assert.equal(guide.liveChannelLookup("tv", "one").programme(C.transportUrl, Date.now()), null);
+    location.hash = "#/live";
+  }
+  guide.after(54 * 60_000);
+  await guide.revisit();
+  assert.equal(reads, 5);
+  assert.doesNotMatch(find(".live-track").textContent, /Current/);
+});
+
+test("Live guide turns over four held requests and never publishes or drains retired provider URLs", async t => {
+  const pending = Promise.withResolvers();
+  t.after(async () => { pending.resolve(); await tick(); });
+  let reads = 0;
+  const guide = await openRetryGuide(t, async url => {
+    if (String(url).includes("/catalog/")) return Response.json({ metas:
+      Array.from({ length: 6 }, (_, i) => ({ type: "tv", id: String(i), name: "Station " + i })) });
+    const stale = ++reads <= 4;
+    if (stale) await pending.promise;
+    return Response.json({ meta: { videos: [
+      { id: "live", title: stale ? "Old viewer" : "New viewer", released: "2027-01-15T08:00:00Z" },
+    ] } });
+  });
+  assert.equal(reads, 4);
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  pending.resolve();
+  await tick();
+  guide.after(60_000);
+  assert.equal(reads, 4);
+  assert.doesNotMatch(find("#live-body").textContent, /Old viewer/);
+  await guide.open();
+  assert.equal(reads, 10);
+  assert.match(find("#live-body").textContent, /New viewer/);
+  assert.doesNotMatch(find("#live-body").textContent, /Old viewer/);
+});
+
+test("Live guide only polls intersecting rows and preserves keyboard focus through recovery", async t => {
+  const old = globalThis.IntersectionObserver, prior = window.IntersectionObserver;
+  let observer;
+  globalThis.IntersectionObserver = window.IntersectionObserver = class {
+    rows = [];
+    constructor(callback) { observer = this; this.callback = callback; }
+    observe(node) { this.rows.push(node); }
+    disconnect() {}
+    shown(index, isIntersecting) { this.callback([{ target: this.rows[index], isIntersecting }]); }
+  };
+  t.after(() => {
+    if (old) globalThis.IntersectionObserver = old; else delete globalThis.IntersectionObserver;
+    if (prior) window.IntersectionObserver = prior; else delete window.IntersectionObserver;
+  });
+  let reads = 0;
+  const guide = await openRetryGuide(t, async url => {
+    if (String(url).includes("/catalog/")) return Response.json({ metas:
+      ["one", "two"].map(id => ({ type: "tv", id, name: id })) });
+    if (++reads === 1) return new Response("", { status: 503 });
+    return Response.json({ meta: { id: "one", type: "tv", videos: [
+      { id: "live", title: "Recovered", released: "2027-01-15T08:00:00Z" },
+    ] } });
+  });
+  observer.shown(0, true);
+  await tick();
+  assert.equal(reads, 1);
+  observer.shown(0, false);
+  guide.after(30_000);
+  await tick();
+  assert.equal(reads, 1);
+  find(".live-track").querySelector("a").focus();
+  observer.shown(0, true);
+  await tick();
+  assert.equal(reads, 2);
+  assert.match(find(".live-track").textContent, /Recovered/);
+  assert.equal(document.activeElement === find(".live-track").querySelector("a"), true);
+  assert.doesNotMatch(host.innerHTML, /secret-Charlie/);
+});

@@ -20,10 +20,12 @@ import type { LiveChannelLookup, LiveGuideChannel, LiveGuideProgramme, LiveGuide
 
 const GUIDE_HOURS = 2;
 const SCHEDULE_FRESH_MS = 15 * 60_000;
+const SCHEDULE_RETRY_MS = 30_000;
 const MAX_LOADS = 4;
 const BANNER_TICK_MS = 15_000;
 
-type Schedule = { state: "loading" } | { state: "loaded"; list: LiveGuideProgramme[]; attributed: boolean; at: number } | { state: "none"; at: number };
+type Listing = { list: LiveGuideProgramme[]; attributed: boolean };
+type Schedule = ({ state: "loaded"; at: number; failedAt?: number } & Listing) | { state: "none"; at: number };
 
 let prefs: LivePrefs | null = null;
 let channels: LiveGuideChannel[] = [];
@@ -32,6 +34,9 @@ let favouritesOnly = false;
 let guideSpan: LiveGuideWindow = guideWindow(Date.now(), GUIDE_HOURS);
 // Channel IDs can be reused by a different installation or viewer. Each loaded guide owns its own previews.
 const schedules = new WeakMap<LiveGuideChannel, Schedule>();
+const pending = new WeakSet<LiveGuideChannel>();
+const visibleRows = new Set<LiveGuideChannel>();
+let rowObserver: IntersectionObserver | undefined;
 let guideCurrent: { bound: boolean; current(): boolean } | undefined;
 function guideVisible(): boolean {
   return parseRoute().name === "live" && !!guideCurrent?.current();
@@ -71,6 +76,7 @@ function deviceStorage(): LiveStorage {
 // reads it again (and repaints when open) rather than show or save the old lists.
 onLiveMemoryPurged(() => {
   guideCurrent = undefined;
+  forgetRows();
   visitOnly?.clear();
   prefs?.refresh();
 });
@@ -79,7 +85,7 @@ onLiveMemoryPurged(() => {
 export function renderLive(host: HTMLElement, addons: Addon[]): void {
   teardown?.();
   guideCurrent = undefined;
-  queue.length = 0;
+  forgetRows();
   bannerShown = "";
   entry = LiveNumberEntry.empty;
   missing = null;
@@ -146,7 +152,8 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
     if (!target || !current()) return;
     const schedule = schedules.get(target);
     const now = Date.now();
-    const list = schedule?.state === "loaded" && now - schedule.at < SCHEDULE_FRESH_MS ? schedule.list : [];
+    const list = schedule?.state === "loaded" && schedule.failedAt === undefined &&
+      now >= schedule.at && now - schedule.at < SCHEDULE_FRESH_MS ? schedule.list : [];
     const playing = list.find(p => isOn(p, now));
     const next = list.find(p => p.start > now);
     const label = [target.name, playing && "Now " + playing.title, next && "Next " + next.title].filter(Boolean).join(" · ");
@@ -163,7 +170,8 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
     if (!current() || !source || station.addonBase !== source ||
         !["tv", "channel", "channels", "linear", "iptv", "live"].includes(type.toLowerCase())) return;
     const schedule = schedules.get(station);
-    if (schedule?.state !== "loaded" || !schedule.attributed || now < schedule.at || now - schedule.at >= SCHEDULE_FRESH_MS) return null;
+    if (schedule?.state !== "loaded" || schedule.failedAt !== undefined || !schedule.attributed ||
+        now < schedule.at || now - schedule.at >= SCHEDULE_FRESH_MS) return null;
     return restartProgramme(schedule.list, id, now) ?? null;
   };
   return lookup;
@@ -182,10 +190,16 @@ function wire(root: HTMLElement): void {
   const onKey = (event: KeyboardEvent) => { if (alive()) handleKey(event); else stop(); };
   const stopPrefs = memory().subscribe(() => { if (alive() && parseRoute().name === "live") paint(); });
   const stopProfiles = onProfilesChange(() => memory().bind(activeProfileId()));
-  const timer = window.setInterval(() => { if (alive()) paintBanner(); else stop(); }, BANNER_TICK_MS);
+  const timer = window.setInterval(() => {
+    if (!alive()) return stop();
+    if (owner !== guideCurrent || !guideVisible() || document.hidden) return;
+    paintBanner();
+    if (view === "guide") visibleRows.forEach(requestSchedule);
+  }, BANNER_TICK_MS);
   root.addEventListener("click", onClick);
   document.addEventListener("keydown", onKey, true);
   function stop(): void {
+    forgetRows();
     root.removeEventListener("click", onClick);
     document.removeEventListener("keydown", onKey, true);
     window.clearInterval(timer);
@@ -198,6 +212,7 @@ function wire(root: HTMLElement): void {
 }
 
 function paint(): void {
+  forgetRows();
   paintBanner();
   paintBar();
   const body = document.getElementById("live-body");
@@ -324,9 +339,11 @@ function track(channel: LiveGuideChannel, now: number): string {
   const schedule = schedules.get(channel);
   const open = (label: string) => `<a class="live-cell live-cell-wide" href="${escapeHtml(detailHref(channel))}" data-action="live-open"
     data-key="${escapeHtml(keyOf(channel))}"><span class="live-cell-title">${label}</span></a>`;
-  if (!schedule || schedule.state === "loading") return open("Loading the schedule");
+  if (!schedule) return open("Loading the schedule");
   if (schedule.state === "none") return open(`Watch ${escapeHtml(channel.name)}`);
-  const laid = segments(cells(schedule.list, guideSpan, 100 / ((guideSpan.end - guideSpan.start) / 60_000), 1.5));
+  const stale = schedule.failedAt !== undefined || now - schedule.at >= SCHEDULE_FRESH_MS;
+  const list = now < schedule.at ? [] : stale ? schedule.list.filter(p => p.end > now) : schedule.list;
+  const laid = segments(cells(list, guideSpan, 100 / ((guideSpan.end - guideSpan.start) / 60_000), 1.5));
   if (!laid.some((s) => s.kind === "cell")) return open("Nothing listed in this window");
   const live = memory();
   return laid.map((segment) => {
@@ -341,7 +358,7 @@ function track(channel: LiveGuideChannel, now: number): string {
           data-start="${programme.start}" aria-pressed="${reminded}" aria-label="${escapeHtml(`${reminded ? "Cancel reminder" : "Remind me"}: ${programme.title} at ${time(programme.start)}`)}">${BELL}</button>` : "";
     return `
       <div class="live-cell${onAir ? " on-air" : ""}" style="left:${x.toFixed(3)}%;width:${width.toFixed(3)}%">
-        <a href="${escapeHtml(detailHref(channel))}" data-action="live-open" data-key="${escapeHtml(keyOf(channel))}" aria-label="${escapeHtml(label)}">
+        <a href="${escapeHtml(detailHref(channel))}" data-action="live-open" data-key="${escapeHtml(keyOf(channel))}" data-start="${programme.start}" aria-label="${escapeHtml(label)}">
           <span class="live-cell-title">${reminded ? BELL : ""}${escapeHtml(programme.title)}</span>
           <span class="live-cell-time">${escapeHtml(range)}</span>
         </a>${remind}
@@ -349,69 +366,102 @@ function track(channel: LiveGuideChannel, now: number): string {
   }).join("");
 }
 
-/** Ask each row's add-on for its schedule only once the row is on screen, a few at a time. */
+function forgetRows(): void {
+  rowObserver?.disconnect();
+  rowObserver = undefined;
+  visibleRows.clear();
+  for (const channel of queue.splice(0)) pending.delete(channel);
+}
+
+/** The same clock as the reminder banner rechecks only rows still in view. */
 function observeRows(body: HTMLElement): void {
   const rows = [...body.querySelectorAll<HTMLElement>("[data-row]")];
-  const request = (node: HTMLElement) => {
-    if (!node.isConnected || !body.contains(node) || view !== "guide" || parseRoute().name !== "live") return;
-    const channel = channels.find((c) => keyOf(c) === node.dataset.row);
-    if (channel) requestSchedule(channel);
+  const listed = new Map(channels.map(channel => [keyOf(channel), channel]));
+  const owner = guideCurrent;
+  const visible = (node: HTMLElement, shown: boolean) => {
+    if (!node.isConnected || !body.contains(node) || owner !== guideCurrent || view !== "guide") return;
+    const channel = listed.get(node.dataset.row ?? "");
+    if (!channel) return;
+    if (!shown) { visibleRows.delete(channel); return; }
+    visibleRows.add(channel);
+    if (!document.hidden && guideVisible()) requestSchedule(channel);
   };
-  if (!("IntersectionObserver" in window)) return rows.forEach(request);
-  const observer = new IntersectionObserver((entries) => {
-    for (const item of entries) {
-      if (!item.isIntersecting) continue;
-      observer.unobserve(item.target);
-      request(item.target as HTMLElement);
-    }
+  if (!("IntersectionObserver" in window)) return rows.forEach(row => visible(row, true));
+  const observer = new IntersectionObserver(entries => {
+    if (observer !== rowObserver) return;
+    for (const item of entries) visible(item.target as HTMLElement, item.isIntersecting);
   }, { rootMargin: "200px 0px" });
-  rows.forEach((node) => observer.observe(node));
+  rowObserver = observer;
+  rows.forEach(node => observer.observe(node));
 }
 
 function requestSchedule(channel: LiveGuideChannel): void {
-  const current = schedules.get(channel);
-  if (current && (current.state === "loading" || Date.now() - current.at < SCHEDULE_FRESH_MS)) return;
-  schedules.set(channel, { state: "loading" });
+  if (pending.has(channel)) return;
+  const previous = schedules.get(channel);
+  const now = Date.now();
+  if (previous) {
+    const failed = previous.state === "none" ? previous.at : previous.failedAt;
+    const age = now - (failed ?? previous.at);
+    if (age >= 0 && age < (failed === undefined ? SCHEDULE_FRESH_MS : SCHEDULE_RETRY_MS)) return;
+  }
+  pending.add(channel);
+  if (previous?.state === "loaded" && (now < previous.at || previous.list.some(p => p.end <= now))) {
+    repaintRow(channel);
+  }
   queue.push(channel);
   pump();
 }
 
 function pump(): void {
   while (loads < MAX_LOADS && queue.length) {
-    if (view !== "guide" || !guideVisible()) {
-      for (const pending of queue.splice(0)) schedules.delete(pending);
-      return;
-    }
+    const owner = guideCurrent;
     const channel = queue.shift() as LiveGuideChannel;
+    if (!owner || view !== "guide" || !visibleRows.has(channel) || document.hidden || !guideVisible()) {
+      pending.delete(channel);
+      continue;
+    }
     loads += 1;
-    void loadSchedule(channel).then((schedule) => {
+    void loadSchedule(channel).then(response => {
+      if (owner !== guideCurrent || !owner.current() || !channels.includes(channel)) return;
+      const now = Date.now();
+      const prior = schedules.get(channel);
+      if (response?.list.some(p => p.end > now)) {
+        schedules.set(channel, { state: "loaded", ...response, at: now });
+      } else {
+        // The last successful read keeps its original age. A retained row never authorises a restart.
+        const keep = prior?.state === "loaded" && prior.at <= now ? prior.list.filter(p => p.end > now) : [];
+        schedules.set(channel, prior?.state === "loaded" && keep.length
+          ? { ...prior, list: keep, failedAt: now, attributed: false }
+          : { state: "none", at: now });
+      }
+      if (guideVisible()) repaintRow(channel);
+    }).finally(() => {
+      pending.delete(channel);
       loads -= 1;
-      schedules.set(channel, schedule);
-      if (channels.includes(channel)) repaintRow(channel);
       pump();
     });
   }
 }
 
-async function loadSchedule(channel: LiveGuideChannel): Promise<Schedule> {
-  const url = metaUrl(channel);
-  const at = Date.now();
-  if (!url) return { state: "none", at };
+async function loadSchedule(channel: LiveGuideChannel): Promise<Listing | undefined> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 15_000);
   try {
-    const response = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
-    if (!response.ok) return { state: "none", at };
+    const url = metaUrl(channel);
+    if (!url) return;
+    const response = await fetch(url, { signal: controller.signal, cache: "no-store", headers: { Accept: "application/json" } });
+    if (!response.ok) return;
     const data = (await response.json()) as { meta?: MetaItem };
-    const list = programmes(data?.meta?.videos);
     const meta = data?.meta;
-    const attributed = meta?.id === channel.id && meta.type === channel.type && list.length === meta.videos?.length &&
+    if (!meta || ("id" in meta && meta.id !== channel.id) || ("type" in meta && meta.type !== channel.type)) return;
+    const list = programmes(meta.videos);
+    const attributed = meta.id === channel.id && meta.type === channel.type && list.length === meta.videos?.length &&
       meta.videos.every(v => typeof v.id === "string" && !!v.id && typeof v.released === "string" &&
         /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)$/.test(v.released) &&
         new Date(v.released.slice(0, 10)).toISOString().startsWith(v.released.slice(0, 10)));
-    return list.length ? { state: "loaded", list, attributed, at } : { state: "none", at };
+    if (list.length) return { list, attributed };
   } catch {
-    return { state: "none", at };
+    return;
   } finally {
     window.clearTimeout(timer);
   }
@@ -421,7 +471,15 @@ function repaintRow(channel: LiveGuideChannel): void {
   if (view !== "guide") return;
   const node = [...document.querySelectorAll<HTMLElement>("[data-row]")].find((n) => n.dataset.row === keyOf(channel));
   const target = node?.querySelector<HTMLElement>(".live-track");
-  if (target) target.innerHTML = track(channel, Date.now());
+  if (!target) return;
+  const focus = document.activeElement instanceof HTMLElement && target.contains(document.activeElement)
+    ? document.activeElement.dataset : undefined;
+  target.innerHTML = track(channel, Date.now());
+  if (focus) {
+    const same = [...target.querySelectorAll<HTMLElement>("[data-action]")].find(link =>
+      link.dataset.action === focus.action && link.dataset.start === focus.start);
+    (same ?? target.querySelector<HTMLElement>('[data-action="live-open"]'))?.focus({ preventScroll: true });
+  }
 }
 
 // ---- Typed channel numbers (the guide only) ---------------------------------------------------------------------------
