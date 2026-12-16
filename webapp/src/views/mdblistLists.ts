@@ -158,13 +158,15 @@ async function readRow(snapshot: Snapshot, storageKey: string, id: number, key: 
   // Another toggle can stop the entire snapshot while this request is in flight. A late
   // authorisation refusal must still clear private rows, even if the quota ran out first.
   const refused = !result.ok && (result.failure === "invalidKey" || result.failure === "forbidden");
-  if ((!selected() || stopped()) && !refused) return true;
+  if (stopped() && !refused) return true;
   if (result.ok) {
-    if (!result.value.partialFailure || !snapshot.rows.has(id)) snapshot.rows.set(id, listPosterItems(result.value.entries));
+    if (selected() && (!result.value.partialFailure || !snapshot.rows.has(id))) {
+      snapshot.rows.set(id, listPosterItems(result.value.entries));
+    }
     snapshot.quota = result.value.quota ?? snapshot.quota;
   }
   const failure = !result.ok ? result.failure : snapshot.quota?.remaining === 0 ? "dailyLimit" : result.value.partialFailure;
-  if (!failure) return false;
+  if (!failure || (!selected() && failure !== "dailyLimit" && failure !== "rateLimited")) return false;
   snapshot.rowFailure = failure;
   if (refused) {
     snapshot.lists = [];

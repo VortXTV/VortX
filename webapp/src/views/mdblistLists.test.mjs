@@ -393,3 +393,23 @@ test("hiding a row while its first page loads stops the next cursor", async () =
   assert.equal(requests.length, 2);
   assert.doesNotMatch(section.innerHTML, /tt7654321|tt2049403/);
 });
+
+test("a hidden row still accounts for the last allowed request", async () => {
+  let release;
+  const { view, requests } = await setup({ scope: "opt-out-limit", answer: async (url) => {
+    const { pathname } = new URL(url);
+    if (pathname === "/lists/user") return myListsResponse();
+    if (pathname === "/lists/101/items") return new Promise(resolve => { release = () => resolve(listReply(fixture.items.pages[0], 0)); });
+    return listReply(fixture.items.pages[1]);
+  } });
+  const section = renderLibrary(view, libraryHost());
+  await flush();
+  section.querySelector("[data-mdblist-list]").click();
+  section.querySelector("[data-mdblist-list]").click();
+  release();
+  await flush();
+  section.querySelectorAll("[data-mdblist-list]")[1].click();
+  await flush();
+  assert.equal(requests.length, 2);
+  assert.ok(section.innerHTML.includes(fixture.copy.dailyLimit));
+});

@@ -309,16 +309,16 @@ internal class MdbListMyListsModel(
                 id in _state.value.shownIds
             }
             if (!stillAuthorised()) return
-            if (id !in _state.value.shownIds) continue
             val failure = when (read) {
                 is MdbListResult.Success -> {
                     _state.update { it.copy(quota = read.value.quota ?: it.quota) }
-                    val items = resolve(read.value.entries)
-                    if (!stillAuthorised()) return
-                    if (id !in _state.value.shownIds) continue
-                    if (read.value.partialFailure == null || id !in rows) {
-                        if (items.isEmpty()) rows.remove(id) else rows[id] = catalog(list, items)
-                        publishRows()
+                    if (id in _state.value.shownIds && (read.value.partialFailure == null || id !in rows)) {
+                        val items = resolve(read.value.entries)
+                        if (!stillAuthorised()) return
+                        if (id in _state.value.shownIds) {
+                            if (items.isEmpty()) rows.remove(id) else rows[id] = catalog(list, items)
+                            publishRows()
+                        }
                     }
                     if (read.value.quota?.remaining == 0) MdbListFailure.DAILY_LIMIT else read.value.partialFailure
                 }
@@ -326,12 +326,14 @@ internal class MdbListMyListsModel(
             }
             _state.update { it.copy(loadingRows = it.loadingRows - id) }
             if (failure == null) continue
+            val limited = failure == MdbListFailure.DAILY_LIMIT || failure == MdbListFailure.RATE_LIMITED
+            if (!limited && id !in _state.value.shownIds) continue
             _state.update { it.copy(rowFailure = failure, quota = spent(it.quota, failure)) }
             if (failure == MdbListFailure.INVALID_KEY || failure == MdbListFailure.FORBIDDEN) {
                 revoke(failure)
                 break
             }
-            if (failure == MdbListFailure.DAILY_LIMIT || failure == MdbListFailure.RATE_LIMITED) break
+            if (limited) break
         }
         if (rowMode == RowMode.ALL && _state.value.rowFailure == null) lastRowsRefresh = clock()
     }

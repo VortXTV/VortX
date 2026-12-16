@@ -301,17 +301,17 @@ final class MDBListMyListsModel: ObservableObject {
                 self.isCurrent(ticket) && self.isShown(id)
             }
             guard isCurrent(ticket) else { return }
-            guard isShown(id) else { continue }
             let failure: MDBListFailure?
             switch result {
             case .success(let read):
                 quota = read.quota ?? quota
-                let items = await ListImport.resolve(read.entries.map(Self.rawEntry))
-                guard isCurrent(ticket) else { return }
-                guard isShown(id) else { continue }
-                if read.partialFailure == nil || rows[id] == nil {
-                    rows[id] = items.isEmpty ? nil : Self.catalog(for: list, items: items)
-                    publishRows()
+                if isShown(id), read.partialFailure == nil || rows[id] == nil {
+                    let items = await ListImport.resolve(read.entries.map(Self.rawEntry))
+                    guard isCurrent(ticket) else { return }
+                    if isShown(id) {
+                        rows[id] = items.isEmpty ? nil : Self.catalog(for: list, items: items)
+                        publishRows()
+                    }
                 }
                 failure = read.quota?.remaining == 0 ? .dailyLimit : read.partialFailure
             case .failure(let error):
@@ -319,13 +319,15 @@ final class MDBListMyListsModel: ObservableObject {
             }
             loadingRows.remove(id)
             guard let failure else { continue }
+            let limited = failure == .dailyLimit || failure == .rateLimited
+            guard limited || isShown(id) else { continue }
             rowFailure = failure
             quota = Self.spent(quota, failure)
             if failure == .invalidKey || failure == .forbidden {
                 revoke(failure)
                 break
             }
-            if failure == .dailyLimit || failure == .rateLimited { break }
+            if limited { break }
         }
         if rowMode == .all, rowFailure == nil { lastRowsRefresh = Date() }
     }

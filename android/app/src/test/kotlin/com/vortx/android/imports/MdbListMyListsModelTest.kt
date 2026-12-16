@@ -244,6 +244,29 @@ class MdbListMyListsModelTest {
         }
     }
 
+    @Test fun `an in-flight response still accounts for exhausted quota after hiding the row`() = runTest {
+        for (error in listOf(null, 1, 7)) {
+            val release = CompletableDeferred<Unit>()
+            val harness = Harness(this, shown = listOf(101, 102)) { url ->
+                if (url.contains("/101/items")) {
+                    release.await()
+                    if (error == null) MdbListHttpResponse(200, mapOf("X-RateLimit-Remaining" to "0"), fixtureResponse(url).body)
+                    else response(fixture.getJSONArray("errors").getJSONObject(error))
+                } else fixtureResponse(url)
+            }
+            harness.model.start(harness.revision)
+            advanceUntilIdle()
+            harness.model.setShown(101, false)
+            advanceUntilIdle()
+            release.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(2, harness.requests.size)
+            assertTrue(harness.rows.isEmpty())
+            assertEquals(if (error == 7) MdbListFailure.RATE_LIMITED else MdbListFailure.DAILY_LIMIT,
+                harness.model.state.value.rowFailure)
+        }
+    }
+
     @Test fun `a toggle waiting for the key cannot restore a revoked choice`() = runTest {
         val release = CompletableDeferred<Unit>()
         val harness = Harness(this, shown = listOf(101)) { url ->
