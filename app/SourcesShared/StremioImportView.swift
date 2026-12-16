@@ -82,7 +82,8 @@ struct StremioImportView: View {
     @State private var work: Task<Void, Never>?
 
     var body: some View {
-        Group {
+        // Keep cancellation on one stable container. A retry removes the summary while the form stays visible.
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
             if !profiles.needsPicker, let editor = core.captureNativeAddonEditTarget(requirePublishedOrder: false) {
                 let shown = draft.flatMap { core.nativeAddonEditorIsCurrent($0.owner) ? $0 : nil }
                 Text("Paste one add-on manifest link per line. JavaScript provider lists are not supported.")
