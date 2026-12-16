@@ -19,8 +19,13 @@ enum DebridService: String, CaseIterable { case torBox }
 
 /// No installed origins in this ranking fixture. A persisted binding cannot
 /// become a standalone stream merely because no matching add-on is attached.
-@MainActor final class CoreBridge {
+#if !VORTX_GUARDED_METADATA_PRESENTATION
+@MainActor final class CoreBridge {}
+#endif
+@MainActor extension CoreBridge {
     static let shared = CoreBridge()
+    func installedDebridGeneration() -> UUID? { nil }
+    func installedDebridChoice(for transport: String, generation: UUID) -> InstalledDebridAccess.Selection? { nil }
     func restoredDebridID(slot: String?, service: DebridService) -> UUID? {
         slot == nil ? nil : InstalledDebridAccess.unresolved
     }
