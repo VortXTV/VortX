@@ -295,6 +295,11 @@ final class LiveGuideModel: ObservableObject {
             let remaining = rows.filter { $0.end > now }
             return remaining.isEmpty ? nil : .loaded(remaining)
         }
+
+        func hasRemaining(at now: Date) -> Bool {
+            guard case let .loaded(rows) = self, let last = rows.last else { return false }
+            return last.end > now
+        }
     }
 
     @Published private(set) var schedules: [LiveGuideChannel: Schedule] = [:]
@@ -335,7 +340,14 @@ final class LiveGuideModel: ObservableObject {
         let now = clock()
         if let attempt = attempts[channel] {
             let interval = attempt.failed ? Self.retryAfter : Self.freshFor
-            if (0..<interval).contains(now.timeIntervalSince(attempt.at)) { return }
+            if (0..<interval).contains(now.timeIntervalSince(attempt.at)) {
+                if attempt.failed {
+                    let retained = schedules[channel]?.unexpired(at: now) ?? .unavailable
+                    if schedules[channel] != retained { schedules[channel] = retained }
+                    return
+                }
+                if schedules[channel]?.hasRemaining(at: now) == true { return }
+            }
         }
         pending[channel] = UUID()
         let retained = attempts[channel].map { now >= $0.at } == true ? schedules[channel]?.unexpired(at: now) : nil
@@ -383,7 +395,7 @@ final class LiveGuideModel: ObservableObject {
                 guard self.current() else { self.retire(); return }
                 guard self.listed(channel) else { self.discard(channel); return }
                 let finished = self.clock()
-                let result: Schedule = response.unexpired(at: finished) == nil ? .unavailable : response
+                let result: Schedule = response.hasRemaining(at: finished) ? response : .unavailable
                 self.pending[channel] = nil
                 self.attempts[channel] = (finished, result == .unavailable)
                 // A timeout changes the retry deadline, never the end of an on-air programme.

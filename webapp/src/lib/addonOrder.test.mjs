@@ -1859,6 +1859,28 @@ test("Live guide only polls intersecting rows and preserves keyboard focus throu
   assert.doesNotMatch(host.innerHTML, /secret-Charlie/);
 });
 
+test("Live guide refreshes an exhausted success and rolls the on-air marker without reloading a healthy listing", async t => {
+  const reads = [];
+  const guide = await openRetryGuide(t, async url => {
+    if (String(url).includes("/catalog/")) return Response.json({ metas:
+      ["one", "two"].map(id => ({ type: "tv", id, name: id })) });
+    const id = String(url).includes("one.json") ? "one" : "two";
+    reads.push(id);
+    return Response.json({ meta: { id, type: "tv", videos: id === "one"
+      ? [{ id: "a", title: "Ends soon", released: "2027-01-15T07:02:00Z" }]
+      : [{ id: "b", title: "Morning", released: "2027-01-15T08:00:00Z" },
+         { id: "c", title: "Later", released: "2027-01-15T08:02:00Z" }] } });
+  });
+  guide.after(120_000);
+  await tick();
+  const tracks = host.querySelectorAll(".live-track");
+  assert.doesNotMatch(tracks[0].textContent, /Ends soon/);
+  assert.match(tracks[1].querySelector(".on-air").textContent, /Later/);
+  guide.after(29_999);
+  await tick();
+  assert.deepEqual(reads, ["one", "two", "one"]);
+});
+
 async function livePaging(t, providers, reply) {
   const api = await import("../views/live.ts");
   const initial = { fetch: globalThis.fetch, hash: location.hash, timer: window.setTimeout };

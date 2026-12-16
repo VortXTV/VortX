@@ -284,5 +284,20 @@ enum LiveGuideTests {
         await drain()
         check("reopening the guide can read a previously cancelled station",
               requests.count == 5 && mounted.schedules[six[0]] != nil)
+
+        now = base.addingTimeInterval(4_199)
+        requests = []
+        let ending = model()
+        ending.request(a)
+        await drain()
+        now = base.addingTimeInterval(4_200)
+        for _ in 0..<10 { ending.request(a) }
+        await drain()
+        check("the last programme ending reopens a recent success before the normal cache interval",
+              requests.count == 2 && ending.schedules[a] == .unavailable)
+        now = now.addingTimeInterval(29)
+        ending.request(a)
+        await drain()
+        check("an empty replacement keeps the failure quiet period", requests.count == 2)
     }
 }

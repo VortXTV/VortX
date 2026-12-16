@@ -34,6 +34,7 @@ let favouritesOnly = false;
 let guideSpan: LiveGuideWindow = guideWindow(Date.now(), GUIDE_HOURS);
 // Channel IDs can be reused by a different installation or viewer. Each loaded guide owns its own previews.
 const schedules = new WeakMap<LiveGuideChannel, Schedule>();
+const nextChange = new WeakMap<LiveGuideChannel, number>();
 const pending = new WeakSet<LiveGuideChannel>();
 const visibleRows = new Set<LiveGuideChannel>();
 let rowObserver: IntersectionObserver | undefined;
@@ -424,7 +425,9 @@ function track(channel: LiveGuideChannel, now: number): string {
     data-key="${escapeHtml(keyOf(channel))}"><span class="live-cell-title">${label}</span></a>`;
   if (!schedule) return open("Loading the schedule");
   if (schedule.state === "none") return open(`Watch ${escapeHtml(channel.name)}`);
-  const stale = schedule.failedAt !== undefined || now - schedule.at >= SCHEDULE_FRESH_MS;
+  const next = schedule.list.find(p => p.end > now);
+  nextChange.set(channel, next ? (now < next.start ? next.start : next.end) : Infinity);
+  const stale = !next || schedule.failedAt !== undefined || now - schedule.at >= SCHEDULE_FRESH_MS;
   const list = now < schedule.at ? [] : stale ? schedule.list.filter(p => p.end > now) : schedule.list;
   const laid = segments(cells(list, guideSpan, 100 / ((guideSpan.end - guideSpan.start) / 60_000), 1.5));
   if (!laid.some((s) => s.kind === "cell")) return open("Nothing listed in this window");
@@ -485,7 +488,12 @@ function requestSchedule(channel: LiveGuideChannel): void {
   if (previous) {
     const failed = previous.state === "none" ? previous.at : previous.failedAt;
     const age = now - (failed ?? previous.at);
-    if (age >= 0 && age < (failed === undefined ? SCHEDULE_FRESH_MS : SCHEDULE_RETRY_MS)) return;
+    const exhausted = previous.state === "loaded" && previous.list[previous.list.length - 1].end <= now;
+    if (age >= 0 && age < (failed === undefined ? SCHEDULE_FRESH_MS : SCHEDULE_RETRY_MS) &&
+        (failed !== undefined || !exhausted)) {
+      if (previous.state === "loaded" && now >= (nextChange.get(channel) ?? Infinity)) repaintRow(channel);
+      return;
+    }
   }
   pending.add(channel);
   if (previous?.state === "loaded" && (now < previous.at || previous.list.some(p => p.end <= now))) {

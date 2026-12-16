@@ -282,7 +282,15 @@ class LiveGuideLoader(
         val previous = attempts[key]
         if (previous != null) {
             val interval = if (previous.failed) RETRY_AFTER_MS else FRESH_FOR_MS
-            if (nowMs - previous.at in 0L until interval) return
+            if (nowMs - previous.at in 0L until interval) {
+                if (previous.failed) {
+                    val retained = unexpired(key, nowMs) ?: Schedule.Unavailable
+                    if (_schedules.value[key] != retained) _schedules.update { it + (key to retained) }
+                    return
+                }
+                val rows = (_schedules.value[key] as? Schedule.Loaded)?.programmes
+                if (rows?.lastOrNull()?.endMs?.let { it > nowMs } == true) return
+            }
         }
         if (!pending.add(key)) return
         val retained = if (previous != null && nowMs >= previous.at) unexpired(key, nowMs) else null

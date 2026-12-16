@@ -334,6 +334,25 @@ class LiveGuideTest {
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `a recent success expires with its final programme but a failure keeps its own cooldown`() = runTest {
+        var now = base + 70 * 60_000 - 1
+        var reads = 0
+        val loader = LiveGuideLoader(this, clock = { now }) { reads++; response("Ends soon") }
+        loader.request(firstProvider)
+        advanceUntilIdle()
+        assertTrue(loader.schedules.value[firstProvider.stationKey] is LiveGuideLoader.Schedule.Loaded)
+        now++
+        repeat(8) { loader.request(firstProvider) }
+        advanceUntilIdle()
+        assertEquals(2, reads)
+        assertEquals(LiveGuideLoader.Schedule.Unavailable, loader.schedules.value[firstProvider.stationKey])
+        now += 29_999
+        loader.request(firstProvider)
+        advanceUntilIdle()
+        assertEquals(2, reads)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun `a replaced board cannot reconcile removed stations or start a queued read before recomposition`() = runTest {
         var board = 1
         val issued = board
