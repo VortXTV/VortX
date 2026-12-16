@@ -600,7 +600,11 @@ internal class NativeCatalogRepository(
     private fun action(type: String) = JSONObject().put("type", type)
     private fun library(read: VortxNativeRead) = read.state.getJSONObject("libraries").getJSONObject(read.owner.profileID)
     private fun profile(read: VortxNativeRead) = read.state.getJSONObject("roster").getJSONObject("profiles").getJSONObject(read.owner.profileID)
-    private fun addonOwner(read: VortxNativeRead): String = if (profile(read).getString("addons") == "share_primary") read.owner.scope.ownerProfileID else read.owner.profileID
+    private fun addonOwner(read: VortxNativeRead): String = when (profile(read).getString("addons")) {
+        "own" -> read.owner.profileID
+        "share_primary" -> read.owner.scope.ownerProfileID
+        else -> error("Unknown add-on owner")
+    }
     private fun addonDescriptors(read: VortxNativeRead): List<JSONObject> = addonDescriptors(session(), read)
     /** Use the caller's captured Session. Xperience never resolves through a late sessionProvider sample. */
     private fun addonDescriptors(session: VortxNativeSession, read: VortxNativeRead): List<JSONObject> {
@@ -2095,7 +2099,7 @@ internal class NativeCatalogRepository(
                 val result = attempt {
                     mounted.withCurrentRead { read ->
                         check(mounted.addonViewer.value === token && session() === mounted)
-                        check(profile(read).getString("addons") in setOf("share_primary", "own"))
+                        checkAddonViewer(read)
                         val main = read.owner.profileID == read.owner.scope.ownerProfileID
                         AddonViewer(addonOwner(read) == read.owner.profileID, addonEditor(token), token,
                             if (main) read.owner.scope.digest else null) {
@@ -2119,8 +2123,15 @@ internal class NativeCatalogRepository(
         override suspend fun applyAddonOrder(transportUrls: List<String>) =
             this@NativeCatalogRepository.applyAddonOrder(transportUrls, token)
     }
+    private fun checkAddonViewer(read: VortxNativeRead) {
+        val viewer = profile(read)
+        check(!viewer.optBoolean("deleted") && !viewer.getJSONObject("parental").getBoolean("kids")) {
+            "This profile cannot manage add-ons"
+        }
+    }
     private fun VortxNativeSession.addonRead(token: Any?) = withCurrentRead { read ->
         check(token == null || addonViewer.value === token) { "Add-on viewer changed. Reopen Add-ons." }
+        checkAddonViewer(read)
         read
     }
     private class AddonManagementOwner(
@@ -2210,11 +2221,14 @@ internal class NativeCatalogRepository(
     private suspend fun removeAddon(addon: InstalledAddon, token: Any?) = attempt {
         val session = session(); val read = session.addonRead(token)
         check(addonOwner(read) == read.owner.profileID) { "Shared profiles customize visibility; remove add-ons from the owner profile" }
-        if (token != null) {
-            val current = installedAddonRows(read, addonDescriptors(session, read))
-            check(!addon.isProtected && current.singleOrNull { it.transportUrl == addon.transportUrl } == addon) {
-                "Add-on changed. Reload installed add-ons."
-            }
+        // A direct cleanup must review the same live installation as a card action.
+        // Compare the full descriptor including unknown extensions, ignoring JSON object key order.
+        val key = AddonOrder.normalize(addon.transportUrl)
+        val current = installedAddonRows(read, addonDescriptors(session, read))
+            .singleOrNull { AddonOrder.normalize(it.transportUrl) == key }
+        check(current != null && !current.isProtected && current.copy(rawDescriptorJson = addon.rawDescriptorJson) == addon &&
+            NativeHostPreferences.equal(JSONObject(current.rawDescriptorJson), JSONObject(addon.rawDescriptorJson))) {
+            "Add-on changed. Reload installed add-ons."
         }
         session.dispatch(listOf(action("remove_addon").put("profileId", addonOwner(read)).put("transportUrl", addon.transportUrl)), read.owner); Unit
     }

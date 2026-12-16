@@ -288,6 +288,32 @@ class NativeRepositoryMutationJniTest {
         open(store, transport).use { session -> assertTrue(NativeCatalogRepository { session }.installedAddons().getOrThrow()[1].isDisabled) }
     }
 
+    @Test fun `direct removal honours the exact reviewed installation and keeps configured peers`() = runBlocking {
+        val store = Store(); val transport = Transport()
+        open(store, transport).use { session ->
+            val repository = NativeCatalogRepository { session }
+            val first = "https://same.invalid/Case/manifest.json"
+            val second = "https://same.invalid/case/manifest.json"
+            install(session, first)
+            install(session, second)
+            val row = repository.installedAddons().getOrThrow().single { it.transportUrl == first }
+            val previous = JSONObject(row.rawDescriptorJson).apply {
+                getJSONObject("manifest").put("futureField", "other")
+            }
+            val before = store.value
+            assertTrue(repository.removeAddon(row.copy(rawDescriptorJson = previous.toString())).isFailure)
+            assertTrue(repository.removeAddon(row.copy(rawDescriptorJson = "bad")).isFailure)
+            assertTrue(repository.removeAddon(row.copy(isProtected = true)).isFailure)
+            assertEquals(before, store.value)
+            repository.removeAddon(row).getOrThrow()
+            val committed = store.value
+            assertTrue(repository.removeAddon(row).isFailure)
+            assertEquals(committed, store.value)
+            assertEquals(second, repository.installedAddons().getOrThrow().single().transportUrl)
+            assertEquals(0, transport.calls)
+        }
+    }
+
     @Test fun `invalid failed protected and stale addon replacements preserve original state`() = runBlocking {
         val store = Store(); val transport = Transport()
         open(store, transport).use { session ->

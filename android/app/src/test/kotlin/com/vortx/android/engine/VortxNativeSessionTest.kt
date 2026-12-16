@@ -822,6 +822,20 @@ class VortxNativeSessionTest {
         try { assertEquals(2, values.await().size); assertEquals(2, contexts.await().size) } finally { current!!.close() }
     }
 
+    @Test fun `removing an absent row never submits a tombstone even without an editor token`() = runBlocking {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val main = requireNotNull(repo.addonViewers().first())
+            val previous = runtime.dispatched
+            val stale = com.vortx.android.model.InstalledAddon("https://example.invalid/old/manifest.json",
+                "First", rawDescriptorJson = "{}")
+            assertTrue(repo.removeAddon(stale).isFailure)
+            assertTrue(main.repo.removeAddon(stale).isFailure)
+            assertEquals(previous, runtime.dispatched)
+        }
+    }
+
     @Test fun `shared add-on viewer can read and sort locally but cannot change Main or follow a profile switch`() = runBlocking {
         open().use { session ->
             val repository = NativeCatalogRepository { session }
