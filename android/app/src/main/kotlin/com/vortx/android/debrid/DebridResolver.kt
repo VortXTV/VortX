@@ -553,28 +553,49 @@ internal class DebridResolver(
             val env = requestForOwner(owner) {
                 getJson("$TORBOX_BASE/checkcached?hash=${enc(joined)}&format=list&list_files=true", apiKey)
             }
-            val data = env.optJSONArray("data") ?: continue
-            for (i in 0 until data.length()) {
-                val c = data.optJSONObject(i) ?: continue
-                val h = c.optString("hash").lowercase()
-                if (h.isNotEmpty()) out[h] = torBoxCachedFiles(c.optJSONArray("files"))
-            }
+            mergeTorBoxCache(env, chunk, out)
         }
         return out
+    }
+
+    private fun mergeTorBoxCache(
+        env: JSONObject, chunk: List<String>, out: MutableMap<String, List<DebridFile>>,
+    ) {
+        if (env.opt("success") != true) throw DebridException.NotReady
+        val data = env.optJSONArray("data") ?: throw DebridException.NotReady
+        val requested = chunk.toHashSet()
+        for (i in 0 until data.length()) {
+            val row = data.optJSONObject(i) ?: throw DebridException.NotReady
+            val hash = (row.opt("hash") as? String)?.lowercase() ?: throw DebridException.NotReady
+            if (hash !in requested) continue
+            // Keep duplicates unconfirmed even if a third record looks valid.
+            out[hash] = if (hash in out) emptyList() else torBoxCachedFiles(row.optJSONArray("files"))
+        }
     }
 
     private fun torBoxCachedFiles(arr: JSONArray?): List<DebridFile> {
         if (arr == null) return emptyList()
         val out = ArrayList<DebridFile>(arr.length())
+        val ids = HashSet<Int>()
         for (i in 0 until arr.length()) {
-            val f = arr.optJSONObject(i) ?: continue
+            val f = arr.optJSONObject(i) ?: return emptyList()
+            val id = f.opt("id") as? Int ?: return emptyList()
+            val size = if (f.isNull("size")) 0L else when (val bytes = f.opt("size")) {
+                is Long -> bytes
+                is Int -> bytes.toLong()
+                else -> return emptyList()
+            }
+            if (id < 0 || !ids.add(id) || size < 0 ||
+                (!f.isNull("name") && f.opt("name") !is String) ||
+                (!f.isNull("short_name") && f.opt("short_name") !is String) ||
+                (!f.isNull("mimetype") && f.opt("mimetype") !is String)) return emptyList()
             val name = f.optStringOrNull("name").orEmpty()
             val shortName = f.optStringOrNull("short_name").orEmpty()
             out += DebridFile(
-                id = f.optInt("id", i),
+                id = id,
                 name = name.ifEmpty { shortName },
                 shortName = shortName.ifEmpty { name.substringAfterLast('/') },
-                size = f.optLong("size", 0L),
+                size = size,
                 mimetype = f.optStringOrNull("mimetype"),
             )
         }
@@ -1079,12 +1100,7 @@ internal class DebridResolver(
                             apiKey,
                         )
                     }
-                    val data = env.optJSONArray("data") ?: continue
-                    for (i in 0 until data.length()) {
-                        val c = data.optJSONObject(i) ?: continue
-                        val h = c.optString("hash").lowercase()
-                        if (h.isNotEmpty()) out[h] = torBoxCachedFiles(c.optJSONArray("files"))
-                    }
+                    mergeTorBoxCache(env, chunk, out)
                 }
                 out.takeIf { keys.isCurrent(owner) }.orEmpty()
             }

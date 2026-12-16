@@ -73,6 +73,17 @@ struct DebridFile: Sendable, Equatable {
     let size: Int64
     let mimetype: String?
 
+    /// A second record for the same hash cannot overwrite conflicting evidence.
+    /// Keep an empty entry so further duplicates stay unconfirmed for this round.
+    static func recordCacheHit(_ files: [DebridFile], hash: String, requested: Set<String>,
+                               in hits: inout [String: [DebridFile]]) {
+        let key = hash.lowercased()
+        guard !key.isEmpty, requested.contains(key) else { return }
+        var ids = Set<Int>()
+        let valid = hits[key] == nil && files.allSatisfy { $0.id >= 0 && $0.size >= 0 && ids.insert($0.id).inserted }
+        hits[key] = valid ? files : []
+    }
+
     var isVideo: Bool {
         let archives = ["rar", "zip", "7z", "tar", "gz", "bz2", "xz", "iso", "nzb"]
         guard ![name, shortName].contains(where: { archives.contains(($0 as NSString).pathExtension.lowercased()) }) else {
@@ -552,8 +563,10 @@ actor TorBoxResolver: DebridResolving {
             let encoded = joined.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? joined
             guard let url = URL(string: "\(Self.base)/checkcached?hash=\(encoded)&format=list&list_files=true") else { continue }
             let env: Envelope<[Cached]> = try await get(url)
-            for c in env.data ?? [] {
-                out[c.hash.lowercased()] = (c.files ?? []).map(file(from:))
+            guard env.success, let rows = env.data else { throw DebridError.providerError("Invalid cache response") }
+            let requested = Set(chunk.map { $0.lowercased() })
+            for row in rows {
+                DebridFile.recordCacheHit((row.files ?? []).map(file(from:)), hash: row.hash, requested: requested, in: &out)
             }
         }
         return out
@@ -877,8 +890,10 @@ actor TorBoxUsenetResolver {
             let encoded = joined.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? joined
             guard let url = URL(string: "\(Self.base)/checkcached?hash=\(encoded)&format=list&list_files=true") else { continue }
             let env: Envelope<[Cached]> = try await get(url)
-            for c in env.data ?? [] {
-                out[c.hash.lowercased()] = (c.files ?? []).map(file(from:))
+            guard env.success, let rows = env.data else { throw DebridError.providerError("Invalid cache response") }
+            let requested = Set(chunk.map { $0.lowercased() })
+            for row in rows {
+                DebridFile.recordCacheHit((row.files ?? []).map(file(from:)), hash: row.hash, requested: requested, in: &out)
             }
         }
         return out
