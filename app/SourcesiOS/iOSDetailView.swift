@@ -4581,6 +4581,10 @@ struct iOSDetailView: View {
                                                             inset: Theme.Space.md, spacing: Theme.Space.md)
             VStack(alignment: .leading, spacing: Theme.Space.md) {
                 episodeHeader(videos, count: visibleEpisodes.count)
+                if let meta, meta.type == "series" {
+                    SeriesSubtitleDetailControl(series: meta.id, title: meta.name)
+                        .id("series-subtitles-" + meta.id)
+                }
 
                 // Always render the season chips (even single-season): they host the per-season /
                 // whole-series Mark-Watched menu (long-press), the same as tvOS.

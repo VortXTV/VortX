@@ -62,6 +62,23 @@ class SeriesSubtitleContinuityTest {
     }
 
     @Test
+    fun resetReturnsThisSeriesToTheCurrentProfileWithoutChangingAnotherSeries() {
+        val memory = store()
+        val policy = prefs(TrackPreferences.ForcedPolicy.ALWAYS)
+        memory.recordOff("first")
+        memory.recordOff("second")
+        val selected = requireNotNull(memory.review("first"))
+        val before = SeriesSubtitleContinuity.decide(nextAudio, nextSubs, policy, selected.choice)
+        assertEquals(SeriesSubtitleContinuity.Source.SERIES_MEMORY, before.source)
+        assertFalse(before.visible)
+        assertTrue(memory.reset(selected, "first") { true })
+        val after = SeriesSubtitleContinuity.decide(nextAudio, nextSubs, policy, memory.choice("first"))
+        assertEquals(SeriesSubtitleContinuity.decide(nextAudio, nextSubs, policy, null), after)
+        assertEquals(SeriesSubtitleContinuity.Source.POLICY, after.source)
+        assertEquals(false, memory.choice("second")?.enabled)
+    }
+
+    @Test
     fun missingRememberedLanguageFetchesExternalInThatLanguageDespiteThePolicyVeto() {
         val choice = SeriesSubtitleChoice(true, "es", SeriesSubtitleChoice.Kind.ADDON, false, 0.0)
         val decision = SeriesSubtitleContinuity.decide(nextAudio, nextSubs, prefs(TrackPreferences.ForcedPolicy.FORCED), choice)

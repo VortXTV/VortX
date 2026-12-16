@@ -123,6 +123,57 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
               SeriesSubtitleMemory.choice(for: series)?.language == "en"
                 && SeriesSubtitleMemory.choice(for: series)?.enabled == false)
 
+        // Opening the review is read-only, including when the previously hidden language is available.
+        do {
+            let key = "reset-series"
+            SeriesSubtitleMemory.recordOn(seriesKey: key, language: "eng", kind: .embedded, forced: false)
+            SeriesSubtitleMemory.recordOff(seriesKey: key)
+            let shown = SeriesSubtitleMemory.review(for: key)!
+            let saved = SeriesSubtitleMemory.choice(for: series)
+            check("Off is a local choice even when a remembered language exists", shown.summary == "Off")
+            check("no local choice shows profile defaults", SeriesSubtitleMemory.review(for: "other")?.summary == "Profile defaults")
+            check("closing a review keeps Off", SeriesSubtitleMemory.choice(for: key)?.enabled == false)
+            check("a different show cannot inherit a confirmation", !SeriesSubtitleMemory.reset(shown, for: "other") { true })
+            check("a retired account cannot confirm", !SeriesSubtitleMemory.reset(shown, for: key) { false })
+            var admissions = 0
+            check("a profile change before persistence stops the reset",
+                  !SeriesSubtitleMemory.reset(shown, for: key) {
+                      admissions += 1
+                      return admissions == 1
+                  })
+            check("Off stays active after a refusal", SeriesSubtitleMemory.choice(for: key)?.enabled == false)
+
+            ProfileStore.shared.activeID = profileB
+            SeriesSubtitleMemory.recordOff(seriesKey: key)
+            check("a different viewer cannot confirm", !SeriesSubtitleMemory.reset(shown, for: key) { true })
+            ProfileStore.shared.activeID = profileA
+            SeriesSubtitleMemory.recordOn(seriesKey: key, language: "fr", kind: .addon, forced: true)
+            check("a late confirmation cannot clear a newer selection", !SeriesSubtitleMemory.reset(shown, for: key) { true })
+            let fresh = SeriesSubtitleMemory.review(for: key)!
+            check("forced subtitles are identified", fresh.summary.hasSuffix("(forced)"))
+            SeriesSourceSticky.recordAudio(seriesKey: key, language: "ja")
+            let audioBefore = SeriesSourceSticky.currentSnapshot(for: key)
+            check("reset removes only the reviewed override", SeriesSubtitleMemory.reset(fresh, for: key) { true })
+            check("confirmation cannot be reused", !SeriesSubtitleMemory.reset(fresh, for: key) { true })
+            SeriesSubtitleMemory.invalidateCache()
+            check("no override returns after reloading", SeriesSubtitleMemory.choice(for: key) == nil)
+            check("the other show's hidden track survives", SeriesSubtitleMemory.choice(for: series) == saved)
+            check("a subtitle reset preserves audio and source memory", SeriesSourceSticky.currentSnapshot(for: key) == audioBefore)
+            let resetDecision = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: nextSubs,
+                preferences: forcedOnly, memory: SeriesSubtitleMemory.choice(for: key))
+            check("next playback follows the current profile", resetDecision == SeriesSubtitleContinuity.decide(
+                audio: nextAudio, subtitles: nextSubs, preferences: forcedOnly, memory: nil))
+            ProfileStore.shared.activeID = profileB
+            check("the second profile still remembers Off", SeriesSubtitleMemory.choice(for: key)?.enabled == false)
+            let second = SeriesSubtitleMemory.review(for: key)!
+            check("reset also clears a remembered Off", SeriesSubtitleMemory.reset(second, for: key) { true })
+            let restored = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: nextSubs,
+                preferences: prefs(.always), memory: SeriesSubtitleMemory.choice(for: key))
+            check("the current profile policy applies again after Off", restored.visible && restored.source == .policy)
+
+            ProfileStore.shared.activeID = profileA
+        }
+
         // 3. A subtitle record must never invalidate the prepared next episode: it is a sibling store, outside
         // SeriesSourceSticky's snapshot equality.
         SeriesSourceSticky.record(seriesKey: series, addon: "Fixture source", bingeGroup: "fixture-pack")
@@ -395,6 +446,17 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
             check("\(name) remembers an embedded pick or Off only under the fenced key",
                   source.contains("guard let series = seriesSubtitleMemoryKey else { return }"))
         }
+
+        for path in ["app/SourcesTV/DetailView.swift", "app/SourcesiOS/iOSDetailView.swift"] {
+            let detail = try String(contentsOfFile: path, encoding: .utf8)
+            check("\(path) shows the series subtitle setting on the current metadata", detail.contains(
+                "SeriesSubtitleDetailControl(series: meta.id, title: meta.name"))
+        }
+        let control = try String(contentsOfFile: "app/SourcesShared/SeriesSubtitleDetailControl.swift", encoding: .utf8)
+        check("the device-only reset confirms the original choice and live viewer",
+              control.contains(".confirmationDialog(") && control.contains("SeriesSubtitleMemory.reset(item.review, for: series)")
+                && control.contains("item.owner.isCurrent()") && control.contains("core.metaDetails?.meta?.id == series")
+                && !control.contains("performSeriesSubtitleAction") && !control.contains("markWatched("))
 
         // The host adapter remains an app dependency. Keep the real mutation and publication
         // seams in this source contract, alongside the executable device/transfer checks above.

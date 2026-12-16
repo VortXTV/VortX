@@ -98,6 +98,44 @@ class SeriesSubtitleMemory internal constructor(
         return decoded[seriesKey]
     }
 
+    internal class Review(
+        val seriesKey: String, val profile: String, val ownerTag: String, val choice: SeriesSubtitleChoice?,
+    ) {
+        val summary: String
+            get() {
+                val value = choice ?: return "Profile defaults"
+                if (!value.enabled) return "Off"
+                val code = value.language?.takeIf { it.length in 2..3 && it.all { c -> c in 'a'..'z' } }
+                val name = code?.let { java.util.Locale.forLanguageTag(it).displayLanguage } ?: "On"
+                return if (value.forced) "$name (forced)" else name
+            }
+    }
+
+    internal fun review(seriesKey: String): Review? {
+        val tag = confirmedOwnerTag() ?: return null
+        val profile = profile()
+        if (seriesKey.isBlank()) return null
+        val choice = choice(seriesKey)
+        return Review(seriesKey, profile, tag, choice).takeIf { profile == profile() && tag == confirmedOwnerTag() }
+    }
+
+    /** Read the persisted row again in case a player changed it while confirmation was open. */
+    internal fun reset(review: Review, seriesKey: String, current: () -> Boolean): Boolean {
+        fun admitted() = review.profile == profile() && review.ownerTag == confirmedOwnerTag() && current()
+        if (review.seriesKey != seriesKey || review.choice == null || !admitted()) return false
+        return synchronized(processLock) {
+            val key = storageKey(review.profile)
+            val raw = persistence.read(key) ?: return@synchronized false
+            val updated = runCatching {
+                if (decodeOwned(raw, review.ownerTag)[seriesKey] != review.choice) return@synchronized false
+                JSONObject(raw).apply { remove(seriesKey) }.toString()
+            }.getOrNull() ?: return@synchronized false
+            if (!admitted() || !persistence.write(key, updated)) return@synchronized false
+            processRevision += 1L
+            true
+        }
+    }
+
     /** The viewer explicitly turned a subtitle on. */
     fun recordOn(seriesKey: String, language: String?, kind: SeriesSubtitleChoice.Kind, forced: Boolean) =
         store(seriesKey) { SeriesSubtitleChoice(true, canonicalLanguage(language), kind, forced, referenceSeconds()) }

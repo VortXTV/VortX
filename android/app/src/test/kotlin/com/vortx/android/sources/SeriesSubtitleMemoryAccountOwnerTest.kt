@@ -26,8 +26,13 @@ import org.junit.Test
 class SeriesSubtitleMemoryAccountOwnerTest {
     private class MemoryPersistence : SeriesSourceStickyPersistence {
         val values = mutableMapOf<String, String>()
+        var writable = true
         override fun read(key: String): String? = values[key]
-        override fun write(key: String, value: String): Boolean { values[key] = value; return true }
+        override fun write(key: String, value: String): Boolean {
+            if (!writable) return false
+            values[key] = value
+            return true
+        }
         override fun contains(key: String): Boolean = key in values
     }
 
@@ -45,6 +50,57 @@ class SeriesSubtitleMemoryAccountOwnerTest {
     // A new process: nobody is confirmed as the owner yet.
     @Before fun launch() = LastStreamStore.resetOwnerForTest()
     @After fun quit() = LastStreamStore.resetOwnerForTest()
+
+    @Test fun `reset on this device removes only the reviewed show and retires other player caches`() {
+        LastStreamStore.activateAccount("account-a")
+        val player = memory()
+        val detail = memory()
+        player.recordOn("first", "eng", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)
+        player.recordOff("first")
+        val shown = requireNotNull(detail.review("first"))
+        assertEquals("Off", shown.summary)
+        assertEquals(false, player.choice("first")?.enabled)
+        assertEquals("Profile defaults", detail.review("second")?.summary)
+        player.recordOn("second", "jpn", SeriesSubtitleChoice.Kind.ADDON, forced = true)
+        val other = player.choice("second")
+        val extra = JSONObject(persistence.values.getValue(ownerKey))
+        extra.put("future-format", JSONObject().put("unknown", 9))
+        persistence.values[ownerKey] = extra.toString()
+        assertTrue(detail.reset(shown, "first") { true })
+        assertNull(player.choice("first"))
+        assertEquals(other, memory().choice("second"))
+        assertEquals(9, JSONObject(persistence.values.getValue(ownerKey)).getJSONObject("future-format").getInt("unknown"))
+        assertFalse("confirmation is one-use", detail.reset(shown, "first") { true })
+    }
+
+    @Test fun `stale or refused subtitle resets never overwrite an active choice`() {
+        val detail = memory()
+        assertNull(detail.review("first"))
+        LastStreamStore.activateAccount("account-a")
+        detail.recordOff("first")
+        val shown = requireNotNull(detail.review("first"))
+        val original = persistence.values.getValue(ownerKey)
+        assertFalse(detail.reset(shown, "other") { true })
+        assertFalse(detail.reset(shown, "first") { false })
+        var checks = 0
+        assertFalse(detail.reset(shown, "first") { ++checks == 1 })
+        profile = "other-profile"
+        assertFalse(detail.reset(shown, "first") { true })
+        profile = UserProfile.OWNER_ID
+        LastStreamStore.activateAccount("account-b")
+        assertFalse(detail.reset(shown, "first") { true })
+        LastStreamStore.activateAccount("account-a")
+        persistence.writable = false
+        assertFalse(detail.reset(shown, "first") { true })
+        persistence.writable = true
+        assertEquals(original, persistence.values[ownerKey])
+        memory().recordOn("first", "fr", SeriesSubtitleChoice.Kind.ADDON, forced = false)
+        assertFalse(detail.reset(shown, "first") { true })
+        assertEquals("fr", detail.choice("first")?.language)
+        val changed = requireNotNull(detail.review("first"))
+        assertTrue(detail.reset(changed, "first") { true })
+        assertEquals("Profile defaults", memory().review("first")?.summary)
+    }
 
     @Test fun `a second account's owner profile does not read the first account's per-series choice`() {
         LastStreamStore.activateAccount("account-a")
@@ -165,6 +221,18 @@ class SeriesSubtitleMemoryAccountOwnerTest {
 
     private fun read(relative: String): String = listOf(File(relative), File("app/$relative"), File("android/app/$relative"))
         .first(File::isFile).readText()
+
+    @Test fun `phone and TV both require a review before removing the active show's subtitle override`() {
+        val ui = "src/main/kotlin/com/vortx/android/ui/"
+        assertTrue(read(ui + "screens/DetailScreen.kt").contains("viewModel, m.data, tv = false, manual = beginDetailInteraction"))
+        assertTrue(read(ui + "tv/TvDetailScreen.kt").contains("viewModel, detail, tv = true, manual = onQueueInteraction"))
+        val control = read(ui + "components/SeriesSubtitleDetailControl.kt")
+        assertTrue(control.contains("if (confirm)") && control.contains("Dialog(onDismissRequest = close)"))
+        assertTrue(control.contains("memory.reset(review, detail.id)") &&
+            control.contains("PlaybackOwnerEpoch.isCurrent(owner)") &&
+            control.contains("profiles.pickerRoster.value === roster"))
+        assertFalse(control.contains("setWatched(") || control.contains("forget("))
+    }
 
     @Test fun `an acknowledged profile removal forgets that profile's choices`() {
         val profiles = read("src/main/kotlin/com/vortx/android/profile/ProfileStore.kt")

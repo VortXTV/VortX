@@ -78,6 +78,7 @@ import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.launchDetailShare
 import com.vortx.android.ui.screens.resolvedDetailPlayback
 import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_TV_LIMIT
+import com.vortx.android.ui.components.SeriesSubtitleDetailControl
 import com.vortx.android.ui.components.TitleLanguageChipRow
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TraktRatingAction
@@ -914,6 +915,10 @@ private fun TvDetailContent(
                 var revealed by remember(viewModel, profileId, detail.id, spoilerSafe) {
                     mutableStateOf(emptySet<String>())
                 }
+                SeriesSubtitleDetailControl(
+                    viewModel, detail, tv = true, manual = onQueueInteraction,
+                    modifier = Modifier.padding(horizontal = TvDimens.edge),
+                )
                 TvSeasonEpisodeSection(
                     detail = detail,
                     spoilerSafe = spoilerSafe,

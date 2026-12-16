@@ -155,6 +155,7 @@ import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_PHONE_LIMIT
+import com.vortx.android.ui.components.SeriesSubtitleDetailControl
 import com.vortx.android.ui.components.TitleLanguageChipRow
 import com.vortx.android.ui.components.rememberTitleLanguageChips
 import com.vortx.android.ui.components.episodeRailTargetIndex
@@ -957,6 +958,10 @@ fun DetailScreen(
                 }
                 if (m.data.type == MediaType.SERIES && m.data.videos.isNotEmpty()) {
                     item {
+                        SeriesSubtitleDetailControl(
+                            viewModel, m.data, tv = false, manual = beginDetailInteraction,
+                            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                        )
                         SeasonSelector(
                             detail = m.data,
                             wide = wideDetail,

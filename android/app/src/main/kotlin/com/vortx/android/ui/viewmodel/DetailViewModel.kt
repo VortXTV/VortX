@@ -4299,6 +4299,13 @@ class DetailViewModel(
     // (see [CatalogRepository]'s watched-state doc comment) so ticks/progress/the library chip update live; a
     // failure is surfaced via [mutationError] instead of clobbering the loaded page with [UiState.Error].
 
+    // Use the effective series ID carried by PlaybackContext, including a recovered metadata ID.
+    internal fun canReviewSeriesSubtitles(shown: MetaDetail): Boolean =
+        shown.type == MediaType.SERIES && shown.id == metaId && !shown.hasEpisodeChoices &&
+            seriesViewer != null && seriesAccess() === seriesViewer && isRouteAdmissionCurrent() &&
+            (_meta.value as? UiState.Success)?.data === shown &&
+            playback.value !is Playback.Resolving && playback.value !is Playback.Ready
+
     internal suspend fun inspectTvSeries(shown: MetaDetail): TvSeriesPlan? {
         val native = repo as? NativeCatalogRepository ?: return null
         val roster = ProfileStore.sharedOrNull()?.pickerRoster?.value ?: return null

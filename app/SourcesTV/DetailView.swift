@@ -2440,6 +2440,10 @@ struct CoreSeasonedEpisodes: View {
             // only home of the bulk watched menu (long press), so hiding them left
             // single-season shows with no season or series level mark-watched at all.
             if !seasons.isEmpty {
+                if meta.type == "series" {
+                    SeriesSubtitleDetailControl(series: meta.id, title: meta.name, onFocus: noteEpisodeInteraction)
+                        .id("series-subtitles-" + meta.id)
+                }
                 ScrollViewReader { chips in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .center, spacing: Theme.Space.md) {
