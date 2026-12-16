@@ -256,16 +256,17 @@ object StreamRanking {
                 .sortedWith(compareByDescending<Triple<Int, StreamSource, Int>> { it.third }.thenBy { it.first })
                 .map { it.second }
         }
-        val seenHandles = HashSet<String>()
-        val distinct = ordered.filter { seenHandles.add(handleOf(it)) }
-        if (!binged) return distinct
+        if (!binged) return ordered.distinctBy(::handleOf)
         // The watched add-on and release lead, then the watched class: after an instant episode a hash the debrid
         // service still has to prove follows every instant row, inside and outside the watched release. Every
         // other admitted source keeps its rank. Mirrors Apple `ChosenReleaseContinuityPolicy.precedesAutomatic`.
         val watched = pairs.filter { continuesWatchedRelease(it.stream, it.addon, sticky, binge, continuity) }
             .mapTo(HashSet()) { it.stream }
         val keepsInstant = keepInstantSource || sticky?.keepsInstantSource == true
-        return distinct.sortedWith(compareBy({ it !in watched }, { keepsInstant && isPeerToPeer(it) }))
+        // Several installations may return the same handle with different playback tokens. Preserve
+        // the winning row and its token before collapsing duplicates for retries.
+        return ordered.sortedWith(compareBy({ it !in watched }, { keepsInstant && isPeerToPeer(it) }))
+            .distinctBy(::handleOf)
     }
 
     /// The full ranked candidate list, best-first, de-duplicated by playable handle and capped per add-on

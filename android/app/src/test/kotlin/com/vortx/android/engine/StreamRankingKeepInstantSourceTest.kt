@@ -48,6 +48,42 @@ class StreamRankingKeepInstantSourceTest {
     )
 
     @Test
+    fun collapseSharedHandlesOnlyAfterTheEligibleWatchedInstanceWins() {
+        val same = direct.copy(id = "handle#watched", addon = "Aggregator", bingeGroup = peer.bingeGroup,
+            nativePlaybackToken = "watched-row")
+        val rival = direct.copy(id = "handle#other", title = "Show 2160p WEB-DL", bingeGroup = peer.bingeGroup,
+            nativePlaybackToken = "other-row")
+        val alternative = direct.copy(id = "alternative", url = "https://cdn.invalid/other")
+        val pin = ResolvedPin(SourcePin("Other", "4K", "WEB"), SourcePinScope.ENTRY)
+        for (order in listOf(false, true)) {
+            val settings = prefs.copy(useAddonOrder = order)
+            fun candidates(watched: StreamSource, automatic: Boolean): List<StreamSource> {
+                val groups = listOf(StreamGroup("Other", listOf(rival, alternative)),
+                    StreamGroup("Aggregator", listOf(watched)))
+                return StreamRanking.rankedCandidates(groups, "1080p", pin = pin, sticky = instantSticky,
+                    prefs = settings, automaticBinge = automatic)
+            }
+            val ranked = candidates(same, true)
+            assertEquals(listOf("handle#watched", "alternative"), ranked.map { it.id })
+            assertTrue(ranked.first() === same)
+            assertEquals("watched-row", ranked.first().nativePlaybackToken)
+            assertEquals(rival, candidates(same, false).first())
+            assertEquals(rival, candidates(same.copy(title = "Show 720p"), true).first())
+        }
+    }
+
+    @Test
+    fun retainTheConfirmedInstantRowWhenTheSameHashAlsoNeedsResolution() {
+        val raw = peer.copy(id = "hash#raw")
+        val cached = cachedHash.copy(id = "hash#cached", infoHash = raw.infoHash)
+        val groups = listOf(StreamGroup("Aggregator", listOf(raw, cached)))
+        val ordered = prefs.copy(useAddonOrder = true)
+        assertEquals(listOf(cached), StreamRanking.rankedCandidates(groups, "1080p", sticky = instantSticky,
+            keepInstantSource = true, prefs = ordered))
+        assertEquals(listOf(raw), StreamRanking.rankedCandidates(groups, "1080p", prefs = ordered))
+    }
+
+    @Test
     fun onlyARawUncachedTorrentPlaysPeerToPeer() {
         assertTrue(StreamRanking.isPeerToPeer(peer))
         assertFalse("a hash the debrid service holds cached resolves through debrid", StreamRanking.isPeerToPeer(cachedHash))
