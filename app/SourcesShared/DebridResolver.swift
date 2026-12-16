@@ -2941,6 +2941,7 @@ final class DebridCacheAwareness: ObservableObject {
     private var lastQueried: Set<String> = []
     private var lastTorrentAccess = InstalledServiceBatch()
     private var lastUsenetAccess = InstalledServiceBatch()
+    private var lastUsenetAliases: [String: Set<String>] = [:]
     private var lastQueriedCapture: CredentialScopeRegistry.Capture?
     private var lastRefreshRevision: UInt64?
     private var lastUsenetQueried: Set<String> = []
@@ -2981,11 +2982,14 @@ final class DebridCacheAwareness: ObservableObject {
     func confirmedService(for stream: CoreStream) -> DebridService? {
         let facts = confirmedCacheSnapshot
         if !stream.usenetURLs.isEmpty {
+            guard InstalledDebridAccess.shared.permits(stream.installedServiceID, .torBox) else { return nil }
             return stream.usenetURLs.contains(where: facts.usenetURLs.contains) ? .torBox : nil
         }
         guard let hash = stream.infoHash?.lowercased(), facts.hashes.contains(hash),
-              let tag = cachedProviderByHash[hash] else { return nil }
-        return DebridService.allCases.first { $0.poolProviderTag == tag }
+              let tag = cachedProviderByHash[hash],
+              let service = DebridService.allCases.first(where: { $0.poolProviderTag == tag }),
+              InstalledDebridAccess.shared.permits(stream.installedServiceID, service) else { return nil }
+        return service
     }
 
     /// Collect the RAW-torrent infoHashes in `groups` (a raw torrent is `url == nil`, `infoHash != nil`)
@@ -3019,8 +3023,17 @@ final class DebridCacheAwareness: ObservableObject {
             cachedHashes.removeAll()
             cachedProviderByHash.removeAll()
             lastQueried.removeAll()
+        } else if lastTorrentAccess.allowed != permissions.allowed {
+            // A partial page can add a second origin to an existing hash without
+            // changing either set. Withdraw the affected hit before starting I/O.
+            let changed = cachedHashes.filter { lastTorrentAccess.allowed[$0] != permissions.allowed[$0] }
+            if !changed.isEmpty {
+                cachedProviderByHash = cachedProviderByHash.filter { !changed.contains($0.key) }
+                cachedHashes.subtract(changed)
+                lastQueried.removeAll() // A failed retry followed by a revert also needs fresh evidence.
+            }
         }
-        guard !hashes.isEmpty else { return }          // nothing to check; leave any prior result intact
+        guard !hashes.isEmpty else { return }
         guard hashes != lastQueried || lastQueriedCapture != capture || lastTorrentAccess != permissions else { return }
         task = Task { [weak self] in
             let outcome = await DebridCoordinator.shared.cacheCheck(permissions: permissions)
@@ -3054,30 +3067,43 @@ final class DebridCacheAwareness: ObservableObject {
         if lastUsenetQueriedCapture != capture || lastRefreshRevision != DebridKeys.shared.revision {
             lastUsenetQueried.removeAll()
             self.lastUsenetQueriedCapture = nil
+            lastUsenetAliases.removeAll()
             cachedUsenetURLs.removeAll()
         }
         var permissions = InstalledServiceBatch()
-        var byMD5: [String: String] = [:]   // md5 -> nzbUrl, so a cached md5 maps back to the row's raw link
+        var aliases: [String: Set<String>] = [:] // raw URL -> provider and URL-derived cache keys
         for group in groups {
             for stream in group.streams where stream.isUsenet {
                 if let knownHash = stream.usenetKnownHash, let first = stream.usenetURLs.first {
                     permissions.insert(knownHash, origin: stream.installedServiceID)
-                    byMD5[knownHash] = first
+                    aliases[first, default: []].insert(knownHash)
                 }
                 for nzb in stream.usenetURLs {
                     let hash = TorBoxUsenetResolver.identifier(forNzbURL: nzb)
                     permissions.insert(hash, origin: stream.installedServiceID)
-                    byMD5[hash] = nzb
+                    aliases[nzb, default: []].insert(hash)
                 }
             }
         }
+        permissions.restrictUsenetAliases(aliases)
         if !lastUsenetAccess.isCurrent || lastUsenetAccess.origins != permissions.origins {
             lastUsenetQueried.removeAll()
+            lastUsenetAliases.removeAll()
             cachedUsenetURLs.removeAll()
+        } else if lastUsenetAccess.allowed != permissions.allowed || aliases != lastUsenetAliases {
+            let changed = cachedUsenetURLs.filter { url in
+                guard let keys = aliases[url], keys == lastUsenetAliases[url] else { return true }
+                return keys.contains { lastUsenetAccess.allowed[$0] != permissions.allowed[$0] }
+            }
+            if !changed.isEmpty {
+                cachedUsenetURLs.subtract(changed)
+                lastUsenetQueried.removeAll()
+            }
         }
-        guard !byMD5.isEmpty else { return }
-        let urls = Set(byMD5.values)
-        guard urls != lastUsenetQueried || lastUsenetQueriedCapture != capture || lastUsenetAccess != permissions else { return }
+        guard !aliases.isEmpty else { return }
+        let urls = Set(aliases.keys)
+        guard urls != lastUsenetQueried || lastUsenetQueriedCapture != capture
+                || lastUsenetAccess != permissions || lastUsenetAliases != aliases else { return }
         usenetTask = Task { [weak self] in
             let outcome = await DebridCoordinator.shared.usenetCacheCheck(permissions: permissions)
             guard !Task.isCancelled, let self, permissions.isCurrent,
@@ -3085,9 +3111,12 @@ final class DebridCacheAwareness: ObservableObject {
                   CredentialScopeRegistry.shared.isCurrent(capture) else { return }
             guard case let .success(cachedMD5s) = outcome else { return }
             self.lastUsenetAccess = permissions
+            self.lastUsenetAliases = aliases
             self.lastUsenetQueried = urls
             self.lastUsenetQueriedCapture = capture
-            self.cachedUsenetURLs = Set(cachedMD5s.compactMap { byMD5[$0] })
+            self.cachedUsenetURLs = Set(aliases.compactMap { url, keys in
+                keys.isDisjoint(with: cachedMD5s) ? nil : url
+            })
         }
     }
 }

@@ -51,3 +51,14 @@ xcrun swiftc -j 2 -swift-version 6 -parse-as-library -strict-concurrency=complet
   "$dir/production.swift" app/SourcesShared/CloudSourceOrder.swift "$dir/access.swift" app/Tests/DebridPlayAuthorityTests.swift -o "$dir/check"
 printf 'Receipts: %s\n' "$dir"
 "$dir/check" | tee "$dir/runtime.log"
+
+# Drive the actual published cache across partial add-on replies and failed retries.
+{
+  printf '%s\n' 'import Foundation' 'import Combine' 'import CryptoKit' 'enum TorBoxUsenetResolver {'
+  sed -n '/^    static func identifier(forNzbURL /,/^    }/p' "$source_file"
+  printf '%s\n' '}' '@MainActor'
+  sed -n '/^final class DebridCacheAwareness:/,/^}/p' "$source_file"
+} > "$dir/cache.swift"
+xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  "$dir/cache.swift" "$dir/access.swift" app/Tests/DebridCachePermissionTests.swift -o "$dir/cache"
+"$dir/cache" | tee "$dir/cache.log"

@@ -101,6 +101,25 @@ struct InstalledServiceBatch: Equatable, Sendable {
         allowed[hash] = allowed[hash]?.intersection(services) ?? services
     }
 
+    /// TorBox can identify one NZB by its provider digest or by the URL digest.
+    /// A denied alias denies every linked key, including links across merged pages.
+    mutating func restrictUsenetAliases(_ keysByURL: [String: Set<String>]) {
+        var neighbors: [String: Set<String>] = [:]
+        for keys in keysByURL.values where keys.count > 1 {
+            guard let first = keys.first else { continue }
+            for key in keys where key != first {
+                neighbors[first, default: []].insert(key)
+                neighbors[key, default: []].insert(first)
+            }
+        }
+        var visited = Set(neighbors.keys.filter { allowed[$0]?.contains(.torBox) != true })
+        var pending = Array(visited)
+        while let key = pending.popLast() {
+            allowed[key]?.remove(.torBox)
+            for other in neighbors[key] ?? [] where visited.insert(other).inserted { pending.append(other) }
+        }
+    }
+
     func hashes(for service: DebridService) -> Set<String> {
         Set(allowed.compactMap { $0.value.contains(service) ? $0.key : nil })
     }
