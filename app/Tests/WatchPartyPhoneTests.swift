@@ -408,14 +408,39 @@ struct WatchPartyPhoneTests {
         fast.command("play", 1)
         check(fast.kind == "chat.phone.result" && fast.commands == [.play] && fast.view?.state == .linked)
         check(fast.model.maySend(announcement) && !fast.model.maySend(announcement))
-        let old = Fixture(television: true)
-        old.mount()
-        old.linked()
-        old.hold = true
-        old.command("tvStatus", 1)
-        let frame = old.frames.last!
-        old.mount()
-        check(!old.model.maySend(frame))
+        for change in ["load", "expiry", "unavailable", "forgotten", "revoked", "socket"] {
+            let old = Fixture(television: true)
+            old.mount()
+            old.linked()
+            old.hold = true
+            old.command("tvStatus", 1)
+            let frame = old.frames.last!
+            switch change {
+            case "load": old.mount()
+            case "expiry": old.now += 15_000
+            case "unavailable": old.snapshot = nil
+            case "forgotten": old.model.forgetTV()
+            case "revoked": old.access = nil
+            default: break
+            }
+            check(old.model.maySend(frame) == (change == "socket"))
+            old.model.sendFailed(frame)
+            if change == "revoked" || change == "socket" {
+                check(old.view == nil && old.kind == "chat.phone.cancel")
+                continue
+            }
+            check(old.view?.state == .linked && old.kind == "chat.phone.result" &&
+                  old.outbound["seq"] as? Int == 1 && old.outbound["ok"] as? Bool == false &&
+                  old.outbound["box"] == nil && old.outbound.count == 5)
+            guard old.view?.state == .linked else { continue }
+            let replacement = old.frames.last!
+            check(!old.model.maySend(frame) && old.model.maySend(replacement))
+            old.model.sent(replacement)
+            old.hold = false
+            old.mount()
+            let fresh = try old.read(2)
+            check(fresh["menu"] != nil && old.view?.state == .linked)
+        }
     }
 
     static func main() throws {

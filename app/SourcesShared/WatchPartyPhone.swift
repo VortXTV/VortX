@@ -276,7 +276,7 @@ final class WatchPartyPhone {
         }
         guard frame.id == writing, !dispatched, valid() else { return false }
         if frame.status {
-            guard let menu, let fresh = tv?(), menu.current(fresh, now: lastTime), valid() else { return false }
+            guard let menu, let fresh = tv?(), valid(), menu.current(fresh, now: lastTime) else { return false }
         }
         dispatched = true
         return true
@@ -287,7 +287,13 @@ final class WatchPartyPhone {
     }
 
     func sendFailed(_ frame: Outbound) {
-        if writing == frame.id { cancel() }
+        guard writing == frame.id else { return }
+        // A queued status can go stale behind a chat write. Refuse that read only.
+        // Once a frame reached the socket, its delivery is uncertain and we must revoke.
+        guard frame.status, !dispatched, valid(), view?.state == .linked, view?.remote == true,
+              let pair, let member else { cancel(); return }
+        forgetTV()
+        emit(["kind": "chat.phone.result", "pair": pair, "phone": member, "seq": sequence, "ok": false])
     }
 
     func receive(_ data: Data) {
