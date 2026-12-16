@@ -583,14 +583,6 @@ actor TorBoxResolver: DebridResolving {
                        episode: DebridEpisode?, requiresSemanticSelection: Bool) async throws -> DebridPlaybackRef {
         let hash = infoHash.lowercased()
         guard !hash.isEmpty, fileId == nil || torrentId != nil else { throw DebridError.noMatchingFile }
-        #if canImport(VortxEngine)
-        if SourceDecisions.repairEnabled, let torrentId, let fileId {
-            try await DebridResolve.validateContinuation()
-            guard SourceDecisions.renew(current: !Task.isCancelled, transfer: torrentId, file: fileId,
-                                        sameSource: !hash.isEmpty) else { throw DebridError.notCached }
-            try await DebridResolve.validateContinuation()
-        }
-        #endif
         let item: Item?
         if let torrentId {
             item = try await fetchItem(id: torrentId)
@@ -2072,6 +2064,15 @@ actor DebridCoordinator {
         guard let resolver = resolvers[service] else { throw DebridError.noKey }
         let breakerProvider = service.rawValue
         let breakerSource = infoHash.lowercased()
+        #if canImport(VortxEngine)
+        // Local denials must not count against the provider's health.
+        if SourceDecisions.repairEnabled, service == .torBox, let torrentId, let fileId {
+            guard SourceDecisions.renew(current: !Task.isCancelled, transfer: torrentId, file: fileId,
+                                        sameSource: resolver.service == service && !breakerSource.isEmpty)
+            else { throw DebridError.notCached }
+            guard await continuingOwner(owner, revision: revision) else { throw DebridError.sessionChanged }
+        }
+        #endif
         guard await ProviderCircuitBreaker.shared.shouldAttempt(
             provider: breakerProvider, sourceID: breakerSource
         ) else { throw DebridError.providerError("circuit open, backing off \(breakerProvider)") }
