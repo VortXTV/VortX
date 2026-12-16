@@ -222,9 +222,9 @@ private enum NextVideoBufferTests {
         check(slot.open(prepared, episode: "episode-3", source: source) == nil, "wrong episode")
         check(slot.open(prepared, episode: key.episode, source: target) == nil, "wrong URL")
         let local = slot.open(prepared, episode: key.episode, source: key.source)!
-        check(slot.remuxInput(matching: target) == nil, "a redirect is not a buffered remux input")
-        check(slot.remuxInput(matching: nil) == nil, "a normal retry does not consume the opening")
-        let input = slot.remuxInput(matching: local)!
+        check(slot.openingInput(matching: target) == nil, "a redirect is not a buffered remux input")
+        check(slot.openingInput(matching: nil) == nil, "a normal retry does not consume the opening")
+        let input = slot.openingInput(matching: local)!
         func consume(_ url: URL, headers: [String: String]? = nil, live: Bool = false,
                      sidecar: URL? = nil, plain: Bool = true, localMount: Bool = true) -> URL? {
             input.take(source: url, headers: headers, live: live, audioSidecar: sidecar,
@@ -240,7 +240,7 @@ private enum NextVideoBufferTests {
         check(consume(key.source) == local && input.adopted, "the plain remuxer gets exactly the mounted file")
         check(consume(key.source) == nil, "no implicit reuse on retry")
         slot.didLoad(local)
-        check(slot.remuxInput(matching: local) == nil, "a mounted input is no longer an opening")
+        check(slot.openingInput(matching: local) == nil, "a mounted input is no longer an opening")
         let started = try await get(local, "0-10")
         check(started.1 == 206, "adopted generation is independent of the old preparation")
         gateway.invalidateCommunity()
@@ -253,13 +253,35 @@ private enum NextVideoBufferTests {
         let gone = try await get(local, "0-10")
         check(gone.1 == 404, "next load retired the previous file")
         let remount = slot.open(prepared, episode: key.episode, source: key.source)!
-        let attached = slot.remuxInput(matching: remount)!
+        let attached = slot.openingInput(matching: remount)!
         check(attached.take(source: key.source, headers: nil, live: false, audioSidecar: nil,
                             plainRemux: true, localMount: true) == remount, "local input adopted")
         slot.didLoad(remount)
         check(try await get(remount, "0-1").1 == 206, "mounted HLS can keep reading the input")
         attached.retire()
         check(try await get(remount, "0-1").1 == 404, "internal audio or seek remount releases its input")
+        let aether = slot.open(prepared, episode: key.episode, source: key.source)!
+        let direct = slot.openingInput(matching: aether)!
+        func consumeDirect(_ source: URL, active: Bool = true, headers: [String: String]? = nil,
+                           live: Bool = false, sidecar: URL? = nil) -> URL? {
+            direct.takeForAether(active: active, source: source, headers: headers, live: live, audioSidecar: sidecar)
+        }
+        check(consumeDirect(target) == nil, "no other Aether source")
+        check(consumeDirect(key.source, active: false) == nil, "no Aether transport after a player change")
+        check(consumeDirect(key.source, headers: ["X-Session": "test"]) == nil, "no Aether request headers")
+        check(consumeDirect(key.source, live: true) == nil, "no live Aether playback")
+        check(consumeDirect(key.source, sidecar: target) == nil, "no separate audio for Aether")
+        check(!direct.adopted && consumeDirect(key.source) == aether, "Aether gets the retained opening once")
+        check(consumeDirect(key.source) == nil && direct.adopted, "no direct replay")
+        check(direct.take(source: key.source, headers: nil, live: false, audioSidecar: nil,
+                          plainRemux: true, localMount: true) == nil, "no remux reuse after direct playback")
+        slot.didLoad(aether)
+        check(try await get(aether, "0-1").1 == 206, "Aether input survives the handoff")
+        tick(835)
+        try await settle()
+        slot.didLoad(nil)
+        check(try await get(aether, "0-1").1 == 404, "a player change retires the Aether input")
+        check(slot.take(key) != nil, "a player change preserves a separate upcoming preparation")
         slot.stop()
         let slow = NextVideoPreloader(prepare: { _, _, _ in
             try? await Task.sleep(nanoseconds: 500_000_000)

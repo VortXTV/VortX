@@ -3279,6 +3279,7 @@ struct TVPlayerView: View {
             case .handleCommitted:
                 completionOnly = false
             case .handlePending:
+                if retryBufferedInputIfNeeded(owner: loadToken) { return }
                 pendingAdvance?.terminal = true
                 uncommittedIdentityBlocked = true
                 loadTimeout?.cancel()
@@ -5444,7 +5445,7 @@ struct TVPlayerView: View {
         coordinator.prepareNativeLoad(url, lease: nativeSource.lease(mounted: activeNativeLease), on: player)
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused
-        let bufferedInput = nextVideo.remuxInput(matching: finalTransport)
+        let bufferedInput = nextVideo.openingInput(matching: finalTransport)
         (player as? AVPlayerEngineController)?.nextVideoRemuxInput = bufferedInput
         let candidateToken: PlayerLoadToken
         // AVFoundation and the remux server consume the raw URL + headers. Only libmpv needs the embedded
@@ -5454,6 +5455,13 @@ struct TVPlayerView: View {
             route = "avplayer"
             candidateToken = player.loadFile(
                 url, headers: headers, live: live, audioSidecar: sidecar,
+                reusing: loadToken
+            )
+        } else if let local = bufferedInput?.takeForAether(active: isAetherEngineActive, source: url,
+                                                          headers: headers, live: live, audioSidecar: sidecar) {
+            route = "aether-buffered"
+            candidateToken = player.loadFile(
+                local, headers: nil, live: live, audioSidecar: sidecar,
                 reusing: loadToken
             )
         } else if let finalTransport, headers?.isEmpty ?? true, let mpv = player as? MPVMetalViewController {
@@ -5466,13 +5474,13 @@ struct TVPlayerView: View {
                 reusing: loadToken
             )
         } else if let h = headers, !h.isEmpty, let proxied = StremioServer.proxiedURL(for: url, headers: h) {
-            route = "libmpv-proxy"
+            route = isAetherEngineActive ? "aether-proxy" : "libmpv-proxy"
             candidateToken = player.loadFile(
                 proxied, headers: nil, live: live, audioSidecar: sidecar,
                 reusing: loadToken
             )
         } else {
-            route = "libmpv-direct"
+            route = isAetherEngineActive ? "aether" : "libmpv-direct"
             candidateToken = player.loadFile(
                 url, headers: headers, live: live, audioSidecar: sidecar,
                 reusing: loadToken
@@ -7903,6 +7911,7 @@ struct TVPlayerView: View {
             }
             return
         }
+        if retryBufferedInputIfNeeded(owner: coordinator.player?.activeLoadToken) { return }
         // AetherEngine never started this source: give the same source to libmpv before any retry or hop.
         if demoteAetherToMPV(reason: "start timeout") { return }
         // Honor an explicit user pick: retry the SAME source in place instead of hopping to a different,
@@ -8371,6 +8380,8 @@ struct TVPlayerView: View {
         demotedEngineLoadToken = coordinator.player?.activeLoadToken
         prepareResumeSurfaceTransfer(engine: toAVPlayer ? .avPlayer : .libmpv, origin: reconcileResume ?? 0)
         coordinator.player?.stop()          // straddle invariant: old engine fully down before the surface swap
+        nextVideo.didLoad(nil)
+        finalTransportFallback.clear()
         clearCachedAudioOutputTruth()
         engineSurfaceURLOverride = curURL ?? url
         engineSurfaceHeadersOverride = curHeaders
@@ -8460,6 +8471,8 @@ struct TVPlayerView: View {
         demotedEngineLoadToken = coordinator.player?.activeLoadToken
         prepareResumeSurfaceTransfer(engine: .libmpv, origin: reconcileResume ?? 0)
         coordinator.player?.stop()          // straddle invariant: old engine fully down before the surface swap
+        nextVideo.didLoad(nil)
+        finalTransportFallback.clear()
         clearCachedAudioOutputTruth()
         engineSurfaceURLOverride = curURL ?? url
         engineSurfaceHeadersOverride = curHeaders
@@ -9037,7 +9050,7 @@ struct TVPlayerView: View {
                         // Before SwiftUI has installed the AV controller there is nothing to demote. This
                         // matches the old fixed path's post-sleep active-engine guard.
                         guard isAVPlayerActive else { return }
-                        if ownerCurrent, retryBufferedRemuxIfNeeded(owner: watchedLoadToken) { return }
+                        if ownerCurrent, retryBufferedInputIfNeeded(owner: watchedLoadToken) { return }
                         let reason = remuxExpectedNow
                             ? "expected remux did not attach within \(Int(avRemuxAttachWatchdogSeconds))s"
                             : "direct AVPlayer produced no frame within \(Int(avStartWatchdogSeconds))s"
@@ -9077,7 +9090,7 @@ struct TVPlayerView: View {
                 // failed=true, produced=0 held for 15s). Dead input hops immediately; a remux/mux failure
                 // with input evidence keeps the existing same-source AV -> libmpv fallback.
                 if let terminal = last {
-                    if terminal.failed, ownerCurrent, retryBufferedRemuxIfNeeded(owner: watchedLoadToken) { return }
+                    if terminal.failed, ownerCurrent, retryBufferedInputIfNeeded(owner: watchedLoadToken) { return }
                     switch AppleRemuxRecoveryPolicy.terminalDecision(
                         failed: terminal.failed,
                         inputProvablyDead: terminal.inputProvablyDead,
@@ -9117,7 +9130,7 @@ struct TVPlayerView: View {
                 // a genuinely dead source always fails soft to libmpv eventually.
                 let trueStall = stalled >= avRemuxStallDemoteSeconds && !(last?.inputOpenInFlight ?? false)
                 if trueStall || elapsed >= avRemuxStartHardCeilingSeconds {
-                    if ownerCurrent, retryBufferedRemuxIfNeeded(owner: watchedLoadToken) { return }
+                    if ownerCurrent, retryBufferedInputIfNeeded(owner: watchedLoadToken) { return }
                     let why = trueStall
                         ? "TRUE STALL, no remux progress for \(Int(stalled))s"
                         : "hard ceiling \(Int(avRemuxStartHardCeilingSeconds))s with no playable frame"
@@ -9482,6 +9495,7 @@ struct TVPlayerView: View {
                     handleLoadFailure("Source ended before playback started")
                 }
             case .handlePending:
+                if retryBufferedInputIfNeeded(owner: loadToken) { return true }
                 pendingAdvance?.terminal = true
                 uncommittedIdentityBlocked = true
                 loadTimeout?.cancel()
@@ -9652,12 +9666,13 @@ struct TVPlayerView: View {
 
     // A local input failure is not evidence against the selected source. The watchdog
     // and the terminal event share the same one-shot retry before the first frame.
-    private func retryBufferedRemuxIfNeeded(owner: PlayerLoadToken?) -> Bool {
-        guard let owner, let player = coordinator.player as? AVPlayerEngineController,
+    private func retryBufferedInputIfNeeded(owner: PlayerLoadToken?) -> Bool {
+        guard let owner, let player = coordinator.player,
+              player is AVPlayerEngineController || player is MPVMetalViewController || isAetherEngineActive,
               player.activeLoadToken == owner,
               finalTransportFallback.takeFallback(failedOwner: owner, hasStartedPlaying: hasStartedPlaying)
         else { return false }
-        DiagnosticsLog.log("binge", "buffered remux failed, reopening original source")
+        DiagnosticsLog.log("binge", "buffered video failed, reopening original source")
         retryLoad(resetAutoRetries: false)
         return true
     }
@@ -12480,6 +12495,7 @@ struct TVPlayerView: View {
                 // make mpv drop the open it already made. Only while mpv can still adopt that open and a frozen
                 // final URL is inside the transport age limit.
                 let useBuffer = (coordinator.player is MPVMetalViewController
+                    || (isAetherEngineActive && pre.preparedRemux == nil)
                     || (pre.preparedRemux == nil && (coordinator.player as? AVPlayerEngineController)?
                         .acceptsBufferedVideo(pre.url, stream: pre.stream) == true))
                     && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
@@ -13749,6 +13765,7 @@ struct TVPlayerView: View {
             !loadFailed && !leftPlayback && !isCurrentLiveStream && !switchingEpisode && pendingAdvance == nil
                 && !sleepAtEpisodeEnd && !upNextSuppressed && downloadedPlayback == nil
                 && (coordinator.player is MPVMetalViewController
+                    || (isAetherEngineActive && held.preparedRemux == nil)
                     || (coordinator.player as? AVPlayerEngineController)?.canMountBufferedVideo == true)
                 && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
                                                       default: PreparedTransportPolicy.bakedDefault)

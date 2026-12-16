@@ -24,10 +24,14 @@ enum StreamRanking {
 
 typealias PlayerLoadToken = Int
 enum DiagnosticsLog { static func log(_ channel: String, _ text: String) {} }
-final class AVPlayerEngineController { var activeLoadToken = 7 }
+class TestPlayer { var activeLoadToken = 7 }
+final class AVPlayerEngineController: TestPlayer {}
+final class AetherEngineController: TestPlayer {}
+final class MPVMetalViewController: TestPlayer {}
 final class RetryHost {
-    struct Coordinator { var player: Any = AVPlayerEngineController() }
-    let coordinator = Coordinator()
+    struct Coordinator { var player: TestPlayer? }
+    var coordinator = Coordinator()
+    var isAetherEngineActive: Bool { coordinator.player is AetherEngineController }
     var finalTransportFallback = PreparedTransportFallback<PlayerLoadToken>()
     var hasStartedPlaying = false
     var retries = 0
@@ -39,30 +43,36 @@ final class RetryHost {
 
     /* RETRY */
 
-    func run(terminalEventFirst: Bool) {
+    func run(terminalEventFirst: Bool, mounted: TestPlayer) {
         finalTransportFallback.arm(owner: 7)
-        precondition(!retryBufferedRemuxIfNeeded(owner: nil))
-        precondition(!retryBufferedRemuxIfNeeded(owner: 6))
+        precondition(!retryBufferedInputIfNeeded(owner: 7))
+        coordinator.player = TestPlayer()
+        precondition(!retryBufferedInputIfNeeded(owner: 7))
+        coordinator.player = mounted
+        precondition(!retryBufferedInputIfNeeded(owner: nil))
+        precondition(!retryBufferedInputIfNeeded(owner: 6))
         func terminalEvent() {
             if finalTransportFallback.takeFallback(failedOwner: 7, hasStartedPlaying: hasStartedPlaying) {
                 retryLoad(resetAutoRetries: false)
             }
         }
         if terminalEventFirst { terminalEvent() }
-        precondition(retryBufferedRemuxIfNeeded(owner: 7) != terminalEventFirst)
+        precondition(retryBufferedInputIfNeeded(owner: 7) != terminalEventFirst)
         terminalEvent()
         precondition(retries == 1)
         finalTransportFallback.arm(owner: 7)
         hasStartedPlaying = true
-        precondition(!retryBufferedRemuxIfNeeded(owner: 7))
+        precondition(!retryBufferedInputIfNeeded(owner: 7))
         precondition(retries == 1)
     }
 }
 
 @main enum NextVideoRemuxTests {
     @MainActor static func main() {
-        RetryHost().run(terminalEventFirst: true)
-        RetryHost().run(terminalEventFirst: false)
+        for player in [AVPlayerEngineController(), AetherEngineController(), MPVMetalViewController()] as [TestPlayer] {
+            RetryHost().run(terminalEventFirst: true, mounted: player)
+            RetryHost().run(terminalEventFirst: false, mounted: player)
+        }
         let av = Controller()
         let source = URL(string: "https://addon.example/s02e04.mkv")!
         let ordinary = CoreStream()

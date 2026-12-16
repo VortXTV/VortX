@@ -1,9 +1,9 @@
 import Foundation
 
-/// A one-load handoff from an owned opening to the on-device remuxer.
+/// A one-load handoff from an owned opening to a local player or remuxer.
 /// No caller can construct one from an arbitrary final URL or HLS playlist.
 @MainActor
-final class NextVideoRemuxInput {
+final class NextVideoInput {
     private let source: URL
     fileprivate let url: URL
     private(set) var adopted = false
@@ -15,8 +15,18 @@ final class NextVideoRemuxInput {
 
     func take(source: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
               plainRemux: Bool, localMount: Bool) -> URL? {
-        guard !adopted, source == self.source, headers?.isEmpty ?? true, !live,
-              audioSidecar == nil, plainRemux, localMount else { return nil }
+        guard plainRemux, localMount else { return nil }
+        return claim(source: source, headers: headers, live: live, audioSidecar: audioSidecar)
+    }
+
+    func takeForAether(active: Bool, source: URL, headers: [String: String]?, live: Bool,
+                       audioSidecar: URL?) -> URL? {
+        guard active else { return nil }
+        return claim(source: source, headers: headers, live: live, audioSidecar: audioSidecar)
+    }
+
+    private func claim(source: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?) -> URL? {
+        guard !adopted, source == self.source, headers?.isEmpty ?? true, !live, audioSidecar == nil else { return nil }
         adopted = true
         return url
     }
@@ -40,7 +50,7 @@ final class NextVideoPreloader {
                 authorized: () -> Bool, allow: () -> Bool, current: () -> Bool) {}
     func take(_ key: Key?) -> Ready? { nil }
     func open(_ ready: Ready?, episode: String, source: URL) -> URL? { nil }
-    func remuxInput(matching transport: URL?) -> NextVideoRemuxInput? { nil }
+    func openingInput(matching transport: URL?) -> NextVideoInput? { nil }
     func didLoad(_ url: URL?) {}
     func invalidate() {}
     func discardOpening() {}
@@ -376,7 +386,7 @@ final class NextVideoPreloader {
     private var task: Task<Void, Never>?
     private var attempt: Key?
     private var ready: Ready?
-    private var opening: NextVideoRemuxInput?
+    private var opening: NextVideoInput?
     private var active: URL?
     var busy: Bool { task != nil }
 
@@ -483,11 +493,11 @@ final class NextVideoPreloader {
         discardOpening()
         let current = ready.current
         guard let url = try? ready.video.mount(on: .shared, current: { await current() }) else { return nil }
-        opening = NextVideoRemuxInput(source: source, url: url)
+        opening = NextVideoInput(source: source, url: url)
         return url
     }
 
-    func remuxInput(matching transport: URL?) -> NextVideoRemuxInput? {
+    func openingInput(matching transport: URL?) -> NextVideoInput? {
         guard let opening, opening.url == transport else { return nil }
         return opening
     }

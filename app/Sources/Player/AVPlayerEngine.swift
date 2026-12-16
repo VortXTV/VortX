@@ -964,8 +964,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         let ownerIdentity: VortXPreparedRemuxOwnerIdentity
     }
     // Configured immediately before loadFile and consumed even on rejection.
-    var nextVideoRemuxInput: NextVideoRemuxInput?
-    private var mountedNextVideo: NextVideoRemuxInput?
+    var nextVideoRemuxInput: NextVideoInput?
+    private var mountedNextVideo: NextVideoInput?
 
     var canMountBufferedVideo: Bool {
         guard !player.isExternalPlaybackActive, case .onDevice = VortXExternalEngine.shared.mountPlan else {
