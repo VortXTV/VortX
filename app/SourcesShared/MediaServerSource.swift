@@ -50,6 +50,9 @@ final class MediaServerSource: ObservableObject {
             let key = "mediaserver:\(id.uuidString)"
             self.hitsByPage = self.hitsByPage.mapValues { $0.filter { $0.serverId != id } }
             self.cache = self.cache.mapValues { $0.filter { $0.id != key } }
+            if let index = self.notices.firstIndex(where: { $0.server == id }) {
+                self.notices[index] = self.notices[index].current(for: owner)
+            }
             if self.groups.contains(where: { $0.id == key }) {
                 self.groups.removeAll { $0.id == key }
             }
@@ -178,8 +181,9 @@ final class MediaServerSource: ObservableObject {
     }
 
     func messages(for target: SourceIndexIdentity.MediaServerTarget?) -> [MediaServerCoordinator.Notice] {
-        guard let target, target == publishedTarget else { return [] }
-        return notices.filter { $0.stage.message != nil }
+        guard let target, target == publishedTarget, let owner else { return [] }
+        // A different page can revoke access during this lookup or while this page is cached.
+        return notices.map { $0.current(for: owner) }.filter { $0.stage.message != nil }
     }
 
     /// Successor and deadline-based consumers must never promote a provisional copy.

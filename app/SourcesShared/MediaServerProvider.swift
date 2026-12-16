@@ -765,8 +765,13 @@ final class MediaServerCoordinator {
         let id = UUID()
         let server: UUID
         let name: String
-        let stage: Stage
+        private(set) var stage: Stage
         func renewed() -> Notice { Notice(server: server, name: name, stage: stage) }
+        @MainActor func current(for owner: MediaServerOwner) -> Notice {
+            var result = self
+            if !owner.allows(server) { result.stage = .reconnect }
+            return result
+        }
         var canRetry: Bool { stage == .malformed || stage == .unavailable || stage == .cancelled }
     }
 

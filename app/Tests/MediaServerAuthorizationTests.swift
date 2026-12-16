@@ -1044,6 +1044,19 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
               ServerFixture.edit { $0.requests.count == 3 && $0.requests.last?.url?.path == slowPath },
               "recovery touches the failed server once and an old retry cannot run again")
 
+        MediaServerOwner.current?.expired(slow.id)
+        guard source.messages(for: target).first?.stage == .reconnect,
+              source.admits(displayed, for: target) else {
+            print("FAIL a different page's login refusal must replace a ready status without losing healthy taps")
+            exit(1)
+        }
+        source.clearResults()
+        source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+        check(source.messages(for: target).first?.stage == .reconnect && source.groups.count == 1 &&
+              ServerFixture.edit { $0.requests.count == 3 },
+              "a cached page shows the same reconnect reason without requesting links")
+        store.add(slow, token: token)
+        store.servers.append(record)
         source.invalidateCache()
         ServerFixture.reset()
         ServerFixture.edit { $0.waitingFor = [slowPath] }

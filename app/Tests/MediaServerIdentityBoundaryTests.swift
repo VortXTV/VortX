@@ -97,6 +97,7 @@ final class MediaServerCoordinator {
         let name: String, stage: Stage
         let canRetry: Bool
         func renewed() -> Notice { self }
+        func current(for owner: MediaServerOwner) -> Notice { self }
     }
 
     func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?,
