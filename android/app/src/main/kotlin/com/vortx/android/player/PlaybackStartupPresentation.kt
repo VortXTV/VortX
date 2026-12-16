@@ -24,18 +24,21 @@ internal class StartupCoverWindow(private val startedAtMs: Long) {
     companion object { const val TIMEOUT_MS = 12_000L }
 }
 
-/** Start the bounded read window on the first playing callback. Slow loads and initial pauses
- * can outlast the independent UI deadline. Once started, this budget never restarts on a seek. */
-internal class StartupSampleBudget(private var startedAtMs: Long? = null) {
-    private var nextAtMs = startedAtMs ?: 0L
-    private var remaining = 64
+/** Keep the original maximum of sixty reads at five per second. Waiting for the network
+ * or the viewer does not consume reads, and a seek never replenishes them. */
+internal class StartupSampleBudget {
+    private var previousAtMs: Long? = null
+    private var remaining = 60
+    var intervalMs: Long = 0L
+        private set
+
     fun take(nowMs: Long, playing: Boolean = true): Boolean {
-        if (!playing) return false
-        val start = startedAtMs ?: nowMs.also { startedAtMs = it }
-        if (nowMs < start || nowMs - start >= StartupCoverWindow.TIMEOUT_MS) remaining = 0
-        if (remaining == 0 || nowMs < nextAtMs) return false
+        if (!playing || remaining == 0) return false
+        val previous = previousAtMs
+        if (previous != null && nowMs - previous < 200L) return false
+        intervalMs = if (previous == null) 0L else nowMs - previous
+        previousAtMs = nowMs
         remaining -= 1
-        nextAtMs = nowMs + 200L
         return true
     }
 }
@@ -53,11 +56,17 @@ internal data class MpvStartupSample(
     val cachePaused: Boolean,
 )
 
-internal fun mpvStartupEvidence(previous: MpvStartupSample?, current: MpvStartupSample): PlaybackStartupEvidence? {
+internal fun mpvStartupEvidence(
+    previous: MpvStartupSample?, current: MpvStartupSample, intervalMs: Long,
+): PlaybackStartupEvidence? {
+    // A silent cache gap needs a fresh pair. Allow up to 4x playback and clock quantisation,
+    // never the jump from the opening timestamp to the deferred resume seek.
+    if (intervalMs !in 200L..2_000L) return null
+    val maxAdvance = intervalMs * 0.004 + 0.25
     if (previous == null || previous.seeking || previous.cachePaused || current.seeking || current.cachePaused ||
         !current.clockSeconds.isFinite() || current.clockSeconds < 0.0 ||
         !previous.clockSeconds.isFinite() || previous.clockSeconds < 0.0 ||
-        current.clockSeconds <= previous.clockSeconds) return null
+        current.clockSeconds <= previous.clockSeconds || current.clockSeconds - previous.clockSeconds > maxAdvance) return null
     if (previous.hasVideoTracks && previous.selectedVideo && previous.videoWidth > 0 && previous.videoHeight > 0 &&
         current.hasVideoTracks && current.selectedVideo && current.videoWidth > 0 && current.videoHeight > 0)
         return PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK
@@ -65,7 +74,7 @@ internal fun mpvStartupEvidence(previous: MpvStartupSample?, current: MpvStartup
     val audio = current.audioClockSeconds
     return if (!current.hasVideoTracks && !previous.hasVideoTracks && previous.selectedAudio && current.selectedAudio &&
         priorAudio != null && audio != null && priorAudio.isFinite() && audio.isFinite() &&
-        priorAudio >= 0.0 && audio > priorAudio) PlaybackStartupEvidence.AUDIO_ONLY else null
+        priorAudio >= 0.0 && audio > priorAudio && audio - priorAudio <= maxAdvance) PlaybackStartupEvidence.AUDIO_ONLY else null
 }
 
 /** Production choke point for fresh native reads. The caller supplies its existing identity gate. */

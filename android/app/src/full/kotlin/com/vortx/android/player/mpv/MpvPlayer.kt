@@ -467,7 +467,10 @@ class MpvPlayer private constructor(
     private fun issueSeek(milliseconds: Long, relative: Boolean) {
         withPlaybackClock {
             synchronized(prefetchLock) {
-                if (mpv.seek(milliseconds, relative)) keptOpenPosition.commandAccepted()
+                if (mpv.seek(milliseconds, relative)) {
+                    startupSample = null
+                    keptOpenPosition.commandAccepted()
+                }
             }
         }
     }
@@ -533,7 +536,7 @@ class MpvPlayer private constructor(
         }
     // Clock and metadata admission share the load transaction under subtitleGenerationGate.
     private val metadataLoadIdentity = MpvMetadataLoadIdentity()
-    private var startupSampleBudget = StartupSampleBudget(0L)
+    private var startupSampleBudget = StartupSampleBudget()
     private var startupSample: Pair<MpvMetadataLoadIdentity.Read, MpvStartupSample>? = null
     // Same engine/session across loadfile; publication is null until this exact loaded entry is checked.
     private var audioPresetReconciledRead: MpvMetadataLoadIdentity.Read? = null
@@ -613,10 +616,12 @@ class MpvPlayer private constructor(
         override fun eventProperty(name: String, value: Boolean) {
             when (name) {
                 PROP_PAUSE -> {
+                    if (value) synchronized(subtitleGenerationGate) { startupSample = null }
                     _state.update { it.copy(isPaused = value) }
                     pausedStateChanged(value)
                 }
                 PROP_PAUSED_FOR_CACHE -> {
+                    if (value) synchronized(subtitleGenerationGate) { startupSample = null }
                     // Before the first frame, [load] holds isBuffering=true as the "connecting" state, and
                     // mpv's initial observer sync delivers paused-for-cache=false for the still-idle core.
                     // Honoring that false would clear the spinner over a black frame that has not produced
@@ -700,6 +705,7 @@ class MpvPlayer private constructor(
                     finalTransportStarted = true
                 }
                 MPVLib.Event.SEEK -> withPlaybackClock {
+                    startupSample = null
                     synchronized(prefetchLock) { keptOpenPosition.observeSeek() }
                 }
                 MPVLib.Event.PLAYBACK_RESTART -> {
@@ -2331,7 +2337,7 @@ class MpvPlayer private constructor(
         if (released.get()) { startupSample = null; return@synchronized }
         val previous = startupSample?.takeIf { it.first == read }?.second
         startupSample = requireNotNull(read) to sample
-        val evidence = mpvStartupEvidence(previous, sample) ?: return@synchronized
+        val evidence = mpvStartupEvidence(previous, sample, startupSampleBudget.intervalMs) ?: return@synchronized
         _state.update {
             if (released.get() || !metadataLoadIdentity.accepts(read, subtitleLoadGeneration.get(), currentPlayingEntryID())) it
             else it.copy(startupEvidence = settledStartupEvidence(it.startupEvidence, evidence))
@@ -2382,6 +2388,7 @@ class MpvPlayer private constructor(
         }
         val clock = mpv.getPropertyDouble(PROP_TIME_POS) ?: return null
         val audioClock = mpv.getPropertyDouble("audio-pts")
+        if (flag(PROP_PAUSE) != false) return null
         val seeking = flag("seeking") ?: return null
         val cache = flag(PROP_PAUSED_FOR_CACHE) ?: return null
         val width = mpv.getPropertyInt("video-out-params/w") ?: 0
