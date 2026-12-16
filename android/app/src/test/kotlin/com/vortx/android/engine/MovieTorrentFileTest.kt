@@ -6,6 +6,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -16,6 +17,94 @@ class MovieTorrentFileTest {
     private val other = """{"name":"Other.mp4","length":30}"""
     private fun files(rows: String = film, source: StreamSource = this.source, id: String = hash) =
         MovieTorrentFile.checked("""{"infoHash":"$id","files":[$rows]}""".toByteArray(), hash, source)
+
+    private suspend fun listingFailure(retire: Boolean, disconnect: Boolean = false) = kotlinx.coroutines.coroutineScope {
+        java.net.ServerSocket(0, 2, java.net.InetAddress.getByName("127.0.0.1")).use { listener ->
+            listener.soTimeout = 5_000
+            val local = LocalMovieServer("http://127.0.0.1:${listener.localPort}", Mutex(), { true })
+            val current = java.util.concurrent.atomic.AtomicBoolean(true)
+            val requests = java.util.concurrent.atomic.AtomicInteger()
+            val server = async(kotlinx.coroutines.Dispatchers.IO) {
+                while (requests.get() < 2) {
+                    val socket = try { listener.accept() } catch (e: java.net.SocketException) {
+                        if (listener.isClosed) break else throw e
+                    }
+                    socket.use {
+                        it.soTimeout = 5_000
+                        val input = it.getInputStream().bufferedReader(Charsets.US_ASCII)
+                        val headers = generateSequence { input.readLine() }.takeWhile(String::isNotEmpty).toList()
+                        assertEquals("POST /$hash/create HTTP/1.1", headers.first())
+                        val size = headers.first { h -> h.startsWith("Content-Length:", true) }
+                            .substringAfter(':').trim().toInt()
+                        repeat(size) { assertTrue(input.read() >= 0) }
+                        requests.incrementAndGet()
+                        if (retire) current.set(false)
+                        if (!disconnect) it.getOutputStream().write(
+                            "HTTP/1.1 503 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray()
+                        )
+                    }
+                    if (disconnect) break
+                }
+            }
+            val failure = try {
+                runCatching { StreamingServerTransport.movieManifest(null, local, hash, current::get) }.exceptionOrNull()
+            } finally { listener.close() }
+            server.await()
+            requests.get() to failure
+        }
+    }
+
+    @Test fun aBusyListingRequiresAnotherTapEvenWhenRetryAfterIsZero() = runBlocking {
+        val (calls, failure) = listingFailure(retire = false)
+        assertEquals(1, calls)
+        assertEquals("The server is busy. Select the source to retry.", failure?.message)
+    }
+
+    @Test fun retiredViewerNeverGetsALateListingError() = runBlocking {
+        for (disconnect in listOf(false, true)) {
+            val (calls, failure) = listingFailure(retire = true, disconnect = disconnect)
+            assertTrue(failure is kotlinx.coroutines.CancellationException)
+            assertEquals(1, calls)
+        }
+    }
+
+    @Test fun indexedCreatesKeepSuccessfulBodiesWhileMovieListingsRequire200() {
+        val bytes = """{"infoHash":"$hash","files":[{"name":"movie.mkv","length":123}]}""".toByteArray()
+        fun response(code: Int) = okhttp3.Response.Builder()
+            .request(okhttp3.Request.Builder().url("https://fixture.invalid/").build())
+            .protocol(okhttp3.Protocol.HTTP_1_1).code(code).message("fixture").body(bytes.toResponseBody()).build()
+
+        for (code in listOf(200, 201, 202, 299)) {
+            val (status, body) = StreamingServerTransport.readResponse(response(code), bytes.size)
+            assertEquals(code, status)
+            assertArrayEquals(bytes, body)
+            assertNotNull(StreamingServerTransport.preparedFile(status, body, hash, 0))
+            assertEquals(code == 200, runCatching { StreamingServerTransport.checkedManifest(status, body) }.isSuccess)
+        }
+        assertTrue(runCatching { StreamingServerTransport.readResponse(response(201), bytes.size - 1) }.isFailure)
+        for (status in listOf(302, 422, 503, 504)) {
+            val result = StreamingServerTransport.readResponse(response(status), 0)
+            assertEquals(status, result.first)
+            assertTrue(result.second.isEmpty())
+        }
+    }
+
+    @Test fun failedListingsUseFixedMessagesAndNeverTreatAnErrorAsAFile() {
+        val detail = "fixture peer"
+        val messages = mapOf(
+            422 to "The server could not verify this source. Choose another source.",
+            503 to "The server is busy. Select the source to retry.",
+            504 to "The server took too long to find the files. Select the source to retry."
+        )
+        for ((status, message) in messages) {
+            val failure = runCatching { StreamingServerTransport.checkedManifest(status, detail.toByteArray()) }
+            assertEquals(message, failure.exceptionOrNull()?.message)
+        }
+        for (status in listOf(404, 405, 501)) {
+            val failure = runCatching { StreamingServerTransport.checkedManifest(status, film.toByteArray()) }
+            assertTrue(failure.exceptionOrNull()!!.message!!.contains("indexed"))
+        }
+    }
 
     @Test fun fullPositionsIncludeSkippedFilesAndNeverGuessZero() {
         val valid = files("""{"name":"Sample.mkv","length":5000},{"name":"sub.srt","length":12},$film""")

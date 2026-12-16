@@ -178,9 +178,13 @@ final class MovieFileChooser: ObservableObject {
             linkFiles = options
         } catch {
             if permits(request) {
-                message = (error as? URLError)?.code == .unsupportedURL
-                    ? String(localized: "This server cannot list video files. Choose an indexed source.")
-                    : String(localized: "Could not load the video files. Select the link to retry.")
+                if let failure = error as? TorrentCreateTransport.ListingFailure {
+                    message = failure.errorDescription
+                } else {
+                    message = (error as? URLError)?.code == .unsupportedURL
+                        ? String(localized: "This server cannot list video files. Choose an indexed source.")
+                        : String(localized: "Could not load the video files. Select the link to retry.")
+                }
             }
         }
         return nil
@@ -225,9 +229,13 @@ final class MovieFileChooser: ObservableObject {
             files = try await withTaskCancellationHandler { try await request.value } onCancel: { request.cancel() }
         } catch {
             if live() && !(error is CancellationError) {
-                message = (error as? URLError)?.code == .unsupportedURL
-                    ? String(localized: "This server cannot list movie files. Choose an indexed source.")
-                    : String(localized: "Could not load the movie files. Select the source to retry.")
+                if let failure = error as? TorrentCreateTransport.ListingFailure {
+                    message = failure.errorDescription
+                } else {
+                    message = (error as? URLError)?.code == .unsupportedURL
+                        ? String(localized: "This server cannot list movie files. Choose an indexed source.")
+                        : String(localized: "Could not load the movie files. Select the source to retry.")
+                }
             }
             return nil
         }

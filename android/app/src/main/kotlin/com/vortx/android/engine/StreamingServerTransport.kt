@@ -19,8 +19,9 @@ import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
 import okhttp3.Response
+import okio.BufferedSink
 import org.json.JSONObject
 
 /** Same /settings and /{hash}/create contract used by the Apple and in-process server clients. */
@@ -124,6 +125,8 @@ object StreamingServerTransport {
 
     internal suspend fun prepare(selection: ChosenStreamingServer, infoHash: String, fileIndex: Int): StreamingServerPreparedFile {
         val (status, bytes) = create(selection, null, infoHash) { true }
+        if (!selection.isCurrent()) throw CancellationException("Streaming server choice changed")
+        checkListingStatus(status)
         val file = checkNotNull(preparedFile(status, bytes, infoHash, fileIndex)) {
             "Streaming server could not prepare the selected torrent file"
         }
@@ -138,15 +141,31 @@ object StreamingServerTransport {
     // The same bounded request prepares the movie and supplies its positional manifest. Never re-create on a tap.
     internal suspend fun movieManifest(selection: ChosenStreamingServer?, local: LocalMovieServer?,
         hash: String, current: () -> Boolean): ByteArray {
+        fun requireCurrent() {
+            if (selection?.isCurrent() == false || !current()) throw CancellationException("Movie selection changed")
+        }
         val (status, bytes) = try {
             if (local == null) create(checkNotNull(selection), null, hash, current)
             else local.read { create(null, local, hash, current) }
         } catch (cancel: CancellationException) { throw cancel }
-        catch (_: Exception) { error("Could not load the movie files. Select the source to retry.") }
+        catch (_: Exception) {
+            requireCurrent()
+            error("Could not load the movie files. Select the source to retry.")
+        }
+        requireCurrent()
         return checkedManifest(status, bytes)
     }
 
+    private fun checkListingStatus(status: Int) {
+        when (status) {
+            422 -> error("The server could not verify this source. Choose another source.")
+            503 -> error("The server is busy. Select the source to retry.")
+            504 -> error("The server took too long to find the files. Select the source to retry.")
+        }
+    }
+
     internal fun checkedManifest(status: Int, bytes: ByteArray): ByteArray {
+        checkListingStatus(status)
         check(status != 404 && status != 405 && status != 501) {
             "This server cannot list movie files. Choose an indexed source."
         }
@@ -160,9 +179,14 @@ object StreamingServerTransport {
         current: () -> Boolean): Pair<Int, ByteArray> {
         require(Regex("[a-f0-9]{40}").matches(infoHash))
         val base = selection?.base ?: checkNotNull(local).origin
-        val body = JSONObject().put("torrent", JSONObject().put("infoHash", infoHash)).toString()
-        val request = Request.Builder().url("$base/$infoHash/create")
-            .post(body.toRequestBody("application/json".toMediaType())).build()
+        val body = JSONObject().put("torrent", JSONObject().put("infoHash", infoHash)).toString().toByteArray()
+        // A 503 with Retry-After: 0 can otherwise replay this POST without a new selection.
+        val request = Request.Builder().url("$base/$infoHash/create").post(object : RequestBody() {
+            override fun contentType() = "application/json".toMediaType()
+            override fun contentLength() = body.size.toLong()
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) { sink.write(body) }
+        }).build()
         return try {
             if (selection?.isCurrent() == false || !current()) throw CancellationException("Streaming server choice changed")
             execute(if (selection == null) localCreate else createClient, request, MAX_CREATE_BYTES, selection)
@@ -307,6 +331,22 @@ object StreamingServerTransport {
 
     private val JSON_NUMBER = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
+    internal fun readResponse(response: Response, maxBytes: Int): Pair<Int, ByteArray> = response.use {
+        if (!it.isSuccessful) return@use it.code to ByteArray(0)
+        val bytes = ByteArrayOutputStream()
+        val input = it.body?.byteStream()
+        if (input != null) {
+            val chunk = ByteArray(8192)
+            while (true) {
+                val count = input.read(chunk)
+                if (count < 0) break
+                check(bytes.size() + count <= maxBytes) { "Streaming server response exceeds limit" }
+                bytes.write(chunk, 0, count)
+            }
+        }
+        it.code to bytes.toByteArray()
+    }
+
     /** Cancellation cancels this exact Call, including a bounded response-body read. No retry or redirect. */
     private suspend fun execute(http: OkHttpClient, request: Request, maxBytes: Int,
         selection: ChosenStreamingServer? = null): Pair<Int, ByteArray> = suspendCancellableCoroutine { continuation ->
@@ -321,20 +361,7 @@ object StreamingServerTransport {
             }
             override fun onResponse(call: Call, response: Response) {
                 try {
-                    val result = response.use {
-                        val bytes = ByteArrayOutputStream()
-                        val input = it.body?.byteStream()
-                        if (input != null) {
-                            val chunk = ByteArray(8192)
-                            while (true) {
-                                val count = input.read(chunk)
-                                if (count < 0) break
-                                check(bytes.size() + count <= maxBytes) { "Streaming server response exceeds limit" }
-                                bytes.write(chunk, 0, count)
-                            }
-                        }
-                        it.code to bytes.toByteArray()
-                    }
+                    val result = readResponse(response, maxBytes)
                     if (continuation.isActive) continuation.resume(result)
                 } catch (_: Exception) {
                     if (continuation.isActive)

@@ -211,10 +211,10 @@ enum StremioServer {
             do {
                 let code = try await TorrentCreateTransport.shared.create(url: url, jsonBody: data)
                 if code / 100 != 2 {
-                    NSLog("[create-probe] prepare %@: HTTP %d", ih, code)
+                    NSLog("[create-probe] prepare HTTP %d", code)
                 }
             } catch {
-                NSLog("[create-probe] prepare %@: %@", ih, error.localizedDescription)
+                NSLog("[create-probe] prepare failed (%ld)", (error as NSError).code)
             }
         }
     }
@@ -240,10 +240,10 @@ enum StremioServer {
             do {
                 let code = try await TorrentCreateTransport.shared.create(url: url, jsonBody: data)
                 if code / 100 != 2 {
-                    NSLog("[create-probe] primeTorrent %@: HTTP %d", hash, code)
+                    NSLog("[create-probe] primeTorrent HTTP %d", code)
                 }
             } catch {
-                NSLog("[create-probe] primeTorrent %@: %@", hash, error.localizedDescription)
+                NSLog("[create-probe] primeTorrent failed (%ld)", (error as NSError).code)
             }
         }
     }

@@ -44,6 +44,20 @@ final class TorrentCreateTransport: @unchecked Sendable {
         session.invalidateAndCancel()
     }
 
+    enum ListingFailure: Int, LocalizedError {
+        case invalid = 422
+        case busy = 503
+        case timedOut = 504
+
+        var errorDescription: String? {
+            switch self {
+            case .invalid: return String(localized: "The server could not verify this source. Choose another source.")
+            case .busy: return String(localized: "The server is busy. Select the source to retry.")
+            case .timedOut: return String(localized: "The server took too long to find the files. Select the source to retry.")
+            }
+        }
+    }
+
     /// Only an explicit unindexed movie selection consumes the response. Reject redirects before reading
     /// bytes, including responses without a length or with a compressed body.
     func movieFiles(url: URL, jsonBody: Data, timeout: TimeInterval = 15,
@@ -57,6 +71,7 @@ final class TorrentCreateTransport: @unchecked Sendable {
         defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse, http.url == url else { throw URLError(.badServerResponse) }
         if [404, 405, 501].contains(http.statusCode) { throw URLError(.unsupportedURL) }
+        if let failure = ListingFailure(rawValue: http.statusCode) { throw failure }
         let limit = 1_048_576
         guard http.statusCode == 200, http.expectedContentLength <= limit else { throw URLError(.badServerResponse) }
         return try await Self.readManifest(bytes, limit: limit)
