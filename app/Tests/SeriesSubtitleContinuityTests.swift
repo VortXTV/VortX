@@ -578,6 +578,12 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
                   source.contains("series: self.seriesSubtitleMemoryKey, player: player, lifetime: loadLifetime)") &&
                   source.contains("mountedForcedFiles.forcedFile(track: track.id, series: series, player: player)") &&
                   source.contains("forcedInstallation: file.installation"))
+            let capture = source.components(separatedBy: "private func captureSubtitleChoice(").last?
+                .components(separatedBy: "if let selected = selectedAetherExternalSubtitle").first ?? ""
+            check("\(name) prioritises the exact primary mount before matching previous files by URL or language",
+                  capture.contains("mountedForcedFiles.forcedFile(track: primary.id, series: series, player: player)") &&
+                  capture.contains("return .external(url: file.identity.absoluteString, title: primary.title, lang: file.language)") &&
+                  (capture.contains("let primary = primarySubtitleTrack") || capture.contains("track.id == $0 } ?? track.selected")))
             let memoryUses = lines.filter { $0.contains("SeriesSubtitleMemory.") }
             check("\(name) never reaches the subtitle memory through the unfenced series key",
                   !memoryUses.isEmpty && memoryUses.allSatisfy { line in

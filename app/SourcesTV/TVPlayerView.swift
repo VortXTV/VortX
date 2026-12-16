@@ -6964,6 +6964,12 @@ struct TVPlayerView: View {
     }
     private func captureSubtitleChoice() -> SubtitleChoice {
         if infusePreviewTracks.selected(in: coordinator.player) { return .off }
+        let primary = primarySubtitleTrack
+        // The raw file may already be visible before alignment adds its URL to the completed list.
+        if let primary, let series = seriesSubtitleMemoryKey, let player = coordinator.player,
+           let file = mountedForcedFiles.forcedFile(track: primary.id, series: series, player: player) {
+            return .external(url: file.identity.absoluteString, title: primary.title, lang: file.language)
+        }
         if let selected = selectedAetherExternalSubtitle {
             if let pooled = pooledSubs.first(where: { $0.url.absoluteString == selected.url }) { return .pooled(id: pooled.id) }
             return .external(url: selected.url, title: selected.title, lang: selected.lang)
@@ -6971,7 +6977,7 @@ struct TVPlayerView: View {
         if let aligned = coordinator.player?.alignedExternalSubtitle {
             return .external(url: aligned.url, title: aligned.title, lang: aligned.lang)
         }
-        guard let sel = primarySubtitleTrack else { return .off }
+        guard let sel = primary else { return .off }
         let selLang = sel.lang.lowercased()
         if let ext = addonSubs.first(where: { addedSubURLs.contains($0.url) && $0.lang.lowercased() == selLang }) {
             return .external(url: ext.url, title: ext.displayTitle, lang: ext.lang)
