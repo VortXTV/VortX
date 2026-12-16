@@ -75,11 +75,14 @@ internal class PlayerProgressTimeline(
         storyDurationMs = durationMs
         storyEndSeconds = until
     }
-    private fun beforeStoryEnd(positionMs: Long, durationMs: Long) =
-        durationMs > 0 && durationMs == storyDurationMs && positionMs / 1000.0 < storyEndSeconds
+    // A receipt from this exact Cast load can round duration differently. Its position may hold
+    // completion for the mounted story, but it never supplies targets to the local seek policy.
+    private fun beforeReceiverStoryEnd(positionMs: Long) =
+        storyDurationMs > 0 && positionMs / 1000.0 < storyEndSeconds
 
-    private fun wouldFinishStory(positionMs: Long, durationMs: Long) =
-        beforeStoryEnd(positionMs, durationMs) && TrackerPosition(positionMs, durationMs).watched
+    private fun wouldFinishStory(positionMs: Long, durationMs: Long, receiver: Boolean = false) =
+        (receiver || durationMs == storyDurationMs) && beforeReceiverStoryEnd(positionMs) &&
+            TrackerPosition(positionMs, durationMs).watched
 
     private var receiverReceipt: CastConfirmedProgress? = null
     var tracker: Lazy<PlaybackScrobbler?>? = null
@@ -106,7 +109,7 @@ internal class PlayerProgressTimeline(
         }
         if (active && !remoteActive && point == null) remote = null
         if (point != null) remote = PlayerProgressSnapshot(owner, point.positionMs, point.durationMs,
-            resumeOnly = beforeStoryEnd(point.positionMs, point.durationMs) &&
+            resumeOnly = beforeReceiverStoryEnd(point.positionMs) && point.durationMs > 0 &&
                 cwItemIsFinished("series", point.positionMs.toFloat() / point.durationMs, 0, 0))
         remoteActive = active
         if (active) {
@@ -224,7 +227,7 @@ internal class PlayerProgressTimeline(
         if (originalPlaybackOwner?.isActive != true) return null
         val point = if (remoteProtected) remote?.takeIf { it == lastPublished } else confirmedLocal
         return if (rejected || point == null || point.durationMs <= 0L ||
-            (remoteProtected && (point.resumeOnly || wouldFinishStory(point.positionMs, point.durationMs)))) TrackerPosition(0, 0)
+            (remoteProtected && (point.resumeOnly || wouldFinishStory(point.positionMs, point.durationMs, receiver = true)))) TrackerPosition(0, 0)
         else TrackerPosition(point.positionMs, point.durationMs)
     }
     fun close() { closed = true; localResumeTicket = null }

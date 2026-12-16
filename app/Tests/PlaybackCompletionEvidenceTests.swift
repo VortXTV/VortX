@@ -245,7 +245,7 @@ private enum PlaybackCompletionEvidenceTests {
                    "early EOF guard returns before completion ownership/side effects: \(path)")
             let rejection = source.components(separatedBy: "private func rejectPrematureEOFIfNeeded(")[1]
                 .components(separatedBy: "private func handleMidPlayFailure(")[0]
-            expect(rejection.contains("protectedUntil: skipTimeline.protectedUntil") &&
+            expect(rejection.contains("protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending)") &&
                    source.contains("SkipTimeline(segments: [], protectedUntil: skipTimeline.protectedUntil)") &&
                    source.contains("invalidateSkipLookup(retiringSource: true)"),
                    "terminal scene guard survives a duration clear but cannot follow a source change: \(path)")

@@ -6754,7 +6754,7 @@ struct PlayerScreen: View {
         guard loadToken == coordinator.player?.activeLoadToken else { return true }
         switch completionEvidence.consumeEOF(owner: loadToken, isLive: effectivelyLive, isTrailer: isTrailer,
                                              knownDurationFallback: seekEOF?.duration,
-                                             protectedUntil: skipTimeline.protectedUntil) {
+                                             protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending)) {
         case .allowCompletion:
             return false
         case .ignore:

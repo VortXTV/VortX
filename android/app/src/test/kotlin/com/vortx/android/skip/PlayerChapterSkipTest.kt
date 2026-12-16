@@ -91,4 +91,16 @@ class PlayerChapterSkipTest {
         assertTrue(!after.endsBeforeStory(1_490_000L, 1_500_000L))
         assertTrue(!SegmentResolver.timeline(emptyList(), 1500.0).endsBeforeStory(1_490_000L, 1_500_000L))
     }
+
+    @Test fun aLateDurationRevisionRetiresOldButtonsWithoutCompletingAcrossUnresolvedTiming() {
+        val first = SegmentResolver.timeline(listOf(
+            SegmentCandidate(Kind.CREDITS, 1300.0, 1500.0, Source.CROWD_API, 0.9, releaseMatched = true),
+            SegmentCandidate.story(1480.0, 1498.0, Source.CROWD_API)), 1500.0)
+        assertTrue(first.endsBeforeStory(1_490_000L, 1_500_000L))
+        val fresh = SegmentResolver.timeline(emptyList(), 1500.001)
+        assertTrue(fresh.segments.isEmpty())
+        assertTrue(fresh.endsBeforeStory(1_490_000L, 1_500_001L, pending = true))
+        assertTrue(!fresh.endsBeforeStory(1_499_500L, 1_500_001L, pending = true))
+        assertTrue(!fresh.endsBeforeStory(1_490_000L, 1_500_001L, pending = false))
+    }
 }

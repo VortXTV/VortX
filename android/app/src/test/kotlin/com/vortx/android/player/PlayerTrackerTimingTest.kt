@@ -349,4 +349,19 @@ class PlayerTrackerTimingTest {
             assertEquals(60.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
         }
     }
+
+    @Test fun anAdmittedReceiverCanRoundTheDurationButCannotMissTheStory() {
+        for (receiverDuration in listOf(999_999L, 1_000_001L)) {
+            val samples = mutableListOf<PlayerProgressSnapshot>()
+            val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+                { samples.add(it) })
+            timeline.protectStory(1_000_000L, 970.0)
+            timeline.remote(CastConfirmedProgress("mount", 960_000L, receiverDuration), true, null)
+            assertTrue(samples.single().resumeOnly)
+            assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+            timeline.remote(CastConfirmedProgress("mount", 975_000L, receiverDuration), true, null)
+            assertFalse(samples.last().resumeOnly)
+            assertTrue(requireNotNull(timeline.scrobbleStopProgress(false)) > 97.0)
+        }
+    }
 }

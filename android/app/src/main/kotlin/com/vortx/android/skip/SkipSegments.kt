@@ -61,8 +61,8 @@ data class SkipTimeline(val segments: List<SkipSegment>, val protectedUntil: Dou
     fun holdsAdvance(positionMs: Long) = positionMs / 1000.0 < protectedUntil
 
     // Do not let the usual 1% EOF tolerance consume a story. Keep the final decoder tick margin.
-    fun endsBeforeStory(positionMs: Long, durationMs: Long) =
-        holdsAdvance(positionMs) && durationMs > 0 && positionMs < durationMs - 2_000L
+    fun endsBeforeStory(positionMs: Long, durationMs: Long, pending: Boolean = false) =
+        (pending || holdsAdvance(positionMs)) && durationMs > 0 && positionMs < durationMs - 2_000L
 }
 
 object SegmentResolver {

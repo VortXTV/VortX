@@ -303,6 +303,7 @@ struct SkipTimeline: Equatable {
 
     // Infinity is reserved for a scene whose end was not supplied. True EOF is handled separately.
     func holdsAdvance(at position: Double) -> Bool { position < protectedUntil }
+    func terminalBoundary(pending: Bool) -> Double { pending ? .infinity : protectedUntil }
 
     // The normal history path can mark a high progress sample watched even without an EOF.
     func permitsHistory(at position: Double, duration: Double, pending: Bool) -> Bool {

@@ -149,7 +149,8 @@ class BingePrefetchScreenWiringTest {
         assertTrue("the end effect reads the hasEnded state the engine publishes", ended.indexOf("!playerState.hasEnded") in 0 until guard)
         val rejected = ended.substring(guard).substringBefore("\n        }\n")
         assertTrue("the current file's protected story tightens the same terminal guard",
-            rejected.substringBefore("{").contains("skipTimeline.endsBeforeStory(s.positionMs, s.durationMs))"))
+            screen.contains("(mayReadTitle || playerState.hasEnded) && skipTitle != null && !skipLookupComplete") &&
+                rejected.substringBefore("{").contains("skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers))"))
         assertTrue("a rejected end disarms and leaves without advancing",
             rejected.contains("engine.disarmNextEpisodePrefetch(\"junk\")") && rejected.contains("return@LaunchedEffect"))
         val accepted = ended.indexOf("progressTimeline.finish(s.positionMs, s.durationMs)")

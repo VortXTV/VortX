@@ -2932,7 +2932,10 @@ fun PlayerScreen(
         SegmentResolver.timeline(titleMarkers + markerChoice.markers.orEmpty(), playerState.durationMs / 1000.0, markers)
     }
     val skipSegments = skipTimeline.segments
-    val waitingForMarkers = (mayReadTitle && skipTitle != null && !skipLookupComplete) || markerChoice.checking
+    // A single terminal sample can also revise the duration. That retires old skip targets, but
+    // must not promote an early end while this source’s latest timing is still unknown.
+    val waitingForMarkers = ((mayReadTitle || playerState.hasEnded) && skipTitle != null && !skipLookupComplete) ||
+        markerChoice.checking
     SideEffect {
         progressTimeline.protectStory(markerDuration,
             if (waitingForMarkers) Double.POSITIVE_INFINITY else skipTimeline.protectedUntil)
@@ -3184,7 +3187,7 @@ fun PlayerScreen(
         ) return@LaunchedEffect
         if (currentPlayable.serverAccessEnded()) return@LaunchedEffect
         if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||
-            skipTimeline.endsBeforeStory(s.positionMs, s.durationMs)) {
+            skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers)) {
             // Let an explicitly chosen file play out, then return to details without auto-advancing.
             engine.disarmNextEpisodePrefetch("junk")
             if (currentPlayable.userForcedSource) retirePlayer() else runtimeMismatch = true

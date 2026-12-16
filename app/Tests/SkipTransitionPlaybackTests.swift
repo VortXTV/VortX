@@ -136,6 +136,10 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
         let openScene = SegmentCandidate.story(start: 94, end: nil, source: .crowdAPI)
         let open = SegmentResolver.timeline([openScene, credits], duration: 100)
         check(open.holdsAdvance(at: 100), "an unknown scene end waits for real EOF")
+        let refreshed = SegmentResolver.timeline([], duration: 100.001)
+        check(refreshed.segments.isEmpty && refreshed.terminalBoundary(pending: true).isInfinite &&
+              refreshed.terminalBoundary(pending: false) == 0,
+              "a duration refresh retires all old targets while awaiting the latest story")
         let player = SkipTransitionPlayer()
         player.currentTime = 69
         player.duration = 100
