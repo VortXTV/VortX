@@ -13,6 +13,7 @@ import org.json.JSONTokener
 /** Full dialogue only, after the player has admitted an automatic external language. */
 internal object AutomaticCaptionChoice {
     const val FEATURE = "subtitleChoice"
+    private const val LIMIT = 128
     private val code = Regex("[a-zA-Z]{2,3}(?:-[a-zA-Z]{4})?(?:-(?:[a-zA-Z]{2}|[0-9]{3}))?")
     private val separators = Regex("[^\\p{L}\\p{N}]+")
 
@@ -43,7 +44,7 @@ internal object AutomaticCaptionChoice {
 
     fun rememberedForced(offers: List<AddonSubtitle>, installation: String, series: String?,
                          rejected: List<String>): AddonSubtitle? {
-        if (offers.size !in 1..128 || rejected.size > 64) return null
+        if (offers.isEmpty() || rejected.size > 64) return null
         return offers.singleOrNull { offer ->
             val title = offer.releaseName.orEmpty()
             title.length <= 512 && rejected.none { it.isNotEmpty() && title.contains(it, true) } &&
@@ -69,9 +70,9 @@ internal object AutomaticCaptionChoice {
 
     fun choose(offers: List<AddonSubtitle>, fallback: AddonSubtitle, languages: List<String>, preferSdh: Boolean,
                rejected: List<String>, resolve: (String) -> String = ::resolve): AddonSubtitle? {
-        if (fallback !in offers) return null
-        return pick(offers, languages, preferSdh, rejected, resolve)
-            ?: pick(listOf(fallback), languages, preferSdh, rejected, resolve)
+        val index = offers.indexOf(fallback)
+        if (index < 0) return null
+        return pick(offers, languages, preferSdh, rejected, resolve, fallbackIndex = index)
     }
 
     fun pick(offers: List<AddonSubtitle>, preferred: String, preferSdh: Boolean, rejected: List<String>,
@@ -83,45 +84,74 @@ internal object AutomaticCaptionChoice {
     // Only send bounded language, disposition flags and synthetic indices. The original address,
     // release name and source stay in the installed inventory for the existing selection path.
     private fun pick(offers: List<AddonSubtitle>, languages: List<String>, preferSdh: Boolean, rejected: List<String>,
-                     resolve: (String) -> String): AddonSubtitle? {
-        if (offers.size !in 1..128 || rejected.size > 64 || languages.size !in 1..32) return null
-        val available = offers.mapIndexedNotNull { index, offer ->
-            val tag = language(offer.lang) ?: return@mapIndexedNotNull null
+                     resolve: (String) -> String, fallbackIndex: Int = -1): AddonSubtitle? {
+        if (offers.isEmpty() || rejected.size > 64 || languages.size !in 1..32) return null
+        val wanted = languages.mapNotNull(::language)
+        if (wanted.isEmpty()) return null
+        fun candidate(index: Int): Candidate? {
+            val offer = offers[index]
+            val tag = language(offer.lang) ?: return null
             val title = offer.releaseName.orEmpty()
-            if (title.length > 512) return@mapIndexedNotNull null
+            if (title.length > 512) return null
             val tokens = title.lowercase(Locale.ROOT).split(separators)
-            val sdh = preferSdh && ("sdh" in tokens || "cc" in tokens)
-            if (rejected.any { it.isNotEmpty() && !(sdh && it.equals("sdh", true)) && title.contains(it, true) }) {
-                return@mapIndexedNotNull null
+            val sdh = "sdh" in tokens
+            if (rejected.any { it.isNotEmpty() && !(preferSdh && sdh && it.equals("sdh", true)) && title.contains(it, true) }) {
+                return null
             }
-            Candidate(index, tag, offer.forced || "forced" in tokens, sdh)
+            return Candidate(index, tag, offer.forced || "forced" in tokens, sdh || "cc" in tokens)
         }
-        // Only full dialogue can select a variant. Move to the next preferred language if
-        // the first has only forced or excluded titles.
-        val first = languages.asSequence().mapNotNull(::language).mapNotNull { wanted ->
-            available.firstOrNull { !it.forced && (it.tag == wanted || '-' !in wanted && it.tag.startsWith("$wanted-")) }
-        }.firstOrNull() ?: return null
-        val candidates = available.filter { it.tag == first.tag }
+
+        // The first full dialogue fixes the variant. Only an explicit preference may move a
+        // different tagged release with that same variant ahead of it.
+        var rank = wanted.size
+        var best: Candidate? = null
+        for (index in offers.indices) {
+            val row = candidate(index)?.takeUnless { it.forced } ?: continue
+            val priority = wanted.indexOfFirst { row.tag == it || '-' !in it && row.tag.startsWith("$it-") }
+            if (priority < 0 || priority > rank) continue
+            if (priority == rank && !(preferSdh && row.accessible && best?.tag == row.tag && !best.accessible)) continue
+            rank = priority
+            best = row
+            if (rank == 0 && (!preferSdh || row.accessible)) break
+        }
+        val expected = best ?: return null
         if (offers.size == 1) return offers.single()
+
+        // Keep one bounded request, reserving its last slot for a late winner. Equally wide
+        // original indices preserve lexical release order across decimal boundaries.
+        val candidates = mutableListOf<Candidate>()
+        val width = maxOf(3, offers.lastIndex.toString().length)
+        for (index in offers.indices) {
+            if (candidates.size == LIMIT) break
+            if (candidates.size == LIMIT - 1 && index < expected.index) continue
+            val row = candidate(index) ?: continue
+            if (row.tag == expected.tag && (preferSdh || row.forced || row.accessible == expected.accessible)) {
+                candidates += row
+            }
+        }
         val tracks = JSONArray()
         for (candidate in candidates) {
-            tracks.put(JSONObject().put("id", candidate.index.toString().padStart(3, '0')).put("lang", candidate.tag)
+            tracks.put(JSONObject().put("id", candidate.index.toString().padStart(width, '0')).put("lang", candidate.tag)
                 .put("tier", "provider").put("format", "unknown").put("forced", candidate.forced)
                 .put("hearingImpaired", candidate.accessible))
         }
-        val preferences = JSONObject().put("languages", JSONArray().put(first.tag))
+        val preferences = JSONObject().put("languages", JSONArray().put(expected.tag))
             .put("wantForced", false).put("wantHearingImpaired", preferSdh)
         val query = JSONObject().put("kind", "subtitles").put("tracks", tracks).put("prefs", preferences)
+        val offset = selectedOffset(query, resolve)
+        if (offset != null && candidates.getOrNull(offset) == expected) return offers[expected.index]
+        // Keep the original file only if it passed the same variant and role checks.
+        return candidates.firstOrNull { it.index == fallbackIndex && !it.forced }?.let { offers[it.index] }
+    }
+
+    private fun selectedOffset(query: JSONObject, resolve: (String) -> String): Int? {
         return try {
             val raw = resolve(query.toString())
             if (raw.length > 8192 || '\u0000' in raw) return null
             val reader = JSONTokener(raw)
             val reply = reader.nextValue() as? JSONObject ?: return null
             if (reader.nextClean() != '\u0000' || reply.opt("kind") != "subtitles") return null
-            val offset = reply.optJSONObject("selected")?.opt("track_index") as? Int ?: return null
-            // Reject advice that changes the role or installed release order within an exact tie.
-            val expected = candidates.firstOrNull { !it.forced && it.accessible } ?: first
-            if (candidates.getOrNull(offset) == expected) offers[expected.index] else null
+            reply.optJSONObject("selected")?.opt("track_index") as? Int
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

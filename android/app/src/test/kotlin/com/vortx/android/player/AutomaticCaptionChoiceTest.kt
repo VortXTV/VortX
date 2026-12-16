@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import com.vortx.android.model.TrackPreferences
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -141,8 +142,81 @@ class AutomaticCaptionChoiceTest {
         }
         assertNull(AutomaticCaptionChoice.pick(offers, "zh-Hant", false, emptyList()) { throw UnsatisfiedLinkError() })
         assertNull(AutomaticCaptionChoice.pick(offers, "zh-CN", false, emptyList()) { error("unsupported script") })
-        assertNull(AutomaticCaptionChoice.pick(List(129) { offers[3] }, "zh-Hant", true, emptyList()) { error("oversized") })
         assertNull(AutomaticCaptionChoice.pick(offers, "https://private", true, emptyList()) { error("invalid language") })
+    }
+
+    @Test fun aBoundedRequestKeepsTheFirstEligibleReleaseAcrossALongPrefixOfSigns() {
+        val prefix = List(1_004) { offers[1] } + listOf(offers[0], offer("zh-Hant", "Commentary"))
+        val list = prefix + listOf(offers[2], offer("zh-Hant", "Other"))
+        val selected = AutomaticCaptionChoice.choose(list, list.first(), "zh-Hant", false, listOf("commentary")) { raw ->
+            assertFalse(raw.contains("zh-hans") || raw.contains("Full") || raw.contains("https"))
+            val tracks = JSONObject(raw).getJSONArray("tracks")
+            assertTrue(tracks.length() in 1..128)
+            val first = (0 until tracks.length()).first { !tracks.getJSONObject(it).getBoolean("forced") }
+            """{"kind":"subtitles","selected":{"track_index":$first}}"""
+        }
+        assertSame(offers[2], selected)
+        assertNull(AutomaticCaptionChoice.choose(prefix, prefix.first(), "zh-Hant", true, listOf("commentary")) {
+            throw AssertionError("no full dialogue")
+        })
+    }
+
+    @Test fun aLatePreferredRoleCanCompeteWithoutOverridingTheLanguageOrVariant() {
+        val alternative = offer("en-GB", "CC")
+        val roles = listOf(offer("fr", "SDH"), offer("en-US", "Forced"), offer("en-GB", "First")) +
+            List(1_000) { offer("en-CA", "Other.SDH") } + List(140) { offer("en-GB", "Ordinary") } + alternative
+        val selected = AutomaticCaptionChoice.choose(roles, roles[1], listOf("en", "fr"), true, listOf("sdh")) { raw ->
+            val tracks = JSONObject(raw).getJSONArray("tracks")
+            assertTrue(tracks.length() in 1..128)
+            val best = (0 until tracks.length()).first { tracks.getJSONObject(it).getBoolean("hearingImpaired") }
+            assertFalse(raw.contains("en-us") || raw.contains("en-ca") || raw.contains("\"fr\""))
+            """{"kind":"subtitles","selected":{"track_index":$best}}"""
+        }
+        assertSame(alternative, selected)
+    }
+
+    @Test fun fallbackUsesTheSameAdmittedVariantAndOriginalInventoryInstance() {
+        val alternative = offer("zh-Hans", "Different")
+        val preferred = offer("zh-Hant", "Dialogue")
+        val list = listOf(alternative, preferred)
+        assertNull(AutomaticCaptionChoice.choose(list, alternative,
+            listOf("zh-Hant", "zh-Hans"), false, emptyList()) { "{}" })
+        assertSame(preferred, AutomaticCaptionChoice.choose(list, preferred.copy(),
+            listOf("zh-Hant"), false, emptyList()) { "{}" })
+    }
+
+    @Test fun neutralPreferenceKeepsTheOriginalRoleAndProviderOrder() {
+        val cc = offer("en", "File_CC.srt")
+        val list = listOf(cc, offer("en", "Dialogue"))
+        assertSame(cc, AutomaticCaptionChoice.choose(list, cc, "en", false, listOf("sdh")) { raw ->
+            val query = JSONObject(raw)
+            assertFalse(query.getJSONObject("prefs").getBoolean("wantHearingImpaired"))
+            assertTrue(query.getJSONArray("tracks").getJSONObject(0).getBoolean("hearingImpaired"))
+            """{"kind":"subtitles","selected":{"track_index":0}}"""
+        })
+        val untagged = offer("en", "Account.SDHextra")
+        assertSame(cc, AutomaticCaptionChoice.choose(listOf(untagged, cc), untagged, "en", true, emptyList()) { raw ->
+            val query = JSONObject(raw)
+            assertTrue(query.getJSONObject("prefs").getBoolean("wantHearingImpaired"))
+            assertFalse(query.getJSONArray("tracks").getJSONObject(0).getBoolean("hearingImpaired"))
+            """{"kind":"subtitles","selected":{"track_index":1}}"""
+        })
+    }
+
+    @Test fun aRememberedForcedFileMustBeUniqueAcrossTheEntireList() {
+        val sign = offer("en", "Signs").copy(forced = true, originalInstalledBase = "https://fixture.invalid/manifest.json")
+        val key = requireNotNull(AutomaticCaptionChoice.forcedInstallation(sign, "series"))
+        val many = List(500) { offer("en", "Dialogue") }
+        assertSame(sign, AutomaticCaptionChoice.rememberedForced(many + sign, key, "series", emptyList()))
+        assertNull(AutomaticCaptionChoice.rememberedForced(listOf(sign) + many + sign, key, "series", emptyList()))
+        assertNull(AutomaticCaptionChoice.rememberedForced(many + sign, key, "other", emptyList()))
+    }
+
+    @Test fun largeNativeInventoriesKeepTheOriginalDialogueAndTheFirstExactTie() {
+        org.junit.Assume.assumeTrue(System.getenv("VORTX_JNI_SYNC") == "1")
+        val list = List(998) { offers[1] } + listOf(offers[2], offers[1], offer("zh-Hant", "Next"), offers[3])
+        assertSame(offers[2], AutomaticCaptionChoice.choose(list, list.first(), "zh-Hant", false, listOf("sdh")))
+        assertSame(offers[3], AutomaticCaptionChoice.choose(list, list.first(), "zh-Hant", true, listOf("sdh")))
     }
 
     @Test fun availableNativeChoicePreservesTheRequestedScriptAndSdh() {
