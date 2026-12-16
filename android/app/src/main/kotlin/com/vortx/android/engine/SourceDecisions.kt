@@ -44,6 +44,7 @@ internal object SourceDecisions {
         // Local ordinals for the single admitted pair. Do not send account identifiers.
         return permits("playbackRepair", "renew") {
             JSONObject().put("current", current).put("transferId", 1).put("fileId", 0).put("sameSource", sameSource)
+                .put("handle", JSONObject().put("service", "torBox").put("transfer", true).put("file", true))
         }
     }
 

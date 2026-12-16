@@ -40,7 +40,8 @@ enum SourceDecisions {
         guard let transfer, transfer > 0, let file, file >= 0 else { return false }
         // The single local pair is represented by ordinals, never the account's identifiers.
         return permits("playbackRepair", "renew", [
-            "current": current, "transferId": 1, "fileId": 0, "sameSource": sameSource
+            "current": current, "transferId": 1, "fileId": 0, "sameSource": sameSource,
+            "handle": ["service": "torBox", "transfer": true, "file": true] as [String: Any]
         ])
     }
 
