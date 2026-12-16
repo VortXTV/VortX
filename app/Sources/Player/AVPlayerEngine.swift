@@ -502,6 +502,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func advanceContributionItemGeneration() {
+        #if os(iOS)
+        setPictureZoom(1)
+        zoomLegibleGeneration = nil
+        #endif
         retireSubtitleContributionLoad()
         itemGeneration &+= 1
     }
@@ -3520,8 +3524,26 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     #if os(iOS)
+    private var zoomLegibleGeneration: UInt64?
+    private(set) var zoomCaptionRevision: UInt64 = 0
+
+    /// AVPlayerLayer scales any native legible output with the picture. The separate external
+    /// subtitle overlay can stay visible at any zoom once native deselection has settled.
+    var pictureZoomAllowed: Bool {
+        guard let item = player.currentItem, zoomLegibleGeneration == itemGeneration,
+              selectionTopologyGeneration == itemGeneration else { return false }
+        guard let group = subGroup else { return true }
+        return item.currentMediaSelection.selectedMediaOption(in: group) == nil
+    }
+
+    private func retireZoomForCaptionSelection() {
+        zoomCaptionRevision &+= 1
+        setPictureZoom(1)
+    }
+
     func setPictureZoom(_ scale: CGFloat) {
-        guard let layer = playerLayer, scale.isFinite, (1...3).contains(scale),
+        guard scale == 1 || pictureZoomAllowed,
+              let layer = playerLayer, scale.isFinite, (1...3).contains(scale),
               layer.affineTransform().a != scale else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -3909,6 +3931,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             guard automaticSubtitleRequestIsCurrent(original) else { return }
         } else { retireSubtitleAlignment(cause: .successor) }
         if activatingExternalAfterSettlement, externalSubtitlePermit?() == false { return }
+        #if os(iOS)
+        if requested != nil { retireZoomForCaptionSelection() }
+        #endif
         invalidateNativeSubtitleOverlay()
         subtitleSelectionRevision &+= 1
         let revision = subtitleSelectionRevision
@@ -6423,13 +6448,29 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                   self.item === item,
                   itemGeneration == selectionGeneration,
                   playbackMountIdentity == selectionMountIdentity else { return }
+            #if os(iOS)
+            let sg: AVMediaSelectionGroup?
+            let legibleResolved: Bool
+            do {
+                sg = try await asset.loadMediaSelectionGroup(for: .legible)
+                legibleResolved = true
+            } catch {
+                sg = nil
+                legibleResolved = false
+            }
+            #else
             let sg = try? await asset.loadMediaSelectionGroup(for: .legible)
+            #endif
             guard player.currentItem === item,
                   self.item === item,
                   itemGeneration == selectionGeneration,
                   playbackMountIdentity == selectionMountIdentity else { return }
             audioGroup = ag
             subGroup = sg
+            #if os(iOS)
+            zoomLegibleGeneration = legibleResolved ? selectionGeneration : nil
+            if !pictureZoomAllowed { retireZoomForCaptionSelection() }
+            #endif
             // VortX owns track selection from here on (TrackSelector runs on the first track-list publication
             // and the picker drives every later change), so stop AVFoundation re-applying its OWN automatic
             // criteria on top. Apple's contract for `select(_:in:)` is exactly this: an app that selects
@@ -6670,6 +6711,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
               selectionTopologyGeneration == itemGeneration,
               let loadToken = activeLoadToken,
               owns(changedItem, loadToken: loadToken) else { return }
+        #if os(iOS)
+        if !pictureZoomAllowed { retireZoomForCaptionSelection() }
+        #endif
         // A notification from our exact ordinary raw-mount deselection is expected. It must not
         // manufacture a new automatic request, nor cancel its own captured original reference.
         // Different legible selection, item, revision or user/manual intent still retires immediately.

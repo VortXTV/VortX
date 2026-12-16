@@ -1325,6 +1325,7 @@ private struct PlayerPictureZoomOwner: Equatable {
     let engine: ObjectIdentifier
     let token: PlayerLoadToken
     let mount: UInt64
+    let captionRevision: UInt64
     let aspectRevision: UInt64
 }
 
@@ -11658,15 +11659,17 @@ struct PlayerScreen: View {
 
     private var pictureZoomOwner: PlayerPictureZoomOwner? {
         guard let player = coordinator.player, let token = player.activeLoadToken else { return nil }
+        let av = player as? AVPlayerEngineController
         return PlayerPictureZoomOwner(engine: ObjectIdentifier(player), token: token,
-            mount: (player as? AVPlayerEngineController)?.currentItemGeneration ?? 0, aspectRevision: zoomRevision)
+            mount: av?.currentItemGeneration ?? 0, captionRevision: av?.zoomCaptionRevision ?? 0,
+            aspectRevision: zoomRevision)
     }
 
     private var touchPinchEnabled: Bool {
         guard !isLocked, panel == nil, !touchOptionsVisible, !showExternalChooser,
               !showShare, !loadFailed, !scrubbing, !playbackExited, pictureInputOwner != nil else { return false }
         if let av = coordinator.player as? AVPlayerEngineController {
-            return !av.isPictureInPictureActive && !av.isPictureInPictureTransitioning && !av.player.isExternalPlaybackActive
+            return av.pictureZoomAllowed && !av.isPictureInPictureActive && !av.isPictureInPictureTransitioning && !av.player.isExternalPlaybackActive
         }
         return true
     }

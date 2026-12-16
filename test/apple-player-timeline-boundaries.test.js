@@ -283,3 +283,19 @@ test("glass contracts reject missing accessibility, shaped glass, ink protection
             "current contracts must reject removal of " + name);
     }
 });
+
+test("native AV item replacement and visible system captions retire picture zoom", () => {
+    const av = fs.readFileSync(path.join(__dirname, "../app/Sources/Player/AVPlayerEngine.swift"), "utf8");
+    const advance = section("private func advanceContributionItemGeneration()", "private func replaceContributionPlayerItem", av);
+    assert(advance.includes("setPictureZoom(1)"));
+    const zoom = section("var pictureZoomAllowed:", "private func syncSubtitleVideoInset(", av);
+    assert(zoom.includes("zoomLegibleGeneration == itemGeneration"));
+    assert(zoom.includes("item.currentMediaSelection.selectedMediaOption(in: group) == nil"));
+    assert(zoom.includes("scale == 1 || pictureZoomAllowed"));
+    const selected = section("private func handleMediaSelectionDidChange(", "externalSubtitleSettlement", av);
+    assert(selected.includes("retireZoomForCaptionSelection()"));
+    const requested = section("private func selectNativeSubtitle(", "let revision = subtitleSelectionRevision", av);
+    assert(requested.includes("if requested != nil { retireZoomForCaptionSelection() }"));
+    assert(source.includes("av.pictureZoomAllowed"));
+    assert(source.includes("captionRevision: av?.zoomCaptionRevision"));
+});
