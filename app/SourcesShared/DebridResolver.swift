@@ -113,10 +113,17 @@ struct DebridFile: Sendable, Equatable {
         }
 
         static func absoluteNumber(_ leaf: String) -> Int? {
-            let pattern = #"(?i)(?:\s+\p{Pd}\s+[0-9]{1,4}(?=(?:v[0-9]+)?(?:[ ._\[]|$))|^[0-9]{1,4}(?=(?:v[0-9]+)?(?:\.(?:mkv|mp4|avi|mov|ts|m2ts|webm|wmv|flv|m4v))?$))"#
+            // The number must finish the label on both sides of the match. Only a revision,
+            // bracketed release tags and the actual video extension can follow it.
+            let pattern = #"(?i)(?:^|\s\p{Pd}\s+)[0-9]{1,4}(?=(?:v[0-9]{1,2})?(?:[ ._]*\[[^\[\]\r\n]+\])*(?:\.(?:mkv|mp4|avi|mov|ts|m2ts|webm|wmv|flv|m4v))?$)"#
             guard let range = leaf.range(of: pattern, options: .regularExpression),
                   let number = Int(leaf[range].filter(\.isNumber)), number > 0 else { return nil }
-            return number
+            // Common picture sizes and release years need explicit episode evidence.
+            switch number {
+            case 144, 240, 360, 480, 540, 576, 720, 768, 1080, 1280, 1440, 1900...2099, 2160, 2560, 3840, 4320:
+                return nil
+            default: return number
+            }
         }
     }
 

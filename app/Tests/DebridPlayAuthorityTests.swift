@@ -946,6 +946,25 @@ enum DebridPlayAuthorityTests {
                   DebridResolve.verifiedFile(wrong, episode: hint, fileID: 1) == nil,
                   "a shared prefix cannot turn a bonus into a numbered episode \(prefix)")
         }
+        for (source, bonus) in [
+            ("Show - 1080.S01E02.mkv", "Bonus - 1080.Behind.The.Scenes.mkv"),
+            ("Show.S01E02 - 2024.mkv", "Bonus - 2024.mkv"),
+            ("Show - 2160.mkv", "Bonus - 2160.mkv"),
+            ("Show - 27.Title.mkv", "Bonus - 27.mkv"),
+            ("Show - 27.mkv", "Bonus - 27.Behind.The.Scenes.mkv")
+        ] {
+            let hint = DebridEpisode(season: 1, episode: 2, sourceFilename: source)
+            let wrong = [row(1, bonus), row(2, "Show.S01E03.mkv")]
+            check(DebridResolve.verifiedFile(wrong, episode: hint) == nil &&
+                  DebridResolve.verifiedFile(wrong, episode: hint, fileID: 1) == nil,
+                  "a dash year, resolution or title fragment cannot prove an episode \(source) / \(bonus)")
+        }
+        let numbered = DebridEpisode(season: 1, episode: 1080)
+        check(DebridResolve.verifiedFile([row(4, "Show.S01E1080.mkv")], episode: numbered, fileID: 4)?.id == 4,
+              "explicit episode and file IDs remain valid even when the number resembles a resolution")
+        let tagged = DebridEpisode(season: 2, episode: 3, sourceFilename: "[Group] Show - 027v2 [2160p].mkv")
+        check(DebridResolve.verifiedFile([row(4, "Show - 27.mkv")], episode: tagged)?.id == 4,
+              "a revision and bracketed release tags preserve an independent absolute episode")
         let cut = DebridEpisode(season: 1, episode: 2, sourceFilename: "CutA/Show.S01E02.mkv")
         let cutB = row(3, "CutB/Show.S01E02.mkv")
         let cutC = row(2, "CutC/Alternate.S01E02.mkv")
