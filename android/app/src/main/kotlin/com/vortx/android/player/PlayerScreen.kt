@@ -2242,6 +2242,7 @@ fun PlayerScreen(
             sub,
             permitsUse = preparationPermitsUse,
             isCancelled = { preparationCancelled.get() },
+            streamDisplay = permitsUse as? StreamSubtitleChoices.Selection,
         ) ?: return null
         currentCoroutineContext().ensureActive()
         if (preparationCancelled.get() || !preparationPermitsUse() ||

@@ -1156,9 +1156,10 @@ internal object EngineState {
     /** Keep plain files supplied with this direct stream separate from preloaded and castable tracks. */
     private fun streamSubtitles(stream: JSONObject, transport: String?, hints: JSONObject?): List<StreamSubtitle> {
         val rows = stream.optJSONArray("subtitles") ?: return emptyList()
-        if (transport.isNullOrBlank() || hints?.has("proxyHeaders") == true ||
+        if (transport.isNullOrBlank() ||
             listOf("infoHash", "nzbUrl", "nzbUrls", "servers", "externalUrl", "ytId", "vortxProvider", "headers",
-                "requestHeaders", "proxyHeaders", "drm", "drmInfo", "license", "licenseUrl").any(stream::has)) return emptyList()
+                "requestHeaders", "proxyHeaders", "drm", "drmInfo", "license", "licenseUrl")
+                .any { stream.has(it) || hints?.has(it) == true }) return emptyList()
         val media = directCaptionUrl(stream.opt("url") as? String) ?: return emptyList()
         if (media.path.substringAfterLast('.').lowercase() !in setOf("mp4", "m4v", "mov", "mkv", "webm")) return emptyList()
         val installation = StreamSubtitle.installation(transport)

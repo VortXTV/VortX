@@ -29,6 +29,7 @@ internal object StreamSubtitleChoices {
         val addon = installation(first, installed) ?: return emptyList()
         val counts = row.streamSubtitles.groupingBy { it.lang.lowercase() }.eachCount()
         val seen = mutableMapOf<String, Int>()
+        val titles = mutableMapOf<Pair<String, String>, Int>()
         return row.streamSubtitles.mapNotNull { file ->
             if (file.installation != first.installation) return@mapNotNull null
             val language = file.lang.lowercase()
@@ -39,7 +40,13 @@ internal object StreamSubtitleChoices {
                 counts[language] != 1 -> "#$number"
                 else -> null
             }
-            AddonSubtitle(file.id, file.url, file.lang, addon.name, label, addon.transportUrl,
+            val title = label?.let { name ->
+                val key = language to name
+                val ordinal = (titles[key] ?: 0) + 1
+                titles[key] = ordinal
+                if (ordinal == 1) name else name + " #" + ordinal
+            }
+            AddonSubtitle(file.id, file.url, file.lang, addon.name, title, addon.transportUrl,
                 forced = file.forced, streamAttachment = file)
         }
     }
@@ -64,17 +71,27 @@ internal object StreamSubtitleChoices {
             sub.lang == file.lang && sub.forced == file.forced && StreamSubtitle.installation(base) == file.installation
     }
 
+    class Selection(
+        private val current: () -> PlayerSourceSwitchState,
+        private val owns: (PlayerSourceSwitchState) -> Boolean,
+    ) : () -> Boolean {
+        override fun invoke(): Boolean = current().let { !it.isSwitching && owns(it) }
+
+        // A pending replacement can fail. Its old picture still owns the already drawn cues,
+        // but no new file read, preparation, or mount may use this weaker display check.
+        fun retainsDisplay(): Boolean = owns(current())
+    }
+
     /** The installed list is read locally on the tap. A later install cannot renew this selection. */
     fun permit(sub: AddonSubtitle, state: PlayerSourceSwitchState, snapshot: AddonManagementSnapshot,
                current: () -> PlayerSourceSwitchState, retainsOwner: () -> Boolean,
-               adultLocalViewer: () -> Boolean): (() -> Boolean)? {
+               adultLocalViewer: () -> Boolean): Selection? {
         val file = sub.streamAttachment ?: return null
         if (!matchesFile(sub) || state.currentSource?.streamSubtitles?.none { it === file } != false ||
             installation(file, snapshot.addons)?.transportUrl != sub.originalInstalledBase ||
             !snapshot.publishIfCurrent {}) return null
-        return {
-            val now = current()
-            !now.isSwitching && now.sessionKey == state.sessionKey && now.currentSource === state.currentSource &&
+        return Selection(current) { now ->
+            now.sessionKey == state.sessionKey && now.currentSource === state.currentSource &&
                 now.playable === state.playable && adultLocalViewer() && now.playable.providerIsCurrent() &&
                 retainsOwner()
         }

@@ -1289,9 +1289,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         val snapshot = source.snapshotIfCurrent() ?: return PlayerExternalSubtitleSelectionResult.SUPERSEDED
         // The presentation is already bounded and parsed. There is no Media3 URL datasource, video
         // remount, installed-origin permission expansion, or second file request at this boundary.
-        return mountOverlay(request, snapshot.presentation, snapshot.cues, snapshot.alignmentSrtBytes(), language) {
-            snapshot.isCurrent()
-        }
+        return mountOverlay(request, snapshot.presentation, snapshot.cues, snapshot.alignmentSrtBytes(), language,
+            streamDisplay = source.streamDisplay, permitsUse = snapshot::isCurrent)
     }
 
     /**
@@ -1338,6 +1337,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         language: String,
         /** False for a prepared timing file: it is the result of an attempt and starts none. */
         attempt: Boolean = true,
+        streamDisplay: StreamSubtitleChoices.Selection? = null,
         permitsUse: () -> Boolean,
     ): PlayerExternalSubtitleSelectionResult {
         if (!isSubtitleSelectionCurrent(request) || !permitsUse()) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
@@ -1347,7 +1347,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         val capture = embeddedReference?.takeIf { embeddedReferenceLoad === sourceLoad }
         retireOwnedSubtitle()
         pendingSidecar = null
-        val owned = OwnedSubtitle(request, capture, sourceLoad, presentation, cues, permitsUse)
+        val owned = OwnedSubtitle(request, capture, sourceLoad, presentation, cues,
+            streamDisplay?.let { it::retainsDisplay } ?: permitsUse)
         owned.delayWritten = overlayDelayMs != 0L
         ownedSubtitle = owned
         playerView?.subtitleView?.visibility = View.INVISIBLE
