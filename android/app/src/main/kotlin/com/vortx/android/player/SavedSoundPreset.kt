@@ -77,13 +77,13 @@ internal fun rememberSavedSoundPreset(
     state: PlayerState, active: Boolean, admit: (() -> Boolean) -> Boolean,
 ): SavedSoundPreset? {
     val mountedViewer = remember { viewer }
-    if (!active || viewer == null || viewer != mountedViewer || engine is ExoPlayerEngine) return null
+    if (!active || viewer == null || viewer != mountedViewer) return null
     val selected = state.sessionAudioPreset.saveablePreset() ?: return null
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val latestAdmission by rememberUpdatedState(admit)
     var revision by remember { mutableIntStateOf(0) }
-    val slot = remember(context, lifecycle, engine, session, route, state.audioTracks, selected, revision) {
+    val slot = remember(context, lifecycle, engine, session, route, state.audioTracks, state.sessionAudioPreset, revision) {
         SavedSoundPreset(captionFile(context), viewer, selected, { CaptionViewer.current(context) },
             { engine.state.value.sessionAudioPreset },
             { action -> lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && latestAdmission(action) },

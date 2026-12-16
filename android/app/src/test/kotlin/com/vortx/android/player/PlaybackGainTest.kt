@@ -4,10 +4,121 @@ import android.media.AudioFormat
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.PI
+import kotlin.math.sin
 import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackGainTest {
+    @Test fun nightKeepsQuietSamplesAndReducesPeaksWithoutBreakingStereoOrBoost() {
+        val key = Any()
+        val gain = PlaybackGain { true }
+        val limiter = LimitedPcm16(2)
+        gain.attach(key) { 5 }
+        assertTrue(gain.select(SessionAudioPreset.NIGHT, gain.presetState()))
+        val pcm = buffer(6).putShort(1000).putShort(-1000).putShort(30000).putShort(-15000)
+            .putShort(Short.MIN_VALUE).putShort(Short.MAX_VALUE).apply { flip() }
+        assertTrue(gain.write(key, limiter, pcm) {
+            assertEquals(1000, it.short.toInt())
+            assertEquals(-1000, it.short.toInt())
+            val loud = it.short.toInt()
+            assertTrue(loud in 4097..15000)
+            assertTrue(abs(loud + 2 * it.short.toInt()) <= 1)
+            assertTrue(it.short.toInt() in -15000..-4097)
+            assertTrue(it.short.toInt() in 4097..15000)
+            true
+        })
+        assertEquals(30000, pcm.getShort(4).toInt())
+        assertTrue(gain.toggle(requireNotNull(gain.offer())))
+        assertEquals(SessionAudioPreset.NIGHT, gain.presetState().selected)
+        assertTrue(gain.select(SessionAudioPreset.NORMAL, gain.presetState()))
+        assertTrue(gain.enabledFor(key))
+    }
+
+    @Test fun dialogueTargetsSpeechWithHeadroomAndPartialWritesMatchOneShot() {
+        fun render(hz: Int, chunk: Int, level: Int = 10000): List<Int> {
+            val samples = 2400
+            val input = buffer(samples * 2)
+            for (i in 0 until samples) {
+                input.putShort((sin(2 * PI * hz * i / 48000.0) * level).toInt().toShort()).putShort(0)
+            }
+            input.flip()
+            val key = Any()
+            val gain = PlaybackGain { true }
+            val limiter = LimitedPcm16(2, 48000)
+            gain.attach(key) { 1 }
+            assertTrue(gain.select(SessionAudioPreset.DIALOGUE, gain.presetState()))
+            val written = mutableListOf<Int>()
+            while (input.hasRemaining()) {
+                gain.write(key, limiter, input) { data ->
+                    repeat(minOf(chunk, data.remaining() / 4)) {
+                        written.add(data.short.toInt())
+                        assertEquals(0, data.short.toInt())
+                    }
+                    !data.hasRemaining()
+                }
+            }
+            return written
+        }
+        val band = render(1800, 2400)
+        assertEquals(band, render(1800, 113))
+        assertTrue(band.max() in 13900..14200)
+        assertTrue(render(100, 2400).max() < 10500)
+        assertTrue(render(1800, 2400, 32767).all { abs(it) <= 31130 })
+    }
+
+    @Test fun staleSoundControlsDoNotReachAnotherOutputOrReuseDialogueHistory() {
+        val key = Any()
+        var owner = true
+        var device = 7
+        val gain = PlaybackGain { owner }
+        val limiter = LimitedPcm16(1)
+        assertFalse(gain.presetState().canSelect(SessionAudioPreset.DIALOGUE))
+        gain.attach(key, 0) { device }
+        assertFalse(gain.presetState().canSelect(SessionAudioPreset.NIGHT))
+        assertNotNull(gain.offer())
+        gain.attach(key) { device }
+        val first = gain.presetState()
+        assertTrue(gain.select(SessionAudioPreset.DIALOGUE, first))
+        assertFalse(gain.select(SessionAudioPreset.NIGHT, first))
+        val pulse = buffer(1).putShort(8000).apply { flip() }
+        gain.write(key, limiter, pulse) { it.short; true }
+        val old = gain.presetState()
+        device = 8
+        val untouched = buffer(1).putShort(24000).apply { flip() }
+        gain.write(key, limiter, untouched) { assertSame(untouched, it); it.short; true }
+        assertFalse(gain.select(SessionAudioPreset.NIGHT, old))
+        assertEquals(SessionAudioPreset.NORMAL, gain.presetState().selected)
+        assertTrue(gain.select(SessionAudioPreset.DIALOGUE, gain.presetState()))
+        val silence = buffer(1).putShort(0).apply { flip() }
+        gain.write(key, limiter, silence) { assertEquals(0, it.short.toInt()); true }
+        owner = false
+        assertFalse(gain.presetState().canSelect(SessionAudioPreset.NIGHT))
+        gain.detach()
+        owner = true
+        gain.attach(Any()) { device }
+        assertFalse(gain.select(SessionAudioPreset.NIGHT, old))
+        assertEquals(SessionAudioPreset.NORMAL, gain.presetState().selected)
+    }
+
+    @Test fun queuedSpeechSamplesWaitForActualConsumptionAndRetiredOwnersNeverGetProcessedBytes() {
+        val gain = PlaybackGain { true }
+        val key = Any()
+        val limiter = LimitedPcm16(1, 44100)
+        gain.attach(key, 44100) { 4 }
+        assertTrue(gain.select(SessionAudioPreset.DIALOGUE, gain.presetState()))
+        val pulse = buffer(1).putShort(20000).apply { flip() }
+        var peek = 0
+        assertFalse(gain.write(key, limiter, pulse) { peek = it.getShort(0).toInt(); false })
+        assertTrue(peek > 20000)
+        assertEquals(0, pulse.position())
+        gain.write(key, limiter, pulse) { assertEquals(peek, it.short.toInt()); true }
+        val original = buffer(1).putShort(18000).apply { flip() }
+        gain.attach(Any(), 44100) { 4 }
+        assertTrue(gain.select(SessionAudioPreset.NIGHT, gain.presetState()))
+        gain.write(key, limiter, original) { assertSame(original, it); it.short; true }
+    }
+
     @Test fun onlyDecodedLocalMonoOrStereoCanEnterTheLimiter() {
         fun allowed(encoding: Int = AudioFormat.ENCODING_PCM_16BIT, mask: Int = AudioFormat.CHANNEL_OUT_STEREO,
                     tunnel: Boolean = false, offload: Boolean = false) =

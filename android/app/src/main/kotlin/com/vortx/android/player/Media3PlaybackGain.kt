@@ -38,8 +38,9 @@ internal class Media3PlaybackGain(context: Context, private val gain: PlaybackGa
                             track.channelCount == channels
                     }.getOrDefault(false)) return output
 
-                val limiter = LimitedPcm16(channels)
-                gain.attach(track) { localDevice(track) }
+                val sampleRate = runCatching { track.sampleRate }.getOrDefault(0)
+                val limiter = LimitedPcm16(channels, sampleRate)
+                gain.attach(track, sampleRate) { localDevice(track) }
                 return object : AudioOutput by output {
                     override fun setPlayerId(playerId: PlayerId) = output.setPlayerId(playerId)
 

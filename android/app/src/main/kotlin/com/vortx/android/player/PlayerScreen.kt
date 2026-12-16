@@ -3345,8 +3345,10 @@ fun PlayerScreen(
     val savedSoundPreset = rememberSavedSoundPreset(
         captionSettings.viewer, engine, playbackSessionKey, soundRoute, playerState, soundPanelActive(),
     ) { action ->
+        engine.refreshAudioPresets()
         withCurrentSubtitleOwnerState {
             soundPanelActive() && !pip.isInPip && routeChangedAtMs == soundRoute &&
+                engine.state.value.sessionAudioPreset == playerState.sessionAudioPreset &&
                 engine.state.value.audioTracks == playerState.audioTracks && action()
         }
     }
@@ -3839,7 +3841,10 @@ fun PlayerScreen(
             savedSoundPreset = savedSoundPreset,
             onSelectSessionAudioPreset = { preset ->
                 showControls()
-                if (soundPanelActive() && engine.state.value.sessionAudioPreset.canSelect(preset)) {
+                if (soundPanelActive() && !pip.isInPip && routeChangedAtMs == soundRoute &&
+                    engine.state.value.audioTracks == playerState.audioTracks &&
+                    engine.state.value.sessionAudioPreset == playerState.sessionAudioPreset &&
+                    playerState.sessionAudioPreset.canSelect(preset)) {
                     engine.setSessionAudioPreset(preset)
                 }
             },
@@ -4315,7 +4320,10 @@ private fun rememberPlayerAdjustment(
         fun current() = controlSheet.value == sheet && latestActive() &&
             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         fun read() = if (!current()) null else if (sheet == ControlSheet.SUBTITLE_SETTINGS)
-            engine.captionOverride() else engine.volumeBoost()
+            engine.captionOverride() else {
+                engine.refreshAudioPresets()
+                engine.volumeBoost()
+            }
         LaunchedEffect(lifecycleOwner) {
             lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 try {

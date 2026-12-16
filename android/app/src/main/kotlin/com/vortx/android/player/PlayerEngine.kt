@@ -298,7 +298,8 @@ interface PlayerEngine {
         return true
     }
 
-    /** Unsupported engines (including stock Media3) deliberately do not pretend to apply DSP. */
+    /** Recheck the current output while the sound panel is open. */
+    fun refreshAudioPresets() {}
     fun setSessionAudioPreset(preset: SessionAudioPreset): Boolean = false
 
     /// Live audio volume, 0..100, and mute without losing the level. Both engines override (mpv `volume`/

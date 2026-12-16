@@ -233,6 +233,25 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     override fun toggleVolumeBoost(shown: PlaybackOverride): Boolean = gain.toggle(shown)
     override fun invalidateVolumeBoost() = gain.invalidate()
 
+    // Refresh on the application looper while the menu is visible, never on ordinary transport ticks.
+    override fun refreshAudioPresets() {
+        if (subtitleReleased || Looper.myLooper() !== player.applicationLooper) return
+        val current = _state.value
+        val selection = if (canControlPlayback() && player.isPlaying && !player.isPlayingAd &&
+            !current.hasError && !current.hasEnded && current.engineFallbackReason == null) gain.presetState()
+        else SessionAudioPresetState(availability = SessionAudioPresetAvailability.NOT_READY)
+        if (current.sessionAudioPreset != selection) _state.value = current.copy(sessionAudioPreset = selection)
+    }
+
+    override fun setSessionAudioPreset(preset: SessionAudioPreset): Boolean {
+        if (subtitleReleased || Looper.myLooper() !== player.applicationLooper) return false
+        val shown = _state.value.sessionAudioPreset
+        refreshAudioPresets()
+        if (shown != _state.value.sessionAudioPreset || !gain.select(preset, shown)) return false
+        refreshAudioPresets()
+        return _state.value.sessionAudioPreset.selected == preset
+    }
+
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (serverInterrupted) return
@@ -876,7 +895,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         retireOwnedSubtitle()
         embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null
         metadataInputs.fail()
-        _state.value = interrupted
+        _state.value = interrupted.copy(sessionAudioPreset = SessionAudioPresetState())
     }
 
     private fun canControlPlayback() = originalPlaybackOwner?.isActive == true &&
@@ -1531,7 +1550,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         pendingSidecar = null
         sidecarIdentities.reset()
         metadataInputs.release()
-        _state.value = _state.value.copy(metadata = PlaybackMetadata(), startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)
+        _state.value = _state.value.copy(metadata = PlaybackMetadata(), startupEvidence = PlaybackStartupEvidence.UNAVAILABLE,
+            sessionAudioPreset = SessionAudioPresetState())
         mainHandler.removeCallbacks(ticker)
         player.removeListener(listener)
         player.removeAnalyticsListener(metadataListener)

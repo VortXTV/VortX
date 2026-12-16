@@ -9,7 +9,7 @@ enum class SessionAudioPreset(val nativeValue: Int) {
     }
 }
 
-enum class SessionAudioPresetAvailability { UNSUPPORTED, NOT_READY, READY, FILTER_UNAVAILABLE, PASSTHROUGH, SAFETY_UNAVAILABLE, UNKNOWN }
+enum class SessionAudioPresetAvailability { UNSUPPORTED, NOT_READY, READY, FILTER_UNAVAILABLE, PCM_UNAVAILABLE, PASSTHROUGH, SAFETY_UNAVAILABLE, UNKNOWN }
 enum class SessionAudioPresetNotice { NONE, REJECTED_RESTORED, UNAVAILABLE, UNKNOWN }
 
 /** One engine-owned automatic route request. The player generation monitor owns every access. */
@@ -27,14 +27,16 @@ internal class SessionAudioRouteRequest<Mode : Any> {
     fun clear() { pending = null }
 }
 
-/** selected is a checked native filter receipt, never an optimistic UI selection or an audible claim. */
+/** Confirmed filter selection or decoded PCM output, never a claim about audible output. */
 data class SessionAudioPresetState(
     val selected: SessionAudioPreset? = null,
     val availability: SessionAudioPresetAvailability = SessionAudioPresetAvailability.UNSUPPORTED,
     val notice: SessionAudioPresetNotice = SessionAudioPresetNotice.NONE,
+    internal val outputScope: Any? = null,
 ) {
     fun canSelect(preset: SessionAudioPreset): Boolean = when (availability) {
-        SessionAudioPresetAvailability.UNSUPPORTED, SessionAudioPresetAvailability.NOT_READY -> false
+        SessionAudioPresetAvailability.UNSUPPORTED, SessionAudioPresetAvailability.NOT_READY,
+        SessionAudioPresetAvailability.PCM_UNAVAILABLE -> false
         SessionAudioPresetAvailability.READY -> selected != null || preset == SessionAudioPreset.NORMAL
         else -> preset == SessionAudioPreset.NORMAL
     }

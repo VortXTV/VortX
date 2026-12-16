@@ -2267,9 +2267,8 @@ private fun sessionAudioPresetOptions(
 ): List<SheetOption> = buildList {
     add(SheetOption(stringResource(R.string.player_audio_preset_title), false, enabled = false, isHeader = true))
     val reason = when (state.availability) {
-        SessionAudioPresetAvailability.FILTER_UNAVAILABLE -> null
-        SessionAudioPresetAvailability.UNSUPPORTED -> R.string.player_audio_preset_media3_unavailable
-        SessionAudioPresetAvailability.NOT_READY -> R.string.player_audio_preset_not_ready
+        SessionAudioPresetAvailability.FILTER_UNAVAILABLE, SessionAudioPresetAvailability.PCM_UNAVAILABLE -> null
+        SessionAudioPresetAvailability.UNSUPPORTED, SessionAudioPresetAvailability.NOT_READY -> R.string.player_audio_preset_not_ready
         SessionAudioPresetAvailability.PASSTHROUGH -> R.string.player_audio_preset_passthrough
         SessionAudioPresetAvailability.SAFETY_UNAVAILABLE -> R.string.player_audio_preset_safety_unavailable
         SessionAudioPresetAvailability.UNKNOWN -> R.string.player_audio_preset_unknown
@@ -2283,6 +2282,10 @@ private fun sessionAudioPresetOptions(
     }
     if (state.availability == SessionAudioPresetAvailability.FILTER_UNAVAILABLE) {
         add(SheetOption("Dialogue and Night filters are unavailable on VortX Player.", false, enabled = false, isHeader = true))
+    } else if (state.availability == SessionAudioPresetAvailability.PCM_UNAVAILABLE) {
+        add(SheetOption("Presets need mono or stereo PCM on the built-in speaker or HDMI.", false, enabled = false, isHeader = true))
+    } else if (state.outputScope != null) {
+        add(SheetOption("Presets reset when playback pauses or the output changes.", false, enabled = false, isHeader = true))
     } else if (notice != null) add(SheetOption(stringResource(notice), false, enabled = false, isHeader = true))
     SessionAudioPreset.entries.forEach { preset ->
         val label = preset.labelResource()
