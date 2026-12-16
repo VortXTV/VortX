@@ -48,6 +48,31 @@ enum NetworkSharesTests {
               videos.count == 1 && Set(videos[0].subtitles.map { $0.url.lastPathComponent }) ==
                 ["Film.S01E01.srt", "Film.S01E01.en.forced.ass", "Film.S01E01.pt-BR.vtt", "Film.S01E01.FR.SSA"])
         check("labels never contain a path or a video name", videos.first?.subtitles.allSatisfy { !$0.label.contains("Film") } == true)
+        let scripted = [
+            movie, entry("Film.S01E01.zh-Hans.srt"), entry("Film.S01E01.zh-Hant-TW.sdh.vtt"),
+            entry("Film.S01E01.forced.sr-Latn.ass"), entry("Film.S01E01.es-419.ssa"),
+            entry("Film.S01E01.en-cut.srt"), entry("Film.S01E01.en-Fake.srt"),
+            entry("Film.S01E01.zh-Hant-TW-GB.vtt"), entry("Film.S01E01.sr-Latn.note.srt")
+        ]
+        let scriptChoices = NetworkSharePolicy.visible(scripted).first?.subtitles ?? []
+        check("sibling labels preserve recognized language scripts and regions in every supported format",
+              Set(scriptChoices.map(\.label)) == ["ZH-HANS · SRT", "ZH-HANT-TW · SDH · VTT",
+                                                 "FORCED · SR-LATN · ASS", "ES-419 · SSA"])
+        func preferred(_ choices: [NetworkShareSubtitle], _ language: String, rejected: [String] = []) -> String? {
+            NetworkSharePolicy.preferredSubtitle(choices, language: language, rejected: rejected) {
+                String($0.split(separator: "-").first ?? "")
+            }?.label
+        }
+        check("the explicit language shortcut keeps scripts and regions and respects rejected roles",
+              preferred(scriptChoices, "zh-Hant-TW") == "ZH-HANT-TW · SDH · VTT" &&
+              preferred(scriptChoices, "zh-Hant-TW", rejected: ["SDH"]) == nil &&
+              preferred(scriptChoices, "zh-Hans") == "ZH-HANS · SRT" &&
+              preferred(scriptChoices, "zh-Hant-HK") == nil && preferred(scriptChoices, "es-419") == "ES-419 · SSA")
+        check("ambiguous, forced-only and unlabelled siblings require a deliberate row choice",
+              preferred(scriptChoices, "zh") == nil && preferred(scriptChoices, "sr-Latn") == nil &&
+              preferred(videos.first?.subtitles ?? [], "en") == nil)
+        let conflicting = NetworkSharePolicy.visible([movie, entry("Film.S01E01.pt-BR.mkv"), entry("Film.S01E01.pt-BR.srt")])
+        check("a tagged second edition stays ambiguous", conflicting.allSatisfy { $0.subtitles.isEmpty })
         for path in ["https://nas.invalid:444/films/Film.S01E01.srt", "http://nas.invalid/films/Film.S01E01.srt",
                      "https://nas.invalid/films%2FFilm.S01E01.srt", "/films/%252e%252e/Film.S01E01.srt",
                      "/films/%5c/Film.S01E01.srt", "https://nas.invalid/films/Film.S01E01.srt?x=1"] {
@@ -376,6 +401,13 @@ enum NetworkSharesTests {
                   && player.contains("NetworkShareCaptionSelection(captions: shareCaptions")
                   && player.contains("mountTimedLocalSubtitle(source, subtitleKey: key")
                   && player.contains("sourcePermit: source.permitsUse, completion: mounted"))
+            let shortcut = player.components(separatedBy: "func togglePreferredSubtitle()").last?
+                .components(separatedBy: "func autoSelectAddonSubtitleIfNeeded()").first ?? ""
+            check("the preferred captions shortcut keeps the verified sibling language on \(host)",
+                  shortcut.contains("NetworkShareCaptionSelection.preferred(availableShareCaptions") &&
+                  shortcut.contains("selectShareCaption(sibling)") &&
+                  player.contains("title: title, lang: choice.language ??") &&
+                  player.contains("NetworkShareCaptionSelection.preferred(siblings"))
         }
         let mpv = source("Sources/Player/MPVMetalViewController")
         let prepared = mpv.components(separatedBy: "func mountPreparedLocalSubtitle(").last?

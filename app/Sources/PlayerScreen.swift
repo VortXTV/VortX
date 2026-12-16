@@ -13142,6 +13142,11 @@ struct PlayerScreen: View {
                 selectPrimarySubtitleTrack(loaded.id)
                 return true
             }
+            if let sibling = NetworkShareCaptionSelection.preferred(availableShareCaptions,
+                    preferences: preferences, language: language) {
+                selectShareCaption(sibling)
+                return true
+            }
             if let pooled = TrackSelector.preferredSubtitle(in: availablePooled, languages: [language], language: \.lang) {
                 selectPrimaryPooledSubtitle(pooled)
                 return true
@@ -13556,7 +13561,7 @@ struct PlayerScreen: View {
             player === coordinator.player && subtitlePresentationEpoch == request.id &&
                 curMeta == nil && shareCaptions.permits(curURL ?? url, target: playbackMutationTarget)
         }, mount: { source, key, title, done in
-            mountTimedLocalSubtitle(source, subtitleKey: key, title: title, lang: "", owner: pick.owner,
+            mountTimedLocalSubtitle(source, subtitleKey: key, title: title, lang: choice.language ?? "", owner: pick.owner,
                                     load: pick.load, player: player, attempt: nil, completion: done)
         }, registered: { generation in
             if subtitleAlignmentPresentation?.id == request.id { subtitleAlignmentPresentation?.requestGeneration = generation }
@@ -14611,9 +14616,11 @@ struct PlayerScreen: View {
             })
             let siblings = availableShareCaptions
             if !siblings.isEmpty {
+                let recommended = NetworkShareCaptionSelection.preferred(siblings, preferences: .current)
                 rs.append(Row(label: String(localized: "From this folder"), isHeader: true))
                 for choice in siblings {
-                    rs.append(Row(label: choice.label) { selectShareCaption(choice) })
+                    rs.append(Row(label: choice.label,
+                        detail: choice == recommended ? String(localized: "Recommended") : "") { selectShareCaption(choice) })
                 }
             }
             // External subtitles from the installed subtitle add-ons. These work on BOTH engines now: libmpv

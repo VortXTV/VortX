@@ -55,6 +55,8 @@ struct NetworkShareEntry: Identifiable, Equatable, Sendable {
 struct NetworkShareSubtitle: Equatable, Sendable {
     let url: URL
     let label: String
+    var language: String? = nil
+    var role: String? = nil
 }
 
 /// One listing only. An inherited exclusion is checked independently by the
@@ -594,7 +596,40 @@ enum NetworkSharePolicy {
                      scanID: scan.id, anchor: scan.folder.anchor(series: series, season: season))
     }
 
-    /// Accept a bare stem or one language (optionally regional) and/or role.
+    // Keep script names bounded. A suffix such as ".en.copy" or ".en-Copy" is not a language.
+    private static let scripts = Set("""
+        arab armn beng bopo cans cyrl deva ethi geor grek gujr guru hang hani hans hant hebr hira jpan kana
+        khmr knda kore laoo latn mlym mong mymr orya sinh taml telu thai tibt
+        """.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+
+    private static func isLanguage(_ value: String) -> Bool {
+        let pieces = value.split(separator: "-", omittingEmptySubsequences: false)
+        guard (1...3).contains(pieces.count), languages.contains(String(pieces[0])) else { return false }
+        var rest = pieces.dropFirst()
+        if let script = rest.first, scripts.contains(String(script)) { rest = rest.dropFirst() }
+        guard let region = rest.first else { return true }
+        guard rest.count == 1 else { return false }
+        return region.utf8.count == 2 && region.utf8.allSatisfy { (97...122).contains($0) } ||
+            region.utf8.count == 3 && region.utf8.allSatisfy { (48...57).contains($0) }
+    }
+
+    /// Match only the current listing. Never read a sibling to break a tie or infer an unlabelled file.
+    static func preferredSubtitle(_ choices: [NetworkShareSubtitle], language: String, rejected: [String],
+                                  canonical: (String) -> String) -> NetworkShareSubtitle? {
+        let requested = language.lowercased()
+        guard isLanguage(requested), choices.count <= 16 else { return nil }
+        let base = canonical(requested), suffix = requested.drop(while: { $0 != "-" })
+        let matches = choices.filter { choice in
+            guard let hint = choice.language, canonical(hint) == base, choice.role != "forced",
+                  !rejected.contains(where: { !$0.isEmpty && choice.role?.contains($0.lowercased()) == true }) else { return false }
+            return suffix.isEmpty || hint.drop(while: { $0 != "-" }) == suffix
+        }
+        let exact = matches.filter { $0.language?.drop(while: { $0 != "-" }) == suffix }
+        let candidates = exact.isEmpty ? matches : exact
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
+    /// Accept a bare stem or one language (optionally scripted and regional) and/or role.
     /// Refuse ambiguous stems, including two different encodes of the same video.
     private static func stems(_ stem: String) -> [String] {
         var candidates = [stem]
@@ -602,12 +637,9 @@ enum NetworkSharePolicy {
         var language = false, role = false
         while candidates.count < 3, let dot = remaining.lastIndex(of: ".") {
             let suffix = remaining[remaining.index(after: dot)...].lowercased()
-            let tag = suffix.split(separator: "-", omittingEmptySubsequences: false)
             if !role && roles.contains(suffix) {
                 role = true
-            } else if !language, (1...2).contains(tag.count), languages.contains(String(tag[0])),
-                      tag.count == 1 || tag[1].utf8.count == 2,
-                      tag.allSatisfy({ $0.utf8.allSatisfy { (97...122).contains($0) } }) {
+            } else if !language, isLanguage(suffix) {
                 language = true
             } else { break }
             remaining = remaining[..<dot]
@@ -656,7 +688,10 @@ enum NetworkSharePolicy {
                   !rows[i].subtitles.contains(where: { $0.url == entry.url }) else { continue }
             let tags = file.stem.dropFirst(stem.count).split(separator: ".").map { $0.uppercased() }
             let label = (tags + [file.ext.uppercased()]).joined(separator: " · ")
-            rows[i].subtitles.append(.init(url: entry.url, label: label))
+            let hints = tags.map { $0.lowercased() }
+            let language = hints.first { !roles.contains($0) && isLanguage($0) }
+            let role = hints.first(where: roles.contains)
+            rows[i].subtitles.append(.init(url: entry.url, label: label, language: language, role: role))
         }
         return rows
     }
