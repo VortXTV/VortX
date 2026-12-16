@@ -3904,7 +3904,9 @@ fun PlayerScreen(
                 if (!ownsReturn()) return@handoff null
                 // A temporarily blocked player can look paused while still intending to play.
                 if (playbackIntent.snapshot().userWantsPlay) userSetPlaying(false)
-                return@handoff { ownsReturn() && !playbackIntent.snapshot().userWantsPlay }
+                val paused = playbackIntent.snapshot()
+                if (!playbackIntent.ownsPause(engine, paused)) return@handoff null
+                return@handoff { ownsReturn() && playbackIntent.ownsPause(engine, paused) }
             },
             trackChoices = trackSelectionPhases,
             inheritedAudio = admission.intent ?: admission.preferred,

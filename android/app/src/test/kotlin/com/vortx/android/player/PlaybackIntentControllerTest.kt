@@ -1,5 +1,6 @@
 package com.vortx.android.player
 
+import com.vortx.android.player.extras.ExternalPlayerResults
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
@@ -10,6 +11,39 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackIntentControllerTest {
+    @Test fun externalPauseChangesAfterLocalPlayAndPauseButNotAfterFocusOrLifecycle() {
+        val subject = PlaybackIntentController()
+        val decoder = RecordingEngine()
+        subject.bind(decoder)
+        subject.userPause()
+        val handoff = subject.snapshot()
+        for (blocker in listOf(PlaybackBlocker.BACKGROUND, PlaybackBlocker.AUDIO_FOCUS)) {
+            subject.setBlocked(blocker, true)
+            assertTrue(subject.ownsPause(decoder, handoff))
+            subject.setBlocked(blocker, false)
+        }
+        assertEquals(handoff, subject.snapshot())
+        val results = ExternalPlayerResults()
+        var seek: Long? = null
+        lateinit var callback: (Boolean, (String) -> Any?) -> Unit
+        results.launch(60_000L, { subject.ownsPause(decoder, handoff) }, { seek = it }) { _, result ->
+            callback = result
+            { }
+        }
+        subject.userPlay()
+        subject.userPause()
+        assertFalse("The earlier handoff is stale even though the player is paused again", handoff == subject.snapshot())
+        callback(true) { if (it == "position") 31_000L else null }
+        assertEquals(null, seek)
+        val latest = subject.snapshot()
+        assertTrue(subject.ownsPause(decoder, latest))
+        subject.userToggle(currentlyPaused = true)
+        subject.userToggle(currentlyPaused = false)
+        assertFalse(subject.ownsPause(decoder, latest))
+        subject.unbind(decoder)
+        assertFalse(subject.ownsPause(decoder, subject.snapshot()))
+    }
+
     @Test fun followerNeverIssuesPlayToNewOrReplacementDecoderBeforeFreshHostIntent() {
         val subject = PlaybackIntentController()
         for (attempt in 1..2) {

@@ -50,6 +50,7 @@ internal data class PlaybackIntentState(
     val userWantsPlay: Boolean = true,
     val blockers: Set<PlaybackBlocker> = emptySet(),
     val sourceTerminal: Boolean = false,
+    val viewerIntentRevision: Long = 0L,
 ) {
     val shouldPlay: Boolean get() = userWantsPlay && blockers.isEmpty() && !sourceTerminal
 }
@@ -128,9 +129,16 @@ internal class PlaybackIntentController(
     @Synchronized
     fun snapshot(): PlaybackIntentState = state
 
+    /** A local play followed by another pause retires an external seek. Focus and background changes do not. */
+    @Synchronized
+    fun ownsPause(candidate: PlayerEngine, paused: PlaybackIntentState): Boolean =
+        engine === candidate && !paused.userWantsPlay && !state.sourceTerminal &&
+            !state.userWantsPlay && paused.viewerIntentRevision == state.viewerIntentRevision
+
     private fun update(next: PlaybackIntentState) {
         if (next == state) return
-        state = next
+        state = if (next.userWantsPlay == state.userWantsPlay) next
+            else next.copy(viewerIntentRevision = state.viewerIntentRevision + 1L)
         apply()
     }
 
