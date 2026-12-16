@@ -3,11 +3,13 @@ package com.vortx.android.player
 import android.media.AudioTrack
 import android.os.Build
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.audio.AudioOutput
 import androidx.media3.exoplayer.audio.AudioOutputProvider.OutputConfig
 import androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig
 import com.vortx.android.player.audio.AudioRoute
 import com.vortx.android.player.audio.AudioRouteKind
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicReference
 
 @UnstableApi
 internal fun AudioTrackConfig.matchesTrack(other: AudioTrackConfig): Boolean =
@@ -20,13 +22,13 @@ internal fun AudioTrackConfig.matchesTrack(other: AudioTrackConfig): Boolean =
 @UnstableApi
 internal class Media3RoutedAudio {
     private class Entry(val config: AudioTrackConfig, val device: () -> Pair<Int, AudioRouteKind>?)
-    @Volatile private var installed: Entry? = null
+    private val installed = AtomicReference<Entry?>()
 
-    fun clear() { installed = null }
+    fun clear() { installed.set(null) }
 
-    fun attach(config: OutputConfig, track: AudioTrack) {
+    fun attach(config: OutputConfig, track: AudioTrack): AudioOutput.Listener {
         val reference = WeakReference(track)
-        attach(AudioTrackConfig(config.encoding, config.sampleRate, config.channelMask, config.isTunneling,
+        return attach(AudioTrackConfig(config.encoding, config.sampleRate, config.channelMask, config.isTunneling,
             config.isOffload, config.bufferSize)) {
             val playing = reference.get() ?: return@attach null
             if (playing.state != AudioTrack.STATE_INITIALIZED || playing.playState != AudioTrack.PLAYSTATE_PLAYING)
@@ -36,8 +38,17 @@ internal class Media3RoutedAudio {
         }
     }
 
-    fun attach(config: AudioTrackConfig, read: () -> Pair<Int, AudioRouteKind>?) {
-        installed = Entry(config, read)
+    fun attach(config: AudioTrackConfig, read: () -> Pair<Int, AudioRouteKind>?): AudioOutput.Listener {
+        val entry = Entry(config, read)
+        installed.set(entry)
+        // AudioTrack teardown is asynchronous. A release can arrive after an identical replacement.
+        return object : AudioOutput.Listener {
+            override fun onReleased() { installed.compareAndSet(entry, null) }
+            override fun onPositionAdvancing(playoutStartSystemTimeMs: Long) = Unit
+            override fun onOffloadDataRequest() = Unit
+            override fun onOffloadPresentationEnded() = Unit
+            override fun onUnderrun() = Unit
+        }
     }
 
     class Binding(val current: () -> Boolean, private val device: () -> Pair<Int, AudioRouteKind>?) {
@@ -49,7 +60,7 @@ internal class Media3RoutedAudio {
     }
 
     fun bind(config: AudioTrackConfig): Binding? {
-        val entry = installed?.takeIf { it.config.matchesTrack(config) } ?: return null
-        return Binding({ installed === entry }, entry.device)
+        val entry = installed.get()?.takeIf { it.config.matchesTrack(config) } ?: return null
+        return Binding({ installed.get() === entry }, entry.device)
     }
 }

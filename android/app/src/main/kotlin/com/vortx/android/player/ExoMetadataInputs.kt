@@ -97,12 +97,12 @@ internal class ExoMetadataInputs {
             output = null
         }
     }
-    // Track teardown is asynchronous. Media3 reconstructs a config on release, so compare the
-    // fields rather than object identity. An indistinguishable release retires the measurement.
+    // Media3 only reports a format on its analytics release. The provider's exact output listener
+    // wins when a late release describes the same format as a track that is still in use.
     fun clearOutput(context: Context?, released: AudioTrackConfig? = null) {
         val observed = output ?: return
         if (context != null && context != observed.context) return
-        if (released != null && !observed.config.matchesTrack(released)) return
+        if (released != null && (observed.route?.current() == true || !observed.config.matchesTrack(released))) return
         output = null
     }
     fun output(context: Context?, atMs: Long, device: Int?, config: AudioTrackConfig,

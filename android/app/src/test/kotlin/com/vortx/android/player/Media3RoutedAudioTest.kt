@@ -70,6 +70,25 @@ class Media3RoutedAudioTest {
         assertNull(inputs.audioOutput(item.load, "episode", 90, 13))
     }
 
+    @Test fun delayedReleaseOfAnIdenticalConfigurationDoesNotRetireTheNewOutput() {
+        inputs.observeCurrent(item)
+        val first = devices.attach(config) { headphones }
+        inputs.output(item, 100L, speaker.first, config, devices.bind(config))
+        val old = devices.bind(config)!!
+        val replacement = AudioTrackConfig(config.encoding, config.sampleRate, config.channelConfig,
+            config.tunneling, config.offload, config.bufferSize)
+        val second = devices.attach(replacement) { speaker }
+        inputs.output(item, 130L, speaker.first, replacement, devices.bind(replacement))
+        assertFalse(old.current())
+        first.onReleased()
+        inputs.clearOutput(item, config)
+        assertEquals(AudioRouteKind.SPEAKER, inputs.audioOutput(item.load, "episode", 90, 13)?.activeRoute)
+        second.onReleased()
+        assertNull(devices.bind(replacement))
+        inputs.clearOutput(item, replacement)
+        assertNull(inputs.audioOutput(item.load, "episode", 90, 13))
+    }
+
     @Test fun mismatchedConfigsReleasedOutputsAndMidReadReplacementsSupplyNoEvidence() {
         devices.attach(config) { headphones }
         assertNull(devices.bind(AudioTrackConfig(AudioFormat.ENCODING_AC3,48000,AudioFormat.CHANNEL_OUT_STEREO,

@@ -35,7 +35,7 @@ internal class Media3PlaybackGain(
                 gain.detach()
                 routedAudio.clear()
                 val output = factory.getAudioOutput(config)
-                routedAudio.attach(config, output.audioTrack)
+                output.addListener(routedAudio.attach(config, output.audioTrack))
                 val channels = limitedPcmChannels(config.encoding, config.channelMask, config.isTunneling, config.isOffload)
                     ?: return output
                 val track = output.audioTrack
