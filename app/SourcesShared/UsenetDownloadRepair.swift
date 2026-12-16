@@ -104,16 +104,16 @@ actor UsenetDownloadRepair {
         // A failed stop owns its login until a later retry succeeds, even after
         // cancellation or loss of the viewer. Capability probes need no account.
         if let previous = admission {
-            UsenetNodeClient.MacAdmission.shared.end(previous)
+            NativeTransportPolicy.MacAdmission.shared.end(previous)
             admission = nil
         }
         if !servers.isEmpty {
-            guard let ticket = UsenetNodeClient.MacAdmission.shared.begin(.repair, servers: servers) else { return nil }
+            guard let ticket = NativeTransportPolicy.MacAdmission.shared.begin(.repair, servers: servers) else { return nil }
             admission = ticket
         }
         defer {
             if uncertain == nil, let ticket = admission {
-                UsenetNodeClient.MacAdmission.shared.end(ticket)
+                NativeTransportPolicy.MacAdmission.shared.end(ticket)
                 admission = nil
             }
         }

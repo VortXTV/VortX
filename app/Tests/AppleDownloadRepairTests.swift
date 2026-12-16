@@ -205,6 +205,8 @@ enum AppleDownloadRepairTests {
     private final class Child: URLProtocol, @unchecked Sendable {
         static let creates = OSAllocatedUnfairLock(initialState: 0)
         static let acknowledge = OSAllocatedUnfairLock(initialState: true)
+        static let proof = OSAllocatedUnfairLock(initialState: "valid")
+        static let waited = OSAllocatedUnfairLock(initialState: false)
         static let delayed = OSAllocatedUnfairLock(initialState: false)
         static let resume = DispatchSemaphore(value: 0)
         override class func canInit(with request: URLRequest) -> Bool { true }
@@ -213,6 +215,7 @@ enum AppleDownloadRepairTests {
         override func startLoading() {
             let url = request.url!
             let status: Int, data: Data
+            var headers = [String: String]()
             switch url.lastPathComponent {
             case "capabilities":
                 status = 200
@@ -222,6 +225,16 @@ enum AppleDownloadRepairTests {
                 status = 200
                 data = Data(#"{"key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.utf8)
             case "cancel":
+                let operation = url.deletingLastPathComponent().lastPathComponent
+                if request.value(forHTTPHeaderField: "VortX-Wait-For-Drain") == "1" {
+                    Self.waited.withLock { $0 = true }
+                    switch Self.proof.withLock({ $0 }) {
+                    case "valid": headers["VortX-Operation-Drained"] = operation.uppercased()
+                    case "other": headers["VortX-Operation-Drained"] = UUID().uuidString
+                    case "extra": headers["VortX-Operation-Drained"] = operation + ",extra"
+                    default: break
+                    }
+                }
                 if Self.delayed.withLock({ $0 }) {
                     precondition(Self.resume.wait(timeout: .now() + 10) == .success)
                 }
@@ -229,7 +242,7 @@ enum AppleDownloadRepairTests {
                 data = Data()
             default: preconditionFailure("unexpected child operation")
             }
-            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
@@ -244,6 +257,9 @@ enum AppleDownloadRepairTests {
         let login = "nntps://login:x@news.invalid:563/1"
         let alias = "nntps://%6Cogin:changed@NEWS.invalid.:443/6"
         let other = "nntps://other:x@news.invalid:563/1"
+        let gate = NativeTransportPolicy.MacAdmission.shared
+        let original = Process(), replacement = Process()
+        gate.childStarted(original)
         func child(_ servers: [String]) async throws -> UsenetNodeClient.OperationLease {
             let stream = try await UsenetNodeClient.createStream(
                 base: "http://127.0.0.1:11470", nzbURLs: ["https://index.invalid/nzb"],
@@ -277,6 +293,29 @@ enum AppleDownloadRepairTests {
         Child.delayed.withLock { $0 = false }
         let free = await attempt([alias])
         precondition(free.contains("submit"))
+        for invalid in ["missing", "other", "extra"] {
+            let server = "nntps://\(invalid):x@news.invalid:563/1"
+            let lease = try await child([server])
+            Child.proof.withLock { $0 = invalid }
+            lease.close()
+            await UsenetNodeClient.OperationLease.settleCancels()
+            let unsafe = await attempt([server])
+            precondition(unsafe.isEmpty, "an unproven 204 released an account before socket drain")
+        }
+        precondition(Child.waited.withLock { $0 })
+        Child.proof.withLock { $0 = "valid" }
+        let late = try await child([login])
+        gate.childExited(original)
+        gate.childStarted(replacement)
+        precondition(gate.repairConflict(["nntps://missing:x@news.invalid:563/1"]) == nil)
+        late.close()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        gate.childExited(original)
+        precondition(gate.repairConflict([alias]) == .awaitingExit,
+                     "stale proof or exit from an earlier child cannot clear a reused port")
+        gate.childExited(replacement)
+        precondition(gate.repairConflict([alias]) == nil)
+        gate.childStarted(replacement)
 
         let busy = Fake("success")
         let resume = DispatchSemaphore(value: 0)
@@ -305,6 +344,7 @@ enum AppleDownloadRepairTests {
         Child.acknowledge.withLock { $0 = true }
         let unconfirmed = await attempt([login])
         precondition(unconfirmed.isEmpty, "lost cancellation acknowledgement freed an active login")
+        precondition(gate.repairConflict([alias]) == .awaitingExit)
         let retry = Fake("retry")
         let service = UsenetDownloadRepair { ProtectedNzbControl(recovery: retry.repair, call: retry.control) }
         _ = await service.repair(link: "https://index.invalid/file", servers: [other],
@@ -318,6 +358,7 @@ enum AppleDownloadRepairTests {
         let restored = try await child([other])
         restored.close()
         await UsenetNodeClient.OperationLease.settleCancels()
+        gate.childExited(replacement)
         print("PASS Mac child and repair exclusion by provider login, partial overlap, both start orders and uncertain stops")
     }
     #endif

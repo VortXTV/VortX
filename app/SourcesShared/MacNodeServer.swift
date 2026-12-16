@@ -337,6 +337,7 @@ enum NodeServer {
                         DiagnosticsLog.log("server", "restart did not complete within TERM grace; existing child retained")
                         return false
                     }
+                    NativeTransportPolicy.MacAdmission.shared.childExited(proc)
                 }
                 process = nil
                 exitCode = nil
@@ -395,12 +396,14 @@ enum NodeServer {
                     proc.terminate()
                 }
             )
+            if stopped { NativeTransportPolicy.MacAdmission.shared.childExited(proc) }
             let resolved = completeQuitAttempt(id, stopped: stopped, owner: proc)
             // A cancelled attempt may already have issued TERM. Restore observation for the
             // retained child; a late exit is recorded without acknowledging an old quit request.
             if (!resolved || !stopped), process === proc {
                 proc.terminationHandler = previousHandler
                 if !proc.isRunning {
+                    NativeTransportPolicy.MacAdmission.shared.childExited(proc)
                     exitCode = proc.terminationStatus
                     retireNativePortReceipt()
                     DiagnosticsLog.log("server", "child exited after quit was cancelled; retry Quit or Restart streaming server")
@@ -599,6 +602,7 @@ enum NodeServer {
         // the serial queue so the state write is race-free, and ignored once shutdown began.
         proc.terminationHandler = { p in
             queue.async {
+                NativeTransportPolicy.MacAdmission.shared.childExited(p)
                 guard !shutdownRequested, process === p,
                       !restartStatus.matches(owner: p) else { return }
                 exitCode = p.terminationStatus
@@ -616,6 +620,7 @@ enum NodeServer {
                 return
             }
             try proc.run()
+            NativeTransportPolicy.MacAdmission.shared.childStarted(proc)
             publishNativeProcess(proc, receipt: nativePortReceipt)
         } catch {
             if process === proc { process = nil }

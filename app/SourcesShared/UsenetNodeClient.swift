@@ -493,68 +493,6 @@ enum UsenetNodeClient {
         return advertisesReleaseOutcomes(capabilities)
     }
 
-    #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
-    /// The child and the app each own an independent connection budget. Serialize only
-    /// conflicting logins between them. The engine still limits concurrent child streams.
-    final class MacAdmission: @unchecked Sendable {
-        static let shared = MacAdmission()
-        enum Runtime { case child, repair }
-        private let lock = NSLock()
-        private var active: [UUID: (Runtime, Set<Int>)] = [:]
-        private var unconfirmed = Set<Int>()
-        private var unknownChild = false
-
-        /// Match the engine's account boundary without retaining any login or provider URL.
-        /// An empty set means we cannot identify the whole route, so it conflicts with all.
-        private static func accounts(_ servers: [String]) -> Set<Int> {
-            var result = Set<Int>()
-            for server in servers {
-                guard let parts = URLComponents(string: server), var host = parts.host?.lowercased(),
-                      let scheme = parts.scheme?.lowercased(), ["nntp", "nntps"].contains(scheme) else { return [] }
-                while host.last == "." { host.removeLast() }
-                guard !host.isEmpty else { return [] }
-                var key = Hasher()
-                key.combine(host)
-                let user = parts.user ?? ""
-                key.combine(user)
-                if user.isEmpty {
-                    key.combine(scheme)
-                    key.combine(parts.port ?? (scheme == "nntps" ? 563 : 119))
-                }
-                result.insert(key.finalize())
-            }
-            return result
-        }
-
-        func begin(_ runtime: Runtime, servers: [String]) -> UUID? {
-            let keys = Self.accounts(servers)
-            return lock.withLock {
-                if runtime == .repair,
-                   unknownChild || (!unconfirmed.isEmpty && (keys.isEmpty || !unconfirmed.isDisjoint(with: keys))) {
-                    return nil
-                }
-                guard !active.values.contains(where: { route, held in
-                    route != runtime && (keys.isEmpty || held.isEmpty || !held.isDisjoint(with: keys))
-                }) else { return nil }
-                let ticket = UUID()
-                active[ticket] = (runtime, keys)
-                return ticket
-            }
-        }
-
-        func end(_ ticket: UUID, acknowledged: Bool = true) {
-            lock.withLock {
-                guard let (runtime, keys) = active.removeValue(forKey: ticket),
-                      runtime == .child, !acknowledged else { return }
-                // An unacknowledged cancel cannot establish retirement. Keep those
-                // accounts out of in-app repair for the rest of this launch.
-                if keys.isEmpty { unknownChild = true }
-                unconfirmed.formUnion(keys)
-            }
-        }
-    }
-    #endif
-
     /// One native create, not one server. Copies of a playback reference share this lease; explicit
     /// retirement wins even when a launch request or prepared-episode snapshot still retains a copy.
     final class OperationLease: @unchecked Sendable, Equatable {
@@ -652,6 +590,7 @@ enum UsenetNodeClient {
 
         fileprivate convenience init(origin: URL, session: URLSession,
                                      ownerIsCurrent: @escaping @Sendable () async -> Bool,
+                                     waitForDrain: Bool = false,
                                      retired: @escaping @Sendable (Bool) -> Void = { _ in }) {
             let operation = UUID()
             let id = operation.uuidString.lowercased()
@@ -662,19 +601,23 @@ enum UsenetNodeClient {
             configuration.timeoutIntervalForResource = 3
             let session = URLSession(configuration: configuration)
             self.init(operation: operation, ownerIsCurrent: ownerIsCurrent, transportIsCurrent: { true }) {
-                var acknowledged = false
-                defer { session.invalidateAndCancel(); retired(acknowledged) }
+                var drained = false
+                defer { session.invalidateAndCancel(); retired(drained) }
                 var request = URLRequest(url: cancelURL)
                 request.httpMethod = "POST"
+                if waitForDrain { request.setValue("1", forHTTPHeaderField: "VortX-Wait-For-Drain") }
                 request.timeoutInterval = 3
                 request.cachePolicy = .reloadIgnoringLocalCacheData
                 // Idempotent UUID cancellation also tombstones an unknown key. Retry only the same
                 // operation, boundedly, if a transient loopback failure loses the acknowledgement.
                 for attempt in 0..<3 {
-                    if let (_, response) = try? await session.data(for: request, delegate: NoRedirects()),
-                       (response as? HTTPURLResponse)?.statusCode == 204 {
-                        acknowledged = true
-                        return
+                    if let (_, reply) = try? await session.data(for: request, delegate: NoRedirects()),
+                       let response = reply as? HTTPURLResponse, response.statusCode == 204 {
+                        guard waitForDrain else { return }
+                        if response.value(forHTTPHeaderField: "VortX-Operation-Drained")?.lowercased() == id {
+                            drained = true
+                            return
+                        }
                     }
                     if attempt < 2 { try? await Task.sleep(for: .milliseconds(250)) }
                 }
@@ -937,9 +880,11 @@ enum UsenetNodeClient {
         }
         guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
         #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
-        guard let ticket = MacAdmission.shared.begin(.child, servers: servers) else { throw CancellationError() }
-        let lease = OperationLease(origin: origin, session: session, ownerIsCurrent: ownerIsCurrent) { confirmed in
-            MacAdmission.shared.end(ticket, acknowledged: confirmed)
+        let admission = NativeTransportPolicy.MacAdmission.shared
+        guard let ticket = admission.begin(.child, servers: servers) else { throw CancellationError() }
+        let lease = OperationLease(origin: origin, session: session, ownerIsCurrent: ownerIsCurrent,
+                                   waitForDrain: admission.requiresDrain(ticket)) { drained in
+            admission.end(ticket, drained: drained)
         }
         #else
         let lease = OperationLease(origin: origin, session: session, ownerIsCurrent: ownerIsCurrent)
