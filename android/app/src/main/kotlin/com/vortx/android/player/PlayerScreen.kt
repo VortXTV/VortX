@@ -3637,7 +3637,8 @@ fun PlayerScreen(
                                     serverFile == null -> details
                                     !current() || !playbackInfoActive() || engine !is ExoPlayerEngine -> emptyList()
                                     serverRead is com.vortx.android.mediaserver.JellyfinVideoRoute ->
-                                        listOf("Jellyfin" to "Lower bandwidth · H.264 and AAC · 4 Mbps target") + details
+                                        listOf(context.getString(R.string.jf_video_provider) to
+                                            context.getString(R.string.jf_video_info)) + details
                                     details.isEmpty() -> emptyList()
                                     else -> {
                                         val compatibility = engine.serverFileInfo(serverFile, playerState, observed, panel)

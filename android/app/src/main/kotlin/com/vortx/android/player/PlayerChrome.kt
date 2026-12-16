@@ -1182,17 +1182,17 @@ internal fun PlayerChrome(
                 val close = { jellyfinVideo?.dismiss(); openSheet = ControlSheet.NONE }
                 val offer = jellyfinVideo?.offered
                 val message = when {
-                    jellyfinVideo?.loading == true -> "Checking the server and this file…"
-                    offer == null || jellyfinVideo.failed -> "This version is unavailable. The original is still selected."
-                    else -> "Jellyfin will convert this file to H.264 and AAC with up to two audio channels. The 4 Mbps target may reduce picture and sound quality."
+                    jellyfinVideo?.loading == true -> R.string.jf_video_loading
+                    offer == null || jellyfinVideo.failed -> R.string.jf_video_unavailable
+                    else -> R.string.jf_video_explanation
                 }
                 ControlSelectionSheet(
-                    title = "Lower bandwidth",
+                    title = stringResource(R.string.jf_video_title),
                     options = buildList {
-                        add(SheetOption("Keep original", false, onPick = close))
-                        add(SheetOption(message, false, enabled = false, isStatus = true))
+                        add(SheetOption(context.getString(R.string.jf_video_keep), false, onPick = close))
+                        add(SheetOption(context.getString(message), false, enabled = false, isStatus = true))
                         if (jellyfinVideo != null && offer != null && !jellyfinVideo.loading && !jellyfinVideo.failed) {
-                            add(SheetOption("Convert for this playback", false, dismissOnPick = false, onPick = {
+                            add(SheetOption(context.getString(R.string.jf_video_confirm), false, dismissOnPick = false, onPick = {
                                 if (openSheet == ControlSheet.JELLYFIN_VIDEO) {
                                     jellyfinVideo.confirm(offer, progressScope) { openSheet = ControlSheet.NONE }
                                 }
@@ -1262,7 +1262,8 @@ internal fun PlayerChrome(
                 val conversion = jellyfinVideo?.current()
                 val moreOptions = buildList {
                     if (jellyfinVideo != null && conversion != null) {
-                        add(SheetOption("Return to original", false, detail = "Stop Jellyfin conversion",
+                        add(SheetOption(context.getString(R.string.jf_video_restore), false,
+                            detail = context.getString(R.string.jf_video_stop),
                             dismissOnPick = false, onPick = {
                                 if (openSheet == ControlSheet.MORE) {
                                     jellyfinVideo.original(conversion)
@@ -1270,7 +1271,8 @@ internal fun PlayerChrome(
                                 }
                             }))
                     } else if (jellyfinVideo?.available() == true) {
-                        add(SheetOption("Lower bandwidth", false, detail = "Jellyfin · 4 Mbps target", showChevron = true,
+                        add(SheetOption(stringResource(R.string.jf_video_title), false,
+                            detail = context.getString(R.string.jf_video_target), showChevron = true,
                             dismissOnPick = false, onPick = {
                                 if (openSheet == ControlSheet.MORE && jellyfinVideo.offer() != null)
                                     openMoreSubsheet(ControlSheet.JELLYFIN_VIDEO)

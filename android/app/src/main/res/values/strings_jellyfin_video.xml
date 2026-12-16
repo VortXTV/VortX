@@ -1,0 +1,13 @@
+<resources>
+    <string name="jf_video_loading">Checking the server and this file…</string>
+    <string name="jf_video_unavailable">This version is unavailable. The original is still selected.</string>
+    <string name="jf_video_explanation">Jellyfin will convert this file to H.264 and AAC with up to two audio channels. The 4 Mbps target may reduce picture and sound quality.</string>
+    <string name="jf_video_title">Lower bandwidth</string>
+    <string name="jf_video_keep">Keep original</string>
+    <string name="jf_video_confirm">Convert for this playback</string>
+    <string name="jf_video_restore">Return to original</string>
+    <string name="jf_video_stop">Stop Jellyfin conversion</string>
+    <string name="jf_video_target">Jellyfin · 4 Mbps target</string>
+    <string name="jf_video_provider">Jellyfin</string>
+    <string name="jf_video_info">Lower bandwidth · H.264 and AAC · 4 Mbps target</string>
+</resources>
