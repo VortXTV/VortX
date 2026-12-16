@@ -35,6 +35,21 @@ internal data class ServerFormats(
     val video: ServerSupport, val audio: ServerTrack?, val caption: ServerTrack?, val overlay: Boolean,
 )
 
+/** Offer only an unambiguous, supported alternative in the same file and audio role. */
+internal fun PlayerState.serverStereoAlternative(): PlayerTrack? {
+    if (hasError || hasEnded || engineFallbackReason != null ||
+        startupEvidence != PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME || !matchesDecodedAudio()) return null
+    val current = audioTracks.singleOrNull { it.selected } ?: return null
+    if (audioTracks.map { it.id }.toSet().size != audioTracks.size) return null
+    return audioTracks.singleOrNull { other ->
+        other.id >= 0 && !other.selected && other.fileAudio && other.channels == 2 &&
+            other.lang.equals(current.lang, ignoreCase = true) &&
+            other.disposition.commentary == current.disposition.commentary &&
+            other.disposition.described == current.disposition.described &&
+            other.disposition.hearingImpaired == current.disposition.hearingImpaired
+    }
+}
+
 /** Android advertises display capabilities separately from decoder support and actual HDR output. */
 @Suppress("DEPRECATION")
 internal fun serverDisplaySupport(display: Display?, input: PlaybackDynamicRange): Boolean? {
@@ -100,6 +115,11 @@ internal fun serverPlaybackAssessment(
         }
     }
     val supports = listOfNotNull(formats.video, formats.audio?.support?.takeIf { audioMatches }, formats.caption?.support)
+    val stereo = edition && formats.video == ServerSupport.HANDLED &&
+        (formats.audio?.support in listOf(ServerSupport.UNSUPPORTED, ServerSupport.EXCEEDS) ||
+            formats.audio?.support == ServerSupport.HANDLED && pcm == 2 && data.audioChannels > 2 &&
+            !sound.output.encoded && sound.route != null && sound.route != AudioRouteKind.UNKNOWN) &&
+        state.serverStereoAlternative() != null
     val verdict = when {
         supports.any { it != ServerSupport.HANDLED && it != ServerSupport.UNKNOWN } ->
             "Playback limit · try another track or source"
@@ -113,6 +133,7 @@ internal fun serverPlaybackAssessment(
         val version = if (edition) "Selected version" else "Version unconfirmed"
         add("Server playback" to "$version · original file · no conversion requested")
         add("Compatibility" to verdict)
+        if (stereo) add("Playback options" to "Audio · supported stereo track available")
         add("Video decoder" to formats.video.reason)
         if (hdr != null) add("Display capability" to hdr)
         add("Audio selection" to when {

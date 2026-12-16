@@ -3353,7 +3353,8 @@ fun PlayerScreen(
         }
     }
     val serverFile = serverLease
-    val serverRead = if (serverFile != null && controlSheet.value == ControlSheet.INFO && evidenceActive())
+    val serverRead = if (serverFile != null && (controlSheet.value == ControlSheet.INFO ||
+            controlSheet.value == ControlSheet.AUDIO) && evidenceActive())
         (engine as? ExoPlayerEngine)?.serverReadKey(serverFile) else null
     fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && evidenceActive() &&
         (serverFile == null || (serverRead != null && serverMountMatches(serverFile, sourceSwitchState.playable.playbackLease,
@@ -4058,6 +4059,13 @@ fun PlayerScreen(
             },
             // Recheck ownership before handing the current sample to either host.
             playbackInfo = { if (playbackInfoActive()) infoRows else emptyList() },
+            serverStereoTrack = {
+                if (serverFile?.editionHandle == null || serverRead == null || controlSheet.value != ControlSheet.AUDIO ||
+                    engine !is ExoPlayerEngine || engine.serverReadKey(serverFile) != serverRead) null
+                else jellyfinPlayback(serverFile)?.takeIf {
+                    it.audioTracks == playerState.audioTracks && it.metadata == playerState.metadata
+                }?.serverStereoAlternative()
+            },
             // Hardware/software decode (mpv-only). Host-tracked so the checkmark is reactive.
             hardwareDecodingAvailable = engine.hardwareDecodingAvailable,
             hardwareDecoding = hardwareDecoding,

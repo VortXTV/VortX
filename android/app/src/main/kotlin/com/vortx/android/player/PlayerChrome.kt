@@ -321,6 +321,7 @@ internal fun PlayerChrome(
     onSelectEnginePreference: (PlayerEngineRouter.Override) -> Unit = {},
     /// The guarded snapshot is available only while this mount owns the open Info sheet.
     playbackInfo: () -> List<Pair<String, String>> = { emptyList() },
+    serverStereoTrack: () -> PlayerTrack? = { null },
     /// Hardware / software decode toggle (mpv-only; hidden on the Dolby Vision player). Software is the
     /// escape hatch for green / garbled frames; Hardware (mediacodec) stays the default.
     hardwareDecodingAvailable: Boolean = false,
@@ -864,15 +865,20 @@ internal fun PlayerChrome(
             ControlSheet.AUDIO -> ControlSelectionSheet(
                 title = "Audio",
                 options = buildList {
+                    val stereo = serverStereoTrack()
                     state.audioTracks.forEach { track ->
+                        val detail = context.trackDetail(track, track.selected, trackChoices.audioChoice,
+                            inheritedAudio.takeUnless { trackChoices.audio == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION })
                         add(
                             SheetOption(
                                 label = trackLabel(track.title, track.lang),
-                                detail = context.trackDetail(track, track.selected, trackChoices.audioChoice,
-                                    inheritedAudio.takeUnless { trackChoices.audio == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION }),
+                                detail = if (track == stereo) listOf("Supported stereo", detail)
+                                    .filter(String::isNotBlank).joinToString(" · ") else detail,
                                 selected = track.selected,
                                 isChoice = true,
-                                onPick = { selectManualAudioTrack(track) },
+                                onPick = {
+                                    if (track != stereo || serverStereoTrack() == track) selectManualAudioTrack(track)
+                                },
                             ),
                         )
                     }
