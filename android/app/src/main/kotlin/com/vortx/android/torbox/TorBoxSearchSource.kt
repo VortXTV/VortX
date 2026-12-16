@@ -298,6 +298,7 @@ object TorBoxSearch {
         val url = issued.url
         val auth = issued.header("Authorization") ?: return false
         return response.code == 200 && response.priorResponse == null && response.cacheResponse == null &&
+            response.headers.values("Age").let { it.isEmpty() || it.singleOrNull() == "0" } &&
             issued.method == "GET" && response.request.method == issued.method && response.request.url == url &&
             url.isHttps && url.host == BASE.removePrefix("https://") && url.port == 443 &&
             url.encodedPath.startsWith("/torrents/imdb_id:") && url.queryParameterValues("check_cache") == listOf("true") &&
@@ -320,8 +321,15 @@ object TorBoxSearch {
         return out
     }
 
-    internal fun decodeStreams(body: String, checkedTorrents: Boolean = false): List<StreamSource> =
-        parseItems(body, checkedTorrents).mapNotNull { streamFrom(it) }
+    internal fun decodeStreams(body: String, checkedTorrents: Boolean = false): List<StreamSource> {
+        val rows = parseItems(body, checkedTorrents).mapNotNull { streamFrom(it) }
+        if (!checkedTorrents || rows.size < 2) return rows
+        // A merged group keeps the first hash. Conflicting answers must not become order-dependent.
+        val counts = rows.mapNotNull { it.infoHash }.groupingBy { it }.eachCount()
+        return rows.map { row ->
+            if (row.measurement != null && counts[row.infoHash] != 1) row.copy(measurement = null) else row
+        }
+    }
 
     private fun appendArray(arr: JSONArray?, into: MutableList<Item>, checkedTorrents: Boolean = false) {
         if (arr == null) return
@@ -358,6 +366,8 @@ object TorBoxSearch {
         val hash = row.opt("hash") as? String ?: return null
         if (!exactHash.matches(hash) || hash.all { it == '0' } ||
             !row.isNull("nzb") || !row.isNull("url") || !row.isNull("link") || !row.isNull("fileIdx") ||
+            !row.isNull("servers") || !row.isNull("fileMustInclude") || !row.isNull("vortxProvider") ||
+            !row.isNull("requestHeaders") || !row.isNull("behaviorHints") ||
             !row.isNull("externalUrl") || !row.isNull("ytId") || !row.isNull("nzbUrl") || !row.isNull("nzbUrls")) return null
         if (!row.isNull("magnet")) {
             val magnet = row.opt("magnet") as? String ?: return null
@@ -518,6 +528,7 @@ object TorBoxSearch {
 /// class): `@Published streams` becomes a [StateFlow], the SwiftUI `Task` becomes a coroutine [Job] on an
 /// owned scope, and the session cache / cooldown / in-flight bookkeeping is preserved field-for-field.
 class TorBoxSearchSource private constructor(
+    private val viewerAccess: () -> Any?,
     private val torBoxCredential: () -> Credential,
     private val authorizeAndIssue: (Credential, () -> Unit) -> Boolean,
     private val scope: CoroutineScope,
@@ -531,6 +542,7 @@ class TorBoxSearchSource private constructor(
         /// a caller that never provides one still works standalone (matching Apple's self-owned `Task`).
         scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     ) : this(
+        { com.vortx.android.profile.ProfileStore.sharedOrNull()?.preparedPlaybackAccess },
         {
             debridKeys.credentialSnapshot(DebridService.TOR_BOX).let {
                 Credential(it.key, it.revision)
@@ -553,8 +565,10 @@ class TorBoxSearchSource private constructor(
     internal constructor(
         scope: CoroutineScope,
         fetchStreams: suspend (String, Int?, Int?, String) -> TorBoxSearch.Result,
+        viewerAccess: () -> Any? = { null },
         torBoxCredential: () -> Credential = { Credential("test-key", 0L) },
     ) : this(
+        viewerAccess,
         torBoxCredential,
         { expected, issue ->
             if (torBoxCredential() != expected) {
@@ -619,6 +633,8 @@ class TorBoxSearchSource private constructor(
         requestGeneration: Long = 0L,
     ) {
         val viewer = PlaybackOwnerEpoch.capture()
+        val access = viewerAccess
+        val selection = access()
         val displayRevision = DebridKeys.credentialRevision.value
         val credential = torBoxCredential()
         val key = credential.key
@@ -740,6 +756,7 @@ class TorBoxSearchSource private constructor(
                             // Bind before caching. Revisiting a title must not reassign a prior viewer's count.
                             val currentViewer = {
                                 viewer != null && PlaybackOwnerEpoch.isCurrent(viewer) &&
+                                    selection != null && selection === access() &&
                                     DebridKeys.credentialRevision.value == displayRevision
                             }
                             val rows = result.streams.map { row ->

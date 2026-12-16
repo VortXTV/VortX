@@ -95,6 +95,7 @@ import com.vortx.android.ui.components.serverCopyGroups
 import com.vortx.android.ui.components.SourceMenuTarget
 import com.vortx.android.ui.components.rememberLibrarySourceFilter
 import com.vortx.android.ui.components.SourceSearchField
+import com.vortx.android.ui.components.rememberSourceCountRevision
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
@@ -317,7 +318,8 @@ private fun TvSourceListContent(
     val items = if (serverOnly) window.filterNot { it is TvSourceItem.Header && it.count == 0 } else window
     val shownRows = items.count { it is TvSourceItem.Row }
     val firstRow = items.firstOrNull { it is TvSourceItem.Row } as? TvSourceItem.Row
-    val preview = remember(firstRow, reading) { firstRow?.let { it to StreamRanking.badgeFacts(it.source, reading) } }
+    val countRevision = rememberSourceCountRevision(currentCacheRevision)
+    val preview = remember(firstRow, reading, countRevision) { firstRow?.let { it to StreamRanking.badgeFacts(it.source, reading) } }
     SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving, previewFacts = preview?.second)
     val expandableTotal = facetGroups.mapIndexed { index, group ->
         if (groupKeys[index] in collapsed) 0 else group.streams.size
@@ -437,6 +439,7 @@ private fun TvSourceListContent(
         TvSourceResultsList(
             items = items,
             animeMatches = anime?.matches,
+            countRevision = countRevision,
             preview = preview,
             releases = releases,
             listState = listState,
@@ -505,6 +508,7 @@ private fun TvSourceSectionTabs(
 private fun TvSourceResultsList(
     items: List<TvSourceItem>,
     animeMatches: AnimeReleaseMatches?,
+    countRevision: Any,
     preview: Pair<TvSourceItem.Row, SourceRowFacts>?,
     releases: UsenetReleaseMemory.Snapshot,
     listState: LazyListState,
@@ -637,6 +641,7 @@ private fun TvSourceResultsList(
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                         TvSourceDepthRow(
                             source = entry.source,
+                            countRevision = countRevision,
                             previewFacts = preview?.takeIf { it.first == entry }?.second,
                             release = StreamRanking.releaseLabel(entry.source, releases) ?: animeMatches?.label(entry.source),
                             pinned = pinned,
@@ -1037,6 +1042,7 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
 @Composable
 private fun TvSourceDepthRow(
     source: StreamSource,
+    countRevision: Any,
     previewFacts: SourceRowFacts?,
     // What this device remembers about a usenet release: "Unavailable" (listed last) or "Played fine", read by
     // the caller from the list state it renders.
@@ -1061,7 +1067,7 @@ private fun TvSourceDepthRow(
     val art = LocalBadgeArt.current
     // One reading per row, recomputed only when the source or the installed preference reading changes.
     val reading = StreamRanking.reading()
-    val facts = previewFacts ?: remember(source, reading) { StreamRanking.badgeFacts(source, reading) }
+    val facts = previewFacts ?: remember(source, reading, countRevision) { StreamRanking.badgeFacts(source, reading) }
     val cached = facts.showsCached
     val seeders = facts.seeders
     val size = facts.size

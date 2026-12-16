@@ -131,6 +131,39 @@ class SourceLimitsTest {
         }
     }
 
+    @Test fun anIntermediaryAgeOrFailedStatusNeverVerifiesAnUncachedSwarm() {
+        val request = Request.Builder().url("https://search-api.torbox.app/torrents/imdb_id:tt5698123?check_cache=true")
+            .header("Authorization", "Bearer test").build()
+        val response = Response.Builder().request(request).code(200).message("fixture")
+            .protocol(Protocol.HTTP_1_1).build()
+        assertTrue(TorBoxSearch.checkedResponse(request, response.newBuilder().header("Age", "0").build()))
+        for (age in listOf("1", "120", "-1", "invalid")) {
+            assertFalse(TorBoxSearch.checkedResponse(request, response.newBuilder().header("Age", age).build()))
+        }
+        assertFalse(TorBoxSearch.checkedResponse(request, response.newBuilder().addHeader("Age", "4").addHeader("Age", "0").build()))
+        for (status in listOf(204, 206, 304, 401, 429, 503)) {
+            assertFalse(TorBoxSearch.checkedResponse(request, response.newBuilder().code(status).build()))
+        }
+    }
+
+    @Test fun aSecondRowForTheHashCannotLetTheEarlierUncachedClaimWinByOrder() {
+        val first = """{"hash":"$hash","cached":false,"last_known_seeders":17}"""
+        val other = """{"hash":"${hash.uppercase()}","cached":true}"""
+        for (pair in listOf("$first,$other", "$other,$first")) {
+            val rows = TorBoxSearch.decodeStreams("""{"data":{"torrents":[$pair]}}""", checkedTorrents = true)
+            assertEquals(2, rows.size)
+            assertTrue(rows.all { it.measurement == null })
+        }
+    }
+
+    @Test fun droppedTransportFieldsCannotLookLikeARawTorrent() {
+        for (field in listOf("servers", "fileMustInclude", "vortxProvider", "requestHeaders", "behaviorHints")) {
+            val mixed = torrent(""" "last_known_seeders":17,"$field":"other" """)
+            assertEquals(hash, mixed.infoHash)
+            assertNull(field, mixed.measurement)
+        }
+    }
+
     @Test fun ageIsInclusiveRejectsOnlyExactTimesAndIgnoresStaleObservations() {
         val limits = SourceLimits.EMPTY.change(age, true, 1).change(age, false, 7)
         assertTrue(limits.admits(torrent(""" "age":"P1D" """)))
@@ -171,6 +204,7 @@ class SourceLimitsTest {
         val low = torrent(""" "last_known_seeders":1402""")
         val target = "tt5698123"
         val source = TorBoxSearchSource(
+            viewerAccess = { this@SourceLimitsTest },
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
             fetchStreams = { _, _, _, _ -> TorBoxSearch.Result(listOf(low), false, false) },
         )
@@ -200,10 +234,44 @@ class SourceLimitsTest {
         }
     }
 
+    @Test fun pickerAndChangedProfileAccessRetireCountsEvenOnTheSameAccount() = runBlocking {
+        val target = "tt5698124"
+        val row = torrent(""" "last_known_seeders":7""")
+        for (startsLocked in listOf(false, true)) {
+            var access: Any? = if (startsLocked) null else Any()
+            var calls = 0
+            val source = TorBoxSearchSource(
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+                viewerAccess = { access },
+                fetchStreams = { _, _, _, _ ->
+                    calls++
+                    TorBoxSearch.Result(listOf(row), false, false)
+                },
+            )
+            try {
+                source.refresh(target, requestGeneration = 2)
+                withTimeout(5000L) { while (source.streamsFor(target).isEmpty()) yield() }
+                val live = source.streamsFor(target).single()
+                if (!startsLocked) assertEquals(7, StreamRanking.badgeFacts(live).seeders)
+                access = null
+                assertNull(StreamRanking.badgeFacts(live).seeders)
+                access = Any() // Same account, new picker selection, PIN or kids setting.
+                assertNull(StreamRanking.badgeFacts(live).seeders)
+                source.clearResults()
+                source.refresh(target, requestGeneration = 3)
+                assertNull(StreamRanking.badgeFacts(source.streamsFor(target).single()).seeders)
+                assertEquals(1, calls)
+            } finally {
+                source.close()
+            }
+        }
+    }
+
     @Test fun aNewProviderRevisionInvalidatesTheOldCountWithoutRebindingOnReturn() = runBlocking {
         val target = "tt5698124"
         val row = torrent(""" "last_known_seeders":1""")
         val source = TorBoxSearchSource(
+            viewerAccess = { this@SourceLimitsTest },
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
             fetchStreams = { _, _, _, _ -> TorBoxSearch.Result(listOf(row), false, false) },
         )
@@ -227,6 +295,7 @@ class SourceLimitsTest {
         val low = torrent(""" "last_known_seeders":1""")
         var calls = 0
         val source = TorBoxSearchSource(
+            viewerAccess = { this@SourceLimitsTest },
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
             fetchStreams = { _, _, _, _ ->
                 calls++
@@ -266,6 +335,7 @@ class SourceLimitsTest {
         val observed = requireNotNull((low.measurement as? com.vortx.android.model.SourceMeasurement.Swarm)?.observedMs)
         val target = "tt5698124"
         val source = TorBoxSearchSource(
+            viewerAccess = { this@SourceLimitsTest },
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
             fetchStreams = { _, _, _, _ -> TorBoxSearch.Result(listOf(low), false, false) },
         )

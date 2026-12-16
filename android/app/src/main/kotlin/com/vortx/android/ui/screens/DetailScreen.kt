@@ -116,6 +116,7 @@ import com.vortx.android.ui.components.serverCopyGroups
 import com.vortx.android.ui.components.SourceMenuTarget
 import com.vortx.android.ui.components.rememberLibrarySourceFilter
 import com.vortx.android.ui.components.SourceSearchField
+import com.vortx.android.ui.components.rememberSourceCountRevision
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.library.WatchlistStore
 import com.vortx.android.model.Episode
@@ -2679,6 +2680,7 @@ private fun SourcesSection(
                 val reading = StreamRanking.reading()
                 val useAddonOrder = displayPrefs.useAddonOrder || reading.useAddonOrder
                 val animeOrder = rememberAnimeOrder(anime, pinMenuFor != null)
+                val countRevision = rememberSourceCountRevision(currentCacheRevision)
                 var previewFacts: SourceRowFacts? = null
                 val anchoredAddons = HashSet<String>()
                 for (group in filtered) {
@@ -2704,7 +2706,7 @@ private fun SourcesSection(
                         val take = page.shown
                         shownRows += take
                         sorted.take(take).forEach { source ->
-                            val facts = remember(source, reading) { StreamRanking.badgeFacts(source, reading) }
+                            val facts = remember(source, reading, countRevision) { StreamRanking.badgeFacts(source, reading) }
                             if (previewFacts == null) previewFacts = facts
                             val pinned = pin.resolved?.let { SourcePinStore.matches(source, group.addon, it) } == true
                             val rowMenuIdentity = sourceRowMenuIdentity(group, source)
