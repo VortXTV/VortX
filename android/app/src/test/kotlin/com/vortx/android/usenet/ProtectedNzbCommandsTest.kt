@@ -1465,7 +1465,9 @@ class ProtectedNzbCommandsTest {
             "\"scope\":" to "\"lookup\":\"/control\",\"scope\":", "7z-copy" to "unknown",
             "\"segmentHealth\":1" to "\"segmentHealth\":1.00000000000000000001",
             "\"episode\":true" to "\"episode\":\"true\"", "uuid" to "any", "deadHint" to "weak"
-        )
+        ) + listOf("checksumsRequired", "multipartYenc").flatMap { key ->
+            listOf("", "\"$key\":false,", "\"$key\":1,", "\"$key\":\"true\",").map { "\"$key\":true," to it }
+        }
         for ((before, replacement) in bad) {
             val fake = Fake().apply { launch = { it.replace(before, replacement) } }
             assertNull(before, fake.adapter().open())

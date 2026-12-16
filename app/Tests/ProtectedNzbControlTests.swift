@@ -16,7 +16,8 @@ private enum CProbe {
 }
 
 private final class Fixture: Sendable {
-    enum Mode: Sendable {
+    enum Mode: Sendable, Equatable {
+        case readerFlag(String, String?)
         case normal, unsupported, corruptLaunch, wrongEcho, duplicate, invalidPort, publicOutcomes,
              malformedAttach, malformedRetirement, pending, mismatchedTicket, invalidBody, badForget,
              unknownError, delayed, noReply, lostStart, staleBeforeSubmit, immediate, invalidSubmit, capacitySubmit, malformedRejection,
@@ -73,7 +74,7 @@ private final class Fixture: Sendable {
                 "missingCode": "missing_on_every_provider"
             ]
             if mode == .publicOutcomes { outcomes["lookup"] = "unexpected" }
-            let caps: [String: Any] = [
+            var caps: [String: Any] = [
                 "version": 1, "raw": true, "multipartYenc": true, "checksumsRequired": true,
                 "diskPreload": true, "segmentHealth": 1, "operationCancellation": true,
                 "operationIdFormat": "uuid", "archives": ["rar4-store", "rar5-store", "7z-copy"],
@@ -81,6 +82,9 @@ private final class Fixture: Sendable {
                               "fileIdxOrder": "nzb-media-or-archive-entry-order", "regexSyntax": "bare-or-js-ims"],
                 "outcomes": outcomes
             ]
+            if case let .readerFlag(key, value) = mode {
+                caps[key] = value.map { try! JSONSerialization.jsonObject(with: Data($0.utf8), options: .fragmentsAllowed) }
+            }
             var response: [String: Any] = [
                 "kind": "launched", "version": 1, "runtime": Self.runtime, "port": 4123,
                 "challenge": mode == .wrongEcho ? String(repeating: "0", count: 64) : challenge,
@@ -571,6 +575,17 @@ private enum ProtectedNzbControlTests {
         precondition(bridge(Data("{}".utf8), Data([1, 0, 255])) == Data("{}".utf8))
         precondition(CProbe.frees.withLock { $0 } == 1)
         await reject { _ = try await Client(call: nil).start(home: "fixture", isCurrent: { true }) }
+
+        for key in ["checksumsRequired", "multipartYenc"] {
+            for value in [nil, "false", "1", #""true""#] as [String?] {
+                let fixture = Fixture(.readerFlag(key, value))
+                do {
+                    _ = try await fixture.client().start(home: "fixture", isCurrent: { true })
+                    preconditionFailure("Accepted invalid \(key)")
+                } catch Client.Failure.invalid {}
+                precondition(fixture.calls == ["start"])
+            }
+        }
 
         for mode in [Fixture.Mode.unsupported, .corruptLaunch, .wrongEcho, .duplicate, .invalidPort, .publicOutcomes, .malformedAttach] {
             let fixture = Fixture(mode)

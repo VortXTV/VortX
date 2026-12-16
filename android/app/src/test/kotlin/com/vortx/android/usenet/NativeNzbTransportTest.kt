@@ -82,6 +82,25 @@ class NativeNzbTransportTest {
         assertFalse(NativeNzbTransport.acceptsCapabilities(JSONObject(CAPABILITIES).put("selection", JSONObject()).toString()))
     }
 
+    @Test fun readerFlagsMustBeTrueBeforeAnyPost() = runBlocking {
+        Fixture().use { fixture ->
+            for (key in listOf("checksumsRequired", "multipartYenc")) {
+                for (value in listOf(null, false, 1, "true")) {
+                    val caps = JSONObject(CAPABILITIES)
+                    if (value == null) caps.remove(key) else caps.put(key, value)
+                    val requests = CopyOnWriteArrayList<String>()
+                    fixture.handle = { exchange ->
+                        requests += "${exchange.requestMethod} ${exchange.requestURI.path}"
+                        exchange.reply(200, caps.toString())
+                    }
+                    val failure = runCatching { fixture.transport().create(mirrors, servers, 3_000) { true } }.exceptionOrNull()
+                    assertTrue("$key=$value", failure is NativeNzbTransport.Unavailable)
+                    assertEquals("$key=$value", listOf("GET /nzb/capabilities"), requests)
+                }
+            }
+        }
+    }
+
     @Test fun `ordered arrays selectors and unique operation survive exactly and close retires only own ID`() = runBlocking {
         Fixture().use { fixture ->
             val posted = CopyOnWriteArrayList<JSONObject>()
@@ -593,6 +612,7 @@ class NativeNzbTransportTest {
 
     /** Bounded one-request HTTP/1.1 fixture; no JDK HTTP-server module in Android's test classpath. */
     private class HttpExchange(private val socket: Socket) {
+        val requestMethod: String
         val requestURI: URI
         val requestBody: ByteArrayInputStream
         val responseBody: OutputStream get() = socket.getOutputStream()
@@ -612,6 +632,7 @@ class NativeNzbTransportTest {
             }
             val request = line().split(' ')
             require(request.size == 3 && request[0] in listOf("GET", "POST"))
+            requestMethod = request[0]
             requestURI = URI(request[1])
             var length = 0
             var headers = 0
