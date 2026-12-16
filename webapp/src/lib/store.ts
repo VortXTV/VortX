@@ -256,7 +256,7 @@ export function captureAddonRemoval(): (url: string) => boolean {
     if (!current || current.id !== profile.id || current.binding !== profile.binding) return false;
     const previous = entries?.find(row => row.addon?.transportUrl === url);
     const live = nativeProjection?.addonsByProfile[profile.id]?.find(row => row.addon?.transportUrl === url);
-    return JSON.stringify(previous) === JSON.stringify(live);
+    return previous === live || JSON.stringify(previous) === JSON.stringify(live);
   };
 }
 

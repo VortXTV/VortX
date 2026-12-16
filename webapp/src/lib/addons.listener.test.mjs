@@ -422,6 +422,50 @@ test("repeated rechecks retire previous reads and late replies cannot paint the 
   assert.equal(badges()[0].textContent, "Unreachable");
 });
 
+test("inherited and default health rows work read-only without serialising unchanged manifests", async t => {
+  const { setNativeProfiles } = await import("./profiles.ts");
+  const { captureAddonRemoval } = await import("./store.ts");
+  const { CINEMETA_URL } = await import("./addon.ts");
+  const id = activeProfileId(), scope = "account.example";
+  const entry = { identity: "films", addon: structuredClone(listing) };
+  const project = (record, binding = "shared") => {
+    const ownerAddons = [record];
+    setNativeProfiles(scope, [{ id, name: "Viewer", binding, look: {}, restricted: false }]);
+    setNativeAccountProjection({
+      scope, profiles: [{ id, binding, main: false, settings: { disabledAddons: [] } }], ownerAddons,
+      addonsByProfile: { [id]: ownerAddons }, addonOrderByProfile: { [id]: [record.identity] },
+    });
+  };
+  project(entry);
+  t.after(() => setNativeProfiles("", null));
+  const { calls, host, render } = directory(t, () => Response.json({}));
+  const stringify = JSON.stringify;
+  let copies = 0;
+  t.mock.method(JSON, "stringify", (value, ...args) => {
+    if (value === entry) copies++;
+    return stringify(value, ...args);
+  });
+  render([entry.addon, { transportUrl: CINEMETA_URL, manifest: { id: "default", name: "Default" } }]);
+  await turn();
+  assert.deepEqual(calls.map(c => c.url), [transportUrl, CINEMETA_URL]);
+  assert.equal(host.querySelector('[data-action="remove-addon"]'), null);
+  assert.deepEqual([...host.querySelectorAll("[data-health-url]")].map(b => b.textContent), ["Online", "Online"]);
+  assert.equal(copies, 0);
+
+  const current = captureAddonRemoval();
+  project(structuredClone(entry));
+  assert.equal(current(transportUrl), true);
+  const changed = structuredClone(entry);
+  changed.addon.manifest.name = "Other";
+  project(changed);
+  assert.equal(current(transportUrl), false);
+  project(entry, "replacement");
+  assert.equal(current(transportUrl), false);
+  project(entry);
+  entry.addon.transportUrl = "https://changed.example.org/manifest.json";
+  assert.equal(current(transportUrl), false, "an in-place URL edit retires the previous address");
+});
+
 test("changing a profile binding while retaining the same profile ID stops its health check", async t => {
   const { setNativeProfiles } = await import("./profiles.ts");
   const id = activeProfileId();
