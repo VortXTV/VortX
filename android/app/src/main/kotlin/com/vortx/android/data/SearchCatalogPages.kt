@@ -16,10 +16,14 @@ internal data class SearchPageSnapshot(
     val actions: List<SearchPageAction> = emptyList(),
 )
 
+internal typealias SearchAdmission = (mount: Any, profile: String) -> Boolean
+
 internal interface PagedCatalogSearch {
-    fun searchPages(query: String, requests: Flow<SearchPageAction>): Flow<SearchPageSnapshot>
+    fun searchPages(query: String, requests: Flow<SearchPageAction>, admits: SearchAdmission? = null): Flow<SearchPageSnapshot>
 }
 
-internal fun CatalogRepository.searchPagesForDisplay(query: String, requests: Flow<SearchPageAction>): Flow<SearchPageSnapshot> =
-    if (this is PagedCatalogSearch) searchPages(query, requests)
+internal fun CatalogRepository.searchPagesForDisplay(
+    query: String, requests: Flow<SearchPageAction>, admits: SearchAdmission? = null,
+): Flow<SearchPageSnapshot> =
+    if (this is PagedCatalogSearch) searchPages(query, requests, admits)
     else searchUpdates(query).map { (items, loading) -> SearchPageSnapshot(items, loading) }

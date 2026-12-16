@@ -23,6 +23,8 @@ import com.vortx.android.model.PlaybackContext
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.sync.SessionOwnerSnapshot
+import com.vortx.android.search.MAX_SEARCH_SUGGESTIONS
+import com.vortx.android.search.normalizeForSuggestion
 import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.data.*
 import com.vortx.android.model.*
@@ -42,6 +44,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -937,12 +941,14 @@ internal class NativeCatalogRepository(
     private fun board(pages: List<VortxResourceSnapshot>, addons: List<VortxResourceAddon>, read: VortxNativeRead, slot: String) =
         VortxResourceProjection.board(pages.map { policyPage(it, read, slot, pages) }, addons)
     private fun rawCount(page: VortxResourceSnapshot) = page.groups.sumOf { it.items(page.request.resource).size }
-    private fun visibleLocal(items: List<MetaItem>, read: VortxNativeRead): List<MetaItem> {
+    private fun visibleLocal(
+        items: List<MetaItem>, read: VortxNativeRead, original: VortxNativeSession? = null,
+    ): List<MetaItem> {
         if (!parental(read) || items.isEmpty()) return items
         // Library/watch records deliberately do not invent a certification. Unknown is blocked by
         // the same kernel policy until authenticated provider metadata supplies evidence.
         val raw = JSONArray(items.map { JSONObject().put("id", it.id).put("type", it.type.id).put("name", it.name) })
-        val allowed = session().resolve(JSONObject().put("kind", "catalog").put("metas", raw), read.owner)
+        val allowed = (original ?: session()).resolve(JSONObject().put("kind", "catalog").put("metas", raw), read.owner)
         check(allowed.getString("kind") == "catalog")
         val cached = synchronized(this) { detailCache.values.filter { it.first == read.owner }.map { it.second.type.id to it.second.id }.toSet() +
             admittedResources?.takeIf { it.first == read.owner }?.second.orEmpty() }
@@ -1261,6 +1267,37 @@ internal class NativeCatalogRepository(
             genres = genres.map { genre -> DiscoverGenreOption(genre, extra.contains("genre" to genre), selected.wire(listOf("genre" to genre))) },
             hasNextPage = cursor.more, pageGeneration = cursor.generation)
     }
+    /** Suggestions read live bookmarks only. History and remote add-ons have separate admission rules. */
+    override fun searchSuggestionUpdates(query: String): Flow<List<CoreSearchSuggestion>> {
+        val needle = normalizeForSuggestion(query)
+        if (needle.length < 2) return flowOf(emptyList())
+        return flow {
+            val original = session()
+            var owner: VortxNativeOwner? = null
+            combine(sessionChanges, original.updates) { _, revision -> revision }.collect { revision ->
+                if (sessionProvider() !== original) {
+                    emit(emptyList())
+                    return@collect
+                }
+                val read = original.read()
+                if (owner == null) owner = read.owner
+                if (read.owner != owner) {
+                    emit(emptyList())
+                    return@collect
+                }
+                val matches = savedItems(read).filter { normalizeForSuggestion(it.name).contains(needle) }
+                val hints = visibleLocal(matches, read, original).asSequence()
+                    .distinctBy { normalizeForSuggestion(it.name) }
+                    .take(MAX_SEARCH_SUGGESTIONS)
+                    .map { CoreSearchSuggestion(it.id, it.name, it.type.id) }
+                    .toList()
+                val current = sessionProvider() === original && original.updates.value == revision &&
+                    original.retainsPlaybackOwner(read.owner)
+                emit(if (current) hints else emptyList())
+            }
+        }.catch { emit(emptyList()) }.distinctUntilChanged().flowOn(Dispatchers.IO)
+    }
+
     override suspend fun search(query: String): Result<List<MetaItem>> = attempt {
         var result = emptyList<MetaItem>()
         searchUpdates(query).collect { (items, _) -> result = items }
@@ -1269,8 +1306,8 @@ internal class NativeCatalogRepository(
     override fun searchUpdates(query: String): Flow<Pair<List<MetaItem>, Boolean>> =
         searchSettlements(query, null).map { it.items to it.loading }
 
-    override fun searchPages(query: String, requests: Flow<SearchPageAction>): Flow<SearchPageSnapshot> =
-        searchSettlements(query, requests)
+    override fun searchPages(query: String, requests: Flow<SearchPageAction>, admits: SearchAdmission?): Flow<SearchPageSnapshot> =
+        searchSettlements(query, requests, admits)
 
     private class SearchSource(index: Int, val spec: CatalogSpec, val cursor: CatalogCursor?, failed: Boolean) {
         val action: SearchPageAction
@@ -1284,8 +1321,13 @@ internal class NativeCatalogRepository(
     }
 
     /** Source state lives only in the collecting query. Legacy one-shot searches still terminate. */
-    private fun searchSettlements(query: String, requests: Flow<SearchPageAction>?): Flow<SearchPageSnapshot> = flow {
+    private fun searchSettlements(
+        query: String, requests: Flow<SearchPageAction>?, admits: SearchAdmission? = null,
+    ): Flow<SearchPageSnapshot> = flow {
         val session = session(); val read = session.read(); val text = query.trim()
+        // A queued query may have crossed to a different mount during the dispatcher hop.
+        fun viewerCurrent() = admits?.invoke(session, read.owner.profileID) != false
+        check(viewerCurrent()) { "Search viewer changed" }
         val addons = if (text.length >= 2) registry(session, read) else emptyList()
         val specs = catalogs(addons).filter { it.accepts("search") && canLoad(it, setOf("search")) }
         val queryExtra = listOf("search" to text)
@@ -1295,6 +1337,7 @@ internal class NativeCatalogRepository(
         fun snapshot(loading: Boolean) = SearchPageSnapshot(items, loading, sources.values.map { it.action })
         if (text.length >= 2) emit(snapshot(true))
         // An empty query starts an empty batch too, revoking the preceding native consumer slot.
+        check(viewerCurrent()) { "Search viewer changed" }
         session.loadIncrementally("search", read.owner, specs.map { it.request(queryExtra) to listOf(it.addon) },
             publishUnavailable = requests != null) { pages, pending, ticket ->
             if (!pending && requests == null) requireAnySettled(pages)
@@ -1320,7 +1363,7 @@ internal class NativeCatalogRepository(
         }
         val ticket = batch ?: return@flow
         if (sources.isEmpty() || requests == null) return@flow
-        fun current() = sessionProvider() === session && session.retainsSearchTicket(read.owner, ticket)
+        fun current() = viewerCurrent() && sessionProvider() === session && session.retainsSearchTicket(read.owner, ticket)
         requests.collect { requested ->
             val (index, source) = sources.entries.singleOrNull { it.value.action == requested } ?: return@collect
             check(current()) { "Search changed" }

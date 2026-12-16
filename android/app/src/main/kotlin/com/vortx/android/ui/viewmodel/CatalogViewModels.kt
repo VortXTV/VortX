@@ -77,6 +77,7 @@ import com.vortx.android.model.isAdvancedDiscoverSeriesContext
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.search.SearchHistoryStore
+import com.vortx.android.search.SearchViewer
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomLibraryFilter
 import com.vortx.android.ui.randompick.RandomLibraryPickModel
@@ -1589,6 +1590,7 @@ internal data class SearchScreenState(
     val content: UiState<List<MetaItem>>,
     val isLoading: Boolean = false,
     val pageActions: List<SearchPageAction> = emptyList(),
+    val viewerGeneration: Long = 0,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -1601,10 +1603,13 @@ class SearchViewModel(
     /// 350ms settle); an IME "Search" submit re-issues the SAME text with `debounce = false` so the search
     /// runs immediately (mirrors Apple's `.onSubmit` skipping the debounce `Task.sleep`). The `debounce`
     /// flag differs, so the flatMapLatest below cancels the pending debounced run and dispatches at once.
-    private data class SearchRequest(val text: String, val debounce: Boolean)
-
-    private val _request = MutableStateFlow(SearchRequest("", debounce = true))
+    private data class SearchRequest(val text: String, val debounce: Boolean, val viewer: SearchViewer?)
+    private val _request = MutableStateFlow(SearchRequest("", true, historyStore.viewer()))
+    private val idle = SearchScreenState("", UiState.Success(emptyList()))
+    private val whileVisible = SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0)
     private val pageRequests = Channel<SearchPageAction>(capacity = 1)
+    private var viewerGeneration = 0L
+    private var dispatched: SearchRequest? = null
     val query: StateFlow<String> = _request
         .map { it.text }
         .stateIn(scopeOverride ?: viewModelScope, SharingStarted.Eagerly, "")
@@ -1615,37 +1620,51 @@ class SearchViewModel(
     private val stateScope = scopeOverride ?: viewModelScope
 
     init {
-        // Per-profile recents: re-read the ACTIVE profile's list whenever the active profile
-        // changes, so switching profiles swaps the recent-searches row to that profile's own terms
-        // (the [SearchHistoryStore] bucket already keys by ProfileStore.activeID). The StateFlow emits
-        // its current value immediately on collect, so the first emission is a harmless no-op reload.
-        ProfileStore.sharedOrNull()?.let { store ->
-            stateScope.launch {
-                var profileID = store.activeID
-                store.activeProfile.collect {
-                    if (profileID != store.activeID) {
-                        profileID = store.activeID
-                        onQueryChange("")
-                    }
-                    _history.value = historyStore.load()
+        // The same profile ID can exist under two accounts. Retire old queries even when the
+        // activity still owns this ViewModel and no Search screen is currently collecting it.
+        stateScope.launch {
+            historyStore.viewers.collect { viewer ->
+                if (_request.value.viewer != viewer) {
+                    viewerGeneration++
+                    dispatched = null
+                    _request.value = SearchRequest("", true, viewer)
+                    pageRequests.tryReceive() // Only one click can be buffered.
                 }
+                _history.value = historyStore.load(viewer)
             }
         }
     }
 
+    private fun current(request: SearchRequest) =
+        request.viewer != null && request === _request.value && request.viewer == historyStore.viewer()
+
     internal val screenState: StateFlow<SearchScreenState> = _request
         .flatMapLatest { request ->
             val rawQuery = request.text
+            val generation = viewerGeneration
+            dispatched = null
             flow {
                 val q = rawQuery.trim()
+                if (!current(request)) {
+                    emit(idle)
+                    return@flow
+                }
                 if (isSearchQueryEligible(q)) {
                     emit(SearchScreenState(rawQuery, UiState.Loading, isLoading = true))
                     // An IME submit re-issues the same text with debounce = false so the search fires now.
                     if (request.debounce) delay(SEARCH_DEBOUNCE_MS)
+                    if (!current(request)) {
+                        emit(idle)
+                        return@flow
+                    }
                 }
+                dispatched = request
                 emitAll(
-                    repo.searchPagesForDisplay(q, pageRequests.receiveAsFlow())
+                    repo.searchPagesForDisplay(q, pageRequests.receiveAsFlow()) { mount, profile ->
+                        historyStore.admits(request.viewer, mount, profile)
+                    }
                         .map { (items, isLoading, actions) ->
+                            if (!current(request)) return@map idle
                             val content = if (isLoading && items.isEmpty()) {
                                 UiState.Loading
                             } else {
@@ -1654,6 +1673,7 @@ class SearchViewModel(
                             SearchScreenState(rawQuery, content, isLoading, actions)
                         }
                         .catch { error ->
+                            if (!current(request)) return@catch emit(idle)
                             emit(
                                 SearchScreenState(
                                     rawQuery,
@@ -1662,30 +1682,25 @@ class SearchViewModel(
                             )
                         },
                 )
-            }
+            }.map { it.copy(viewerGeneration = generation) }
         }
-        .stateIn(
-            stateScope,
-            SharingStarted.WhileSubscribed(5_000),
-            SearchScreenState("", UiState.Success(emptyList())),
-        )
+        .stateIn(stateScope, whileVisible, idle)
 
     val state: StateFlow<UiState<List<MetaItem>>> = screenState
         .map { it.content }
-        .stateIn(stateScope, SharingStarted.WhileSubscribed(5_000), UiState.Success(emptyList()))
+        .stateIn(stateScope, whileVisible, UiState.Success(emptyList()))
 
-    /// The engine's own local-search index (SD-4, Apple `CoreBridge.searchSuggestions` / the `local_search`
-    /// field). Dispatched per query through [CatalogRepository.searchSuggestionUpdates], which loads the
-    /// `LocalSearch` model once and re-runs `Search maxResults 10` on each query -- but ONLY at the engine's
-    /// two-character dispatch gate (the repo returns an empty list below it). Fail-soft: an engine with no
-    /// local-search index (or the offline preview) simply yields an empty list, so client-side suggestions
-    /// still surface. Interleaved ahead of the settled results by [searchSuggestionTitles].
-    private val engineSuggestions: StateFlow<List<CoreSearchSuggestion>> = _request
-        .map { it.text }
-        .distinctUntilChanged()
-        .flatMapLatest { rawQuery -> repo.searchSuggestionUpdates(rawQuery) }
-        .catch { emit(emptyList()) }
-        .stateIn(stateScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    // Suggestions use the same viewer and typed text, so submitting during debounce does not
+    // re-read the Library. A failed lookup must not terminate later queries.
+    private val engineSuggestions = _request.map { it.viewer to it.text }.distinctUntilChanged()
+        .flatMapLatest { (viewer, text) ->
+            flow {
+                emit(emptyList<CoreSearchSuggestion>())
+                if (viewer != null && viewer == historyStore.viewer() && isSearchQueryEligible(text.trim())) {
+                    emitAll(repo.searchSuggestionUpdates(text.trim()))
+                }
+            }.catch { emit(emptyList()) }.map { (viewer to text) to it }
+        }
 
     /// As-you-type search suggestions (SD-4). Interleaves the Home board's Continue Watching, the engine's
     /// own local-search index, the current settled results, and the Home catalog titles, matched
@@ -1696,12 +1711,17 @@ class SearchViewModel(
     /// completions from Continue Watching / the board appear before the first engine round-trip.
     val suggestions: StateFlow<List<String>> = combine(
         screenState,
-        repo.homeUpdates()
-            .map<HomeUpdate, HomeUpdate?> { it }
-            .onStart { emit(null) }
-            .catch { emit(null) },
+        _request.map { it.viewer }.distinctUntilChanged().flatMapLatest { viewer ->
+            flow<HomeUpdate?> {
+                emit(null)
+                if (viewer != null && viewer == historyStore.viewer()) emitAll(repo.homeUpdates())
+            }.catch { emit(null) }.map { viewer to it }
+        },
         engineSuggestions,
-    ) { screen, home, engine ->
+    ) { screen, (viewer, home), (engineQuery, engine) ->
+        val request = _request.value
+        if (!current(request) || viewer != request.viewer || screen.query != request.text ||
+            engineQuery != (viewer to screen.query)) return@combine emptyList()
         val rows = home?.rows.orEmpty()
         val continueWatching = rows.firstOrNull { it.id == CONTINUE_WATCHING_ROW_ID }?.items.orEmpty()
         val board = rows.filterNot { it.id == CONTINUE_WATCHING_ROW_ID }.flatMap { it.items }
@@ -1713,37 +1733,58 @@ class SearchViewModel(
             currentResults = results,
             homeBoard = board,
         )
-    }.stateIn(stateScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }.stateIn(stateScope, whileVisible, emptyList())
 
     internal fun loadSearchPage(action: SearchPageAction) {
         val screen = screenState.value
-        if (!screen.isLoading && screen.query == _request.value.text && action in screen.pageActions) {
+        if (current(_request.value) && !screen.isLoading && screen.query == _request.value.text && action in screen.pageActions) {
             pageRequests.trySend(action)
         }
     }
 
     fun onQueryChange(value: String) {
-        _request.value = SearchRequest(value, debounce = true)
+        val request = _request.value
+        if (current(request) && request.text != value) _request.value = request.copy(text = value, debounce = true)
     }
 
-    /// An IME "Search" submit (SD-6): re-issue the current text with `debounce = false` so the search runs
-    /// immediately instead of waiting out the 350ms settle. Re-emitting the same text with the flag flipped
-    /// is what makes the flatMapLatest cancel the pending debounced run and dispatch at once.
+    /** Skip only a pending delay. A second IME event must not replace an active or settled batch. */
     fun submitQuery() {
-        _request.value = _request.value.copy(debounce = false)
+        val request = _request.value
+        if (current(request) && request.debounce && request !== dispatched && isSearchQueryEligible(request.text.trim())) {
+            _request.value = request.copy(debounce = false)
+        }
     }
 
-    /// Record the CURRENT query in history (mirrors Apple: recorded when a result is actually opened,
-    /// not on every keystroke) and refresh the published list. Called by the screen's `onItem`.
     fun recordHistory() {
-        val q = _request.value.text
-        historyStore.add(q)
-        _history.value = historyStore.load()
+        val request = _request.value
+        if (!current(request)) return
+        historyStore.add(request.text, request.viewer)
+        _history.value = historyStore.load(request.viewer)
     }
 
-    fun clearHistory() {
-        historyStore.clear()
-        _history.value = emptyList()
+    /** Bind each rendered field to its viewer. Delayed input must not act as the next account. */
+    internal fun controls(displayed: SearchScreenState) = Controls(displayed)
+    internal inner class Controls(private val displayed: SearchScreenState) {
+        private fun active() = displayed.viewerGeneration == viewerGeneration && current(_request.value)
+        fun type(text: String) { if (active()) onQueryChange(text) }
+        fun submit() { if (active()) submitQuery() }
+        fun pick(term: String) {
+            if (!active() || displayed.query != _request.value.text ||
+                (term !in history.value && term !in suggestions.value)) return
+            val request = _request.value
+            if (request.text.trim() == term.trim()) submitQuery()
+            else _request.value = request.copy(text = term, debounce = false)
+        }
+        fun open(): Boolean {
+            if (!active() || displayed.query != _request.value.text) return false
+            recordHistory()
+            return active()
+        }
+        fun clear() {
+            if (!active()) return
+            historyStore.clear(_request.value.viewer)
+            _history.value = emptyList()
+        }
     }
 
     private companion object {

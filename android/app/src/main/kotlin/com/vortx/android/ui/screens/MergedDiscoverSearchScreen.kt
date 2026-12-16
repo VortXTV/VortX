@@ -36,7 +36,8 @@ fun MergedDiscoverSearchScreen(
     reselectSignal: Int = 0,
     quickActions: (@Composable () -> Unit)? = null,
 ) {
-    val searchState by searchViewModel.screenState.collectAsStateWithLifecycle()
+    val searchState = searchViewModel.screenState.collectAsStateWithLifecycle().value
+    val controls = searchViewModel.controls(searchState)
     val suggestions by searchViewModel.suggestions.collectAsStateWithLifecycle()
     val query = searchState.query
     // The engine's own two-character gate (Apple `hasSearchQuery`): below it, browse; at it, grouped
@@ -52,8 +53,7 @@ fun MergedDiscoverSearchScreen(
     }
 
     val openItem: (MetaItem) -> Unit = {
-        searchViewModel.recordHistory()
-        onItem(it)
+        if (controls.open()) onItem(it)
     }
 
     @Composable
@@ -95,11 +95,11 @@ fun MergedDiscoverSearchScreen(
                     quickActions?.invoke()
                     SearchField(
                         query = query,
-                        onQueryChange = searchViewModel::onQueryChange,
-                        onSubmit = searchViewModel::submitQuery,
-                        onClear = { searchViewModel.onQueryChange("") },
+                        onQueryChange = controls::type,
+                        onSubmit = controls::submit,
+                        onClear = { controls.type("") },
                     )
-                    SearchSuggestionsRow(suggestions, searchViewModel::onQueryChange)
+                    SearchSuggestionsRow(suggestions, controls::pick)
                 }
                 BrowseOrResults(Modifier.weight(1f))
             }
@@ -108,11 +108,11 @@ fun MergedDiscoverSearchScreen(
                 quickActions?.invoke()
                 SearchField(
                     query = query,
-                    onQueryChange = searchViewModel::onQueryChange,
-                    onSubmit = searchViewModel::submitQuery,
-                    onClear = { searchViewModel.onQueryChange("") },
+                    onQueryChange = controls::type,
+                    onSubmit = controls::submit,
+                    onClear = { controls.type("") },
                 )
-                SearchSuggestionsRow(suggestions, searchViewModel::onQueryChange)
+                SearchSuggestionsRow(suggestions, controls::pick)
                 BrowseOrResults(Modifier.weight(1f))
             }
         }

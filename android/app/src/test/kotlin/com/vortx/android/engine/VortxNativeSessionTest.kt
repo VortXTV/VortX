@@ -543,6 +543,61 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun `Search suggests saved titles locally with folded names and the exact admitted profile policy`() = runBlocking {
+        val transport = Transport()
+        catalogFixture(transport, setOf("private")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val names = listOf("Amélie", "AMELIE", "Amelie Street", "Private Amelie")
+            names.forEachIndexed { index, name ->
+                repo.addToLibrary(MetaItem(if (index == 3) "private" else "item" + index, MediaType.MOVIE, name)).getOrThrow()
+            }
+            assertTrue(repo.searchSuggestionUpdates("a").first().isEmpty())
+            val hints = repo.searchSuggestionUpdates("  AMElie ").first()
+            assertEquals(listOf("Amélie", "Amelie Street"), hints.map { it.name })
+            assertTrue(repo.searchSuggestionUpdates("private").first().isEmpty())
+            assertTrue(transport.catalogVisits.isEmpty())
+        }
+    }
+
+    @Test fun `Search caps local library hints and retires them after a different mount takes over`() = runBlocking {
+        val transport = Transport()
+        catalogFixture(transport).use { first ->
+            catalogFixture(transport).use { replacement ->
+                var active = first
+                val changes = MutableStateFlow(0)
+                val repo = NativeCatalogRepository(sessionChanges = changes.map { Unit }) { active }
+                repeat(13) { index ->
+                    repo.addToLibrary(MetaItem("item" + index, MediaType.MOVIE, "Travel " + index)).getOrThrow()
+                }
+                val values = Channel<List<String>>(Channel.UNLIMITED)
+                val watching = launch { repo.searchSuggestionUpdates("travel").collect { rows -> values.send(rows.map { it.name }) } }
+                try {
+                    assertEquals((0..9).map { "Travel " + it }, withTimeout(3000) { values.receive() })
+                    active = replacement
+                    changes.value++
+                    assertTrue(withTimeout(3000) { values.receive() }.isEmpty())
+                    assertTrue(transport.catalogVisits.isEmpty())
+                } finally { watching.cancel() }
+            }
+        }
+    }
+
+    @Test fun `Search rejects the wrong viewer before dispatching any catalogue request`() = runBlocking {
+        val transport = Transport()
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val result = runCatching {
+                repo.searchPagesForDisplay("bird", kotlinx.coroutines.flow.emptyFlow()) { mount, profile ->
+                    assertSame(session, mount)
+                    assertEquals("owner", profile)
+                    false
+                }.collect { fail("A retired viewer must not receive the result") }
+            }
+            assertEquals("Search viewer changed", result.exceptionOrNull()?.message)
+            assertTrue(transport.catalogVisits.isEmpty())
+        }
+    }
+
     @Test fun `Search offers individual retries for a transport outage while one shot still fails`() = runBlocking {
         val transport = Transport().apply { catalogPage = { throw java.io.IOException("Transport unavailable") } }
         catalogFixture(transport).use { session ->

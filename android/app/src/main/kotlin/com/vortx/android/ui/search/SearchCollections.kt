@@ -1,5 +1,6 @@
 package com.vortx.android.ui.search
 
+import com.vortx.android.search.normalizeForSuggestion
 import com.vortx.android.home.CollectionsHubLabel
 import com.vortx.android.home.CollectionsHubSnapshot
 import com.vortx.android.home.CollectionsHubTile

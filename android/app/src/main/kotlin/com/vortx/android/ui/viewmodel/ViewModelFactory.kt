@@ -8,6 +8,7 @@ import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.CatalogPreferencesStore
 import com.vortx.android.data.PreviewAuthRepository
+import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.model.MediaType
@@ -97,7 +98,9 @@ class StremioXViewModelFactory(
         modelClass.isAssignableFrom(LiveViewModel::class.java) -> LiveViewModel(repo) as T
         modelClass.isAssignableFrom(SearchViewModel::class.java) -> {
             val context = requireNotNull(appContext) { "SearchViewModel requires an app Context (for SearchHistoryStore)" }
-            SearchViewModel(repo, SearchHistoryStore(context)) as T
+            val history = if (repo is PreviewCatalogRepository) SearchHistoryStore(context) { "preview" }
+                else SearchHistoryStore(context)
+            SearchViewModel(repo, history) as T
         }
         modelClass.isAssignableFrom(AddonsViewModel::class.java) -> AddonsViewModel(repo) as T
         modelClass.isAssignableFrom(AddonStoreViewModel::class.java) -> AddonStoreViewModel(repo) as T

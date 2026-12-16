@@ -521,14 +521,14 @@ fun SearchScreen(
     reselectSignal: Int = 0,
     leadingSlot: (@Composable () -> Unit)? = null,
 ) {
-    val searchState by viewModel.screenState.collectAsStateWithLifecycle()
+    val searchState = viewModel.screenState.collectAsStateWithLifecycle().value
+    val controls = viewModel.controls(searchState)
     val history by viewModel.history.collectAsStateWithLifecycle()
     val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
     val query = searchState.query
     val state = searchState.content
     val openItem: (MetaItem) -> Unit = {
-        viewModel.recordHistory()
-        onItem(it)
+        if (controls.open()) onItem(it)
     }
     val listState = rememberLazyListState()
     // Re-tap of the active Search tab scrolls the results back to top (Apple `TabScrollToTop`).
@@ -551,21 +551,21 @@ fun SearchScreen(
         leadingSlot?.invoke()
         SearchField(
             query = query,
-            onQueryChange = viewModel::onQueryChange,
-            onSubmit = viewModel::submitQuery,
-            onClear = { viewModel.onQueryChange("") },
+            onQueryChange = controls::type,
+            onSubmit = controls::submit,
+            onClear = { controls.type("") },
         )
         if (query.isBlank() && history.isNotEmpty()) {
             RecentSearchesRow(
                 history = history,
-                onPick = viewModel::onQueryChange,
-                onClear = viewModel::clearHistory,
+                onPick = controls::pick,
+                onClear = controls::clear,
                 modifier = Modifier.padding(top = VortXTheme.spacing.xs),
             )
         }
         // SD-4: as-you-type suggestions under the field. Surfaced from one character (client-side); the
         // engine's own local-search index feeds in from two characters. Cleared when the query is empty.
-        SearchSuggestionsRow(suggestions, viewModel::onQueryChange)
+        SearchSuggestionsRow(suggestions, controls::pick)
         SearchResultRails(
             query = query,
             items = (state as? UiState.Success)?.data.orEmpty(),
