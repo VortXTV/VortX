@@ -1385,8 +1385,11 @@ fun PlayerScreen(
                     currentOnEpisodeSources(pending.episode.id)
                 }
                 acceptedEpisodeReplacement(previous, accepted)?.let { replacement ->
-                    BingeHandoffTrace.recorder.bind(replacement.playable.url,
-                        if (engine.opensFinalTransport(replacement.playable)) BingeHandoffTransport.FINAL else BingeHandoffTransport.ADDON)
+                    replacement.playable.mountIdentity?.let { mount ->
+                        BingeHandoffTrace.recorder.bind(replacement.playable.url,
+                            if (engine.opensFinalTransport(replacement.playable)) BingeHandoffTransport.FINAL else BingeHandoffTransport.ADDON,
+                            mount)
+                    }
                     currentOnEpisodeSwitched(replacement.playable, replacement.revision, pending.automatic)
                 }
             },
@@ -1474,7 +1477,7 @@ fun PlayerScreen(
     }
     // The one committed error verdict everything downstream renders and gates on.
     val effectiveError = playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch
-    BingeHandoffFrameEffect(currentPlayable.url, playerState.startupEvidence)
+    BingeHandoffFrameEffect(currentPlayable.url, currentPlayable.mountIdentity, playerState.startupEvidence)
     LaunchedEffect(playerState.hasEnded, effectiveError) {
         playbackIntent.setSourceTerminal(playerState.hasEnded || effectiveError)
     }
@@ -4896,19 +4899,15 @@ private fun rememberPlaybackStall(
     return stallError
 }
 
-// Binge handoff: the first presented frame of this file. A lane that never marks audio (ExoPlayer) has its
-// line written at a deadline; the libmpv lane normally writes it at its audio mark first. A new engine starts
-// AWAITING, so the next episode's frame is never the previous file's. Its own composable because PlayerScreen's
-// generated method is at the JVM method size limit.
+// The accepted mount owns both the presentation and the deadline, even on a repeated URL.
 @Composable
-private fun BingeHandoffFrameEffect(url: String, startupEvidence: PlaybackStartupEvidence) {
-    val presented = startupEvidence != PlaybackStartupEvidence.AWAITING &&
-        startupEvidence != PlaybackStartupEvidence.UNAVAILABLE
-    LaunchedEffect(url, presented) {
-        if (!presented) return@LaunchedEffect
-        BingeHandoffTrace.recorder.mark(BingeHandoffMark.FRAME, url)
+private fun BingeHandoffFrameEffect(url: String, mount: Any?, startupEvidence: PlaybackStartupEvidence) {
+    val mark = startupEvidence.handoffMark()
+    LaunchedEffect(url, mount, mark) {
+        if (mount == null || mark == null) return@LaunchedEffect
+        BingeHandoffTrace.recorder.mark(mark, url, mount)
         delay(BINGE_HANDOFF_FINISH_MS)
-        BingeHandoffTrace.recorder.finish(url)
+        BingeHandoffTrace.recorder.finish(url, mount)
     }
 }
 

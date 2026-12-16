@@ -148,4 +148,62 @@ class BingeHandoffTraceTest {
         recorder.finish("late")
         assertTrue(lines.toString(), lines.isEmpty())
     }
+
+    @Test fun `a new episode cannot adopt a previous load or audio mark from before EOF on a repeated URL`() {
+        var now = 1_000L
+        val lines = mutableListOf<String>()
+        val recorder = BingeHandoffRecorder<String>(nowMs = { now }, label = { it }, emit = lines::add)
+        recorder.mark(BingeHandoffMark.LOADFILE, "same")
+        recorder.mark(BingeHandoffMark.AUDIO, "same")
+        now = 2_000L
+        recorder.armAtEof()
+        now = 2_100L
+        recorder.bind("same")
+        now = 2_200L
+        recorder.mark(BingeHandoffMark.FRAME, "same")
+        assertTrue("A previous load supplied the new episode's audio: $lines", lines.isEmpty())
+        recorder.finish("same")
+        assertTrue(lines.single().contains("loadfile=+100ms"))
+        assertTrue(lines.single().contains("frame=+200ms audio=-"))
+    }
+
+    @Test fun `only the current mount can time or finish the next episode on a repeated URL`() {
+        var now = 0L
+        val lines = mutableListOf<String>()
+        val recorder = BingeHandoffRecorder<String>(nowMs = { now }, label = { it }, emit = lines::add)
+        val old = Any()
+        val current = Any()
+        recorder.armAtEof()
+        recorder.bind("same", mount = old)
+        now = 100L
+        recorder.bind("same", mount = current)
+        now = 150L
+        recorder.mark(BingeHandoffMark.FRAME, "same", old)
+        recorder.finish("same", old)
+        assertTrue(lines.isEmpty())
+        now = 200L
+        recorder.mark(BingeHandoffMark.FRAME, "same", current)
+        recorder.finish("same", current)
+        assertTrue(lines.single().contains("frame=+200ms"))
+    }
+
+    @Test fun `audio-only clocks and sidecar remounts never masquerade as rendered video`() {
+        for (evidence in PlaybackStartupEvidence.entries) {
+            val mark = evidence.handoffMark()
+            when (evidence) {
+                PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME -> assertEquals(BingeHandoffMark.FRAME, mark)
+                PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK, PlaybackStartupEvidence.AUDIO_ONLY -> {
+                    val lines = mutableListOf<String>()
+                    val recorder = BingeHandoffRecorder<String>({ 10L }, { it }, lines::add)
+                    recorder.armAtEof()
+                    recorder.bind("next")
+                    recorder.mark(requireNotNull(mark), "next")
+                    recorder.finish("next")
+                    val field = if (evidence == PlaybackStartupEvidence.AUDIO_ONLY) "audioOnly" else "clock"
+                    assertTrue(lines.single().contains("frame=- audio=- $field=+0ms"))
+                }
+                else -> assertNull(mark)
+            }
+        }
+    }
 }

@@ -25,16 +25,16 @@ class BingeHandoffWiringContractTest {
         val accepted = screen.substringAfter("acceptedEpisodeReplacement(previous, accepted)?.let { replacement ->")
             .substringBefore("currentOnEpisodeSwitched(replacement.playable")
         // The bind names the add-on link and which transport the engine opens for it (final URL or add-on link).
+        assertTrue(accepted.contains("replacement.playable.mountIdentity?.let { mount ->"))
         assertTrue(accepted.contains("BingeHandoffTrace.recorder.bind(replacement.playable.url,"))
     }
 
-    @Test fun `the first presented frame marks the summary and a deadline writes a lane without audio`() {
-        val frame = screen.substringAfter("// Binge handoff: the first presented frame of this file.")
-            .substringBefore("\n    }\n")
-        assertTrue(frame.contains("PlaybackStartupEvidence.AWAITING"))
-        assertTrue(frame.contains("BingeHandoffTrace.recorder.mark(BingeHandoffMark.FRAME, url)"))
+    @Test fun `the render marker and the deadline both belong to the accepted mount`() {
+        val frame = screen.substringAfter("private fun BingeHandoffFrameEffect(").substringBefore("\n    }\n")
+        assertTrue(frame.contains("startupEvidence.handoffMark()"))
+        assertTrue(frame.contains("BingeHandoffTrace.recorder.mark(mark, url, mount)"))
         assertTrue(frame.contains("delay(BINGE_HANDOFF_FINISH_MS)"))
-        assertTrue(frame.contains("BingeHandoffTrace.recorder.finish(url)"))
-        assertTrue(screen.contains("    BingeHandoffFrameEffect(currentPlayable.url, playerState.startupEvidence)\n"))
+        assertTrue(frame.contains("BingeHandoffTrace.recorder.finish(url, mount)"))
+        assertTrue(screen.contains("BingeHandoffFrameEffect(currentPlayable.url, currentPlayable.mountIdentity, playerState.startupEvidence)"))
     }
 }

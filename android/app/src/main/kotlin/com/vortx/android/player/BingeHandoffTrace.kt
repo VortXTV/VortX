@@ -122,8 +122,17 @@ internal class PlayerLoadTimingLedger(private val nowMs: () -> Long = { System.n
 }
 
 /** One point of a binge handoff, from the end of an episode to the next one's first frame and audio. */
-internal enum class BingeHandoffMark(val wire: String) {
-    LOADFILE("loadfile"), START_FILE("start"), LOADED("loaded"), FRAME("frame"), AUDIO("audio"),
+internal enum class BingeHandoffMark(val wire: String, val presentation: Boolean = false) {
+    LOADFILE("loadfile"), START_FILE("start"), LOADED("loaded"), FRAME("frame", true), AUDIO("audio"),
+    CLOCK("clock", true), AUDIO_ONLY("audioOnly", true),
+}
+
+/** Only a renderer callback certifies a video frame. A sidecar remount adds no presentation. */
+internal fun PlaybackStartupEvidence.handoffMark(): BingeHandoffMark? = when (this) {
+    PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME -> BingeHandoffMark.FRAME
+    PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK -> BingeHandoffMark.CLOCK
+    PlaybackStartupEvidence.AUDIO_ONLY -> BingeHandoffMark.AUDIO_ONLY
+    PlaybackStartupEvidence.SAME_MEDIA_REMOUNT, PlaybackStartupEvidence.AWAITING, PlaybackStartupEvidence.UNAVAILABLE -> null
 }
 
 /** Whether a prefetched next file was ready at the handoff ([BingePrefetchLabel]). */
@@ -150,6 +159,7 @@ internal class BingeHandoffRecorder<Owner : Any>(
     private var prefetch = BingeHandoffPrefetch.NOT_ARMED
     private var transport = BingeHandoffTransport.ADDON
     private var owner: Owner? = null
+    private var mount: Any? = null
     private var marks = mutableMapOf<BingeHandoffMark, Long>()
     /** The loadfile mark is the bind time until the engine marks the real one: Android builds the next
      *  engine after the accepted switch, so its loadfile comes after the bind. */
@@ -165,6 +175,10 @@ internal class BingeHandoffRecorder<Owner : Any>(
             this.prefetch = prefetch
             transport = BingeHandoffTransport.ADDON
             owner = null
+            mount = null
+            // The outgoing file can have exactly the same URL. Only adopt marks after this EOF.
+            stagedOwner = null
+            stagedMarks = mutableMapOf()
             marks = mutableMapOf()
             loadfileProvisional = false
             written = false
@@ -172,12 +186,13 @@ internal class BingeHandoffRecorder<Owner : Any>(
     }
 
     /** A retry of the same advance binds its newer load and drops the older load's marks; EOF stays. */
-    fun bind(owner: Owner, transport: BingeHandoffTransport = BingeHandoffTransport.ADDON) {
+    fun bind(owner: Owner, transport: BingeHandoffTransport = BingeHandoffTransport.ADDON, mount: Any? = null) {
         val now = nowMs()
         synchronized(this) {
             val eof = eofAtMs ?: return
             if (written || now < eof || now - eof > MAX_ARM_AGE_MS) return
             this.owner = owner
+            this.mount = mount
             this.transport = transport
             marks = if (stagedOwner == owner) stagedMarks else mutableMapOf()
             loadfileProvisional = BingeHandoffMark.LOADFILE !in marks
@@ -197,9 +212,10 @@ internal class BingeHandoffRecorder<Owner : Any>(
         }
     }
 
-    fun mark(mark: BingeHandoffMark, owner: Owner) {
+    fun mark(mark: BingeHandoffMark, owner: Owner, mount: Any? = null) {
         val now = nowMs()
         val line = synchronized(this) {
+            if (mark.presentation && (owner != this.owner || mount !== this.mount)) return
             if (owner == this.owner && !written) {
                 if (mark == BingeHandoffMark.LOADFILE && loadfileProvisional) {
                     marks[BingeHandoffMark.LOADFILE] = now
@@ -207,7 +223,7 @@ internal class BingeHandoffRecorder<Owner : Any>(
                 } else {
                     marks.putIfAbsent(mark, now)
                 }
-                if (BingeHandoffMark.FRAME !in marks || BingeHandoffMark.AUDIO !in marks) return
+                if (BingeHandoffMark.AUDIO !in marks || marks.keys.none { it.presentation }) return
                 written = true
                 summary(label(owner))
             } else {
@@ -224,9 +240,9 @@ internal class BingeHandoffRecorder<Owner : Any>(
     }
 
     /** The deadline of a lane that never marks audio. Writes what is known, once. */
-    fun finish(owner: Owner) {
+    fun finish(owner: Owner, mount: Any? = null) {
         val line = synchronized(this) {
-            if (owner != this.owner || written) return
+            if (owner != this.owner || mount !== this.mount || written) return
             written = true
             summary(label(owner))
         }
@@ -239,10 +255,12 @@ internal class BingeHandoffRecorder<Owner : Any>(
             val at = marks[mark] ?: return "-"
             return if (at >= anchor) "+${at - anchor}ms" else "-${anchor - at}ms"
         }
+        val otherEvidence = marks.keys.firstOrNull { it.presentation && it != BingeHandoffMark.FRAME }
+            ?.let { "${it.wire}=${offset(it)} " }.orEmpty()
         return "handoff token=$label eof=+0ms loadfile=${offset(BingeHandoffMark.LOADFILE)} " +
             "start=${offset(BingeHandoffMark.START_FILE)} loaded=${offset(BingeHandoffMark.LOADED)} " +
             "frame=${offset(BingeHandoffMark.FRAME)} audio=${offset(BingeHandoffMark.AUDIO)} " +
-            "prefetch=${prefetch.wire} transport=${transport.wire}"
+            otherEvidence + "prefetch=${prefetch.wire} transport=${transport.wire}"
     }
 }
 
