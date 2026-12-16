@@ -63,6 +63,10 @@ class DebridKeysScreenContractTest {
         assertTrue(picker.substringBefore("choose(true)").contains("Text(RecoveryInput.requirements)"))
         val choose = picker.substringAfter("fun choose(original: Boolean)").substringBefore("chooseRaw.launch(")
         assertTrue(choose.contains("offer.current") && choose.contains("Lifecycle.State.RESUMED"))
+        val dispatch = choose.substringAfter("withContext(Dispatchers.IO)").substringAfter("getOrDefault(false) }")
+        assertTrue(dispatch.contains("RepairOptIn.local.current(permission)") &&
+            dispatch.contains("permission.epoch !== offer.authority.epoch") &&
+            dispatch.contains("permission.account != offer.authority.account"))
     }
 
     @Test

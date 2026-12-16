@@ -29,6 +29,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.vortx.android.downloads.RecoveryOffer
 import com.vortx.android.usenet.RecoveryInput
+import com.vortx.android.usenet.RepairOptIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -56,6 +57,7 @@ private fun RecoveryForm(
     offer: RecoveryOffer, dismiss: () -> Unit, confirm: suspend (Uri, Uri, String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val permission = remember(offer) { RepairOptIn.local.state.value }
     var raw by remember { mutableStateOf<Uri?>(null) }
     var parity by remember { mutableStateOf<Uri?>(null) }
     var hash by remember { mutableStateOf("") }
@@ -88,7 +90,10 @@ private fun RecoveryForm(
         scope.launch {
             try {
                 val current = withContext(Dispatchers.IO) { runCatching(offer.current).getOrDefault(false) }
-                if (!current) return@launch dismiss()
+                if (!current || permission == null || permission.epoch !== offer.authority.epoch ||
+                    permission.account != offer.authority.account || !RepairOptIn.local.current(permission)) {
+                    return@launch dismiss()
+                }
                 if (busy || lifecycle.currentState != Lifecycle.State.RESUMED) return@launch
                 val request = recoveryDocument()
                 try {
