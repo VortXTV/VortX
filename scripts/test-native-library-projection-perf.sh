@@ -120,7 +120,7 @@ assert.ok(!member(current, 'private func isoTimestamp(').includes('ISO8601DateFo
 function verifyMembershipSource(source) {
   const publication = member(source, 'private func publish('), stateFields = member(source, 'private func stateFields('), close = member(source, 'func close(');
   assert.ok(publication.includes('library: metadataLibraryMembership') && !publication.includes('values["library"]'), 'Metadata publication must never use the filtered screen catalog');
-  assert.ok(stateFields.includes('let membership = VortxLibraryMembership(projected)') && stateFields.includes('metadataLibraryMembership = membership'), 'Full acknowledged projection replaces the membership index');
+  assert.ok(stateFields.includes('let membership = VortxLibraryMembership(projected, playback: playback)') && stateFields.includes('metadataLibraryMembership = membership'), 'Full acknowledged projection replaces the membership index');
   assert.ok(close.includes('metadataLibraryMembership = VortxLibraryMembership()') && close.indexOf('metadataLibraryMembership = VortxLibraryMembership()') < close.indexOf('lock.unlock()'), 'Close clears membership while holding the facade lock');
 }
 verifyMembershipSource(current);
@@ -145,7 +145,7 @@ if (mode !== '--owner-history-red') {
   assert.ok(!member(current, 'private func projectedLibraryItems(').includes('ownerHistoryLibrary'),
     'behavioral red must compile the real old body that ignores composed source membership');
 }
-for (const fragment of ['library: metadataLibraryMembership', 'let membership = VortxLibraryMembership(projected)',
+for (const fragment of ['library: metadataLibraryMembership', 'let membership = VortxLibraryMembership(projected, playback: playback)',
                         'metadataLibraryMembership = membership', 'metadataLibraryMembership = VortxLibraryMembership();']) {
   assert.ok(current.includes(fragment), 'missing negative control target');
   assert.throws(() => verifyMembershipSource(current.replace(fragment, 'REMOVED_NEGATIVE_CONTROL')), 'source guard must reject removal');

@@ -407,6 +407,9 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         check(try watchedOnlyLibrary() == ["unsaved-kid"])
         check(try field("continue_watching_preview")["items"]?.array?.first?["state"]?["video_id"] == .string("opaque-kid-episode"))
         let kidResumeReader = facade.watchlistBinding!
+        let kidPosition = facade.episodePosition(id: "unsaved-kid", type: "series", expected: kidResumeReader)
+        check(kidPosition?.videoId == "opaque-kid-episode" && kidPosition?.timeOffsetMs == 3_001
+              && kidPosition?.durationMs == 100_001)
         check(facade.cachedResumeSeconds(id: "opaque-kid-episode", expected: kidResumeReader) == 3.001)
         check(try await facade.resumeSeconds(id: "opaque-kid-episode", expected: kidResumeReader) == 3.001)
         let watchedMovie: VortxJSON = .object(["type": .string("mark_watched"), "metaId": .string("unsaved-movie"), "name": .string("Watched without saving"),

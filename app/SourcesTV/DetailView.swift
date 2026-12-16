@@ -2147,10 +2147,7 @@ struct DetailView: View {
            let season = ordered.first(where: { $0.id == preferredID })?.season {
             return season
         }
-        let videoId: String? = profiles.activeUsesEngineHistory
-            ? core.metaDetails?.libraryItem?.state.videoId
-            : profiles.watch[metaID]?.videoId
-        guard let videoId else { return nil }
+        guard let videoId = core.detailEpisodePosition(id: metaID, type: effectiveType)?.videoId else { return nil }
         return ordered.first { $0.id == videoId }?.season
     }
 
@@ -2175,17 +2172,6 @@ struct DetailView: View {
         }
         // A partial inventory cannot authorize a different episode while the exact CW target is absent.
         if newerPlaybackVideoID != nil || validInitialVideoID != nil { return nil }
-        // Resume position: the engine's library entry is account level, so overlay
-        // profiles resolve theirs from the profile overlay instead (the same
-        // invariant as the ticks and the progress stripes).
-        let resume: (videoId: String?, timeOffset: Double) = {
-            guard profiles.activeUsesEngineHistory else {
-                let entry = profiles.watch[metaID]
-                return (entry?.videoId, Double(entry?.timeOffsetMs ?? 0))
-            }
-            let state = core.metaDetails?.libraryItem?.state
-            return (state?.videoId, state?.timeOffset ?? 0)
-        }()
         // RESUME is decided against VortX's OWN watched set, never the Trakt-unioned one. The resume
         // position and the local watched flag are two halves of one fact this device recorded: "you are
         // partway through this episode". A Trakt watched flag on that same episode is a staler claim from
@@ -2194,9 +2180,8 @@ struct DetailView: View {
         // the NEXT episode with their half-watched one silently abandoned. The VortX account is primary:
         // it alone decides where you are. Trakt only contributes below, to skip episodes VortX has no
         // record of at all.
-        if resume.timeOffset > 0,
-           let videoId = resume.videoId,
-           let video = ordered.first(where: { $0.id == videoId }),
+        if let resume = core.detailEpisodePosition(id: metaID, type: effectiveType), resume.timeOffsetMs > 0,
+           let video = ordered.first(where: { $0.id == resume.videoId }),
            !localWatched.contains(video.id) {
             return (video, true)
         }
@@ -2218,18 +2203,9 @@ struct DetailView: View {
         return base
     }
 
-    /// The saved resume position (seconds) for the series' primary episode, respecting the per-profile
-    /// invariant: engine-history profiles read the engine library item's `timeOffset`; overlay profiles
-    /// read their own entry. Read-only. Nil when the parked episode isn't `video` or there is none.
+    /// Only the selected episode can inherit the saved position.
     private func primaryEpisodeResumeSeconds(_ video: CoreVideo, metaID: String) -> Double? {
-        let saved: (videoId: String?, timeOffsetMs: Double) = {
-            guard profiles.activeUsesEngineHistory else {
-                let entry = profiles.watch[metaID]
-                return (entry?.videoId, Double(entry?.timeOffsetMs ?? 0))
-            }
-            let state = core.metaDetails?.libraryItem?.state
-            return (state?.videoId, state?.timeOffset ?? 0)
-        }()
+        guard let saved = core.detailEpisodePosition(id: metaID, type: effectiveType) else { return nil }
         guard saved.timeOffsetMs > 0, saved.videoId == video.id else { return nil }
         return saved.timeOffsetMs / 1000
     }
@@ -2239,14 +2215,8 @@ struct DetailView: View {
     // passes the result down, so nothing called them any more.
 
     private func episodeProgress(_ video: CoreVideo, metaID: String) -> Double {
-        guard profiles.activeUsesEngineHistory else {
-            guard let entry = profiles.watch[metaID], entry.videoId == video.id else { return 0 }
-            return entry.progress
-        }
-        guard let item = core.metaDetails?.libraryItem,
-              item.state.videoId == video.id,
-              item.state.duration > 0 else { return 0 }
-        return min(max(item.state.timeOffset / item.state.duration, 0), 1)
+        guard let saved = core.detailEpisodePosition(id: metaID, type: effectiveType), saved.videoId == video.id else { return 0 }
+        return saved.progress
     }
 }
 
@@ -2360,10 +2330,8 @@ struct CoreSeasonedEpisodes: View {
         let current = resumeVideoId
         let inProgress: Bool = {
             guard let current, !localWatched.contains(current) else { return false }
-            if profiles.activeUsesEngineHistory {
-                return (core.metaDetails?.libraryItem?.state.timeOffset ?? 0) > 0
-            }
-            return (profiles.watch[meta.id]?.timeOffsetMs ?? 0) > 0
+            guard let saved = core.detailEpisodePosition(id: meta.id, type: meta.type), saved.videoId == current else { return false }
+            return saved.timeOffsetMs > 0
         }()
         return .init(scope: episodeScope, season: season, ids: episodeIDs, eligibleIDs: eligibleEpisodeIDs,
                      watched: localWatched, currentID: current, currentInProgress: inProgress,
@@ -2415,9 +2383,7 @@ struct CoreSeasonedEpisodes: View {
             isVideoAvailable: { id in videos.contains { $0.id == id } },
             committedLibraryID: committed?.libraryId,
             committedVideoID: committed?.videoId,
-            engineVideoID: profiles.activeUsesEngineHistory
-                ? core.metaDetails?.libraryItem?.state.videoId
-                : profiles.watch[meta.id]?.videoId,
+            engineVideoID: core.detailEpisodePosition(id: meta.id, type: meta.type)?.videoId,
             attemptedLibraryID: attempted?.libraryId,
             attemptedVideoID: attempted?.videoId
         )
@@ -2910,17 +2876,8 @@ struct CoreSeasonedEpisodes: View {
     }
 
     private func episodeProgress(_ v: CoreVideo) -> Double {
-        // Overlay profiles read their own history; the engine's library entry is
-        // account level and would show the main profile's position (same invariant
-        // as the watched ticks).
-        guard profiles.activeUsesEngineHistory else {
-            guard let entry = profiles.watch[meta.id], entry.videoId == v.id else { return 0 }
-            return entry.progress
-        }
-        guard let item = core.metaDetails?.libraryItem,
-              item.state.videoId == v.id,
-              item.state.duration > 0 else { return 0 }
-        return min(max(item.state.timeOffset / item.state.duration, 0), 1)
+        guard let saved = core.detailEpisodePosition(id: meta.id, type: meta.type), saved.videoId == v.id else { return 0 }
+        return saved.progress
     }
 
     private func episodeTitle(_ v: CoreVideo) -> String {
@@ -3103,9 +3060,7 @@ struct CoreEpisodeStreams: View {
             isVideoAvailable: { id in episodes.contains { $0.id == id } },
             committedLibraryID: committed?.libraryId,
             committedVideoID: committed?.videoId,
-            engineVideoID: profiles.activeUsesEngineHistory
-                ? core.metaDetails?.libraryItem?.state.videoId
-                : profiles.watch[meta.id]?.videoId,
+            engineVideoID: core.detailEpisodePosition(id: meta.id, type: meta.type)?.videoId,
             attemptedLibraryID: attempted?.libraryId,
             attemptedVideoID: attempted?.videoId
         )

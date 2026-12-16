@@ -1172,6 +1172,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
                 check(!facade.isAvailable && facade.requiresCheckpointReopen)
                 check(nativeState() == acknowledged && facade.profileSnapshot() != nil)
                 check(facade.cachedResumeSeconds(id: "opaque-video", expected: resumeReader) == nil)
+                check(facade.episodePosition(id: "unsaved-series", type: "series", expected: resumeReader) == nil)
                 do {
                     _ = try await facade.resumeSeconds(id: "opaque-video", expected: resumeReader)
                     check(false)
@@ -1495,6 +1496,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
             await facade.settleNativeMutations()
             try rejected { try read.withActive {} }
             check(facade.cachedResumeSeconds(id: "opaque-video", expected: previousReader) == nil)
+            check(facade.episodePosition(id: "unsaved-series", type: "series", expected: previousReader) == nil)
             do {
                 _ = try await facade.resumeSeconds(id: "opaque-video", expected: previousReader)
                 check(false)
@@ -2057,6 +2059,8 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(facade.cachedResumeSeconds(id: "opaque-video", expected: resumeReader) == 120.001)
         check(facade.cachedResumeSeconds(id: "finished", expected: resumeReader) == 0)
         check(facade.cachedResumeSeconds(id: "unknown", expected: resumeReader) == nil)
+        let position = facade.episodePosition(id: "unsaved-series", type: "series", expected: resumeReader)
+        check(position?.videoId == "opaque-video" && position?.timeOffsetMs == 120_001 && position?.durationMs == 1_200_001)
         check(try await facade.resumeSeconds(id: "unknown", expected: resumeReader) == 3.001)
         let edition = VortxNativeSession.ServerEdition(digest: String(repeating: "a", count: 64),
             offset: 20001, duration: 100000, updated: 1700000000)
@@ -2076,6 +2080,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(!facade.dispatch(data: Data(#"{"action":"Ctx","args":{"action":"AddToLibrary","args":{"id":"tt-old","type":"movie","name":"Old"}}}"#.utf8), field: nil))
         check(facade.lastFailure == "profile_transition_pending")
         check(facade.cachedResumeSeconds(id: "opaque-video", expected: resumeReader) == nil)
+        check(facade.episodePosition(id: "unsaved-series", type: "series", expected: resumeReader) == nil)
         check(!facade.dispatchForProfile(.object(["type": .string("report_progress")]), profileID: "owner", expectedAccountGeneration: facade.accountGeneration))
         check(facade.dispatch(data: Data(#"{"action":"Vortx","args":{"type":"get_state"}}"#.utf8), field: nil))
         transitionStore.release.signal(); await facade.settled()

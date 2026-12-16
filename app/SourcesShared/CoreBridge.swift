@@ -413,6 +413,20 @@ final class CoreBridge: ObservableObject {
             return (facade, binding.profileID)
         }
     }
+    @MainActor func detailEpisodePosition(id: String, type: String) -> VortxLibraryMembership.EpisodePosition? {
+        if usesNativeProfileState {
+            guard let reader = captureNativeWatchlistTarget(),
+                  let value = reader.facade.episodePosition(id: id, type: type, expected: reader.binding),
+                  nativeWatchlistTargetIsCurrent(reader) else { return nil }
+            return value
+        }
+        if !ProfileStore.shared.activeUsesEngineHistory {
+            guard let entry = ProfileStore.shared.watch[id], let video = entry.videoId else { return nil }
+            return .init(videoId: video, timeOffsetMs: Double(entry.timeOffsetMs), durationMs: Double(entry.durationMs))
+        }
+        guard let item = metaDetails?.libraryItem, item.id == id, let video = item.state.videoId else { return nil }
+        return .init(videoId: video, timeOffsetMs: item.state.timeOffset, durationMs: item.state.duration)
+    }
     @MainActor private func cachedNativeResumeSeconds(for meta: PlaybackMeta) -> Double? {
         let id = meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId
         guard let reader = captureNativeWatchlistTarget(),

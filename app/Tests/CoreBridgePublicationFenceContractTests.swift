@@ -65,6 +65,12 @@ private func member(_ source: String, _ marker: String) -> String {
     return String(source[start.lowerBound..<end.upperBound])
 }
 
+let episodePosition = member(bridge, "func detailEpisodePosition(")
+check(episodePosition.contains("let reader = captureNativeWatchlistTarget()")
+      && episodePosition.contains("reader.facade.episodePosition(id: id, type: type, expected: reader.binding)")
+      && episodePosition.contains("nativeWatchlistTargetIsCurrent(reader) else { return nil }")
+      && appearsBefore("return value", "ProfileStore.shared.watch[id]", in: episodePosition),
+      "native episode hints are tied to a single accepted viewer and cannot fall back to a legacy overlay")
 let cachedResume = member(bridge, "private func cachedNativeResumeSeconds(")
 let resolvedResume = member(bridge, "func nativeResumeSeconds(")
 check(bridge.components(separatedBy: "if usesNativeProfileState { return cachedNativeResumeSeconds(for: meta) }").count == 3

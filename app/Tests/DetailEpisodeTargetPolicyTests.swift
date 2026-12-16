@@ -84,6 +84,8 @@ private enum DetailEpisodeTargetPolicyTests {
                    "season selector follows the same preferred identity as hero: \(path)")
             expect(source.contains("if newerPlaybackVideoID != nil || validInitialVideoID != nil { return nil }"),
                    "partial metadata cannot redirect an unresolved CW episode to S0: \(path)")
+            expect(source.contains("core.detailEpisodePosition(") && !source.contains("profiles.watch["),
+                   "shared native views read the active episode without consulting a stale legacy overlay: \(path)")
             expect(source.contains("guard saved.timeOffsetMs > 0, saved.videoId == video.id else { return nil }"),
                    "resume offset is fenced to selected episode: \(path)")
         }

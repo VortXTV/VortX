@@ -5,9 +5,17 @@ import os
 /// Detail membership is independent of the Library screen's type/sort/watched filters. Build this value
 /// once from the complete acknowledged projection, then overlay metadata without scanning history again.
 struct VortxLibraryMembership: Sendable {
+    struct EpisodePosition: Sendable {
+        let videoId: String
+        let timeOffsetMs: Double
+        let durationMs: Double
+        var progress: Double { durationMs > 0 ? min(max(timeOffsetMs / durationMs, 0), 1) : 0 }
+    }
+    private struct Title: Hashable, Sendable { let id: String; let type: String }
     private let savedByID: [String: VortxJSON]
+    private let positions: [Title: EpisodePosition]
 
-    init(_ projected: [VortxJSON] = []) {
+    init(_ projected: [VortxJSON] = [], playback: VortxJSON? = nil) {
         var saved: [String: VortxJSON] = [:]
         for row in projected {
             guard row["previouslyWatched"] != .bool(true), case .string(let id) = row["_id"],
@@ -15,9 +23,27 @@ struct VortxLibraryMembership: Sendable {
             saved[id] = row
         }
         savedByID = saved
+
+        // A started but unsaved series has a resume position, never saved membership.
+        // Keep the engine's first selected unit, independent of the visible Library filter.
+        var current: [Title: EpisodePosition] = [:]
+        for row in playback?["continueWatching"]?.array ?? [] {
+            guard case .string(let id)? = row["metaId"], !id.isEmpty,
+                  case .string(let type)? = row["type"], !type.isEmpty,
+                  case .string(let video)? = row["videoId"], !video.isEmpty,
+                  playback?["resumeById"]?[video] != .null,
+                  let offset = row["offsetMs"]?.projectedUInt64, offset > 0,
+                  let duration = row["durationMs"]?.projectedUInt64 else { continue }
+            let title = Title(id: id, type: type)
+            if current[title] == nil {
+                current[title] = EpisodePosition(videoId: video, timeOffsetMs: Double(offset), durationMs: Double(duration))
+            }
+        }
+        positions = current
     }
 
     func item(for id: String) -> VortxJSON? { savedByID[id] }
+    func episodePosition(id: String, type: String) -> EpisodePosition? { positions[Title(id: id, type: type)] }
 }
 
 /// One recursive transaction boundary for both the facade and its FIFO admission helper.
@@ -357,6 +383,12 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     var lastFailure: String? { lock.withLock { failure } }
     var isAvailable: Bool { lock.withLock { !closed && !checkpointReopenRequired } }
     var requiresCheckpointReopen: Bool { lock.withLock { !closed && checkpointReopenRequired } }
+    func episodePosition(id: String, type: String, expected: WatchlistBinding) -> VortxLibraryMembership.EpisodePosition? {
+        lock.withLock {
+            guard !checkpointReopenRequired, pendingProfileTransitions == 0, watchlistBinding == expected else { return nil }
+            return metadataLibraryMembership.episodePosition(id: id, type: type)
+        }
+    }
     func cachedResumeSeconds(id: String, expected: WatchlistBinding) -> Double? {
         guard let value = playbackSnapshot(expected: expected)?["resumeById"]?[id] else { return nil }
         if value == .null { return 0 }
@@ -2444,7 +2476,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         // The formatter is local to this complete pass: no mutable formatter crosses threads.
         let formatter = ISO8601DateFormatter()
         let projected = try projectedLibraryItems(state, formatter: formatter)
-        let membership = VortxLibraryMembership(projected)
+        let membership = VortxLibraryMembership(projected, playback: playback)
         let descriptors = (lock.withLock { resourceRegistryValid ? registry : [] }).map { addon in VortxJSON.object(["transportUrl": .string(addon.transportUrl), "manifest": addon.manifest ?? .object([:])]) }
         var fields: [String: VortxJSON] = ["native_state": state, "ctx": .object(["profile": .object(["addons": .array(descriptors)])]),
                 "addon_management": try lock.withLock { try addonManagementProjection(state: state, inventories: addonInventories) },
