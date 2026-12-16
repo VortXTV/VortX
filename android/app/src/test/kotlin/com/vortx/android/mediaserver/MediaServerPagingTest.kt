@@ -1,7 +1,14 @@
 package com.vortx.android.mediaserver
 
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -16,6 +23,7 @@ class MediaServerPagingTest {
         private val base = "https://example.invalid/linked"
         val config = MediaServerConfig(kind, base, "fixture-only", "user", UUID.randomUUID(), "Library", listOf(base))
         val offsets = mutableListOf<Int>()
+        val remaining = mutableListOf<Long>()
         var status = 200
         var live = true
         var response: (String, Int) -> String = { _, _ -> error("Unexpected request") }
@@ -26,6 +34,7 @@ class MediaServerPagingTest {
             val start = (if (plex) request.header("X-Plex-Container-Start")
                 else request.url.queryParameter("StartIndex"))?.toInt() ?: 0
             offsets += start
+            remaining += chain.call().timeout().timeoutNanos()
             check(offsets.size <= 14)
             val path = request.url.encodedPath
             val type = when {
@@ -115,6 +124,70 @@ class MediaServerPagingTest {
             assertTrue(hit.editionLabel?.contains("3–5") == true)
             assertEquals(listOf(0, 0, 4), lib.offsets)
         }
+    }
+
+    @Test fun discoveryNeverConsumesOversizedBodiesOrResetsTimeoutsPerPage() = runBlocking {
+        for (kind in MediaServerKind.entries) {
+            val lib = Library(kind)
+            lib.response = { _, start ->
+                lib.page(start, 2, lib.item(13 + start, "Movie")) + if (start == 0) "" else " ".repeat(2_097_153)
+            }
+            val partial = lib.collect()
+            assertEquals("INCOMPLETE", partial.notices.single().stage.name)
+            assertEquals(1, partial.rows.size)
+            assertFalse(partial.rows.single().onlyVersion)
+            assertTrue(lib.remaining.first() in 1L..15_000_000_000L)
+            assertTrue(lib.remaining.last() < lib.remaining.first())
+            lib.response = { _, _ -> lib.page(0, 1, lib.item(11, "Movie")) + " ".repeat(2_097_153) }
+            val over = lib.collect()
+            assertEquals("INCOMPLETE", over.notices.single().stage.name)
+            assertTrue(over.rows.isEmpty())
+        }
+    }
+
+    @Test fun theSecondPageHasOnlyTheUnspentDeadlineEvenWhenBytesKeepArriving() = runBlocking {
+        for (kind in MediaServerKind.entries) {
+            val lib = Library(kind)
+            lib.response = { _, start -> lib.page(start, 3, lib.item(13 + start, "Movie")) }
+            val budget = ServerSearch(now = { lib.offsets.size * 8_000_000_000L })
+            val files = withContext(budget) { lib.source.editionsByImdb("tt123", null, null) }
+            assertEquals(listOf("13"), files.map { it.itemId })
+            assertTrue(budget.incomplete)
+            assertEquals(listOf(15_000_000_000L, 7_000_000_000L), lib.remaining)
+            assertNull(files.single().progressTitle)
+        }
+    }
+
+    @Test fun decodedByteAllowanceIsSharedAcrossAllPages() = runBlocking {
+        val lib = Library(MediaServerKind.JELLYFIN)
+        val padding = " ".repeat(1_900_000)
+        lib.response = { _, start -> lib.page(start, 6, lib.item(13 + start, "Movie")) + padding }
+        val batch = lib.collect()
+        assertEquals(listOf(0, 1, 2, 3, 4), lib.offsets)
+        assertEquals(4, batch.rows.size)
+        assertEquals("INCOMPLETE", batch.notices.single().stage.name)
+    }
+
+    @Test fun cancellationInterruptsThePendingCallInsteadOfWaitingForAPage() = runBlocking {
+        val entered = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val calls = Call.Factory { request ->
+            object : Call by MediaServerHttp.client.newCall(request) {
+                override fun execute(): Response {
+                    entered.countDown()
+                    check(cancelled.await(2, TimeUnit.SECONDS))
+                    throw java.io.IOException("retired")
+                }
+                override fun cancel() { cancelled.countDown() }
+            }
+        }
+        val config = Library(MediaServerKind.JELLYFIN).config
+        val request = async(Dispatchers.Default) {
+            JellyfinProvider(config, MediaServerHttp(calls)).editionsByImdb("tt123", null, null)
+        }
+        assertTrue(entered.await(2, TimeUnit.SECONDS))
+        request.cancelAndJoin()
+        assertEquals(0L, cancelled.count)
     }
 
     @Test fun explicitConflictsInvalidEndsAndUnknownSeasonsAreNotCandidates() = runBlocking {

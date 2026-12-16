@@ -411,10 +411,10 @@ actor PlexProvider: MediaServerProviding {
             req.setValue(MediaServerStore.plexClientIdentifier, forHTTPHeaderField: "X-Plex-Client-Identifier")
             req.setValue(String(start), forHTTPHeaderField: "X-Plex-Container-Start")
             req.setValue(String(limit), forHTTPHeaderField: "X-Plex-Container-Size")
-            try await MediaServerCoordinator.reservePage()
-            let (data, response): (Data, URLResponse)
-            do { (data, response) = try await session.data(for: req) }
+            let (data, code): (Data, Int)
+            do { (data, code) = try await MediaServerCoordinator.discoveryPage(req, session: session) }
             catch {
+                if error is MediaServerPageLimit { throw error }
                 if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                     throw CancellationError()
                 }
@@ -422,7 +422,6 @@ actor PlexProvider: MediaServerProviding {
                 continue
             }
             guard await MediaServerCoordinator.requestAllowed() else { throw CancellationError() }
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             if code == 401 { throw MediaServerError.authFailed }
             if code == 403 { throw MediaServerError.accessDenied }
             guard (200...299).contains(code) else { lastError = .providerError("HTTP \(code)"); continue }

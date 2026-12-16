@@ -696,10 +696,7 @@ actor JellyfinProvider: MediaServerProviding {
                          forHTTPHeaderField: "Authorization")
             req.setValue(apiKey, forHTTPHeaderField: "X-Emby-Token")
         }
-        try await MediaServerCoordinator.reservePage()
-        let (data, response) = try await session.data(for: req)
-        guard await MediaServerCoordinator.requestAllowed() else { throw CancellationError() }
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let (data, code) = try await MediaServerCoordinator.discoveryPage(req, session: session)
         if code == 401 { throw MediaServerError.authFailed }
         if code == 403 { throw MediaServerError.accessDenied }
         guard (200...299).contains(code) else { throw MediaServerError.providerError("HTTP \(code)") }
@@ -759,17 +756,68 @@ final class MediaServerCoordinator {
     /// cannot spend another title’s allowance or inherit a previous cursor.
     @MainActor private final class Search {
         let current: @MainActor @Sendable () -> Bool
+        let deadline = MediaServerCoordinator.discoveryClock() + 15
         var remaining = 12
+        var bytes = 8_388_608
         var plexBase: String?
         nonisolated init(_ current: @escaping @MainActor @Sendable () -> Bool) { self.current = current }
     }
     @TaskLocal private static var admission: Search?
     static func requestAllowed() -> Bool { !Task.isCancelled && admission?.current() == true }
 
-    static func reservePage() throws {
+    @TaskLocal nonisolated static var discoveryClock: @Sendable () -> TimeInterval = {
+        ProcessInfo.processInfo.systemUptime
+    }
+
+    private static func reservePage() throws -> (time: TimeInterval, bytes: Int) {
         guard requestAllowed(), let admission else { throw CancellationError() }
-        guard admission.remaining > 0 else { throw MediaServerPageLimit() }
+        let time = admission.deadline - discoveryClock()
+        guard time > 0, admission.remaining > 0, admission.bytes > 0 else { throw MediaServerPageLimit() }
         admission.remaining -= 1
+        return (time, min(admission.bytes, 2_097_152))
+    }
+
+    private static func received(_ count: Int) throws {
+        guard requestAllowed(), let admission else { throw CancellationError() }
+        guard discoveryClock() < admission.deadline, count <= admission.bytes else { throw MediaServerPageLimit() }
+        admission.bytes -= count
+    }
+
+    /// The request timeout is an idle timeout. Also cancel a slow stream
+    /// at the absolute lookup deadline, even while bytes continue arriving.
+    nonisolated static func discoveryPage(_ input: URLRequest, session: URLSession) async throws -> (Data, Int) {
+        let budget = try await reservePage()
+        var candidate = input
+        candidate.timeoutInterval = min(input.timeoutInterval, budget.time)
+        let request = candidate
+        let (data, status) = try await withThrowingTaskGroup(of: (Data, Int).self) { group in
+            group.addTask {
+                try Task.checkCancellation()
+                let (stream, response) = try await session.bytes(for: request)
+                let task = stream.task
+                return try await withTaskCancellationHandler {
+                    defer { task.cancel() }
+                    let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    guard (200...299).contains(code) else { return (Data(), code) }
+                    var bytes = Data()
+                    for try await byte in stream {
+                        if bytes.count == budget.bytes { throw MediaServerPageLimit() }
+                        if bytes.count.isMultiple(of: 4096) { try Task.checkCancellation() }
+                        bytes.append(byte)
+                    }
+                    return (bytes, code)
+                } onCancel: { task.cancel() }
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(budget.time * 1_000_000_000))
+                throw MediaServerPageLimit()
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { throw CancellationError() }
+            return first
+        }
+        if (200...299).contains(status) { try await received(data.count) }
+        return (data, status)
     }
 
     static var plexBase: String? { admission?.plexBase }

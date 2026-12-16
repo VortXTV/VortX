@@ -698,6 +698,29 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
             let deepResult = await load(deep, number: 1002)
             check(deepResult.rows.map(\.itemId) == ["1051"] && deepResult.offsets == [0, 0, 200, 400, 600, 800, 1000],
                   "\(kind) exact episode past the former thousand-item cap")
+            let timed = await MediaServerCoordinator.$discoveryClock.withValue({
+                ServerFixture.edit { Double($0.requests.count) * 8 }
+            }) {
+                await load((0..<3).map { page($0, 3, [item(13 + $0, "Movie")]) })
+            }
+            check(timed.incomplete && timed.rows.map(\.itemId) == ["13"] && timed.rows[0].watchTitle == nil &&
+                    ServerFixture.edit { $0.requests.map(\.timeoutInterval) } == [15, 7],
+                  "\(kind) two eight-second responses cannot reset the fifteen-second deadline")
+            if kind == .jellyfin {
+                let padding = String(repeating: " ", count: 1_900_000)
+                let bounded = await load((0..<6).map { page($0, 6, [item(13 + $0, "Movie")]) + padding })
+                check(bounded.incomplete && bounded.rows.count == 4 && bounded.offsets == [0, 1, 2, 3, 4],
+                      "decoded-byte budget spans every page")
+            }
+            let large = String(repeating: " ", count: 2_097_153)
+            let tooLarge = await load([page(0, 1, [item(13, "Movie")]) + large])
+            check(tooLarge.incomplete && tooLarge.rows.isEmpty && tooLarge.offsets == [0],
+                  "\(kind) decoded page cap applies before admitting a first title")
+            let hugeContinuation = await load([page(0, 2, [item(13, "Movie")]), page(1, 2, [item(14, "Movie")]) + large])
+            let timeouts = ServerFixture.edit { $0.requests.map(\.timeoutInterval) }
+            check(hugeContinuation.incomplete && hugeContinuation.rows.map(\.itemId) == ["13"] &&
+                    timeouts.count == 2 && timeouts[1] < timeouts[0] && timeouts[0] <= 15,
+                  "\(kind) later body cap preserves only earlier typed files and uses the remaining time")
             let firstPage = page(0, 3, [item(13, "Movie")])
             for status in [200, 503, 401, 403] {
                 let result = await load([firstPage, firstPage], lastStatus: status)
@@ -740,6 +763,17 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
             let retired = await stale.value
             check(retired.isEmpty && ServerFixture.edit { $0.requests.count == 1 },
                   "\(kind) retiring the viewer cancels at the current page")
+            ServerFixture.reset()
+            ServerFixture.edit { $0.hold = true }
+            let blocked = Task {
+                await MediaServerCoordinator.shared.find(imdb: "tt123", season: nil, episode: nil, title: "Fixture", year: nil)
+            }
+            try await wait { ServerFixture.edit { $0.held != nil } }
+            let start = ProcessInfo.processInfo.systemUptime
+            blocked.cancel()
+            let cancelled = await blocked.value
+            check(cancelled.isEmpty && ServerFixture.edit { $0.requests.count == 1 } &&
+                    ProcessInfo.processInfo.systemUptime - start < 1, "\(kind) caller cancellation interrupts the page")
         }
         store.add(original, token: token)
         ServerFixture.reset()

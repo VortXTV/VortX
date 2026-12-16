@@ -52,6 +52,9 @@ internal class MediaServerHttp(
                 check(libraryCurrent?.invoke() != false && homeCurrent?.invoke() != false) { "Library changed" }
             }
             val caller = currentCoroutineContext()
+            val discovery = caller[ServerSearch]?.takeIf {
+                method == "GET" && !replay && libraryCurrent == null && homeCurrent == null && signInCurrent == null
+            }
             fun checkSignIn() {
                 if (signInCurrent == null) return
                 caller.ensureActive()
@@ -63,6 +66,13 @@ internal class MediaServerHttp(
                 // Report at headers. Cancellation can discard the return from withContext.
                 if (it.code == 401 || it.code == 403) homeRefused?.invoke(it.code)
                 if (!it.isSuccessful) return@use IntegrationsHttp.Response(it.code, "")
+                if (discovery != null) {
+                    caller.ensureActive()
+                    // OkHttp exposes the decoded source. Never trust Content-Length for this bound.
+                    val source = it.body.source()
+                    if (source.request(discovery.pageBytes + 1)) throw ServerSearch.LimitReached()
+                    discovery.consume(source.buffer.size)
+                }
                 if (libraryCurrent != null) {
                     caller.ensureActive()
                     check(libraryCurrent()) { "Library changed" }
@@ -71,7 +81,12 @@ internal class MediaServerHttp(
                 }
                 IntegrationsHttp.Response(it.code, it.body.string())
             }
-            if (replay) {
+            if (discovery != null) {
+                discovery.checkOwner()
+                val existing = call.timeout().timeoutNanos().takeIf { it > 0 } ?: Long.MAX_VALUE
+                call.timeout().timeout(minOf(existing, discovery.remainingNanos()), TimeUnit.NANOSECONDS)
+                replayRead(call::cancel, ::execute)
+            } else if (replay) {
                 call.timeout().timeout(8, TimeUnit.SECONDS)
                 replayRead(call::cancel, ::execute)
             } else execute()
@@ -79,6 +94,7 @@ internal class MediaServerHttp(
             // Invalid request text must never reach error messages with a token attached.
             IntegrationsHttp.Response(0, "")
         } catch (error: IOException) {
+            currentCoroutineContext()[ServerSearch]?.let { it.checkOwner(); it.remainingNanos() }
             // Home must distinguish transport loss from malformed requests and responses.
             if (homeCurrent != null) currentCoroutineContext().ensureActive()
             val network = homeCurrent != null && error !is java.net.ProtocolException &&

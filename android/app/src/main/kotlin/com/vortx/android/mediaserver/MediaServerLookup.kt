@@ -13,7 +13,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Scoped to one server in one foreground lookup, including the optional title fallback.
  * Never reuse an offset across requests, accounts, servers or attempts. */
-internal class ServerSearch(private val allowed: () -> Boolean = { true }) :
+internal class ServerSearch(private val now: () -> Long = System::nanoTime,
+                            private val allowed: () -> Boolean = { true }) :
     kotlin.coroutines.AbstractCoroutineContextElement(Key) {
     companion object Key : kotlin.coroutines.CoroutineContext.Key<ServerSearch> {
         suspend fun current() = currentCoroutineContext()[Key] ?: ServerSearch()
@@ -21,6 +22,22 @@ internal class ServerSearch(private val allowed: () -> Boolean = { true }) :
 
     var status: MediaServerLookup.Stage? = null
         private set
+    // Share one elapsed-time and decoded-byte allowance across the ID
+    // search, any legitimate title fallback, all episodes and connection attempts.
+    class LimitReached : Exception()
+    private val started = now()
+    private var bytes = 8_388_608L
+    val pageBytes get() = minOf(2_097_152L, bytes)
+    fun remainingNanos(): Long {
+        val left = 15_000_000_000L - (now() - started)
+        if (left <= 0) throw LimitReached()
+        return left
+    }
+    fun consume(size: Long) {
+        if (size !in 0L..pageBytes) throw LimitReached()
+        bytes -= size
+    }
+
     private var remaining = 12
     var plexBase: String? = null
     fun allowAlternative() = remaining-- > 0
@@ -58,9 +75,12 @@ internal class ServerSearch(private val allowed: () -> Boolean = { true }) :
             checkOwner()
             remaining--
             val page = try {
-                fetch(start)
+                if (pageBytes == 0L) break
+                remainingNanos()
+                withContext(this) { fetch(start) }.also { remainingNanos() }
             } catch (failure: Exception) {
-                if (start == 0 || failure is CancellationException || failure is MediaServerProviderException.AuthFailed ||
+                if ((start == 0 && failure !is LimitReached) || failure is CancellationException ||
+                    failure is MediaServerProviderException.AuthFailed ||
                     failure is MediaServerProviderException.Denied) throw failure
                 checkOwner()
                 break
