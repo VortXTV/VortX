@@ -6,6 +6,7 @@ import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -23,6 +24,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 private fun refused(): Nothing = throw IOException("Next video unavailable")
+private const val MAX_URL_BYTES = 32 * 1024
+
+private fun String.requireBoundedURL(): String {
+    if (length > MAX_URL_BYTES || toByteArray().size > MAX_URL_BYTES) refused()
+    return this
+}
 
 /** One cancellable set of reads for one selected video. No cookies, ambient proxy, disk cache or auth. */
 internal class NextVideoRequests(
@@ -58,6 +65,7 @@ internal class NextVideoRequests(
                   playback: NextVideoBuffer? = null,
                   receive: (Response) -> T): T {
         checkCurrent()
+        url.toString().requireBoundedURL()
         val host = url.host.trimEnd('.')
         if (!url.isHttps || url.username.isNotEmpty() || url.password.isNotEmpty() || url.fragment != null ||
             host.isEmpty() || host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
@@ -68,7 +76,8 @@ internal class NextVideoRequests(
             .header("Range", "bytes=$low-${end - 1}").header("Accept-Encoding", "identity")
             .tag(Send::class.java, Send(::admitRequest))
         if (condition != null) request.header("If-Range", condition)
-        val call = client.newCall(request.build())
+        val selected = request.build()
+        val call = client.newCall(selected)
         if (deadline != null) {
             if (deadline - System.nanoTime() <= 0) refused()
             call.timeout().deadlineNanoTime(deadline)
@@ -85,6 +94,12 @@ internal class NextVideoRequests(
             return call.execute().use { response ->
                 if (call.isCanceled()) refused()
                 admitRequest()
+                val actual = response.request
+                if (actual.url != selected.url || actual.method != "GET" || response.priorResponse != null ||
+                    actual.header("Cookie") != null || actual.header("Authorization") != null ||
+                    actual.headers("Range") != selected.headers("Range") ||
+                    actual.headers("If-Range") != selected.headers("If-Range") ||
+                    actual.headers("Accept-Encoding") != selected.headers("Accept-Encoding")) refused()
                 receive(response).also { if (call.isCanceled()) refused() }
             }
         } catch (_: InterruptedException) {
@@ -255,8 +270,10 @@ internal class NextVideoBuffer private constructor(
         }
 
         private fun entity(response: Response, low: Long, end: Long): Entity = with(response) {
-            if (code != 206 || !field("Content-Encoding").orEmpty().ifEmpty { "identity" }.equals("identity", true) ||
-                !PreparedTransportPolicy.acceptsContentType(field("Content-Type")) || field("Transfer-Encoding") != null) refused()
+            val media = field("Content-Type")?.toMediaTypeOrNull() ?: refused()
+            if (code != 206 || !(field("Content-Encoding") ?: "identity").equals("identity", true) ||
+                !(media.type == "video" || (media.type == "application" && media.subtype == "octet-stream")) ||
+                field("Transfer-Encoding") != null) refused()
             val range = field("Content-Range") ?: refused()
             val length = range.substringAfterLast('/').toLongOrNull()?.takeIf { it > low } ?: refused()
             val upper = minOf(length, end)
@@ -293,13 +310,13 @@ internal class NextVideoBuffer private constructor(
         fun load(requests: NextVideoRequests, source: String, expectedSize: Long?,
                  headBytes: Int = HEAD, tailBytes: Int = TAIL): NextVideoBuffer {
             if (headBytes !in 16..HEAD || tailBytes !in 1..TAIL) refused()
-            var url = source.toHttpUrlOrNull() ?: refused()
+            var url = source.requireBoundedURL().toHttpUrlOrNull() ?: refused()
             val seen = mutableSetOf<HttpUrl>()
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
             while (seen.size <= 3 && seen.add(url)) {
                 val opening = requests.fetch(url, 0, headBytes.toLong(), null, deadline) { response ->
                     if (response.code in listOf(301, 302, 303, 307, 308)) {
-                        url = url.resolve(response.field("Location") ?: refused()) ?: refused()
+                        url = url.resolve(response.field("Location")?.requireBoundedURL() ?: refused()) ?: refused()
                         return@fetch null
                     }
                     val file = entity(response, 0, headBytes.toLong())

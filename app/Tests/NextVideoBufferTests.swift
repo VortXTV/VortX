@@ -11,6 +11,7 @@ private actor Origin {
     enum Fault: CaseIterable {
         case insecure, credentials, loopback, loop, badStatus, missingRange, differentRange
         case noValidator, weakValidator, html, badMedia, truncated, tooLong, changed, compressed
+        case ambiguousType, emptySubtype, conflictingLength
     }
     var calls: [PinnedHTTPClient.Request] = []
     var revokeDuringBody = false
@@ -104,6 +105,9 @@ private actor Origin {
         case .tooLong: bytes.append(0)
         case .changed: if first != 0 || switched { fields["etag"] = "\"different\"" }
         case .compressed: fields["content-encoding"] = "gzip"
+        case .ambiguousType: fields["content-type"] = "video/mp4, text/html"
+        case .emptySubtype: fields["content-type"] = "video/"
+        case .conflictingLength: fields["transfer-encoding"] = "chunked"
         default: break
         }
         try await head(.init(statusCode: fault == .badStatus ? 200 : 206, headers: fields))
@@ -462,6 +466,21 @@ private enum NextVideoBufferTests {
     }
 
     @MainActor private static func edgeCases() async throws {
+        for url in ["https://localhost./file", "https://local.media.local./file",
+                    "https://delivery.example/file?token=" + String(repeating: "a", count: 32 * 1024)] {
+            let origin = Origin()
+            await origin.signed(URL(string: url)!)
+            check((try? await load(origin)) == nil, "invalid or oversized destination")
+            check(await origin.calls.count == 1, "no transfer to an excluded destination")
+        }
+        let signed = Origin()
+        let exact = URL(string: "https://delivery.example/Part%2F1.mp4?signature=x%2By&flag=one&flag=two")!
+        await signed.signed(exact)
+        _ = try await load(signed)
+        let signedReads = await signed.calls
+        check(signedReads.map(\.url) == [source, exact, exact], "a signed delivery is never rewritten")
+        check(signedReads.allSatisfy { $0.headers["Cookie"] == nil && $0.headers["Authorization"] == nil },
+              "a delivery never inherits browser or account credentials")
         let interrupted = Origin()
         await interrupted.revokeAfterHead()
         check((try? await load(interrupted)) == nil, "revoked between chunks")

@@ -67,6 +67,7 @@ final class NextVideoBuffer: Sendable {
     private typealias Head = PinnedHTTPClient.ResponseHead
     private typealias Sink = @Sendable (Data) async throws -> Void
     private enum Refusal: Error { case invalid, expired, redirect(String) }
+    private static let maximumURLBytes = PinnedHTTPClient.Limits().maximumHeaderBytes
 
     // Share the four upstream slots across mounts and preparation. A new seek may
     // replace a pending opening or an older seek of its own file. Never queue
@@ -141,8 +142,12 @@ final class NextVideoBuffer: Sendable {
 
         init(_ head: Head, requested: Range<Int>, expectedSize: Int64?) throws {
             let headers = head.headers
-            let type = (headers["content-type"] ?? "").lowercased().split(separator: ";").first
-            guard head.statusCode == 206, let type, type.hasPrefix("video/") || type == "application/octet-stream",
+            let type = headers["content-type"]?.lowercased()
+                .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first?
+                .trimmingCharacters(in: .whitespaces)
+            guard head.statusCode == 206, headers["transfer-encoding"] == nil, let type,
+                  type == "application/octet-stream" ||
+                    (type.hasPrefix("video/") && PinnedHTTPClient.isHTTPToken(String(type.dropFirst(6)))),
                   (headers["content-encoding"] ?? "identity").lowercased() == "identity",
                   let field = headers["content-range"], let slash = field.lastIndex(of: "/"),
                   let size = Int(field[field.index(after: slash)...]), size > requested.lowerBound,
@@ -219,9 +224,13 @@ final class NextVideoBuffer: Sendable {
     }
 
     private static func admitted(_ url: URL) -> Bool {
-        url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil &&
-        url.fragment == nil && !["m3u8", "mpd"].contains(url.pathExtension.lowercased()) &&
-        JSProviderURLPolicy.default.isAllowed(url)
+        guard url.absoluteString.utf8.count <= maximumURLBytes,
+              let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              !host.isEmpty, host != "localhost", !host.hasSuffix(".localhost"), !host.hasSuffix(".local")
+        else { return false }
+        return url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil &&
+            url.fragment == nil && !["m3u8", "mpd"].contains(url.pathExtension.lowercased()) &&
+            JSProviderURLPolicy.default.isAllowed(url)
     }
 
     // The same representation must supply the opening, index and every later
@@ -306,7 +315,8 @@ final class NextVideoBuffer: Sendable {
                 (file, start) = try await read(url, range: 0..<headBytes, expectedSize: expectedSize,
                                                expected: nil, stream: stream, current: current)
             } catch Refusal.redirect(let location) {
-                guard let next = URL(string: location, relativeTo: url)?.absoluteURL else { throw Refusal.invalid }
+                guard location.utf8.count <= maximumURLBytes,
+                      let next = URL(string: location, relativeTo: url)?.absoluteURL else { throw Refusal.invalid }
                 url = next
                 continue
             }

@@ -169,6 +169,8 @@ class NextVideoBufferTest {
         listOf<Response.Builder.() -> Unit>(
             { code(200) }, { code(416) }, { header("Content-Encoding", "br") },
             { header("Content-Type", "application/vnd.apple.mpegURL") }, { header("Content-Type", "text/html") },
+            { header("Content-Type", "video/mp4, text/html") }, { header("Content-Encoding", "") },
+            { header("Transfer-Encoding", "chunked") },
             { header("Content-Length", "20000") }, { removeHeader("Content-Range") },
             { header("Content-Range", "bytes 0-31/99999999999999999999999") },
             { addHeader("Content-Range", "bytes 0-31/128") }, { addHeader("ETag", "\"two\"") },
@@ -185,6 +187,34 @@ class NextVideoBufferTest {
         assertThrows(IOException::class.java) {
             EpisodeOrigin().apply { edit = { if (it.header("If-Range") != null) header("ETag", "\"two\"") } }.buffered()
         }
+    }
+
+    @Test fun deliveryMustMatchTheAdmittedDestinationAndRange() {
+        val exact = "https://media.example/Part%2F1.mp4?signature=x%2By&flag=one&flag=two"
+        val signed = EpisodeOrigin().apply {
+            redirect = exact
+            edit = { header("Content-Type", "video/mp4; codecs=\"avc1, mp4a\"") }
+        }
+        assertEquals(44, signed.buffered().byteCount)
+        assertEquals(listOf(EpisodeOrigin.link, exact, exact), signed.requests.map { it.url.toString() })
+        for (change in listOf<Request.Builder.() -> Unit>(
+            { url("https://unexpected.example/other.mp4") }, { header("Range", "bytes=5-9") },
+            { header("Cookie", "fixture") }, { header("Authorization", "fixture") })) {
+            val origin = EpisodeOrigin()
+            origin.edit = { req -> request(req.newBuilder().apply(change).build()) }
+            assertThrows(IOException::class.java) { origin.buffered() }
+            assertEquals(2, origin.requests.size)
+        }
+    }
+
+    @Test fun oversizeDestinationIsDeclinedBeforePreparingOrFollowingIt() {
+        val tooLong = "https://media.example/file?signature=" + "a".repeat(32 * 1024)
+        val blocked = EpisodeOrigin()
+        assertThrows(IOException::class.java) { blocked.buffered(url = tooLong) }
+        assertTrue(blocked.requests.isEmpty())
+        blocked.redirect = tooLong
+        assertThrows(IOException::class.java) { blocked.buffered() }
+        assertEquals(1, blocked.requests.size)
     }
 
     @Test fun permitsOneCompleteResponseWithoutAValidatorOrAProvableModificationDate() {
