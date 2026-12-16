@@ -9632,7 +9632,11 @@ struct PlayerScreen: View {
         if pendingAdvance == nil { curDebridRef = debridRef }
         curHint = nextHint
         if let oldHash, oldHash != stream.infoHash?.lowercased() { closeTorrent(hash: oldHash) }
-        if resumeOverride != nil || edition == .restart { currentTime = 0; duration = 0 }
+        if resumeOverride != nil || edition == .restart {
+            currentTime = 0
+            duration = 0
+            if edition == .restart { lastReported = -1 }
+        }
         invalidateLocalTrickplayCapture()
         if pendingAdvance == nil {
             scrubThumbnails.configure(localCacheKey: trickplayLocalCacheKey)
