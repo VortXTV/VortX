@@ -286,6 +286,11 @@ struct RemoteConfigData: Decodable {
         }
         let sourceOrderComparison: OptionalSwitch?
         let sourceGradeComparison: OptionalSwitch?
+        let sourceOrderPolicy: OptionalSwitch?
+        let directMediaWarm: OptionalSwitch?
+        let ownedResolution: OptionalSwitch?
+        let playbackRepair: OptionalSwitch?
+        let sourceSettlement: OptionalSwitch?
         let protectedUsenetControl: OptionalSwitch?
         let usenetSegmentHealth: OptionalSwitch?
         // Ambient screen (AmbientIdle.remoteFeature). Baked ON (the viewer still has to turn ambient on in
@@ -1134,6 +1139,11 @@ actor RemoteConfig {
             put("bingePrefetchHandoff", f.bingePrefetchHandoff)
             put("sourceOrderComparison", f.sourceOrderComparison?.value)
             put("sourceGradeComparison", f.sourceGradeComparison?.value)
+            put("sourceOrderPolicy", f.sourceOrderPolicy?.value)
+            put("directMediaWarm", f.directMediaWarm?.value)
+            put("ownedResolution", f.ownedResolution?.value)
+            put("playbackRepair", f.playbackRepair?.value)
+            put("sourceSettlement", f.sourceSettlement?.value)
             put("protectedUsenetControl", f.protectedUsenetControl?.value)
             put("usenetSegmentHealth", f.usenetSegmentHealth?.value)
             put("ambientScreen", f.ambientScreen)

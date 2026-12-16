@@ -233,6 +233,15 @@ struct RemoteConfigValidationTests {
                    "\(hatch.key): an explicit null is treated as ABSENT, not as false")
         }
 
+        for key in ["sourceOrderPolicy", "directMediaWarm", "ownedResolution", "playbackRepair", "sourceSettlement"] {
+            expect(!ResolvedConfig.baked.isFeatureOn(key, default: false), "\(key) starts off")
+            for value in ["true", "false", "null", "0", #""true""#, "[]", "{}"] {
+                let config = resolved(#"{"features":{"\#(key)":\#(value),"plainRemux":false}}"#)
+                expect(config.isFeatureOn(key, default: false) == (value == "true") &&
+                       !config.isFeatureOn("plainRemux", default: true), "\(key) requires true and preserves other switches")
+            }
+        }
+
         // A malformed experiment flag must not discard a valid update to another switch.
         for key in ["sourceOrderComparison", "sourceGradeComparison", "usenetSegmentHealth", "protectedUsenetControl"] {
             let companion = key == "sourceOrderComparison" ? "usenetSegmentHealth" : "sourceOrderComparison"

@@ -1,0 +1,85 @@
+package com.vortx.android.engine
+
+import com.vortx.android.config.RemoteConfig
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Queries may veto work. The host keeps all credentials, leases and source identities. */
+internal object SourceDecisions {
+    val orderingEnabled get() = RemoteConfig.isFeatureOn("sourceOrderPolicy", false)
+
+    private inline fun permits(key: String, action: String, input: () -> JSONObject): Boolean {
+        if (!RemoteConfig.isFeatureOn(key, false)) return true
+        val reply = SourcePolicy.resolve(action, input()) ?: return true
+        val result = reply.raw("result")
+        if (result.contentEquals(OHJson.literal("false"))) return false
+        return !RemoteConfig.isFeatureOn(key, false) || result.contentEquals(OHJson.literal("true"))
+    }
+
+    fun warm(positionMs: Long, durationMs: Long, retry: Boolean, current: Boolean,
+             sameEpisode: Boolean, live: Boolean): Boolean {
+        if (!current || sameEpisode || live || positionMs <= 0 || positionMs >= durationMs) return false
+        return permits("directMediaWarm", "warm") {
+            JSONObject().put("positionMs", positionMs).put("durationMs", durationMs)
+                .put("attempt", if (retry) 2 else 1).put("expired", retry)
+                .put("sameEpisode", sameEpisode).put("live", live).put("current", current)
+        }
+    }
+
+    fun create(current: Boolean, explicit: Boolean, pending: Boolean, owned: Boolean): Boolean {
+        val allowed = permits("ownedResolution", "create") {
+            JSONObject().put("current", current).put("explicit", explicit).put("pending", pending).put("owned", owned)
+        }
+        return current && explicit && !pending && !owned && allowed
+    }
+
+    fun renew(current: Boolean, transfer: Int?, file: Int?, sameSource: Boolean): Boolean {
+        if (!current || !sameSource) return false
+        if (!RemoteConfig.isFeatureOn("playbackRepair", false)) return true
+        if (transfer == null || transfer <= 0 || file == null || file < 0) return false
+        // Local ordinals for the single admitted pair. Do not send account identifiers.
+        return permits("playbackRepair", "renew") {
+            JSONObject().put("current", current).put("transferId", 1).put("fileId", 0).put("sameSource", sameSource)
+        }
+    }
+
+    fun settlement(current: Boolean, pending: Boolean, deadline: Boolean): String? {
+        if (!current) return "wait"
+        if (!RemoteConfig.isFeatureOn("sourceSettlement", false)) return null
+        if (pending && !deadline) return "wait"
+        val reply = SourcePolicy.resolve("settle", JSONObject().put("current", current)
+            .put("pending", pending).put("deadline", deadline)) ?: return null
+        val answer = runCatching { reply.text("result") }.getOrNull() ?: return null
+        if (answer == "wait") return answer
+        if (!RemoteConfig.isFeatureOn("sourceSettlement", false)) return null
+        return answer.takeIf { it == "complete" && !pending || it == "deadline" && deadline }
+    }
+
+    /** A strict stable sequence of exactly the requested length is a permutation of that group. */
+    fun order(scores: List<Int>, groupLengths: List<Int>): List<Int>? {
+        if (!orderingEnabled || scores.size !in 2..4096 || groupLengths.any { it !in 0..scores.size }) return null
+        val lengths = groupLengths.filter { it > 0 }
+        if (lengths.sum() != scores.size || lengths.none { it > 1 }) return null
+        val input = JSONObject().put("scores", JSONArray(scores)).put("groupLengths", JSONArray(lengths))
+        val reply = SourcePolicy.resolve("order", input) ?: return null
+        val values = runCatching { OHJson.array(reply.raw("result")) }.getOrNull() ?: return null
+        if (values.size != scores.size) return null
+        val order = ArrayList<Int>(scores.size)
+        var start = 0
+        for (length in lengths) {
+            var previous = -1
+            for (position in start until start + length) {
+                val bytes = values[position]
+                if (bytes.size !in 1..4 || bytes.any { it.toInt() !in 48..57 }) return null
+                val index = bytes.decodeToString().toInt()
+                if (index !in start until start + length) return null
+                if (previous >= 0 && (scores[previous] < scores[index] ||
+                        scores[previous] == scores[index] && previous >= index)) return null
+                order.add(index)
+                previous = index
+            }
+            start += length
+        }
+        return order.takeIf { orderingEnabled }
+    }
+}
