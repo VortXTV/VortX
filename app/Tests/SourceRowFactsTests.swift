@@ -166,6 +166,39 @@ private func stream(_ fields: [String: String]) -> CoreStream {
     try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: fields))
 }
 
+private func checkResolutionMeasurements(_ failures: inout Failures) {
+    let hash = String(repeating: "a", count: 40)
+    func pooled(_ facts: String) -> CoreStream {
+        stream(["name": "Singularity", "infoHash": hash, "description": facts + " Singularity source"])
+    }
+    for (facts, label, height) in [
+        ("720p 2.50 GB 👤 2160", "720p", 720),
+        ("4K 2.50 GB 👤 720", "4K", 4000),
+        ("720 MB", "Other", 100),
+        ("1080.00 GB", "Other", 100),
+        ("480p 200 MB 👤 1080", "480p", 480),
+        ("720p 200 MB 👤 12160", "720p", 720)
+    ] {
+        let row = pooled(facts)
+        failures.check(facts, "quality", StreamRanking.qualityLabel(row), label)
+        failures.check(facts, "rank", StreamRanking.resolutionRank(row), height)
+        failures.check(facts, "small-file penalty", StreamRanking.implausibleForResolution(StreamRanking.signature(row)), false)
+    }
+    let measured = pooled("720p 2.50 GB 👤 2160")
+    failures.check("measured", "size", StreamRanking.sizeForSort(measured), 2.5)
+    failures.check("measured", "seeders", StreamRanking.seedersForSort(measured), 2160)
+    failures.check("measured", "swarm bonus", StreamRanking.score(measured) - StreamRanking.score(pooled("720p 2.50 GB")),
+                   StreamRanking.seederTiebreakCap)
+    failures.check("measured", "size bonus", StreamRanking.score(pooled("720p 80.00 GB")) - StreamRanking.score(pooled("720p")), 12)
+    failures.check("measured", "continuity", StreamRanking.continuityBonus(measured, hint: "2160p"), 0)
+    failures.check("measured", "prior continuity", StreamRanking.continuityBonus(pooled("720p"), hint: StreamRanking.signature(measured)), 800)
+    failures.check("add-on", "bare resolution", StreamRanking.knownResolution("film.1080.bluray 720 mib"), 1080)
+    failures.check("add-on", "disc label", StreamRanking.knownResolution("uhd.bluray.1080p.remux"), 1080)
+    failures.check("add-on", "explicit resolution after a count", StreamRanking.knownResolution("seeders: 2160 720p"), 720)
+    failures.check("add-on", "AV1 penalty", StreamRanking.score(pooled("720p AV1 👤 2160")), StreamRanking.score(pooled("720p AV1 👤 2159")))
+    failures.check("add-on", "tiny 4k file", StreamRanking.implausibleForResolution("2160p 200 mb"), true)
+}
+
 private func checkServerEditions(_ failures: inout Failures) {
     let neutral = plainPreferences()
     for type in SourceType.allCases {
@@ -390,6 +423,7 @@ private func checkReuse(_ failures: inout Failures) {
             }
             checkReuse(&failures)
             checkSwarmPresentation(&failures)
+            checkResolutionMeasurements(&failures)
             checkServerEditions(&failures)
             checkPlayerReuse(&failures)
         }

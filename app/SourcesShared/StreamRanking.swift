@@ -296,8 +296,9 @@ enum StreamRanking {
 
     private static func continuityBonus(text: String, hint: String) -> Int {
         var bonus = 0
-        for res in ["2160", "1080", "720"] where boundedMatch(hint, "\(res)p?") {
-            if boundedMatch(text, "\(res)p?") { bonus += 800 }
+        let release = resolutionText(hint)
+        for res in ["2160", "1080", "720"] where boundedMatch(release, "\(res)p?") {
+            if boundedMatch(resolutionText(text), "\(res)p?") { bonus += 800 }
             break
         }
         if hint.contains("remux"), text.contains("remux") { bonus += 500 }
@@ -859,7 +860,8 @@ enum StreamRanking {
         // Apple TV has no AV1 hardware decode on any model, so 4K AV1 lands on software decode
         // and struggles; 1080p AV1 is fine but still worth a nudge toward HEVC/H.264 peers.
         if boundedMatch(text, "av1") {
-            score -= (text.contains("2160") || text.contains("4k") || text.contains("uhd")) ? 1500 : 150
+            let label = resolutionText(text)
+            score -= (label.contains("2160") || label.contains("4k") || label.contains("uhd")) ? 1500 : 150
         }
         // 3D releases render as a split frame on a flat TV. Bare "sbs" is NOT matched: it is
         // also a broadcaster tag on perfectly flat TV releases; the 3D forms below suffice.
@@ -1187,12 +1189,13 @@ enum StreamRanking {
         // SxxEyy token (or "season"/"episode") is the only content-type signal in the stream text.
         let isEpisode = firstMatch(text, #"s\d{1,2}[ ._-]?e\d{1,2}"#) != nil
             || text.contains("season") || text.contains("episode")
-        if text.contains("2160") || boundedMatch(text, "4k") || boundedMatch(text, "uhd") {
+        let label = resolutionText(text)
+        if label.contains("2160") || boundedMatch(label, "4k") || boundedMatch(label, "uhd") {
             // A real 4K movie is multi-GB; a 4K episode is hundreds of MB. A 720p file merely TAGGED 4K
             // (the "200 MB 4K" case) sits far below these floors and is distrusted.
             return mb < (isEpisode ? 700 : 1800)
         }
-        if boundedMatch(text, "1080p?") {
+        if boundedMatch(label, "1080p?") {
             return mb < (isEpisode ? 150 : 600)   // a 1080p feature/episode below this is not real video
         }
         return false           // 720p and below: small files are legitimately common
@@ -2106,14 +2109,29 @@ enum StreamRanking {
     }
     private static let spokenSizeUnits = [("GB", "gigabytes"), ("MB", "megabytes")]
 
+    /// A bare number can label a resolution, but it can also be a file size or a seeder count.
+    /// Keep the measurements in the original text for their own filters and scoring.
+    private static let resolutionMeasurements: NSRegularExpression? = {
+        let count = #"(?:👤\uFE0F?[:\h]*|(?<![a-z0-9])seed(?:er)?s?\h*:\h*)[0-9]+(?![a-z0-9])"#
+        let size = #"(?<![a-z0-9])[0-9]+(?:\.[0-9]+)?\h*[gm]i?b(?![a-z0-9])"#
+        return regex("(?i)\(count)|\(size)")
+    }()
+
+    private static func resolutionText(_ text: String) -> String {
+        resolutionMeasurements?.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " "
+        ) ?? text
+    }
+
     /// Explicit numeric resolution token ("1080p", "2160p", ...) parsed boundary-checked.
     /// It must WIN over the marketing tokens ("UHD", "4K"): a "UHD.BluRay.1080p.Remux" is a
     /// 1080p encode OF a UHD disc, and reading it as 4K both mislabelled the Watch button
     /// and made best() pick that 1080p file over genuine peers.
     private static func explicitResolution(_ t: String) -> Int? {
+        let label = resolutionText(t)
         for (token, value) in [("2160", 4000), ("1440", 1440), ("1080", 1080),
                                ("720", 720), ("576", 576), ("540", 540), ("480", 480)] {
-            if boundedMatch(t, "\(token)p?") { return value }
+            if boundedMatch(label, "\(token)p?") { return value }
         }
         return nil
     }
