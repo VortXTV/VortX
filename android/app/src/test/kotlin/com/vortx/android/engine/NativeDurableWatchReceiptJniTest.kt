@@ -87,11 +87,35 @@ class NativeDurableWatchReceiptJniTest {
         var played = true
         var current = true
         var responseUser = user
+        var automatic = false
+        var permission = true
+        var writeStatus = 200
+        val edits = mutableListOf<String>()
+        var onItems = {}
         lateinit var context: PlaybackContext
         private val calls = MediaServerHttp.client.newBuilder().dns(object : okhttp3.Dns {
             override fun lookup(hostname: String) = error("No DNS for fixture")
         }).addInterceptor { chain ->
             val request = chain.request()
+            if (automatic && request.url.encodedPath != "/Items") {
+                fun reply(status: Int, body: String) = okhttp3.Response.Builder().request(request)
+                    .protocol(okhttp3.Protocol.HTTP_1_1).code(status).message("fixture").body(body.toResponseBody()).build()
+                assertNotNull(request.header("Authorization"))
+                assertFalse(request.url.toString().contains(config.apiKey))
+                if (request.url.encodedPath == "/Users/Me") {
+                    assertEquals("GET", request.method)
+                    return@addInterceptor reply(200, JSONObject().put("Id", responseUser).put("Policy",
+                        JSONObject().put("IsDisabled", false).put("EnableAllDevices", true)
+                            .put("EnableMediaPlayback", permission)).toString())
+                }
+                assertEquals("/UserPlayedItems/$item", request.url.encodedPath)
+                assertEquals(user, request.url.queryParameter("UserId"))
+                assertTrue(request.method in setOf("POST", "DELETE"))
+                edits += request.method
+                if (writeStatus == 200) played = request.method == "POST"
+                return@addInterceptor reply(writeStatus, "{}")
+            }
+            onItems()
             assertEquals("GET", request.method)
             assertNull(request.body)
             assertEquals("/Items", request.url.encodedPath)
@@ -126,6 +150,67 @@ class NativeDurableWatchReceiptJniTest {
             val playable = repo.resolveExplicitPick(rows.single { it.isMediaServer }, episode).getOrThrow()
             context = requireNotNull(playable.playbackContext)
             return playable.playbackLease as MediaServerPlayback
+        }
+    }
+
+    @Test fun linkedWatchSyncRequiresPermissionAndAnExactLivePlaybackAndReadsBackBothDirections() = runBlocking {
+        for (episode in listOf(null, Episode("tt123456:1:2", "Two", 1, 2))) {
+            val store = Store()
+            open(store).use { session ->
+                val repo = NativeCatalogRepository(editionResume = EditionFixture().gate { false }) { session }
+                for (wrongAccount in listOf(false, true)) {
+                    val denied = CheckedFile(episode).apply {
+                        automatic = true
+                        permission = wrongAccount
+                        if (wrongAccount) responseUser = "2".repeat(32)
+                    }
+                    denied.play(repo).use { refused ->
+                        repo.beginPlaybackSession(denied.context, repo.continueWatchingOwner()).getOrThrow()
+                        assertNull(repo.syncJellyfinWatch(refused, denied.context, denied.duration, null) { true })
+                        assertNull(refused.watchServerId)
+                        assertEquals(0, denied.reads)
+                    }
+                }
+                val server = CheckedFile(episode).apply { automatic = true }
+                server.play(repo).use { lease ->
+                    val context = server.context
+                    val token = repo.beginPlaybackSession(context, repo.continueWatchingOwner()).getOrThrow()
+                    var enabled = false
+                    suspend fun sync(previous: Boolean?) = repo.syncJellyfinWatch(lease, context, server.duration, previous) { enabled }
+                    suspend fun local() = checkNotNull(repo.reviewJellyfinWatch(lease, context, server.duration) { true }).watched
+                    assertNull(sync(null))
+                    assertEquals(0, server.reads)
+                    enabled = true
+                    server.onItems = { enabled = false }
+                    assertNull(sync(null))
+                    assertFalse(local())
+                    server.onItems = {}
+                    enabled = true
+                    assertEquals(true, sync(null))
+                    assertTrue(local())
+                    assertEquals(true, sync(true))
+                    assertTrue(server.edits.isEmpty())
+                    server.played = false
+                    assertEquals(false, sync(true))
+                    assertFalse(local())
+                    repo.reportProgress(token, server.duration * 98 / 100, server.duration).getOrThrow()
+                    assertTrue(local())
+                    assertEquals(true, sync(false))
+                    assertTrue(server.played)
+                    assertEquals(true, sync(true))
+                    assertEquals(listOf("POST"), server.edits)
+                    server.played = false
+                    server.writeStatus = 403
+                    assertNull(sync(false))
+                    assertFalse(server.played)
+                    assertNull(lease.watchServerId)
+                    server.writeStatus = 200
+                    assertNull(sync(false))
+                    assertEquals(listOf("POST", "POST"), server.edits)
+                    server.current = false
+                    assertNull(sync(true))
+                }
+            }
         }
     }
 

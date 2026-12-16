@@ -459,6 +459,37 @@ final class CoreBridge: ObservableObject {
         let accepted = facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch)
         DiagnosticsLog.log("native-playback", "operation=watched_intent admitted=\(accepted) watched=\(watched) episode=\(videoID != nil)")
     }
+    private struct ServerWatchAuthority: VortxMutationAuthority {
+        let current: @Sendable () -> Bool
+        func withActive(_ operation: () throws -> Void) throws {
+            guard current() else { throw VortxNativeError.superseded }
+            try operation()
+        }
+    }
+
+    @MainActor
+    func applyJellyfinWatch(_ meta: PlaybackMeta, watched: Bool, target: PlaybackMutationTarget,
+                            reviewed: JellyfinWatchMark, current: @escaping @Sendable () -> Bool) async -> Bool {
+        guard current(), let (facade, profile) = nativePlaybackBinding(target),
+              case .native(let binding?) = target, let expected = facade.watchlistBinding,
+              expected.profileID == profile.uuidString, expected.accountGeneration == binding.accountGeneration,
+              let reader = captureNativePlaybackReadCapability(target) else { return false }
+        // This import uses no tracker or manual playback callbacks.
+        var action: [String: VortxJSON] = ["type": .string(watched ? "mark_watched" : "reset_watched"),
+            "metaId": .string(meta.libraryId), "name": .string(meta.name),
+            "metadata": .object(["type": .string(meta.type), "poster": meta.poster.map(VortxJSON.string) ?? .null])]
+        if meta.type == "series" { action["videoId"] = .string(meta.videoId) }
+        let source = ServerWatchAuthority {
+            guard let selected = ProfileSelectionRead.snapshot(), selected.activeID == profile,
+                  selected.activeProfile?.id == profile, selected.activeProfile?.isOwner == true else { return false }
+            return current() && !ProfileStore.activeIsKids() && reader.originalInstallationIsCurrent()
+                && reader.originalEpochIsCurrent() && CredentialScopeRegistry.shared.isCurrent(binding.credential)
+        }
+        return await facade.applyServerWatch(.object(action), expected: expected, source: source) { state in
+            reader.isCurrent() && JellyfinWatchHistory.read(state, title: meta.libraryId, video: meta.videoId, type: meta.type) == reviewed
+        }
+    }
+
     /// Native series bulk operations are constrained to the exact episode inventory in the
     /// currently accepted metadata response.  IDs are opaque provider identities: never derive
     /// them from season/episode numbers or use a title-level marker that would claim unseen future

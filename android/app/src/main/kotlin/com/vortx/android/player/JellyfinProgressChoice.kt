@@ -9,6 +9,13 @@ import com.vortx.android.model.MediaType
 import com.vortx.android.model.PlaybackContext
 import com.vortx.android.mediaserver.JellyfinProgress
 import com.vortx.android.mediaserver.MediaServerPlayback
+import com.vortx.android.mediaserver.MediaServerRepository
+import com.vortx.android.mediaserver.watchCheckpoint
+import com.vortx.android.mediaserver.ServerSettingsViewer
+import com.vortx.android.profile.ProfileStore
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -50,6 +57,34 @@ internal class JellyfinProgressChoice(
     }
 
     fun available() = activeState() != null
+
+    /** The same foreground load, viewer and file witnesses as the manual comparison.
+     * Poll only during confirmed playback. A new login, source or opt-in needs a fresh capture. */
+    suspend fun syncWhilePlaying() {
+        val context = context ?: return
+        val repository = repository ?: return
+        val server = lease.watchServerId ?: return
+        val edition = watchCheckpoint(lease.editionHandle ?: return, context.type, context.contentId, context.videoId)
+        if (!lease.ownsProgress(context)) return
+        val viewer = ServerSettingsViewer(MediaServerRepository.viewer() ?: return,
+            ProfileStore.sharedOrNull()?.preparedPlaybackAccess ?: return)
+        val settings = MediaServerRepository.watchPreference(server, viewer, MediaServerRepository.configurationBoundary.value,
+            context.owner.profileId) ?: return
+        val grant = settings.grant() ?: return
+        val source = captureSource() ?: return
+        val duration = activeState()?.durationMs ?: return
+        val job = currentCoroutineContext()
+        val current = { job.isActive && source() && lease.watchServerId == server && settings.grant() == grant }
+        while (current() && activeState()?.durationMs == duration) {
+            val previous = settings.previous(grant, edition)
+            val agreed = repository.syncJellyfinWatch(lease, context, duration, previous, current)
+            if (!current()) return
+            if (agreed != null) settings.record(grant, edition, agreed)
+            // The position only adjusts polling cadence. The native history receipt decides completion.
+            val nearEnd = (activeState()?.positionMs ?: 0) >= duration * 0.88
+            delay(if (agreed == false && nearEnd) 8_000L else 30_000L)
+        }
+    }
 
     fun check(scope: CoroutineScope): Boolean {
         val state = activeState() ?: return false

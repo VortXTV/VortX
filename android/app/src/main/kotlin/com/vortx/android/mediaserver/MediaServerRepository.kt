@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 import java.util.UUID
 
 /** Same-profile changes to PIN, Kids or picker access can revoke settings without retiring playback. */
@@ -136,6 +137,7 @@ object MediaServerRepository {
     internal fun activateAccount(owner: SessionOwnerSnapshot?) = synchronized(this) {
         val next = owner as? SessionOwnerSnapshot.Account
         if (mountedAccount == next) return@synchronized
+        if (mountedAccount != null) forgetWatchedPermissions()
         mountedAccount = null
         records = emptyList()
         metadataState = null
@@ -196,6 +198,47 @@ object MediaServerRepository {
     internal fun servers(expected: PlaybackOwnerToken?): List<MediaServerRecord> = synchronized(this) {
         if (expected == null || viewer() !== expected) return@synchronized emptyList()
         records.map { if (it.id in providerState.activeIds) it else it.copy(needsReauth = true) }
+    }
+
+    internal fun watchPreference(id: UUID, expectedViewer: ServerSettingsViewer, boundary: Long,
+                                 profileId: String? = null): JellyfinWatchPreference? = synchronized(this) {
+        val viewer = ProfileStore.sharedOrNull()?.active ?: return@synchronized null
+        if (!watchProfileEligible(viewer, pending = false)) return@synchronized null
+        val profile = viewer.id
+        if (profileId != null && profileId != profile) return@synchronized null
+        val record = records.singleOrNull { it.id == id && it.kind == MediaServerKind.JELLYFIN && !it.needsReauth }
+            ?: return@synchronized null
+        val base = MediaServerResolve.normalizedBase(record.urls.firstOrNull()) ?: return@synchronized null
+        if (!base.startsWith("https://", ignoreCase = true)) return@synchronized null
+        val prefs = metaPrefs ?: return@synchronized null
+        val key = accountKeys?.watchKey(record, profile) ?: return@synchronized null
+        val app = application ?: return@synchronized null
+        val mount = WeakReference(ProfileStore.sharedOrNull()?.pickerRoster?.value?.mount ?: return@synchronized null)
+        val generation = providerState.generation
+        if (boundary != configurationBoundary.value || id !in providerState.activeIds) return@synchronized null
+        // This gate also runs under the native history monitor. Never take the account manager
+        // lock there or retain a session or a credential-bearing provider in the playback task.
+        JellyfinWatchPreference(prefs, key) proof@{
+            val store = ProfileStore.sharedOrNull() ?: return@proof false
+            val roster = store.pickerRoster.value ?: return@proof false
+            val active = store.active ?: return@proof false
+            generation == providerState.generation && boundary == configurationBoundary.value &&
+                id !in refused.value && profile == active.id && roster.account == mountedAccount &&
+                watchProfileEligible(active, store.needsPicker || roster.needsSelection) &&
+                store.profiles === roster.profiles && active.id == roster.activeID && roster.mount === mount.get() &&
+                app.nativeStreamingAccounts().isPickerMountCurrent(roster.mount, roster.account) &&
+                app.syncManager?.sessionOwnerPresentation?.value == roster.account &&
+                expectedViewer.matches(PlaybackOwnerEpoch.capture(), store.preparedPlaybackAccess) &&
+                store.pickerRoster.value === roster
+        }
+    }
+
+    private fun forgetWatchedPermissions(id: UUID? = null) {
+        val prefs = metaPrefs ?: return
+        val prefix = (accountKeys?.watchPrefix ?: return) + if (id == null) "" else "$id."
+        val edit = prefs.edit()
+        prefs.all.keys.filter { it.startsWith(prefix) }.forEach { edit.remove(it) }
+        edit.apply()
     }
 
     /// A stable per-install id used as the Jellyfin/Emby `DeviceId` and (separately) the Plex client id.
@@ -289,6 +332,7 @@ object MediaServerRepository {
                 return@synchronized MediaServerAddResult.RECOVERY_PENDING
             }
 
+            forgetWatchedPermissions(record.id)
             records = nextRecords
             _refused.value -= record.id
             rebuildProviders()
@@ -315,6 +359,7 @@ object MediaServerRepository {
                 ) {
                     false
                 } else {
+                    forgetWatchedPermissions(id)
                     records = nextRecords
                     _refused.value -= id
                     rebuildProviders()
@@ -416,6 +461,7 @@ object MediaServerRepository {
         // copy-on-write against a second server failing at the same instant.
         val idx = records.indexOfFirst { it.id == id }
         if (idx < 0 || records[idx].needsReauth) return
+        if (records[idx].kind == MediaServerKind.JELLYFIN) forgetWatchedPermissions(id)
         val next = records.toMutableList().also { it[idx] = it[idx].copy(needsReauth = true) }
         val current = confirmedMetadata() ?: return
         if (persistRepositoryState(current.copy(records = next))) {
@@ -735,6 +781,10 @@ object MediaServerRepository {
 /** Existing logins belong to the primary account. An independent profile cannot inherit them. */
 internal fun serverProfileEligible(active: UserProfile?, pending: Boolean): Boolean =
     !pending && active != null && !active.isKids && (active.isOwner || !active.usesOwnAccount)
+
+/** Shared profiles can play a server file, but must never export their own history to its owner. */
+internal fun watchProfileEligible(active: UserProfile?, pending: Boolean): Boolean =
+    active?.isOwner == true && serverProfileEligible(active, pending)
 
 internal fun fenceMediaServerHits(
     startGeneration: Long,

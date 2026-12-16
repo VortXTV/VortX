@@ -52,6 +52,7 @@ struct MediaServerRecord: Identifiable, Equatable {
     var servers: [MediaServerRecord] = []
     var key: String?
     func token(for id: UUID) -> String? { key }
+    func watchKey(_ record: MediaServerRecord, profile: UUID) -> String? { nil }
     func configs() -> [MediaServerConfig] {
         servers.compactMap { r in
             guard !r.needsReauth, let key else { return nil }
@@ -292,21 +293,23 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
 
     static func catalogue(_ record: MediaServerRecord) async throws {
         let profiles = ProfileStore.shared
-        check(MediaServerOwner.current != nil, "settled owner allowed")
+        check(MediaServerOwner.current != nil && MediaServerOwner.watchOwner != nil, "settled owner allowed")
         profiles.active?.isOwner = false
-        check(MediaServerOwner.current != nil, "shared adult profile keeps main account grants")
+        check(MediaServerOwner.current != nil && MediaServerOwner.watchOwner == nil,
+              "shared adult profile can play without linking private history")
         profiles.active?.usesOwnAccount = true
-        check(MediaServerOwner.current == nil, "independent account cannot borrow the main account grant")
+        check(MediaServerOwner.current == nil && MediaServerOwner.watchOwner == nil,
+              "independent account cannot borrow the main account grant")
         profiles.active?.isOwner = true
         check(MediaServerOwner.current != nil, "canonical owner takes precedence over an old independent flag")
         let model = MediaServerCatalogsModel()
         profiles.active?.isKids = true
         ServerFixture.reset()
         model.refresh()
-        check(MediaServerOwner.current == nil && ServerFixture.edit { $0.requests.isEmpty }, "no requests for Kids")
+        check(MediaServerOwner.watchOwner == nil && MediaServerOwner.current == nil && ServerFixture.edit { $0.requests.isEmpty }, "no requests for Kids")
         profiles.active?.isKids = false
         profiles.pinChallenge = UUID()
-        check(MediaServerOwner.current == nil, "pending PIN blocks access")
+        check(MediaServerOwner.current == nil && MediaServerOwner.watchOwner == nil, "pending PIN blocks access")
         profiles.pinChallenge = nil
         store.add(record, token: token)
         model.refresh()
@@ -558,7 +561,7 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         let b = #"{"Id":"v2","Name":"Longer","Container":"mp4","MediaStreams":[{"Type":"Video","Height":1080}]}"#
         let unavailable = #"{"Id":"no","Name":"Unavailable","SupportsDirectPlay":false}"#
         func item(_ versions: [String], extra: String = "") -> String {
-            #"{"Items":[{"Id":"movie1","Name":"Fixture","Type":"Movie","ProviderIds":{"Imdb":"tt1234567"},"MediaSources":[\#(versions.joined(separator: ","))]\#(extra)}]}"#
+            #"{"TotalRecordCount":1,"Items":[{"Id":"movie1","Name":"Fixture","Type":"Movie","ProviderIds":{"Imdb":"tt1234567"},"MediaSources":[\#(versions.joined(separator: ","))]\#(extra)}]}"#
         }
         func load(_ payload: String) async -> ([MediaServerHit], Bool) {
             ServerFixture.reset()
@@ -577,6 +580,31 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         let missing = await MediaServerCoordinator.shared.find(imdb: "tt1234567", season: 4, episode: 9, title: "Show", year: nil)
         check(missing.isEmpty && ServerFixture.edit { $0.requests.count == 4 },
               "verified series missing a child cannot fall through to a second title search")
+        let single = #"{"Id":"movie1","Size":9876543,"RunTimeTicks":72000000000,"Container":"mp4"}"#
+        let evidence = #","PlayAccess":"Full","Etag":"verified""#
+        let (unique, _) = await load(item([single], extra: evidence))
+        guard let picked = unique.first?.playbackRoute, let owner = MediaServerOwner.current else { throw URLError(.badURL) }
+        check(MediaServerCoordinator.shared.watchSelection(route: picked, owner: owner)?.watchTitle == "tt1234567",
+              "exact provider match carries one file proof on its authenticated route")
+        let complete = item([single], extra: evidence)
+        for unproved in [
+            complete.replacingOccurrences(of: #""TotalRecordCount":1"#, with: #""TotalRecordCount":2"#),
+            complete.replacingOccurrences(of: #""TotalRecordCount":1"#, with: #""TotalRecordCount":1,"StartIndex":1"#),
+            complete.replacingOccurrences(of: #""TotalRecordCount":1,"#, with: ""),
+            complete.replacingOccurrences(of: #""Imdb":"tt1234567""#, with: #""Imdb":"tt1234567","Imdb":"tt1234567""#),
+            complete.replacingOccurrences(of: #""Imdb":"tt1234567""#, with: #""Imdb":"tt1234567","IMDb":"tt1234567""#)
+        ] {
+            let (unproven, _) = await load(unproved)
+            check(unproven.count == 1 && unproven.first?.watchTitle == nil,
+                  "incomplete or ambiguous source evidence keeps playback without a watch grant")
+        }
+        let (watchSplit, _) = await load(item([single, b], extra: evidence))
+        check(watchSplit.count == 2 && watchSplit.allSatisfy { $0.watchTitle == nil }, "multiple editions stay playable without a watch grant")
+        let (noVersion, _) = await load(item([single]))
+        check(noVersion.first?.watchTitle == nil, "unversioned item cannot sync history")
+        store.grantRevision = UUID()
+        check(MediaServerCoordinator.shared.watchSelection(route: picked, owner: owner) == nil,
+              "stale route cannot sync after server grants rotate")
         let (first, omitted) = await load(item([unavailable, b, a]))
         check(first.map(\.editionID) == ["v1", "v2"] && omitted, "unavailable first copy leaves both versions")
         guard let cinema = first.first, let route = cinema.playbackRoute,

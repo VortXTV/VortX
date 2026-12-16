@@ -152,6 +152,23 @@ enum Keychain {
     static func settled(_ result: IPTVPlaylistStore.SyncSettlement) -> Bool { if case .settled = result { return true }; return false }
     @MainActor static func main() async throws {
         do {
+            let world = World(), profile = UUID()
+            let linked = MediaServerRecord(name: "Fixture", kind: .jellyfin, urls: ["https://synthetic.invalid"],
+                                           userId: UUID().uuidString)
+            var plain = linked
+            plain.urls = ["http://synthetic.invalid"]
+            var expired = linked
+            expired.needsReauth = true
+            let store = MediaServerStore(settlementFixtureIO: world.mediaIO(), servers: [linked])
+            let key = store.watchKey(linked, profile: profile)
+            check(key != nil && key != store.watchKey(linked, profile: UUID()), "watched permission belongs to one profile")
+            for rejected in [plain, expired] {
+                let unsupported = MediaServerStore(settlementFixtureIO: world.mediaIO(), servers: [rejected])
+                check(unsupported.watchKey(rejected, profile: profile) == nil,
+                      "HTTP and expired servers cannot obtain automatic watched permission")
+            }
+        }
+        do {
             let world = World()
             let store = MediaServerStore(settlementFixtureIO: world.mediaIO())
             world.secure.values["vortx.mediaserver." + id.uuidString + ".token"] = "unproven"

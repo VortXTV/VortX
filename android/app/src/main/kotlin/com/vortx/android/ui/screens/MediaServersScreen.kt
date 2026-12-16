@@ -184,6 +184,12 @@ private fun MediaServersContent(viewer: ServerSettingsViewer?, boundary: Long, o
                 ServerCard(
                     record = record,
                     refusal = refused[record.id],
+                    watchSetting = {
+                        if (record.kind == MediaServerKind.JELLYFIN && !record.needsReauth &&
+                            record.id !in refused && adding == null) {
+                            ServerWatchSwitch(viewer, boundary, record)
+                        }
+                    },
                     onBrowse = if (adding != null || record.needsReauth || record.id in refused) null else ({
                         val native = (appContext as? com.vortx.android.VortXApplication)?.catalogRepository as?
                             com.vortx.android.engine.NativeCatalogRepository
@@ -351,7 +357,37 @@ private fun AddSection(hasServers: Boolean, onPick: (MediaServerKind) -> Unit) {
 }
 
 @Composable
-private fun ServerCard(record: MediaServerRecord, refusal: Int?, onBrowse: (() -> Unit)?, onRemove: () -> Boolean) {
+private fun ServerWatchSwitch(viewer: ServerSettingsViewer, boundary: Long, record: MediaServerRecord) {
+    val preference = remember(viewer, boundary, record) {
+        MediaServerRepository.watchPreference(record.id, viewer, boundary)
+    } ?: return
+    var grant by remember(preference) { mutableStateOf(preference.grant()) }
+    val shown = grant
+    val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
+            .vortxGlassRow(focused = focused)
+            .toggleable(value = shown != null, role = Role.Switch) { enabled ->
+                if (scope.isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && viewer.current()) {
+                    grant = preference.change(shown, enabled)
+                }
+            }.padding(VortXTheme.spacing.md),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Sync watched status", style = VortXTheme.type.cardTitle)
+            Text("While you play a matching file, sync watched and unwatched changes both ways for this profile on this device. Resume positions stay separate.",
+                style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+        }
+        Switch(checked = shown != null, onCheckedChange = null)
+    }
+}
+
+@Composable
+private fun ServerCard(record: MediaServerRecord, refusal: Int?, watchSetting: @Composable () -> Unit,
+                       onBrowse: (() -> Unit)?, onRemove: () -> Boolean) {
     val colors = VortXTheme.colors
     var confirmRemove by remember { mutableStateOf(false) }
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
@@ -375,6 +411,7 @@ private fun ServerCard(record: MediaServerRecord, refusal: Int?, onBrowse: (() -
             } else if (record.needsReauth || refusal == 401) {
                 Text("Sign in again to use this server.", style = VortXTheme.type.label.copy(color = colors.danger))
             }
+            watchSetting()
             if (confirmRemove) {
                 Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     Chip(

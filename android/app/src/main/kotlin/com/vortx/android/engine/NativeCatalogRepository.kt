@@ -5,6 +5,7 @@ import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.iptv.LiveGuideProgramme
 import com.vortx.android.iptv.LiveProgrammeAccess
 import com.vortx.android.mediaserver.JellyfinProgress
+import com.vortx.android.mediaserver.JellyfinWatchMark
 import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.mediaserver.MediaServerOriginal
 import com.vortx.android.mediaserver.MediaServerSelection
@@ -269,7 +270,7 @@ internal class NativeCatalogRepository(
     private val homePageChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     private val detailCache = mutableMapOf<Pair<MediaType, String>, Pair<VortxNativeOwner, MetaDetail>>()
     private var admittedResources: Pair<VortxNativeOwner, Set<Pair<String, String>>>? = null
-    private var playing: Playing? = null
+    @Volatile private var playing: Playing? = null
     private data class DurableWatchProof(val owner: VortxNativeOwner, val token: PlaybackSessionToken, val watchedAt: Long,
                                         val admit: (() -> Boolean) -> Boolean)
     private val durableWatchReceipts = java.util.IdentityHashMap<DurableWatchedPlaybackReceipt, DurableWatchProof>()
@@ -2334,8 +2335,24 @@ internal class NativeCatalogRepository(
         return jellyfinWatch(lease, context, durationMs, current, review) != null
     }
 
+    /** A single foreground pass. The lease never receives a general history writer. */
+    internal suspend fun syncJellyfinWatch(lease: MediaServerPlayback, context: PlaybackContext, durationMs: Long,
+                                           previous: Boolean?, current: () -> Boolean): Boolean? {
+        val mount = playing?.takeIf { it.context === context } ?: return null
+        val live = { playing === mount && current() }
+        suspend fun review() = jellyfinWatch(lease, context, durationMs, live, null, automatic = true)
+        fun WatchReview.mark() = JellyfinWatchMark(watched, positionMs, updatedAt)
+        if (!live() || review() == null) return null
+        return lease.syncWatch(context, durationMs, previous, live, local = { review()?.mark() },
+            apply = { expected, watched ->
+                val receipt = WatchReview(mount.token, expected.watched, expected.positionMs, expected.updatedAt)
+                jellyfinWatch(lease, context, durationMs, live, receipt, automatic = true, desired = watched) != null
+            })
+    }
+
     private suspend fun jellyfinWatch(lease: MediaServerPlayback, context: PlaybackContext, durationMs: Long,
-                                      current: () -> Boolean, confirm: WatchReview?): WatchReview? = attempt {
+                                      current: () -> Boolean, confirm: WatchReview?,
+                                      automatic: Boolean = false, desired: Boolean = true): WatchReview? = attempt {
         val session = session()
         val read = session.read()
         val job = currentCoroutineContext()
@@ -2348,6 +2365,7 @@ internal class NativeCatalogRepository(
                     lease.ownsProgress(context) && lease.canCheckProgress(durationMs))
             }
             guard()
+            if (automatic) check(!parental(read))
             val type = MediaType.fromId(context.type)
             requireWatchIdentity(read, type, context.contentId)
             val state = playback(read)
@@ -2374,11 +2392,11 @@ internal class NativeCatalogRepository(
                 resume?.getLong("updatedAt") ?: 0L)
             guard()
             if (confirm != null) {
-                check(!mount.importedWatch && !watched && review == confirm)
+                check(!mount.importedWatch && watched != desired && review == confirm)
                 val detail = MetaDetail(context.contentId, type, context.title, poster = context.poster)
-                dispatchWatched(session, read, detail, if (movie) null else listOf(context.videoId), true, guard = ::guard)
+                dispatchWatched(session, read, detail, if (movie) null else listOf(context.videoId), desired, guard = ::guard)
                 // An explicit import wins over already queued ticks for this token, never the next play.
-                mount.importedWatch = true
+                if (!automatic) mount.importedWatch = true
                 editionResume.completed(context)
             }
             review

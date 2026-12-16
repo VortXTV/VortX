@@ -3352,6 +3352,14 @@ fun PlayerScreen(
         }
     }
 
+    if (jellyfinProgress != null && !pip.isInPip && playerState.admitsProgressChoice()) {
+        LaunchedEffect(jellyfinProgress, lifecycleOwner, playerState.durationMs) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                jellyfinProgress.syncWhilePlaying()
+            }
+        }
+    }
+
     if (jellyfinProgress != null) DisposableEffect(jellyfinProgress, lifecycleOwner, hostActivity) {
         fun retire() {
             jellyfinProgress.dismiss()

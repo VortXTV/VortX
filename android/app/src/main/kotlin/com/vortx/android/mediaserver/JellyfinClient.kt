@@ -354,7 +354,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             throw MediaServerProviderException.AuthFailed
         val params = extra.toMutableList()
         if (userId.isNotEmpty()) params += "UserId" to userId
-        params += "EnableTotalRecordCount" to "false"
+        params += "EnableTotalRecordCount" to (kind == MediaServerKind.JELLYFIN).toString()
         val query = params.joinToString("&") { "${enc(it.first)}=${enc(it.second)}" }
         val resp = http.request(
             method = "GET",
@@ -363,11 +363,20 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         )
         requireServerAccess(resp.status)
         if (!resp.isSuccess) throw MediaServerProviderException.ProviderError("Server lookup failed.")
-        val arr = runCatching { JSONObject(resp.body).getJSONArray("Items") }.getOrNull()
+        val page = runCatching { JSONObject(resp.body) }.getOrNull()
+        val arr = page?.optJSONArray("Items")
             ?: throw MediaServerProviderException.ProviderError("Invalid server response.")
         val strict = kind == MediaServerKind.JELLYFIN &&
             runCatching { com.vortx.android.engine.OHJson.Obj(resp.body.toByteArray()) }.isSuccess
-        return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parseItem(it, strict) } }
+        val items = (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parseItem(it, strict) } }
+        // A partial page can hide another edition. Keep ordinary playback and preview available.
+        if (!strict) return items
+        val type = extra.firstOrNull { it.first == "IncludeItemTypes" }?.second
+        val parent = extra.firstOrNull { it.first == "ParentId" }?.second
+        val complete = page.opt("TotalRecordCount") == arr.length() && (page.opt("StartIndex") ?: 0) == 0 &&
+            items.size == arr.length() && items.all { it.type == type && (type != "Episode" ||
+                (it.parentIndex != null && it.index != null && it.progressSeries == parent)) }
+        return if (complete) items else items.map { it.copy(progressIds = null, progressSeries = null) }
     }
 
     private fun authHeaders(): Map<String, String> = config.accessHeaders()

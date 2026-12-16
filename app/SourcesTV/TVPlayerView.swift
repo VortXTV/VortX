@@ -1706,6 +1706,7 @@ struct TVPlayerView: View {
             episodeInventoryUnavailable = false
             hydrateDirectResumeSeriesInventory()
         }
+        .task(id: jellyfinWatchLoad) { await syncJellyfinWatchIfNeeded() }
         .onDisappear { handlePlayerDisappear() }
     }
 
@@ -2004,6 +2005,33 @@ struct TVPlayerView: View {
               let seconds = loaded.runtimeSeconds,
               seconds > 0 else { return nil }
         return seconds
+    }
+
+    private struct WatchPlaybackLoad: Equatable {
+        let token: PlayerLoadToken
+        let duration: Double
+    }
+
+    private var jellyfinWatchLoad: WatchPlaybackLoad? {
+        guard curSourceStream?.mediaServerLinkedFile == true, watchPartyScenePhase == .active,
+              !leftPlayback, !isCurrentLiveStream, watchPartyModel?.connected != true,
+              hasStartedPlaying, !loadFailed, !isTrailer, downloadedPlayback == nil, !persistenceBlockedForExit,
+              !switchingEpisode, !hasUncommittedIssuedMedia, pendingAdvance == nil,
+              let load = coordinator.player?.activeLoadToken, committedLoadToken == load,
+              assetSanityAttempt.isAccepted(owner: load), let seconds = automaticHistoryDuration(owner: load),
+              seconds.isFinite, seconds > 0 else { return nil }
+        return WatchPlaybackLoad(token: load, duration: seconds)
+    }
+
+    @MainActor private func syncJellyfinWatchIfNeeded() async {
+        guard let load = jellyfinWatchLoad, let stream = curSourceStream, let route = curURL, let meta = curMeta,
+              let lifetime = coordinator.player?.captureSubtitleContributionLoad(for: load.token) else { return }
+        let target = playbackMutationTarget
+        await JellyfinWatchPlayback.run(target: target, stream: stream, route: route, meta: meta, duration: load.duration,
+            loadCurrent: { lifetime.isCurrent }, current: {
+                jellyfinWatchLoad == load && curMeta == meta && curURL == route && playbackMutationTarget == target
+                    && curSourceStream?.mediaServerSelectionID == stream.mediaServerSelectionID
+            }, position: { currentTime })
     }
 
     /// Read the duration of the same player item whose history we would update.

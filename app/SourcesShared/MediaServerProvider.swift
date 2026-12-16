@@ -105,6 +105,12 @@ struct MediaServerHit: Sendable, Equatable {
         return copy
     }
 
+    // Only an exact, unique provider-id match can link a history item. A title search may still play.
+    var watchTitle: String?
+    var watchSeries: String?
+    var watchSeason: Int?
+    var watchEpisode: Int?
+    var watchVersion: String?
     var editionKey: String { "\(kind.rawValue)|\(itemId)|\(editionID)" }
 }
 
@@ -302,6 +308,13 @@ actor JellyfinProvider: MediaServerProviding {
     private struct ItemsResponse: Decodable { let items: [Item]?; enum CodingKeys: String, CodingKey { case items = "Items" } }
 
     private struct Item: Decodable {
+        var completePage = false
+
+        func confirms(_ title: String) -> Bool {
+            let provider = title.hasPrefix("tt") ? "imdb" : "tmdb"
+            return completePage && providerIds?.keys.filter { $0.lowercased() == provider }.count == 1
+        }
+
         let id: String
         let name: String?
         let type: String?               // "Movie", "Episode", "Series", ...
@@ -316,7 +329,9 @@ actor JellyfinProvider: MediaServerProviding {
         let isPlaceHolder: Bool?
         let playAccess: String?
         let etag: String?
+        let sourceCount: Int?
         enum CodingKeys: String, CodingKey {
+            case sourceCount = "MediaSourceCount"
             case id = "Id", name = "Name", type = "Type"
             case parentIndexNumber = "ParentIndexNumber", indexNumber = "IndexNumber", seriesID = "SeriesId"
             case providerIds = "ProviderIds", mediaSources = "MediaSources", year = "ProductionYear"
@@ -371,6 +386,10 @@ actor JellyfinProvider: MediaServerProviding {
         }
     }
 
+    private var fileFields: String {
+        kind == .jellyfin ? "ProviderIds,Path,MediaSources,Etag,PlayAccess" : "ProviderIds,Path,MediaSources"
+    }
+
     // MARK: Lookup
 
     /// Find by a VortX provider id (imdb `tt...` or tmdb `tmdb:123`). The name is kept for the protocol; both
@@ -383,11 +402,11 @@ actor JellyfinProvider: MediaServerProviding {
             let items = try await queryItems([
                 URLQueryItem(name: "Recursive", value: "true"),
                 URLQueryItem(name: "IncludeItemTypes", value: "Movie,Episode"),
-                URLQueryItem(name: "Fields", value: "ProviderIds,Path,MediaSources"),
+                URLQueryItem(name: "Fields", value: fileFields),
                 URLQueryItem(name: "AnyProviderIdEquals", value: q.equals),
                 URLQueryItem(name: "Limit", value: "50"),
             ])
-            return hits(for: items.filter { $0.type == "Movie" && q.verify($0) })
+            return hits(for: items.filter { $0.type == "Movie" && q.verify($0) }, watchTitle: ttId)
         }
 
         // Series: resolve the SERIES by its provider id, then its SxEy episode child.
@@ -401,7 +420,8 @@ actor JellyfinProvider: MediaServerProviding {
         let matches = seriesItems.filter { $0.type == "Series" && q.verify($0) }
         guard matches.count == 1, let series = matches.first else { return .init(omitted: !matches.isEmpty) }
         // `self.` disambiguates the episode(inSeries:season:episode:) method from the `episode` Int? param.
-        return try await self.episode(inSeries: series.id, season: season!, episode: episode!)
+        return try await self.episode(inSeries: series.id, season: season!, episode: episode!,
+                                      watchTitle: series.confirms(ttId) ? ttId : nil)
     }
 
     func findByTitle(_ title: String, year: Int?, season: Int?, episode: Int?,
@@ -421,7 +441,7 @@ actor JellyfinProvider: MediaServerProviding {
             var q = [
                 URLQueryItem(name: "Recursive", value: "true"),
                 URLQueryItem(name: "IncludeItemTypes", value: "Movie"),
-                URLQueryItem(name: "Fields", value: "ProviderIds,Path,MediaSources"),
+                URLQueryItem(name: "Fields", value: fileFields),
                 URLQueryItem(name: "SearchTerm", value: term),
                 URLQueryItem(name: "Limit", value: "20"),
             ]
@@ -448,24 +468,24 @@ actor JellyfinProvider: MediaServerProviding {
     }
 
     /// Find the SxEy episode inside a resolved series and build its hit.
-    private func episode(inSeries seriesId: String, season: Int, episode: Int) async throws -> MediaServerMatches {
+    private func episode(inSeries seriesId: String, season: Int, episode: Int, watchTitle: String? = nil) async throws -> MediaServerMatches {
         guard MediaServerResolve.validID(seriesId), !seriesId.contains(apiKey) else { return .init(omitted: true) }
         let items = try await queryItems([
             URLQueryItem(name: "ParentId", value: seriesId),
             URLQueryItem(name: "Recursive", value: "true"),
             URLQueryItem(name: "IncludeItemTypes", value: "Episode"),
-            URLQueryItem(name: "Fields", value: "ProviderIds,Path,MediaSources"),
+            URLQueryItem(name: "Fields", value: fileFields),
             URLQueryItem(name: "Limit", value: "1000"),
         ])
         var result = hits(for: items.filter {
             $0.type == "Episode" && $0.parentIndexNumber == season && $0.indexNumber == episode
                 && ($0.seriesID == nil || $0.seriesID == seriesId)
-        })
+        }, watchTitle: watchTitle, series: seriesId)
         result.matchedSeries = true
         return result
     }
 
-    private func hits(for items: [Item]) -> MediaServerMatches {
+    private func hits(for items: [Item], watchTitle: String? = nil, series: String? = nil) -> MediaServerMatches {
         var matches = MediaServerMatches()
         for item in items {
             matches.record(item.mediaSources, itemID: item.id)
@@ -478,6 +498,18 @@ actor JellyfinProvider: MediaServerProviding {
             }
         }
         matches.rejectAmbiguous()
+        if kind == .jellyfin, let watchTitle, !matches.omitted, matches.hits.count == 1,
+           items.count == 1, let item = items.first, item.completePage,
+           series != nil || item.confirms(watchTitle), let version = item.etag, !version.isEmpty,
+           item.mediaSources?.count == 1, item.sourceCount ?? 1 == 1,
+           item.id == matches.hits[0].editionID, item.playAccess == "Full",
+           series == nil || item.seriesID == series {
+            matches.hits[0].watchTitle = watchTitle
+            matches.hits[0].watchVersion = version
+            matches.hits[0].watchSeries = series
+            matches.hits[0].watchSeason = series == nil ? nil : item.parentIndexNumber
+            matches.hits[0].watchEpisode = series == nil ? nil : item.indexNumber
+        }
         return matches
     }
 
@@ -529,15 +561,36 @@ actor JellyfinProvider: MediaServerProviding {
         // Scope to the user's library when a user id is configured (required by Jellyfin unless the API key
         // grants server-wide access; harmless when present).
         if !userId.isEmpty { q.append(URLQueryItem(name: "UserId", value: userId)) }
-        q.append(URLQueryItem(name: "EnableTotalRecordCount", value: "false"))
+        q.append(URLQueryItem(name: "EnableTotalRecordCount", value: kind == .jellyfin ? "true" : "false"))
         comps.queryItems = q
         guard let url = comps.url else { throw MediaServerError.invalidConfig }
-        let resp: ItemsResponse = try await get(url)
-        guard let items = resp.items else { throw MediaServerError.providerError("missing items") }
+        let data = try await get(url)
+        let resp: ItemsResponse
+        do { resp = try JSONDecoder().decode(ItemsResponse.self, from: data) }
+        catch { throw MediaServerError.providerError("decode: \(error.localizedDescription)") }
+        guard var items = resp.items else { throw MediaServerError.providerError("missing items") }
+        // A capped page or collapsed duplicate key cannot prove there is only one edition.
+        // Preserve playback even if the additional history checks fail.
+        guard kind == .jellyfin, !items.isEmpty,
+              let count = try? JSONDecoder().decode(PageCount.self, from: data),
+              count.TotalRecordCount == items.count, count.StartIndex ?? 0 == 0,
+              (try? VortxProfileOverlayWitness.decodeObject(json: data)) != nil else { return items }
+        let parent = extra.first { $0.name == "ParentId" }?.value
+        let types = extra.first { $0.name == "IncludeItemTypes" }?.value?.components(separatedBy: ",") ?? []
+        guard items.allSatisfy({ item in
+            guard let type = item.type, types.contains(type), MediaServerResolve.validID(item.id) else { return false }
+            return parent == nil || (item.parentIndexNumber != nil && item.indexNumber != nil && item.seriesID == parent)
+        }) else { return items }
+        for index in items.indices { items[index].completePage = true }
         return items
     }
 
-    private func get<T: Decodable>(_ url: URL) async throws -> T {
+    private struct PageCount: Decodable {
+        let TotalRecordCount: Int
+        let StartIndex: Int?
+    }
+
+    private func get(_ url: URL) async throws -> Data {
         var req = URLRequest(url: url)
         if kind == .jellyfin {
             guard let header = MediaServerAuth.jellyfinHeader(token: apiKey) else { throw MediaServerError.invalidConfig }
@@ -553,8 +606,7 @@ actor JellyfinProvider: MediaServerProviding {
         if code == 401 { throw MediaServerError.authFailed }
         if code == 403 { throw MediaServerError.accessDenied }
         guard (200...299).contains(code) else { throw MediaServerError.providerError("HTTP \(code)") }
-        do { return try JSONDecoder().decode(T.self, from: data) }
-        catch { throw MediaServerError.providerError("decode: \(error.localizedDescription)") }
+        return data
     }
 }
 
@@ -575,6 +627,12 @@ struct MediaServerOwner: Hashable, Sendable {
         let store = MediaServerStore.shared
         guard store.isCurrent else { return nil }
         return Self(target: target, revision: store.grantRevision)
+    }
+
+    /// A shared adult profile can play linked media without exporting private watch history.
+    @MainActor static var watchOwner: Self? {
+        guard ProfileStore.shared.active?.isOwner == true else { return nil }
+        return current
     }
 
     @MainActor func allows(_ id: UUID) -> Bool {
@@ -605,10 +663,18 @@ final class MediaServerCoordinator {
 
     private var providers: [(UUID, any MediaServerProviding)] = []
     private var installedConfiguration: [MediaServerConfig] = []
+    private var watchSelections: [URL: (MediaServerOwner, MediaServerHit)] = [:]
+
+    func watchSelection(route: URL, owner: MediaServerOwner) -> MediaServerHit? {
+        guard let (captured, hit) = watchSelections[route], captured == owner,
+              owner.allows(hit.serverId), CommunityStreamGateway.shared.isCurrentJellyfinRoute(route) else { return nil }
+        return hit
+    }
 
     /// (Re)build providers from the given configs. Call after a config changes (the future Settings surface
     /// will own the config list, like `DebridKeys` owns debrid keys). Unusable configs are skipped.
     func reload(configs: [MediaServerConfig]) {
+        watchSelections.removeAll()
         installedConfiguration = configs
         providers = configs.compactMap { config in
             switch config.kind {
@@ -667,7 +733,8 @@ final class MediaServerCoordinator {
         let matches = snapshot.compactMap { owner.allows($0.0) ? found[$0.0] : nil }
         if matches.contains(where: { $0.omitted }) { onOmission?() }
         var ready: [MediaServerHit] = []
-        for var hit in matches.flatMap(\.hits) {
+        let candidates = matches.flatMap(\.hits)
+        for var hit in candidates {
             guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
             guard owner.allows(hit.serverId) else { continue }
             if hit.kind == .jellyfin {
@@ -686,6 +753,12 @@ final class MediaServerCoordinator {
                 guard let route = try? await CommunityStreamGateway.shared.registerJellyfin(linked),
                       owner.allows(id), !Task.isCancelled else { onOmission?(); continue }
                 hit.playbackRoute = route
+                if hit.watchTitle != nil, candidates.count == 1, !matches.contains(where: { $0.omitted }) {
+                    if watchSelections.count >= 256 {
+                        watchSelections = watchSelections.filter { CommunityStreamGateway.shared.isCurrentJellyfinRoute($0.key) }
+                    }
+                    if watchSelections.count < 256 { watchSelections[route] = (owner, hit) }
+                }
             }
             ready.append(hit)
         }

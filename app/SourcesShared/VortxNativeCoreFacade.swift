@@ -1294,6 +1294,32 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             if !admitted { continuation.resume(returning: false) }
         }
     }
+    /// A remote watch must still match the reviewed local point at FIFO admission.
+    /// Reuse the cancellable import authority through the durable checkpoint as well.
+    func applyServerWatch(_ action: VortxJSON, expected: WatchlistBinding,
+                          source: any VortxMutationAuthority,
+                          matches: @escaping @Sendable (VortxJSON) -> Bool) async -> Bool {
+        guard case .string(let type) = action["type"], type == "mark_watched" || type == "reset_watched",
+              let bytes = try? JSONEncoder().encode(action), !Task.isCancelled else { return false }
+        let authority = ImportCommitAuthority(source: source)
+        return await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                let accepted = enqueueMutation(type: type, raw: String(decoding: bytes, as: UTF8.self), admission: { [weak self] in
+                    guard let self, self.watchlistBinding == expected,
+                          let state = self.playbackSnapshot(expected: expected) else { return false }
+                    try authority.withActive {}
+                    return matches(state)
+                }, sourceAuthority: authority, completion: { result in
+                    switch result {
+                    case .success: continuation.resume(returning: true)
+                    case .failure: continuation.resume(returning: false)
+                    }
+                })
+                if !accepted { continuation.resume(returning: false) }
+            }
+        }, onCancel: { authority.cancel() })
+    }
+
     /// Merge the fresh authenticated remote carrier and export only the accepted CRDT document.
     /// This shares the exact FIFO with profile/progress intents; a stale read cannot overwrite a
     /// concurrent local change, and a failed merge/checkpoint never becomes an outgoing snapshot.

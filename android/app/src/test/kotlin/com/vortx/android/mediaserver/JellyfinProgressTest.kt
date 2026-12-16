@@ -170,15 +170,24 @@ class JellyfinProgressTest {
             "Fixture", null, PlaybackContext.Provenance(null, null, false, null, null))
         var parent: Int? = 3
         var show = series
+        var seriesCount = 1
+        var episodeCount = 1
         serve = { request ->
             if (request.url.queryParameter("IncludeItemTypes") == "Series") {
                 val row = JSONObject().put("Type", "Series").put("Id", series)
                     .put("ProviderIds", JSONObject().put("Imdb", title))
-                JSONObject().put("Items", JSONArray().put(row)).toString()
+                JSONObject().put("TotalRecordCount", seriesCount).put("Items", JSONArray().put(row)).toString()
             } else page { row, _, _ -> row.put("Type", "Episode").put("SeriesId", show)
-                .put("ParentIndexNumber", parent).put("IndexNumber", 2) }.toString()
+                .put("ParentIndexNumber", parent).put("IndexNumber", 2) }
+                .put("TotalRecordCount", episodeCount).toString()
         }
         suspend fun selection() = provider.editionsByImdb(title, 3, 2).single()
+        seriesCount = 2
+        assertNull(selection().progressTitle)
+        seriesCount = 1
+        episodeCount = 1001
+        assertNull(selection().progressTitle)
+        episodeCount = 1
         val exact = selection()
         mount(file = exact).use { lease ->
             lease.bindProgress(context)
@@ -280,6 +289,51 @@ class JellyfinProgressTest {
             assertEquals(listOf(1200000L, 0L), seeks)
             assertEquals(3, reads)
         }
+    }
+
+    @Test fun incompleteOrMalformedDiscoveryCanPlayButCannotBindHistory() = runBlocking {
+        fun movie() = page { row, _, _ ->
+            row.put("Name", "Fixture").put("ProviderIds", JSONObject().put("Imdb", "tt1234567"))
+        }
+        val resolver = JellyfinProvider(config, MediaServerHttp(calls))
+        suspend fun discovered(payload: JSONObject): MediaServerHit {
+            response = payload.toString()
+            return resolver.editionsByImdb("tt1234567", null, null).single()
+        }
+        assertEquals("tt1234567", discovered(movie()).progressTitle)
+        assertNull(discovered(movie().put("TotalRecordCount", 2)).progressTitle)
+        assertNull(discovered(movie().put("StartIndex", 1)).progressTitle)
+        assertNull(discovered(movie().apply { remove("TotalRecordCount") }).progressTitle)
+        assertNull(discovered(movie().put("TotalRecordCount", 2).apply {
+            getJSONArray("Items").put("unreadable")
+        }).progressTitle)
+    }
+
+    @Test fun automaticSyncNeverUsesHttpOrRetriesRejectedAccessOnTheSameLease() = runBlocking {
+        suspend fun sync(target: JellyfinProgressTarget) = target.sync("fixture", calls, false, { true },
+            { JellyfinWatchMark(false) }, { _, _ -> error("No import") })
+        val file = hit.copy(progressTitle = "tt1234567")
+        val http = config.copy(baseUrl = "http://server.invalid/prefix")
+        val plain = requireNotNull(JellyfinProgressTarget.forSelection(http, file))
+        assertNull(sync(plain))
+        assertTrue(requests.isEmpty())
+        for (status in listOf(401, 403)) {
+            val secure = requireNotNull(JellyfinProgressTarget.forSelection(config, file))
+            requests.clear()
+            code = status
+            assertNull(sync(secure))
+            assertNull(sync(secure))
+            assertEquals(1, requests.size)
+            assertEquals("/prefix/Users/Me", requests.single().url.encodedPath)
+        }
+        code = 200
+        requests.clear()
+        val forbidden = requireNotNull(JellyfinProgressTarget.forSelection(config, file))
+        response = JSONObject().put("Id", user).put("Policy", JSONObject().put("IsDisabled", false)
+            .put("EnableAllDevices", true).put("EnableMediaPlayback", false)).toString()
+        assertNull(sync(forbidden))
+        assertNull(sync(forbidden))
+        assertEquals(1, requests.size)
     }
 
     @Test fun actualJellyfinDiscoveryAndCheckRequestTheirOwnAuthoritativeFields() = runBlocking {

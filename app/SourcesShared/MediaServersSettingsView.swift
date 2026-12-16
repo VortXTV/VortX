@@ -64,7 +64,7 @@ private struct MSAccountSettings: View {
                     }
 
                     ForEach(store.servers) { record in
-                        MSServerCard(record: record) { if owner == MediaServerOwner.current { store.remove(id: record.id) } }
+                        MSServerCard(record: record, owner: owner) { if owner == MediaServerOwner.current { store.remove(id: record.id) } }
                     }
 
                     if let kind = adding {
@@ -111,6 +111,7 @@ private struct MSAccountSettings: View {
 
 private struct MSServerCard: View {
     let record: MediaServerRecord
+    let owner: MediaServerOwner
     let onRemove: () -> Void
     @State private var confirmRemove = false
 
@@ -132,6 +133,10 @@ private struct MSServerCard: View {
                 Text("Sign in again to use this server.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger)
             }
+            if owner == MediaServerOwner.watchOwner, case .native(let binding?) = owner.target,
+               let key = MediaServerStore.shared.watchKey(record, profile: binding.profileID) {
+                MSWatchedSetting(key: key, record: record, owner: owner).id(key)
+            }
             if confirmRemove {
                 HStack(spacing: Theme.Space.sm) {
                     Button("Remove server") { onRemove() }.buttonStyle(ChipButtonStyle(selected: false))
@@ -152,6 +157,35 @@ private struct MSServerCard: View {
         case .jellyfin: return "Jellyfin"
         case .emby: return "Emby"
         }
+    }
+}
+
+private struct MSWatchedSetting: View {
+    let key: String
+    let record: MediaServerRecord
+    let owner: MediaServerOwner
+    @AppStorage private var grant: String?
+
+    init(key: String, record: MediaServerRecord, owner: MediaServerOwner) {
+        self.key = key
+        self.record = record
+        self.owner = owner
+        _grant = AppStorage(key)
+    }
+
+    var body: some View {
+        Toggle("Sync watched status", isOn: Binding(get: { grant != nil }, set: { enabled in
+            guard owner == MediaServerOwner.watchOwner, owner.allows(record.id),
+                  case .native(let binding?) = owner.target,
+                  MediaServerStore.shared.watchKey(record, profile: binding.profileID) == key else { return }
+            if enabled != (grant != nil) {
+                UserDefaults.standard.removeObject(forKey: key + ".marks")
+                grant = enabled ? UUID().uuidString : nil
+            }
+        }))
+        .tint(Theme.Palette.accent)
+        Text("While you play a matching Jellyfin file, sync watched and unwatched changes both ways for this profile on this device. Resume positions stay separate.")
+            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
     }
 }
 
