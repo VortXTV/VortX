@@ -66,6 +66,16 @@ struct CoreStream: Codable, Equatable {
     var infoHash: String?
     var url: String?
     var nzbUrl: String?
+    var nzbUrls: [String]?
+    var servers: [String]?
+    var fileIdx: Int?
+    var fileMustInclude: String?
+    var externalUrl: String?
+    var vortxProvider: String?
+    var mediaServerPlaybackURL: URL?
+    var mediaServerSelectionID: UUID?
+    var mediaServerLinkedFile: Bool?
+    var communityPlaybackGrant: UUID?
     var ytId: String?
     var sources: [String]?
     var behaviorHints: CoreStreamBehaviorHints?
@@ -105,6 +115,15 @@ enum StreamRanking {
     static func seedersForSort(_ stream: CoreStream) -> Int { -1 }
 }
 
+// The source lifecycle also exposes a subtitle-only task admission gate. This offline
+// source-index fixture never owns such a task or a real credential.
+enum LegacyWatchOwnership { enum TaskAdmission { case stale } }
+struct CredentialScopeRegistry {
+    static let shared = Self()
+    struct Capture {}
+    func resumeContributionTask(_ task: URLSessionTask, ifCurrent: Capture,
+                                applicationEpoch: UUID) -> LegacyWatchOwnership.TaskAdmission { .stale }
+}
 enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
 enum VXProbe { static func log(_ channel: String, _ message: String) {} }
 enum VXProbeRedaction {
@@ -822,6 +841,35 @@ struct SourceIndexTorrentContractTests {
         let lan = CoreStream(name: "My LAN", url: "http://192.168.1.20/movie.mkv")
         let userNZB = CoreStream(name: "My indexer", nzbUrl: "http://indexer.local/file.nzb")
         let ownGroup = CoreStreamSourceGroup(id: "user-addon", addon: "user-addon", streams: [lan, userNZB])
+        let pooled = CoreStream(name: "Same label", infoHash: hash)
+        let oldWitness: [String: Any] = ["signer": "A", "observedAt": 1, "fileIdx": 7, "cached": true]
+        let row: [String: Any] = ["kind": "torrent", "id": hash, "corroboration": 3,
+                                  "observations": Array(repeating: oldWitness, count: 3), "fileIdx": 7,
+                                  "vortxProvider": "other", "cached": true]
+        let bytes = try! JSONSerialization.data(withJSONObject: ["sources": [row]])
+        let rebuilt = SourceIndexClient.streams(from: SourceIndexClient.pooledSources(fromResponseData: bytes))
+        expect(rebuilt.count == 1 && rebuilt.first?.infoHash == hash && rebuilt.first?.fileIdx == nil
+               && rebuilt.first?.vortxProvider == nil && rebuilt.first?.mediaServerPlaybackURL == nil,
+               "repeated stale assertions cannot confer a file selection or a provider grant")
+        let changes: [(inout CoreStream) -> Void] = [
+            { $0.fileIdx = 1 }, { $0.fileMustInclude = "episode" }, { $0.sources = ["tracker"] },
+            { $0.nzbUrls = ["https://indexer.example/other.nzb"] }, { $0.servers = ["other"] },
+            { $0.ytId = "trailer" }, { $0.externalUrl = "https://media.example/other" },
+            { $0.behaviorHints = .init(bingeGroup: "different") }, { $0.vortxProvider = "other" },
+            { $0.mediaServerPlaybackURL = URL(string: "https://media.example/other") },
+            { $0.mediaServerSelectionID = UUID() }, { $0.mediaServerLinkedFile = true },
+            { $0.communityPlaybackGrant = UUID() }
+        ]
+        for change in changes {
+            var detached = pooled
+            change(&detached)
+            let safe = SourceIndexServeSource.merge(authorizedBy: contractAuthorization("tt1234567"),
+                                                     [detached, pooled], into: [ownGroup])
+            expect(safe.count == 2 && safe.first?.streams == ownGroup.streams && safe.last?.streams == [pooled],
+                   "a held row cannot transfer an unrelated file, provider or transport to a pool hash")
+        }
+        expect(SourceIndexServeSource.merge(authorizedBy: nil, [pooled], into: [ownGroup]).count == 1,
+               "a detached row cannot revive a revoked page authorization")
         let merged = SourceIndexServeSource.merge(
             authorizedBy: contractAuthorization("tt1234567"),
             [lan, userNZB, CoreStream(name: "mixed", infoHash: hash, url: publicReferences[0]),

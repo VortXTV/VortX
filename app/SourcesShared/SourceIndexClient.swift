@@ -2529,8 +2529,12 @@ final class SourceIndexServeSource: ObservableObject, SourceIndexLifecyclePartic
         for s in extra {
             // Keep the pool boundary closed even for a stale or separately assembled extra snapshot. These
             // are community rows only; user/add-on direct URLs and intentional LAN shares in `groups` pass
-            // through unchanged. A hash accompanied by a contributor URL is not a safe torrent-only handoff.
-            guard s.url == nil, s.nzbUrl == nil,
+            // through unchanged. Pool rows carry a whole hash and display text only. A selector, provider
+            // grant or transport from another file must never win the first-match deduplication below.
+            guard s.url == nil, s.ytId == nil, s.externalUrl == nil, s.fileIdx == nil, s.sources == nil,
+                  s.nzbUrl == nil, s.nzbUrls == nil, s.servers == nil, s.fileMustInclude == nil,
+                  s.behaviorHints == nil, s.vortxProvider == nil, s.communityPlaybackGrant == nil,
+                  s.mediaServerPlaybackURL == nil, s.mediaServerSelectionID == nil, s.mediaServerLinkedFile == nil,
                   let hash = SourceIndexContract.canonicalStoredInfoHash(s.infoHash) else { continue }
             if addonHashes.contains(hash) { continue }
             let key = "t:" + hash
