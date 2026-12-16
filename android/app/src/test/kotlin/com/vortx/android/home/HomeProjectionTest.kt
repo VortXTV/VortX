@@ -31,14 +31,14 @@ class HomeProjectionTest {
         assertNull(HomeProjection.identity("tv", "tt1234567"))
         val top = listOf(movie, show)
         val watched = listOf(movie, null, null)
-        val reverse = HomeProjection.suggestions(top, watched, true, setOf(show))
+        val reverse = HomeProjection.suggestions(top, watched, true, setOf(show)).rows
         val result = HomeProjection.project(true, true, emptySet(), reverse, true) { input ->
             assertFalse(input.toString().contains("tt1234567"))
             assertFalse(input.toString().contains("series"))
             null
         }
         assertEquals(listOf(Selection(0, listOf(0,1,2)), Selection(1, listOf(1))), result)
-        val normal = HomeProjection.suggestions(top, watched, false, setOf(show))
+        val normal = HomeProjection.suggestions(top, watched, false, setOf(show)).rows
         assertEquals(listOf(Selection(0, listOf(1,0)), Selection(1, listOf(1,2))),
             HomeProjection.project(true, true, emptySet(), normal, false))
     }

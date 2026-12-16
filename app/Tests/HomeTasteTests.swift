@@ -51,7 +51,7 @@ enum PlaybackMutationTarget: Equatable {
     static func activeIsKids() -> Bool { shared.active?.isKids == true }
 }
 
-enum HomeRail: String { case topPicks, becauseYouWatched, forYou }
+enum HomeRail: String { case topPicks, becauseYouWatched, forYou, editorialCollections }
 @MainActor final class HomeRailPreferences {
     static let shared = HomeRailPreferences()
     @Published var hidden: Set<String> = []
@@ -164,7 +164,7 @@ enum SourcePolicy {
         func disabled(_ input: [String: Any]) -> [HomeProjection.Selection]? {
             preconditionFailure("disallowed Home query")
         }
-        let denied = HomeProjection.suggestions(top: ["a"], watched: ["b"], watchedFirst: false, favourites: [])
+        let denied = HomeProjection.suggestions(top: ["a"], watched: ["b"], watchedFirst: false, favourites: []).rows
         let explicit = HomeProjection.Row(false, 1, [.init(1)])
         precondition(HomeProjection.project(viewerEligible: true, tasteEnabled: false, excluded: [],
                      rows: denied + [explicit], trial: true, query: disabled) == [.init(2, [0])])
@@ -193,8 +193,36 @@ enum SourcePolicy {
         refresh()
         await wait { top.items.count == 2 && watched.rail != nil }
         let suggestions = taste.visible(top: top.items, watched: watched.rail, interests: [AddonClient.items[1]],
-                                       order: [.becauseYouWatched, .topPicks])
-        precondition(suggestions.top.isEmpty && suggestions.watched?.items.first?.name == "Three")
+                                       order: [.becauseYouWatched, .topPicks, .forYou])
+        precondition(suggestions.top.isEmpty && suggestions.watched?.items == [AddonClient.items[0]],
+                     "the same visible For You card won a personal suggestion slot")
+        let movie = AddonClient.items[0]
+        let series = MetaPreview(id: movie.id, type: "series", name: movie.name)
+        let custom = MetaPreview(id: "custom:1", type: "movie", name: movie.name)
+        let zero = MetaPreview(id: "tt0000000", type: "movie", name: movie.name)
+        let candidates = [movie, series, custom, custom, zero]
+        func pinned(_ items: [MetaPreview]) -> [MetaPreview] {
+            taste.visible(top: candidates, watched: nil, interests: items, order: [.forYou, .topPicks]).top
+        }
+        precondition(pinned([]) == candidates)
+        precondition(pinned([movie, movie, custom, zero]) == Array(candidates.dropFirst()))
+        precondition(pinned([series]) == [movie, custom, custom, zero])
+        precondition(pinned([]) == candidates)
+        precondition(taste.visible(top: [movie], watched: nil, interests: [movie], order: [.forYou, .topPicks]).top.isEmpty)
+        let full = (1...21).map { MetaPreview(id: "tt" + String(1000000 + $0), type: "movie", name: String($0)) }
+        precondition(taste.visible(top: full, watched: nil, interests: [full[0]], order: [.forYou, .topPicks]).top == Array(full.dropFirst()))
+        let collection = CuratedCollection(id: "new", title: "New", items: [movie])
+        func withEditorial(_ order: [HomeRail]) -> [MetaPreview] {
+            taste.visible(top: candidates, watched: nil, interests: [], editorial: [collection], order: order).top
+        }
+        let phone: [HomeRail] = [.forYou, .topPicks, .editorialCollections]
+        precondition(withEditorial(phone) == Array(candidates.dropFirst()))
+        precondition(withEditorial([.forYou, .topPicks]) == candidates)
+        HomeRailPreferences.shared.hidden = [HomeRail.editorialCollections.rawValue, HomeRail.forYou.rawValue]
+        precondition(withEditorial(phone) == candidates && pinned([movie]) == candidates)
+        HomeRailPreferences.shared.hidden = []
+        precondition(withEditorial(phone) == Array(candidates.dropFirst()))
+        precondition(collection.items == [movie] && AddonClient.items == top.items)
         let deduplicated = taste.visible(top: [AddonClient.items[0]], watched: watched.rail, interests: [],
                                          order: [.topPicks, .becauseYouWatched])
         precondition(deduplicated.watched?.title == "Because You Watched", "the named seed's card was dropped")
@@ -282,7 +310,7 @@ enum SourcePolicy {
         }
         print("PASS private by default, viewer and account, child and selection, late revocation, hidden rows and malformed slots")
         #if VORTX_HOME_NATIVE
-        let rows = HomeProjection.suggestions(top: ["a", "b"], watched: ["a", nil, nil], watchedFirst: false, favourites: ["b"])
+        let rows = HomeProjection.suggestions(top: ["a", "b"], watched: ["a", nil, nil], watchedFirst: false, favourites: ["b"]).rows
         var exact: [HomeProjection.Selection]?
         let result = HomeProjection.project(viewerEligible: true, tasteEnabled: true, excluded: [],
                                             rows: rows, trial: true) { request in

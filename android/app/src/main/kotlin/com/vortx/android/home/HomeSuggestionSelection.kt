@@ -14,15 +14,45 @@ internal class HomeSuggestionSelection(
     private val trial: () -> Boolean = { RemoteConfig.isFeatureOn("homeProjection", true) },
 ) {
     private data class Cached(
-        val input: List<HomeProjection.Row>, val trial: Boolean, val result: List<HomeProjection.Selection>,
+        val input: HomeProjection.Suggestions, val trial: Boolean, val result: List<HomeProjection.Selection>,
     )
     private var cache: Cached? = null
+
+    /** Use the actual arranged and admitted cards. A hidden or restricted pin must not suppress a pick. */
+    fun applyToAdmitted(
+        permit: HomeTaste.Permit,
+        admitted: List<Catalog>,
+        interests: List<Catalog>,
+        editorial: List<Catalog>,
+        watchedLead: MetaItem?,
+        isLive: (HomeTaste.Permit) -> Boolean,
+    ): List<Catalog> {
+        val topSlot = admitted.indexOfFirst { it.id == TOP_PICKS_CATALOG_ID }
+        val watchedSlot = admitted.indexOfFirst { it.id == BECAUSE_YOU_WATCHED_CATALOG_ID }
+        if (topSlot < 0 && watchedSlot < 0) return admitted
+        val pinIds = buildSet {
+            interests.filter { HomeRail.forCatalog(it) == HomeRail.FOR_YOU }.forEach { add(it.id) }
+            editorial.forEach { add(it.id) }
+        }
+        val history = admitted.getOrNull(watchedSlot)?.let {
+            if (it.items.firstOrNull() == watchedLead) it else it.copy(title = HomeRail.BECAUSE_YOU_WATCHED.title)
+        }
+        val (top, watched) = visible(permit, admitted.getOrNull(topSlot)?.items.orEmpty(), history,
+            admitted.filter { it.id in pinIds }, watchedSlot >= 0 && (topSlot < 0 || watchedSlot < topSlot), isLive)
+        return admitted.mapIndexedNotNull { index, row ->
+            when (index) {
+                topSlot -> if (top.isEmpty()) null else row.copy(items = top)
+                watchedSlot -> watched
+                else -> row
+            }
+        }
+    }
 
     fun visible(
         permit: HomeTaste.Permit?,
         top: List<MetaItem>,
         watched: Catalog?,
-        interests: List<Catalog>,
+        pinned: List<Catalog>,
         watchedFirst: Boolean,
         isLive: (HomeTaste.Permit) -> Boolean = { it.choice.viewer.epoch.isActive },
     ): Pair<List<MetaItem>, Catalog?> {
@@ -30,14 +60,18 @@ internal class HomeSuggestionSelection(
         val picks = if (permit.top) top else emptyList()
         val history = if (permit.watched) watched?.items.orEmpty() else emptyList()
         if (picks.isEmpty() && history.isEmpty()) return emptyList<MetaItem>() to null
-        fun key(item: MetaItem) = HomeProjection.identity(item.type.id, item.id)
-        val favourites = interests.asSequence().filter { HomeRail.forCatalog(it) == HomeRail.FOR_YOU }
-            .flatMap { it.items.asSequence() }.mapNotNull(::key).toSet()
-        val rows = HomeProjection.suggestions(picks.map(::key), history.map(::key), watchedFirst, favourites)
+        fun key(item: MetaItem) = if (item.inferredEditorialType) null else HomeProjection.identity(item.type.id, item.id)
+        val visible = pinned.asSequence().filter {
+            when (HomeRail.forCatalog(it)) {
+                HomeRail.FOR_YOU, HomeRail.EDITORIAL_COLLECTIONS -> true
+                else -> false
+            }
+        }.flatMap { it.items.asSequence() }.mapNotNull(::key)
+        val input = HomeProjection.suggestions(picks.map(::key), history.map(::key), watchedFirst, pinned = visible)
         val enabled = trial()
-        val projected = cache?.takeIf { it.input == rows && it.trial == enabled }?.result
-            ?: HomeProjection.project(true, true, emptySet(), rows, enabled, resolve)
-                .also { cache = Cached(rows, enabled, it) }
+        val projected = cache?.takeIf { it.input == input && it.trial == enabled }?.result
+            ?: HomeProjection.project(true, true, input.excluded, input.rows, enabled, resolve)
+                .also { cache = Cached(input, enabled, it) }
         // Picker, profile and consent tokens can rotate during a native call.
         if (!isLive(permit)) return emptyList<MetaItem>() to null
         fun selected(slot: Int, items: List<MetaItem>) =

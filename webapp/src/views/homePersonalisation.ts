@@ -3,6 +3,7 @@ import { fetchTopPicks, recommendationKey, type CatalogRef, type TopPick } from 
 import { captureMetadataScope } from "../lib/addonOrder";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { catalogKey, featuredPool, openHomeChoices, pickKey, type HomeChoices } from "../lib/homeChoices";
+import { hashFor } from "../lib/router";
 import { libraryText } from "../lib/store";
 import { onSessionAuthority } from "../lib/vault";
 
@@ -86,6 +87,16 @@ export function personaliseBoard(
     return true;
   }
 
+  // Consult only the mounted posters of up to three pinned rows, never the automatic hero or unread pages.
+  function pinnedLinks(): Set<string> {
+    const links = new Set<string>();
+    for (const key of selection()) {
+      const body = document.getElementById("rail-body-" + catalogs.indexOf(key));
+      for (const card of body?.querySelectorAll("a.poster") ?? []) links.add(card.getAttribute("href") ?? "");
+    }
+    return links;
+  }
+
   function paintPicks(clicked?: HTMLButtonElement): void {
     const profile = current();
     if (!profile || !section || !picks || !viewer) return;
@@ -99,10 +110,15 @@ export function personaliseBoard(
     const links = Array.from(picks.querySelectorAll<HTMLElement>("a, button"));
     const index = focused ? links.findIndex(link => link === focused) : -1;
     const same = index >= 0 && !clicked ? focused?.getAttribute("href") ?? focused?.getAttribute("data-dismiss-pick") : null;
+    const pins = results.length ? pinnedLinks() : null;
     const cards: string[] = [];
     for (const { item, seed } of results) {
       const source = live.get(recommendationKey(seed));
-      if (!source || source.item.type !== seed.type || !libraryText(item.id) || live.has(recommendationKey(item))) continue;
+      if (!source || source.item.type !== seed.type || !libraryText(item.id)) continue;
+      if (live.has(recommendationKey(item))) continue;
+      if (pins?.size && (item.type === "movie" || item.type === "series") &&
+          /^tt[0-9]{7,10}$/.test(item.id) && /[1-9]/.test(item.id) &&
+          pins.has(hashFor({ name: "detail", type: item.type, id: item.id }))) continue;
       const key = pickKey(item);
       if (viewer.choices.dismissed.includes(key)) continue;
       cards.push(`<div class="card-wrap home-pick">${poster(item)}
@@ -145,7 +161,10 @@ export function personaliseBoard(
       if (save({ ...viewer.choices, tasteEnabled: !disabling }) || disabling) refreshPicks();
     });
     auto?.addEventListener("click", () => {
-      if (save({ ...viewer.choices, featured: [] })) paintFeatured();
+      if (save({ ...viewer.choices, featured: [] })) {
+        paintFeatured();
+        if (results.length) paintPicks();
+      }
     });
     restore?.addEventListener("click", () => {
       if (save({ ...viewer.choices, dismissed: [] })) { paintPicks(); auto?.focus(); }
@@ -161,7 +180,10 @@ export function personaliseBoard(
       const key = catalogs[i];
       const selected = selection();
       const featured = selected.includes(key) ? selected.filter(k => k !== key) : [...selected, key];
-      if (featured.length <= 3 && save({ ...viewer.choices, featured })) paintFeatured();
+      if (featured.length <= 3 && save({ ...viewer.choices, featured })) {
+        paintFeatured();
+        if (results.length) paintPicks();
+      }
     }));
     controls();
     refreshPicks();
@@ -169,10 +191,12 @@ export function personaliseBoard(
 
   function omit(i: number): void {
     if (!currentBoard()) return;
+    const featured = selection().includes(catalogs[i]);
     listed.delete(catalogs[i]);
     available.delete(catalogs[i]);
     controls();
     paintFeatured();
+    if (featured && results.length) paintPicks();
   }
   pins.forEach((pin, i) => pin?.closest(".rail-section")?.querySelector(".rail-hide")?.addEventListener("click", () => omit(i)));
   const resume = () => queueMicrotask(paintFeatured);
@@ -198,6 +222,9 @@ export function personaliseBoard(
   window.addEventListener("vortx:progress-removed", check);
   return {
     omit,
+    rendered(i: number) {
+      if (results.length && selection().includes(catalogs[i])) paintPicks();
+    },
     offer(i: number, rows: MetaItem[]) {
       if (viewer && !current()) return;
       if (pins[i] && !listed.has(catalogs[i])) {

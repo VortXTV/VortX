@@ -2605,6 +2605,7 @@ struct iOSHomeView: View {
         let interests = forYouEnabled && !railPrefs.isHidden(.forYou)
             ? forYouRows.currentInterestItems(profileID: profiles.activeID, interests: forYou.interests) : []
         return homeTaste.visible(top: top, watched: watched, interests: interests,
+                                 editorial: showCuratedRails ? curated.collections : [],
                                  order: railPrefs.arrange(HomeRail.iOSDefaultOrder))
     }
 

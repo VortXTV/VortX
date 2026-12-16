@@ -901,18 +901,6 @@ class HomeViewModel internal constructor(
         }
     }
 
-    private fun visibleSuggestions(): Pair<List<MetaItem>, Catalog?> {
-        val ticket = suggestionPermit?.takeIf { it == currentSuggestions() } ?: return emptyList<MetaItem>() to null
-        val prefs = railPreferences ?: return emptyList<MetaItem>() to null
-        val ui = _forYouUi.value
-        val allowed = ui.enabled && ui.profileId == ticket.owner.profileId && ui.openingState != null &&
-            ui.openingState == forYouStore?.state?.value && HomeRail.FOR_YOU !in prefs.state.value.hidden
-        val first = prefs.ordered(railSurface).firstOrNull { it == HomeRail.TOP_PICKS || it == HomeRail.BECAUSE_YOU_WATCHED }
-        return homeSelection.visible(ticket, topPicksItems, becauseYouWatchedRail,
-            if (allowed) forYouCatalogs else emptyList(), first == HomeRail.BECAUSE_YOU_WATCHED,
-            isLive = prefs.taste::isLive)
-    }
-
     private fun personalizedOwnerKey(owner: ContinueWatchingOwner): String = buildString {
         append(owner.profileId)
         append('|')
@@ -937,7 +925,9 @@ class HomeViewModel internal constructor(
             importedRails.isNotEmpty() || upcomingEpisodes.isNotEmpty() || upcomingMovies.isNotEmpty() ||
             editorialRails.isNotEmpty() || forYouCatalogs.isNotEmpty()
         if (!sourceHasRows && !hasClientRows && _state.value !is UiState.Success) return
-        val (picks, watched) = visibleSuggestions()
+        val ticket = suggestionPermit?.takeIf { it == currentSuggestions() }
+        val picks = if (ticket?.top == true) topPicksItems else emptyList()
+        val watched = if (ticket?.watched == true) becauseYouWatchedRail else null
         val topRows = withTopPicksRail(baseRows, picks)
         val becauseRows = withBecauseYouWatchedRail(topRows, watched)
         val permit = currentContinueWatchingPermit()
@@ -976,7 +966,14 @@ class HomeViewModel internal constructor(
         // Native admission is the final boundary even for Trakt/Simkl/editorial/server rails.
         // Their presentation items cannot manufacture certification lost before this layer.
         val admitted = renderedOwner?.let { repo.admitClientHomeRows(visibleRows, it).getOrNull() } ?: emptyList()
-        _state.value = UiState.Success(admitted)
+        val visible = if (ticket != null && railPreferences != null && (picks.isNotEmpty() || watched != null)) {
+            val ui = _forYouUi.value
+            val currentInterests = ui.enabled && ui.profileId == ticket.owner.profileId && ui.openingState != null &&
+                ui.openingState == forYouStore?.state?.value
+            homeSelection.applyToAdmitted(ticket, admitted, if (currentInterests) forYouCatalogs else emptyList(),
+                editorialRails, watched?.items?.firstOrNull(), isLive = railPreferences.taste::isLive)
+        } else admitted
+        _state.value = UiState.Success(visible)
     }
 
     /** The profile's synced catalog layout, the same hide and order rule Apple's Home board applies. */

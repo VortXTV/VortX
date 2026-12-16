@@ -7,7 +7,7 @@ import Foundation
 @MainActor final class HomeTaste: ObservableObject {
     static let shared = HomeTaste()
     @Published private(set) var revision = 0
-    private var cached: (input: [HomeProjection.Row], trial: Bool, result: [HomeProjection.Selection])?
+    private var cached: (input: HomeProjection.Suggestions, trial: Bool, result: [HomeProjection.Selection])?
 
     private var observations = Set<AnyCancellable>()
 
@@ -85,22 +85,31 @@ import Foundation
         var watched: CuratedCollection?
     }
 
-    /// Read only published suggestions. Interests come from the same viewer's already loaded rows.
+    /// Compare only loaded, visible pins. The source rows remain intact when a pin is hidden or removed.
     func visible(top: [MetaPreview], watched: CuratedCollection?, interests: [MetaPreview],
-                 order: [HomeRail]) -> Visible {
+                 editorial: [CuratedCollection] = [], order: [HomeRail]) -> Visible {
         let top = HomeRailPreferences.shared.isHidden(.topPicks) ? [] : top
         let watched = HomeRailPreferences.shared.isHidden(.becauseYouWatched) ? nil : watched
         guard !top.isEmpty || watched?.items.isEmpty == false, let viewer, enabled(viewer) else { return Visible() }
         let watchedFirst = order.first { $0 == .topPicks || $0 == .becauseYouWatched } == .becauseYouWatched
         func key(_ preview: MetaPreview) -> String? { HomeProjection.identity(type: preview.type, id: preview.id) }
-        let rows = HomeProjection.suggestions(top: top.map(key), watched: watched?.items.map(key) ?? [],
-                                              watchedFirst: watchedFirst, favourites: Set(interests.compactMap(key)))
+        var pinned = Set<String>()
+        if order.contains(.forYou), !HomeRailPreferences.shared.isHidden(.forYou) {
+            pinned.formUnion(interests.lazy.compactMap(key))
+        }
+        if order.contains(.editorialCollections), !HomeRailPreferences.shared.isHidden(.editorialCollections) {
+            for collection in editorial { pinned.formUnion(collection.items.lazy.compactMap(key)) }
+        }
+        let input = HomeProjection.suggestions(top: top.map(key), watched: watched?.items.map(key) ?? [],
+                                               watchedFirst: watchedFirst, pinned: pinned)
         // Local ranking only. The runtime must return the exact host selection or the host wins.
         let trial = RemoteConfig.snapshot.isFeatureOn("homeProjection", default: true)
-        if cached?.input != rows || cached?.trial != trial {
+        if cached?.input != input || cached?.trial != trial {
+            let grant = revision
             let result = HomeProjection.project(viewerEligible: true, tasteEnabled: true,
-                                                excluded: [], rows: rows, trial: trial, query: Self.query)
-            cached = (rows, trial, result)
+                                                excluded: input.excluded, rows: input.rows, trial: trial, query: Self.query)
+            guard grant == revision, enabled(viewer) else { return Visible() }
+            cached = (input, trial, result)
         }
         var visible = Visible()
         for row in cached?.result ?? [] {

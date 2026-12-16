@@ -141,16 +141,96 @@ class HomeTasteTest {
         assertTrue(neither.first.isEmpty())
         assertNull(neither.second)
         val normal = selection.visible(enabled, top, history, interest, false)
-        assertEquals(listOf(second, first), normal.first)
+        assertEquals(listOf(first), normal.first)
         assertEquals(listOf(third), normal.second?.items)
         assertEquals(HomeRail.BECAUSE_YOU_WATCHED.title, normal.second?.title)
         val swapped = selection.visible(enabled, top, history, interest, true)
-        assertEquals(history.title, swapped.second?.title)
+        assertEquals(HomeRail.BECAUSE_YOU_WATCHED.title, swapped.second?.title)
         assertEquals(listOf(first), swapped.first)
-        assertEquals(listOf(second, third), swapped.second?.items)
+        assertEquals(listOf(third), swapped.second?.items)
         val hidden = selection.visible(enabled.copy(watched = false), top, history, emptyList(), true)
         assertEquals(top, hidden.first)
         assertNull(hidden.second)
+    }
+
+    @Test fun onlyVisibleVerifiedPinsSuppressSuggestionsAndCacheFollowsThem() {
+        val first = item("tt0000001")
+        val second = item("tt0000002")
+        val series = first.copy(type = MediaType.SERIES)
+        val unknown = item("custom:1")
+        val invalid = item("tt0000000")
+        val picks = listOf(first, second, series, unknown, unknown, invalid)
+        val enabled = HomeTaste.Permit(HomeTaste.Choice(auth, true, 1), owner, true, true)
+        val editorial = Catalog(HomeRail.EDITORIAL_COLLECTIONS.catalogId + ":new", "New", listOf(first, unknown, invalid))
+        val pinned = Catalog(HomeRail.FOR_YOU.catalogId + ":active", "For You", listOf(first, first))
+        val unrelated = Catalog("addon", "For You", listOf(second))
+        val calls = mutableListOf<String>()
+        val select = HomeSuggestionSelection(resolve = { input ->
+            calls += input.getJSONArray("excluded").toString()
+            assertFalse(input.toString().contains("tt0000"))
+            listOf(HomeProjection.Selection(0, listOf(0))) // disagrees with the host
+        }, trial = { true })
+        fun show(vararg rows: Catalog) = select.visible(enabled, picks, null, rows.toList(), false).first
+        assertEquals(picks, show())
+        repeat(3) { assertEquals(picks.drop(1), show(editorial, pinned, unrelated)) }
+        assertEquals(picks - second, show(editorial.copy(items = listOf(second))))
+        assertEquals(picks, show(unrelated, pinned.copy(items = emptyList())))
+        assertEquals(listOf("[]", "[1]", "[2]", "[]"), calls)
+        assertEquals(3, editorial.items.size)
+        assertEquals(2, pinned.items.size)
+        val offline = HomeSuggestionSelection(trial = { false })
+        val full = List(21) { item("tt" + (it + 1).toString().padStart(7, '0')) }
+        assertEquals(full.drop(1), offline.visible(enabled, full, null, listOf(pinned), false).first)
+        assertTrue(offline.visible(enabled, listOf(first), null, listOf(pinned), false).first.isEmpty())
+        assertEquals(listOf(first), offline.visible(enabled, listOf(first), null, emptyList(), false).first)
+    }
+
+    @Test fun stagedRowsUseOnlyRealPinsAfterArrangementAndFinalAdmission() {
+        val first = item("tt0000001")
+        val second = item("tt0000002")
+        val third = item("tt0000003")
+        val enabled = HomeTaste.Permit(HomeTaste.Choice(auth, true, 1), owner, true, true)
+        val top = Catalog(TOP_PICKS_CATALOG_ID, "Top", listOf(first, second))
+        val watched = Catalog(BECAUSE_YOU_WATCHED_CATALOG_ID, "Named seed", listOf(second, third))
+        val interest = Catalog(HomeRail.FOR_YOU.catalogId + ":active", "For You", listOf(first))
+        val editorial = Catalog(HomeRail.EDITORIAL_COLLECTIONS.catalogId + ":new", "New", listOf(second))
+        val explicit = Catalog(HomeRail.SMART_COLLECTIONS.catalogId + ":manual", "Mine", listOf(third))
+        val visible = listOf(interest, top, watched, editorial, explicit)
+        val select = HomeSuggestionSelection(trial = { false })
+        fun show(rows: List<Catalog>, owned: Boolean = true, live: Boolean = true) =
+            select.applyToAdmitted(enabled, rows, if (owned) listOf(interest, explicit) else emptyList(),
+                listOf(editorial), second) { live }
+        val reduced = watched.copy(title = HomeRail.BECAUSE_YOU_WATCHED.title, items = listOf(third))
+        assertEquals(listOf(interest, reduced, editorial, explicit), show(visible))
+        assertEquals(listOf(interest, editorial, explicit), show(visible, live = false))
+        assertEquals(listOf(interest, top.copy(items = listOf(first)), reduced, editorial, explicit),
+            show(visible, owned = false))
+        val blocked = interest.copy(items = emptyList())
+        assertEquals(listOf(blocked, top, reduced), show(listOf(blocked, top, watched)))
+        val tv = HomeRailPolicy.arrangeCatalogs(visible, HomeRail.tvDefaultOrder, HomeRailLayout(emptyList(), emptySet()))
+        assertEquals(listOf(interest, explicit, top.copy(items = listOf(second)), reduced), show(tv))
+        val hidden = HomeRailLayout(listOf(HomeRail.BECAUSE_YOU_WATCHED, HomeRail.TOP_PICKS,
+            HomeRail.FOR_YOU, HomeRail.EDITORIAL_COLLECTIONS), setOf(HomeRail.FOR_YOU, HomeRail.EDITORIAL_COLLECTIONS))
+        val reversed = HomeRailPolicy.arrangeCatalogs(visible, HomeRail.phoneDefaultOrder, hidden)
+        assertEquals(listOf(watched, top.copy(items = listOf(first))), show(reversed))
+        assertEquals(listOf(reduced), show(listOf(watched.copy(items = listOf(third)))))
+        assertEquals(2, top.items.size)
+    }
+
+    @Test fun editorialFallbackDisplayTypesCannotProveMovieIdentity() {
+        val first = item("tt0000001")
+        val enabled = HomeTaste.Permit(HomeTaste.Choice(auth, true, 1), owner, true, true)
+        val select = HomeSuggestionSelection(trial = { false })
+        val parser = CinemetaCuratedCatalogSource()
+        for (type in listOf(null, org.json.JSONObject.NULL, 1, "anime", "Movie", "series", "movie")) {
+            val source = org.json.JSONObject().put("id", first.id).put("name", "One").put("type", type)
+            val card = parser.parseMetas(org.json.JSONArray().put(source)).single()
+            // Keep the existing fallback presentation and its provenance through a card copy.
+            assertEquals(if (type == "series") MediaType.SERIES else MediaType.MOVIE, card.type)
+            val rail = Catalog(HomeRail.EDITORIAL_COLLECTIONS.catalogId + ":new", "New", listOf(card.copy(name = "Poster")))
+            val picks = select.visible(enabled, listOf(first), null, listOf(rail), false).first
+            assertEquals("type $type", if (type == "movie") emptyList() else listOf(first), picks)
+        }
     }
 
     @Test fun onlyAnAdmittedTitleCanNameTheRail() = runBlocking {
@@ -248,7 +328,7 @@ class HomeTasteTest {
     }
 
     @Test fun noPolicyCallForRejectedSuggestionsOrExplicitRowsWithoutConsent() {
-        val suggestions = HomeProjection.suggestions(listOf("a"), listOf("b"), false, emptySet())
+        val suggestions = HomeProjection.suggestions(listOf("a"), listOf("b"), false, emptySet()).rows
         val explicit = HomeProjection.Row(false, 1, listOf(HomeProjection.Item(1)))
         val noRead = { _: org.json.JSONObject -> error("disallowed Home query") }
         assertEquals(listOf(HomeProjection.Selection(2, listOf(0))),
@@ -259,7 +339,7 @@ class HomeTasteTest {
     @Test fun realNativeSelectionWhenRequested() {
         org.junit.Assume.assumeTrue("Needs the development JNI library", java.lang.Boolean.getBoolean("vortx.test.projection"))
         var actual: List<HomeProjection.Selection>? = null
-        val rows = HomeProjection.suggestions(listOf("a","b"), listOf("b","c"), false, setOf("b"))
+        val rows = HomeProjection.suggestions(listOf("a","b"), listOf("b","c"), false, setOf("b")).rows
         val output = HomeProjection.project(true, true, emptySet(), rows, true) { input ->
             HomeSuggestionSelection.query(input).also { actual = it }
         }

@@ -53,10 +53,15 @@ enum HomeProjection {
         return type + ":" + id
     }
 
+    struct Suggestions: Equatable {
+        let rows: [Row]
+        let excluded: Set<UInt32>
+    }
+
     static func suggestions(top: [String?], watched: [String?], watchedFirst: Bool,
-                            favourites: Set<String>) -> [Row] {
+                            favourites: Set<String> = [], pinned: Set<String> = []) -> Suggestions {
         var numbers: [String: UInt32] = [:]
-        return (watchedFirst ? [watched, top] : [top, watched]).map { list in
+        let rows = (watchedFirst ? [watched, top] : [top, watched]).map { list in
             Row(true, 20, list.map { key in
                 guard let key else { return Item(0) }
                 let number = numbers[key] ?? UInt32(numbers.count + 1)
@@ -64,6 +69,8 @@ enum HomeProjection {
                 return Item(number, favourites.contains(key) ? 1 : 0)
             })
         }
+        // Only overlapping pins get an ordinal. Unrelated changes leave the projection cache valid.
+        return Suggestions(rows: rows, excluded: Set(pinned.compactMap { numbers[$0] }))
     }
 
     /// The host supplies pinned row order. Exclusions and ranking apply only to suggestions.

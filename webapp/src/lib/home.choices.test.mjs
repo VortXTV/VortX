@@ -139,6 +139,66 @@ test("explain the actual seed, stream past a slow seed, never mark a save as lik
   assert.equal(f.local.values.get(library), stored.find(([k]) => k === library)[1]);
 });
 
+test("only rendered cards in a featured row can displace an exact movie or series suggestion", async () => {
+  const f = await setup(["one", "two"]);
+  f.store.toggleLibrary(item("seed"));
+  const first = item("tt1234567"), later = item("tt1234568"), opaque = item("custom:1"), zero = item("tt0000000");
+  const series = { ...item("tt1234569"), type: "series" };
+  f.replies.set("seed", { meta: { ...item("seed"), genres: ["Comedy"] } });
+  f.replies.set("Comedy", { metas: [first, later, opaque, zero, item(series.id)] });
+  f.replies.set("one", { metas: [first, opaque, zero, series, ...Array.from({ length: 26 }, (_, i) => item("x" + i)), later] });
+  await f.load(); f.enable(); await flush();
+  const before = f.requests.length;
+  const all = [first.id, later.id, opaque.id, zero.id, series.id];
+  assert.deepEqual(f.picks(), all);
+  f.pin(0).click();
+  assert.deepEqual(f.picks(), all.slice(1));
+  const body = f.el("rail-body-0");
+  assert.equal(body.querySelectorAll("a.poster").length, 30);
+  body.querySelector(".catalog-more").click();
+  await flush();
+  assert.deepEqual(f.picks(), all.slice(2));
+  assert.equal(body.querySelectorAll("a.poster").length, 31);
+  f.el("featured-auto").click();
+  assert.deepEqual(f.picks(), all);
+  f.pin(0).click();
+  assert.deepEqual(f.picks(), all.slice(2));
+  f.pin(0).closest(".rail-section").querySelector(".rail-hide").click();
+  assert.deepEqual(f.picks(), all);
+  assert.equal(f.requests.length, before);
+});
+
+test("late or empty featured rows recover the original approved results without another seed request", async () => {
+  const f = await setup(["one", "two"]);
+  f.store.toggleLibrary(item("seed"));
+  const card = item("tt1234567");
+  f.replies.set("seed", { meta: { ...item("seed"), genres: ["Comedy"] } });
+  f.replies.set("Comedy", { metas: [card] });
+  f.replies.set("one", { metas: [card] });
+  await f.load(); f.pin(0).click(); f.enable(); await flush();
+  assert.deepEqual(f.picks(), []);
+  assert.equal(f.el("top-picks").hidden, true);
+  const late = deferred();
+  f.replies.set("one", late.promise);
+  const loading = f.load();
+  await flush();
+  assert.deepEqual(f.picks(), [card.id]);
+  const requests = f.requests.length;
+  late.resolve({ metas: [card] });
+  await loading;
+  assert.deepEqual(f.picks(), []);
+  f.pin(0).click();
+  assert.deepEqual(f.picks(), [card.id]);
+  assert.equal(f.requests.length, requests);
+  f.pin(0).click();
+  f.replies.set("one", { metas: [] });
+  await f.load(); await flush();
+  assert.deepEqual(f.picks(), [card.id]);
+  f.el("home-taste").click();
+  f.el("featured-auto").click();
+  assert.deepEqual(f.picks(), []);
+});
+
 test("cold, mismatched and failed seeds stay silent, a successful neighbour still explains a result", async () => {
   const f = await setup(["one"]);
   f.local.values.set(library, JSON.stringify([item("old")]));

@@ -52,7 +52,7 @@ import Foundation
         precondition(HomeProjection.identity(type: "series", id: "tt1234567:1:2") == nil)
         precondition(HomeProjection.identity(type: "tv", id: "tt1234567") == nil)
         let order = HomeProjection.suggestions(top: [movie, show], watched: [movie, nil, nil],
-                                               watchedFirst: true, favourites: [show])
+                                               watchedFirst: true, favourites: [show]).rows
         var encoded = ""
         let selected = HomeProjection.project(viewerEligible: true, tasteEnabled: true, excluded: [],
                                               rows: order, trial: true) { request in
@@ -62,7 +62,7 @@ import Foundation
         precondition(!encoded.contains("tt1234567") && !encoded.contains("series"))
         precondition(selected == [Selection(0, [0,1,2]), Selection(1, [1])])
         let forward = HomeProjection.suggestions(top: [movie, show], watched: [movie, nil, nil],
-                                                 watchedFirst: false, favourites: [show])
+                                                 watchedFirst: false, favourites: [show]).rows
         precondition(project(true, true, [], forward, false, disabled)
             == [Selection(0, [1,0]), Selection(1, [1,2])])
         print("PASS Home permission, pin order, exclusions, unknown identities, stable taste and parity")

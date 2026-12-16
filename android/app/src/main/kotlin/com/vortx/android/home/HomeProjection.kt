@@ -16,15 +16,22 @@ internal object HomeProjection {
         return "$type:$id"
     }
 
-    fun suggestions(top: List<String?>, watched: List<String?>, watchedFirst: Boolean, favourites: Set<String>): List<Row> {
+    data class Suggestions(val rows: List<Row>, val excluded: Set<Int>)
+
+    fun suggestions(
+        top: List<String?>, watched: List<String?>, watchedFirst: Boolean,
+        favourites: Set<String> = emptySet(), pinned: Sequence<String> = emptySequence(),
+    ): Suggestions {
         val numbers = mutableMapOf<String, Int>()
         val lists = if (watchedFirst) listOf(watched, top) else listOf(top, watched)
-        return lists.map { list ->
+        val rows = lists.map { list ->
             Row(true, 20, list.map { key ->
                 if (key == null) Item(0)
                 else Item(numbers.getOrPut(key) { numbers.size + 1 }, if (key in favourites) 1 else 0)
             })
         }
+        // Only overlapping pins get an ordinal. Unrelated changes leave the projection cache valid.
+        return Suggestions(rows, pinned.mapNotNullTo(mutableSetOf()) { numbers[it] })
     }
 
     /** The host supplies pinned row order. Exclusions and ranking apply only to suggestions. */

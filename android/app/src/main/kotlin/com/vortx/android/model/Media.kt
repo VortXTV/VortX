@@ -209,6 +209,8 @@ data class MetaItem(
     val continueWatchingPermit: String? = null,
     val continueWatchingAdmission: com.vortx.android.home.ContinueWatchingAdmission? = null,
     val continueWatchingUnavailableMessage: String? = null,
+    /** Preserve the editorial card's display fallback without treating it as proof of a matching title. */
+    @Transient internal val inferredEditorialType: Boolean = false,
 ) {
     /// The formatted "resume 1:03" affordance for a Continue Watching card, or null when there is
     /// nothing to resume (mirrors Apple `CoreCWItem.resumeSeconds` -> `resumeTimecode`).

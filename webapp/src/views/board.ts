@@ -183,6 +183,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
           cards.forEach(card => body.appendChild(card));
           if (focused) (cards[0] as HTMLElement)?.focus();
         }
+        if (html) board.rendered(i);
         if (!painted) board.omit(i);
         if (pending.length || !pages.done) {
           const button = document.createElement("button");
