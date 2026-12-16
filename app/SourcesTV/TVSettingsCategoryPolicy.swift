@@ -168,24 +168,28 @@ struct TVSettingsSearch {
         let action: Action
         let profileID: UUID
         let accountGeneration: UInt64
+        let vortxGeneration: UInt64
     }
 
     private let profileID: UUID
     private let accountGeneration: UInt64
+    private let vortxGeneration: UInt64
     private let canAddServer: () -> Bool
     private let shipsTopShelf: Bool
 
-    init?(profileID: UUID?, accountGeneration: UInt64, unlocked: Bool, isKids: Bool,
+    init?(profileID: UUID?, accountGeneration: UInt64, vortxGeneration: UInt64, unlocked: Bool, isKids: Bool,
           canAddServer: @autoclosure @escaping () -> Bool, shipsTopShelf: Bool) {
         guard let profileID, unlocked, !isKids else { return nil }
         self.profileID = profileID
         self.accountGeneration = accountGeneration
+        self.vortxGeneration = vortxGeneration
         self.canAddServer = canAddServer
         self.shipsTopShelf = shipsTopShelf
     }
 
     func admits(_ destination: Destination) -> Bool {
-        guard destination.profileID == profileID, destination.accountGeneration == accountGeneration else { return false }
+        guard destination.profileID == profileID, destination.accountGeneration == accountGeneration,
+              destination.vortxGeneration == vortxGeneration else { return false }
         switch destination.action {
         case .topShelf: return shipsTopShelf
         case .addServer: return canAddServer()
@@ -199,7 +203,8 @@ struct TVSettingsSearch {
         guard !key.isEmpty else { return [] }
         var ranked: [(destination: Destination, score: Int)] = []
         for action in Action.allCases {
-            let destination = Destination(action: action, profileID: profileID, accountGeneration: accountGeneration)
+            let destination = Destination(action: action, profileID: profileID, accountGeneration: accountGeneration,
+                                          vortxGeneration: vortxGeneration)
             let scores = action.phrases.enumerated().compactMap { index, phrase -> Int? in
                 let term = Self.fold(phrase)
                 if term == key { return index == 0 ? 0 : 1 }

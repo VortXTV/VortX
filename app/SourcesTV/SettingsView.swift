@@ -172,7 +172,7 @@ struct SettingsView: View {
     private enum AccountFocus: Hashable { case vortx, importStremio }
     @FocusState private var accountFocus: AccountFocus?
 
-    var body: some View {
+    private var settingsNavigation: some View {
         NavigationStack {
             settingsLanding
                 .navigationDestination(for: TVSettingsCategory.self) { category in
@@ -181,9 +181,16 @@ struct SettingsView: View {
                 .navigationDestination(for: TVSettingsSearch.Destination.self) { destination in
                     settingsSearchPage(destination)
                 }
-                .onChange(of: profiles.activeID) { settingsQuery = "" }
-                .onChange(of: account.credentialBoundaryGeneration) { settingsQuery = "" }
         }
+        .onChange(of: profiles.activeID) { settingsQuery = "" }
+        .onChange(of: account.credentialBoundaryGeneration) { settingsQuery = "" }
+        .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)) { _ in
+            settingsQuery = ""
+        }
+    }
+
+    var body: some View {
+        settingsNavigation
         .fullScreenCover(isPresented: $showDiagExport, onDismiss: {
             VXDiagExport.shared.stop()
             diagExport = nil
@@ -364,6 +371,7 @@ struct SettingsView: View {
 
     private var settingsSearch: TVSettingsSearch? {
         TVSettingsSearch(profileID: profiles.active?.id, accountGeneration: account.credentialBoundaryGeneration,
+                         vortxGeneration: CredentialScopeRegistry.shared.capture().generation,
                          unlocked: !profiles.needsPicker && profiles.pickerPresentation().pinChallenge == nil,
                          isKids: profiles.active?.isKids != false || ProfileStore.activeIsKids(),
                          canAddServer: MediaServerOwner.current != nil, shipsTopShelf: Self.shipsTopShelf)
@@ -392,6 +400,8 @@ struct SettingsView: View {
             case .subtitleTiming:
                 searchControl {
                     section("Audio & Subtitles") {
+                        Text("To adjust the current track during playback, open Subtitles → Subtitle Settings → Timing. Choose Earlier or Later if available.")
+                            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         subtitleTimingControls(isOn: $autoSubtitleTiming, name: SubtitleTimingContract.S_NAME.text,
                                                detail: SubtitleTimingContract.S_DESCRIPTION.text)
                     }

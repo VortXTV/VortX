@@ -56,15 +56,15 @@ private enum TVSettingsCategoryPolicyTests {
                 "unknown terms produce an empty result")
 
         let profileID = UUID()
-        func search(_ id: UUID? = profileID, generation: UInt64 = 3, unlocked: Bool = true,
+        func search(_ id: UUID? = profileID, generation: UInt64 = 3, vortx: UInt64 = 8, unlocked: Bool = true,
                     kids: Bool = false, server: Bool = true, shelf: Bool = true) -> TVSettingsSearch? {
-            TVSettingsSearch(profileID: id, accountGeneration: generation, unlocked: unlocked,
+            TVSettingsSearch(profileID: id, accountGeneration: generation, vortxGeneration: vortx, unlocked: unlocked,
                              isKids: kids, canAddServer: server, shipsTopShelf: shelf)
         }
         guard let searchAll = search() else { fatalError("Active adult should have search destinations") }
         var serverChecks = 0
         func serverAllowed() -> Bool { serverChecks += 1; return true }
-        let scoped = TVSettingsSearch(profileID: profileID, accountGeneration: 3, unlocked: true,
+        let scoped = TVSettingsSearch(profileID: profileID, accountGeneration: 3, vortxGeneration: 8, unlocked: true,
                                       isKids: false, canAddServer: serverAllowed(), shipsTopShelf: true)
         _ = scoped?.matches("subtitle delay")
         require(serverChecks == 0, "unrelated Settings input does not initialise the media server store")
@@ -90,6 +90,8 @@ private enum TVSettingsCategoryPolicyTests {
         require(search(shelf: false)?.matches("Top Shelf") == [] && search(shelf: false)?.admits(top) == false &&
                 search(server: false)?.matches("add server") == [] && search(server: false)?.admits(add) == false,
                 "Lite or a removed extension and revoked server access hide and invalidate results")
+        require(search(vortx: 9)?.admits(add) == false && search(vortx: 9)?.matches("Plex").first != add,
+                "with an unchanged profile and Stremio account a new VortX owner must get a new server result")
         require(search(UUID())?.admits(add) == false && search(generation: 4)?.admits(top) == false &&
                 searchAll.admits(add) && searchAll.matches(query) == shelfHits,
                 "Back preserves the query and a profile or account change rejects a stale destination")
@@ -135,6 +137,10 @@ private enum TVSettingsCategoryPolicyTests {
                 settings.contains("profiles.pickerPresentation().pinChallenge == nil") &&
                 settings.contains("account.credentialBoundaryGeneration"),
                 "search respects the live profile picker and account boundary")
+        require(settings.contains("CredentialScopeRegistry.shared.capture().generation") &&
+                settings.contains(".onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)") &&
+                settings.contains("Subtitles → Subtitle Settings → Timing"),
+                "VortX account replacement retires search and manual delay has directions to its in-player controls")
         if failures > 0 {
             FileHandle.standardError.write(Data("\n\(failures) tvOS Settings category failure(s)\n".utf8))
             exit(1)
