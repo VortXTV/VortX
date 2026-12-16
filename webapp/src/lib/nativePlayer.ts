@@ -1,6 +1,7 @@
 import { el, escapeHtml } from "./dom";
 import { captureProgressAdmission, cwPosition, recordProgress } from "./store";
 import {
+  nativePlaybackActive,
   nativeStatus,
   onNativeProgress,
   playTorrent,
@@ -10,6 +11,7 @@ import {
   torrentFile,
   type NativeProgress,
 } from "./desktop";
+import type { ControllerInputEvent } from "./gamepad";
 import type { Stream } from "./types";
 import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
@@ -41,6 +43,7 @@ interface NativeItem {
 export interface NativePlayOptions {
   item?: NativeItem;
   startSeconds?: number;
+  canControl?: () => boolean;
   onNextEpisode?: (isCurrent: () => boolean) => void;
 }
 
@@ -63,6 +66,13 @@ let unlisten: (() => void) | null = null;
 let statusTimer: ReturnType<typeof setInterval> | null = null;
 let keyHandler: ((event: KeyboardEvent) => void) | null = null;
 let wiredHost: HTMLElement | null = null;
+let gamepadHandler: ((event: ControllerInputEvent) => boolean) | null = null;
+
+/** A different handler for every started file, even when the same overlay is reused. */
+export function nativeGamepadTarget() {
+  return gamepadHandler;
+}
+
 /** The shell's last position report, in seconds (it reports no speed, so Ends at assumes normal speed). */
 let position: { seconds: number; duration: number } | null = null;
 let clockStyle: ClockStyle | null = null;
@@ -165,6 +175,7 @@ function removeKeyHandler(): void {
 }
 
 function teardown(): void {
+  gamepadHandler = null;
   unlisten?.();
   unlisten = null;
   if (statusTimer !== null) clearInterval(statusTimer);
@@ -379,6 +390,36 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   setStatus(host, "");
   autoHide = true;
   revealChrome(host);
+
+  if (options.canControl) gamepadHandler = ({ action, repeat, multiplier }) => {
+    if (mine !== session || requestedNext || !current() || !options.canControl?.() || !nativePlaybackActive() ||
+        !host.isConnected || host.classList.contains("hidden") || document.hidden || isTypingTarget(document.activeElement)) return false;
+    const move = action === "moveLeft" || action === "moveUp" ? -1 : action === "moveRight" || action === "moveDown" ? 1 : 0;
+    const seek = action === "seekBack" || action === "seekForward";
+    if (repeat && !move && !seek) return false;
+    if (move || action === "select") {
+      const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>("button[data-native-action]"))
+        .filter(button => !button.disabled && !button.closest("[hidden]"));
+      const pause = buttons.find(button => button.dataset.nativeAction === "pause");
+      if (!pause) return false;
+      const hidden = host.querySelector<HTMLElement>(".native-transport")?.style.opacity === "0";
+      const index = hidden ? -1 : buttons.findIndex(button => button === document.activeElement);
+      revealChrome(host);
+      if (index < 0) pause.focus();
+      else if (move) buttons[index + move]?.focus();
+      else buttons[index]?.click();
+      return true;
+    }
+    if (seek) {
+      const delta = SEEK_STEP_SECONDS * multiplier;
+      if (!Number.isFinite(delta) || delta <= 0) return false;
+      void seekNative(action === "seekBack" ? -delta : delta);
+    } else if (action === "playPause") void togglePause(host);
+    else if (action === "next" && options.onNextEpisode) { advance(); return true; }
+    else return false;
+    revealChrome(host);
+    return true;
+  };
 
   let last: NativeProgress | null = null;
   const stopListening = await onNativeProgress((progress) => {

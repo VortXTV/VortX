@@ -1794,6 +1794,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     const nativeMeta = owner?.meta;
     const token = currentPlayToken();
     await playNative(file, title, {
+      canControl: () => ownsSelection() && ownsProfile() && currentPlayToken() === token,
       startSeconds: how === "viewer" ? useLinkOffer(episode?.id ?? nativeMeta?.id) : undefined,
       item: nativeMeta
         ? {

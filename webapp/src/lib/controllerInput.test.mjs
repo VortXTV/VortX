@@ -12,6 +12,7 @@ import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
 
 const state = globalThis.__controllerInput = { enabled: false, open: false, handled: ["select", "back", "moveDown"], calls: [], listeners: [] };
 const mocks = {
+  "./nativePlayer": `export const nativeGamepadTarget = () => globalThis.__controllerInput.native ?? null;`,
   "./tvnav": `const s = globalThis.__controllerInput;
     export const controllerNavigate = (action) => { s.calls.push(action); return s.handled.includes(action); };`,
   "./player": `const s = globalThis.__controllerInput;
@@ -191,6 +192,33 @@ test("Back retains priority over a simultaneous shortcut and blocked players nev
   state.open = false; runFrames(3);
   assert.deepEqual(state.calls, ["back"]);
   tap(p, 0, false); runFrames();
+});
+
+test("a held trigger cannot seek a replacement native episode or leak through a dialog", () => {
+  const p = pads[0];
+  const first = [], second = [];
+  state.open = true;
+  state.surface = null;
+  state.native = event => !!first.push(event);
+  runFrames();
+  tap(p, 7, true); runFrames();
+  assert.deepEqual(first.map(e => e.action), ["seekForward"]);
+  state.native = event => !!second.push(event);
+  runFrames(70);
+  assert.deepEqual(second, []);
+  tap(p, 7, false); runFrames();
+  const dialog = document.createElement("dialog");
+  dialog.setAttribute("open", "");
+  document.body.appendChild(dialog);
+  dialog.focus(); runFrames();
+  tap(p, 7, true); runFrames(70);
+  dialog.remove(); document.body.focus(); runFrames(70);
+  assert.deepEqual(second, []);
+  tap(p, 7, false); runFrames();
+  tap(p, 9, true); runFrames();
+  assert.deepEqual(second.map(e => e.action), ["playPause"]);
+  tap(p, 9, false);
+  state.native = null; state.open = false; runFrames();
 });
 
 test("reading stops when the pad goes away or the setting is turned off", () => {

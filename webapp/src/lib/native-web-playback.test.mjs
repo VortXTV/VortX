@@ -100,6 +100,7 @@ async function setup(hash) {
   };
   globalThis.__TAURI__={core:{invoke:async(command,args)=>{
     f.commands.push(command);
+    if(command==="mpv_seek_relative")f.seek=args.seconds;
     if(command==="mpv_play")f.urls.push(args.url);
     if(command==="server_base_url")return "http://127.0.0.1:49152";
     if(command==="mpv_play"){f.starts.push(args.start);if(f.failed)throw new Error("fixture");}
@@ -433,6 +434,50 @@ test("a raw torrent cannot follow a direct source automatically",async()=>{
   f.web[0].options.onNextEpisode();await flush();
   assert.deepEqual(f.starts,[]);
   assert.equal(f.web.length,1);
+});
+
+test("the native controller targets only the started, admitted session and its supported actions", async () => {
+  const f = await setup();
+  assert.equal(native.nativeGamepadTarget(), null);
+  await press();
+  const handle = native.nativeGamepadTarget();
+  assert.equal(typeof handle, "function");
+  assert.equal(handle({action:"select"}), true);
+  assert.equal(document.activeElement.dataset.nativeAction, "pause");
+  assert.equal(handle({action:"moveRight"}), true);
+  assert.equal(document.activeElement.dataset.nativeAction, "fwd10");
+  assert.equal(handle({action:"playPause"}), true);
+  assert.equal(f.commands.at(-1), "mpv_set_paused");
+  assert.equal(handle({action:"seekBack", multiplier:3, repeat:true}), true);
+  assert.equal(f.seek, -30);
+  const commands = f.commands.slice();
+  for (const action of ["tracks","previous","sources","info"]) assert.equal(handle({action}), false);
+  assert.equal(handle({action:"playPause",repeat:true}), false);
+  assert.equal(handle({action:"seekForward",multiplier:Infinity}), false);
+  f.profile.nativeBinding = "another";
+  assert.equal(handle({action:"playPause"}), false);
+  f.profile.nativeBinding = "a";
+  f.account++;
+  assert.equal(handle({action:"playPause"}), false);
+  assert.deepEqual(f.commands, commands);
+  await native.closeNative();
+  assert.equal(native.nativeGamepadTarget(), null);
+  assert.equal(handle({action:"playPause"}), false);
+});
+
+test("native controller Next consumes one episode request and a failed start exposes no target", async () => {
+  const f = await setup();
+  f.failed = true;
+  await press();
+  assert.equal(native.nativeGamepadTarget(), null);
+  f.failed = false;
+  await press();
+  const handle = native.nativeGamepadTarget();
+  assert.equal(handle({action:"next"}), true);
+  assert.equal(handle({action:"next"}), false);
+  await flush(); await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1","tt9:1:2"]);
+  assert.deepEqual(f.starts, [75,75], "Next opens source choices without launching an unverified torrent");
 });
 
 test("the current manual Next still advances exactly one episode",async()=>{
