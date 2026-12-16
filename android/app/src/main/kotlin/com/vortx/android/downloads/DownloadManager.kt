@@ -264,6 +264,20 @@ object DownloadManager {
                 !(it.remoteURL == PeerDownload.MARKER && it.state == DownloadState.PAUSED)
         }
             ?.let { existing ->
+                // A video can have multiple files. A new selection must never resume an unrelated
+                // representation, including the same URL with different request or owner credentials.
+                if (existing.contentId != contentId || existing.type != type || existing.season != season ||
+                    existing.episode != episode || existing.remoteURL != resolvedUrl ||
+                    existing.isTorrent != stream.isTorrent || existing.headers.orEmpty() != requestHeaders.orEmpty() ||
+                    existing.debridOwnerIdentity != debridOwnerIdentity ||
+                    existing.debridOwnerGeneration != debridOwnerGeneration
+                ) {
+                    return@synchronized DownloadRecord(
+                        contentId = contentId, videoId = videoId, type = type, name = name,
+                        remoteURL = "", localFilename = "", state = DownloadState.FAILED,
+                        errorText = "A different download already exists for this video. Check Downloads to manage it.",
+                    )
+                }
                 if (existing.state == DownloadState.COMPLETED) return@synchronized existing
                 val owner = debridOwnerStatus(existing)
                 when (owner) {

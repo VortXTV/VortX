@@ -353,6 +353,11 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     /// Human-readable failure reason when `state == .failed`; nil otherwise.
     var errorText: String?
 
+    /// A refusal is returned directly to the requester and never added to the download index.
+    var admissionNotice: String? {
+        state == .failed && localFilename.isEmpty && remoteURL.isEmpty ? errorText : nil
+    }
+
     /// Honest note that this record is a batch auto-retry (#119): set when a batch-queued episode's first
     /// source failed and the coordinator swapped in the next-best source for it. Surfaces in the row
     /// subtitle so the user sees the episode was retried, not silently swapped. nil for every normal record.

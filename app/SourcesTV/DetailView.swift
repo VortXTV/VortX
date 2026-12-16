@@ -4463,9 +4463,13 @@ struct CoreStreamList: View {
             fallbackURL: best.playableURL(isEpisode: episodeStreamId != nil)
         ) else { return }
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) else { return }
-        await DownloadManager.shared.download(stream: best, meta: pm, resolvedURL: url,
+        let record = await DownloadManager.shared.download(stream: best, meta: pm, resolvedURL: url,
                                         sourceName: best.name, qualityText: StreamRanking.signature(best),
                                         nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner)
+        if let notice = record.admissionNotice, owner.ownsDevice, owner.isCurrent, meta?.libraryId == pm.libraryId,
+           meta?.videoId == pm.videoId, targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) {
+            sourcePlaybackMessage = notice
+        }
     }
 
     /// The episode context for a debrid resolve, so a series episode resolves to the right file inside a

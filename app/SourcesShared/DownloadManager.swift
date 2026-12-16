@@ -621,6 +621,11 @@ final class DownloadManager: NSObject, ObservableObject {
         if localPeer && (replacingDownloadID != nil || !nativeOwner.allowsPeer(stream, url: resolvedURL)) {
             nativeAdmissionFailed = true
         }
+        let initialClassification: DownloadSourceClassification = stream.isTorrent || nativeUsenetLease != nil
+            ? .byte
+            : DownloadSourceClassifier.classify(
+                url: resolvedURL,
+                hintedFilename: stream.behaviorHints?.filename)
         if let existing = store.records.first(where: { row in
             guard row.videoId == meta.videoId, row.state != .failed else { return false }
             // Choosing a fresh file or CDN must never silently resume another peer (or vice versa).
@@ -631,16 +636,35 @@ final class DownloadManager: NSObject, ObservableObject {
             // A repeated tap resolves a fresh operation. Never close the already accepted operation if
             // a caller happens to hand the same reference back, and never replace its owner with this tap.
             if nativeSources[existing.id]?.lease !== nativeUsenetLease { nativeUsenetLease?.close() }
-            if existing.state == .paused, !nativeAdmissionFailed { resume(id: existing.id) }
+            // Only the exact transport, identity and request may reuse an active row. The
+            // manager and store remain on MainActor from this comparison through resume.
+            let sameSource: Bool
+            if localPeer || nativeUsenetLease != nil {
+                sameSource = existing.remoteURL == (localPeer ? Self.peerSourceMarker : Self.nativeSourceMarker)
+                    && nativeSources[existing.id]?.url.absoluteString == resolvedURL.absoluteString
+                    && !sourceExpired(for: existing)
+            } else {
+                sameSource = existing.remoteURL == resolvedURL.absoluteString
+                    && (existing.headers ?? [:]) == (stream.requestHeaders ?? [:])
+                    && existing.isHLSPackage == (initialClassification == .hls)
+            }
+            guard !nativeAdmissionFailed, replacingDownloadID == nil, sameSource,
+                  existing.matchesPlayback(meta), existing.isTorrent == stream.isTorrent,
+                  existing.ownerAccountID == nativeOwner.accountID,
+                  existing.ownerAccountID != nil || existing.queuedSignedOut == true,
+                  existing.ownerUnknown != true, existing.heldForOwner != true else {
+                return DownloadRecord(
+                    contentId: meta.libraryId, videoId: meta.videoId, type: meta.type, name: meta.name,
+                    poster: meta.poster, season: meta.season, episode: meta.episode, sourceName: sourceName,
+                    qualityText: qualityText, isTorrent: stream.isTorrent, headers: nil, remoteURL: "",
+                    localFilename: "", state: .failed,
+                    errorText: String(localized: "A different download already exists for this video. Check Downloads to manage it."))
+            }
+            if existing.state == .paused { resume(id: existing.id) }
             return DownloadSchedulerCoordinator.postMutationValue(existing) { self.store.record(id: existing.id) }
         }
 
         let id = UUID()
-        let initialClassification: DownloadSourceClassification = stream.isTorrent || nativeUsenetLease != nil
-            ? .byte
-            : DownloadSourceClassifier.classify(
-                url: resolvedURL,
-                hintedFilename: stream.behaviorHints?.filename)
         let localFilename: String
         switch initialClassification {
         case .byte: localFilename = "\(id.uuidString).\(fileExtension(for: resolvedURL))"

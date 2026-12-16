@@ -134,7 +134,7 @@ enum AppleNativeDownloadLeaseTests {
         }
         source += "}\n"
         source += try function(manager, "final class DownloadDestinationMap:") + "\n"
-        source += "\n@MainActor final class MovieCaller { let debridCache = FixtureCache(); var meta: MovieMeta? = nil; let id = \"movie\"; let title = \"Synthetic\"; let seedBackdrop: String? = nil; var torrentPrime: Task<Void, Never>?\n"
+        source += "\n@MainActor final class MovieCaller { let debridCache = FixtureCache(); var moviePlaybackMessage: String?; var meta: MovieMeta? = nil; let id = \"movie\"; let title = \"Synthetic\"; let seedBackdrop: String? = nil; var torrentPrime: Task<Void, Never>?\n"
         source += try function(movie, "private func downloadStream(_ stream: CoreStream, url: URL")
             .replacingOccurrences(of: "private func downloadStream", with: "func downloadStream")
         source += "\n}\n" + cases
@@ -710,6 +710,57 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         manager.cancel(id: pausedRemote.id)
         if selectedPeer.id != pausedRemote.id { manager.cancel(id: selectedPeer.id) }
 
+        var direct = CoreStream()
+        direct.isTorrent = false
+        direct.isUsenet = false
+        direct.requestHeaders = ["X-Fixture": "first"]
+        let directURL = URL(string: "https://cdn.invalid/file.mp4?row=one")!
+        let changedURL = URL(string: "https://cdn.invalid/file.mp4?row=two")!
+        for kind in ["file", "headers", "identity", "anonymous", "active", "completed", "match"] {
+            let original = meta()
+            let existing = await manager.download(stream: direct, meta: original, resolvedURL: directURL,
+                                                  sourceName: nil, qualityText: nil, nativeOwner: NativeDownloadOwner())
+            if kind != "active" { manager.pause(id: existing.id) }
+            if kind == "anonymous" {
+                manager.store.update(id: existing.id) { $0.ownerAccountID = nil; $0.queuedSignedOut = nil }
+            }
+            if kind == "completed" { manager.store.update(id: existing.id) { $0.state = .completed } }
+            let snapshot = manager.store.record(id: existing.id)
+            var incoming = direct
+            if kind == "headers" { incoming.requestHeaders = ["X-Fixture": "second"] }
+            let selected = kind == "identity"
+                ? PlaybackMeta(libraryId: "different", videoId: original.videoId, type: original.type,
+                               name: original.name, poster: nil, season: nil, episode: nil)
+                : original
+            let result = await manager.download(stream: incoming, meta: selected,
+                resolvedURL: ["file", "active", "completed"].contains(kind) ? changedURL : directURL,
+                sourceName: nil, qualityText: nil, nativeOwner: NativeDownloadOwner())
+            if kind == "match" {
+                check("identical selected file reuses its own paused row",
+                      result.id == existing.id && manager.taskForRecord[existing.id]?.request?.url == directURL)
+            } else {
+                check("different selected source preserves the original row: " + kind,
+                      result.state == .failed && result.id != existing.id && result.errorText != nil &&
+                      result.remoteURL.isEmpty && result.headers == nil && manager.store.record(id: result.id) == nil &&
+                      manager.store.record(id: existing.id) == snapshot)
+            }
+            manager.cancel(id: existing.id)
+        }
+
+        let movie = MovieCaller()
+        // The fake resolver returns nil for torrent rows, exposing the two direct fallback URLs.
+        direct.isTorrent = true
+        await movie.downloadStream(direct, url: directURL, owner: NativeDownloadOwner())
+        if let row = manager.store.records.first(where: { $0.videoId == movie.id }) {
+            manager.pause(id: row.id)
+            await movie.downloadStream(direct, url: changedURL, owner: NativeDownloadOwner())
+            check("the movie viewer sees a refusal without losing the earlier row",
+                  movie.moviePlaybackMessage?.contains("Downloads") == true &&
+                  manager.store.record(id: row.id)?.state == .paused && manager.taskForRecord[row.id] == nil)
+            manager.cancel(id: row.id)
+        } else {
+            check("movie selection reached the real manager", false)
+        }
         manager.store.onBind = { NodeServer.nativeDownloadPublication = UUID() }
         let staleAtDispatch = await admit(peer)
         manager.store.onBind = nil
@@ -965,6 +1016,9 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         let prewarm = makeLease(); prewarm.close(); await flush()
         check("independent prewarm disposal preserves download operation", !active.isClosed && manager.store.record(id: activeRow.id)?.state == .downloading)
         manager.cancel(id: activeRow.id)
+        // The in-memory cancellation arrives on a separate task. Wait for its first delivery,
+        // then flush once more so a duplicate delivery would still fail the exact count.
+        for _ in 0..<50 where ControlLedger.shared.count(active.id) == 0 { await flush() }
         await flush()
         check("exact native operation cancellation is sent once", ControlLedger.shared.count(active.id) == 1)
         let ownerCapture = NativeDownloadOwner()
@@ -1870,7 +1924,9 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         let tappedAgain = await unread.download(stream: direct, meta: pausedTitle, resolvedURL: URL(string: "https://invalid.example/unread-paused.mp4")!,
                                                 sourceName: nil, qualityText: nil, nativeOwner: NativeDownloadOwner())
         check("downloading an account's paused title again on that launch resumes nothing",
-              tappedAgain.id == unreadPaused.id && unread.store.record(id: unreadPaused.id)?.state == .paused && !requested(unread).contains("unread-paused.mp4"))
+              tappedAgain.id != unreadPaused.id && tappedAgain.admissionNotice != nil &&
+              unread.store.record(id: tappedAgain.id) == nil && unread.store.record(id: unreadPaused.id)?.state == .paused &&
+              !requested(unread).contains("unread-paused.mp4"))
         // The account signing in names the owner: its transfers run again. The one a build that recorded no owners
         // left is not its to take, since that launch proved nothing about who queued it: it ends instead.
         VortXSyncManager.shared.sign(in: accountA)

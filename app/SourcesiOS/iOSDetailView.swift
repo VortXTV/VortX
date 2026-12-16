@@ -4307,9 +4307,12 @@ struct iOSDetailView: View {
         guard let mediaURL = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: stream.isUsenet, resolvedURL: resolved, fallbackURL: url
         ) else { return }
-        await DownloadManager.shared.download(stream: stream, meta: pm, resolvedURL: mediaURL,
+        let record = await DownloadManager.shared.download(stream: stream, meta: pm, resolvedURL: mediaURL,
                                         sourceName: stream.name, qualityText: StreamRanking.signature(stream),
                                         nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner)
+        if let notice = record.admissionNotice, owner.ownsDevice, owner.isCurrent, (meta?.id ?? id) == pm.libraryId {
+            moviePlaybackMessage = notice
+        }
     }
 
     /// Present the pre-download quality picker for the MOVIE (#30 follow-up): hands the picker the SAME
@@ -7119,6 +7122,10 @@ struct iOSEpisodeStreams: View {
         let record = await DownloadManager.shared.download(stream: stream, meta: pm, resolvedURL: resolvedURL,
                                                     sourceName: stream.name, qualityText: StreamRanking.signature(stream),
                                                     nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner)
+        if let notice = record.admissionNotice, owner.ownsDevice, owner.isCurrent,
+           episodeTargetIsCurrent(target, generation: targetGeneration), meta.id == pm.libraryId {
+            episodePlaybackMessage = notice
+        }
         if !priorIDs.contains(record.id), let stored = DownloadStore.shared.record(id: record.id), stored.state != .failed, let sourceAddon {
             SeriesSourceSticky.record(seriesKey: meta.id, addon: sourceAddon,
                                       bingeGroup: stream.behaviorHints?.bingeGroup,
