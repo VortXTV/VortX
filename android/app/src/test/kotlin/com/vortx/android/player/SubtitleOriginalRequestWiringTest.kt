@@ -12,7 +12,10 @@ class SubtitleOriginalRequestWiringTest {
         assertTrue(screen.contains("subtitleTimingFiles[key] = SubtitleTimingFile(sub, permitsUse, ownFile, restoredForced)"))
         val candidates = screen.substringAfter("override fun candidateSources(failedKey:")
             .substringBefore("return SubtitleCandidateFallback.Sources(")
-        assertTrue(candidates.contains("subtitleTimingFiles[failedKey]?.restoredForced == true) return null"))
+        assertTrue(candidates.replace(Regex("""\s+"""), " ").contains(
+            "if (!admits() || subtitleTimingFiles[failedKey]?.restoredForced == true || " +
+                "subtitleTimingFiles[failedKey]?.sub?.streamAttachment != null) return null"
+        ))
     }
 
     @Test fun poolOriginalRequestIsCreatedBeforeIoAndCannotBeRecapturedAtCompletion() {

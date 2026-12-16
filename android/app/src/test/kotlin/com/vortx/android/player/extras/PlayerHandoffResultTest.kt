@@ -158,7 +158,8 @@ class PlayerHandoffResultTest {
             "the chosen subtitle is the add-on subtitle on screen, named as its row",
             chrome.contains(
                 "val chosen = addonSubtitles " +
-                    ".firstOrNull { subtitleTiming.isActive(SubtitleTimingMemory.addonSubtitleKey(it.url)) } " +
+                    ".firstOrNull { it.streamAttachment == null && " +
+                    "subtitleTiming.isActive(SubtitleTimingMemory.addonSubtitleKey(it.url)) } " +
                     "?.let { HandoffSubtitle(it.url, \"\${it.lang} · \${it.displayTitle}\") }",
             ),
         )
