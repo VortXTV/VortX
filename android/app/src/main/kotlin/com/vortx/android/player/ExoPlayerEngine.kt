@@ -132,6 +132,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
     // The optional limiter belongs to this engine and its original owner, never to the device volume.
     @Volatile private var originalPlaybackOwner: PlaybackOwnerToken? = null
     private val gain = PlaybackGain { originalPlaybackOwner?.isActive == true }
+    private val routedAudio = Media3RoutedAudio()
     private val player: ExoPlayer = buildPlayer(appContext)
 
     /**
@@ -143,7 +144,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
      * With the flag off, neither is set and the stock buffer policy applies.
      */
     private fun buildPlayer(context: Context): ExoPlayer {
-        val builder = ExoPlayer.Builder(context, Media3PlaybackGain(context, gain))
+        val builder = ExoPlayer.Builder(context, Media3PlaybackGain(context, gain, routedAudio))
         if (BufferTuningSetting.isEnabled(context)) {
             // Adaptive plan = merged RAM tier + viewer buffer intent + freshest link sweep. At the default
             // BALANCED intent with no sweep it reproduces the merged RAM-tier LoadControl exactly.
@@ -395,7 +396,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
         override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
             if (!acceptsStartupEvent(eventTime)) return
             metadataInputs.output(exoMetadataEventContext(eventTime), eventTime.realtimeMs,
-                AudioRoute.reportedMediaDevice(appContext)?.first, audioTrackConfig)
+                AudioRoute.reportedMediaDevice(appContext)?.first, audioTrackConfig, routedAudio.bind(audioTrackConfig))
         }
         override fun onAudioTrackReleased(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
             metadataInputs.clearOutput(exoMetadataEventContext(eventTime), audioTrackConfig)
@@ -839,6 +840,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
         retireOwnedSubtitle()
         timingGate.reset()
         embeddedReference?.retire()
+        routedAudio.clear()
         val metadataLoad = metadataInputs.begin()
         val reference = Media3EmbeddedReferenceCapture(metadataLoad, requireNotNull(originalPlaybackOwner).nativeLiveness)
         embeddedReferenceLoad = metadataLoad
@@ -1606,13 +1608,16 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
 
     override suspend fun readAudioOutput(routeChangedAtMs: Long, mediaDeviceId: Int?): AudioOutputReading? {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true || Looper.myLooper() !== player.applicationLooper) return null
+        val probe = metadataInputs.routeProbe
+        val active = if (probe == null || !player.isPlaying) null else withContext(Dispatchers.IO) { probe() }
+        if (subtitleReleased || originalPlaybackOwner?.isActive != true || probe !== metadataInputs.routeProbe) return null
         val timeline = player.currentTimeline
         val index = player.currentPeriodIndex
         if (player.isPlayingAd || index !in 0 until timeline.periodCount) return null
         val period = timeline.getPeriod(index, Timeline.Period(), true)
         if (period.windowIndex !in 0 until timeline.windowCount) return null
         val tag = timeline.getWindow(period.windowIndex, Timeline.Window()).mediaItem.localConfiguration?.tag
-        return metadataInputs.audioOutput(tag, period.uid, routeChangedAtMs, mediaDeviceId)
+        return metadataInputs.audioOutput(tag, period.uid, routeChangedAtMs, mediaDeviceId, active.takeIf { player.isPlaying })
     }
 
     // Documented no-op: ExoPlayer exposes no live audio-delay (audio/video sync is the renderer's job),
@@ -1776,6 +1781,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
         subtitleSelections.retire()
         pendingSidecar = null
         sidecarIdentities.reset()
+        routedAudio.clear()
         metadataInputs.release()
         _state.value = _state.value.copy(metadata = PlaybackMetadata(), startupEvidence = PlaybackStartupEvidence.UNAVAILABLE,
             sessionAudioPreset = SessionAudioPresetState())

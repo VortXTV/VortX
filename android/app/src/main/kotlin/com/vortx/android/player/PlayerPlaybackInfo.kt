@@ -164,6 +164,7 @@ internal fun samplePlaybackInfo(
         add("Audio input" to audio)
         add("Player audio output" to output.outputLabel)
         add("Expected Android route" to output.routeLabel)
+        add(ACTIVE_ANDROID_ROUTE to output.activeRouteLabel)
         val subtitle = if (size != null || audioSelected) state.subtitleTracks.singleOrNull { it.selected } else null
         add("Selected subtitle track" to (language(subtitle?.lang) ?: UNKNOWN))
         for ((label, value) in readings) {

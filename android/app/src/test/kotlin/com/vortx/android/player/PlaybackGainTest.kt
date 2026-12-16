@@ -375,7 +375,7 @@ class PlaybackGainTest {
         assertTrue("admitCaptionAction { engine.toggleCaptionOverride(shown) }" in screen)
         assertTrue("engine.toggleVolumeBoost(shown)" in screen)
         assertTrue("engine.invalidateVolumeBoost()" in screen.substringAfter("onRouteInvalidated = {").substringBefore("routeChangedAtMs ="))
-        assertTrue("Media3PlaybackGain(context, gain)" in source("ExoPlayerEngine"))
+        assertTrue("Media3PlaybackGain(context, gain, routedAudio)" in source("ExoPlayerEngine"))
         val adapter = source("Media3PlaybackGain")
         assertTrue("limitedPcmChannels(config.encoding, config.channelMask, config.isTunneling, config.isOffload)" in adapter)
         assertTrue("track.routedDevices.singleOrNull()" in adapter && "track.routedDevice" in adapter)

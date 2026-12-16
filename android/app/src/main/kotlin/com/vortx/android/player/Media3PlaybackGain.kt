@@ -20,7 +20,11 @@ import java.nio.ByteBuffer
 
 /** Use the stock renderer and output factory. Intercept only final, decoded local PCM writes. */
 @UnstableApi
-internal class Media3PlaybackGain(context: Context, private val gain: PlaybackGain) : DefaultRenderersFactory(context) {
+internal class Media3PlaybackGain(
+    context: Context,
+    private val gain: PlaybackGain,
+    private val routedAudio: Media3RoutedAudio,
+) : DefaultRenderersFactory(context) {
     override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enablePlaybackParameters: Boolean): AudioSink {
         val factory = AudioTrackAudioOutputProvider.Builder(context).build()
         val provider = object : AudioOutputProvider by factory {
@@ -29,7 +33,9 @@ internal class Media3PlaybackGain(context: Context, private val gain: PlaybackGa
 
             override fun getAudioOutput(config: AudioOutputProvider.OutputConfig): AudioOutput {
                 gain.detach()
+                routedAudio.clear()
                 val output = factory.getAudioOutput(config)
+                routedAudio.attach(config, output.audioTrack)
                 val channels = limitedPcmChannels(config.encoding, config.channelMask, config.isTunneling, config.isOffload)
                     ?: return output
                 val track = output.audioTrack

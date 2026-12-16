@@ -2235,7 +2235,8 @@ private fun PlaybackInfoRows(rows: List<Pair<String, String>>, accent: Color) {
     val tv = LocalPlayerChromeIsTv.current
     Column {
         if (rows.isEmpty()) Text("Playback details unavailable", color = Color.White, fontSize = 15.sp)
-        rows.forEach { (label, value) ->
+        rows.forEach { (key, value) ->
+            val label = if (key == ACTIVE_ANDROID_ROUTE) stringResource(R.string.player_active_android_route) else key
             var focused by remember { mutableStateOf(false) }
             Text(
                 text = "$label · $value",
@@ -2458,6 +2459,7 @@ private fun savedSoundPresetOptions(
     )
 }
 
+@Composable
 private fun audioSyncOptions(
     available: Boolean,
     facts: SoundPanelFacts,
@@ -2491,6 +2493,10 @@ private fun audioSyncOptions(
         detail = if (outputAvailable) "" else "Saved preference · ${outputMode.label}"))
     add(SheetOption("Player output · ${facts.outputLabel}", false, enabled = false, isStatus = true))
     add(SheetOption("Expected Android route · ${facts.routeLabel}", false, enabled = false, isStatus = true))
+    val routeTitle = stringResource(R.string.player_active_android_route)
+    add(SheetOption("$routeTitle · ${facts.activeRouteLabel}", false, enabled = false, isStatus = true,
+        detail = stringResource(if (facts.output?.activeRoute == null) R.string.player_active_route_unavailable
+            else R.string.player_active_route_scope)))
     if (outputModes.isNotEmpty()) {
         outputModes.forEach { mode ->
             add(

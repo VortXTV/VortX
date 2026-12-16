@@ -23,6 +23,16 @@ class PlayerPlaybackInfoTest {
         samplePlaybackInfo({ true }, s, { s }, source, route,
             { displayModeLabel(3840, 2160, 59.94f) }, { stats }).toMap()
 
+    @Test fun activeAndroidAudioRouteIsDistinctFromTheHintAndNeedsAnAdmittedInput() {
+        val routed = sound.copy(output = AudioOutputReading(encoded = true, activeRoute = AudioRouteKind.HDMI))
+        val info = rows(state, route = routed)
+        assertEquals("Bluetooth", info["Expected Android route"])
+        assertEquals("HDMI", info["Active Android audio route"])
+        assertEquals("Encoded audio", info["Player audio output"])
+        assertEquals("Unavailable", rows(state.copy(audioTracks = emptyList()), route = routed)["Active Android audio route"])
+        assertEquals("Unavailable", rows(state)["Active Android audio route"])
+    }
+
     @Test fun claimsInputAndOutputCanDisagreeWithoutAnyInferredDolbyDetails() {
         val info = rows(state)
         assertEquals("4K · Dolby Vision · ATMOS 7.1 · English audio · 4 GB", info["Source claims"])

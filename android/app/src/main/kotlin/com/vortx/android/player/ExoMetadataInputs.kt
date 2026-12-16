@@ -9,6 +9,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig
 import androidx.media3.exoplayer.source.MediaSource.MediaPeriodId
+import com.vortx.android.player.audio.AudioRouteKind
 
 /** Application-looper-owned, bounded input facts. A URL, READY state or display cannot admit facts. */
 @UnstableApi
@@ -18,8 +19,10 @@ internal class ExoMetadataInputs {
     }
     data class Context(val load: Load, val period: MediaPeriodId)
     private data class Input(val context: Context, val format: Format)
-    private data class Output(val context: Context, val atMs: Long, val device: Int?, val config: AudioTrackConfig)
+    private data class Output(val context: Context, val atMs: Long, val device: Int?, val config: AudioTrackConfig,
+                              val route: Media3RoutedAudio.Binding?, val fresh: Boolean = true)
     private var output: Output? = null
+    val routeProbe: Media3RoutedAudio.Binding? get() = output?.route
     private var load: Load? = null
     private var current: Context? = null
     private var video: Input? = null
@@ -99,25 +102,29 @@ internal class ExoMetadataInputs {
     fun clearOutput(context: Context?, released: AudioTrackConfig? = null) {
         val observed = output ?: return
         if (context != null && context != observed.context) return
-        val active = observed.config
-        if (released != null && (active.encoding != released.encoding || active.sampleRate != released.sampleRate ||
-                active.channelConfig != released.channelConfig || active.tunneling != released.tunneling ||
-                active.offload != released.offload || active.bufferSize != released.bufferSize)) return
+        if (released != null && !observed.config.matchesTrack(released)) return
         output = null
     }
-    fun output(context: Context?, atMs: Long, device: Int?, config: AudioTrackConfig) {
+    fun output(context: Context?, atMs: Long, device: Int?, config: AudioTrackConfig,
+               activeRoute: Media3RoutedAudio.Binding? = null) {
         if (context == null || context != current || !accepts(context)) return
         if (atMs < (output?.atMs ?: 0L)) return
-        output = Output(context, atMs, device, config)
+        output = Output(context, atMs, device, config, activeRoute)
     }
-    fun audioOutput(actualTag: Any?, period: Any?, routeChangedAtMs: Long, mediaDeviceId: Int?): AudioOutputReading? {
+    fun audioOutput(actualTag: Any?, period: Any?, routeChangedAtMs: Long, mediaDeviceId: Int?,
+                    live: AudioRouteKind? = routeProbe?.invoke()): AudioOutputReading? {
         val observed = output ?: return null
-        if (observed.atMs <= routeChangedAtMs || observed.device != mediaDeviceId ||
-            !acceptsPresentation(observed.context, current, actualTag, period)) {
+        if (observed.route?.current() == false || !acceptsPresentation(observed.context, current, actualTag, period)) {
             output = null
             return null
         }
-        return media3AudioReading(observed.config.encoding, observed.config.channelConfig)
+        // A route change invalidates the old hint permanently. The same AudioTrack can continue
+        // over a different output, so a fresh direct read can still show where it is routed.
+        val fresh = observed.fresh && observed.atMs > routeChangedAtMs && observed.device == mediaDeviceId
+        if (!fresh && observed.fresh) output = if (observed.route == null) null else observed.copy(fresh = false)
+        val format = media3AudioReading(observed.config.encoding, observed.config.channelConfig)
+        if (observed.route != null && live != null) return (format ?: AudioOutputReading()).copy(activeRoute = live)
+        return format.takeIf { fresh }
     }
     /** Event, playing period and actual tagged item must all identify this exact physical load. */
     fun acceptsPresentation(event: Context?, playing: Context?, actualTag: Any?, actualPeriodUID: Any?): Boolean =
