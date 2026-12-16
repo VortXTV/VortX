@@ -1,5 +1,11 @@
 package com.vortx.android.engine
 
+import com.vortx.android.sources.ResolvedPin
+import com.vortx.android.sources.SourcePin
+import com.vortx.android.sources.SourcePinOrigin
+import com.vortx.android.sources.SourcePinScope
+import com.vortx.android.sources.SourcePinStore
+import com.vortx.android.sources.SourcePrefsSnapshot
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -65,6 +71,29 @@ class ArchiveSourceTest {
         val metadata = JSONObject().put("id", "tt123").put("name", "Movie").put("type", "movie").put("trailerStreams", trailers)
         val detail = JSONObject().put("metaItems", JSONArray().put(JSONObject().put("content", ready(metadata))))
         assertEquals("ordinary", EngineState.parseMetaDetail(detail.toString())?.trailerYouTubeId)
+    }
+
+    @Test fun otherPinKeepsArchiveBelowNegativeMovieAndCannotPromoteAnArchiveOnlyProvider() {
+        val provider = groups(JSONObject().put("rarUrls", parts), movie("Film.2024.480p.CAM"), movie("Movie")).first()
+        val installed = JSONObject().put("transportUrl", provider.base)
+        val origin = SourcePinOrigin.installed("owner", listOf(installed)).getValue(provider.base)
+        val saved = SourcePin(provider.addon, "Other", "", bingeGroup = "", installation = requireNotNull(origin.token("owner")))
+        val pin = ResolvedPin(saved, SourcePinScope.ENTRY, "owner")
+        val prefs = SourcePrefsSnapshot.DEFAULT.copy(useAddonOrder = false, safetyMode = "off")
+        val (notice, low, ordinary) = provider.streams
+        assertTrue(StreamRanking.score(low, prefs) < 0 && StreamRanking.qualityLabel(low) != "Other")
+        assertEquals("Other", StreamRanking.qualityLabel(notice))
+        val group = provider.copy(pinOrigin = origin, streams = listOf(notice, low))
+        assertEquals(listOf(low, notice), StreamRanking.rankedGroups(listOf(group), prefs, pin).single().streams)
+        assertEquals(low, StreamRanking.best(listOf(group), prefs, pin))
+        val otherProvider = groups(movie("Film.2024.480p.CAM")).last()
+        val archiveOnly = group.copy(streams = listOf(notice))
+        assertEquals(listOf(otherProvider, archiveOnly), StreamRanking.rankedGroups(listOf(archiveOnly, otherProvider), prefs, pin))
+        for (bound in listOf(pin, pin.copy(scope = SourcePinScope.GLOBAL))) {
+            assertEquals(1_000_000, StreamRanking.pinBonus(ordinary, origin, bound))
+            assertFalse(SourcePinStore.matches(notice, origin, bound))
+            assertEquals(0, StreamRanking.pinBonus(notice, origin, bound))
+        }
     }
 
     @Test fun rejectInvalidAndOverBudgetParts() {

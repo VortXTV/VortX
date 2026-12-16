@@ -309,6 +309,24 @@ struct VortxCABI: VortxRuntimeABI {
             continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
         require(sorted.0.flatMap(\.streams) == [low, archive] && sorted.1 == low,
             "an unavailable archive cannot outrank an admitted low quality row")
+        let provider = "https://one.invalid/manifest.json"
+        let ordinary = try stream(#"{"name":"Movie","url":"https://fixture.invalid/unknown.mp4"}"#)
+        var otherPin = SourcePin(addon: "private", quality: "Other", flavor: "", bingeGroup: "")
+        otherPin.installation = PlaybackInstallation.pinToken(for: provider, profile: "owner")
+        let entry = ResolvedPin(pin: otherPin, scope: .entry, profile: "owner")
+        require(score(low, displayWorker.source) < 0 && StreamRanking.qualityLabel(low) != "Other"
+            && StreamRanking.qualityLabel(archive) == "Other", "fixture has a negative film and a same-provider Other notice")
+        for bound in [entry, ResolvedPin(pin: otherPin, scope: .global, profile: "owner")] {
+            require(StreamRanking.pinBonus(ordinary, addon: "private", groupID: provider, pin: bound) == 1_000_000,
+                    "an ordinary Other row keeps the saved pin")
+            require(!SourcePinStore.matches(archive, addon: "private", groupID: provider, pin: bound)
+                && StreamRanking.pinBonus(archive, addon: "private", groupID: provider, pin: bound) == 0,
+                    "an unavailable archive cannot match the saved pin")
+        }
+        let pinnedSort = StreamRanking.capturedPresentation([group([archive, low], id: provider)], preferences: displayWorker,
+            continuity: nil, pin: entry, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+        require(pinnedSort.0.flatMap(\.streams) == [low, archive] && pinnedSort.1 == low,
+                "a saved Other pin cannot float a notice above a negative-scoring film")
         let movie = SourceTitleMatch.Target(title: "Example Movie", year: 2024)
         let other = try stream(#"{"name":"Different.Film.2024.1080p.mkv","url":"https://fixture.invalid/other.mp4"}"#)
         let exact = try stream(#"{"name":"Example.Movie.2024.1080p.mkv","url":"https://fixture.invalid/exact.mp4"}"#)

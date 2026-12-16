@@ -181,6 +181,7 @@ final class SourcePinStore: ObservableObject {
     /// Whether `stream` (from `addon`) matches a resolved pin. Used by both the ranker bonus and the row
     /// badge, so the badge marks exactly the streams the pin would float to the top.
     nonisolated static func matches(_ stream: CoreStream, addon: String, groupID: String, pin: ResolvedPin) -> Bool {
+        guard stream.archive == nil else { return false }
         guard let expected = pin.pin.installation,
               PlaybackInstallation.pinToken(for: groupID, profile: pin.profile) == expected else { return false }
         switch pin.scope {

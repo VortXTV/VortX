@@ -174,6 +174,7 @@ class SourcePinStore internal constructor(
 
         /// Both ranking and the row badge require the same group provenance.
         fun matches(stream: StreamSource, origin: SourcePinOrigin?, pin: ResolvedPin): Boolean {
+            if (stream.archive != null) return false
             if (origin?.matches(pin) != true) return false
             if (pin.scope == SourcePinScope.GLOBAL) return true
             val bingeGroup = pin.pin.bingeGroup
