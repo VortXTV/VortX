@@ -4,7 +4,8 @@ cd "$(dirname "$0")/.."
 mkdir -p app/build
 work=$(mktemp -d app/build/torrent-warmup.XXXXXX)
 echo "Torrent warm-up test artefacts $work"
-inputs=(app/SourcesShared/TorrentWarmup.swift app/Tests/TorrentWarmupTests.swift)
+inputs=(app/SourcesShared/StreamingServerConnectionPolicy.swift app/SourcesShared/OwnerHistoryExactJSON.swift
+        app/SourcesShared/TorrentWarmup.swift app/Tests/TorrentWarmupTests.swift)
 hosts=(app/Sources/PlayerScreen.swift app/SourcesTV/TVPlayerView.swift)
 shasum -a 256 "${inputs[@]}" "${hosts[@]}" > "$work/inputs.before.sha256"
 nice -n 15 /usr/bin/xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization \

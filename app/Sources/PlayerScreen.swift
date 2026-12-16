@@ -7280,8 +7280,7 @@ struct PlayerScreen: View {
         presentTerminalLoadFailure()
     }
 
-    /// Warm a cold torrent before handing back to mpv: poll the embedded server's stats.json for peer
-    /// connections + bytes downloaded. mpv with reconnect=1 buffers a peerless torrent forever instead of
+    /// Warm a cold torrent using verified bytes in this file. mpv with reconnect=1 buffers a peerless torrent forever instead of
     /// erroring, so without this a torrent movie hangs at "loading" with no recovery. Bounded to 2 rounds
     /// × 90s and capped by the overall recovery deadline, so a genuinely dead torrent still surfaces the
     /// error overlay. Ported from tvOS `warmUpTorrent`.
@@ -7320,14 +7319,19 @@ struct PlayerScreen: View {
                     && resume == resumeRetryGeneration && token == coordinator.player?.activeLoadToken
                     && curURL == playback && StremioServer.base == base && StremioServer.isCustom == isCustom
             }
-            let outcome = await warmup.run(current: current) { line in
+            let outcome = await warmup.run(selectedEnabled: {
+                RemoteConfig.snapshot.isFeatureOn(TorrentWarmup.feature, default: false)
+            }, fromStart: {
+                !scrubbing && pendingLibmpvResumeSeek == nil && pendingAetherSeekProgressOwner == nil
+                    && postFrameResumeSeekWatchdogTarget == nil && retryResumeTarget() == 0
+            }, current: current) { line in
                 torrentStatus = .init(id: round, line: line)
             }
             guard current(), outcome != .retired else { return }
             torrentStatus = nil
-            if outcome == .warm {
-                srcProbe("warmUpTorrent WARM (>3MB down) -> retryLoad")
-                retryLoad(resetAutoRetries: true)   // hand the now-warm torrent back to mpv
+            if outcome == .warm || outcome == .retry {
+                srcProbe(outcome == .warm ? "torrent selected range ready" : "torrent timed retry")
+                retryLoad(resetAutoRetries: true)
             } else {
                 loadErrorMsg = "The torrent never started sending data. Try another source."
                 reconnecting = false

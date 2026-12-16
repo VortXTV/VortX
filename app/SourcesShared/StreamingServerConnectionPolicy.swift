@@ -22,6 +22,11 @@ enum StreamingServerConnectionPolicy {
         return URLSession(configuration: config)
     }()
 
+    static func accepts(_ response: URLResponse, for request: URLRequest) -> Bool {
+        guard let http = response as? HTTPURLResponse else { return false }
+        return http.statusCode == 200 && http.url == request.url
+    }
+
     /// Both the settings and transfer samplers must observe the requested listener itself.
     /// Bound bytes as they arrive, including responses with no length or a compressed body.
     static func read(_ request: URLRequest, limit: Int, session: URLSession = session) async -> Data? {
@@ -29,8 +34,7 @@ enum StreamingServerConnectionPolicy {
         do {
             let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirect())
             defer { bytes.task.cancel() }
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  http.url == request.url, response.expectedContentLength <= limit else { return nil }
+            guard accepts(response, for: request), response.expectedContentLength <= limit else { return nil }
             var data = Data()
             for try await byte in bytes {
                 guard data.count < limit, !Task.isCancelled else { return nil }

@@ -9,6 +9,18 @@ enum TorrentWarmupTests {
         let poll = TorrentWarmup(playback: playback, base: base, isCustom: false)!
         let path = "/\(hash)/stats.json"
         precondition(poll.request.url?.absoluteString == base + path + "?view=transfer")
+        let selectedURL = base + path + "?view=transfer&fileIdx=1"
+        precondition(poll.selectedRequest?.url?.absoluteString == selectedURL)
+        for bad in ["", "01", "-1", "+1", "4294967296", "2/1", "%31", "1?fileIdx=2", "1#2", "1/"] {
+            precondition(TorrentWarmup(playback: URL(string: "\(base)/\(hash)/\(bad)")!, base: base, isCustom: false) == nil)
+        }
+        for valid in ["0", "4294967295"] {
+            let file = URL(string: "\(base)/\(hash)/\(valid)")!
+            precondition(TorrentWarmup(playback: file, base: base, isCustom: false)?.selectedRequest?.url?.absoluteString
+                == base + path + "?view=transfer&fileIdx=\(valid)")
+        }
+        let moved = URL(string: "http://127.0.0.1:10001/\(hash)/1")!
+        precondition(TorrentWarmup(playback: moved, base: base, isCustom: false)?.selectedRequest == nil)
         precondition(poll.request.timeoutInterval == 4 && poll.request.httpMethod == "GET")
         precondition(TorrentWarmup(playback: URL(string: "http://localhost:10000/\(hash)/1")!, base: base, isCustom: false)?.request.url == poll.request.url)
         for bad in ["abc", String(repeating: "g", count: 40), "proxy", "%2F" + hash] {
@@ -25,6 +37,7 @@ enum TorrentWarmupTests {
         let customPlayback = URL(string: "\(customBase)/\(hash)/1")!
         let matching = TorrentWarmup(playback: customPlayback, base: customBase, isCustom: true)
         precondition(matching?.request.url?.absoluteString == customBase + path)
+        precondition(matching?.selectedRequest == nil)
         precondition(TorrentWarmup(playback: customPlayback, base: base, isCustom: true) == nil)
         precondition(TorrentWarmup(playback: remotePlayback, base: remote, isCustom: false) == nil)
         for alternate in ["http://localhost:12223", "http://127.0.0.1:12222", "https://localhost:12222"] {
@@ -41,10 +54,10 @@ enum TorrentWarmupTests {
         func response(_ status: Int, at url: URL) -> HTTPURLResponse {
             HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
         }
-        precondition(TorrentWarmup.accepts(response(200, at: poll.request.url!), for: poll.request))
-        precondition(!TorrentWarmup.accepts(response(200, at: remotePlayback), for: poll.request))
+        precondition(StreamingServerConnectionPolicy.accepts(response(200, at: poll.request.url!), for: poll.request))
+        precondition(!StreamingServerConnectionPolicy.accepts(response(200, at: remotePlayback), for: poll.request))
         for status in [206, 302, 307, 404, 500] {
-            precondition(!TorrentWarmup.accepts(response(status, at: poll.request.url!), for: poll.request))
+            precondition(!StreamingServerConnectionPolicy.accepts(response(status, at: poll.request.url!), for: poll.request))
         }
 
         func data(_ fields: String, id: String = hash, version: String = "1") -> Data {
@@ -53,18 +66,18 @@ enum TorrentWarmupTests {
         let measured = data(#""peers":2,"connecting":7,"downloaded":1048576,"downloadSpeed":0"#, id: hash.uppercased())
         let zero = data(#""peers":0,"connecting":0,"downloaded":0,"downloadSpeed":0"#)
         let unknown = data(#""peers":null,"connecting":null,"downloaded":null,"downloadSpeed":null"#)
-        precondition(poll.sample(measured).line == "Torrent · 2 connected · 7 connecting\n1 MiB available · 0 B/s")
-        precondition(poll.sample(zero).line == "Torrent · 0 connected · 0 connecting\n0 B available · 0 B/s")
+        precondition(poll.sample(measured).line == "Torrent · 2 connected · 7 connecting\n1 MiB in torrent cache · 0 B/s")
+        precondition(poll.sample(zero).line == "Torrent · 0 connected · 0 connecting\n0 B in torrent cache · 0 B/s")
         precondition(poll.sample(unknown) == .waiting)
         precondition(poll.sample(data(#""peers":null,"connecting":5,"downloadSpeed":1536"#)).line
             == "Torrent · 5 connecting\n1.5 KiB/s")
         let legacy = Data(#"{"infoHash":"\#(hash)","peers":2,"swarmConnections":9,"connectionTries":30,"downloaded":1048576,"files":[{"name":"PRIVATE"}]}"#.utf8)
-        precondition(poll.sample(legacy).line == "Torrent · 2 connected\n1 MiB available")
+        precondition(poll.sample(legacy).line == "Torrent · 2 connected\n1 MiB in torrent cache")
         precondition(poll.sample(Data(#"{"infoHash":"\#(hash)","swarmConnections":9,"peers":0,"downloadSpeed":0}"#.utf8)) == .waiting)
         precondition(!poll.sample(data(#""downloaded":3000000"#)).warm)
-        let ready = data(#""downloaded":3000001"#)
-        precondition(poll.sample(ready).warm)
-        precondition(poll.sample(Data(#"{"infoHash":"\#(hash)","downloaded":3000001,"swarmConnections":99}"#.utf8)).warm)
+        let aggregate = data(#""downloaded":3000001"#)
+        precondition(!poll.sample(aggregate).warm, "a different episode may own every cached byte")
+        precondition(!poll.sample(Data(#"{"infoHash":"\#(hash)","downloaded":3000001,"swarmConnections":99}"#.utf8)).warm)
         for bad in ["true", "null", "2", "\"1\"", "1.5"] {
             precondition(poll.sample(data(#""downloaded":3000001"#, version: bad)) == .waiting)
         }
@@ -78,12 +91,63 @@ enum TorrentWarmupTests {
         precondition(poll.sample(data(#""downloadSpeed":0.125"#)).line == "Torrent\n<1 B/s")
         precondition(poll.sample(data(#""downloaded":18446744073709551616"#)) == .waiting)
 
+        func selected(_ prefix: String, size: String = "6000000", downloaded: String = "4000000",
+                      index: String = "1", total: String = "9000000") -> Data {
+            data(#""peers":2,"connecting":0,"downloadSpeed":0,"downloaded":\#(total),"fileIdx":\#(index),"fileLength":\#(size),"fileDownloaded":\#(downloaded),"contiguous":\#(prefix)"#, version: "2")
+        }
+        let ready = selected("3000001")
+        let sibling = selected("0", downloaded: "0")
+        precondition(poll.sample(ready) == .waiting)
+        precondition(matching!.sample(ready, selected: true) == .waiting)
+        precondition(poll.sample(ready, selected: true).warm)
+        precondition(!poll.sample(sibling, selected: true).warm)
+        precondition(poll.sample(sibling, selected: true).line.contains("0 B in selected file"))
+        precondition(!poll.sample(selected("3000000"), selected: true).warm)
+        precondition(!poll.sample(ready, selected: true, fromStart: false).warm)
+        precondition(!poll.sample(selected("99", size: "100", downloaded: "99"), selected: true).warm)
+        precondition(poll.sample(selected("100", size: "100", downloaded: "100"), selected: true).warm)
+        let entire = selected("8388608", size: "9000000", downloaded: "9000000")
+        precondition(poll.sample(entire, selected: true, fromStart: false).warm)
+        for bad in [selected("0", index: "2"), selected("0", index: "1.0"), selected("0", size: "0"),
+                    selected("3000001", downloaded: "3000000"), selected("4000000", size: "3999999"),
+                    selected("8388609", size: "9000000", downloaded: "9000000"),
+                    selected("8388607", size: "9000000", downloaded: "9000000"),
+                    selected("3000001", total: "null"),
+                    selected("0", downloaded: "100", total: "99"),
+                    selected("true"), selected("\"3000001\""), selected("null"), selected("1.0"),
+                    selected("3000001e0"), selected("0", downloaded: "-0"), selected("0", size: "18446744073709551616"),
+                    selected("0,\"contiguous\":3000001"), selected("3000001,\"fileIdx\":2"),
+                    Data(repeating: 32, count: 32 * 1024) + ready] {
+            precondition(poll.sample(bad, selected: true) == .waiting)
+        }
+
         var active = true
         var lines: [String] = []
-        var replies: [Data?] = [measured, nil, ready]
-        let warm = await poll.run(current: { active }, publish: { lines.append($0) },
-                                  read: { _ in replies.removeFirst() }, pause: {})
-        precondition(warm == .warm && replies.isEmpty && lines == [poll.sample(measured).line, TorrentWarmup.Sample.waiting.line, poll.sample(ready).line])
+        var replies: [Data?] = [measured, nil, sibling, ready]
+        let warm = await poll.run(selectedEnabled: { true }, current: { active }, publish: { lines.append($0) },
+                                  read: { request in
+            precondition(request.url?.absoluteString == selectedURL)
+            return replies.removeFirst()
+        }, pause: {})
+        precondition(warm == .warm && replies.isEmpty && lines == [poll.sample(measured).line, TorrentWarmup.Sample.waiting.line,
+            poll.sample(sibling, selected: true).line, poll.sample(ready, selected: true).line])
+        let older = await poll.run(retryAfter: .distantPast, current: { true }, publish: { _ in }, read: {
+            precondition($0.url == poll.request.url)
+            return aggregate
+        }, pause: { preconditionFailure() })
+        precondition(older == .retry)
+        var seek = false
+        let resumed = await poll.run(retryAfter: .distantPast, selectedEnabled: { true }, fromStart: { !seek },
+            current: { true }, publish: { _ in }, read: { _ in seek = true; return ready }, pause: { preconditionFailure() })
+        precondition(resumed == .retry)
+        var enabled = true
+        let disabled = await poll.run(retryAfter: .distantPast, selectedEnabled: { enabled }, current: { true },
+            publish: { _ in }, read: { request in
+                if enabled { enabled = false; return ready }
+                precondition(request.url == poll.request.url)
+                return aggregate
+            }, pause: {})
+        precondition(disabled == .retry)
         lines = []
         let stale = await poll.run(current: { active }, publish: { lines.append($0) },
                                    read: { _ in active = false; return ready }, pause: {})
@@ -91,7 +155,7 @@ enum TorrentWarmupTests {
         for change in ["profile", "endpoint", "custom", "file"] {
             let capturedProfile = UUID()
             var profile = capturedProfile, server = base, isCustom = false, mounted = playback
-            let outcome = await poll.run(current: {
+            let outcome = await poll.run(selectedEnabled: { true }, current: {
                 capturedProfile == profile && server == base && !isCustom && mounted == playback
             }, publish: { lines.append($0) }, read: { _ in
                 switch change {
@@ -127,7 +191,8 @@ enum TorrentWarmupTests {
                              "resume == resumeRetryGeneration", "token == coordinator.player?.activeLoadToken",
                              "let isCustom = StremioServer.isCustom", "base: base, isCustom: isCustom)",
                              "curURL == playback", "StremioServer.base == base", "StremioServer.isCustom == isCustom",
-                             "torrentStatus?.id == round",
+                             "torrentStatus?.id == round", "TorrentWarmup.feature", "default: false", "fromStart:",
+                             "outcome == .retry", "!scrubbing", "pendingLibmpvResumeSeek == nil",
                              "!hasStartedPlaying", "!loadFailed", "guard current()", "retryLoad(resetAutoRetries: true)"] {
                 precondition(body.contains(required), "\(file) missing \(required)")
             }

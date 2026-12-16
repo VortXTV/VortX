@@ -2,6 +2,9 @@ import Foundation
 
 /// One warm-up round owns one stats endpoint. A loopback port can change on foreground resume.
 struct TorrentWarmup: Sendable {
+    static let feature = "torrentSession"
+    private static let limit = 32 * 1024
+
     struct Status {
         let id: UUID
         let line: String
@@ -10,111 +13,128 @@ struct TorrentWarmup: Sendable {
     struct Sample: Equatable {
         let line: String
         let warm: Bool
+        var needsTimedRetry = false
         static let waiting = Sample(line: "Waiting for torrent data…", warm: false)
     }
 
-    enum Outcome { case warm, cold, retired }
+    enum Outcome { case warm, retry, cold, retired }
 
     let request: URLRequest
+    let selectedRequest: URLRequest?
     private let hash: String
+    private let fileIdx: UInt32
 
     init?(playback: URL, base: String, isCustom: Bool) {
         guard let server = URLComponents(string: base), let host = server.host?.lowercased(), !host.isEmpty,
               let scheme = server.scheme?.lowercased(), ["http", "https"].contains(scheme),
-              server.port != 0, server.query == nil, server.fragment == nil,
+              server.port.map({ (1...65535).contains($0) }) ?? true, server.query == nil, server.fragment == nil,
               let mounted = URLComponents(url: playback, resolvingAgainstBaseURL: false),
-              mounted.scheme?.lowercased() == scheme else { return nil }
+              mounted.scheme?.lowercased() == scheme, mounted.query == nil, mounted.fragment == nil else { return nil }
         // Only the embedded server rebinds. A custom server can itself be on localhost.
         if isCustom {
             guard mounted.host?.lowercased() == host, mounted.port == server.port,
                   mounted.user == server.user, mounted.password == server.password else { return nil }
         } else {
             let local = ["127.0.0.1", "localhost", "::1", "[::1]"]
-            guard local.contains(host), local.contains(mounted.host?.lowercased() ?? "") else { return nil }
+            guard local.contains(host), local.contains(mounted.host?.lowercased() ?? ""),
+                  server.port != nil, let port = mounted.port, (1...65535).contains(port),
+                  server.user == nil, server.password == nil, mounted.user == nil, mounted.password == nil else { return nil }
         }
         let prefix = server.percentEncodedPath + "/"
         let path = mounted.percentEncodedPath
         guard path.hasPrefix(prefix) else { return nil }
-        let id = path.dropFirst(prefix.count).prefix { $0 != "/" }
+        let parts = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, let file = UInt32(parts[1]), String(file) == parts[1] else { return nil }
+        let id = parts[0]
         guard id.utf8.count == 40, id.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        fileIdx = file
         hash = id.lowercased()
         let suffix = isCustom ? "" : "?view=transfer"
         guard let url = URL(string: "\(base)/\(id)/stats.json\(suffix)") else { return nil }
         request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
-    }
-
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            completionHandler(nil)
+        // Preserve port-move recovery, but never transfer evidence between two listeners.
+        if !isCustom, mounted.host?.lowercased() == host, mounted.port == server.port,
+           let selected = URL(string: "\(url.absoluteString)&fileIdx=\(file)") {
+            selectedRequest = URLRequest(url: selected, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        } else {
+            selectedRequest = nil
         }
     }
 
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
-    }()
-
-    static func accepts(_ response: URLResponse, for request: URLRequest) -> Bool {
-        guard let http = response as? HTTPURLResponse else { return false }
-        return http.statusCode == 200 && http.url == request.url
-    }
-
     private static func fetch(_ request: URLRequest) async -> Data? {
-        guard let (data, response) = try? await session.data(for: request),
-              accepts(response, for: request) else { return nil }
-        return data
+        await StreamingServerConnectionPolicy.read(request, limit: limit)
     }
 
     /// Test ownership on both sides of every suspension, including a cancelled request returning nil.
     @MainActor
     func run(until deadline: Date = Date().addingTimeInterval(90),
+             retryAfter: Date = Date().addingTimeInterval(24),
+             selectedEnabled: () -> Bool = { false }, fromStart: () -> Bool = { true },
              current: () -> Bool, publish: (String) -> Void,
              read: (URLRequest) async -> Data? = fetch,
              pause: () async -> Void = { try? await Task.sleep(for: .seconds(2)) }) async -> Outcome {
         while current(), !Task.isCancelled {
             guard Date() < deadline else { return .cold }
-            let data = await read(request)
+            let selected = selectedEnabled() ? selectedRequest : nil
+            let data = await read(selected ?? request)
             guard current(), !Task.isCancelled else { return .retired }
-            let observation = sample(data)
+            guard Date() < deadline else { return .cold }
+            let observation = sample(data, selected: selected != nil && selectedEnabled(), fromStart: fromStart())
             publish(observation.line)
+            guard current(), !Task.isCancelled else { return .retired }
             if observation.warm { return .warm }
+            // Older servers and nonzero resumes have no verified range at the play head.
+            // Re-open the same mount on a timer within the player's existing two-round limit.
+            if observation.needsTimedRetry && Date() >= retryAfter { return .retry }
             await pause()
         }
         return .retired
     }
 
-    func sample(_ data: Data?) -> Sample {
-        guard let data, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (object["infoHash"] as? String)?.lowercased() == hash else { return .waiting }
-        func number(_ name: String) -> NSNumber? {
-            guard let value = object[name] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
-                  value.doubleValue.isFinite, value.doubleValue >= 0 else { return nil }
-            return value
+    func sample(_ data: Data?, selected: Bool = false, fromStart: Bool = true) -> Sample {
+        guard let data, data.count <= Self.limit, let object = try? OwnerHistoryExactJSON.Object(data),
+              (try? object.text("infoHash").lowercased()) == hash else { return .waiting }
+        func integer(_ name: String) -> UInt64? {
+            guard let token = object[name], token.count <= 20, token.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return UInt64(String(decoding: token, as: UTF8.self))
         }
-        func integer(_ name: String) -> UInt64? { number(name).flatMap { UInt64($0.stringValue) } }
         let compact = object["transferVersion"] != nil
-        guard compact ? integer("transferVersion") == 1 : object["connecting"] == nil else { return .waiting }
+        let version = integer("transferVersion")
+        var warm = false
+        var needsTimedRetry = true
+        var transfer: [String] = []
+        if version == 2 {
+            guard selected, selectedRequest != nil, integer("fileIdx") == UInt64(fileIdx),
+                  let size = integer("fileLength"), size > 0,
+                  let bytes = integer("fileDownloaded"), bytes <= size,
+                  let prefix = integer("contiguous"), prefix <= bytes, prefix <= 8_388_608,
+                  let total = integer("downloaded"), bytes <= total else { return .waiting }
+            let complete = bytes == size
+            guard !complete || prefix == min(size, 8_388_608) else { return .waiting }
+            warm = complete || (fromStart && prefix >= min(size, 3_000_001))
+            needsTimedRetry = !fromStart && bytes > 0
+            transfer.append("\(Self.quantity(Double(bytes))) in selected file")
+            transfer.append("\(Self.quantity(Double(prefix))) from start")
+        } else {
+            guard compact ? version == 1 : object["connecting"] == nil else { return .waiting }
+            if let bytes = integer("downloaded"), compact || bytes > 0 {
+                transfer.append("\(Self.quantity(Double(bytes))) in torrent cache")
+            }
+        }
 
         // The older full response includes pending attempts in swarmConnections and may
         // substitute zero for a missing live sample. Only compact zeroes are authoritative.
         var counts: [String] = []
         if let peers = integer("peers"), compact || peers > 0 { counts.append("\(peers) connected") }
         if compact, let pending = integer("connecting") { counts.append("\(pending) connecting") }
-        var transfer: [String] = []
-        let bytes = integer("downloaded")
-        if let bytes, compact || bytes > 0 { transfer.append("\(Self.quantity(Double(bytes))) available") }
-        if let speed = number("downloadSpeed")?.doubleValue, speed <= Double(UInt64.max), compact || speed > 0 {
+        if let raw = object["downloadSpeed"], raw.count <= 48, let speed = Double(String(decoding: raw, as: UTF8.self)),
+           speed.isFinite, speed >= 0, speed <= Double(UInt64.max), compact || speed > 0 {
             transfer.append("\(Self.quantity(speed))/s")
         }
         guard !counts.isEmpty || !transfer.isEmpty else { return .waiting }
-        // The available bytes span the whole torrent, never an estimate of playback buffer.
         let title = (["Torrent"] + counts).joined(separator: " · ")
         let line = title + (transfer.isEmpty ? "" : "\n" + transfer.joined(separator: " · "))
-        return Sample(line: line, warm: (bytes ?? 0) > 3_000_000)
+        return Sample(line: line, warm: warm, needsTimedRetry: needsTimedRetry)
     }
 
     private static func quantity(_ bytes: Double) -> String {

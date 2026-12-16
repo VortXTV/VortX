@@ -9235,8 +9235,8 @@ struct TVPlayerView: View {
     /// torrent engine. A cold swarm needs tens of seconds before its first useful
     /// bytes (22s TTFB measured on a WELL-seeded torrent), and early reads come
     /// back truncated, so mpv fails its demux instantly and the quick auto-retries
-    /// burn out in seconds. Poll the engine's stats until a few MB are actually
-    /// down, narrating peer count and speed, then hand mpv the URL again.
+    /// burn out in seconds. Poll for the selected file's verified prefix while
+    /// showing peer count and speed, then hand mpv the URL again.
     private func warmUpTorrent() {
         let base = StremioServer.base
         let isCustom = StremioServer.isCustom
@@ -9269,14 +9269,19 @@ struct TVPlayerView: View {
                     && resume == resumeRetryGeneration && token == coordinator.player?.activeLoadToken
                     && curURL == playback && StremioServer.base == base && StremioServer.isCustom == isCustom
             }
-            let outcome = await warmup.run(current: current) { line in
+            let outcome = await warmup.run(selectedEnabled: {
+                RemoteConfig.snapshot.isFeatureOn(TorrentWarmup.feature, default: false)
+            }, fromStart: {
+                !scrubbing && inFlightSeekTarget == nil && pendingLibmpvResumeSeek == nil
+                    && pendingAetherSeekProgressOwner == nil && postFrameResumeSeekWatchdogTarget == nil
+                    && recoveryResumeTarget() == 0
+            }, current: current) { line in
                 torrentStatus = .init(id: round, line: line)
             }
             guard current(), outcome != .retired else { return }
             torrentStatus = nil
-            if outcome == .warm {
-                plog.info("torrent warm, handing back to mpv")
-                DiagnosticsLog.log("player", "torrent warm, reloading")
+            if outcome == .warm || outcome == .retry {
+                DiagnosticsLog.log("player", outcome == .warm ? "torrent selected range ready" : "torrent timed retry")
                 retryLoad(resetAutoRetries: true)
             } else {
                 loadErrorMsg = "The torrent never started sending data. Try another source."
