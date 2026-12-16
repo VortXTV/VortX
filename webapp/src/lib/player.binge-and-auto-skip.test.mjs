@@ -1150,3 +1150,52 @@ test("Escape reaches an editor without dismissing the open player menu or closin
   assert.equal(menu.hidden, false);
   assert.equal(player.isPlayerOpen(), true);
 });
+
+for (const replacement of [false, true]) {
+  test("close unloads the actual direct video after its host is " + (replacement ? "replaced" : "removed"), async () => {
+    const media = await playEpisode("detached");
+    const calls = [];
+    media.pause = () => { media.paused = true; calls.push("pause"); };
+    media.removeAttribute = name => { if (name === "src") calls.push("clear"); };
+    media.load = () => { calls.push("unload"); };
+    const replacementHost = document.createElement("div");
+    const other = videoElement();
+    other.pause = () => calls.push("other");
+    replacementHost.appendChild(other);
+    host.remove();
+    state.host = replacement ? replacementHost : null;
+    try {
+      player.close();
+      assert.deepEqual(calls, ["pause", "clear", "unload"]);
+      assert.equal(replacementHost.querySelector("video"), other, "replacement video stays mounted");
+      assert.equal(replacementHost.classList.contains("hidden"), false);
+      media.dispatchEvent(new FakeEvent("timeupdate"));
+      media.dispatchEvent(new FakeEvent("ended"));
+      assert.deepEqual(state.progress, []);
+    } finally {
+      state.host = host;
+      host.innerHTML = "";
+      document.body.appendChild(host);
+      player.close();
+    }
+  });
+}
+
+test("events queued by the previous video cannot repaint its replacement or a closed player", async () => {
+  const retired = await playEpisode("first");
+  const active = await playEpisode("second");
+  active.currentTime = 100;
+  active.dispatchEvent(new FakeEvent("timeupdate"));
+  const snapshot = () => [$("pl-cur").textContent, $("pl-play").getAttribute("aria-label"), $("pl-vol").value];
+  const before = snapshot();
+  const late = () => {
+    for (const type of ["timeupdate", "progress", "durationchange", "pause", "play", "playing", "seeked",
+      "ratechange", "volumechange", "loadedmetadata", "seeking", "ended"]) retired.dispatchEvent(new FakeEvent(type));
+  };
+  retired.volume = 0;
+  late();
+  assert.deepEqual(snapshot(), before);
+  assert.ok(state.progress.every(([id]) => id === "second"));
+  player.close();
+  assert.doesNotThrow(late);
+});

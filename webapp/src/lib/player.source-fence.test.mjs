@@ -114,6 +114,20 @@ test("late callbacks from a destroyed HLS instance cannot recover, play, or adva
   assert.equal(current.video.plays, 0); assert.equal(current.starts, 1);
 });
 
+test("an import that completes after host removal cannot create a worker", async () => {
+  const host = state.host;
+  const workers = state.instances.length;
+  try {
+    const pending = player.play("https://media.test/removed.m3u8", "Removed");
+    state.host = null;
+    await pending;
+    assert.equal(state.instances.length, workers);
+  } finally {
+    state.host = host;
+    player.close();
+  }
+});
+
 test("a removed host cannot keep an HLS worker or write progress after close", async () => {
   const host = state.host;
   let advances = 0;

@@ -186,6 +186,8 @@ function teardownMedia(host: HTMLElement | null): void {
     audioGestureCleanup();
     audioGestureCleanup = null;
   }
+  // A host can be detached or replaced while a source loads. Retire only the mounted video.
+  const prev = controller?.video ?? host?.querySelector<HTMLVideoElement>("video");
   controller?.dispose();
   controller = null;
   subAbort?.abort();
@@ -208,7 +210,6 @@ function teardownMedia(host: HTMLElement | null): void {
   }
   // Removing a <video> from the DOM does not pause it in Chrome; stop and unload it explicitly so it does
   // not keep decoding (and firing timeupdate -> recordProgress) in the background after teardown.
-  const prev = host?.querySelector<HTMLVideoElement>("video");
   if (prev) {
     prev.pause();
     prev.removeAttribute("src");
@@ -332,7 +333,7 @@ async function mountAndLoad(
   // to a newer source); it must ignore its advance request once its generation is stale so it can't skip past
   // the source now playing. See sourceGen.
   const myGen = ++sourceGen;
-  const isCurrentSource = () => myToken === playToken && myGen === sourceGen;
+  const isCurrentSource = () => myToken === playToken && myGen === sourceGen && el(PLAYER_HOST_ID) === host;
   const guard = opts.continuity;
   const ownsPlay = () => isCurrentSource() && sessionProgressAdmission() && (!guard || guard.current());
   playedHeight = null;
@@ -785,7 +786,7 @@ async function mountAndLoad(
     !!vid.canPlayType("application/vnd.apple.mpegurl");
   if (!preferNative) {
     const mod = await import("hls.js");
-    if (!ownsPlay()) return; // closed or replaced while the lazy import was pending
+    if (!ownsPlay() || host.querySelector("video") !== vid) return; // closed or replaced during import
     if ((automaticRetry && opts.badSourceAutoRetry?.() === false) ||
         (guard && requiredHeight !== null && !guard.automatic())) {
       if (guard) guard.choose();
@@ -2188,7 +2189,7 @@ function showError(host: HTMLElement, message: string): void {
  *  desktop native session, which shares this host, so route changes and Escape stop mpv too. */
 export function close(): void {
   if (nativePlaybackOwned()) releaseNative();
-  const host = el(PLAYER_HOST_ID);
+  const host = controller?.host ?? el(PLAYER_HOST_ID);
   const launcher = playerLauncher;
   playerLauncher = null;
   const restoreFocus = launcher?.isConnected && host?.contains(document.activeElement) &&

@@ -156,6 +156,8 @@ export interface PlayerControlsCtx {
 }
 
 export interface PlayerController {
+  readonly host: HTMLElement;
+  readonly video: HTMLVideoElement;
   gamepadTarget(): HTMLElement | null;
   gamepad(event: ControllerInputEvent): boolean;
   isPrompting(): boolean;
@@ -236,6 +238,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let previewTime: number | null = null;
   let previewSource: string | undefined;
   let disposed = false;
+  // pause() and load() can queue events after the next source has reused the same control IDs.
+  const mediaListeners: [string, EventListener][] = [];
+  const onMedia = (type: string, listener: EventListener, options?: AddEventListenerOptions) => {
+    video.addEventListener(type, listener, options);
+    mediaListeners.push([type, listener]);
+  };
   let openMenu: "settings" | "subs" | null = null;
   let sleepTimer = 0;
   let sleepMins = 0;
@@ -495,7 +503,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   window.addEventListener?.("pagehide", cancelSeek);
   document.addEventListener("visibilitychange", cancelSeek);
   const cancelSeekEvents = ["emptied", "seeking", "ended", "loadstart", "durationchange"];
-  for (const event of cancelSeekEvents) video.addEventListener(event, cancelSeek);
+  for (const event of cancelSeekEvents) onMedia(event, cancelSeek);
 
   // ---- volume ----
   const volSlider = $<HTMLInputElement>("pl-vol")!;
@@ -747,7 +755,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     cancelCountdown();
   });
   // A seek the viewer makes starts any countdown again from where playback lands.
-  video.addEventListener("seeking", () => {
+  onMedia("seeking", () => {
     keepAutoSkip(invalidatePendingAutoSkip(autoSkip, video.currentTime));
   });
 
@@ -1744,8 +1752,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stage.addEventListener("lostpointercapture", releasePointer);
   const stopEvents = ["ended", "emptied", "error", "loadstart", "seeking", "waiting"];
   const zoomResets = ["emptied", "error", "loadstart", "enterpictureinpicture"];
-  for (const event of zoomResets) video.addEventListener(event, resetZoom);
-  for (const event of stopEvents) video.addEventListener(event, endHold);
+  for (const event of zoomResets) onMedia(event, resetZoom);
+  for (const event of stopEvents) onMedia(event, endHold);
   document.addEventListener("keyup", releaseKey, true);
   document.addEventListener("focusin", focusChanged);
   document.addEventListener("visibilitychange", endHold);
@@ -1856,8 +1864,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     renderChannels();
   };
   if (ctx.liveChannel) {
-    video.addEventListener("playing", showChannels);
-    for (const event of [...stopEvents, "pause"]) video.addEventListener(event, hideChannels);
+    onMedia("playing", showChannels);
+    for (const event of [...stopEvents, "pause"]) onMedia(event, hideChannels);
   }
 
   // ---- buffering spinner ----
@@ -1874,9 +1882,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     renderTime();
     renderSkip();
   };
-  video.addEventListener("timeupdate", onTime);
-  video.addEventListener("progress", renderProgress);
-  video.addEventListener("seeked", renderStay);
+  onMedia("timeupdate", onTime);
+  onMedia("progress", renderProgress);
+  onMedia("seeked", renderStay);
   const refreshMoments = () => {
     if (!disposed && moments && openMenu === "settings") {
       momentNotice = "";
@@ -1907,9 +1915,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     renderer.refresh();
   };
   window.addEventListener?.("storage", refreshViewer);
-  video.addEventListener("loadedmetadata", refreshSpeed);
+  onMedia("loadedmetadata", refreshSpeed);
   // A source can reset the initial rate before the first frame. Never fight later device changes on resume.
-  video.addEventListener("playing", () => syncSpeed(true), { once: true });
+  onMedia("playing", () => syncSpeed(true), { once: true });
   window.addEventListener?.("vortx:profile-changed", refreshSpeed);
   window.addEventListener?.("vortx:addons-changed", refreshSpeed);
   const offSpeed = onSessionAuthority(() => {
@@ -1921,37 +1929,37 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const afterAdmission = () => queueMicrotask(refreshMoments);
   const momentEvents = ["durationchange", "resize", "error", "emptied", "ended"];
   if (moments) {
-    for (const event of momentEvents) video.addEventListener(event, refreshMoments);
-    video.addEventListener("playing", afterAdmission);
-    video.addEventListener("seeked", afterAdmission);
+    for (const event of momentEvents) onMedia(event, refreshMoments);
+    onMedia("playing", afterAdmission);
+    onMedia("seeked", afterAdmission);
   }
-  video.addEventListener("durationchange", () => {
+  onMedia("durationchange", () => {
     syncSpeed();
     renderStay();
     renderProgress();
     renderTime();
   });
-  video.addEventListener("play", () => {
+  onMedia("play", () => {
     renderPlay();
     show();
   });
-  video.addEventListener("pause", () => {
+  onMedia("pause", () => {
     endHold();
     renderPlay();
     show();
   });
-  video.addEventListener("volumechange", () => {
+  onMedia("volumechange", () => {
     renderVolume();
     // A manual unmute (or the media becoming audible again) retires the tap-to-unmute pill.
     if (!video.muted) hideUnmute();
   });
-  video.addEventListener("ratechange", () => {
+  onMedia("ratechange", () => {
     renderTime();
     if (openMenu === "settings") buildSettingsMenu();
   });
-  video.addEventListener("waiting", onWaiting);
-  video.addEventListener("playing", onPlaying);
-  video.addEventListener("canplay", onPlaying);
+  onMedia("waiting", onWaiting);
+  onMedia("playing", onPlaying);
+  onMedia("canplay", onPlaying);
 
   // Identity only, polled once a frame. Check the viewer and source at the actual press below.
   const gamepadTarget = () => {
@@ -2043,6 +2051,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   if (stage.isConnected && !host.contains(document.activeElement)) stage.focus({ preventScroll: true });
 
   return {
+    host, video,
     gamepadTarget,
     gamepad,
     isPrompting: stillWatching.isPrompting,
@@ -2095,15 +2104,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     },
     dispose() {
       disposed = true;
+      for (const [type, listener] of mediaListeners) video.removeEventListener(type, listener);
+      mediaListeners.length = 0;
       scaling?.dispose();
       hideChannels();
       for (const release of releaseChannelButtons) release();
-      video.removeEventListener("playing", showChannels);
-      for (const event of [...stopEvents, "pause"]) video.removeEventListener(event, hideChannels);
       cancelSeek();
       keys.dispose();
       stage.removeEventListener("click", outsideSeek, true);
-      for (const event of cancelSeekEvents) video.removeEventListener(event, cancelSeek);
       document.removeEventListener("focusin", outsideSeek);
       window.removeEventListener?.("blur", cancelSeek);
       window.removeEventListener?.("pagehide", cancelSeek);
@@ -2120,8 +2128,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       resetZoom();
       zoomOutput.dispose();
       for (const event of zoomTrackEvents) video.textTracks?.removeEventListener?.(event, checkZoomOutput);
-      for (const event of zoomResets) video.removeEventListener(event, resetZoom);
-      for (const event of stopEvents) video.removeEventListener(event, endHold);
       document.removeEventListener("keyup", releaseKey, true);
       document.removeEventListener("focusin", focusChanged);
       document.removeEventListener("visibilitychange", endHold);
@@ -2129,11 +2135,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       window.removeEventListener?.("pagehide", endHold);
       offSpeed();
       offMoments?.();
-      if (moments) {
-        for (const event of momentEvents) video.removeEventListener(event, refreshMoments);
-        video.removeEventListener("playing", afterAdmission);
-        video.removeEventListener("seeked", afterAdmission);
-      }
       window.removeEventListener?.("storage", refreshViewer);
       window.removeEventListener?.("vortx:profile-changed", refreshSpeed);
       window.removeEventListener?.("vortx:addons-changed", refreshSpeed);

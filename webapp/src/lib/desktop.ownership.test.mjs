@@ -70,6 +70,7 @@ function closePlayer() {
     endSessionMemory: () => undefined,
     document: { fullscreenElement: null },
     PLAYER_HOST_ID: "player",
+    controller: null,
     playerLauncher: null,
     manualAudio: null,
     playToken: 0,
