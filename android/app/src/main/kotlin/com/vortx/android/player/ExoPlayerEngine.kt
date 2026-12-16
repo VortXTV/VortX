@@ -454,6 +454,71 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     internal fun serverReadKey(lease: com.vortx.android.mediaserver.MediaServerPlayback): Any? =
         if (holdsServerFile(lease)) ServerRead(embeddedReferenceLoad, player.currentTracks, ownedSubtitle) else null
 
+    private var serverVideoOverride: TrackSelectionOverride? = null
+
+    private fun clearServerVideoOverride() {
+        val ours = serverVideoOverride ?: return
+        serverVideoOverride = null
+        val parameters = player.trackSelectionParameters
+        if (parameters.overrides[ours.mediaTrackGroup] == ours) {
+            player.trackSelectionParameters = parameters.buildUpon().clearOverride(ours.mediaTrackGroup).build()
+        }
+    }
+
+    private fun serverVideoMatches(decoded: Format?, selected: Format): Boolean =
+        decoded == selected || decoded != null && !selected.id.isNullOrBlank() && selected.id == decoded.id &&
+            selected.sampleMimeType == decoded.sampleMimeType && selected.width == decoded.width &&
+            selected.height == decoded.height
+
+    /** A manual choice among video tracks already exposed by this original file's progressive reader. */
+    internal fun serverVideoChoices(
+        lease: MediaServerPlayback, reviewed: Any, display: android.view.Display?, current: () -> Boolean,
+    ): List<ServerVideoChoice> {
+        if (lease.editionHandle == null || serverReadKey(lease) != reviewed) return emptyList()
+        val tracks = player.currentTracks
+        val decoded = activeInputFormats().first ?: return emptyList()
+        val previous = serverVideoOverride
+        fun ownsChoice() = serverVideoOverride === previous && serverReadKey(lease) == reviewed &&
+            _state.value.startupEvidence == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME &&
+            activeInputFormats().first == decoded &&
+            player.trackSelectionParameters.overrides.values.filter { it.mediaTrackGroup.type == C.TRACK_TYPE_VIDEO } ==
+                listOfNotNull(previous)
+        if (tracks.groups.size > 256 || !ownsChoice()) return emptyList()
+        val inputs = mutableListOf<ServerVideoInput>()
+        val groups = mutableSetOf<androidx.media3.common.TrackGroup>()
+        for ((index, group) in tracks.groups.withIndex()) {
+            if (group.type != C.TRACK_TYPE_VIDEO) continue
+            if (group.length != 1 || group.isAdaptiveSupported || inputs.size == 16 ||
+                !groups.add(group.mediaTrackGroup)) return emptyList()
+            val format = group.getTrackFormat(0)
+            if (format.roleFlags !in listOf(0, C.ROLE_FLAG_MAIN, C.ROLE_FLAG_ALTERNATE)) return emptyList()
+            if (group.isTrackSelected(0) && !serverVideoMatches(decoded, format)) return emptyList()
+            val range = videoInputRange(format)
+            val eligible = group.getTrackSupport(0) == C.FORMAT_HANDLED &&
+                (range != PlaybackDynamicRange.DOLBY_VISION || dolbyVisionCodec(format.codecs) != null)
+            inputs += ServerVideoInput(index, format.width, format.height, range, group.isTrackSelected(0),
+                eligible, format.cryptoType == C.CRYPTO_TYPE_NONE && format.drmInitData == null)
+        }
+        fun choices() = serverVideoAlternatives(inputs) { serverDisplaySupport(display, it) }
+        return buildList {
+            if (previous != null) {
+                add(ServerVideoChoice("Automatic video track", "Let the player choose again") {
+                    if (current() && ownsChoice()) clearServerVideoOverride()
+                })
+            }
+            for (track in choices()) {
+                val number = inputs.indexOf(track) + 1
+                add(ServerVideoChoice("Video track $number", track.detail) select@{
+                    if (!current() || !ownsChoice() || track !in choices()) return@select
+                    val group = tracks.groups[track.group].mediaTrackGroup
+                    val next = TrackSelectionOverride(group, 0)
+                    serverVideoOverride = next
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().setOverrideForType(next).build()
+                })
+            }
+        }
+    }
+
     /** Match actual decoder inputs and selected groups. A native selector is never a server track ID. */
     internal fun jellyfinTextEvidence(lease: MediaServerPlayback, state: PlayerState): JellyfinTextEvidence? {
         val key = serverReadKey(lease) ?: return null
@@ -534,10 +599,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                 when (group.type) {
                     C.TRACK_TYPE_VIDEO -> {
                         val selected = group.getTrackFormat(index)
-                        val matches = decodedVideo == selected || decodedVideo != null &&
-                            !selected.id.isNullOrBlank() && selected.id == decodedVideo.id &&
-                            selected.sampleMimeType == decodedVideo.sampleMimeType && selected.width == decodedVideo.width &&
-                            selected.height == decodedVideo.height
+                        val matches = serverVideoMatches(decodedVideo, selected)
                         video = if (video != null || support == ServerSupport.HANDLED && !matches)
                             ServerSupport.UNKNOWN else support
                     }
@@ -596,9 +658,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         return selector
     }
 
-    private fun activeMetadata(): PlaybackMetadata {
-        val (video, audio) = activeInputFormats()
-        val range = when {
+    private fun videoInputRange(video: Format?): PlaybackDynamicRange =
+        when {
             video?.sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_DOLBY_VISION ->
                 PlaybackDynamicRange.DOLBY_VISION
             video?.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> PlaybackDynamicRange.PQ
@@ -606,6 +667,10 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             video?.colorInfo?.colorTransfer == C.COLOR_TRANSFER_SDR -> PlaybackDynamicRange.SDR
             else -> PlaybackDynamicRange.UNKNOWN
         }
+
+    private fun activeMetadata(): PlaybackMetadata {
+        val (video, audio) = activeInputFormats()
+        val range = videoInputRange(video)
         return PlaybackMetadata(video?.width ?: 0, video?.height ?: 0, range,
             audioSelected = audio != null, audioLanguage = audio?.language,
             audioTrackId = audio?.let(::matchingAudioTrackId),
@@ -684,6 +749,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
 
     private fun load(playable: Playable, playWhenReady: Boolean, remountPositionMs: Long? = null) {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true) return
+        clearServerVideoOverride()
         serverWatch?.cancel()
         serverWatch = null
         serverInterrupted = false

@@ -321,6 +321,7 @@ internal fun PlayerChrome(
     onSelectEnginePreference: (PlayerEngineRouter.Override) -> Unit = {},
     /// The guarded snapshot is available only while this mount owns the open Info sheet.
     playbackInfo: () -> List<Pair<String, String>> = { emptyList() },
+    serverVideoChoices: List<ServerVideoChoice> = emptyList(),
     serverStereoTrack: () -> PlayerTrack? = { null },
     /// Hardware / software decode toggle (mpv-only; hidden on the Dolby Vision player). Software is the
     /// escape hatch for green / garbled frames; Hardware (mediacodec) stays the default.
@@ -785,6 +786,12 @@ internal fun PlayerChrome(
             ControlSheet.QUALITY -> ControlSelectionSheet(
                 title = qualityTitle,
                 options = buildList {
+                    if (!sourceSwitching && !episodeSwitchPending && serverVideoChoices.isNotEmpty()) {
+                        add(SheetOption("Other video tracks in this file", false, enabled = false, isHeader = true))
+                        for (choice in serverVideoChoices) {
+                            add(SheetOption(choice.label, false, detail = choice.detail, onPick = choice.choose))
+                        }
+                    }
                     if (sourceSwitching) {
                         add(SheetOption(if (episodeSwitchPending) stringResource(R.string.player_episode_switching) else switchingSource,
                             false, enabled = false, isStatus = true))
@@ -1579,6 +1586,7 @@ internal fun PlayerChrome(
                     options = buildList {
                         add(SheetOption("Close", false))
                         if (server != null && rows.isNotEmpty() && !sourceSwitching) {
+                            if (serverVideoChoices.isNotEmpty()) add(review("Video tracks", ControlSheet.QUALITY))
                             if (state.audioTracks.isNotEmpty()) add(review("Audio", ControlSheet.AUDIO))
                             add(review("Subtitles", ControlSheet.SUBTITLE))
                             if (sourceOptions.any { !playerSourceIsCurrent(it, currentSource) })

@@ -3354,7 +3354,7 @@ fun PlayerScreen(
     }
     val serverFile = serverLease
     val serverRead = if (serverFile != null && (controlSheet.value == ControlSheet.INFO ||
-            controlSheet.value == ControlSheet.AUDIO) && evidenceActive())
+            controlSheet.value == ControlSheet.AUDIO || controlSheet.value == ControlSheet.QUALITY) && evidenceActive())
         (engine as? ExoPlayerEngine)?.serverReadKey(serverFile) else null
     fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && evidenceActive() &&
         (serverFile == null || (serverRead != null && serverMountMatches(serverFile, sourceSwitchState.playable.playbackLease,
@@ -3373,6 +3373,14 @@ fun PlayerScreen(
     // Reading output in Info never authorises the audio settings actions. A replacement sheet, load,
     // device or track discards the old sample, including during paused playback.
     val diagnosticsView = androidx.compose.ui.platform.LocalView.current
+    val serverVideoChoices = if (serverFile != null && serverRead != null && engine is ExoPlayerEngine &&
+        controlSheet.value != ControlSheet.AUDIO && jellyfinPlayback(serverFile) != null) {
+        val display = diagnosticsView.display
+        engine.serverVideoChoices(serverFile, serverRead, display) {
+            controlSheet.value == ControlSheet.QUALITY && display === diagnosticsView.display &&
+                jellyfinPlayback(serverFile) != null
+        }
+    } else emptyList()
     val (soundFacts, infoRows) = if (soundPanelActive() || playbackInfoActive()) {
         val sheet = controlSheet.value
         val selected = playerState.audioTracks.singleOrNull { it.selected }?.id
@@ -4059,6 +4067,7 @@ fun PlayerScreen(
             },
             // Recheck ownership before handing the current sample to either host.
             playbackInfo = { if (playbackInfoActive()) infoRows else emptyList() },
+            serverVideoChoices = serverVideoChoices,
             serverStereoTrack = {
                 if (serverFile?.editionHandle == null || serverRead == null || controlSheet.value != ControlSheet.AUDIO ||
                     engine !is ExoPlayerEngine || engine.serverReadKey(serverFile) != serverRead) null

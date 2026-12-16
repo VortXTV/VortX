@@ -35,6 +35,34 @@ internal data class ServerFormats(
     val video: ServerSupport, val audio: ServerTrack?, val caption: ServerTrack?, val overlay: Boolean,
 )
 
+internal data class ServerVideoInput(
+    val group: Int, val width: Int, val height: Int, val range: PlaybackDynamicRange,
+    val selected: Boolean, val supported: Boolean, val clear: Boolean,
+) {
+    val detail: String get() = "$width × $height · " + when (range) {
+        PlaybackDynamicRange.SDR -> "SDR"
+        PlaybackDynamicRange.PQ -> "HDR (PQ)"
+        else -> range.label ?: "Unknown"
+    }
+}
+
+internal class ServerVideoChoice(val label: String, val detail: String, val choose: () -> Unit)
+
+internal fun serverVideoAlternatives(
+    videos: List<ServerVideoInput>, advertised: (PlaybackDynamicRange) -> Boolean?,
+): List<ServerVideoInput> {
+    if (videos.size !in 2..16 || videos.count { it.selected } != 1 || videos.any { !it.clear || it.group !in 0..255 } ||
+        videos.map { it.group }.toSet().size != videos.size) return emptyList()
+    return videos.filter { track ->
+        !track.selected && track.supported && track.width in 160..16384 && track.height in 90..16384 &&
+            when (track.range) {
+                PlaybackDynamicRange.UNKNOWN -> false
+                PlaybackDynamicRange.SDR -> true
+                else -> advertised(track.range) == true
+            }
+    }
+}
+
 /** Offer only an unambiguous, supported alternative in the same file and audio role. */
 internal fun PlayerState.serverStereoAlternative(): PlayerTrack? {
     if (hasError || hasEnded || engineFallbackReason != null ||
