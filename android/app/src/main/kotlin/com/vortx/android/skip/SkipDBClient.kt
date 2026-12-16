@@ -2,6 +2,7 @@ package com.vortx.android.skip
 
 import com.vortx.android.player.extras.SkipEditPolicy.Submission
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -104,7 +105,7 @@ object SkipDBClient {
         configured: () -> Destinations = { Destinations.configured() },
         cache: SkipTimestampStore? = SkipTimestampService.storeOrNull(),
         transport: suspend (String, Map<String, String>, String, () -> Boolean) -> SkipHttp.Result = { url, headers, body, allowed ->
-            SkipHttp.request("POST", url, headers, body, SkipHttp.SUBMIT_TIMEOUT_MS, submissionAllowed = allowed)
+            SkipHttp.requestOnIO("POST", url, headers, body, SkipHttp.SUBMIT_TIMEOUT_MS, submissionAllowed = allowed)
         },
     ): Report = supervisorScope {
         suspend fun send(leg: Destination): Outcome {
@@ -120,19 +121,22 @@ object SkipDBClient {
             val endpoint = runCatching { URL(url) }.getOrNull() ?: return Outcome.INVALID
             if (endpoint.userInfo != null || endpoint.ref != null || endpoint.query != null) return Outcome.INVALID
             val headers = if (key == null) emptyMap() else mapOf("Authorization" to "Bearer $key")
-            val reply = try {
-                outcome(transport(url, headers, edit.body(primary), allowed))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // A timed-out POST may have arrived. Never retry it implicitly or surface raw errors.
-                Outcome.UNCERTAIN
+            // Consume the response on IO before cancellation can discard a queued UI continuation.
+            return withContext(Dispatchers.IO) {
+                val reply = try {
+                    outcome(transport(url, headers, edit.body(primary), allowed))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A timed-out POST may have arrived. Never retry it implicitly or surface raw errors.
+                    Outcome.UNCERTAIN
+                }
+                if (cache != null && (reply == Outcome.SUBMITTED || reply == Outcome.APPROVED || reply == Outcome.DUPLICATE)) {
+                    // Complete only this local cache change if the editor closed after the reply.
+                    withContext(NonCancellable) { invalidate(cache, edit, leg, destinations) }
+                }
+                reply
             }
-            if (cache != null && (reply == Outcome.SUBMITTED || reply == Outcome.APPROVED || reply == Outcome.DUPLICATE)) {
-                // Complete only this local cache change if the editor closed after the reply.
-                withContext(NonCancellable) { invalidate(cache, edit, leg, destinations) }
-            }
-            return reply
         }
         Report(destinations.enabled.map { leg -> async { Receipt(leg, send(leg)) } }.awaitAll())
     }

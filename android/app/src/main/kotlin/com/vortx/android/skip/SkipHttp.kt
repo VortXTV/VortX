@@ -2,6 +2,7 @@ package com.vortx.android.skip
 
 import com.vortx.android.net.VortXEdgeAuth
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -36,10 +37,16 @@ internal object SkipHttp {
         val isSuccess: Boolean get() = status in 200..299
     }
 
-    /// Perform an HTTP request with an optional JSON [body]. [headers] are set verbatim. Returns the status
-    /// + response body (reading the error stream on a non-2xx so an error JSON stays available). Runs on
-    /// [Dispatchers.IO]. Signs for gated VortX hosts via [VortXEdgeAuth] (no-op for third-party hosts).
+    /// Reads can be abandoned on return to the caller. POSTs must settle the receipt first.
     suspend fun request(
+        method: String,
+        urlString: String,
+        headers: Map<String, String> = emptyMap(),
+    ): Result = withContext(Dispatchers.IO) { requestOnIO(method, urlString, headers) }
+
+    /// Run on the caller's IO dispatcher. A nested withContext could discard a completed
+    /// submission when the editor closes between reading the response and invalidating the cache.
+    suspend fun requestOnIO(
         method: String,
         urlString: String,
         headers: Map<String, String> = emptyMap(),
@@ -47,9 +54,9 @@ internal object SkipHttp {
         timeoutMs: Int = READ_TIMEOUT_MS,
         submissionAllowed: (() -> Boolean)? = null,
         open: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
-    ): Result = withContext(Dispatchers.IO) {
+    ): Result {
         var connection: HttpURLConnection? = null
-        try {
+        return try {
             connection = open(URL(urlString)).apply {
                 requestMethod = method.uppercase()
                 if (submissionAllowed != null) {
@@ -70,21 +77,21 @@ internal object SkipHttp {
             // set and BEFORE the body is written / the response is read, per the signer's contract.
             if (submissionAllowed == null || urlString == SUBMISSION_URL) VortXEdgeAuth.sign(connection)
             if (submissionAllowed != null) {
-                coroutineContext.ensureActive()
-                if (!submissionAllowed()) return@withContext Result(CANCELLED, "")
+                currentCoroutineContext().ensureActive()
+                if (!submissionAllowed()) return Result(CANCELLED, "")
             }
             if (body != null) {
                 val stream = connection.outputStream
                 // Connecting can block. Recheck before the first body byte. A denied fixed-length
                 // stream is disconnected by finally, without closing it as a completed submission.
                 if (submissionAllowed != null) {
-                    coroutineContext.ensureActive()
-                    if (!submissionAllowed()) return@withContext Result(CANCELLED, "")
+                    currentCoroutineContext().ensureActive()
+                    if (!submissionAllowed()) return Result(CANCELLED, "")
                 }
                 stream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
             val status = connection.responseCode
-            if (submissionAllowed != null && status in 300..399) return@withContext Result(status, "")
+            if (submissionAllowed != null && status in 300..399) return Result(status, "")
             val stream = if (status in 200..399) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             Result(status, text)

@@ -1,7 +1,13 @@
 package com.vortx.android.skip
 
 import com.vortx.android.player.extras.SkipEditPolicy.Submission
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -9,6 +15,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.CoroutineContext
 
 class SkipEditCacheTest {
     @get:Rule val directory = TemporaryFolder()
@@ -65,6 +76,78 @@ class SkipEditCacheTest {
         assertNull(reopened.entry(community))
         assertNull(reopened.entry(otherKey))
         assertEquals(old.introEstimateMs, reopened.introEstimate(worker))
+    }
+
+    @Test fun closingEditorOnReturnFromNetworkRetiresOnlyTheAcceptedCut() = runBlocking {
+        val primary = SkipDBClient.Destinations(null, null, null)
+        for (accepted in listOf(true, false)) {
+            val file = directory.newFile()
+            val cache = SkipTimestampStore(file)
+            for (key in listOf(worker, community)) cache.store(old, key)
+            val editor = Job(coroutineContext.job)
+            val responseRead = AtomicBoolean()
+            val ui = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    // Simulate disposal while the IO completion is queued for the original dispatcher.
+                    if (responseRead.compareAndSet(true, false)) editor.cancel()
+                    Dispatchers.Default.dispatch(context, block)
+                }
+            }
+            val action = launch(ui + editor) {
+                SkipDBClient.submit(edit, primary, { editor.isActive }, { primary }, cache) { _, _, _, _ ->
+                    withContext(Dispatchers.IO) {
+                        val result = if (accepted) SkipHttp.Result(201, """{"status":"approved"}""")
+                            else SkipHttp.Result(403, "")
+                        responseRead.set(true)
+                        result
+                    }
+                }
+                error("disposed editor received a report")
+            }
+            action.join()
+            assertTrue(action.isCancelled)
+            assertTrue(editor.isCancelled)
+            val reopened = SkipTimestampStore(file)
+            assertEquals(old.takeUnless { accepted }, cache.entry(worker))
+            assertEquals(old.introEstimateMs.takeUnless { accepted }, reopened.introEstimate(worker))
+            assertEquals(old.introEstimateMs, reopened.introEstimate(community))
+        }
+    }
+
+    @Test fun disposalBeforeBodyPreventsPostAndDisposalAfterBodyPreservesApproval() = runBlocking {
+        val primary = SkipDBClient.Destinations(null, null, null)
+        for (early in listOf(true, false)) {
+            val file = directory.newFile()
+            val cache = SkipTimestampStore(file)
+            cache.store(old, worker)
+            val editor = Job(coroutineContext.job)
+            val output = ByteArrayOutputStream()
+            val action = launch(editor) {
+                SkipDBClient.submit(edit, primary, { true }, { primary }, cache) { _, headers, body, allowed ->
+                    SkipHttp.requestOnIO("POST", "https://fixture.invalid/skip", headers, body,
+                        submissionAllowed = allowed) { url ->
+                        object : HttpURLConnection(url) {
+                            override fun connect() {}
+                            override fun usingProxy() = false
+                            override fun getOutputStream(): ByteArrayOutputStream {
+                                if (early) editor.cancel()
+                                return output
+                            }
+                            override fun getResponseCode() = 201
+                            override fun getInputStream() = ByteArrayInputStream("""{"status":"approved"}""".toByteArray())
+                            override fun disconnect() { if (!early) editor.cancel() }
+                        }
+                    }
+                }
+                error("disposed editor received a report")
+            }
+            action.join()
+            assertTrue(action.isCancelled)
+            assertTrue(editor.isCancelled)
+            assertEquals(early, output.size() == 0)
+            assertEquals(old.takeIf { early }, cache.entry(worker))
+            assertEquals(old.introEstimateMs.takeIf { early }, SkipTimestampStore(file).introEstimate(worker))
+        }
     }
 
     @Test fun olderResponseCannotResurrectAnEditOrDiscardANeighbor() = runBlocking {

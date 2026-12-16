@@ -18,6 +18,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.util.concurrent.ConcurrentLinkedQueue
 
 class SkipDBSubmissionTest {
     private val all = Destinations("community-test", "https://mirror.invalid", "mirror-test")
@@ -86,7 +87,7 @@ class SkipDBSubmissionTest {
         assertEquals("Send to VortX · Community · Custom", all.summary(film))
         assertEquals("Send to VortX", none.summary(film))
         for (mask in 0..7) {
-            val sent = mutableListOf<Int>()
+            val sent = ConcurrentLinkedQueue<Int>()
             val result = SkipDBClient.submit(film, all, { true }, { all }) { url, headers, body, _ ->
                 val i = listOf("skip.vortx.tv", "api.skipdb.tv", "mirror.invalid").indexOf(URL(url).host)
                 sent += i
@@ -204,14 +205,14 @@ class SkipDBSubmissionTest {
             }
         }
         val headers = mapOf("Authorization" to "Bearer synthetic")
-        assertEquals(307, SkipHttp.request("POST", destination, headers, "test", submissionAllowed = { true }, open = open).status)
+        assertEquals(307, SkipHttp.requestOnIO("POST", destination, headers, "test", submissionAllowed = { true }, open = open).status)
         assertEquals(listOf("provider.invalid"), opened)
         assertEquals("test", output.toString())
-        SkipHttp.request("POST", destination, headers, "forbidden", submissionAllowed = { false }, open = open)
+        SkipHttp.requestOnIO("POST", destination, headers, "forbidden", submissionAllowed = { false }, open = open)
         assertEquals("test", output.toString())
         disconnected = false
         revokeOnOpen = true
-        val retired = SkipHttp.request("POST", destination, headers, "late", submissionAllowed = { allowed }, open = open)
+        val retired = SkipHttp.requestOnIO("POST", destination, headers, "late", submissionAllowed = { allowed }, open = open)
         assertEquals("test", output.toString())
         assertEquals(SkipHttp.CANCELLED, retired.status)
         assertTrue(disconnected)
