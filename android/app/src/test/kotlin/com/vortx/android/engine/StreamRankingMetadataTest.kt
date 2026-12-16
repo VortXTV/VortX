@@ -2,6 +2,8 @@ package com.vortx.android.engine
 
 import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.SourcePrefsSnapshot
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -85,6 +87,58 @@ class StreamRankingMetadataTest {
         assertEquals(1080, StreamRanking.knownResolution(row("Movie 1080 Seeds 2160 | Peers 7")))
         assertEquals(720, StreamRanking.knownResolution(row("Movie 720p Seeds 42 | Peers 2160")))
         assertEquals(720, StreamRanking.knownResolution(row("Movie 720p Peers: 2160")))
+    }
+
+    @Test fun wrappedCountsAndSizesRemainMeasurementsWithinOneField() {
+        val wraps = listOf("Seeders:\n2160", "👤\n2160", "👤️:\r\n2160", "Seeds:\n2160")
+        for (label in wraps) {
+            val item = row("720p 200 MB $label")
+            assertEquals(label, 2160, StreamRanking.seedersForSort(item))
+            assertEquals(label, "720p", StreamRanking.qualityLabel(item))
+            assertTrue(label, StreamRanking.passesUserFilters(item, strict))
+            assertEquals(0, StreamRanking.continuityBonus(item, "2160p"))
+        }
+        val item = row("720p 2160\nMB")
+        assertEquals(2160.0 / 1024, StreamRanking.sizeForSort(item), 0.0)
+        assertEquals("720p", StreamRanking.qualityLabel(item))
+    }
+
+    @Test fun pairedSwarmCountsAreNotBareQualityLabels() {
+        assertEquals(720, StreamRanking.knownResolution(row("720p 2160 seeders 7 peers")))
+        assertEquals(720, StreamRanking.knownResolution(row("720p 7 seeders 2160 peers")))
+        assertEquals(1080, StreamRanking.knownResolution(row("1080 Seeders: 2160")))
+        assertEquals(1080, StreamRanking.knownResolution(row("1080 Seeds 2160 | Peers 7")))
+    }
+
+    @Test fun independentAddOnFieldsCannotCompleteAnUnfinishedMeasurement() {
+        val streamRows = JSONArray()
+            .put(JSONObject().put("name", "Peers").put("description", "1080").put("infoHash", "a".repeat(40)))
+            .put(JSONObject().put("name", "Series").put("title", "Seeders:").put("infoHash", "b".repeat(40))
+                .put("behaviorHints", JSONObject().put("filename", "2160.mkv")))
+        val entry = JSONObject().put("request", JSONObject().put("base", "https://fixture.invalid/manifest.json"))
+            .put("content", JSONObject().put("type", "Ready").put("content", streamRows))
+        val data = JSONObject().put("streams", JSONArray().put(entry)).toString()
+        val parsed = EngineState.parseStreamGroups(data).single().streams
+        val separate = listOf(
+            parsed[0] to 1080,
+            parsed[1] to 2160,
+            row("👤").copy(quality = "2160") to 2160,
+            row("Seeders:").copy(quality = "1080") to 1080,
+            row("MB").copy(title = "1080") to 1080,
+            row("MB").copy(title = "1080.mkv") to 1080,
+            row("Seeders: {count}").copy(quality = "1080") to 1080,
+            row("Seeders:").copy(quality = "{value}", filename = "2160.mkv") to 2160,
+        )
+        for ((item, height) in separate) {
+            val expected = if (height == 2160) 4000 else height
+            assertEquals(item.title, expected, StreamRanking.knownResolution(item))
+            assertEquals(expected, StreamRanking.resolutionRank(item))
+            assertEquals(if (height == 2160) "4K" else "1080p", StreamRanking.qualityLabel(item))
+            assertTrue(StreamRanking.comparisonTokens(item).first.startsWith("${height}p"))
+            assertEquals(800, StreamRanking.continuityBonus(row("${height}p"), StreamRanking.signature(item)))
+            assertEquals(-1, StreamRanking.seedersForSort(item))
+            assertEquals(0.0, StreamRanking.sizeForSort(item), 0.0)
+        }
     }
 
     @Test fun actualSizeAndSeedersStillSortAndScore() {

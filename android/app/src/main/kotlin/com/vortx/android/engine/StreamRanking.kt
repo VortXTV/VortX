@@ -1480,14 +1480,31 @@ object StreamRanking {
         return text
     }
 
-    /// The given stream fields joined and lowercased, cleaned the way [qualityText] reads a whole stream.
-    private fun cleanedText(fields: List<String?>): String {
-        var text = fields.filterNotNull()
-            .joinToString(" ")
-            .lowercase()
-            .replace("\uFE0F", "") // strip the emoji variation selector so "bolt+VS16" matches a bare bolt
-        text = stripTemplateBlobs(text)
-        return re("""\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])""").replace(text, "")
+    // A line break inside a field may wrap a measurement. Separate fields cannot complete
+    // one another, e.g. a description ending in "Seeders:" and a file named "2160.mkv".
+    private val countTail = Regex("""(?:👤|(?<![a-z0-9])(?:seed(?:er)?s?|peers?|leechers?))[:\s\p{Zs}]*\z""")
+    private val unitHead = Regex("""^[\s\p{Zs}]*(?:[gm]i?b|seed(?:er)?s|peers?|leechers?)(?![a-z0-9])""")
+    private val containerExtension = Regex("""\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])""")
+
+    private fun couldJoinMeasurement(left: String, right: String): Boolean {
+        val first = right.firstOrNull { !it.isWhitespace() } ?: return false
+        val last = left.lastOrNull { !it.isWhitespace() } ?: return false
+        if (first.isDigit()) return !last.isDigit() && countTail.containsMatchIn(left)
+        return last.isDigit() && unitHead.containsMatchIn(right)
+    }
+
+    /// Clean first so stripping an extension or template cannot reveal a new measurement
+    /// across fields. Keep ordinary joined signatures intact for keyword and continuity checks.
+    private fun cleanedText(fields: List<String?>): String = buildString {
+        var previous: String? = null
+        for (raw in fields) {
+            if (raw == null) continue
+            val text = stripTemplateBlobs(raw.lowercase().replace("\uFE0F", ""))
+            val field = if ('.' in text) containerExtension.replace(text, "") else text
+            if (previous != null) append(if (couldJoinMeasurement(previous, field)) " | " else " ")
+            append(field)
+            if (previous == null || field.isNotBlank()) previous = field
+        }
     }
 
     /// Remove add-on template blobs (any `{ … }` run) before classification. Bounded passes so a
@@ -1535,13 +1552,15 @@ object StreamRanking {
 
     private val heightToken = Regex("""(?<![a-z0-9])(2160|1440|1080|720|576|540|480)p?(?![a-z0-9])""").toPattern()
     private val measurementSuffix = Regex(
-        """(?:\.[0-9]+)?[\p{Zs}\t]*[gm]i?b(?![a-z0-9])""" +
-            // "2160 seeders" is a count. "1080 Seeders: 2160" still has a bare 1080 height.
-            """|[\p{Zs}\t]+(?:seed(?:er)?s|peers?|leechers?)(?![a-z0-9]|[\p{Zs}\t]*[:0-9])""",
+        """(?:\.[0-9]+)?[\p{Zs}\s]*[gm]i?b(?![a-z0-9])""" +
+            // Counts can precede both names ("2160 seeders 7 peers") or follow them
+            // ("1080 Seeds 2160 | Peers 7" still starts with a bare height).
+            """|[\p{Zs}\s]+seed(?:er)?s[\p{Zs}\s]+[0-9]+[\p{Zs}\s]+(?:peers?|leechers?)(?![a-z0-9]|[\p{Zs}\s]*[:0-9])""" +
+            """|[\p{Zs}\s]+(?:seed(?:er)?s|peers?|leechers?)(?![a-z0-9]|[\p{Zs}\s]*[:0-9])""",
         RegexOption.IGNORE_CASE,
     ).toPattern()
     private val countLabel = Regex(
-        """(?<![a-z0-9])(?:seed(?:er)?s?[\p{Zs}\t]*:[\p{Zs}\t]*|(?:peers?|leechers?)[:\p{Zs}\t]+)[0-9]+|""" +
+        """(?<![a-z0-9])(?:seed(?:er)?s?[\p{Zs}\s]*:[\p{Zs}\s]*|(?:peers?|leechers?)[:\p{Zs}\s]+)[0-9]+|""" +
             DISPLAY_SEEDERS, RegexOption.IGNORE_CASE,
     ).toPattern()
 
@@ -1549,8 +1568,7 @@ object StreamRanking {
     private fun measuredNumber(text: String, start: Int, end: Int): Boolean {
         if (end < text.length && measurementSuffix.matcher(text).region(end, text.length).lookingAt()) return true
         var before = start
-        while (before > 0 && (text[before - 1] == ':' || text[before - 1] == '\t' ||
-                text[before - 1].category == CharCategory.SPACE_SEPARATOR)) before--
+        while (before > 0 && (text[before - 1] == ':' || text[before - 1].isWhitespace())) before--
         if (before > 0 && text[before - 1] == '\uFE0F') before--
         if (before >= 2 && text.startsWith("👤", before - 2)) return true
         var word = before
