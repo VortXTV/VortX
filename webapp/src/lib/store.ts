@@ -745,9 +745,12 @@ function rawCW(target = mediaTarget()): CWEntry[] {
       }
       for (const alternate of view.episodeAlternatesByProfile?.[profile.id]?.[row.id] ?? []) {
         if (alternate.type !== row.type) continue;
-        // Keep the title that won the native projection even when an identity link
-        // supplies a different provider's episode. Both keys must honor a dismissal.
-        const next = fromNative({ ...alternate, id: row.id });
+        // An opaque video ID is unique only within its original title. Check that
+        // provider's marks before promoting the episode to the visible title.
+        const original = fromNative(alternate);
+        if (original.id !== row.id && (isTombstoned(original, localTombstones) ||
+            isTombstoned(original, pendingRemovals, true))) continue;
+        const next = { ...original, id: row.id };
         if (!isTombstoned(next, finishes)) { remote.push(next); break; }
       }
     }

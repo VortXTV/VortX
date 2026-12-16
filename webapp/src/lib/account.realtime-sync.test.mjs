@@ -1388,6 +1388,40 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.deepEqual(await server.read(), original);
   });
 
+  for (const action of ["finish", "dismiss"]) await t.test(`linked opaque episode honors a prior TMDB ${action} after IMDb wins`, async () => {
+    await clean();
+    const s = makeSession(), doc = hostDoc(s), owner = doc.nativeSync.ownerProfileId;
+    const watch = doc.nativeSync.watches[owner], stamp = Math.floor(now / 1000) - 120;
+    const tmdb = "tmdb:545454", imdb = "tt545454", earlier = imdb + ":1:2", later = "video-five";
+    const prior = action === "finish" ? later : tmdb + ":1:3";
+    const context = { type: "series", name: "Synthetic", metaId: tmdb, durationMs: 100000, updatedAt: stamp };
+    watch.log = { [prior]: { resume_ms: 41000, resume_at: stamp } };
+    watch.contexts = { [prior]: { ...context, videoId: prior } };
+    const server = await startNative(s, doc);
+    assert.equal(store.cwResumeId(tmdb), prior);
+    if (action === "finish") store.recordProgress({ ...context, id: tmdb, resumeId: prior }, 95, 100);
+    else store.clearProgress(tmdb);
+    assert.equal(store.cwResumeId(tmdb), null);
+
+    watch.identityLinks = [[tmdb, imdb]];
+    watch.log = { [later]: { resume_ms: 41000, resume_at: stamp }, [earlier]: { resume_ms: 31000, resume_at: stamp + 30 } };
+    watch.contexts = { [later]: { ...context, videoId: later }, [earlier]: { ...context, metaId: imdb, videoId: earlier } };
+    assert.ok(account.applySyncDoc(doc));
+    assert.equal(store.cwResumeId(imdb), earlier);
+    store.recordProgress({ ...context, id: imdb, resumeId: earlier }, 95, 100);
+    assert.equal(store.cwPosition(later), 0, "the promoted display ID must not erase the alternate's original marker");
+    if (action === "finish") {
+      await advance(5000);
+      watch.log[later].resume_at = Math.floor(now / 1000) - 2;
+      watch.log[earlier].resume_at = Math.floor(now / 1000) - 1;
+      account.applySyncDoc(doc);
+      store.recordProgress({ ...context, id: imdb, resumeId: earlier }, 95, 100);
+      assert.equal(store.cwResumeId(imdb), later, "a genuine later rewatch is still eligible");
+      assert.equal(store.cwPosition(later), 41);
+    }
+    assert.equal(server.puts.length, 0);
+  });
+
   const progressSlots = (s) => ["03-own-A", "04-own-B"].map((prefix) => {
     const sample = nativeFixture.ownSlotCases.find(row => row.source.startsWith(prefix));
     const doc = structuredClone(sample.document), owner = doc.nativeSync.ownerProfileId, viewer = sample.playback.profileId;
