@@ -1099,15 +1099,16 @@ internal class NativeCatalogRepository(
     private suspend fun fetchHome(session: VortxNativeSession, read: VortxNativeRead, selection: HomeLoad): List<Catalog> {
         val specs = catalogs(read).filter { canLoad(it, emptySet()) }
         val pages = session.load("board", read.owner, specs.map { it.request() to listOf(it.addon) })
-        requireAnySettled(pages)
-        val cursors = specs.zip(pages).associate { (spec, page) -> spec.key to CatalogCursor(session, spec, page) }
         val parsedRows = EngineState.parseCatalogs(board(pages, registry(read), read, "board"), specs.associate { it.key to it.title }).associateBy { it.id }
-        val rows = specs.mapNotNull { spec ->
-            val cursor = cursors.getValue(spec.key)
-            // The presentation decoder omits empty rows; retain this cursor when policy filtered
-            // the entire raw page, otherwise an allowed later page becomes unreachable.
-            val row = parsedRows[spec.key] ?: if (cursor.more) Catalog(spec.key, spec.title, emptyList()) else return@mapNotNull null
-            HomePage(read.owner, spec, row.copy(hasNextPage = cursor.more, pageGeneration = cursor.generation), cursor)
+        val rows = specs.zip(pages).mapNotNull { (spec, page) ->
+            val cursor = CatalogCursor(session, spec, page)
+            val failed = page.groups.isNotEmpty() && page.groups.none { it.status == "ready" }
+            // Keep a source-scoped action for policy-hidden pages and initial failures.
+            val row = parsedRows[spec.key] ?: if (cursor.more || failed) {
+                Catalog(spec.key, spec.title, emptyList(), type = spec.type)
+            } else return@mapNotNull null
+            HomePage(read.owner, spec, row.copy(hasNextPage = cursor.more || failed, pageGeneration = cursor.generation,
+                pagePrompt = if (failed) CatalogPagePrompt.RETRY else null), cursor)
         }
         return session.publish("board", read.owner, pages) {
             val current = Catalog("continue", "Continue Watching", cw(session.read()))
@@ -1147,19 +1148,20 @@ internal class NativeCatalogRepository(
         val previous = synchronized(this) {
             val entry = homePages[catalog.id] ?: return@attempt Unit
             check(entry.owner == read.owner && entry.cursor.mount.get() === session) { "Native catalog changed" }
-            if (!entry.cursor.more || entry.cursor.loading || entry.cursor.generation != catalog.pageGeneration) return@attempt Unit
+            if (!entry.catalog.hasNextPage || entry.cursor.loading || entry.catalog.pageGeneration != catalog.pageGeneration) return@attempt Unit
             entry.cursor.loading = true
             entry
         }
         val slot = "board:${catalog.id}"
         try {
-            val page = session.load(slot, read.owner,
-                listOf(previous.spec.request(listOf("skip" to previous.cursor.offset.toString())) to listOf(previous.spec.addon))).single()
+            val extra = if (previous.cursor.offset == 0) emptyList() else listOf("skip" to previous.cursor.offset.toString())
+            val page = session.load(slot, read.owner, listOf(previous.spec.request(extra) to listOf(previous.spec.addon))).single()
             requireSettled(page)
             val next = EngineState.parseCatalogs(board(listOf(page), listOf(previous.spec.addon), read, slot)).flatMap { it.items }
             val cursor = CatalogCursor(session, previous.spec, page, previous.cursor)
-            val updated = previous.catalog.copy(items = (previous.catalog.items + next).distinctBy { it.type to it.id },
-                hasNextPage = cursor.more, pageGeneration = cursor.generation)
+            val items = (previous.catalog.items + next).distinctBy { it.type to it.id }
+            val updated = previous.catalog.copy(items = items, hasNextPage = cursor.more, pageGeneration = cursor.generation,
+                pagePrompt = if (cursor.more && items.size == previous.catalog.items.size) CatalogPagePrompt.CONTINUE else null)
             session.publish(slot, read.owner, listOf(page)) {
                 synchronized(this) {
                     check(sessionProvider() === session && homePages[catalog.id] === previous) { "Native catalog reload superseded page" }
@@ -1168,6 +1170,20 @@ internal class NativeCatalogRepository(
                 homePageChanges.tryEmit(Unit)
             }
             Unit
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            // Preserve the exact cursor but retire any queued end event from the previous render.
+            session.owned(read.owner) {
+                synchronized(this) {
+                    if (sessionProvider() === session && homePages[catalog.id] === previous) {
+                        homePages[catalog.id] = previous.copy(catalog = previous.catalog.copy(
+                            pageGeneration = java.util.UUID.randomUUID(), pagePrompt = CatalogPagePrompt.RETRY))
+                        homePageChanges.tryEmit(Unit)
+                    }
+                }
+            }
+            throw error
         } finally { synchronized(this) { previous.cursor.loading = false } }
     }
     override suspend fun loadMoreHomeRows() = attempt { session(); Unit } // all available catalogs already loaded

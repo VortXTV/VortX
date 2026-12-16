@@ -184,7 +184,7 @@ fun RailHeader(title: String, eyebrow: String? = null, modifier: Modifier = Modi
 private const val CONTINUE_WATCHING_ROW_ID = "continue"
 
 internal fun showEmptyCatalogContinuation(catalog: Catalog, nativeMode: Boolean = true): Boolean =
-    nativeMode && catalog.hasNextPage && catalog.items.isEmpty()
+    nativeMode && catalog.hasNextPage && (catalog.items.isEmpty() || catalog.pagePrompt != null)
 
 internal fun posterMenuFor(catalog: Catalog): PosterCardMenu = when {
     catalog.readOnly -> PosterCardMenu.NONE
@@ -228,7 +228,7 @@ fun PosterRail(
         }
         if (onEndReached != null && showEmptyCatalogContinuation(catalog)) {
             androidx.compose.material3.TextButton(onClick = onEndReached, modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
-                androidx.compose.material3.Text("Continue catalog")
+                androidx.compose.material3.Text(catalog.pagePrompt?.label ?: "Continue catalog")
             }
         }
         // Measure the actual rail viewport so compact phones/narrow tablets use the compact ladder while
@@ -252,7 +252,7 @@ fun PosterRail(
                 horizontalArrangement = Arrangement.spacedBy(geometry.cardGap.dp),
             ) {
                 itemsIndexed(catalog.items, key = { _, item -> "${item.type.name}|${item.id}" }) { index, item ->
-                    if (onEndReached != null && index == catalog.items.lastIndex) {
+                    if (onEndReached != null && catalog.pagePrompt == null && index == catalog.items.lastIndex) {
                         LaunchedEffect(catalog.engineIndex, catalog.items.size, item.type, item.id) {
                             onEndReached()
                         }

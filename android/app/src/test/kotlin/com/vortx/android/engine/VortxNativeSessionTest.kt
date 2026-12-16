@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.model.CatalogPagePrompt
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.PlaybackContext
@@ -96,6 +97,7 @@ class VortxNativeSessionTest {
         var emptyStreams = false
         var failedStreams = false
         var failedCatalog = ""
+        val catalogVisits = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String?>>())
         var catalogPage: ((String?) -> JSONArray)? = null
         val catalogSkips = java.util.Collections.synchronizedList(mutableListOf<String>())
         override fun makeCancellation() = object : VortxResourceCancellation { override fun cancel() {}; override fun close() {} }
@@ -103,6 +105,7 @@ class VortxNativeSessionTest {
             val input = JSONObject(requestJson); val request = input.getJSONObject("request")
             if (request.getString("id") == "slow" || request.getJSONArray("extra").toString().contains("slow")) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
             val skip = request.getJSONArray("extra").let { extras -> (0 until extras.length()).map { extras.getJSONArray(it) }.find { it.getString(0) == "skip" }?.getString(1) }
+            if (request.getString("resource") == "catalog") catalogVisits += request.getString("id") to skip
             if (skip != null) catalogSkips += skip
             val content = when {
                 request.getString("resource") != "catalog" -> fixture.getJSONObject(request.getString("resource"))
@@ -523,6 +526,76 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun `a Home page hidden by profile policy leaves a manual continuation after existing cards`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { skip -> when (skip) {
+                null -> catalogTitles("first")
+                "1" -> catalogTitles("hidden", "hidden2")
+                else -> catalogTitles("later")
+            } }
+        }
+        catalogFixture(transport, setOf("hidden", "hidden2")).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val first = repo.home().getOrThrow().single { it.title == "popular" }
+            repo.loadHomeRowNextPage(first).getOrThrow()
+            val hidden = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.id == first.id }
+            assertEquals(first.items, hidden.items)
+            assertEquals(CatalogPagePrompt.CONTINUE, hidden.pagePrompt)
+            repo.loadHomeRowNextPage(hidden).getOrThrow()
+            val later = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.id == first.id }
+            assertEquals(listOf("first", "later"), later.items.map { it.id })
+            assertNull(later.pagePrompt)
+            assertEquals(listOf("1", "3"), transport.catalogSkips)
+        }
+    }
+
+    @Test fun `Home retries only its failed first source and keeps the working peer generation`() = runBlocking {
+        val transport = Transport().apply {
+            failedCatalog = "broken"
+            catalogPage = { catalogTitles("first") }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val rows = repo.home().getOrThrow()
+            val good = rows.single { it.title == "popular" }
+            val failed = rows.single { it.title == "broken" }
+            assertTrue(failed.items.isEmpty() && failed.hasNextPage)
+            assertEquals(CatalogPagePrompt.RETRY, failed.pagePrompt)
+            transport.failedCatalog = ""
+            transport.catalogVisits.clear()
+            repo.loadHomeRowNextPage(failed).getOrThrow()
+            val after = withTimeout(3000) { repo.homeUpdates().first() }.rows
+            assertEquals(good, after.single { it.id == good.id })
+            assertEquals("first", after.single { it.id == failed.id }.items.single().id)
+            repo.loadHomeRowNextPage(failed).getOrThrow()
+            assertEquals(listOf("broken" to null), transport.catalogVisits)
+        }
+    }
+
+    @Test fun `Home retry keeps raw skip and cards but refuses a duplicate end event from before the error`() = runBlocking {
+        val transport = Transport().apply {
+            catalogPage = { skip -> if (skip == null) catalogTitles("first", "first") else catalogTitles("second") }
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val good = repo.home().getOrThrow().single { it.title == "popular" }
+            transport.failedCatalog = "popular"
+            assertTrue(repo.loadHomeRowNextPage(good).isFailure)
+            val failed = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.id == good.id }
+            assertNotEquals(good.pageGeneration, failed.pageGeneration)
+            assertEquals(CatalogPagePrompt.RETRY, failed.pagePrompt)
+            assertEquals(good.items, failed.items)
+            transport.failedCatalog = ""
+            repo.loadHomeRowNextPage(good).getOrThrow()
+            assertEquals(listOf("2"), transport.catalogSkips)
+            repo.loadHomeRowNextPage(failed).getOrThrow()
+            assertEquals(listOf("2", "2"), transport.catalogSkips)
+            val recovered = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.id == good.id }
+            assertEquals(listOf("first", "second"), recovered.items.map { it.id })
+            assertNull(recovered.pagePrompt)
+        }
+    }
+
     @Test fun `catalog home stale and duplicate end events never advance a replacement row`() = runBlocking {
         val transport = Transport().apply {
             failedCatalog = "broken"
@@ -533,8 +606,8 @@ class VortxNativeSessionTest {
         }
         catalogFixture(transport).use { session ->
             val repo = NativeCatalogRepository { session }
-            val old = repo.home().getOrThrow().last()
-            val current = repo.home().getOrThrow().last()
+            val old = repo.home().getOrThrow().single { it.title == "popular" }
+            val current = repo.home().getOrThrow().single { it.title == "popular" }
             assertEquals(listOf("a", "b"), current.items.map { it.id })
             val held = async(Dispatchers.Default) { repo.loadHomeRowNextPage(current) }
             try {
@@ -557,15 +630,15 @@ class VortxNativeSessionTest {
         }
         catalogFixture(transport).use { session ->
             val repo = NativeCatalogRepository { session }
-            val original = repo.home().getOrThrow().last()
+            val original = repo.home().getOrThrow().single { it.title == "popular" }
             repo.ensureLiveCatalogsLoaded().getOrThrow()
-            val browse = withTimeout(3000) { repo.homeUpdates().first() }.rows.last()
-            val home = withTimeout(3000) { repo.homeUpdates().first() }.rows.last()
+            val browse = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.title == "popular" }
+            val home = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.title == "popular" }
             repo.loadHomeRowNextPage(original).getOrThrow()
             assertEquals(listOf("1"), transport.catalogSkips)
             assertEquals(original.pageGeneration, browse.pageGeneration)
             assertEquals(browse.pageGeneration, home.pageGeneration)
-            val later = withTimeout(3000) { repo.homeUpdates().first() }.rows.last()
+            val later = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.title == "popular" }
             assertEquals(listOf("first", "second"), later.items.map { it.id })
             assertNotEquals(original.pageGeneration, later.pageGeneration)
         }
@@ -580,9 +653,9 @@ class VortxNativeSessionTest {
             catalogFixture(transport).use { second ->
                 var current = first
                 val repo = NativeCatalogRepository { current }
-                val before = withTimeout(3000) { repo.homeUpdates().first() }.rows.last()
+                val before = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.title == "popular" }
                 current = second
-                val after = withTimeout(3000) { repo.homeUpdates().first() }.rows.last()
+                val after = withTimeout(3000) { repo.homeUpdates().first() }.rows.single { it.title == "popular" }
                 assertNotEquals(before.pageGeneration, after.pageGeneration)
                 repo.loadHomeRowNextPage(before).getOrThrow()
                 assertTrue(transport.catalogSkips.isEmpty())
@@ -634,8 +707,8 @@ class VortxNativeSessionTest {
             val repo = NativeCatalogRepository { session }
             val stats = WatchStatsModel(repo)
             stats.load(); assertNull(stats.state.value.error)
-            assertEquals("Fixture Series", repo.home().getOrThrow().last().items.single().name)
-            val homeRow = repo.home().getOrThrow().last()
+            assertEquals("Fixture Series", repo.home().getOrThrow().single { it.title == "popular" }.items.single().name)
+            val homeRow = repo.home().getOrThrow().single { it.title == "popular" }
             assertTrue(homeRow.hasNextPage)
             repo.loadHomeRowNextPage(homeRow).getOrThrow()
             repo.loadHomeRowNextPage(homeRow).getOrThrow()

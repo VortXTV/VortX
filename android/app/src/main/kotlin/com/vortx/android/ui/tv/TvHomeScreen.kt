@@ -472,7 +472,7 @@ private fun TvCatalogRow(
         catalog.statusMessage?.let { Text(it, style = VortXTheme.type.label, modifier = Modifier.padding(horizontal = TvDimens.edge)) }
         if (onEndReached != null && showEmptyCatalogContinuation(catalog)) {
             GlassButton(onClick = onEndReached, modifier = Modifier.padding(horizontal = TvDimens.edge)) {
-                Text("Continue catalog")
+                Text(catalog.pagePrompt?.label ?: "Continue catalog")
             }
         }
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -483,7 +483,7 @@ private fun TvCatalogRow(
                 horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
             ) {
                 itemsIndexed(visibleItems, key = { _, it -> tvHomeItemKey(it) }) { i, item ->
-                    if (onEndReached != null && i == visibleItems.lastIndex) {
+                    if (onEndReached != null && catalog.pagePrompt == null && i == visibleItems.lastIndex) {
                         LaunchedEffect(catalog.engineIndex, visibleItems.size, tvHomeItemKey(item)) {
                             onEndReached()
                         }
@@ -600,7 +600,7 @@ private fun TvCatalogWall(
                         val seeAllFocus = remember(catalog.id) { FocusRequester() }
                         TvCatalogHeader(catalog, edgePadding = false, onSeeAll = { onBrowseCatalog(catalog, seeAllFocus) }, seeAllFocus = seeAllFocus)
                         if (showEmptyCatalogContinuation(catalog)) {
-                            GlassButton(onClick = { onLoadRowPage(catalog) }) { Text("Continue catalog") }
+                            GlassButton(onClick = { onLoadRowPage(catalog) }) { Text(catalog.pagePrompt?.label ?: "Continue catalog") }
                         }
                     }
                     val visibleItems = tvHomeItems(catalog.items)
@@ -608,7 +608,7 @@ private fun TvCatalogWall(
                         items = visibleItems,
                         key = { _, item -> "wall|${catalog.id}|${tvHomeItemKey(item)}" },
                     ) { itemIndex, item ->
-                        if (catalog.hasNextPage && itemIndex == visibleItems.lastIndex) {
+                        if (catalog.hasNextPage && catalog.pagePrompt == null && itemIndex == visibleItems.lastIndex) {
                             LaunchedEffect(catalog.engineIndex, visibleItems.size, tvHomeItemKey(item)) {
                                 onLoadRowPage(catalog)
                             }

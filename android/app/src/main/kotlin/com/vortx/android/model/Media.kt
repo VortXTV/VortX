@@ -215,6 +215,9 @@ data class MetaItem(
     val resumeLabel: String? get() = resumeSeconds?.let { resumeTimecode(it) }
 }
 
+/** An explicit action when reaching the last visible card cannot safely trigger another fetch. */
+enum class CatalogPagePrompt(val label: String) { RETRY("Retry"), CONTINUE("Continue catalog") }
+
 /// A named row of items, e.g. "Continue Watching" or an add-on catalog like "Cinemeta - Popular".
 /// [type] is the catalog's declared content type (`request.path.type`, e.g. "movie" / "series" / "tv" /
 /// "channel"), mirroring Apple `CoreBoardRow.type`. It is the classifier the Live surface filters on
@@ -234,6 +237,7 @@ data class Catalog(
     val statusMessage: String? = null,
     /** Opaque continuation identity. Copies of an older row cannot advance its replacement. */
     val pageGeneration: java.util.UUID? = null,
+    val pagePrompt: CatalogPagePrompt? = null,
 )
 
 /// One episode of a series, mirroring the engine's `CoreVideo`. [season]/[episode] drive the season
