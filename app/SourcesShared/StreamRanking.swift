@@ -1557,6 +1557,7 @@ enum StreamRanking {
                                      providerPenalty: (@Sendable (String) -> Bool)?,
                                      debridCachedHashes: Set<String>,
                                      titleMatch: SourceTitleMatch.Target? = nil, titleMatchThreshold: Int = 0,
+                                     manualOnlyGroups: Set<String> = [],
                                      orderRows: (([Int], [Int]) -> [Int]?)? = nil,
                                      observeOrder: (([CoreStreamSourceGroup],
                                          [(addon: String, groupID: String, stream: CoreStream)]) -> Void)? = nil)
@@ -1610,16 +1611,17 @@ enum StreamRanking {
                 return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: scored.map(\.stream))
             }
         }
+        let automatic = manualOnlyGroups.isEmpty ? ranked : ranked.filter { !manualOnlyGroups.contains($0.id) }
         let best: CoreStream?
         if prefs.useAddonOrder {
-            if pin != nil, let hit = firstPinned(ranked, pin: pin) { best = hit }
+            if pin != nil, let hit = firstPinned(automatic, pin: pin) { best = hit }
             else {
-                best = knownDeadLast(ranked.flatMap(\.streams), in: releases)
+                best = knownDeadLast(automatic.flatMap(\.streams), in: releases)
                     .first { $0.playableURL != nil && !$0.isYouTubeTrailer }
             }
         } else {
-            let eligible = playablePairs(ranked)
-            observeOrder?(groups, eligible)
+            let eligible = playablePairs(automatic)
+            if manualOnlyGroups.isEmpty { observeOrder?(groups, eligible) }
             best = eligible.max { lhs, rhs in
                 (score(lhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)

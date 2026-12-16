@@ -91,7 +91,17 @@ final class MediaServerCoordinator {
     private var scriptedPending: [Int: CheckedContinuation<[MediaServerHit], Never>] = [:]
     private var scriptedCancellations: Set<Int> = []
 
-    func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?, onOmission: (() -> Void)? = nil) async
+    struct Notice: Identifiable {
+        struct Stage { var message: String? }
+        let id: UUID, server: UUID
+        let name: String, stage: Stage
+        let canRetry: Bool
+        func renewed() -> Notice { self }
+    }
+
+    func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?,
+              only: UUID? = nil, onProgress: (([MediaServerHit], [Notice]) -> Void)? = nil,
+              onOmission: (() -> Void)? = nil) async
         -> [MediaServerHit] {
         calls += 1
         lastLookupID = imdb

@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Combine
+import SwiftUI
 
 /// A per-detail-view `@StateObject` that resolves the current title against the user's connected media servers
 /// (Plex / Jellyfin / Emby) and publishes the direct-play hits as extra source GROUPS (one per server) to merge
@@ -13,9 +14,7 @@ import Combine
 /// UUID in `CoreStream.vortxProvider` so the ranker tiers it and the player shows the honest direct-play error.
 @MainActor
 final class MediaServerSource: ObservableObject {
-    /// The per-server direct-play groups, ready to merge. Empty until a resolve completes (and always with no
-    /// server connected). Replaced atomically; the epoch bump lets `SourceListModel` fold it into its O(1)
-    /// rebuild signature.
+    /// The manual list can show a complete server while a peer is still checking.
     @Published private(set) var groups: [CoreStreamSourceGroup] = [] { didSet { epoch &+= 1 } }
     private(set) var epoch = 0
     /// Sealed page identity for the currently published direct-play groups.
@@ -37,6 +36,9 @@ final class MediaServerSource: ObservableObject {
     private var cache: [String: [CoreStreamSourceGroup]] = [:]
     private var hitsByPage: [String: [MediaServerHit]] = [:]
     private var omitted = Set<String>()
+    @Published private var notices: [MediaServerCoordinator.Notice] = []
+    private var cachedNotices: [String: [MediaServerCoordinator.Notice]] = [:]
+    private var retryLookup: ((UUID) -> Void)?
     private var task: Task<Void, Never>?
     private var expiry: AnyCancellable?
 
@@ -140,6 +142,7 @@ final class MediaServerSource: ObservableObject {
             inFlightKey = nil
             shownKey = fetchKey
             targetForOwner = target
+            notices = (cachedNotices[fetchKey] ?? []).map { $0.renewed() }
             // A delayed tap on A must not revive after A → B → cached A.
             groups = (cache[fetchKey] ?? []).map { group in
                 let streams = group.streams.map { value in
@@ -151,36 +154,93 @@ final class MediaServerSource: ObservableObject {
             }
             publishSettlement(contentID: target.token, active: true, terminal: cache[fetchKey] != nil)
         }
+        retryLookup = { [weak self] server in
+            guard let self, self.owner == current, current == MediaServerOwner.current,
+                  self.shownKey == fetchKey, self.task == nil else { return }
+            self.resolve(owner: current, target: target, fetchKey: fetchKey, imdb: lookup.providerID,
+                         season: season, episode: episode, title: title, year: year, only: server)
+        }
         if cache[fetchKey] != nil {
-            publishSettlement(contentID: target.token, active: true, terminal: true)
+            if inFlightKey == nil { publishSettlement(contentID: target.token, active: true, terminal: true) }
             return
-        }                                              // cached: already published above
-        if inFlightKey == fetchKey { return }         // the paired onChange/onAppear for this id: resolve once
+        }
+        if inFlightKey == fetchKey { return }
+        resolve(owner: current, target: target, fetchKey: fetchKey, imdb: lookup.providerID,
+                season: season, episode: episode, title: title, year: year)
+    }
+
+    /// A delayed tap must still describe this exact failed attempt. Retrying
+    /// never contacts or remints the routes of a successful sibling.
+    func retry(_ notice: MediaServerCoordinator.Notice, for target: SourceIndexIdentity.MediaServerTarget?) {
+        guard let target, target == publishedTarget, settlementTerminal, notice.canRetry,
+              notices.contains(where: { $0.id == notice.id }), owner?.allows(notice.server) == true else { return }
+        retryLookup?(notice.server)
+    }
+
+    func messages(for target: SourceIndexIdentity.MediaServerTarget?) -> [MediaServerCoordinator.Notice] {
+        guard let target, target == publishedTarget else { return [] }
+        return notices.filter { $0.stage.message != nil }
+    }
+
+    /// Successor and deadline-based consumers must never promote a provisional copy.
+    var settledGroups: [CoreStreamSourceGroup] { settlementTerminal && publishedTarget != nil ? groups : [] }
+
+    private func resolve(owner current: MediaServerOwner, target: SourceIndexIdentity.MediaServerTarget,
+                         fetchKey: String, imdb: String?, season: Int?, episode: Int?, title: String?,
+                         year: Int?, only: UUID? = nil) {
         task?.cancel()
         inFlightKey = fetchKey
         publishSettlement(contentID: target.token, active: true, terminal: false)
+        let retained = only == nil ? [] : (hitsByPage[fetchKey] ?? []).filter { $0.serverId != only }
         task = Task { [weak self] in
             guard !Task.isCancelled, current == MediaServerOwner.current else { return }
             var unavailable = false
-            let hits = await MediaServerCoordinator.shared.find(imdb: lookup.providerID, season: season, episode: episode,
-                                                                title: title, year: year, onOmission: { unavailable = true })
+            let hits = await MediaServerCoordinator.shared.find(imdb: imdb, season: season, episode: episode,
+                title: title, year: year, only: only, onProgress: { [weak self] progress, states in
+                    guard let self, !Task.isCancelled, current == MediaServerOwner.current,
+                          self.shownKey == fetchKey, self.inFlightKey == fetchKey else { return }
+                    if let only, let status = states.first(where: { $0.server == only }),
+                       let index = self.notices.firstIndex(where: { $0.server == only }) {
+                        self.notices[index] = status
+                    } else if only == nil {
+                        self.notices = states
+                    }
+                    self.publish(retained + progress, owner: current, key: fetchKey, terminal: false)
+                }, onOmission: { unavailable = true })
             guard !Task.isCancelled, let self,
-                  self.shownKey == fetchKey,
-                  self.inFlightKey == fetchKey else { return }
+                  self.shownKey == fetchKey, self.inFlightKey == fetchKey else { return }
             guard current == MediaServerOwner.current else {
                 self.invalidateCache()
                 return
             }
             self.inFlightKey = nil
             self.task = nil
-            let admitted = hits.filter { current.allows($0.serverId) }
-            self.hitsByPage[fetchKey] = admitted
-            let built = Self.buildGroups(from: admitted, revision: current.revision)
+            self.publish(retained + hits, owner: current, key: fetchKey, terminal: true)
             if unavailable { self.omitted.insert(fetchKey) }
-            self.cache[fetchKey] = built
-            self.groups = built
+            self.cache[fetchKey] = self.groups
+            self.cachedNotices[fetchKey] = self.notices
             self.publishSettlement(contentID: target.token, active: true, terminal: true)
         }
+    }
+
+    private func publish(_ hits: [MediaServerHit], owner: MediaServerOwner, key: String, terminal: Bool) {
+        let admitted = hits.filter { owner.allows($0.serverId) }
+        guard terminal || !admitted.isEmpty || !groups.isEmpty else { return }
+        let byServer = Dictionary(grouping: admitted, by: \.serverId)
+        let ordered = notices.isEmpty ? admitted : notices.flatMap { byServer[$0.server] ?? [] }
+        let previous = hitsByPage[key] ?? []
+        if previous == ordered, !groups.isEmpty { return }
+        hitsByPage[key] = ordered
+        // A fresh UUID is authority for a new tap. Keep the actual row and
+        // token when another server finishes during an explicit selection.
+        let prior = Dictionary(grouping: previous, by: \.serverId)
+        let built = Self.buildGroups(from: ordered, revision: owner.revision, names: notices).map { group in
+            guard let existing = groups.first(where: { $0.id == group.id }),
+                  let server = group.streams.first?.vortxProvider.flatMap(UUID.init(uuidString:)),
+                  prior[server] == byServer[server] else { return group }
+            return existing
+        }
+        if built != groups { groups = built }
     }
 
     #if SOURCE_INDEX_IDENTITY_TESTING
@@ -203,6 +263,7 @@ final class MediaServerSource: ObservableObject {
     func invalidateCache() {
         hitsByPage.removeAll()
         cache.removeAll()
+        cachedNotices.removeAll()
         omitted.removeAll()
         clearResults()
     }
@@ -213,6 +274,8 @@ final class MediaServerSource: ObservableObject {
         inFlightKey = nil
         shownKey = nil
         targetForOwner = nil
+        notices = []
+        retryLookup = nil
         publishSettlement(contentID: settlementTarget?.token, active: false, terminal: true)
         if !groups.isEmpty { groups = [] }
     }
@@ -220,7 +283,8 @@ final class MediaServerSource: ObservableObject {
     // MARK: Mapping (pure, off-main-safe)
 
     /// One `CoreStreamSourceGroup` per server from the hits. `nonisolated` so it can run off the main actor.
-    private nonisolated static func buildGroups(from hits: [MediaServerHit], revision: UUID) -> [CoreStreamSourceGroup] {
+    private nonisolated static func buildGroups(from hits: [MediaServerHit], revision: UUID,
+                                                  names labels: [MediaServerCoordinator.Notice]) -> [CoreStreamSourceGroup] {
         var seen = Set<UUID>()
         let order = hits.map(\.serverId).filter { seen.insert($0).inserted }
         let byServer = Dictionary(grouping: hits, by: \.serverId)
@@ -228,7 +292,8 @@ final class MediaServerSource: ObservableObject {
         return order.compactMap { id in
             guard let copies = byServer[id], let first = copies.first else { return nil }
             var name = first.serverName.isEmpty ? "My Server" : first.serverName
-            if let siblings = names[first.serverName], siblings.count > 1,
+            if let label = labels.first(where: { $0.server == id }) { name = label.name }
+            else if let siblings = names[first.serverName], siblings.count > 1,
                let index = siblings.sorted(by: { $0.uuidString < $1.uuidString }).firstIndex(of: id) {
                 name += " \(index + 1)"
             }
@@ -301,5 +366,26 @@ final class MediaServerSource: ObservableObject {
         }
         guard !fresh.isEmpty else { return groups }
         return groups + fresh
+    }
+}
+
+struct MediaServerSourceNotices: View {
+    @ObservedObject var source: MediaServerSource
+    let target: SourceIndexIdentity.MediaServerTarget?
+
+    var body: some View {
+        ForEach(source.messages(for: target)) { notice in
+            if let message = notice.stage.message {
+                HStack {
+                    Text(verbatim: "\(notice.name) · \(message)")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if notice.canRetry && source.settlementState(for: target) == .terminal {
+                        Button("Retry") { source.retry(notice, for: target) }
+                            .accessibilityLabel(Text("Retry \(notice.name)"))
+                    }
+                }
+            }
+        }
     }
 }

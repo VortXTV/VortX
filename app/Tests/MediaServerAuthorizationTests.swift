@@ -90,12 +90,34 @@ enum CinemetaPreviewResolver {
     }
 }
 enum DiagnosticsLog { static func log(_ category: String, _ message: String) { fatalError("unexpected log") } }
+#if MEDIA_SERVER_SOURCE_FIXTURES
+enum SourceContributorSettlement: Equatable { case inactive, pending, terminal }
+struct CoreStreamSourceGroup: Equatable, Sendable {
+    let id: String
+    let addon: String
+    let streams: [CoreStream]
+}
+struct CoreStream: Decodable, Equatable, Sendable {
+    var communityPlaybackGrant: UUID?
+    var isCommunityJavaScriptProvider: Bool { false }
+    var requestHeaders: [String: String]?
+    var vortxProvider: String?
+    var url: String?
+    var name: String?
+    var mediaServerSelectionID: UUID?
+    var mediaServerEditionDigest: String?
+    var mediaServerGrantRevision: UUID?
+    var mediaServerLinkedFile: Bool?
+    var mediaServerPlaybackURL: URL?
+}
+#else
 struct CoreStream {
     var communityPlaybackGrant: UUID?
     let isCommunityJavaScriptProvider: Bool
     let requestHeaders: [String: String]?
     let vortxProvider: String?
 }
+#endif
 
 // The separate playback ledger harness exercises the device opt-in.
 struct ServerEditionPlayback {
@@ -135,6 +157,8 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         var requests = [URLRequest]()
         var wire = [String]()
         var hold = false
+        var waitingFor: Set<String> = []
+        var waiting: [String: ServerFixture] = [:]
         var holdLatestUser: String?
         var latestStatus: [String: Int] = [:]
         var previewTypes: [String] = []
@@ -184,11 +208,15 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let snap = Self.edit { state in
             state.requests.append(request)
+            if let path = request.url?.path, state.waitingFor.contains(path) {
+                state.waiting[path] = self
+            }
             let heldPath = state.holdLatestUser.map { "/Users/\($0)/Items/Latest" }
             if state.hold || heldPath.map({ request.url?.path.hasSuffix($0) == true }) == true { state.held = self }
             return state
         }
         guard snap.held !== self else { return }
+        guard !snap.waiting.values.contains(where: { $0 === self }) else { return }
         if snap.networkError { client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)); return }
         respond(snap)
     }
@@ -926,6 +954,124 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         }
     }
 
+    #if MEDIA_SERVER_SOURCE_FIXTURES
+    static func progressive(_ record: MediaServerRecord) async throws {
+        var slow = record
+        slow.id = UUID()
+        slow.urls = [base + "/slow"]
+        let target = SourceIndexIdentity.mediaServerTarget(metaID: "tt1234567")!
+        let fastPath = "/home/Items", slowPath = "/home/slow/Items"
+        var samples = [Double]()
+        for iteration in 0..<20 {
+            ServerFixture.reset()
+            store.add(slow, token: token)
+            store.servers.append(record)
+            ServerFixture.edit { $0.waitingFor = [slowPath, fastPath] }
+            let source = MediaServerSource()
+            let start = ProcessInfo.processInfo.systemUptime
+            source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+            try await wait { ServerFixture.edit { $0.waiting.count == 2 } }
+            let held = ServerFixture.edit { $0 }
+            try await Task.sleep(for: .milliseconds(100))
+            held.waiting[fastPath]?.respond(held)
+            while source.groups.isEmpty && ProcessInfo.processInfo.systemUptime - start < 0.3 {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
+            guard let first = source.groups.first?.streams.first, first.vortxProvider == record.id.uuidString else {
+                print("FAIL the fast manual copy is missing while the other server is stalled")
+                exit(1)
+            }
+            samples.append(elapsed)
+            check(source.admits(first, for: target) && source.settlementState(for: target) == .pending &&
+                  source.settledGroups.isEmpty && source.messages(for: target).map(\.server) == [slow.id],
+                  "the exact manual row is live without settling the automatic chooser")
+            if iteration == 0 { try await Task.sleep(for: .milliseconds(4900)) }
+            held.waiting[slowPath]?.respond(held)
+            try await wait { source.settlementState(for: target) == .terminal }
+            check(source.groups.map(\.id) == [slow, record].map { "mediaserver:\($0.id.uuidString)" } &&
+                  source.groups[0].addon != source.groups[1].addon && source.admits(first, for: target),
+                  "late response restores configured order without replacing a live tap or aliasing two servers")
+        }
+        print("manual first row p95 ms \(Int(samples.sorted()[18])) across \(samples.count) runs")
+        check(samples.sorted()[18] < 300, "early manual response meets the latency budget")
+        typealias Stage = MediaServerCoordinator.Stage
+        let replies: [(Int, String?, Stage)] = [
+            (401, nil, .reconnect), (403, nil, .denied), (405, nil, .unsupported), (501, nil, .unsupported),
+            (404, nil, .unavailable), (408, nil, .unavailable), (429, nil, .unavailable), (500, nil, .unavailable),
+            (502, nil, .unavailable), (503, nil, .unavailable), (504, nil, .unavailable), (302, nil, .unavailable),
+            (200, "", .malformed), (200, "not json", .malformed), (200, "{}", .malformed), (200, "null", .malformed),
+            (200, #"{"Items":null}"#, .malformed), (200, #"{"Items":42}"#, .malformed),
+            (200, #"{"Items":[null]}"#, .malformed), (200, #"{"Items":"bad"}"#, .malformed),
+            (200, #"{"Items":[]}"#, .empty),
+        ]
+        for (code, body, expected) in replies {
+            ServerFixture.reset()
+            store.add(record, token: token)
+            ServerFixture.edit { $0.status = code; $0.payload = body }
+            let source = MediaServerSource()
+            source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+            try await wait { source.settlementState(for: target) == .terminal }
+            let notices = source.messages(for: target)
+            check(notices.count == 1 && notices.first?.stage == expected && source.groups.isEmpty &&
+                  store.servers[0].needsReauth == (expected == .reconnect) &&
+                  ServerFixture.edit { $0.requests.count == (expected == .empty ? 2 : 1) },
+                  "only a clean miss permits the title fallback, status \(code) \(expected)")
+        }
+        ServerFixture.reset()
+        store.add(slow, token: token)
+        store.servers.append(record)
+        ServerFixture.edit { $0.waitingFor = [slowPath] }
+        let source = MediaServerSource()
+        source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+        try await wait { !source.groups.isEmpty && ServerFixture.edit { $0.waiting[slowPath] != nil } }
+        let displayed = source.groups[0].streams[0]
+        var delayed = ServerFixture.edit { state in state.waitingFor = []; return state }
+        delayed.status = 503
+        delayed.waiting[slowPath]?.respond(delayed)
+        try await wait { source.settlementState(for: target) == .terminal }
+        let failed = source.messages(for: target)[0]
+        check(failed.canRetry && failed.server == slow.id && source.admits(displayed, for: target),
+              "an unavailable server preserves its healthy sibling")
+        source.retry(failed, for: target)
+        source.retry(failed, for: target)
+        check(source.settlementState(for: target) == .pending && source.admits(displayed, for: target),
+              "a manual retry keeps existing taps and reopens the settlement barrier")
+        try await wait { source.settlementState(for: target) == .terminal }
+        source.retry(failed, for: target)
+        check(source.messages(for: target).isEmpty && source.settledGroups.count == 2 &&
+              source.admits(displayed, for: target) &&
+              ServerFixture.edit { $0.requests.count == 3 && $0.requests.last?.url?.path == slowPath },
+              "recovery touches the failed server once and an old retry cannot run again")
+
+        source.invalidateCache()
+        ServerFixture.reset()
+        ServerFixture.edit { $0.waitingFor = [slowPath] }
+        source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+        try await wait { !source.groups.isEmpty && ServerFixture.edit { $0.waiting[slowPath] != nil } }
+        delayed = ServerFixture.edit { $0 }
+        delayed.status = 401
+        store.add(record, token: token)
+        store.servers.append(slow)
+        delayed.waiting[slowPath]?.respond(delayed)
+        try await wait { source.groups.isEmpty }
+        check(source.messages(for: target).isEmpty && !source.admits(displayed, for: target) &&
+              store.servers.allSatisfy { !$0.needsReauth }, "replaced login rejects a late denial and all prior taps")
+        ServerFixture.reset()
+        var plex = record
+        plex.kind = .plex
+        store.add(plex, token: token)
+        ServerFixture.edit { $0.payload = "{}" }
+        source.refresh(imdb: "tt1234567", title: "Fixture", publicationTarget: target)
+        try await wait { source.settlementState(for: target) == .terminal }
+        guard source.messages(for: target).first?.stage == .malformed && ServerFixture.edit({ $0.requests.count }) == 1 else {
+            print("FAIL a missing Plex container is a malformed reply, never an empty search")
+            exit(1)
+        }
+        ServerFixture.reset()
+    }
+    #endif
+
     static func main() async throws {
         let record = MediaServerRecord(name: "Fixture", kind: .jellyfin, urls: [base], userId: "user1")
         try await link()
@@ -934,6 +1080,9 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         try await concurrent(record)
         try await play(record)
         try await editions(record)
+        #if MEDIA_SERVER_SOURCE_FIXTURES
+        try await progressive(record)
+        #endif
         #if SERVER_ORIGINAL_FIXTURES
         try await ServerOriginalTests.run()
         #endif

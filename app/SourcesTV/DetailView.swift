@@ -3863,9 +3863,7 @@ struct CoreStreamList: View {
         let actionRows = TVDetailActionFocusPolicy.rows(for: actionState)
 
         return AnyView(VStack(alignment: .leading, spacing: Theme.Space.md) {
-            if let message = mediaServers.unavailableMessage(for: mediaServerTarget) {
-                Text(verbatim: message).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-            }
+            MediaServerSourceNotices(source: mediaServers, target: mediaServerTarget)
             // Singularity renders INLINE ONLY: its merged group flows through the ranked list like any
             // add-on, sortable with the user's sort (owner decision; the pinned duplicate section that
             // floated an unsortable top-6 above the list was removed on both platforms).

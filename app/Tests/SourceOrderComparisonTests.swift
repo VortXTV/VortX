@@ -284,6 +284,17 @@ struct VortxCABI: VortxRuntimeABI {
         require(Trial.admission(for: fresh, rankedHashes: []) == nil, "feature revoked while diagnostics still on")
         let first = try row("1080p WEB-DL", file: 1)
         let second = try row("2160p WEB-DL", file: 2)
+        let displayWorker = StreamRanking.WorkerPreferences(source: prefs(avoid: [], behavior: "rank"),
+                                                             audioLanguages: [], isKids: false)
+        let provisional = StreamRanking.capturedPresentation([group([second], id: "waiting")],
+            preferences: displayWorker, continuity: nil, pin: nil, sticky: nil,
+            providerPenalty: nil, debridCachedHashes: [], manualOnlyGroups: ["waiting"])
+        require(provisional.0.flatMap(\.streams) == [second] && provisional.1 == nil,
+                "a playable provisional server row is manual only")
+        let mixed = StreamRanking.capturedPresentation([group([second], id: "waiting"), group([first])],
+            preferences: displayWorker, continuity: nil, pin: nil, sticky: nil,
+            providerPenalty: nil, debridCachedHashes: [], manualOnlyGroups: ["waiting"])
+        require(mixed.0.count == 2 && mixed.1 == first, "the waiting server leaves eligible settled picks intact")
         let third = try row("1080p WEB-DL", file: 3, hash: "instant")
         let hidden = try row("hidden 2160p")
         let cam = try row("1080p CAM")

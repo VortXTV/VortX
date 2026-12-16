@@ -680,6 +680,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             page: mediaTarget
         )
         let mediaServerGroups = mediaAuthorization == nil ? [] : mediaServers.groups
+        let serverSettlement = mediaServers.settlementState(for: mediaTarget)
+        let manualOnlyGroups: Set<String> = serverSettlement == .pending ? Set(mediaServerGroups.map(\.id)) : []
         // Community JS providers: same IMDb-target authorization as TorBox, published per-provider groups like
         // the media-server lane. Nil source (feature dark / screen didn't opt in) => empty, pass-through merge.
         let jsProviderAuthorization = jsProvider.flatMap {
@@ -700,7 +702,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let auxiliarySettlement = [
             torbox.settlementState(for: target),
             singularity.settlementState(for: target),
-            mediaServers.settlementState(for: mediaTarget),
+            serverSettlement,
             jsProvider?.settlementState(for: target) ?? .inactive,
         ]
         let hasPendingContributor = ([rawSettlement] + auxiliarySettlement).contains(where: \.isUnsettled)
@@ -792,6 +794,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     continuity: ctx.continuity, pin: ctx.pin, sticky: sticky,
                     providerPenalty: providerPenalty, debridCachedHashes: cachedHashes,
                     titleMatch: ctx.titleMatch, titleMatchThreshold: ctx.titleMatchThreshold,
+                    manualOnlyGroups: manualOnlyGroups,
                     orderRows: orderRows,
                     observeOrder: comparisonOwner != nil ? { admitted, eligible in
                         comparison = SourceOrderComparison.Batch(groups: admitted, ranked: eligible,

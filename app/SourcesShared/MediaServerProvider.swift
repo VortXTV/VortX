@@ -615,8 +615,8 @@ actor JellyfinProvider: MediaServerProviding {
         let data = try await get(url)
         let resp: ItemsResponse
         do { resp = try JSONDecoder().decode(ItemsResponse.self, from: data) }
-        catch { throw MediaServerError.providerError("decode: \(error.localizedDescription)") }
-        guard var items = resp.items else { throw MediaServerError.providerError("missing items") }
+        catch { throw MediaServerError.providerError("invalid response") }
+        guard var items = resp.items else { throw MediaServerError.providerError("invalid response") }
         // A capped page or collapsed duplicate key cannot prove there is only one edition.
         // Preserve playback even if the additional history checks fail.
         guard kind == .jellyfin, !items.isEmpty,
@@ -740,69 +740,160 @@ final class MediaServerCoordinator {
 
     var hasAnyProvider: Bool { !providers.isEmpty }
 
-    /// Query every configured server concurrently for a title and collect the hits. Tries the IMDb id first
-    /// per provider, then falls back to title+year on a clean no-match. Returns `[]` with no providers. Each
-    /// provider fails soft: a thrown error from one server is dropped, not propagated, so one bad server can't
-    /// sink the others.
+    /// One result belongs to one configured server. Messages never include a URL,
+    /// response body, HTTP error text or other private diagnostics.
+    enum Stage: Sendable {
+        case pending, ready, empty, reconnect, denied, unsupported, incomplete, malformed, unavailable, cancelled
+
+        var message: String? {
+            switch self {
+            case .pending: return String(localized: "Checking for files…")
+            case .ready: return nil
+            case .empty: return String(localized: "No matching file.")
+            case .reconnect: return String(localized: "Sign in again in Media Servers.")
+            case .denied: return String(localized: "This account can’t access these files.")
+            case .unsupported: return String(localized: "This server can’t look up these files.")
+            case .incomplete: return String(localized: "Some versions are incomplete or unavailable.")
+            case .malformed: return String(localized: "Couldn’t read the server’s reply.")
+            case .unavailable: return String(localized: "Couldn’t reach this server.")
+            case .cancelled: return String(localized: "Lookup stopped.")
+            }
+        }
+    }
+
+    struct Notice: Identifiable, Sendable {
+        let id = UUID()
+        let server: UUID
+        let name: String
+        let stage: Stage
+        func renewed() -> Notice { Notice(server: server, name: name, stage: stage) }
+        var canRetry: Bool { stage == .malformed || stage == .unavailable || stage == .cancelled }
+    }
+
+    private struct Reply: Sendable {
+        let id: UUID
+        let stage: Stage
+        var hits: [MediaServerHit] = []
+    }
+
+    /// Keep the complete-result interface for existing callers. A partial is
+    /// display-only and includes every previously admitted group in settings order.
     func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?,
+              only: UUID? = nil, onProgress: (([MediaServerHit], [Notice]) -> Void)? = nil,
               onOmission: (() -> Void)? = nil) async -> [MediaServerHit] {
-        guard let owner = MediaServerOwner.current, (season == nil) == (episode == nil),
-              (season ?? 0) >= 0, (episode ?? 0) >= 0 else { return [] }
+        guard let owner = MediaServerOwner.current, !Task.isCancelled,
+              (season == nil) == (episode == nil), (season ?? 0) >= 0, (episode ?? 0) >= 0 else { return [] }
         let configs = MediaServerStore.shared.configs()
         if installedConfiguration != configs { reload(configs: configs) }
-        guard !providers.isEmpty else { return [] }
-        let snapshot = providers
+        let snapshot = providers.filter { only == nil || only == $0.0 }
+        let records = MediaServerStore.shared.servers
+        let labels = records.map { record in
+            configs.first { $0.id == record.id }.flatMap {
+                MediaServerResolve.label($0.displayName, token: $0.apiKey)
+            } ?? record.kind.rawValue.capitalized
+        }
+        var notices = records.enumerated().compactMap { index, record -> Notice? in
+            guard only == nil || only == record.id else { return nil }
+            let label = labels[index]
+            let siblings = labels.indices.filter { labels[$0] == label }.map { records[$0].id }.sorted { $0.uuidString < $1.uuidString }
+            let name = siblings.count > 1 ? "\(label) \((siblings.firstIndex(of: record.id) ?? 0) + 1)" : label
+            let stage: Stage = record.needsReauth ? .reconnect :
+                (snapshot.contains { $0.0 == record.id } ? .pending : .unsupported)
+            return Notice(server: record.id, name: name, stage: stage)
+        }
+        onProgress?([], notices)
+        guard !snapshot.isEmpty else { return [] }
         let lookup = PlexMultipartGrant.beginLookup()
         defer { PlexMultipartGrant.finishLookup(lookup) }
-        let found = await withTaskGroup(of: (UUID, MediaServerMatches).self) { group in
-            for (serverID, provider) in snapshot {
+        var received: [UUID: [MediaServerHit]] = [:]
+        func currentHits() -> [MediaServerHit] {
+            snapshot.flatMap { received[$0.0] ?? [] }.filter {
+                owner.allows($0.serverId) && PlexMultipartGrant.accepts($0, owner: owner, serial: lookup)
+            }
+        }
+        await withTaskGroup(of: Reply.self) { group in
+            for (server, provider) in snapshot {
                 group.addTask {
-                    let result: MediaServerMatches = await Self.$admission.withValue({ owner.allows(serverID) }) {
-                        do {
+                    do {
+                        let match = try await Self.$admission.withValue({ owner.allows(server) }) {
+                            guard !Task.isCancelled, await owner.allows(server) else { throw CancellationError() }
                             if let imdb, !imdb.isEmpty {
-                                let match = try await provider.findByImdb(imdb, season: season, episode: episode)
-                                // A TMDB-only page uses its single request for the
-                                // exact provider id instead of an unverified title.
-                                if match.matched || imdb.hasPrefix("tmdb:") { return match }
+                                let found = try await provider.findByImdb(imdb, season: season, episode: episode)
+                                if found.matched || imdb.hasPrefix("tmdb:") { return found }
                             }
-                            guard !Task.isCancelled, await owner.allows(serverID), let title, !title.isEmpty else { return .init() }
-                            return try await provider.findByTitle(title, year: year, season: season, episode: episode, expectedID: imdb)
-                        } catch MediaServerError.authFailed {
-                            await owner.expired(serverID)
-                            return .init()
-                        } catch { return .init() }
+                            guard !Task.isCancelled, await owner.allows(server) else { throw CancellationError() }
+                            guard let title, !title.isEmpty else { return MediaServerMatches() }
+                            return try await provider.findByTitle(title, year: year, season: season,
+                                                                  episode: episode, expectedID: imdb)
+                        }
+                        return await self.prepare(match, server: server, owner: owner, lookup: lookup)
+                    } catch {
+                        let stage: Stage
+                        switch error {
+                        case MediaServerError.authFailed: stage = .reconnect
+                        case MediaServerError.accessDenied: stage = .denied
+                        case MediaServerError.notFound: stage = .empty
+                        case MediaServerError.invalidConfig, MediaServerError.noServer: stage = .unsupported
+                        case MediaServerError.providerError(let reason) where reason == "invalid response": stage = .malformed
+                        case MediaServerError.providerError(let reason) where ["HTTP 405", "HTTP 501"].contains(reason):
+                            stage = .unsupported
+                        case is CancellationError: stage = .cancelled
+                        case let error as URLError where error.code == .cancelled: stage = .cancelled
+                        default: stage = .unavailable
+                        }
+                        return Reply(id: server, stage: stage)
                     }
-                    return (serverID, result)
                 }
             }
-            var results: [UUID: MediaServerMatches] = [:]
-            for await (id, result) in group { results[id] = result }
-            return results
-        }
-        guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
-        for config in configs where config.kind == .plex && owner.allows(config.id) {
-            if let result = found[config.id] {
-                PlexMultipartGrant.observe(result, server: config.id, owner: owner, serial: lookup)
+            for await reply in group {
+                guard !Task.isCancelled, owner == MediaServerOwner.current,
+                      let index = notices.firstIndex(where: { $0.server == reply.id }) else { group.cancelAll(); break }
+                if reply.stage == .reconnect { owner.expired(reply.id) }
+                let stage: Stage = owner.allows(reply.id) ? reply.stage : .reconnect
+                notices[index] = Notice(server: reply.id, name: notices[index].name, stage: stage)
+                received[reply.id] = reply.hits
+                if stage == .incomplete { onOmission?() }
+                onProgress?(currentHits(), notices)
             }
         }
-        let matches = snapshot.compactMap { owner.allows($0.0) ? found[$0.0] : nil }
-        if matches.contains(where: { $0.omitted }) { onOmission?() }
+        guard !Task.isCancelled, owner == MediaServerOwner.current else { return [] }
+        let ready = currentHits()
+        // A fast first file is not proof of uniqueness. A targeted retry
+        // cannot establish it for siblings that did not participate either.
+        if ready.count == 1, let hit = ready.first, hit.kind == .jellyfin,
+           hit.watchTitle != nil, let route = hit.playbackRoute,
+           notices.count == records.count, notices.allSatisfy({ $0.stage == .ready || $0.stage == .empty }) {
+            if watchSelections.count >= 256 {
+                watchSelections = watchSelections.filter { CommunityStreamGateway.shared.isCurrentJellyfinRoute($0.key) }
+            }
+            if watchSelections.count < 256 { watchSelections[route] = (owner, hit) }
+        }
+        return ready
+    }
+
+    /// Route registration may itself suspend. A slow server must not block a
+    /// different provider's already complete and independently authorised file.
+    private func prepare(_ result: MediaServerMatches, server: UUID, owner: MediaServerOwner,
+                         lookup: UInt64) async -> Reply {
+        guard !Task.isCancelled, owner.allows(server),
+              let config = installedConfiguration.first(where: { $0.id == server }) else {
+            return Reply(id: server, stage: .cancelled)
+        }
+        if config.kind == .plex { PlexMultipartGrant.observe(result, server: server, owner: owner, serial: lookup) }
         var ready: [MediaServerHit] = []
-        let candidates = matches.flatMap(\.hits)
-        for var hit in candidates {
-            guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
-            guard owner.allows(hit.serverId), PlexMultipartGrant.accepts(hit, owner: owner, serial: lookup) else { continue }
+        for var hit in result.hits {
+            guard !Task.isCancelled, owner.allows(server) else { return Reply(id: server, stage: .cancelled) }
+            guard hit.serverId == server, hit.kind == config.kind,
+                  PlexMultipartGrant.accepts(hit, owner: owner, serial: lookup) else { continue }
             if hit.multipart != nil {
-                guard let config = installedConfiguration.first(where: { $0.id == hit.serverId && $0.kind == .plex }),
-                      let route = await PlexMultipartGrant.register(hit, config: config, owner: owner, serial: lookup),
-                      owner.allows(hit.serverId), !Task.isCancelled else { onOmission?(); continue }
+                guard let route = await PlexMultipartGrant.register(hit, config: config, owner: owner, serial: lookup),
+                      owner.allows(server), !Task.isCancelled else { continue }
                 hit.playbackRoute = route
             } else if hit.kind == .jellyfin {
                 let id = hit.serverId
-                guard let config = installedConfiguration.first(where: { $0.id == id && $0.kind == .jellyfin }),
-                      let root = MediaServerResolve.normalizedBase(config.baseURL),
+                guard let root = MediaServerResolve.normalizedBase(config.baseURL),
                       let file = try? await PinnedHTTPClient.jellyfinFile(base: root, itemID: hit.itemId, url: hit.streamURL),
-                      owner.allows(id), !Task.isCancelled else { onOmission?(); continue }
+                      owner.allows(id), !Task.isCancelled else { continue }
                 let linked = CommunityStreamGateway.LinkedFile(file: file, current: { owner.allows(id) },
                     credential: {
                         guard owner.allows(id), let token = MediaServerStore.shared.token(for: id) else { return nil }
@@ -811,18 +902,12 @@ final class MediaServerCoordinator {
                         if status == 401 { owner.expired(id) }
                     })
                 guard let route = try? await CommunityStreamGateway.shared.registerJellyfin(linked),
-                      owner.allows(id), !Task.isCancelled else { onOmission?(); continue }
+                      owner.allows(id), !Task.isCancelled else { continue }
                 hit.playbackRoute = route
-                if hit.watchTitle != nil, candidates.count == 1, !matches.contains(where: { $0.omitted }) {
-                    if watchSelections.count >= 256 {
-                        watchSelections = watchSelections.filter { CommunityStreamGateway.shared.isCurrentJellyfinRoute($0.key) }
-                    }
-                    if watchSelections.count < 256 { watchSelections[route] = (owner, hit) }
-                }
             }
             ready.append(hit)
         }
-        guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
-        return ready.filter { owner.allows($0.serverId) && PlexMultipartGrant.accepts($0, owner: owner, serial: lookup) }
+        let incomplete = result.omitted || ready.count != result.hits.count
+        return Reply(id: server, stage: incomplete ? .incomplete : (ready.isEmpty ? .empty : .ready), hits: ready)
     }
 }

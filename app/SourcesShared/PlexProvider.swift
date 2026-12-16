@@ -399,8 +399,9 @@ actor PlexProvider: MediaServerProviding {
             if code == 403 { throw MediaServerError.accessDenied }
             guard (200...299).contains(code) else { lastError = .providerError("HTTP \(code)"); continue }
             workingBase = base
-            guard let decoded = try? JSONDecoder().decode(Container.self, from: data) else { throw MediaServerError.providerError("invalid response") }
-            return decoded.mediaContainer?.metadata ?? []
+            guard let decoded = try? JSONDecoder().decode(Container.self, from: data),
+                  let container = decoded.mediaContainer else { throw MediaServerError.providerError("invalid response") }
+            return container.metadata ?? []
         }
         throw lastError
     }

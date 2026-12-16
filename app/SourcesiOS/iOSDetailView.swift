@@ -3056,9 +3056,7 @@ struct iOSDetailView: View {
         // pass an empty list + isSuspended, so the mounted-but-hidden detail stops rebuilding the source list
         // behind the video. The list restores unchanged on player close (presentation flips back to nil).
         let suspended = presentation != nil
-        if !suspended, let message = mediaServers.unavailableMessage(for: mediaServerTarget) {
-            Text(verbatim: message).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-        }
+        if !suspended { MediaServerSourceNotices(source: mediaServers, target: mediaServerTarget) }
         iOSSourceList(
             groups: suspended ? [] : rankedMovie().groups,
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
@@ -6561,9 +6559,7 @@ struct iOSEpisodeStreams: View {
             }
             .buttonStyle(ChipButtonStyle())
         }
-        if !suspended, let message = mediaServers.unavailableMessage(for: mediaServerTarget) {
-            Text(verbatim: message).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-        }
+        if !suspended { MediaServerSourceNotices(source: mediaServers, target: mediaServerTarget) }
         iOSSourceList(
             groups: suspended ? [] : rankedEpisode(),
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
@@ -7741,7 +7737,7 @@ struct iOSEpisodeStreams: View {
             mediaServers: SourceIndexIdentity.mediaServerMergeAuthorization(
                 published: preloadMediaServers.publishedTarget, page: mediaTarget
             ) != nil
-                ? preloadMediaServers.groups : [],
+                ? preloadMediaServers.settledGroups : [],
             settlement: decision
         )
     }

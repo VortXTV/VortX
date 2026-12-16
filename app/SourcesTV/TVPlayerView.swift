@@ -13724,7 +13724,7 @@ struct TVPlayerView: View {
             mediaServers: SourceIndexIdentity.mediaServerMergeAuthorization(
                 published: preloadMediaServers.publishedTarget, page: mediaTarget
             ) != nil
-                ? preloadMediaServers.groups : [],
+                ? preloadMediaServers.settledGroups : [],
             settlement: decision
         )
     }
