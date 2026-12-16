@@ -382,20 +382,20 @@ actor PlexProvider: MediaServerProviding {
         var pages = MediaServerPages<Metadatum>()
         do {
             while true {
-                let page = try await fetchPage(path: path, query: query, start: pages.rows.count, limit: limit)
+                let (page, payload) = try await fetchPage(path: path, query: query, start: pages.rows.count, limit: limit)
                 let rows = page.metadata ?? []
                 guard page.size == nil || page.size == rows.count else {
                     throw MediaServerError.providerError("invalid response")
                 }
-                if !pages.append(rows, offset: page.offset, total: page.totalSize, limit: limit,
-                                 id: { $0.ratingKey }) { break }
+                if !pages.append(rows, offset: page.offset, total: page.totalSize, limit: limit, payload: payload,
+                                 id: { $0.ratingKey.flatMap { Int64($0).map(String.init) } ?? $0.ratingKey }) { break }
             }
         } catch { try pages.checkInterruption(error) }
         return pages
     }
 
     /// A cursor and a resolved show belong to the connection that returned them.
-    private func fetchPage(path: String, query: [URLQueryItem], start: Int, limit: Int) async throws -> MC {
+    private func fetchPage(path: String, query: [URLQueryItem], start: Int, limit: Int) async throws -> (MC, Data) {
         let preferred = workingBase.map { wb in [wb] + urls.filter { $0 != wb } } ?? urls
         let ordered = await MediaServerCoordinator.plexBase.map { [$0] } ?? preferred
         var lastError: MediaServerError = .notFound
@@ -434,7 +434,7 @@ actor PlexProvider: MediaServerProviding {
                 for index in rows.indices { rows[index].base = base }
                 container.metadata = rows
             }
-            return container
+            return (container, data)
         }
         throw lastError
     }

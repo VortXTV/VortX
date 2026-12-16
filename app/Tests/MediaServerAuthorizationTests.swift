@@ -679,6 +679,16 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
                         && result.rows[0].editionName?.contains("3–5") == true,
                       "\(kind) inclusive multi-episode special requires a proven parent and no single-episode grant \(number)")
             }
+            let duplicate = await load([
+                page(0, 1, [item(41, "Series")]),
+                page(0, 3, [leaf(12, 3, 3), leaf(12, 3, 3, season: 1), leaf(15, 3, 3)])
+            ], number: 3)
+            check(duplicate.rows.map(\.itemId) == ["15"] && duplicate.rows[0].watchTitle == nil && duplicate.incomplete,
+                  "\(kind) repeated item across seasons cannot hide behind the episode filter")
+            let sameTitle = await load([page(0, 2, [item(12, "Movie"), item(12, "Movie", year: 1999)])], id: nil)
+            check(sameTitle.rows.isEmpty && sameTitle.incomplete, "\(kind) conflicting repeated item across years")
+            let sameItem = await load([page(0, 2, [item(12, "Movie"), item(12, "Series", "tt999")])])
+            check(sameItem.rows.isEmpty && sameItem.incomplete, "\(kind) conflicting repeated item across types")
             var deep = [page(0, 1, [item(41, "Series")])]
             for offset in stride(from: 0, to: 1002, by: 200) {
                 deep.append(page(offset, 1002, (offset..<min(1002, offset + 200)).map {
@@ -704,6 +714,11 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
                   "\(kind) conflicting total stops without merging the changed page")
             let alias = await load([firstPage, page(1, 3, [item(13, "Movie", "tt999")])])
             check(alias.rows.isEmpty && alias.incomplete, "\(kind) duplicate identity on a fresh page revokes the item")
+            let unnumbered = await load(["tt123", "tt999"].map {
+                page(0, 2, [item(13, "Movie", $0)]).replacingOccurrences(of: plex ? #""offset":0,"# : #""StartIndex":0,"#, with: "")
+            })
+            check(unnumbered.rows.isEmpty && unnumbered.incomplete && unnumbered.offsets == [0, 1],
+                  "\(kind) changed item without returned cursor cannot masquerade as an identical repeat")
             let title = await load([firstPage, firstPage], id: nil)
             check(title.rows.isEmpty && title.offsets == [0, 1] && title.incomplete,
                   "\(kind) incomplete title search cannot select a remake")

@@ -228,21 +228,20 @@ struct MediaServerPages<Row> {
     var rows: [Row] = []
     private var seen = Set<String>()
     private var expected: Int?
+    private var previous: Data?
     private(set) var complete = false
 
-    mutating func append(_ page: [Row], offset: Int?, total: Int?, limit: Int,
+    mutating func append(_ page: [Row], offset: Int?, total: Int?, limit: Int, payload: Data,
                          id: (Row) -> String?) -> Bool {
         let start = rows.count
-        let ids = page.compactMap(id)
-        if start > 0 {
-            guard (offset ?? start) == start, total == expected else { return false }
-            let overlap = seen.intersection(ids)
-            if !overlap.isEmpty {
-                if offset != nil || overlap.count != ids.count { rows.removeAll { id($0).map(overlap.contains) == true } }
-                return false
-            }
-        }
-        rows.append(contentsOf: page.prefix(limit))
+        // Stop on a replay, but withdraw a changed ID before filtering on title, type or season.
+        if payload == previous { return false }
+        var conflicts = Set<String>()
+        for key in page.compactMap(id) where !seen.insert(key).inserted { conflicts.insert(key) }
+        if !conflicts.isEmpty { rows.removeAll { id($0).map(conflicts.contains) == true } }
+        if start > 0, (offset ?? start) != start || total != expected { return false }
+        for row in page.prefix(limit) where id(row).map(conflicts.contains) != true { rows.append(row) }
+        guard conflicts.isEmpty else { return false }
         guard page.count <= limit, (offset ?? start) == start else { return false }
         // A short legacy reply without a declared total may be used for
         // playback, but is not sufficient to grant history access.
@@ -250,7 +249,7 @@ struct MediaServerPages<Row> {
         expected = total
         complete = rows.count == total
         guard !page.isEmpty, rows.count < total else { return false }
-        seen.formUnion(ids)
+        previous = payload
         return true
     }
 
@@ -678,7 +677,7 @@ actor JellyfinProvider: MediaServerProviding {
                         guard let type = item.type, types.contains(type), MediaServerResolve.validID(item.id) else { return false }
                         return parent == nil || (item.parentIndexNumber != nil && item.indexNumber != nil && item.seriesID == parent)
                     }
-                if !pages.append(rows, offset: page.start, total: page.total, limit: limit, id: { $0.id }) { break }
+                if !pages.append(rows, offset: page.start, total: page.total, limit: limit, payload: data, id: { $0.id }) { break }
             }
         } catch { try pages.checkInterruption(error) }
         if proof && pages.complete {

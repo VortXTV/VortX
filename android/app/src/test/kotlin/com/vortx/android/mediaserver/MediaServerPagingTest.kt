@@ -211,6 +211,32 @@ class MediaServerPagingTest {
         }
     }
 
+    @Test fun aRepeatedItemIdentityIsWithdrawnBeforeFilteringItsTypeSeasonOrYear() = runBlocking {
+        for (kind in MediaServerKind.entries) {
+            val lib = Library(kind)
+            lib.response = { type, _ ->
+                if (type == "id") lib.page(0, 1, lib.item(41, "Series"))
+                else lib.page(0, 3, lib.leaf(12, 0, 3), lib.leaf(12, 1, 3), lib.leaf(15, 0, 3))
+            }
+            val episode = lib.source.editionsByImdb("tt123", 0, 3).single()
+            assertEquals("15", episode.itemId)
+            assertNull(episode.progressTitle)
+            lib.response = { _, _ -> lib.page(0, 2, lib.item(12, "Movie"), lib.item(12, "Movie", year = 1999)) }
+            assertTrue(lib.source.editionsByTitle("Fixture", 2024, null, null).isEmpty())
+            lib.response = { _, _ -> lib.page(0, 2, lib.item(12, "Movie"), lib.item(12, "Series", "tt999")) }
+            val movie = lib.collect()
+            assertTrue(movie.rows.isEmpty())
+            assertEquals("INCOMPLETE", movie.notices.single().stage.name)
+            lib.response = { _, start ->
+                lib.page(start, 2, lib.item(13, "Movie", if (start == 0) "tt123" else "tt999"))
+                    .replace(Regex("\\\"(offset|StartIndex)\\\":[01],?"), "").replace(",}", "}")
+            }
+            val unnumbered = lib.collect()
+            assertTrue(unnumbered.rows.isEmpty())
+            assertEquals("INCOMPLETE", unnumbered.notices.single().stage.name)
+        }
+    }
+
     @Test fun aChangedCountOrAReusedIdCannotReplaceAnAdmittedTitle() = runBlocking {
         for (kind in MediaServerKind.entries) for (changed in listOf(true, false)) {
             val lib = Library(kind)

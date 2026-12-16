@@ -44,7 +44,7 @@ internal class ServerSearch(private val allowed: () -> Boolean = { true }) :
         return if (status == null) withContext(this) { next() } else emptyList()
     }
 
-    class Page<T>(val rows: List<T>, val count: Int, val offset: Int?, val total: Int?)
+    class Page<T>(val rows: List<T>, val count: Int, val offset: Int?, val total: Int?, val payload: String)
 
     /** Advance by the raw number returned, even when some rows are unrelated.
      * Unpaged legacy responses are usable but never prove uniqueness for history. */
@@ -52,6 +52,7 @@ internal class ServerSearch(private val allowed: () -> Boolean = { true }) :
         val retained = mutableListOf<T>()
         val seen = mutableSetOf<String>()
         var start = 0
+        var previous: String? = null
         var total: Int? = null
         while (remaining > 0) {
             checkOwner()
@@ -65,17 +66,15 @@ internal class ServerSearch(private val allowed: () -> Boolean = { true }) :
                 break
             }
             checkOwner()
-            val ids = page.rows.mapNotNull(id)
-            val overlap = ids.filterTo(mutableSetOf()) { it in seen }
-            if (start > 0) {
-                if ((page.offset != null && page.offset != start) || page.total != total) break
-                if (overlap.isNotEmpty()) {
-                    // A repeated, unnumbered page cannot attest to any more versions.
-                    if (page.offset != null || overlap.size != ids.size) retained.removeAll { id(it) in overlap }
-                    break
-                }
-            }
-            retained.addAll(page.rows.take(limit))
+            // Only a byte-identical replay proves that a server ignored the cursor.
+            // Count every identity before a season or title filter can hide its sibling.
+            if (page.payload == previous) break
+            val conflicts = mutableSetOf<String>()
+            for (row in page.rows) id(row)?.let { if (!seen.add(it)) conflicts += it }
+            if (conflicts.isNotEmpty()) retained.removeAll { id(it) in conflicts }
+            if (start > 0 && ((page.offset != null && page.offset != start) || page.total != total)) break
+            retained.addAll(page.rows.take(limit).filterNot { id(it) in conflicts })
+            if (conflicts.isNotEmpty()) break
             if (page.count > limit || page.count != page.rows.size || (page.offset ?: start) != start) break
             total = page.total
             if (total == null) {
@@ -85,7 +84,7 @@ internal class ServerSearch(private val allowed: () -> Boolean = { true }) :
             start += page.count
             if (start == total) return retained
             if (start > total || page.count == 0) break
-            seen.addAll(ids)
+            previous = page.payload
         }
         status = MediaServerLookup.Stage.INCOMPLETE
         return retained
