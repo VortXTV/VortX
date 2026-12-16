@@ -10,6 +10,19 @@ export interface BadgeSettings {
 }
 
 export const BADGE_DEFAULTS: BadgeSettings = { [STYLE]: "classic", [SEEN]: false, [TINTS]: "{}" };
+// The browser can extend a proven native profile, but cannot advertise native support.
+export const PROFILE_BADGE_SYNC = import.meta.env?.VITE_PROFILE_BADGE_SYNC === "1";
+export const PROFILE_BADGE_FIELDS = ["badgeStyle", "badgeStyleChooserSeen", "badgeTints"] as const;
+
+export function profileBadgeRevision(profile: {
+  revision?: number; settings: Record<string, unknown>; pending: boolean; locked: boolean; kids: boolean;
+}): number | undefined {
+  const {revision, settings, pending, locked, kids} = profile;
+  return PROFILE_BADGE_SYNC && !pending && !locked && !kids && revision !== undefined &&
+    Number.isSafeInteger(revision) && revision >= 0 && Object.keys(badgeLookFromProfile(settings)).length
+    ? revision : undefined;
+}
+
 const tintable = ["audio", "codec", "direct", "languages", "quality", "range", "seeders", "size", "sourceType"];
 
 function tintMap(raw: unknown): Record<string, string> | undefined {

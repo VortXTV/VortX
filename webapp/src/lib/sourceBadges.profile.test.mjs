@@ -1,0 +1,100 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { admit, fresh, session } from "./auth-adoption.fixtures.mjs";
+
+const example = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url))).cases[0].document;
+const [style, seen, tint] = ["badgeStyle", "badgeStyleChooserSeen", "badgeTints"].map(key => "vortx.streams." + key);
+
+async function fixture(enabled, compatible = true) {
+  // Isolate Vite's build-time feature switch. Native browser settings never author it.
+  const hooks = registerHooks({ load(url, context, next) {
+    if (enabled && new URL(url).pathname.endsWith("/sourceBadgeSettings.ts")) {
+      const source = readFileSync(new URL(url), "utf8").replace("import.meta.env?.VITE_PROFILE_BADGE_SYNC", '"1"');
+      return { source, format: "module-typescript", shortCircuit: true };
+    }
+    return next(url, context);
+  }});
+  try {
+    const {vault, account, local, query} = await fresh({account:true});
+    const settings = await import("./settings.ts" + query);
+    const profiles = await import("./profiles.ts" + query);
+    const events = await import("./nativeBrowserEvents.ts" + query);
+    const s = session(), doc = structuredClone(example), id = doc.nativeSync.ownerProfileId;
+    doc.nativeSync.scope = doc.nativeHostPreferences.scope = "account." + s.account.id;
+    const profile = doc.nativeSync.profiles[id].profile;
+    if (compatible) Object.assign(profile.settings, {badgeStyle:"tinted", badgeStyleChooserSeen:true,
+      badgeTints:{audio:"#ffee33", Audio:"#444444"}});
+    await admit(vault, s, account);
+    account.applySyncDoc(doc);
+    profiles.setActiveProfile(id);
+    const journal = () => [...local.values.values()].flatMap(raw => {
+      try { return Object.values(JSON.parse(raw).profile ?? {}); } catch { return []; }
+    });
+    return {doc, profile, settings, profiles, events, account, journal, id};
+  } finally { hooks.deregister(); }
+}
+
+test("unsupported native projections and force-off keep edits local", async () => {
+  for (const [enabled, compatible] of [[false,true],[true,false]]) {
+    const {settings,journal,events,account} = await fixture(enabled,compatible);
+    try {
+      assert.equal(settings.getSettings()[style], "classic");
+      settings.updateSettings({[style]:"plain", [seen]:true});
+      assert.equal(settings.getSettings()[style], "plain");
+      assert.deepEqual(journal(), []);
+      assert.throws(() => events.createProfileIntent({}, {badgeTints:{}}));
+    } finally { await account.signOut(); }
+  }
+});
+
+test("typed profile events use only the selected adult and original revision", async () => {
+  const {doc, profile, settings, events, account, journal, id} = await fixture(true);
+  try {
+    const before = structuredClone(doc.nativeSync);
+    const current = () => settings.getSettings();
+    assert.equal(current()[style], "tinted");
+    assert.equal(current()[seen], true);
+    assert.equal(current()[tint], '{"audio":"#FFEE33"}');
+    assert.deepEqual(journal(), []);
+    settings.updateSettings({[tint]:"{}"});
+    const [edit] = journal();
+    assert.deepEqual(edit.intent.settings, {badgeTints:{}});
+    assert.equal(edit.intent.badgeRevision, profile.rev);
+    for (const bad of [{badgeTints:{Audio:"#123456"}}, {badgeTints:null}, {badgeStyleChooserSeen:1}, {badgeStyle:"bogus"}])
+      assert.throws(() => events.createProfileIntent(edit.intent.target, bad, profile.rev));
+    for (const mutate of [p => p.rev++, p => p.deleted = true, p => p.parental.kids = true,
+                          p => p.pin = "locked", p => { p.settings = {}; }]) {
+      const stale = structuredClone(doc);
+      mutate(stale.nativeSync.profiles[id].profile);
+      await assert.rejects(events.applyProfileIntent(stale, structuredClone(edit.intent)));
+      assert.equal(stale.profileEditEvents, undefined);
+    }
+    assert.equal(await events.applyProfileIntent(doc, edit.intent), true);
+    const [wire] = doc.profileEditEvents.events;
+    assert.deepEqual(wire.roster, [{id, settings:{badgeTints:{}}}]);
+    assert.deepEqual(doc.nativeSync, before);
+    assert.equal(wire.badgeRevision, undefined);
+    const retry = structuredClone(edit.intent.event);
+    await events.applyProfileIntent(doc, edit.intent);
+    assert.deepEqual(edit.intent.event, retry);
+    assert.equal(doc.profileEditEvents.events.length, 1);
+  } finally { await account.signOut(); }
+});
+
+test("old-client omissions preserve local values and a real clear resets only tints", async () => {
+  const {doc, profile, settings, account, journal} = await fixture(true);
+  try {
+    for (const key of ["badgeStyle", "badgeStyleChooserSeen", "badgeTints"]) delete profile.settings[key];
+    account.applySyncDoc(doc);
+    assert.equal(settings.getSettings()[tint], '{"audio":"#FFEE33"}');
+    profile.settings.badgeTints = {};
+    ++profile.rev;
+    account.applySyncDoc(doc);
+    assert.equal(settings.getSettings()[tint], "{}");
+    assert.equal(settings.getSettings()[style], "tinted");
+    assert.equal(settings.getSettings()[seen], true);
+    assert.deepEqual(journal(), []);
+  } finally { await account.signOut(); }
+});

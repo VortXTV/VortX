@@ -1,5 +1,6 @@
 // Public website-event producers. No nativeSync/kernel registers are authored here.
 import { projectNativeSync, isNativeAddonManifest } from "./nativeSyncProjection";
+import { PROFILE_BADGE_FIELDS, profileBadgeRevision, profileBadgeFields, badgeLookFromProfile } from "./sourceBadgeSettings";
 import type { HostTarget } from "./nativeHostEdits";
 import { canonicalProfileID } from "./nativeProfileEditTypes";
 import { appendProfileEditEventOrThrow, canonicalJSON, canonicalJSONHashSync, finalizeProfileEditEvent,
@@ -11,9 +12,15 @@ const obj = (value: unknown): Record<string, any> | null => value !== null && ty
 const fail = (): never => { throw new Error("Waiting for a compatible native edit receipt; intent remains queued."); };
 const clone = <T>(value: T): T => JSON.parse(canonicalJSON(value));
 const same = (a: unknown, b: unknown): boolean => canonicalJSON(a) === canonicalJSON(b);
-export interface ProfileIntent { target: HostTarget; settings: Record<string, any>; event?: ProfileEditEvent }
-export function createProfileIntent(target: HostTarget, settings: Record<string, any>): ProfileIntent {
-  if (!Object.keys(settings).length || Object.keys(settings).some((key) => !["accent", "oled", "textScale", "playback"].includes(key))) fail();
+export interface ProfileIntent { target: HostTarget; settings: Record<string, any>; event?: ProfileEditEvent; badgeRevision?: number }
+export function createProfileIntent(target: HostTarget, settings: Record<string, any>, badgeRevision?: number): ProfileIntent {
+  const allowed: readonly string[] = ["accent", "oled", "textScale", "playback", ...PROFILE_BADGE_FIELDS];
+  if (!Object.keys(settings).length || Object.keys(settings).some((key) => !allowed.includes(key))) fail();
+  const badges = Object.fromEntries(PROFILE_BADGE_FIELDS.filter(key => key in settings).map(key => [key, settings[key]]));
+  if (Object.keys(badges).length) {
+    if (badgeRevision === undefined || !Number.isSafeInteger(badgeRevision) || badgeRevision < 0 ||
+        !same(badges, profileBadgeFields(badgeLookFromProfile(badges)))) fail();
+  } else if (badgeRevision !== undefined) fail();
   if (settings.accent !== undefined && typeof settings.accent !== "string") fail();
   if (settings.oled !== undefined && typeof settings.oled !== "boolean") fail();
   if (settings.textScale !== undefined && (typeof settings.textScale !== "number" || !Number.isFinite(settings.textScale) || settings.textScale <= 0 || settings.textScale > 3)) fail();
@@ -24,7 +31,7 @@ export function createProfileIntent(target: HostTarget, settings: Record<string,
       if (!(["audioLang", "subtitleLang", "forced"].includes(key)) || typeof value !== "string") fail();
     }
   }
-  return { target: { ...target }, settings: clone(settings) };
+  return { target: { ...target }, settings: clone(settings), ...(badgeRevision !== undefined ? {badgeRevision} : {}) };
 }
 function targetProfile(doc: Record<string, any>, target: HostTarget) {
   const view = projectNativeSync(doc, target.scope) ?? fail();
@@ -70,8 +77,12 @@ export function profileIntentAcknowledged(doc: Record<string, any>, intent: Prof
 /** Build once from the authenticated CAS head, then retry exactly those source bytes. Native's
  * host/native transaction owns stale-base conflict resolution; never re-clock an uncertain edit. */
 export async function applyProfileIntent(doc: Record<string, any>, intent: ProfileIntent): Promise<boolean> {
-  targetProfile(doc, intent.target);
+  const {profile} = targetProfile(doc, intent.target);
   if (profileIntentAcknowledged(doc, intent)) return false;
+  if (PROFILE_BADGE_FIELDS.some(key => key in intent.settings)) {
+    if (intent.badgeRevision === undefined || profileBadgeRevision(profile) !== intent.badgeRevision) fail();
+    createProfileIntent(intent.target, intent.settings, intent.badgeRevision);
+  }
   if (!intent.event) {
     const observed = observedNativeProfileClock(doc), ceiling = Number.MAX_SAFE_INTEGER - 1;
     if (observed > Math.floor((ceiling - 1) / 1000)) fail();

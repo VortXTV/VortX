@@ -6,7 +6,7 @@
 // the next phases. No engine, no account dependency - works signed out.
 
 import { getSettings, updateSettings, onSettingsChange, type Settings, type Background, type SubtitlesMode } from "./settings";
-import { BADGE_DEFAULTS, BADGE_KEYS, badgeSettings, type BadgeSettings } from "./sourceBadgeSettings";
+import { BADGE_DEFAULTS, BADGE_KEYS, PROFILE_BADGE_SYNC, badgeSettings, badgeLookFromProfile, profileBadgeFields, type BadgeSettings } from "./sourceBadgeSettings";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { SUBTITLE_TIMING_STORE_KEY } from "./subtitleTimingContract";
 import { forgetLiveProfile } from "./liveGuide";
@@ -25,6 +25,7 @@ export interface Profile {
   kids?: boolean;
   /** Credential-free native account-binding revision; local look intent never crosses a rebind. */
   nativeBinding?: string;
+  nativeBadgeRevision?: number;
   /** The legacy roster reuses its local owner ID between accounts. Only its owner holds this digest. */
   badgeAccount?: string;
 }
@@ -40,8 +41,7 @@ const NATIVE_LOOK_DEFAULTS: ProfileLook = { ...BADGE_DEFAULTS, accentID: "ember"
 const listeners = new Set<() => void>();
 let nativeLookPusher: ((profileId: string, binding: string, patch: Partial<ProfileLook>) => void) | undefined;
 export function registerNativeLookSyncPusher(pusher: typeof nativeLookPusher): void { nativeLookPusher = pusher; }
-// The native event schema only accepts the original appearance and language fields.
-// Keep badge choices in the same binding-scoped look overlay until the account supports them.
+// A local restore or retained overlay is not a new, approved badge edit.
 function writableNativeLook(look: Partial<ProfileLook>): Partial<ProfileLook> {
   const patch = { ...look };
   for (const key of BADGE_KEYS) delete patch[key];
@@ -70,14 +70,41 @@ export function blockNativeProfiles(scope: string): void {
   if (nativeRoster) nativeRoster = nativeRoster.map((profile) => ({ ...profile, restricted: true }));
 }
 
+// Retain only values actually sent for this binding. Omission, including from older
+// devices, leaves the last selection in place. Imported preferences stay local.
+function projectedLook(profile: { id: string; binding: string; restricted: boolean; badgeRevision?: number;
+    look: Partial<ProfileLook>; pendingBadges?: Partial<BadgeSettings> }): Partial<ProfileLook> {
+  const local = nativeLookIntent(profile.id, profile.binding);
+  if (profile.restricted) return writableNativeLook(local);
+  const key = nativeLookKey(profile.id, profile.binding) + ".received";
+  let received: Partial<BadgeSettings> = {};
+  try { received = badgeLookFromProfile(JSON.parse(localStorage.getItem(key) ?? "{}")); } catch { /* optional mirror */ }
+  if (PROFILE_BADGE_SYNC && profile.badgeRevision !== undefined) {
+    for (const field of BADGE_KEYS) {
+      if (!(field in profile.look) || received[field] === profile.look[field]) continue;
+      if (profile.pendingBadges?.[field] === undefined) delete local[field];
+      Object.assign(received, { [field]: profile.look[field] });
+    }
+    try {
+      const source = nativeLookKey(profile.id, profile.binding);
+      if (Object.keys(local).length) localStorage.setItem(source, JSON.stringify(local));
+      else localStorage.removeItem(source);
+      localStorage.setItem(key, JSON.stringify(profileBadgeFields(received)));
+    } catch { /* Local mirroring is optional. */ }
+  }
+  return { ...received, ...local };
+}
+
 /** Accepted native roster is authoritative, including deletions; legacy local profiles stay intact. */
-export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look: Partial<ProfileLook>; restricted: boolean; binding: string })[] | null): boolean {
+export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look: Partial<ProfileLook>; restricted: boolean; binding: string;
+  badgeRevision?: number; pendingBadges?: Partial<BadgeSettings> })[] | null): boolean {
   const previous = JSON.stringify(nativeRoster);
   nativeScope = scope;
   nativeRoster = roster ? roster.map((profile) => ({ id: profile.id, name: profile.name,
     avatar: profile.avatar || "🍿", kids: profile.kids, look: { ...NATIVE_LOOK_DEFAULTS, ...Object.fromEntries(Object.keys(NATIVE_LOOK_DEFAULTS)
       .filter((key) => key in profile.look).map((key) => [key, profile.look[key as keyof ProfileLook]])),
-      ...nativeLookIntent(profile.id, profile.binding) }, restricted: profile.restricted, nativeBinding: profile.binding })) : null;
+      ...projectedLook(profile) }, restricted: profile.restricted, nativeBinding: profile.binding,
+    nativeBadgeRevision: profile.badgeRevision })) : null;
   if (nativeRoster && (!nativeRoster.some((profile) => profile.id === activeProfileId() && !profile.restricted))) {
     try { localStorage.setItem(activeKey(), nativeRoster.find((profile) => !profile.restricted)?.id ?? nativeRoster[0].id); } catch { /* optional */ }
   }
@@ -118,7 +145,9 @@ function persist(profiles: Profile[]): void {
       }
       try { if (Object.keys(patch).length) localStorage.setItem(nativeLookKey(profile.id, profile.nativeBinding), JSON.stringify(patch)); }
       catch { /* Network journal and current live look remain available when storage is blocked. */ }
-      const writable = writableNativeLook(changed);
+      const writable = PROFILE_BADGE_SYNC && previous.nativeBadgeRevision !== undefined &&
+        previous.nativeBinding === profile.nativeBinding && profile.id === activeProfileId() && !previous.kids
+        ? changed : writableNativeLook(changed);
       if (Object.keys(writable).length) nativeLookPusher?.(profile.id, profile.nativeBinding, writable);
     }
     nativeRoster = profiles;

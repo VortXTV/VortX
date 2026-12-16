@@ -6,7 +6,7 @@
 //   - an account-scoped journal of explicit edits, ACKed only after serialized successful writes.
 // vault.ts owns session persistence and encrypted transport. Journals carry no session/key/socket URL.
 
-import { BADGE_DEFAULTS, BADGE_KEYS } from "./sourceBadgeSettings";
+import { BADGE_DEFAULTS, BADGE_KEYS, badgeLookFromProfile, profileBadgeFields, profileBadgeRevision } from "./sourceBadgeSettings";
 import { isEpisodeFinishKey } from "./continue-watching-dedupe";
 import { clearSession, validateSession, migrateSession, sessionOwner, startSessionAuthority, onSessionAuthority, captureSessionOwnership, completeAuthAttempt, fetchSync, connectSyncSocket, mutateSyncDoc, SyncUpgradeRequiredError, SyncSessionExpiredError, type Session, type AuthAttempt, type AuthResult } from "./vault";
 import {
@@ -284,7 +284,9 @@ function applySyncDocument(doc: Record<string, unknown> | null | undefined): Pro
 }
 
 function nativeSettingsPatch(profile: NativeSyncProjection["profiles"][number]): Partial<Settings> {
-  return settingsPatchFromDoc({ vortx: { profiles: [{ id: profile.id, main: true, settings: profile.settings }] } });
+  const patch = settingsPatchFromDoc({ vortx: { profiles: [{ id: profile.id, main: true, settings: profile.settings }] } });
+  for (const key of BADGE_KEYS) delete patch[key]; // Flat backup keys are never profile authority.
+  return profileBadgeRevision(profile) === undefined ? patch : { ...patch, ...badgeLookFromProfile(profile.settings) };
 }
 
 function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, unknown>): void {
@@ -319,7 +321,9 @@ function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, u
       })),
   }));
   const rosterChanged = setNativeProfiles(view.scope, [...view.profiles].sort((a, b) => Number(b.main) - Number(a.main) || a.id.localeCompare(b.id))
-    .map((profile) => ({ ...profile, look: nativeSettingsPatch(profile), restricted: profile.pending || profile.locked || profile.kids })));
+    .map((profile) => ({ ...profile, look: nativeSettingsPatch(profile), badgeRevision: profileBadgeRevision(profile),
+      pendingBadges: settingsSyncState.profileIntents[JSON.stringify(hostTarget(view, profile))]?.look,
+      restricted: profile.pending || profile.locked || profile.kids })));
   settingsSyncState.profileAtLastChange = activeProfileId();
   const owner = view.profiles.find((profile) => profile.main)!;
   // Migrate already-durable local look overlays into the same target-bound outbound journal.
@@ -895,11 +899,17 @@ function queueProfileLook(state: SettingsSyncState, profileId: string, binding: 
   const view = appliedNativeProjection, profile = view?.profiles.find((row) => row.id === profileId && row.binding === binding);
   if (!state.session || !view || !profile || profile.pending || profile.locked || profile.kids) return;
   const target = hostTarget(view, profile), id = JSON.stringify(target), prior = state.profileIntents[id];
-  const complete = { ...prior?.look, ...look }, settings = nativeLookSettings(complete);
-  state.profileIntents[id] = { intent: createProfileIntent(target, settings), revision: ++state.revision, look: complete };
+  const revision = profileBadgeRevision(profile);
+  const complete = { ...prior?.look };
+  if (prior?.intent.badgeRevision !== revision) for (const key of BADGE_KEYS) delete complete[key];
+  if (BADGE_KEYS.some(key => key in look) && (revision === undefined || profileId !== activeProfileId())) return;
+  Object.assign(complete, look);
+  const settings = nativeLookSettings(complete);
+  const badgeRevision = BADGE_KEYS.some(key => key in complete) ? revision : undefined;
+  state.profileIntents[id] = { intent: createProfileIntent(target, settings, badgeRevision), revision: ++state.revision, look: complete };
 }
 function nativeLookSettings(complete: Partial<ProfileLook>): Record<string, any> {
-  const settings: Record<string, any> = {}, playback: Record<string, unknown> = {};
+  const settings: Record<string, any> = profileBadgeFields(complete), playback: Record<string, unknown> = {};
   if (complete.accentID !== undefined) settings.accent = complete.accentID;
   if (complete.background !== undefined) settings.oled = complete.background === "oled";
   if (complete.textScale !== undefined) settings.textScale = complete.textScale;
@@ -1132,9 +1142,9 @@ function restoreIntents(state: SettingsSyncState, onlyOrphans = false): boolean 
         try {
           const edit = raw as QueuedProfileEdit;
           if (edit.intent.target.scope !== `account.${state.session.account.id.toLowerCase()}` || !Number.isSafeInteger(edit.revision)) continue;
-          const intent = createProfileIntent(edit.intent.target, edit.intent.settings);
+          const intent = createProfileIntent(edit.intent.target, edit.intent.settings, edit.intent.badgeRevision);
           if (!edit.look || Object.keys(edit.look).some((key) => !PROFILE_SCOPED_SETTING_KEYS.includes(key as keyof Settings))
-            || JSON.stringify(createProfileIntent(edit.intent.target, nativeLookSettings(edit.look)).settings) !== JSON.stringify(intent.settings)) continue;
+            || JSON.stringify(createProfileIntent(edit.intent.target, nativeLookSettings(edit.look), edit.intent.badgeRevision).settings) !== JSON.stringify(intent.settings)) continue;
           if (edit.intent.event) intent.event = edit.intent.event;
           const id = JSON.stringify(intent.target);
           if (!onlyOrphans || !state.profileIntents[id]) state.profileIntents[id] = { intent, revision: edit.revision, look: edit.look };
