@@ -38,6 +38,8 @@ export interface LiveGuideChannel {
 /** A lookup presents only a label and a guarded route action. It never prepares a stream. */
 export interface LiveChannelLookup {
   (step: -1 | 1): { label: string; open(): void } | undefined;
+  /** The route alone is never authority to query a provider. */
+  accepts?: (stationKey: string, transport: string) => boolean;
   programme?: (source: string, now: number) => LiveGuideProgramme | null | undefined;
 }
 

@@ -191,6 +191,14 @@ export async function openDetail(
   if (state) cancelTorrentCheck(state);
   const previous = state?.metadata;
   if (previous) queueMicrotask(() => previous.abort());
+  // An overlapping Live station cannot fall back to whichever provider wins the generic lookup.
+  const route = parseRoute();
+  const station = route.name === "detail" ? route.station : undefined;
+  if (station) {
+    installed = installed.filter(addon => route.name === "detail" && route.type === type && route.id === id &&
+      liveChannel?.accepts?.(station, addon.transportUrl));
+    if (installed.length !== 1) installed = [];
+  }
   addons = installed;
   hostEl = host;
   streamReqToken++; // navigating to a new title invalidates any prior in-flight stream fetch
@@ -243,6 +251,7 @@ export async function openDetail(
   };
   const current = () => {
     if (!sameOwner() || activeProfile().restricted) return false;
+    if (station && (installed.length !== 1 || !liveChannel?.accepts?.(station, installed[0].transportUrl))) return false;
     const allowed = new Set(installedUrls().map(url => url.trim().replace(/^stremio:\/\//i, "https://")));
     return installed.length === transports.length &&
       transports.every((url, index) => installed[index].transportUrl === url && allowed.has(url));

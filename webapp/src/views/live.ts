@@ -157,6 +157,7 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
     } };
   };
   const station = visible[index];
+  lookup.accepts = (key, transport) => key === station.stationKey && transport === station.addonBase && current();
   lookup.programme = (source, now) => {
     if (!current() || !source || station.addonBase !== source ||
         !["tv", "channel", "channels", "linear", "iptv", "live"].includes(type.toLowerCase())) return;
@@ -169,7 +170,14 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
 
 function wire(root: HTMLElement): void {
   const alive = () => root.isConnected;
-  const onClick = (event: MouseEvent) => handleClick(event);
+  const owner = guideCurrent;
+  const onClick = (event: MouseEvent) => {
+    if (!owner || owner !== guideCurrent || !alive() || !guideVisible()) {
+      event.preventDefault();
+      return;
+    }
+    handleClick(event);
+  };
   const onKey = (event: KeyboardEvent) => { if (alive()) handleKey(event); else stop(); };
   const stopPrefs = memory().subscribe(() => { if (alive() && parseRoute().name === "live") paint(); });
   const stopProfiles = onProfilesChange(() => memory().bind(activeProfileId()));
@@ -607,7 +615,7 @@ function openChannel(channel: LiveGuideChannel): void {
 
 function detailHref(channel: LiveGuideChannel): string {
   return hashFor({ name: "detail", type: channel.type, id: channel.id,
-    station: channel.legacyKey ? undefined : channel.stationKey });
+    station: guideCurrent?.bound || !channel.legacyKey ? channel.stationKey : undefined });
 }
 
 function time(ms: number): string {

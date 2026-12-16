@@ -926,7 +926,8 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
     assert.equal(programme("https://media.invalid/news.m3u8", Date.now()), null, "stale guide is display only");
     channel(1).open();
   } finally { Date.now = clock; }
-  assert.equal(location.hash,"#/detail/tv/next%2Fone");
+  const nextAddress = location.hash;
+  assert.match(nextAddress, /^#\/detail\/tv\/next%2Fone\?station=station\.[a-f0-9]{64}$/);
   assert.equal(channel(-1), undefined, "the retired route cannot dispatch again");
   assert.equal(programme("https://media.invalid/news.m3u8", Date.now()), undefined);
   assert.equal(episodePlays.length, 1, "the viewer still chooses a source");
@@ -937,7 +938,7 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
   const pending = last(-1);
   window.dispatchEvent(new Event("vortx:profile-changed"));
   pending.open();
-  assert.equal(location.hash, "#/detail/tv/next%2Fone");
+  assert.equal(location.hash, nextAddress);
   assert.equal(last(-1), undefined, "even a profile round trip retires the grant");
   location.hash = "#/live";
   renderLive(host, base);
@@ -1581,6 +1582,10 @@ test("overlapping Live listings keep the chosen provider, guide times and neighb
   const original = globalThis.fetch, oldHash = location.hash, timer = window.setTimeout;
   window.setTimeout = (fn, ms) => 1;
   t.after(() => { globalThis.fetch = original; location.hash = oldHash; window.setTimeout = timer; });
+  const detail = document.body.appendChild(document.createElement("section"));
+  const requested = [];
+  globalThis.episodePlays = [];
+  t.after(() => { closeDetail(); detail.remove(); });
   const other = make("Delta", "tv");
   const providers = [C, other];
   allow(providers);
@@ -1591,8 +1596,13 @@ test("overlapping Live listings keep the chosen provider, guide times and neighb
       { type:"tv", id:"same", name:second ? "East" : "West" },
       { type:"tv", id:"same", name:"repeat within provider" },
     ] });
+    if (String(url).includes("/stream/tv/same")) {
+      requested.push(second ? "stream-east" : "stream-west");
+      return Response.json({streams:[{ name:second ? "East" : "West", url:second ? "https://east.invalid/watch.m3u8" : "https://west.invalid/watch.m3u8" }]});
+    }
     assert.match(String(url), /\/meta\/tv\/same/);
-    return Response.json({ meta:{id:"same", type:"tv", videos:[
+    if (location.hash !== "#/live") requested.push(second ? "meta-east" : "meta-west");
+    return Response.json({ meta:{id:"same", type:"tv", name:second ? "East" : "West", videos:[
       { id:second ? "east" : "west", title:"Today", released:new Date(start-60000).toISOString() },
       { id:"next", title:"Tomorrow", released:new Date(start+60000).toISOString() },
     ] } });
@@ -1613,14 +1623,38 @@ test("overlapping Live listings keep the chosen provider, guide times and neighb
   const selected = liveChannelLookup("tv","same");
   assert.equal(selected.programme(C.transportUrl, Date.now()), undefined);
   assert.equal(selected.programme(other.transportUrl, Date.now())?.id, "east");
+  await openDetail(detail, providers, "tv", "same", null, selected);
+  await tick(); await tick();
+  assert.deepEqual(requested, ["meta-east", "stream-east"], "only the selected provider may supply this page");
+  assert.equal(episodePlays.length, 0, "choosing the station never plays automatically");
+  assert.match(detail.innerHTML, /East/);
+  assert.doesNotMatch(detail.innerHTML, /West/);
+  await handleDetailClick(detail.querySelector('[data-action="play-best"]'));
+  assert.equal(episodePlays[0]?.liveProgramme("https://east.invalid/watch.m3u8", Date.now())?.id, "east");
   const back = selected(-1);
   assert.match(back.label, /West/);
   back.open();
   assert.equal(location.hash, hrefs[0]);
   assert.equal(selected.programme(other.transportUrl, Date.now()), undefined);
   assert.equal(liveChannelLookup("tv","same").programme(C.transportUrl, Date.now())?.id, "west");
+  requested.length = 0;
+  await openDetail(detail, providers, "tv", "same", null, selected);
+  assert.deepEqual(requested, [], "a retired selection cannot silently become a mixed detail");
+  await openDetail(detail, providers, "tv", "same", null, undefined);
+  assert.deepEqual(requested, [], "a qualified route cannot fall back to a generic lookup after reload");
   location.hash = "#/detail/tv/same";
   assert.equal(liveChannelLookup("tv","same"), undefined, "a bare ID cannot pick the first provider");
+  await openDetail(detail, providers, "tv", "same", null);
+  await tick(); await tick();
+  assert.deepEqual(requested, ["meta-west", "stream-west", "stream-east"], "a generic lookup still sees both providers");
   location.hash = hrefs[0].replace("/tv/", "/movie/");
   assert.equal(parseRoute().station, undefined, "only a Live route can select a station");
+  location.hash = "#/live";
+  const retained = host.querySelector('[data-action="live-open"]');
+  const favourite = host.querySelector('[data-action="live-fav"]');
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.equal(retained.dispatchEvent(new FakeEvent("click", {bubbles:true})), false, "old href was cancelled");
+  const previous = [...saved];
+  favourite.click();
+  assert.deepEqual([...saved], previous, "the previous owner cannot edit the new favourite list");
 });
