@@ -1231,7 +1231,7 @@ struct TVPlayerView: View {
 
     /// Which on-screen control is currently highlighted (driven by remote left/right, not SwiftUI focus).
     private enum Control: Hashable { case close, watchParty, partyChat, timeLabel, scrub, restart, back, play, fwd, audio, subs, aspect, playback, prev, next, episodes, chapters, sources, quality, settings, skipEdit }
-    private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem }
+    private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, secondarySubtitles, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem }
     @State private var queueSelectedEntryID: UUID?
     @State private var selected: Control = .play
     @State private var lastButton: Control = .play     // remembered button-row spot, so up-then-down returns to it
@@ -3516,7 +3516,7 @@ struct TVPlayerView: View {
     private var controllerShowing: PlayerControllerShowing {
         guard showOptions else { return .nothing }
         switch panelKind {
-        case .subtitles, .subtitleSettings, .subtitleLanguage: return .subtitles
+        case .subtitles, .subtitleSettings, .secondarySubtitles, .subtitleLanguage: return .subtitles
         case .audio, .audioSettings: return .audio
         case .sources, .sourceAudio: return .sources
         default: return .other
@@ -3580,6 +3580,7 @@ struct TVPlayerView: View {
                 switch panelKind {                       // Back from a settings sub-panel returns to its list
                 case .audioSettings:    openPanel(.audio)
                 case .subtitleSettings: openPanel(.subtitles)
+                case .secondarySubtitles: openPanel(.subtitles, preferredAccessibilityID: "subtitles.secondary")
                 case .subtitleLanguage: openPanel(.subtitles)
                 case .sourceAudio:      openPanel(.sources, preferredAccessibilityID: "sources.audio")
                 case .engine:           openPanel(.playerSettings)
@@ -4223,6 +4224,71 @@ struct TVPlayerView: View {
                           label: String(localized: "Saved preset · this device"), isHeader: true)] + choices
     }
 
+    /// mpv marks both subtitle slots selected. Only the primary belongs in the main
+    /// language picker and in the semantic choice carried through an engine change.
+    private var primarySubtitleTrack: MPVTrack? {
+        if let player = coordinator.player, player.supportsSecondarySubtitles {
+            let primary = player.primarySubtitleID
+            return subtitleTracks.first { primary >= 0 && $0.id == primary && $0.isSelectable }
+        }
+        return subtitleTracks.first { $0.selected && $0.isSelectable }
+    }
+
+    private func secondarySubtitleRows(forMenu: Bool) -> [OptionRow] {
+        guard let player = coordinator.player, player.supportsSecondarySubtitles,
+              let load = player.activeLoadToken else { return [] }
+        let owner = playbackMutationTarget, session = playbackSessionID
+        // A missing primary can stay queued for a late track list. Only block active
+        // work, and invalidate this snapshot if the restore request changes.
+        let restoring = pendingSubtitleReapply
+        let isCurrent = { [weak player] in
+            guard let player else { return false }
+            return !leftPlayback && !loadFailed && !switchingEpisode && !hasUncommittedIssuedMedia
+                && playbackSessionID == session && playbackMutationTarget == owner
+                && owner.stillOwnsCurrentContext(core: core) && player === coordinator.player
+                && player.activeLoadToken == load && player.supportsSecondarySubtitles
+                && subtitleLoadingURL == nil && subtitleAlignmentPresentation == nil
+                && pendingSubtitleReapply == restoring && player.alignedExternalSubtitle == nil
+        }
+        guard isCurrent() else { return [] }
+        let secondary = player.secondarySubtitleID
+        let groups = Dictionary(grouping: subtitleTracks, by: \.id)
+        let tracks = subtitleTracks.filter { $0.id >= 0 && $0.isSelectable && groups[$0.id]?.count == 1 }
+        if forMenu {
+            guard tracks.count >= 2 || secondary >= 0 else { return [] }
+            let language = tracks.first { $0.id == secondary }.map { langName($0.lang.isEmpty ? "und" : $0.lang) }
+            return [OptionRow(accessibilityID: "subtitles.secondary", label: String(localized: "Second subtitle"),
+                              detail: language.map { "\($0) ›" } ?? "›") {
+                if isCurrent() { openPanel(.secondarySubtitles) }
+            }]
+        }
+
+        // Rows are snapshots. A late sidecar can reorder the list or replace an ID.
+        // Do not let a stale press change another file, slot or viewer.
+        func choose(_ track: MPVTrack?) {
+            let id = track?.id ?? -1
+            guard isCurrent(), let player = coordinator.player, id != player.secondarySubtitleID else { return }
+            if let track {
+                let now = player.audioAndSubtitleTracks().subtitles.filter { $0.id == track.id }
+                guard now == [track], track.id != player.primarySubtitleID else { return }
+            }
+            invalidateSubtitleAlignmentPresentation()
+            suppressRapidBufferingRecovery(reason: "user second subtitle")
+            player.setSecondarySubtitleTrack(id)
+            refreshTracksSoon()
+        }
+        var rows = [OptionRow(accessibilityID: "subtitles.secondary.off", label: String(localized: "Off"),
+                              isSelected: secondary < 0) { choose(nil) }]
+        let primary = player.primarySubtitleID
+        for track in tracks where track.id != primary {
+            rows.append(OptionRow(accessibilityID: "subtitles.secondary.track.\(track.id)",
+                                  label: track.label, detail: "#\(track.id)", isSelected: track.id == secondary) {
+                choose(track)
+            })
+        }
+        return rows
+    }
+
     /// Rows for the currently-open panel only, never mixed. Tracks are grouped by language; a "Settings"
     /// row drills into a dedicated sub-panel (sync / size / colour for subtitles, sync for audio).
     private var optionRows: [OptionRow] {
@@ -4279,14 +4345,16 @@ struct TVPlayerView: View {
             return rows
         case .subtitles:
             let aligned = coordinator.player?.alignedExternalSubtitle
-            // Settings FIRST (the user's primary in-session action), then Off, then one row per language.
+            let primary = primarySubtitleTrack
+            // Settings and the optional second track come before Off and the primary languages.
             // Each language row drills into `.subtitleLanguage`, which lists every sub in that language
             // across embedded + add-on + community sources, so a title with dozens of subs no longer
             // forces one endless flat scroll.
             var rows = [OptionRow(label: String(localized: "Subtitle Settings"), detail: "›") { openPanel(.subtitleSettings) }]
+            rows += secondarySubtitleRows(forMenu: true)
             rows.append(OptionRow(
                 label: String(localized: "Off"),
-                isSelected: aligned == nil && subtitleTracks.allSatisfy { !$0.selected || !$0.isSelectable }
+                isSelected: aligned == nil && primary == nil
             ) {
                 selectPrimarySubtitleTrack(-1, language: "off")
             })
@@ -4315,9 +4383,7 @@ struct TVPlayerView: View {
             for code in languageCounts.keys.sorted(by: { langName($0) < langName($1) }) {
                 let count = languageCounts[code] ?? 0
                 let hasSelection = aligned.map { subtitleLanguageKey($0.lang) == code }
-                    ?? subtitleTracks.contains {
-                        $0.isSelectable && $0.selected && subtitleLanguageKey($0.lang) == code
-                    }
+                    ?? (primary.map { subtitleLanguageKey($0.lang) == code } ?? false)
                 rows.append(OptionRow(label: langName(code), detail: "\(count) ›", isSelected: hasSelection) {
                     subtitleLanguageCode = code
                     openPanel(.subtitleLanguage)
@@ -4329,8 +4395,11 @@ struct TVPlayerView: View {
             // tvOS has no file picker, so own subtitle files are added on another device (design S6).
             rows.append(OptionRow(label: SubtitleTimingContract.I_OWN_FILES_TV.text, isHeader: true, isStatus: true))
             return rows
+        case .secondarySubtitles:
+            return secondarySubtitleRows(forMenu: false)
         case .subtitleLanguage:
             guard let code = subtitleLanguageCode else { return [] }
+            let primary = primarySubtitleTrack
             let aligned = coordinator.player?.alignedExternalSubtitle
             var rows: [OptionRow] = []
             // Embedded tracks in this language first (a sub-added external file also lands here on libmpv).
@@ -4341,7 +4410,7 @@ struct TVPlayerView: View {
                     rows.append(OptionRow(
                         label: t.title.isEmpty ? "Track \(i + 1)" : t.title,
                         detail: t.unavailableReason ?? "",
-                        isSelected: aligned == nil && t.isSelectable && t.selected,
+                        isSelected: aligned == nil && t.isSelectable && t.id == primary?.id,
                         isEnabled: t.isSelectable
                     ) {
                         guard t.isSelectable else { return }
@@ -6175,7 +6244,7 @@ struct TVPlayerView: View {
     /// True while a subtitle panel is open (the language menu or one language's sub list), so async
     /// subtitle arrivals (add-on fetch, pooled downloads) refresh the open panel instead of only the
     /// flat list that used to be the single subtitles surface.
-    private var panelShowsSubtitleList: Bool { panelKind == .subtitles || panelKind == .subtitleLanguage }
+    private var panelShowsSubtitleList: Bool { panelKind == .subtitles || panelKind == .subtitleLanguage || panelKind == .secondarySubtitles }
 
     private var panelTitle: String {
         switch panelKind {
@@ -6183,6 +6252,7 @@ struct TVPlayerView: View {
         case .audioSettings:    return "Audio Settings"
         case .subtitles:        return "Subtitles"
         case .subtitleSettings: return "Subtitle Settings"
+        case .secondarySubtitles: return "Second Subtitle"
         case .subtitleLanguage: return langName(subtitleLanguageCode ?? "und")
         case .aspect:           return "Aspect Ratio"
         case .playback:         return "Playback"
@@ -6389,7 +6459,9 @@ struct TVPlayerView: View {
         scheduleHide()   // loop won't hide while showOptions; this just keeps the deadline fresh
         // Explicit opening retries only failed installed sources; successful (including empty) and
         // in-flight source/key receipts remain latched. Newly installed sources join independently.
-        if kind == .subtitles { fetchAddonSubtitles(retryFailures: true) }
+        if kind == .subtitles, preferredAccessibilityID != "subtitles.secondary" {
+            fetchAddonSubtitles(retryFailures: true)
+        }
         if kind == .sources { requestMissingEpisodeSources() }
         panelRows = stabilizedOptionRows(optionRows, for: kind)
         // Single-choice panels open on the current selection; the mixed settings panel opens
@@ -6560,9 +6632,7 @@ struct TVPlayerView: View {
         if let aligned = coordinator.player?.alignedExternalSubtitle {
             return .external(url: aligned.url, title: aligned.title, lang: aligned.lang)
         }
-        guard let sel = subtitleTracks.first(where: {
-            $0.selected && $0.isSelectable
-        }) else { return .off }
+        guard let sel = primarySubtitleTrack else { return .off }
         let selLang = sel.lang.lowercased()
         if let ext = addonSubs.first(where: { addedSubURLs.contains($0.url) && $0.lang.lowercased() == selLang }) {
             return .external(url: ext.url, title: ext.displayTitle, lang: ext.lang)
@@ -9606,7 +9676,8 @@ struct TVPlayerView: View {
         let resume = recoveryResumeTarget()
         let recoveryOwner = coordinator.player?.activeLoadToken ?? terminalRetiredAssetSanityOwner
         let audioChoice = captureSelectedAudioChoice()
-        let subtitleChoice = userPickedSubtitle ? captureSubtitleChoice() : nil
+        // A second retry can arrive before the first replacement publishes any tracks.
+        let subtitleChoice = userPickedSubtitle ? (pendingSubtitleReapply ?? captureSubtitleChoice()) : nil
         let previousURL = curURL
         let replacementURL = liveMountURL()
         prepareRawTorrentAfterLoopbackRebind(from: previousURL, to: replacementURL)
@@ -9622,10 +9693,11 @@ struct TVPlayerView: View {
         if resetAutoRetries { autoRetryCount = 0; reconnecting = false; bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; recoveryDeadline?.cancel(); recoveryDeadline = nil }
         pendingAudioReapply = audioChoice
         pendingSubtitleReapply = subtitleChoice
+        userPickedSubtitle = subtitleChoice != nil
         avToMPVHandoffBlocked = false
         withAnimation { loadFailed = false }
         bufferedTime = 0   // reload: clear the buffered-ahead band until the demuxer re-reports
-        buffering = true; hasStartedPlaying = false; appliedResume = false; appliedAutoTracks = false; autoAddonSubTried = false; userPickedSubtitle = false; addonSubsResolveTried = false; appliedVolume = false; appliedSize = false; loadErrorMsg = ""; pendingLibmpvResumeSeek = nil
+        buffering = true; hasStartedPlaying = false; appliedResume = false; appliedAutoTracks = false; autoAddonSubTried = false; addonSubsResolveTried = false; appliedVolume = false; appliedSize = false; loadErrorMsg = ""; pendingLibmpvResumeSeek = nil
         invalidateSubtitlePresentationForReplacement()
         subtitleLoadingURL = nil   // self-heal: a subtitle load stranded by the old engine must not gate the reload's picks
         curURL = replacementURL   // self-heal a drifted embedded-server port before replaying the mount
@@ -9750,6 +9822,7 @@ struct TVPlayerView: View {
             return
         }
         userPickedSubtitle = true
+        pendingSubtitleReapply = nil
         suppressRapidBufferingRecovery(reason: id < 0 ? "user subtitle off" : "user embedded subtitle")
         rememberSeriesSubtitle(off: id < 0, track: subtitleTracks.first(where: { $0.id == id }), kind: .embedded)
         optimisticSelect(type: "sub", id: id)
@@ -9764,6 +9837,7 @@ struct TVPlayerView: View {
     private func selectPrimaryPooledSubtitle(_ sub: SubtitlePoolClient.PooledSubtitle) {
         invalidateSubtitleAlignmentPresentation()
         userPickedSubtitle = true
+        pendingSubtitleReapply = nil
         suppressRapidBufferingRecovery(reason: "user pooled subtitle")
         seriesSubtitleHold.clear()
         SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .community, forced: false)
@@ -10297,6 +10371,7 @@ struct TVPlayerView: View {
             return
         }
         userPickedSubtitle = true
+        pendingSubtitleReapply = nil
         subtitlePoolRequests.invalidate()
         let request = pick.presentation
         subtitlePresentationEpoch = request.id
@@ -10455,6 +10530,7 @@ struct TVPlayerView: View {
             autoAddonSubTried = true
         } else {
             userPickedSubtitle = true
+            pendingSubtitleReapply = nil
             seriesSubtitleHold.clear()
             SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .addon, forced: false)
         }
