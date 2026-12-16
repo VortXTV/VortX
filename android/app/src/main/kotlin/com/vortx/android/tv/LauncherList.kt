@@ -40,7 +40,8 @@ internal data class PublicTVList(val list: DiscoverList, val type: MediaType) {
 
     /** Null is a failed/incomplete read. Only a successful empty response may withdraw the row. */
     fun items(state: CollectionsHubBrowseState): List<MetaItem>? {
-        if (state.loading || state.error != null || state.page < 1 || from(state) != this) return null
+        if (state.loading || state.error != null || state.page < 1 || from(state) != this ||
+            (state.items.isEmpty() && state.hasMore)) return null
         return state.items.asSequence().filter {
             it.type == type && validID(it.id) && it.name.isNotBlank() && it.name.length <= 160 &&
                 !it.name.contains("://") && it.name.none(Char::isISOControl) && artwork.matches(it.poster.orEmpty())
@@ -65,32 +66,38 @@ internal data class LauncherGate(
 }
 
 /** The local grant never contains titles, URLs, profile IDs or account identifiers. No IDs means retired/pending. */
-internal data class ListGrant(val nonce: String, val binding: String, val source: PublicTVList, val ids: List<String>) {
+internal data class ListGrant(
+    val nonce: String, val binding: String, val source: PublicTVList, val ids: List<String>, val channel: Long = -1,
+) {
     private fun digest(value: String) = MessageDigest.getInstance("SHA-256")
         .digest((nonce + "/" + value).toByteArray()).toHexString()
     val tag = PREFIX + digest("list")
     fun token(id: String) = digest(id)
     fun ownsAccount(accountId: String) = WatchNextRowIdentity.account(nonce.toByteArray(), accountId).account == binding.substringBefore('.')
-    fun encode() = listOf(nonce, binding, source.list.wire, source.type.id, ids.joinToString(",")).joinToString("|")
+    fun encode() = listOf(nonce, binding, source.list.wire, source.type.id, channel.toString(), ids.joinToString(",")).joinToString("|")
 
     companion object {
         const val PREFIX = "vortx-preview-v1:"
         fun decode(raw: String): ListGrant? {
             val parts = raw.split('|')
-            if (parts.size != 5 || !parts[1].matches(Regex("[A-Za-z0-9_-]{22}[.][A-Za-z0-9_-]{22}")) ||
+            if (parts.size != 6 || !parts[1].matches(Regex("[A-Za-z0-9_-]{22}[.][A-Za-z0-9_-]{22}")) ||
                 runCatching { UUID.fromString(parts[0]).toString() }.getOrNull() != parts[0]) return null
             val list = DiscoverList.entries.singleOrNull { it.wire == parts[2] } ?: return null
             val type = listOf(MediaType.MOVIE, MediaType.SERIES).singleOrNull { it.id == parts[3] } ?: return null
             val source = PublicTVList(list, type)
-            val ids = if (parts[4].isEmpty()) emptyList() else parts[4].split(',')
+            val channel = parts[4].toLongOrNull() ?: return null
+            val ids = if (parts[5].isEmpty()) emptyList() else parts[5].split(',')
+            if ((ids.isEmpty() && channel != -1L) || (ids.isNotEmpty() && channel <= 0L)) return null
             if (ids.size > PublicTVList.LIMIT || ids.distinct() != ids || !ids.all(source::validID)) return null
-            return ListGrant(parts[0], parts[1], source, ids)
+            return ListGrant(parts[0], parts[1], source, ids, channel)
         }
     }
 }
 
 internal data class ListChannel(val id: Long, val tag: String, val browsable: Boolean)
-internal data class ListProgram(val id: Long, val channel: Long, val token: String)
+internal data class ListProgram(
+    val id: Long, val channel: Long, val token: String, val title: String?, val poster: String?, val weight: Int,
+)
 internal data class ListCard(
     val id: Long, val channel: Long, val token: String, val type: MediaType, val title: String,
     val poster: String, val weight: Int,
@@ -119,6 +126,7 @@ internal class LauncherList(
 ) {
     private data class Pending(val gate: LauncherGate, val channel: Long, val items: List<MetaItem>, val grant: ListGrant)
     private var pending: Pending? = null
+    val awaitingApproval: Boolean get() = pending != null
 
     fun pin(gate: LauncherGate?, page: CollectionsHubBrowseState): LaunchResult {
         val source = PublicTVList.from(page) ?: return LaunchResult.Unavailable
@@ -162,11 +170,19 @@ internal class LauncherList(
     }
 
     fun audit(gate: LauncherGate?) {
-        val grant = read() ?: return
-        if (gate == null || !gate.allows(grant) ||
-            (grant.ids.isEmpty() && pending?.grant != grant) ||
-            (grant.ids.isNotEmpty() && channel(grant) == null)
-        ) remove()
+        val grant = read() ?: return remove()
+        if (gate == null || !gate.allows(grant)) return remove()
+        if (grant.ids.isEmpty()) {
+            if (pending?.grant != grant) remove()
+            return
+        }
+        val channels = provider.channels()
+        if (channels.none { it.id == grant.channel && it.tag == grant.tag && it.browsable }) return remove()
+        val extras = channels.filter { it.id != grant.channel }.map { it.id }
+        val expected = grant.ids.mapTo(mutableSetOf(), grant::token)
+        val stale = provider.programs().filter { it.channel != grant.channel || !expected.remove(it.token) }
+        if (expected.size == grant.ids.size) return remove()
+        if (extras.isNotEmpty() || stale.isNotEmpty()) provider.reconcile(extras, stale.map { it.id }, emptyList())
     }
 
     fun refresh(gate: LauncherGate?, state: CollectionsHubBrowseState) {
@@ -182,23 +198,27 @@ internal class LauncherList(
     }
 
     private fun channel(grant: ListGrant): Long? =
-        provider.channels().firstOrNull { it.browsable && it.tag == grant.tag }?.id
+        provider.channels().firstOrNull { it.id == grant.channel && it.browsable && it.tag == grant.tag }?.id
 
     private fun update(gate: LauncherGate, grant: ListGrant, channel: Long, items: List<MetaItem>) {
         val extraChannels = provider.channels().filter { it.id != channel }.map { it.id }
         val old = provider.programs().toMutableList()
-        val writes = items.mapIndexed { index, item ->
+        val writes = items.mapIndexedNotNull { index, item ->
             val token = grant.token(item.id)
             val keep = old.firstOrNull { it.channel == channel && it.token == token }?.also { old.remove(it) }
-            ListCard(keep?.id ?: -1L, channel, token, item.type, item.name, requireNotNull(item.poster), items.size - index)
+            val weight = items.size - index
+            if (keep != null && keep.title == item.name && keep.poster == item.poster && keep.weight == weight) null
+            else ListCard(keep?.id ?: -1L, channel, token, item.type, item.name, requireNotNull(item.poster), weight)
         }
+        val updated = grant.copy(ids = items.map { it.id }, channel = channel)
+        if (writes.isEmpty() && extraChannels.isEmpty() && old.isEmpty() && grant == updated) return
         check(gate.admit {
             if (!gate.visible(grant.source)) return@admit false
             provider.reconcile(extraChannels, old.map { it.id }, writes)
             true
         })
         check(gate.allows(grant))
-        save(grant.copy(ids = items.map { it.id }))
+        if (updated != grant) save(updated)
     }
 
     /** A card opens details only for its current owner and still-published membership. */
@@ -211,10 +231,17 @@ internal class LauncherList(
         return MetaItem(id, grant.source.type, id)
     }
 
-    fun remove() {
+    fun remove(expectedNonce: String? = null) {
+        if (expectedNonce != null && read()?.nonce != expectedNonce) return
         pending = null
-        read()?.let { save(it.copy(ids = emptyList())) }
-        provider.reconcile(provider.channels().map { it.id }, provider.programs().map { it.id }, emptyList())
+        // If the disk is full the launcher must still be asked to remove its copy.
+        read()?.let { runCatching { save(it.copy(ids = emptyList(), channel = -1)) } }
+        val channels = provider.channels().map { it.id }
+        val programs = provider.programs().map { it.id }
+        if (channels.isNotEmpty() || programs.isNotEmpty()) {
+            provider.reconcile(channels, programs, emptyList())
+            check(provider.channels().isEmpty() && provider.programs().isEmpty())
+        }
         save(null)
     }
 }

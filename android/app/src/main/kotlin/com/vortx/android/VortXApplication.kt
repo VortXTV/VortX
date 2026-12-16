@@ -389,6 +389,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         // Loads the last-good cached config synchronously, then refreshes once in the background. Fail-soft:
         // every feature flag + typed value reads its baked (== shipping) default until a remote value lands.
         runCatching { RemoteConfig.bootstrap(this, applicationScope) }
+            .onSuccess { refresh -> refresh.invokeOnCompletion { tvLists?.visibilityChanged() } }
             .onFailure { Log.w(TAG, "RemoteConfig bootstrap failed; features stay at baked defaults", it) }
         com.vortx.android.engine.VortxServer.installProtectedTrial(this)
         // Poster artwork (XRDB/ERDB/fanart) reads its flat settings + the secure fanart key through this

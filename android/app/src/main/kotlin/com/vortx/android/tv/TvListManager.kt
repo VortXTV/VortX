@@ -19,6 +19,7 @@ import com.vortx.android.sync.SessionOwnerSnapshot
 import com.vortx.android.sync.VortXSyncManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -35,45 +36,58 @@ internal class TvListManager(private val app: VortXApplication, private val scop
     @Volatile private var accessStamp: Any? = null
     private var loaded = false
     private val model = LauncherList(provider, { grant }, ::save)
-    private val _pinned = MutableStateFlow<PublicTVList?>(null)
+    @Volatile private var revokedNonce: String? = null
+    internal data class Pin(val nonce: String, val source: PublicTVList, val cleanupPending: Boolean)
+    private val _pinned = MutableStateFlow<Pin?>(null)
     val pinned = _pinned.asStateFlow()
+
+    private fun hasReceipt() = file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()
 
     private fun save(next: ListGrant?) {
         if (next == null) {
             file.delete()
+            check(!hasReceipt())
         } else {
-            val out = file.startWrite()
+            // A failed revocation write may never make the previous cards playable again.
+            val retire = next.ids.isEmpty()
+            if (retire) grant = next
             try {
-                out.write(next.encode().toByteArray())
-                file.finishWrite(out)
+                val out = file.startWrite()
+                try {
+                    out.write(next.encode().toByteArray())
+                    file.finishWrite(out)
+                } catch (error: Exception) {
+                    file.failWrite(out)
+                    throw error
+                }
                 check(readBack() == next)
             } catch (error: Exception) {
-                file.failWrite(out)
+                if (retire) runCatching { file.delete() }
                 throw error
             }
         }
         grant = next
         accessStamp = next?.let { ProfileStore.sharedOrNull()?.preparedPlaybackAccess }
-        _pinned.value = next?.takeIf { it.ids.isNotEmpty() }?.source
     }
 
-    private fun readBack(): ListGrant? = file.openRead().buffered().use {
-        val bytes = ByteArray(1024)
-        val count = it.read(bytes)
-        if (count <= 0 || it.read() >= 0) null else ListGrant.decode(String(bytes, 0, count, Charsets.UTF_8))
+    private fun readBack(): ListGrant? = file.openRead().use { input ->
+        if (input.channel.size() !in 1L..1024L) null else ListGrant.decode(String(input.readBytes(), Charsets.UTF_8))
     }
 
     private fun <T> io(work: () -> T): T? = synchronized(lock) {
-        runCatching {
+        val result = runCatching {
             if (!loaded) {
-                if (file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()) {
-                    grant = readBack()
-                    if (grant?.ids.isNullOrEmpty()) model.remove()
-                }
+                grant = if (hasReceipt()) readBack() else null
+                if (grant?.ids.isNullOrEmpty()) model.remove()
                 loaded = true
             }
             work()
         }.getOrNull()
+        // Publish the terminal state only. A failed deletion keeps a retry action in Settings.
+        _pinned.value = grant?.takeUnless { model.awaitingApproval }?.let {
+            Pin(it.nonce, it.source, it.ids.isEmpty() || revokedNonce == it.nonce)
+        }
+        result
     }
 
     private fun visible(source: PublicTVList): Boolean = runCatching {
@@ -86,30 +100,39 @@ internal class TvListManager(private val app: VortXApplication, private val scop
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == null || key == HomeRailPreferences.HIDDEN_KEY || key == DISCOVER_HIDDEN_CATEGORIES_KEY ||
             CollectionsHubSurface.entries.any { it.visibilityKey == key }) {
-            grant?.takeUnless { visible(it.source) }?.let { retire(it.nonce) }
+            visibilityChanged()
         }
     }
 
     init {
         prefs.registerOnSharedPreferenceChangeListener(settingsListener)
-        ProfileStore.sharedOrNull()?.let { profiles ->
-            profiles.addHomeTransitionListener {
-                val original = accessStamp
-                if (original != null && original !== profiles.preparedPlaybackAccess) grant?.let { retire(it.nonce) }
+        val profiles = ProfileStore.sharedOrNull()
+        profiles?.addHomeTransitionListener {
+            val original = accessStamp
+            if (original != null && original !== profiles.preparedPlaybackAccess) grant?.let { retire(it.nonce) }
+        }
+        scope.launch {
+            app.awaitAccountSyncStartup()
+            if (app.syncManager == null || profiles == null) {
+                io { if (grant != null) model.remove() }
+                return@launch
             }
-            scope.launch {
-                app.awaitAccountSyncStartup()
-                var mounted = false
-                profiles.pickerRoster.collect { roster ->
-                    if (roster != null || mounted) audit()
-                    mounted = roster != null
-                }
+            var mounted = false
+            profiles.pickerRoster.collect { roster ->
+                if (roster != null || mounted) io { auditLocked() }
+                mounted = roster != null
             }
         }
     }
 
+    fun visibilityChanged() {
+        grant?.takeUnless { visible(it.source) }?.let { retire(it.nonce) }
+    }
+
     private fun retire(nonce: String) {
-        scope.launch { io { if (grant?.nonce == nonce) model.remove() } }
+        if (grant?.nonce != nonce) return
+        revokedNonce = nonce
+        scope.launch { io { model.remove(nonce) } }
     }
 
     /** An unresolved cold mount must not transfer a saved choice to the next signed-in account. */
@@ -128,15 +151,22 @@ internal class TvListManager(private val app: VortXApplication, private val scop
     }
 
     private fun auditLocked() {
-        if (grant == null) return
-        model.audit(capture()?.gate)
+        val saved = grant ?: return
+        model.audit(if (saved.nonce == revokedNonce) null else capture()?.gate)
         accessStamp = grant?.let { ProfileStore.sharedOrNull()?.preparedPlaybackAccess }
-        _pinned.value = grant?.takeIf { it.ids.isNotEmpty() }?.source
     }
 
-    fun audit() { scope.launch { io { auditLocked() } } }
+    /** Catch a user hiding the channel in Android TV's launcher while VortX was in the background. */
+    fun foreground() {
+        scope.launch {
+            app.awaitAccountSyncStartup()
+            io {
+                if (app.syncManager == null || ProfileStore.sharedOrNull()?.pickerRoster?.value != null) auditLocked()
+            }
+        }
+    }
 
-    internal class Access(val gate: LauncherGate, val current: () -> Boolean)
+    internal class Access(val gate: LauncherGate, val stamp: Any, val current: () -> Boolean)
 
     private fun capture(): Access? {
         val epoch = PlaybackOwnerEpoch.capture() ?: return null
@@ -152,16 +182,25 @@ internal class TvListManager(private val app: VortXApplication, private val scop
                 epoch.isActive && store.preparedPlaybackAccess === stamp
         }
         if (!current()) return null
-        return Access(LauncherGate(mount.identity, ::visible) { write -> mount.admit { current() && write() } }, ::current)
+        return Access(LauncherGate(mount.identity, ::visible) { write -> mount.admit { current() && write() } },
+            epoch to stamp, ::current)
     }
 
     /** Refresh only the already approved list, using the same successful page visible in Collections. */
-    suspend fun browse(state: CollectionsHubBrowseState): Access? = withContext(Dispatchers.IO) {
-        val source = PublicTVList.from(state) ?: return@withContext null
-        io {
-            val access = capture()
-            if (grant?.source == source) model.refresh(access?.gate, state)
-            access?.takeIf { visible(source) && !source.items(state).isNullOrEmpty() }
+    suspend fun browse(state: CollectionsHubBrowseState): Access? {
+        val source = PublicTVList.from(state) ?: return null
+        val epoch = PlaybackOwnerEpoch.capture() ?: return null
+        val stamp = ProfileStore.sharedOrNull()?.preparedPlaybackAccess ?: return null
+        val nonce = grant?.nonce
+        return withContext(Dispatchers.IO) {
+            io {
+                val access = capture() ?: return@io null
+                if (!isActive || access.stamp != (epoch to stamp) || !access.current()) return@io null
+                if (nonce != null && grant?.nonce == nonce && revokedNonce != nonce && grant?.source == source) {
+                    model.refresh(access.gate, state)
+                }
+                access.takeIf { it.current() && visible(source) && !source.items(state).isNullOrEmpty() }
+            }
         }
     }
 
@@ -179,16 +218,16 @@ internal class TvListManager(private val app: VortXApplication, private val scop
         }
     }
 
-    fun unpin() { grant?.let { retire(it.nonce) } }
+    fun unpin(displayed: Pin) { retire(displayed.nonce) }
 
     class Destination(val item: MetaItem, val current: () -> Boolean)
 
     suspend fun resolve(token: String): Destination? = withContext(Dispatchers.IO) {
         io {
-            val saved = grant ?: return@io null
+            val saved = grant?.takeUnless { it.nonce == revokedNonce } ?: return@io null
             val access = capture() ?: return@io null
             val item = model.resolve(access.gate, token) ?: return@io null
-            Destination(item) { grant == saved && visible(saved.source) && access.current() }
+            Destination(item) { grant == saved && saved.nonce != revokedNonce && visible(saved.source) && access.current() }
         }
     }
 }

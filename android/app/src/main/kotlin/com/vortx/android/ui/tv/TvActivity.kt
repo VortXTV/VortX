@@ -73,10 +73,12 @@ class TvActivity : ComponentActivity() {
         if (result is LaunchResult.Ask) {
             val intent = Intent(TvContract.ACTION_REQUEST_CHANNEL_BROWSABLE)
                 .putExtra(TvContract.EXTRA_CHANNEL_ID, result.id)
-            val opened = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && requestId == null &&
-                runCatching { requestChannel.launch(intent) }.isSuccess
-            if (opened) requestId = result.id
-            else (application as VortXApplication).tvLists?.finish(result.id, false) { listResult(LaunchResult.Unavailable) }
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && requestId == null) {
+                requestId = result.id
+                if (runCatching { requestChannel.launch(intent) }.isSuccess) return
+                requestId = null
+            }
+            (application as VortXApplication).tvLists?.finish(result.id, false) { listResult(LaunchResult.Unavailable) }
             return
         }
         if (isDestroyed || isFinishing) return
@@ -129,6 +131,7 @@ class TvActivity : ComponentActivity() {
         // Observe the local playback projection without competing for the visible Home catalog load.
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                app.tvLists?.foreground()
                 TopShelfSettings.observeShowContinueWatching(applicationContext)
                     .flowOn(Dispatchers.IO)
                     .collectLatest { enabled ->

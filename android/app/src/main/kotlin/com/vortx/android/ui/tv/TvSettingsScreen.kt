@@ -634,11 +634,14 @@ fun TvSettingsScreen(
                     )
                     (appContext as? com.vortx.android.VortXApplication)?.tvLists?.let { lists ->
                         val pinned by lists.pinned.collectAsStateWithLifecycle()
-                        if (pinned != null) TvSettingsNavigationRow(
-                            label = "Remove pinned list from Android TV",
-                            detail = "Remove the public Collections row. Play Next stays separate.",
-                            onClick = lists::unpin,
-                        )
+                        pinned?.let { displayed ->
+                            TvSettingsNavigationRow(
+                                label = if (displayed.cleanupPending) "Retry removing TV list" else "Remove pinned list from Android TV",
+                                detail = if (displayed.cleanupPending) "Android TV did not confirm removal. Try again."
+                                    else "Remove the public Collections row. Play Next stays separate.",
+                                onClick = { lists.unpin(displayed) },
+                            )
+                        }
                     }
                     TvToggleRow(
                         label = "Continue Watching on the TV home screen",

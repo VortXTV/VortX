@@ -175,6 +175,109 @@ class LauncherListTest {
         assertTrue(fake.channels.isEmpty() && fake.cards.isEmpty())
     }
 
+    @Test fun startupCleansDuplicatesAndOrphansWithoutRequiringAPageVisit() {
+        pin()
+        val wanted = fake.channels.single()
+        val initial = fake.cards.toList()
+        fake.channels.add(0, wanted.copy(id = 80))
+        fake.cards += listOf(initial[0].copy(id = 81), initial[0].copy(id = 82, channel = 80),
+            initial[0].copy(id = 83, token = "unknown"), initial[0].copy(id = 84, channel = 123))
+        service().audit(gate)
+        assertEquals(listOf(wanted), fake.channels)
+        assertEquals(initial, fake.cards)
+        fake.cards.clear()
+        service().audit(gate)
+        assertTrue(fake.channels.isEmpty())
+        assertNull(saved)
+    }
+
+    @Test fun malformedAndEmptyPartialPagesLeavePublishedCardsAlone() {
+        val state = page(*IntArray(16) { it + 1 })
+        assertEquals(LaunchResult.Pinned, model.pin(gate, state))
+        assertEquals(10, fake.cards.size)
+        val initial = fake.cards.toList()
+        model.refresh(gate, page().copy(hasMore = true))
+        assertEquals(initial, fake.cards)
+        model.refresh(gate, page(3, 4).copy(error = CollectionsHubError.LOAD_MORE))
+        assertEquals(initial, fake.cards)
+        model.refresh(gate, page(3, 4).copy(loading = true))
+        assertEquals(initial, fake.cards)
+    }
+
+    @Test fun diskFailureCannotPreventRemovalAndHiddenLinksAreInvalidImmediately() {
+        pin()
+        val broken = LauncherList(fake, { saved }, { next ->
+            check(next == null)
+            saved = next
+        })
+        visible = false
+        assertNull(broken.resolve(gate, fake.cards.first().token))
+        broken.audit(gate)
+        assertTrue(fake.channels.isEmpty() && fake.cards.isEmpty())
+        assertNull(saved)
+    }
+
+    @Test fun paginationKeepsExistingCardsAndUpdatesOnlyChangedMetadata() {
+        val state = page(*IntArray(10) { it + 1 })
+        model.pin(gate, state)
+        val initial = fake.cards.toList()
+        fake.writes = 0
+        model.refresh(gate, state.copy(page = 2, items = state.items + item(11)))
+        assertEquals(initial, fake.cards)
+        assertEquals(0, fake.writes)
+        model.refresh(gate, state.copy(items = state.items.map { if (it.id.endsWith(":2")) it.copy(name = "Updated") else it }))
+        assertEquals(1, fake.writes)
+        assertEquals(initial[1].id, fake.cards.single { it.title == "Updated" }.id)
+    }
+
+    @Test fun providerSilentNoOpLeavesCleanupReceiptUntilReadback() {
+        pin()
+        val token = fake.cards.first().token
+        fake.ignoreCleanup = true
+        runCatching { model.remove() }
+        assertNull(model.resolve(gate, token))
+        assertTrue(saved?.ids?.isEmpty() == true)
+        assertTrue(fake.channels.isNotEmpty() && fake.cards.isNotEmpty())
+        fake.ignoreCleanup = false
+        service().audit(gate)
+        assertNull(saved)
+        assertTrue(fake.channels.isEmpty() && fake.cards.isEmpty())
+    }
+
+    @Test fun staleRemoveCannotRevokeAReplacementEvenForTheSameSource() {
+        pin()
+        val old = saved!!
+        pin()
+        val latest = saved!!
+        assertNotEquals(old.nonce, latest.nonce)
+        model.remove(old.nonce)
+        assertEquals(latest, saved)
+        assertEquals(3, fake.cards.size)
+        model.remove(latest.nonce)
+        assertTrue(fake.channels.isEmpty() && fake.cards.isEmpty())
+    }
+
+    @Test fun missingReceiptCannotLeaveOrphanChannelsOrCards() {
+        pin()
+        saved = null
+        service().audit(null)
+        assertTrue(fake.channels.isEmpty() && fake.cards.isEmpty())
+        assertNull(saved)
+    }
+
+    @Test fun cleanupFailureLeavesNoPlayableGrantAndCanRetryAfterRestart() {
+        pin()
+        val token = fake.cards.first().token
+        fake.rejectCleanup = true
+        runCatching { model.remove() }
+        assertNull(model.resolve(gate, token))
+        assertTrue(saved!!.ids.isEmpty())
+        fake.rejectCleanup = false
+        service().audit(gate)
+        assertNull(saved)
+        assertTrue(fake.channels.isEmpty() && fake.cards.isEmpty())
+    }
+
     @Test fun failedRefreshAndRetiredWritesCannotLeakOrLeaveOrphans() {
         pin()
         val old = fake.cards.toList()
@@ -200,10 +303,13 @@ class LauncherListTest {
         val cards = mutableListOf<ListCard>()
         var auto = true
         var rejectWrites = false
+        var writes = 0
+        var rejectCleanup = false
+        var ignoreCleanup = false
         var onCreate: () -> Unit = {}
         var next = 1L
         override fun channels() = channels.toList()
-        override fun programs() = cards.map { ListProgram(it.id, it.channel, it.token) }
+        override fun programs() = cards.map { ListProgram(it.id, it.channel, it.token, it.title, it.poster, it.weight) }
         fun browsable(value: Boolean) { channels[0] = channels[0].copy(browsable = value) }
         override fun create(tag: String, list: PublicTVList): Long = next++.also {
             channels += ListChannel(it, tag, auto)
@@ -211,6 +317,9 @@ class LauncherListTest {
         }
         override fun reconcile(dropChannels: List<Long>, dropPrograms: List<Long>, writes: List<ListCard>) {
             check(!rejectWrites || writes.isEmpty())
+            check(!rejectCleanup || dropPrograms.isEmpty())
+            if (ignoreCleanup && writes.isEmpty()) return
+            this.writes += writes.size
             channels.removeAll { it.id in dropChannels }
             cards.removeAll { it.id in dropPrograms }
             for (card in writes) {

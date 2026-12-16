@@ -96,10 +96,10 @@ object RemoteConfig {
      * (1) Synchronously load the last-good cached JSON and build the snapshot (else all-baked).
      * (2) Kick a single background refresh on [scope]. Never throws; safe to call once at process start.
      */
-    fun bootstrap(context: Context, scope: CoroutineScope) {
+    fun bootstrap(context: Context, scope: CoroutineScope): kotlinx.coroutines.Job {
         val appContext = context.applicationContext
         loadCachedSnapshot(appContext)?.let(::installSnapshot)
-        scope.launch { runCatching { refresh(appContext) } }
+        return scope.launch { runCatching { refresh(appContext) } }
     }
 
     /**

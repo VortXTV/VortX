@@ -32,13 +32,22 @@ internal fun TvListAction(state: CollectionsHubBrowseState) {
     val lists = (host.application as? VortXApplication)?.tvLists ?: return
     val source = PublicTVList.from(state) ?: return
     val pinned by lists.pinned.collectAsStateWithLifecycle()
-    var access by remember(state) { mutableStateOf<TvListManager.Access?>(null) }
-    LaunchedEffect(state) { access = lists.browse(state) }
-    val viewer = access?.takeIf { it.current() } ?: return
-    var confirming by remember(viewer, pinned) { mutableStateOf(false) }
-    val selected = pinned == source
-    TvPlayButton(if (selected) "Unpin from TV" else "Pin to TV", enabled = true, onClick = {
-        if (selected) lists.unpin() else confirming = true
+    var offer by remember(lists, source) { mutableStateOf<Pair<TvListManager.Access, CollectionsHubBrowseState>?>(null) }
+    LaunchedEffect(state) {
+        // Keep D-pad focus and the exact accepted page through load-more and retry states.
+        if ((state.loading || state.error != null) && state.items.isNotEmpty()) return@LaunchedEffect
+        offer = lists.browse(state)?.let { it to state }
+    }
+    val (viewer, page) = offer?.takeIf { it.first.current() } ?: return
+    var confirming by remember(viewer.stamp, pinned) { mutableStateOf(false) }
+    val displayed = pinned?.takeIf { it.source == source }
+    val label = when {
+        displayed == null -> "Pin to TV"
+        displayed.cleanupPending -> "Retry removal"
+        else -> "Unpin from TV"
+    }
+    TvPlayButton(label, enabled = true, onClick = {
+        if (displayed != null) lists.unpin(displayed) else confirming = true
     })
     if (!confirming) return
 
@@ -62,7 +71,7 @@ internal fun TvListAction(state: CollectionsHubBrowseState) {
                 TvPlayButton("Cancel", true, { confirming = false }, focusRequester = cancel)
                 TvPlayButton("Pin this list", true, {
                     confirming = false
-                    if (viewer.current()) lists.approve(viewer, state, host::listResult)
+                    if (viewer.current()) lists.approve(viewer, page, host::listResult)
                 })
             }
         }

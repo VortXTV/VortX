@@ -3,6 +3,7 @@ package com.vortx.android.tv
 import android.content.ContentProviderOperation
 import android.content.ContentUris
 import android.content.Context
+import android.database.Cursor
 import android.content.Intent
 import android.media.tv.TvContract.BaseTvColumns.COLUMN_PACKAGE_NAME
 import android.net.Uri
@@ -22,9 +23,9 @@ internal class AndroidListProvider(private val context: Context) : ListProvider 
     private val resolver = context.contentResolver
 
     private fun <T> owned(
-        uri: Uri, internalID: String, extra: String, make: (Long, String, Long) -> T,
+        uri: Uri, internalID: String, extra: String, vararg details: String, make: (Long, String, Long, Cursor) -> T,
     ): List<T> {
-        val columns = arrayOf(_ID, COLUMN_PACKAGE_NAME, internalID, extra)
+        val columns = arrayOf(_ID, COLUMN_PACKAGE_NAME, internalID, extra, *details)
         return checkNotNull(resolver.query(uri, columns, null, null, null)).use { cursor ->
             val id = cursor.getColumnIndexOrThrow(_ID)
             val packageName = cursor.getColumnIndexOrThrow(COLUMN_PACKAGE_NAME)
@@ -34,17 +35,23 @@ internal class AndroidListProvider(private val context: Context) : ListProvider 
                 while (cursor.moveToNext()) {
                     if (cursor.isNull(id) || cursor.getString(packageName) != context.packageName) continue
                     val key = cursor.getString(tag) ?: continue
-                    if (key.startsWith(ListGrant.PREFIX)) add(make(cursor.getLong(id), key, cursor.getLong(field)))
+                    if (key.startsWith(ListGrant.PREFIX)) add(make(cursor.getLong(id), key, cursor.getLong(field), cursor))
                 }
             }
         }
     }
 
     override fun channels() = owned(Channels.CONTENT_URI, Channels.COLUMN_INTERNAL_PROVIDER_ID,
-        Channels.COLUMN_BROWSABLE) { id, tag, visible -> ListChannel(id, tag, visible == 1L) }
+        Channels.COLUMN_BROWSABLE) { id, tag, visible, _ -> ListChannel(id, tag, visible == 1L) }
 
     override fun programs() = owned(PreviewPrograms.CONTENT_URI, PreviewPrograms.COLUMN_INTERNAL_PROVIDER_ID,
-        PreviewPrograms.COLUMN_CHANNEL_ID) { id, tag, channel -> ListProgram(id, channel, tag.removePrefix(ListGrant.PREFIX)) }
+        PreviewPrograms.COLUMN_CHANNEL_ID, PreviewPrograms.COLUMN_TITLE, PreviewPrograms.COLUMN_POSTER_ART_URI,
+        PreviewPrograms.COLUMN_WEIGHT) { id, tag, channel, row ->
+        ListProgram(id, channel, tag.removePrefix(ListGrant.PREFIX),
+            row.getString(row.getColumnIndexOrThrow(PreviewPrograms.COLUMN_TITLE)),
+            row.getString(row.getColumnIndexOrThrow(PreviewPrograms.COLUMN_POSTER_ART_URI)),
+            row.getInt(row.getColumnIndexOrThrow(PreviewPrograms.COLUMN_WEIGHT)))
+    }
 
     override fun create(tag: String, list: PublicTVList): Long {
         val title = context.getString(list.list.titleResource)
@@ -63,8 +70,8 @@ internal class AndroidListProvider(private val context: Context) : ListProvider 
 
     override fun reconcile(dropChannels: List<Long>, dropPrograms: List<Long>, writes: List<ListCard>) {
         val operations = arrayListOf<ContentProviderOperation>()
-        for (id in dropPrograms) operations += ContentProviderOperation.newDelete(TvContract.buildPreviewProgramUri(id)).build()
-        for (id in dropChannels) operations += ContentProviderOperation.newDelete(TvContract.buildChannelUri(id)).build()
+        for (id in dropPrograms) operations += ContentProviderOperation.newDelete(TvContract.buildPreviewProgramUri(id)).withExpectedCount(1).build()
+        for (id in dropChannels) operations += ContentProviderOperation.newDelete(TvContract.buildChannelUri(id)).withExpectedCount(1).build()
         for (card in writes) {
             val link = Intent(context, TvActivity::class.java).setAction(Intent.ACTION_VIEW)
                 .setData(Uri.parse(LINK_PREFIX + card.token))
