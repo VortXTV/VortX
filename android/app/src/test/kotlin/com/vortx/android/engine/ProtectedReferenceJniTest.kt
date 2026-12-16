@@ -17,7 +17,7 @@ class ProtectedReferenceJniTest {
         try {
             val state = requireNotNull(VortxCore.nativeGetStateJson(handle))
             fun admitted(change: (JSONObject) -> Unit): Boolean =
-                ReferenceTrial(7, { 25L }, { true }).authorise("owner", ReferenceDevice(true, true, true)) {
+                ReferenceTrial(7, { 25L }, { true }, { true }).authorise("owner", ReferenceDevice(true, true, true)) {
                     change(it)
                     JSONObject(requireNotNull(VortxCore.nativeResolveJson(handle, it.toString())))
                 }

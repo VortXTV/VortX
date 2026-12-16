@@ -33,11 +33,11 @@ internal class ReferenceMedia3(private val run: ReferenceRun) {
     private val http = buildAddonManifestClient(12_000).newBuilder()
         .retryOnConnectionFailure(false)
         .addInterceptor { chain ->
-            if (!run.canRequest()) throw IOException("Reference retired")
+            if (!run.live()) throw IOException("Reference retired")
             chain.proceed(chain.request())
         }
         .addNetworkInterceptor { chain ->
-            if (!run.canRequest()) throw IOException("Reference retired")
+            if (!run.live()) throw IOException("Reference retired")
             val response = chain.proceed(chain.request())
             // Reject inside OkHttp before even a Retry-After: 0 response can trigger a replay.
             if (response.code != 200 || !run.live()) {
