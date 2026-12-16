@@ -1,5 +1,9 @@
 package com.vortx.android.player.tuning
 
+import android.content.SharedPreferences
+import com.vortx.android.player.BufferTuningSetting
+import kotlinx.coroutines.runBlocking
+import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -62,6 +66,46 @@ class AdaptiveTuningLogicTest {
         samples.record("two.invalid", 8L, 14L, measured, samples.generation)
         assertEquals(measured, samples.fresh("two.invalid", 8L, 15L))
         assertFalse(AdaptiveProbeSetting.DEFAULT)
+    }
+
+    @Test fun rawSettingRestoresInvalidateWarmAndPendingResultsEvenWhenReEnabled() {
+        val listeners = mutableSetOf<SharedPreferences.OnSharedPreferenceChangeListener>()
+        val settings = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
+            when (method.name) {
+                "registerOnSharedPreferenceChangeListener" -> listeners.add(args[0] as SharedPreferences.OnSharedPreferenceChangeListener)
+                "unregisterOnSharedPreferenceChangeListener" -> listeners.remove(args[0] as SharedPreferences.OnSharedPreferenceChangeListener)
+                else -> error(method.name)
+            }
+        } as SharedPreferences
+        val samples = AdaptiveLinkSamples()
+        repeat(3) { samples.observe(settings) }
+        val good = LinkSpeedProbe.Result(mb, true, 3)
+        fun changed(key: String?) = listeners.single().onSharedPreferenceChanged(settings, key)
+        for (key in listOf(AdaptiveProbeSetting.KEY, BufferTuningSetting.KEY, null)) {
+            val generation = samples.generation
+            samples.record("media.invalid", 10L, 1L, good, generation)
+            changed("other")
+            assertEquals(good, samples.fresh("media.invalid", 10L, 2L))
+            changed(key)
+            changed(key)
+            assertEquals(null, samples.fresh("media.invalid", 10L, 3L))
+            samples.record("media.invalid", 10L, 4L, good, generation)
+            assertEquals(null, samples.fresh("media.invalid", 10L, 5L))
+        }
+    }
+
+    @Test fun aChangedNetworkOrConsentStopsTheNextRequestAndRetiresItsResult() = runBlocking {
+        val result = LinkSpeedProbe.Result(mb, true, 3)
+        for (retireAt in 0..3) {
+            val requests = mutableListOf<String>()
+            val measured = LinkSpeedProbe.sweep(
+                admitted = { requests.size < retireAt },
+                warmUp = { requests += "warm-up"; true },
+                measure = { requests += "measurement"; result },
+            )
+            assertEquals(listOf("warm-up", "measurement").take(retireAt), requests)
+            assertEquals(result.takeIf { retireAt == 3 }, measured)
+        }
     }
 
     @Test fun onlyExternalMediaHostsCanSupplyLinkReadings() {

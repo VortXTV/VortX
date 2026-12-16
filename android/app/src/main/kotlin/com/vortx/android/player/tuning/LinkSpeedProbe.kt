@@ -55,17 +55,30 @@ object LinkSpeedProbe {
      * on any failure, an unusable host, or too little data to trust. Honors coroutine cancellation: a
      * superseded probe tears its socket down promptly.
      */
-    suspend fun probe(url: String, headers: Map<String, String>): Result? = withContext(Dispatchers.IO) {
+    suspend fun probe(url: String, headers: Map<String, String>, admitted: () -> Boolean): Result? = withContext(Dispatchers.IO) {
         runCatching {
-            // Warm-up on its own connection: pays DNS + TLS + slow-start off the measured clock.
-            if (!drain(url, headers, rangeStart = 0, rangeLen = WARMUP_BYTES, measure = false)) return@runCatching null
-            coroutineContext.ensureActive()
-            measure(url, headers)
+            sweep(
+                admitted,
+                warmUp = { drain(url, headers, rangeStart = 0, rangeLen = WARMUP_BYTES, measure = false) },
+                measure = { measure(url, headers) },
+            )
         }.getOrElse {
             if (it is CancellationException) throw it
             Log.i(TAG, "link probe failed for host ${hostOf(url)}: ${it.message}")
             null
         }
+    }
+
+    /** A restored preference or a network change can retire the sweep between its two requests. */
+    internal suspend fun sweep(
+        admitted: () -> Boolean,
+        warmUp: suspend () -> Boolean,
+        measure: suspend () -> Result?,
+    ): Result? {
+        if (!admitted() || !warmUp()) return null
+        coroutineContext.ensureActive()
+        if (!admitted()) return null
+        return measure()?.takeIf { admitted() }
     }
 
     /** Open a GET with a byte-range and finite timeouts. Reads honor cancellation via ensureActive(). */

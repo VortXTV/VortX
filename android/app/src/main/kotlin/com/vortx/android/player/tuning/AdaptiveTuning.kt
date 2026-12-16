@@ -1,6 +1,7 @@
 package com.vortx.android.player.tuning
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.os.SystemClock
 import com.vortx.android.mediaserver.MediaServerPlayback
@@ -19,11 +20,33 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal fun LinkSpeedProbe.Result.trustedBytesPerSecond(): Long? =
     sustainedBps.takeIf { stable && sampleCount >= 2 && it in 1..Long.MAX_VALUE / 8 }
 
-internal class AdaptiveLinkSamples {
+internal class AdaptiveLinkSamples : SharedPreferences.OnSharedPreferenceChangeListener {
     private data class Sample(val network: Long, val atMs: Long, val result: LinkSpeedProbe.Result)
     private val latest = LinkedHashMap<String, Sample>()
     @Volatile var generation = Any()
         private set
+
+    // Backup and sync restore these keys directly. Hold one listener for this process, not per player.
+    private var watched: SharedPreferences? = null
+
+    @Synchronized
+    fun observe(settings: SharedPreferences) {
+        if (settings === watched) return
+        watched?.let {
+            it.unregisterOnSharedPreferenceChangeListener(this)
+            clear()
+        }
+        settings.registerOnSharedPreferenceChangeListener(this)
+        watched = settings
+    }
+
+    @Synchronized
+    override fun onSharedPreferenceChanged(settings: SharedPreferences, key: String?) {
+        if (settings === watched && (key == null || key == AdaptiveProbeSetting.KEY || key == BufferTuningSetting.KEY)) {
+            // Notifications can arrive after a second restore. Invalidate even when both keys are on again.
+            clear()
+        }
+    }
 
     @Synchronized
     fun fresh(host: String, network: Long, nowMs: Long): LinkSpeedProbe.Result? {
@@ -145,6 +168,7 @@ object AdaptiveTuning {
     }
 
     internal fun forgetMeasurements() = samples.clear()
+    internal fun observeSettings(settings: SharedPreferences) = samples.observe(settings)
 
     /** A sweep can seed a later play only on its original, still permitted network and host. */
     fun noteStream(context: Context, url: String?, headers: Map<String, String>) {
@@ -158,11 +182,10 @@ object AdaptiveTuning {
         val appContext = context.applicationContext
         scope.launch {
             try {
-                if (samples.generation !== started || probeNetwork(appContext) != network) return@launch
-                val result = LinkSpeedProbe.probe(target, headers) ?: return@launch
-                if (probeNetwork(appContext) == network) {
-                    samples.record(host, network, SystemClock.elapsedRealtime(), result, started)
-                }
+                val result = LinkSpeedProbe.probe(target, headers) {
+                    probeNetwork(appContext) == network && samples.generation === started
+                } ?: return@launch
+                samples.record(host, network, SystemClock.elapsedRealtime(), result, started)
             } finally {
                 probing.set(false)
             }
@@ -200,7 +223,11 @@ object AdaptiveProbeSetting {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(SETTINGS_FILE, Context.MODE_PRIVATE)
 
-    fun isEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY, DEFAULT)
+    fun isEnabled(context: Context): Boolean {
+        val settings = prefs(context)
+        AdaptiveTuning.observeSettings(settings)
+        return settings.getBoolean(KEY, DEFAULT)
+    }
 
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY, enabled).apply()
