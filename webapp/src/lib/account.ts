@@ -301,11 +301,10 @@ function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, u
   setNativeAccountProjection(view, () => ({
     addons: Object.values(settingsSyncState.addonIntents).filter((intent) =>
       intent.profileId === view.ownerProfileId && view.profiles.find((profile) => profile.main)?.binding === intent.binding),
-    progress: Object.fromEntries(Object.entries(settingsSyncState.progressIntents).filter(([key, intent]) => {
-      const scope = intent.scope ?? key;
+    progress: Object.fromEntries(Object.values(settingsSyncState.progressIntents).filter(({ scope, binding }) => {
       const profile = view.profiles.find((profile) => profile.main ? scope === "" : profile.id === scope);
-      return !!profile && profile.binding === intent.binding;
-    }).map(([key, intent]) => [intent.scope ?? key, intent])),
+      return !!profile && profile.binding === binding;
+    }).map(intent => [intent.scope, intent])),
     watchlist: Object.values(settingsSyncState.hostIntents).filter((edit) => !edit.intent.global && Object.keys(edit.intent.fields)[0].startsWith("watchlist.")).flatMap(({ intent }) =>
       Object.values(intent.fields).map((value) => {
         const field = Object.keys(intent.fields)[0], parts = field.split(".");
@@ -823,7 +822,7 @@ interface SettingsSyncState {
   profileAtLastChange: string;
   ownerSettingsSnapshot: Settings;
   addonIntents: Record<string, AddonIntent>;
-  progressIntents: Record<string, ProgressIntent>;
+  progressIntents: Record<string, ProgressIntent & { scope: string }>;
   hostIntents: Record<string, QueuedHostEdit>;
   profileIntents: Record<string, QueuedProfileEdit>;
   addonEvents: Record<string, QueuedAddonEvent>;
@@ -1093,18 +1092,14 @@ function restoreIntents(state: SettingsSyncState, onlyOrphans = false): boolean 
         const key = addonIntentKey(intent);
         if (!state.addonIntents[key] || state.addonIntents[key].at <= intent.at) state.addonIntents[key] = intent;
       }
-      for (const [scope, value] of Object.entries(saved.progress ?? {})) {
+      for (const [key, value] of Object.entries(saved.progress ?? {})) {
         const intent = value as ProgressIntent;
-        if (!intent || !Array.isArray(intent.entries) || !Array.isArray(intent.tombstones)) continue;
-        const previous = state.progressIntents[scope];
-        const tombstones = mergeCWTombstones(previous?.tombstones ?? [], tombstonesFrom(intent.tombstones));
-        state.progressIntents[scope] = {
-          entries: mergeWebProgress(previous?.entries, intent.entries, tombstones),
-          tombstones,
-          revision: ++state.revision,
-          binding: typeof intent.binding === "string" ? intent.binding : undefined,
-          scope: typeof intent.scope === "string" ? intent.scope : undefined,
-        };
+        if (!intent || !Array.isArray(intent.entries) || !Array.isArray(intent.tombstones) ||
+            (intent.scope !== undefined && typeof intent.scope !== "string") ||
+            (intent.binding !== undefined && (typeof intent.binding !== "string" || !intent.binding))) continue;
+        // Legacy journals used the bare scope as key and archived other bindings under an
+        // arbitrary key with an explicit scope. Never infer a binding from the active viewer.
+        queueProgress(state, intent.scope ?? key, intent.binding, intent.entries, tombstonesFrom(intent.tombstones));
       }
       for (const raw of Object.values(saved.host ?? {})) {
         try {
@@ -1796,6 +1791,19 @@ function mergeWebProgress(prior: unknown, mine: WebProgressEntry[], tombstones: 
     .slice(0, 100); // cap the synced array; locally we still keep the 40 most-recent per the CW store
 }
 
+// A profile ID can survive a native account-slot replacement. Live edits and recovered tabs
+// must fold by the same exact destination, with a distinct bucket for unbound legacy edits.
+function queueProgress(state: SettingsSyncState, scope: string, binding: string | undefined,
+  entries: WebProgressEntry[], removals: CWTombstone[]): void {
+  const key = JSON.stringify([scope, binding ?? null]);
+  const prior = state.progressIntents[key];
+  const tombstones = mergeCWTombstones(prior?.tombstones ?? [], removals);
+  state.progressIntents[key] = {
+    entries: mergeWebProgress(prior?.entries, entries, tombstones),
+    tombstones, revision: ++state.revision, binding, scope,
+  };
+}
+
 // recordProgress fires ~every 5s during playback. Journal the edited row immediately and send within
 // one second; a profile switch, failed PUT or closed page cannot lose or retarget that snapshot.
 const WEBPROGRESS_PUSH_DELAY = 1_000;
@@ -1808,19 +1816,10 @@ registerCwSyncPusher((hint) => {
   // or already name a different viewer by the time storage returns.
   const { scope, binding } = hint;
   discardTransferredIntents(state);
-  const previous = state.progressIntents[scope];
-  if (previous?.binding && binding !== previous.binding) state.progressIntents[`${scope}|${previous.binding}`] = { ...previous, scope };
-  const prior = previous?.binding === binding ? previous : undefined;
   const entries = hint.entry ? [{ id: hint.entry.id, type: hint.entry.type, v: hint.entry.resumeId,
     t: hint.entry.position, d: hint.entry.duration, lastWatched: hint.entry.updatedAt,
     name: hint.entry.name, poster: hint.entry.poster }] : [];
-  const tombstones = mergeCWTombstones(prior?.tombstones ?? [], hint.removal ? [hint.removal] : []);
-  state.progressIntents[scope] = {
-    entries: mergeWebProgress(prior?.entries, entries, tombstones),
-    tombstones,
-    revision: ++state.revision,
-    binding, scope,
-  };
+  queueProgress(state, scope, binding, entries, hint.removal ? [hint.removal] : []);
   persistIntents(state);
   scheduleIntentPush(state, WEBPROGRESS_PUSH_DELAY);
 }, () => {
@@ -1965,11 +1964,11 @@ function queueSettingsPush(state: SettingsSyncState): void {
           if (readback) withSuppressedUp(() => applyHostReadback(readback, session));
         });
       }
-      for (const [scope, intent] of Object.entries(state.progressIntents)) {
+      for (const [key, intent] of Object.entries(state.progressIntents)) {
         await attempt(async () => {
-          await pushWebProgress(session, intent.scope ?? scope, intent, isCurrent);
+          await pushWebProgress(session, intent.scope, intent, isCurrent);
           if (!isCurrent()) throw new Error("Account session changed.");
-          if (state.progressIntents[scope]?.revision === intent.revision) delete state.progressIntents[scope];
+          if (state.progressIntents[key]?.revision === intent.revision) delete state.progressIntents[key];
           persistIntents(state);
         });
       }

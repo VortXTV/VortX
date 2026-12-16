@@ -1327,6 +1327,87 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.equal(store.cwResumeId(item.id), earlier.resumeId, "a later remote rewatch is live");
   });
 
+  const progressSlots = (s) => ["03-own-A", "04-own-B"].map((prefix) => {
+    const sample = nativeFixture.ownSlotCases.find(row => row.source.startsWith(prefix));
+    const doc = structuredClone(sample.document), owner = doc.nativeSync.ownerProfileId, viewer = sample.playback.profileId;
+    doc.nativeSync.scope = doc.nativeHostPreferences.scope = `account.${s.account.id}`;
+    doc.nativeSync.profiles[owner].profile.account = structuredClone(doc.nativeSync.profiles[viewer].profile.account);
+    doc.nativeSync.accountSlots[owner] = structuredClone(doc.nativeSync.accountSlots[viewer]);
+    return doc;
+  });
+
+  await t.test("offline A to B to A folds only A's old progress under its new finish, also after reload", async () => {
+    await clean();
+    const s = makeSession(), [a, b] = progressSlots(s);
+    const server = await serverFor(s, a);
+    await admit(vault, s, account);
+    assert.ok(account.applySyncDoc(a));
+    profiles.setActiveProfile(a.nativeSync.ownerProfileId);
+    const earlier = { id: "tt828281", type: "series", name: "Sample", resumeId: "tt828281:1:2" };
+    const later = { ...earlier, resumeId: "tt828281:1:5" };
+    store.recordProgress(later, 62, 100);
+    store.recordProgress(earlier, 20, 100);
+    account.applySyncDoc(b);
+    store.recordProgress(earlier, 47, 100);
+    account.applySyncDoc(a);
+    store.recordProgress(earlier, 95, 100);
+    const check = () => {
+      assert.equal(store.cwPosition(earlier.resumeId), 0, "A's archived row must not displace A's finish");
+      assert.equal(store.cwPosition(later.resumeId), 62);
+      account.applySyncDoc(b);
+      assert.equal(store.cwPosition(earlier.resumeId), 47);
+      assert.equal(store.cwPosition(later.resumeId), 0);
+      account.applySyncDoc(a);
+    };
+    check();
+    await account.signOut();
+    await reloadAccountGraph(s);
+    assert.equal(account.currentSession().account.id, s.account.id);
+    assert.ok(account.applySyncDoc(a));
+    profiles.setActiveProfile(a.nativeSync.ownerProfileId);
+    check();
+    await advance(1000);
+    assert.equal(server.puts.length, 0);
+    assert.equal(Object.keys(JSON.parse(journalsFor(s)[0][1]).progress).length, 2);
+  });
+
+  for (const legacy of [false, true]) await t.test(`retired progress journals keep slot A separate from ${legacy ? "legacy" : "slot B"} at the same scope`, async () => {
+    await clean();
+    const s = makeSession(), [a, b] = progressSlots(s);
+    const server = await serverFor(s, legacy ? legacyDoc() : b);
+    const binding = doc => projectNativeSync(doc).profiles.find(profile => profile.main).binding;
+    const item = { id: "tt828282", type: "series", name: "Sample", v: "tt828282:1:2", t: 43, d: 100, lastWatched: now };
+    const { episodeFinishKeys } = await import("./continue-watching-dedupe.ts");
+    const finish = { keys: [...episodeFinishKeys(item, item.v)], removedAt: now };
+    const pending = [
+      { entries: [{ ...item, v: "tt828282:1:5" }], tombstones: [finish], scope: "", binding: binding(a) },
+      { entries: [item], tombstones: [], ...(legacy ? {} : { scope: "", binding: binding(b) }) },
+    ];
+    for (const [index, intent] of pending.entries()) {
+      local.set(`vortx.web.sync-intents.v1.${s.account.id}.offline-${index}`, JSON.stringify({
+        accountId: s.account.id, editedAt: now + index, progress: { "": { ...intent, revision: 1 } },
+      }));
+    }
+    await admit(vault, s, account);
+    if (legacy) {
+      account.applySyncDoc(legacyDoc());
+      await advance(1000);
+      const result = (await server.read()).webProgress;
+      assert.deepEqual(result.owner, [item], "only unbound edits can reach the legacy document");
+      assert.equal(result.finished, undefined);
+      assert.equal(Object.values(JSON.parse(journalsFor(s)[0][1]).progress)[0].binding, binding(a));
+    } else {
+      account.applySyncDoc(b);
+      profiles.setActiveProfile(b.nativeSync.ownerProfileId);
+      assert.equal(store.cwPosition(item.v), 43, "a different account slot's simultaneous finish cannot suppress this row");
+      assert.equal(store.cwPosition("tt828282:1:5"), 0);
+      account.applySyncDoc(a);
+      assert.equal(store.cwPosition(item.v), 0);
+      assert.equal(store.cwPosition("tt828282:1:5"), 43);
+      assert.equal(server.puts.length, 0);
+    }
+  });
+
   await t.test("an unsent episode finish survives a failed write and journal replay in a fresh browser", async () => {
     await clean();
     const s = makeSession(), server = await serverFor(s, legacyDoc());
@@ -1340,7 +1421,7 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     store.recordProgress(earlier, 95, 100);
     server.fail();
     await advance(1000);
-    const intent = JSON.parse(journalsFor(s)[0][1]).progress[""];
+    const intent = Object.values(JSON.parse(journalsFor(s)[0][1]).progress).find(edit => edit.scope === "" && !edit.binding);
     assert.deepEqual(intent.entries.map(row => row.v), [later.resumeId]);
     assert.equal(intent.tombstones.length, 1);
     await account.signOut();
