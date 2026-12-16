@@ -410,6 +410,78 @@ class NativeDurableWatchReceiptJniTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun automaticEditionCannotOutliveConsentDuringTheNativeLookup() = runBlocking {
+        checkEditionLaunch(revokeDuringLookup = true)
+    }
+
+    @Test fun automaticEditionIsStillCheckedWhileReadyAwaitsHandoff() = runBlocking {
+        checkEditionLaunch()
+    }
+
+    @Test fun consentIsForAutomaticChoiceAndDoesNotRevokeAnExplicitPickOrMountedFile() = runBlocking {
+        checkEditionLaunch(explicit = true)
+        checkEditionLaunch(start = true)
+    }
+
+    private suspend fun checkEditionLaunch(revokeDuringLookup: Boolean = false,
+                                           explicit: Boolean = false, start: Boolean = false) {
+        val native = bindings()
+        val directory = Files.createTempDirectory(File("build").toPath(), "edition-launch-").toFile()
+        val history = ServerEditionHistory(directory)
+        val fixture = EditionFixture()
+        var lookups = 0
+        fun revoke() {
+            val grant = requireNotNull(history.grant(scope.accountID, "owner"))
+            assertTrue(history.change(scope.accountID, "owner", grant, false))
+            assertTrue(history.change(scope.accountID, "owner", null, true))
+        }
+        val observed = object : VortxRuntimeBindings by native {
+            override fun resolve(handle: Long, request: String): String? {
+                if (JSONObject(request).optString("kind") == "edition_resume") {
+                    lookups++
+                    if (revokeDuringLookup) revoke()
+                }
+                return native.resolve(handle, request)
+            }
+        }
+        try {
+            assertTrue(history.change(scope.accountID, "owner", null, true))
+            VortxNativeSession.open(scope, "Owner", observed, Store(), noNetwork(), true).use { session ->
+                val repo = NativeCatalogRepository(editionResume = ServerEditionResume({ null }, { true }) { history }) { session }
+                val first = fixture.play(repo)
+                try {
+                    val token = repo.beginPlaybackSession(first.playbackContext, repo.continueWatchingOwner()).getOrThrow()
+                    repo.endPlaybackSession(token, 20001, 100000).getOrThrow()
+                } finally { first.playbackLease?.close() }
+                var rows = emptyList<StreamSource>()
+                repo.mediaServerStreams(MetaDetail("tt123456", MediaType.MOVIE, "Fixture"), null) { _, _, _, _, _ ->
+                    listOf(fixture.selection())
+                }.collect { update -> rows = update.groups.flatMap { it.streams }.filter { it.isMediaServer } }
+                val row = rows.single()
+                assertEquals(row, repo.preferredServerCopy(row, null, rows))
+                val result = if (explicit) repo.resolveExplicitPick(row, null) else repo.resolve(row, null)
+                try {
+                    assertEquals(1, lookups)
+                    if (revokeDuringLookup) {
+                        assertTrue("A stale automatic pick must not launch at zero", result.isFailure)
+                    } else {
+                        val ready = result.getOrThrow()
+                        assertTrue(ready.providerIsCurrent())
+                        if (start) {
+                            val token = repo.beginPlaybackSession(ready.playbackContext, repo.continueWatchingOwner()).getOrThrow()
+                            repo.reportProgress(token, 26000, 100000).getOrThrow()
+                        }
+                        revoke()
+                        assertEquals("A pending handoff still needs the original consent", explicit || start, ready.providerIsCurrent())
+                    }
+                    assertNull(repo.preferredServerCopy(row, null, rows))
+                    val manual = repo.resolveExplicitPick(row, null).getOrThrow()
+                    try { assertEquals(0L, manual.startPositionMs) } finally { manual.playbackLease?.close() }
+                } finally { result.getOrNull()?.playbackLease?.close() }
+            }
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun editionResumeUsesTheReviewedLocalEngineWithoutServerTraffic() = runBlocking {
         val expected = System.getenv("VORTX_EXPECT_EDITION_RESUME") ?: "0"
         require(expected == "0" || expected == "1") { "Expected edition capability must be 0 or 1" }

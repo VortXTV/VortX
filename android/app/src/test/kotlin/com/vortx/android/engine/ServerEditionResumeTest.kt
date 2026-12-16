@@ -336,7 +336,7 @@ class ServerEditionResumeTest {
         assertTrue("ServerEditionTrial.local.policy(" in remote)
         val repository = source("engine/NativeCatalogRepository")
         assertTrue("ServerEditionResume = ServerEditionResume()" in repository)
-        assertTrue("editionResume.selected(read.owner, captured, binding.server)" in repository)
+        assertTrue("editionResume.selected(read.owner, captured, binding.server, automatic)" in repository)
         assertTrue("playable.copy(playbackContext = captured, startPositionMs = offset)" in repository)
         val detail = source("ui/viewmodel/DetailViewModel")
         assertTrue("repo.mediaServerStreams(detail, episodeId)" in detail)

@@ -55,10 +55,19 @@ internal class ServerEditionResume(
     private val enabled: () -> Boolean = { RemoteConfig.isFeatureOn(ServerEditionTrial.FLAG, true) },
     private val history: () -> ServerEditionHistory? = { MediaServerRepository.editionHistory },
 ) {
+    /** A remembered file authorizes a pending choice only. The mounted player owns its own server lease. */
+    class Automatic(val index: Int, @Volatile private var pending: (() -> Boolean)? = null) {
+        fun current() = pending?.invoke() != false
+        fun begin() {
+            check(current()) { "Choose a server version to play." }
+            pending = null
+        }
+    }
+
     private class Selection(
         context: PlaybackContext, server: MediaServerSelection,
         val digest: String, val viewer: PlaybackOwnerToken, val access: Any, val generation: Long,
-        val owner: VortxNativeOwner, val video: String,
+        val owner: VortxNativeOwner, val video: String, val automatic: Automatic?,
     ) {
         val context = WeakReference(context)
         private val selection = WeakReference(server)
@@ -81,22 +90,30 @@ internal class ServerEditionResume(
     private fun currentAccess(owner: VortxNativeOwner): Any? =
         history()?.grant(owner.scope.accountID, owner.profileID) ?: playbackAccess(owner.profileID)
 
-    fun preferred(owner: VortxNativeOwner, context: PlaybackContext, candidates: List<MediaServerSelection>): Int? {
+    fun preferred(owner: VortxNativeOwner, context: PlaybackContext, candidates: List<MediaServerSelection>): Automatic? {
         val store = history()?.takeIf { enabled() }
         val grant = store?.grant(owner.scope.accountID, owner.profileID, cachedOnly = true)
         if (grant != null) {
             val video = ServerEditionHistory.video(owner, context)
             val previous = store.saved(grant, video)
-            if (previous != null) return candidates.indices.singleOrNull { i ->
-                val file = candidates[i].editionDigest ?: return@singleOrNull false
-                ServerEditionHistory.proof(grant, video, file) == previous.digest
+            if (previous != null) {
+                val index = candidates.indices.singleOrNull { i ->
+                    val file = candidates[i].editionDigest ?: return@singleOrNull false
+                    ServerEditionHistory.proof(grant, video, file) == previous.digest
+                } ?: return null
+                val viewer = PlaybackOwnerEpoch.capture() ?: return null
+                return Automatic(index) {
+                    enabled() && PlaybackOwnerEpoch.isCurrent(viewer) && history() === store &&
+                        store.saved(grant, video) === previous
+                }
             }
         }
-        return 0.takeIf { candidates.size == 1 && !candidates.first().requiresEditionResume }
+        return if (candidates.size == 1 && !candidates.first().requiresEditionResume) Automatic(0) else null
     }
 
     /** The foreground resolver mints a distinct context even for a repeat selection of the same row. */
     fun selected(owner: VortxNativeOwner, context: PlaybackContext, server: MediaServerSelection,
+                 automatic: Automatic? = null,
                  resolve: (JSONObject) -> JSONObject): Long {
         val local = receipt
         clear()
@@ -110,7 +127,7 @@ internal class ServerEditionResume(
         val device = access as? ServerEditionHistory.Grant
         val digest = if (device == null) ServerEditionHistory.digest("resume-v1", video, owner.revision, generation, file)
             else ServerEditionHistory.proof(device, video, file)
-        val next = Selection(context, server, digest, viewer, access, generation, owner, video)
+        val next = Selection(context, server, digest, viewer, access, generation, owner, video, automatic)
         if (!next.current(currentAccess(owner))) return 0
         selected = next
         val previous = if (device != null) history()?.saved(device, video)
@@ -130,7 +147,8 @@ internal class ServerEditionResume(
     }
 
     fun begin(context: PlaybackContext) {
-        if (selected?.context?.get() !== context) clear()
+        val bound = selected
+        if (bound?.context?.get() !== context) clear() else bound.automatic?.begin()
     }
 
     fun end(context: PlaybackContext) {
