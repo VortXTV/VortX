@@ -310,6 +310,7 @@ struct RootView: View {
                             NavigationStack {
                                 DetailView(type: target.type, id: target.id,
                                            initialResumeSeconds: target.startSeconds.map(Double.init),
+                                           initialResumeFromLink: true,
                                            linkEpisode: target.episode,
                                            shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action))
                             }

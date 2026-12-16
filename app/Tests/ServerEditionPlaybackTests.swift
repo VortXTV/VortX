@@ -131,6 +131,11 @@ enum VortxNativeSession {
         precondition(next.automatic(alternate, candidates: [alternate, fresh], meta: meta, explicit: false, needsChoice: true) == fresh)
         precondition(next.automatic(alternate, candidates: [alternate], meta: meta, explicit: false, needsChoice: false) == nil)
         precondition(next.automatic(alternate, candidates: [alternate, fresh], meta: meta, explicit: true, needsChoice: true) == alternate)
+        precondition(!ServerEditionPlayback.permitsInitialOffset(for: alternate, explicitLink: false))
+        precondition(ServerEditionPlayback.permitsInitialOffset(for: alternate, explicitLink: true))
+        precondition(ServerEditionPlayback.permitsInitialOffset(for: external, explicitLink: false))
+        let admission = next.launchAdmission(fresh, meta: meta)
+        precondition(admission())
         let denied = await next.offset(alternate, meta: meta)
         let stale = await next.offset(playing, meta: meta)
         precondition(denied == 0 && stale == 0 && CoreBridge.shared.queries == 0)
@@ -145,7 +150,8 @@ enum VortxNativeSession {
         precondition(disabled == 0 && CoreBridge.shared.queries == 2)
         precondition(next.setEnabled(false, for: newOwner))
         RemoteConfig.snapshot.available = true
-        precondition(!open().enabled(newOwner))
+        precondition(!open().enabled(newOwner) && !admission())
+        precondition(next.setEnabled(true, for: newOwner) && !admission())
         print("PASS exact cut, refreshed route, duplicate tap, stale grants, launch, progress callback and restart")
     }
 }

@@ -344,6 +344,7 @@ struct iOSDetailView: View {
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
     /// Navigation-carried Trakt offset. It is consumed by the first content play only.
     var initialResumeSeconds: Double? = nil
+    var initialResumeFromLink = false
     var initialVideoID: String? = nil
     var initialTraktSessionID: TraktSessionID? = nil
     var initialContinueWatchingIntent: HomeContinueWatchingSelection.Intent? = nil
@@ -1010,6 +1011,7 @@ struct iOSDetailView: View {
                             initialStartAtSeconds: autoPlayEpisode.id == validInitialVideoID
                                 ? validInitialResumeSeconds
                                 : nil,
+                            initialResumeFromLink: initialResumeFromLink,
                             initialTraktSessionID: initialTraktSessionID,
                             initialContinueWatchingIntent: initialContinueWatchingIntent,
                             initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
@@ -2482,6 +2484,7 @@ struct iOSDetailView: View {
                             iOSEpisodeStreams(meta: m, video: primary.video, season: primary.video.season ?? 1,
                                   seasonEpisodes: sortedEpisodes(m.videos ?? []),
                                   initialStartAtSeconds: primaryResumeSeconds,
+                                  initialResumeFromLink: initialResumeFromLink && primary.video.id == validInitialVideoID && validInitialResumeSeconds != nil,
                                   initialTraktSessionID: initialTraktSessionID,
                                   initialContinueWatchingIntent: initialContinueWatchingIntent,
                                   initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
@@ -3845,6 +3848,7 @@ struct iOSDetailView: View {
             )
         }
         if !initialResumeGate.isConsumed,
+           ServerEditionPlayback.permitsInitialOffset(for: source, explicitLink: initialResumeFromLink),
            let validInitialResumeSeconds,
            validInitialResumeSeconds.isFinite,
            validInitialResumeSeconds > 0 {
@@ -3901,7 +3905,7 @@ struct iOSDetailView: View {
             return
         }
         guard let stream = ServerEditionPlayback.shared.automatic(stream, candidates: sourceList.groups.flatMap(\.streams),
-            meta: moviePlaybackMeta, explicit: explicitSourceChoice, needsChoice: mediaServers.needsVersionChoice(stream)),
+            meta: moviePlaybackMeta, explicit: false, needsChoice: mediaServers.needsVersionChoice(stream)),
             mediaServers.admits(stream, for: mediaServerTarget) else {
             moviePlaybackMessage = String(localized: "Choose a server version from Sources.")
             return
@@ -4070,6 +4074,7 @@ struct iOSDetailView: View {
         let pm = moviePlaybackMeta
         // fromStart: hand the player resume 0 so it starts at the beginning. The stored resume point is NOT
         // cleared here - it stays until normal playback progress overwrites it (D10: play-from-start, not reset).
+        let editionIsCurrent = ServerEditionPlayback.shared.launchAdmission(stream, meta: pm)
         let resumeProposal = await proposedResume(
             pm,
             fromStart: fromStart,
@@ -4078,7 +4083,7 @@ struct iOSDetailView: View {
         if let quickWatchScope {
             guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
         }
-        guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
+        guard editionIsCurrent(), mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
             moviePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
@@ -4220,6 +4225,7 @@ struct iOSDetailView: View {
         if partyLaunch == nil {
             if torBoxWait == nil, let currentOrigin { core.loadEnginePlayer(for: stream, sourceGroupID: currentOrigin.id) }
         }
+        let editionIsCurrent = ServerEditionPlayback.shared.launchAdmission(stream, meta: pm)
         let resumeProposal = await proposedResume(
             pm,
             fromStart: false,
@@ -4234,7 +4240,7 @@ struct iOSDetailView: View {
             core.loadEnginePlayer(for: stream, sourceGroupID: chosen.id)
             guard partyLaunch.isCurrent else { return }
         }
-        guard mediaServers.admits(stream, for: mediaServerTarget, url: playURL) else {
+        guard editionIsCurrent(), mediaServers.admits(stream, for: mediaServerTarget, url: playURL) else {
             moviePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
@@ -5027,6 +5033,7 @@ struct iOSDetailView: View {
                                   initialStartAtSeconds: v.id == validInitialVideoID
                                       ? validInitialResumeSeconds
                                       : nil,
+                                  initialResumeFromLink: initialResumeFromLink,
                                   initialTraktSessionID: initialTraktSessionID,
                                   initialContinueWatchingIntent: initialContinueWatchingIntent,
                                   initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
@@ -5841,6 +5848,7 @@ struct iOSEpisodeStreams: View {
     let season: Int
     let seasonEpisodes: [CoreVideo]   // ALL episodes across seasons, ordered (season, episode), for in-player Next/Prev/list + auto-advance ACROSS the season boundary (so the last episode of a season rolls into the next season's first)
     var initialStartAtSeconds: Double? = nil
+    var initialResumeFromLink = false
     var initialTraktSessionID: TraktSessionID? = nil
     var initialContinueWatchingIntent: HomeContinueWatchingSelection.Intent? = nil
     var initialTraktNextEpisodeOffer: TraktNextEpisodeOffer? = nil
@@ -6833,12 +6841,13 @@ struct iOSEpisodeStreams: View {
                               name: meta.name, poster: target.thumbnail ?? meta.poster,
                               season: target.season, episode: target.episode)
         guard offeredPlaybackIsCurrent(pm) else { return }
+        let editionIsCurrent = ServerEditionPlayback.shared.launchAdmission(stream, meta: pm)
         let resumeProposal = await proposedResume(pm, source: stream)
         guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
         guard partyLaunch?.isCurrent != false, presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
-        guard mediaServers.admits(stream, for: mediaServerTarget, url: playURL) else {
+        guard editionIsCurrent(), mediaServers.admits(stream, for: mediaServerTarget, url: playURL) else {
             episodePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
@@ -6896,7 +6905,7 @@ struct iOSEpisodeStreams: View {
         let episodeMeta = PlaybackMeta(libraryId: meta.id, videoId: target.id, type: "series",
             name: meta.name, poster: target.thumbnail ?? meta.poster, season: target.season, episode: target.episode)
         guard let labeledBest = ServerEditionPlayback.shared.automatic(labeledBest, candidates: candidates,
-            meta: episodeMeta, explicit: explicitSourceChoice, needsChoice: mediaServers.needsVersionChoice(labeledBest)),
+            meta: episodeMeta, explicit: false, needsChoice: mediaServers.needsVersionChoice(labeledBest)),
             mediaServers.admits(labeledBest, for: mediaServerTarget) else {
             episodePlaybackMessage = String(localized: "Choose a server version from Sources.")
             return
@@ -7113,6 +7122,7 @@ struct iOSEpisodeStreams: View {
             return AccountBoundResumeProposal(seconds: nil, expectedSessionID: nil, consumesInitial: false)
         }
         if !initialStartGate.isConsumed,
+           ServerEditionPlayback.permitsInitialOffset(for: source, explicitLink: initialResumeFromLink),
            pm.videoId == video.id,
            initialTraktSessionID == nil || TraktAuth.storedSessionID == initialTraktSessionID,
            let initialStartAtSeconds,

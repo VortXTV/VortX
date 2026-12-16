@@ -3215,7 +3215,7 @@ KIDS_BODY = ("let snapshot = TopShelfSnapshotWriter.publicationSnapshot(core: co
              "item.type == target.type && item.id == target.id } return (loaded: true, contains: contains)")
 LINK_COVER_ARM = "case .deepLink(let target, let action):"
 LINK_COVER = ("NavigationStack { DetailView(type: target.type, id: target.id, "
-              "initialResumeSeconds: target.startSeconds.map(Double.init), linkEpisode: target.episode, "
+              "initialResumeSeconds: target.startSeconds.map(Double.init), initialResumeFromLink: true, linkEpisode: target.episode, "
               "shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action)) }")
 QUEUE_COVER_ARM = "case .queueDetail(let route):"
 CLAIM_HELPER_BODY = ("guard action == .trailer else { return nil } let claim: @MainActor () -> Bool = { () -> Bool in "
@@ -3454,7 +3454,7 @@ def _() -> None:
             sources)
     rejects(link_claim_contract, root, router, changed(detail, "        return fencedMeta?.id\n", "        return id\n"),
             sources)
-    for old in ("initialResumeSeconds: target.startSeconds.map(Double.init),\n", "linkEpisode: target.episode,\n"):
+    for old in ("initialResumeSeconds: target.startSeconds.map(Double.init),\n", "initialResumeFromLink: true,\n", "linkEpisode: target.episode,\n"):
         rejects(link_claim_contract, changed(root, old, ""), router, detail, sources)
     rejects(link_claim_contract, root, changed(router, "    var startSeconds: Int? = nil\n", ""), detail, sources)
     rejects(link_claim_contract, root, router, detail, {**sources, "app/SourcesTV/HomeView.swift": read(HOME)

@@ -75,6 +75,7 @@ struct iOSDeepLinkHost: ViewModifier {
                 NavigationStack {
                     iOSDetailView(id: parked.link.id, type: parked.link.type, title: "",
                                   initialResumeSeconds: parked.link.startSeconds.map(Double.init),
+                                  initialResumeFromLink: true,
                                   linkEpisode: parked.link.episode)
                         .environment(\.watchPartyPage, .apple(parked.id))
                 }

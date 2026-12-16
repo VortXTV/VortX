@@ -39,6 +39,7 @@ struct DetailView: View {
     @State private var randomSeriesPlayRoute: TVRandomSeriesPlayRoute?
     @State private var didRouteRandomSeriesPlay = false
     var initialResumeSeconds: Double? = nil
+    var initialResumeFromLink = false
     var initialVideoID: String? = nil
     var initialTraktSessionID: TraktSessionID? = nil
     var initialContinueWatchingIntent: HomeContinueWatchingSelection.Intent? = nil
@@ -1512,6 +1513,7 @@ struct DetailView: View {
                                                    year: SourceTitleMatch.year(from: m.releaseInfo)),
                                                identityRoles: sourceIndexRoles,
                                                initialStartAtSeconds: validInitialResumeSeconds,
+                                               initialResumeFromLink: initialResumeFromLink,
                                                initialTraktSessionID: initialTraktSessionID,
                                                initialContinueWatchingIntent: initialContinueWatchingIntent,
                                                initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
@@ -1772,6 +1774,7 @@ struct DetailView: View {
                                                            season: primaryEpisode.season ?? 0,
                                                            episodes: orderedEpisodes,
                                                            initialStartAtSeconds: primaryResumeSeconds,
+                                                           initialResumeFromLink: initialResumeFromLink && primaryEpisode.id == validInitialVideoID && validInitialResumeSeconds != nil,
                                                            initialTraktSessionID: initialTraktSessionID,
                                                            initialContinueWatchingIntent: initialContinueWatchingIntent,
                                                            initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
@@ -2993,6 +2996,7 @@ struct CoreEpisodeStreams: View {
     var suppressPreferenceAutoPlay = false
     var episodes: [CoreVideo] = []
     var initialStartAtSeconds: Double? = nil
+    var initialResumeFromLink = false
     var initialTraktSessionID: TraktSessionID? = nil
     var initialContinueWatchingIntent: HomeContinueWatchingSelection.Intent? = nil
     var initialTraktNextEpisodeOffer: TraktNextEpisodeOffer? = nil
@@ -3019,6 +3023,7 @@ struct CoreEpisodeStreams: View {
         season: Int,
         episodes: [CoreVideo] = [],
         initialStartAtSeconds: Double? = nil,
+        initialResumeFromLink: Bool = false,
         initialTraktSessionID: TraktSessionID? = nil,
         initialContinueWatchingIntent: HomeContinueWatchingSelection.Intent? = nil,
         initialTraktNextEpisodeOffer: TraktNextEpisodeOffer? = nil,
@@ -3032,6 +3037,7 @@ struct CoreEpisodeStreams: View {
         self.season = season
         self.episodes = episodes
         self.initialStartAtSeconds = initialStartAtSeconds
+        self.initialResumeFromLink = initialResumeFromLink
         self.initialTraktSessionID = initialTraktSessionID
         self.initialContinueWatchingIntent = initialContinueWatchingIntent
         self.initialTraktNextEpisodeOffer = initialTraktNextEpisodeOffer
@@ -3152,6 +3158,7 @@ struct CoreEpisodeStreams: View {
                                        kind: .series
                                    ),
                                    initialStartAtSeconds: initialStartAtSeconds,
+                                   initialResumeFromLink: initialResumeFromLink,
                                    initialTraktSessionID: initialTraktSessionID,
                                    initialContinueWatchingIntent: initialContinueWatchingIntent,
                                    initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
@@ -3401,6 +3408,7 @@ struct CoreStreamList: View {
     )
     /// One navigation-carried resume offset, consumed by the first content play only.
     var initialStartAtSeconds: Double? = nil
+    var initialResumeFromLink = false
     /// Exact Trakt session that owns `initialStartAtSeconds`. nil means the offset is local, not remote.
     var initialTraktSessionID: TraktSessionID? = nil
     var initialContinueWatchingIntent: HomeContinueWatchingSelection.Intent? = nil
@@ -4939,7 +4947,7 @@ struct CoreStreamList: View {
             return
         }
         guard let best = ServerEditionPlayback.shared.automatic(best, candidates: groups.flatMap(\.streams),
-            meta: meta, explicit: explicitSourceChoice, needsChoice: mediaServers.needsVersionChoice(best)),
+            meta: meta, explicit: false, needsChoice: mediaServers.needsVersionChoice(best)),
             mediaServers.admits(best, for: mediaServerTarget) else {
             sourcePlaybackMessage = String(localized: "Choose a server version from Sources.")
             return
@@ -5210,9 +5218,12 @@ struct CoreStreamList: View {
             return
         }
         var serverStart: Double?
-        if stream.mediaServerPlaybackURL != nil, !fromStart, startProposal.seconds == nil {
+        let editionIsCurrent = ServerEditionPlayback.shared.launchAdmission(stream, meta: meta)
+        if stream.mediaServerPlaybackURL != nil, !fromStart, trackerResume == nil,
+           startProposal.seconds == nil || !ServerEditionPlayback.permitsInitialOffset(for: stream, explicitLink: initialResumeFromLink) {
             serverStart = await ServerEditionPlayback.shared.offset(stream, meta: meta)
-            guard !Task.isCancelled, targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt),
+            guard !Task.isCancelled, editionIsCurrent(),
+                  targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt),
                   mediaServers.admits(stream, for: mediaServerTarget, url: url),
                   sourceOrigin == nil || admittedSourceOrigin(for: stream, clicked: sourceOrigin) != nil else { return }
         }
@@ -5245,7 +5256,7 @@ struct CoreStreamList: View {
                                             enginePlayerVideoId: engineVideoID,
                                             wasExplicitPick: explicit,
                                             startFromZero: fromStart,
-                                            startAtSeconds: admittedStart.seconds ?? serverStart, trackerResume: trackerResume,
+                                            startAtSeconds: serverStart ?? admittedStart.seconds, trackerResume: trackerResume,
                                             playbackQueueToken: playbackQueueToken,
                                             liveNavigation: stream.isTorrent ? nil : meta.flatMap {
                                                 liveChannelPage?.navigation(

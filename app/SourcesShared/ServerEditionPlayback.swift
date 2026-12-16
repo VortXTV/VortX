@@ -94,6 +94,22 @@ final class ServerEditionPlayback {
         return Selection(id: UUID(), owner: owner, server: server, ticket: ticket)
     }
 
+    /// Local library and Continue Watching positions name a title. A link explicitly names a start time.
+    static func permitsInitialOffset(for stream: CoreStream?, explicitLink: Bool) -> Bool {
+        stream?.mediaServerPlaybackURL == nil || explicitLink
+    }
+
+    /// An awaited lookup may outlive a setting change. One grant cannot replace another mid-launch.
+    func launchAdmission(_ stream: CoreStream, meta: PlaybackMeta?) -> @MainActor () -> Bool {
+        guard let meta, let chosen = selection(stream, meta: meta) else { return { true } }
+        let saved = history?.saved(chosen.ticket)
+        return { [weak self] in
+            guard let self else { return false }
+            return chosen.owner == .current && self.selection(stream, meta: meta)?.ticket == chosen.ticket &&
+                self.history?.saved(chosen.ticket) == saved
+        }
+    }
+
     /// Explicit user starts are handled by the caller. An unproved server position must start at zero.
     func offset(_ stream: CoreStream, meta: PlaybackMeta?) async -> Double {
         guard let meta, let chosen = selection(stream, meta: meta), let point = history?.saved(chosen.ticket) else { return 0 }
