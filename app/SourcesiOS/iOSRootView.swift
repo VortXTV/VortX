@@ -2425,10 +2425,10 @@ struct iOSHomeView: View {
     private var upcomingEpisodesHomeRail: some View {
         // "Upcoming Episodes": the next-airing episode of each series in the library within the next 45
         // days, soonest first. Each card is the SERIES with an "S2E5 · Jun 30" caption. Empty renders nothing.
-        if releaseCalendar.isCurrent, !releaseCalendar.upcoming.isEmpty {
+        if releaseCalendar.isCurrent, !releaseCalendar.visibleEpisodes.isEmpty {
             homeRail(PosterRail(title: String(localized: "Upcoming Episodes"),
                                 eyebrow: String(localized: "Coming soon"),
-                                items: releaseCalendar.upcoming.map {
+                                items: releaseCalendar.visibleEpisodes.map {
                                     RailItem(id: $0.seriesId, type: "series", name: $0.seriesName,
                                              poster: $0.video.thumbnail, progress: 0,
                                              caption: "\($0.episodeLabel) · \($0.airDateLabel)")
@@ -2441,10 +2441,10 @@ struct iOSHomeView: View {
     private var upcomingMoviesHomeRail: some View {
         // "Upcoming Movies": library movies with a future release date in the next 45 days, soonest first;
         // hidden when nothing is upcoming. Each card routes to the movie detail like any card.
-        if releaseCalendar.isCurrent, !releaseCalendar.upcomingMovies.isEmpty {
+        if releaseCalendar.isCurrent, !releaseCalendar.visibleMovies.isEmpty {
             homeRail(PosterRail(title: String(localized: "Upcoming Movies"),
                                 eyebrow: String(localized: "Coming soon"),
-                                items: releaseCalendar.upcomingMovies.map {
+                                items: releaseCalendar.visibleMovies.map {
                                     RailItem(id: $0.id, type: "movie", name: $0.name,
                                              poster: $0.poster, progress: 0, caption: $0.releaseDateLabel)
                                 },

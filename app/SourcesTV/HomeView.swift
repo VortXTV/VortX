@@ -657,12 +657,12 @@ struct HomeView: View {
             }
         case .upcomingEpisodes:
             // "Upcoming Episodes": next-airing episode of each library series within 45 days, soonest first.
-            if releaseCalendar.isCurrent, !releaseCalendar.upcoming.isEmpty {
-                UpcomingEpisodesRow(items: releaseCalendar.upcoming, calendar: releaseCalendar, focusModel: focusModel)
+            if releaseCalendar.isCurrent, !releaseCalendar.visibleEpisodes.isEmpty {
+                UpcomingEpisodesRow(items: releaseCalendar.visibleEpisodes, calendar: releaseCalendar, focusModel: focusModel)
             }
         case .upcomingMovies:
             // "Upcoming Movies": library movies with a future release date in the next 45 days.
-            if releaseCalendar.isCurrent, !releaseCalendar.upcomingMovies.isEmpty {
+            if releaseCalendar.isCurrent, !releaseCalendar.visibleMovies.isEmpty {
                 upcomingMoviesSection
             }
         case .addonCatalogs:
@@ -687,7 +687,7 @@ struct HomeView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(releaseCalendar.upcomingMovies) { m in
+                    ForEach(releaseCalendar.visibleMovies) { m in
                         VStack(alignment: .leading, spacing: 6) {
                             PosterCard(title: m.name, poster: m.poster, type: "movie", id: m.id, menu: .catalog,
                                        onFocus: { focusModel.focus(FocusedHero(id: m.id, type: "movie", title: m.name,
