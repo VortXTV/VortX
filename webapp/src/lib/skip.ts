@@ -120,6 +120,11 @@ export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoEleme
         (kind === "intro" || kind === "recap" ? bound > duration * 0.6 || bound - start > 1200 : start < duration * 0.5))) continue;
     const end = protectedSpans.find(s => s.end > start && s.start < bound)?.start ?? bound;
     if (end <= start || segments.some(s => s.start < end && start < s.end)) continue;
+    // Local cues sort before estimates. Once both opening boundaries are observed on this file,
+    // a disjoint provider opening belongs to a different edit, not an extra skip inside dialogue.
+    if (cue.manualOnly && (kind === "intro" || kind === "recap") &&
+        segments.some(s => s.manualOnly === false && s.kind === "intro") &&
+        segments.some(s => s.manualOnly === false && s.kind === "recap")) continue;
     segments.push({ ...cue, end });
   }
   return { segments: segments.sort((a, b) => a.start - b.start), protectedUntil };

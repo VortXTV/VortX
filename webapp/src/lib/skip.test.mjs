@@ -77,3 +77,21 @@ test("an open credits marker uses the current duration and never swallows the st
   assert.deepEqual(mountedSkipTimeline(timing, { duration: 100 }).segments,
     [{ kind: "credits", start: 74, end: 91, manualOnly: true }]);
 });
+
+test("split chapter recap and opening veto an intro estimate inside later dialogue", async () => {
+  const { normaliseSkipTimeline, mountedSkipTimeline } = await import("./skip.ts");
+  const cues = [
+    { text: "Recap", startTime: 0, endTime: 40 },
+    { text: "Opening", startTime: 40, endTime: 120 },
+    { text: "Opening theme", startTime: 310, endTime: 345 },
+  ];
+  const provider = normaliseSkipTimeline({ intro: { start_ms: 180000, end_ms: 260000 } });
+  for (const ordered of [cues, [...cues].reverse()]) {
+    const plan = mountedSkipTimeline(provider, {
+      duration: 1400, textTracks: [{ kind: "chapters", mode: "hidden", cues: ordered }],
+    });
+    assert.deepEqual(plan.segments.map(s => [s.kind, s.start, s.end]), [
+      ["recap", 0, 40], ["intro", 40, 120], ["intro", 310, 345],
+    ]);
+  }
+});
