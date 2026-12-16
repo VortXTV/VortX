@@ -823,6 +823,11 @@ enum UsenetNodeClient {
                     onRelease: onRelease, segmentHealth: segmentHealth, ownerIsCurrent: ownerIsCurrent)
             } catch {
                 guard !Task.isCancelled, await ownerIsCurrent() else { throw CancellationError() }
+                #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+                guard NativeTransportPolicy.MacAdmission.shared.isCurrent(endpoint.publication) else {
+                    throw CancellationError()
+                }
+                #endif
                 throw error
             }
         #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
@@ -938,10 +943,14 @@ enum UsenetNodeClient {
             return try await withTaskCancellationHandler {
                 try await lease.validateOwner()
                 try Task.checkCancellation()
-                return try await postCreate(origin: origin, nzbURLs: nzbURLs, servers: servers,
+                let stream = try await postCreate(origin: origin, nzbURLs: nzbURLs, servers: servers,
                     session: session, timeout: timeout, deadline: deadline, selection: selection, onRelease: releaseSink,
                     segmentHealth: segmentHealth?.supported(by: capabilities) == true ? segmentHealth : nil,
                     lease: lease)
+                #if os(macOS) && !VORTX_NO_EMBEDDED_SERVER
+                guard admission.bindStream(ticket) else { throw CancellationError() }
+                #endif
+                return stream
             } onCancel: { lease.close() }
         } catch {
             lease.close()

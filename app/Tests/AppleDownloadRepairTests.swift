@@ -218,6 +218,7 @@ enum AppleDownloadRepairTests {
         static let delayed = OSAllocatedUnfairLock(initialState: false)
         static let resume = DispatchSemaphore(value: 0)
         static let beforeReply = OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
+        static let failedStep = OSAllocatedUnfairLock<String?>(initialState: nil)
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
         override func stopLoading() {}
@@ -252,7 +253,12 @@ enum AppleDownloadRepairTests {
             default: preconditionFailure("unexpected child operation")
             }
             Self.beforeReply.withLock { $0 }?(url.lastPathComponent)
-            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
+            let fail = Self.failedStep.withLock { $0 == url.lastPathComponent }
+            if fail && url.lastPathComponent == "create" {
+                client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+                return
+            }
+            let response = HTTPURLResponse(url: url, statusCode: fail ? 503 : status, httpVersion: nil, headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
@@ -314,12 +320,11 @@ enum AppleDownloadRepairTests {
         }
         precondition(Child.waited.withLock { $0 })
         Child.proof.withLock { $0 = "valid" }
-        let late = try await child([login])
+        let late = gate.begin(.child, servers: [login], publication: gate.publication)!
         gate.childExited(original)
         gate.childStarted(replacement)
         precondition(gate.repairConflict(["nntps://missing:x@news.invalid:563/1"]) == nil)
-        late.close()
-        await UsenetNodeClient.OperationLease.settleCancels()
+        gate.end(late, drained: true)
         gate.childExited(original)
         precondition(gate.repairConflict([alias]) == .awaitingExit,
                      "stale proof or exit from an earlier child cannot clear a reused port")
@@ -371,6 +376,28 @@ enum AppleDownloadRepairTests {
         restored.close()
         await UsenetNodeClient.OperationLease.settleCancels()
         gate.childExited(replacement)
+        let withdrawn = Process()
+        let published = OSAllocatedUnfairLock(initialState: true)
+        gate.childStarted(withdrawn) { published.withLock { $0 } }
+        let admitted = try await child([login])
+        let retained = UsenetNodeClient.Endpoint(base: "http://127.0.0.1:11470")
+        let before = Child.creates.withLock { $0 }
+        Child.beforeReply.withLock { hook in
+            hook = { method in if method == "create" { published.withLock { $0 = false } } }
+        }
+        let pending = try? await child([login])
+        Child.beforeReply.withLock { $0 = nil }
+        precondition(pending == nil && admitted.isClosed,
+                     "withdrawing the endpoint before child exit left a stream usable")
+        let queued = try? await UsenetNodeClient.createStream(
+            endpoint: retained, nzbURLs: ["https://index.invalid/nzb"], servers: [login],
+            session: session, timeout: 3, ownerIsCurrent: { true })
+        precondition(queued == nil && Child.creates.withLock { $0 } == before + 1)
+        admitted.close()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        precondition(gate.repairConflict([login]) == .awaitingExit)
+        gate.childExited(withdrawn)
+        precondition(gate.repairConflict([login]) == nil)
         for held in ["create", "capabilities"] {
             let old = Process(), new = Process()
             gate.childStarted(old)
@@ -415,7 +442,36 @@ enum AppleDownloadRepairTests {
             preconditionFailure("retired Mac lease still validates")
         } catch is CancellationError {}
         await UsenetNodeClient.OperationLease.settleCancels()
+        precondition(gate.repairConflict([login]) == nil,
+                     "a bound stream from a verified dead child required a second restart")
         gate.childExited(new)
+        for step in ["capabilities", "create"] {
+            let old = Process(), replacement = Process()
+            gate.childStarted(old)
+            Child.failedStep.withLock { $0 = step }
+            Child.beforeReply.withLock { hook in
+                hook = { method in
+                    if method == step {
+                        gate.childExited(old)
+                        gate.childStarted(replacement)
+                    }
+                }
+            }
+            do {
+                _ = try await UsenetNodeClient.createStream(
+                    channel: .legacy(.init(base: "http://127.0.0.1:11470")), addon: true,
+                    nzbURLs: ["https://index.invalid/nzb"], servers: [login], session: session,
+                    timeout: 3, selection: .init(), onRelease: { _ in },
+                    segmentHealth: .init(enabled: { false }, warn: { _ in }), ownerIsCurrent: { true })
+                preconditionFailure("retired process returned a stream")
+            } catch is CancellationError {
+            } catch { preconditionFailure("retired process failure became a new route attempt") }
+            Child.failedStep.withLock { $0 = nil }
+            Child.beforeReply.withLock { $0 = nil }
+            await UsenetNodeClient.OperationLease.settleCancels()
+            gate.childExited(replacement)
+        }
+        print("PASS withdrawal cancels starts, reads and stale errors, verified exits retire bound streams")
         print("PASS Mac child replacement blocks late capabilities, creates, action and mounted reads")
         print("PASS Mac child and repair exclusion by provider login, partial overlap, both start orders and uncertain stops")
     }

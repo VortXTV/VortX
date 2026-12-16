@@ -620,7 +620,11 @@ enum NodeServer {
                 return
             }
             try proc.run()
-            NativeTransportPolicy.MacAdmission.shared.childStarted(proc)
+            // A failed restart can leave a live child with its endpoint withdrawn.
+            // Reject old controls immediately, but keep its quota until it exits.
+            NativeTransportPolicy.MacAdmission.shared.childStarted(proc) {
+                runtime.withLock { !$0.shutdownRequested && $0.nativePublication?.process === proc }
+            }
             publishNativeProcess(proc, receipt: nativePortReceipt)
         } catch {
             if process === proc { process = nil }

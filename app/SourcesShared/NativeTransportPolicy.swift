@@ -10,15 +10,15 @@ enum NativeTransportPolicy {
         enum Runtime { case child, repair }
         enum Conflict { case inUse, awaitingExit }
         private let lock = NSLock()
-        private var child: (process: ObjectIdentifier, generation: UUID)?
+        private var child: (process: ObjectIdentifier, generation: UUID, published: @Sendable () -> Bool)?
         private var betweenChildren = false
-        private var active: [UUID: (runtime: Runtime, keys: Set<Int>, generation: UUID?)] = [:]
+        private var active: [UUID: (runtime: Runtime, keys: Set<Int>, generation: UUID?, bound: Bool)] = [:]
         private var unconfirmed = Set<Int>()
         private var unknownChild = false
 
-        func childStarted(_ process: Process) {
+        func childStarted(_ process: Process, published: @escaping @Sendable () -> Bool = { true }) {
             lock.withLock {
-                child = (ObjectIdentifier(process), UUID())
+                child = (ObjectIdentifier(process), UUID(), published)
                 betweenChildren = false
             }
         }
@@ -27,6 +27,9 @@ enum NativeTransportPolicy {
             guard !process.isRunning else { return }
             lock.withLock {
                 guard child?.process == ObjectIdentifier(process) else { return }
+                // A delivered stream belongs to this exact process. A pending request
+                // could still reach a replacement that reuses the port.
+                active = active.filter { !$0.value.bound || $0.value.generation != child?.generation }
                 child = nil
                 betweenChildren = true
                 unknownChild = false
@@ -76,17 +79,29 @@ enum NativeTransportPolicy {
 
         var protectsMedia: Bool { lock.withLock { child != nil || betweenChildren } }
 
+        private func currentLocked(_ publication: UUID?) -> Bool {
+            !betweenChildren && publication == child?.generation && child?.published() != false
+        }
+
         func isCurrent(_ publication: UUID?) -> Bool {
-            lock.withLock { !betweenChildren && publication == child?.generation }
+            lock.withLock { currentLocked(publication) }
+        }
+
+        func bindStream(_ ticket: UUID) -> Bool {
+            lock.withLock {
+                guard let held = active[ticket], held.runtime == .child, currentLocked(held.generation) else { return false }
+                active[ticket]?.bound = true
+                return true
+            }
         }
 
         func begin(_ runtime: Runtime, servers: [String], publication: UUID? = nil) -> UUID? {
             let keys = Self.accounts(servers)
             return lock.withLock {
-                if runtime == .child && (betweenChildren || publication != child?.generation) { return nil }
+                if runtime == .child && !currentLocked(publication) { return nil }
                 guard conflictLocked(runtime, keys) == nil else { return nil }
                 let ticket = UUID()
-                active[ticket] = (runtime, keys, child?.generation)
+                active[ticket] = (runtime, keys, child?.generation, false)
                 return ticket
             }
         }
