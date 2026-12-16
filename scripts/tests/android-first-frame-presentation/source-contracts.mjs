@@ -189,26 +189,35 @@ contract('mpv-fresh-native-samples-final-admission-not-restart-pixels', f => {
   const read = block(f.mpv, 'private fun readStartupSample()');
   const restart = block(f.mpv, 'MPVLib.Event.PLAYBACK_RESTART ->');
   return has(f.mpv, 'private fun sampleStartupPresentation() = synchronized(subtitleGenerationGate)') &&
-    has(sample, 'startupSampleBudget.take(SystemClock.elapsedRealtime())',
+    has(sample, 'startupSampleBudget.take(SystemClock.elapsedRealtime(), playing = !state.isPaused && !state.isBuffering)',
       'metadataLoadIdentity.capture(generation, currentPlayingEntryID())', 'withAdmittedStartupRead(read',
       'sample = ::readStartupSample', 'startupSample?.takeIf { it.first == read }',
-      'mpvStartupEvidence(previous, sample)', 'if (released.get() || !metadataLoadIdentity.accepts(read, subtitleLoadGeneration.get(), currentPlayingEntryID())) it',
+      'mpvStartupEvidence(previous, sample, startupSampleBudget.intervalMs)', 'if (released.get() || !metadataLoadIdentity.accepts(read, subtitleLoadGeneration.get(), currentPlayingEntryID())) it',
       'settledStartupEvidence(it.startupEvidence, evidence)') &&
-    has(read, 'mpv.getPropertyDouble(PROP_TIME_POS)', 'mpv.getPropertyDouble("audio-pts")',
+    has(f.policy, 'private var remaining = 60', 'if (!playing || remaining == 0) return false',
+      'nowMs - previous < 200L', 'remaining -= 1', 'if (intervalMs !in 200L..2_000L) return null',
+      'current.clockSeconds - previous.clockSeconds > maxAdvance', 'audio - priorAudio <= maxAdvance') &&
+    has(read, 'if (flag(PROP_PAUSE) != false) return null', 'mpv.getPropertyDouble(PROP_TIME_POS)', 'mpv.getPropertyDouble("audio-pts")',
       'mpv.getPropertyString(PROP_TRACK_LIST)', 'mpv.getPropertyInt("video-out-params/w")',
       'mpv.getPropertyInt("video-out-params/h")', 'if (aid != mpv.getPropertyString("aid") || vid != mpv.getPropertyString("vid")) return null') &&
     has(restart, 'sampleStartupPresentation()') && !restart.includes('startupEvidence =') &&
     !sample.includes('MEDIA3_RENDERED_FIRST_FRAME');
 }, [['mpv', 'sample = ::readStartupSample', 'sample = { eventValue }'],
+    ['mpv', 'playing = !state.isPaused && !state.isBuffering', 'playing = true'],
+    ['mpv', 'mpvStartupEvidence(previous, sample, startupSampleBudget.intervalMs)', 'mpvStartupEvidence(previous, sample, 200L)'],
+    ['policy', 'remaining -= 1', 'remaining -= 0'],
+    ['policy', 'if (intervalMs !in 200L..2_000L) return null', 'REMOVED_GAP_CHECK'],
+    ['policy', 'current.clockSeconds - previous.clockSeconds > maxAdvance', 'false'],
+    ['mpv', 'if (flag(PROP_PAUSE) != false) return null', 'REMOVED_NATIVE_PAUSE_CHECK'],
     ['mpv', 'if (released.get() || !metadataLoadIdentity.accepts(read, subtitleLoadGeneration.get(), currentPlayingEntryID())) it', 'if (false) it']]);
 
 const declaredPolicy = (files.policyTest.match(/@Test\b/g) ?? []).length;
 const declaredExo = (files.exoTest.match(/@Test\b/g) ?? []).length;
-assert.equal(declaredPolicy, 14, 'Review actual policy count changes');
+assert.equal(declaredPolicy, 17, 'Review actual policy count changes');
 assert.equal(declaredExo, 4, 'Review actual SDK count changes');
 const inputs = Object.entries(paths).map(([key, relative]) => ({ key, file: path.join(repo, relative), sha256: sha256(files[key]), bytes: Buffer.byteLength(files[key]) }));
 writeFileSync(path.join(receipt, 'source-contracts.json'), JSON.stringify({
   schema: 1, kind: 'actual-source-contracts-not-runtime-compose-or-native-proof', repo, inputs, results,
   declaredPolicyTests: declaredPolicy, declaredExoSDKTests: declaredExo,
 }, null, 2) + '\n', { flag: 'wx' });
-console.log('SOURCE-CONTRACT groups=' + results.length + '; actual pure policy cases=14; actual Exo SDK cases=4 (execution reported separately).');
+console.log('SOURCE-CONTRACT groups=' + results.length + '; actual pure policy cases=' + declaredPolicy + '; actual Exo SDK cases=4 (execution reported separately).');
