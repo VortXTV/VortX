@@ -1599,7 +1599,8 @@ struct TVPlayerView: View {
             // The panel consumes a viewer-bound invite for review only.
             if WatchPartyPendingInvite.shared.hasInvite, !showWatchParty { openWatchPartyPanel() }
         }
-        .onReceive(ProfileStore.shared.$activeID.dropFirst()) { _ in
+        .onReceive(ProfileStore.shared.$activeID.dropFirst()) { next in
+            if next != ProfileStore.shared.activeID { retirePictureInPictureForViewerChange() }
             invalidateWatchParty()
         }
         .onReceive(NotificationCenter.default.publisher(for: RemoteConfig.didInstall)
@@ -1608,6 +1609,7 @@ struct TVPlayerView: View {
             if !watchPartyEnabled { invalidateWatchParty() }
         }
         .onReceive(ProfileStore.shared.$profiles.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if !playbackMutationTarget.stillOwnsCurrentContext(core: core) { retirePictureInPictureForViewerChange() }
             if watchPartyModel?.profileIsCurrent == false { invalidateWatchParty() }
         }
         .onReceive(ProfileStore.shared.$pickedThisLaunch.dropFirst().receive(on: DispatchQueue.main)) { _ in
@@ -1626,10 +1628,12 @@ struct TVPlayerView: View {
         .onChange(of: playSpeed) { _, rate in
             if rate != 1 { invalidateWatchParty() }
         }
-        .onReceive(VortXSyncManager.shared.$isSignedIn.dropFirst()) { _ in
+        .onReceive(VortXSyncManager.shared.$isSignedIn.dropFirst()) { next in
+            if next != VortXSyncManager.shared.isSignedIn { retirePictureInPictureForViewerChange() }
             invalidateWatchParty()
         }
         .onReceive(VortXSyncManager.shared.$account.map { $0?.id }.removeDuplicates().dropFirst()) { _ in
+            retirePictureInPictureForViewerChange()
             invalidateWatchParty()
         }
     }
@@ -5250,8 +5254,85 @@ struct TVPlayerView: View {
         }
     }
 
+    private struct PictureInPictureRequest: Equatable {
+        let load: PlayerLoadToken
+        let item: UInt64
+        let command: AVPlayerPictureInPictureCommand
+
+        var entering: Bool {
+            if case .start = command { return true }
+            return false
+        }
+    }
+
+    /// Options are snapshots. Revalidate the physical item and AVKit attachment
+    /// at each remote press, including retries that retain the logical load.
+    private func pictureInPictureRequest(for player: any PlayerEngine) -> PictureInPictureRequest? {
+        guard coordinator.player === player, let load = player.activeLoadToken,
+              !leftPlayback, !loadFailed, hasStartedPlaying, !switchingEpisode,
+              !isTorrentPlayback, activeNativeLease == nil, TVPictureInPictureInput.supports(curURL ?? url),
+              pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
+              avToMPVHandoff == nil, !avToMPVHandoffBlocked,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        var state: AVPlayerPictureInPictureState
+        let item: UInt64
+        if let direct = player as? AVPlayerEngineController {
+            guard let available = direct.tvPictureInPictureState else { return nil }
+            state = available
+            item = direct.currentItemGeneration
+        } else {
+            #if VORTX_AETHER_ENGINE
+            guard let aether = player as? AetherEngineController else { return nil }
+            state = aether.pictureInPicture.state
+            item = state.generation
+            #else
+            return nil
+            #endif
+        }
+        // Direct native files may have no remux record. An explicit P7 hint
+        // can withhold entry but is never sufficient to enable it.
+        if !state.isActive, let text = curHint ?? sourceHint,
+           text.range(of: #"(?:^|[^a-z0-9])(?:dv(?:he|h1|p)?|dovip?|dolby[ ._-]?vision|profile|p)[ ._-]?0?7(?:[ ._-]?(?:fel|mel))?(?:[^a-z0-9]|$)"#,
+                      options: [.regularExpression, .caseInsensitive]) != nil { return nil }
+        guard let command = state.isActive ? state.requestStop() : state.requestStart() else { return nil }
+        return .init(load: load, item: item, command: command)
+    }
+
+    private func pictureInPictureRow() -> OptionRow? {
+        guard let player = coordinator.player, let request = pictureInPictureRequest(for: player) else { return nil }
+        let source = sourceSwitchGeneration, episode = episodeSwitchGeneration
+        let label = request.entering ? String(localized: "Enter Picture in Picture") : String(localized: "Exit Picture in Picture")
+        return OptionRow(accessibilityID: "player.pictureInPicture", label: label) { [self, weak player] in
+            guard let player, source == sourceSwitchGeneration, episode == episodeSwitchGeneration,
+                  request == pictureInPictureRequest(for: player) else { return }
+            let accepted: Bool
+            if let direct = player as? AVPlayerEngineController {
+                accepted = request.entering ? direct.startPictureInPicture() : direct.stopPictureInPicture()
+            } else {
+                #if VORTX_AETHER_ENGINE
+                guard let driver = (player as? AetherEngineController)?.pictureInPicture else { return }
+                accepted = request.entering ? driver.startPictureInPicture() : driver.stopPictureInPicture()
+                #else
+                return
+                #endif
+            }
+            // AVKit restores this same mounted presentation. Only the settings
+            // panel closes, leaving the native layer and playback owner intact.
+            if accepted { closePanel() }
+            else { refreshPanelRowsPreservingAccessibilityFocus() }
+        }
+    }
+
+    private func retirePictureInPictureForViewerChange() {
+        (coordinator.player as? AVPlayerEngineController)?.retireTVPictureInPicture()
+        #if VORTX_AETHER_ENGINE
+        (coordinator.player as? AetherEngineController)?.pictureInPicture.invalidate()
+        #endif
+    }
+
     private func playerSettingsRows() -> [OptionRow] {
         var rows: [OptionRow] = []
+        if let row = pictureInPictureRow() { rows.append(row) }
         if isCurrentLiveStream, !isTrailer, watchPartyModel == nil {
             if let offer = liveProgrammeOffer {
                 rows.append(OptionRow(label: offer.label, detail: offer.programme?.title ?? "") { seekLiveProgramme(offer) })

@@ -1,0 +1,219 @@
+// test-tv-picture-in-picture.sh inserts the production methods at the two markers below.
+import Foundation
+#if os(tvOS)
+import AVKit
+#else
+private class AVAsset {}
+private final class AVURLAsset: AVAsset {
+    let url: URL
+    init(url: URL) { self.url = url }
+}
+private final class AVPlayerItem {
+    var asset: AVAsset = AVURLAsset(url: URL(string: "https://example.invalid/play.m3u8")!)
+}
+private final class AVPlayer { var currentItem: AVPlayerItem? }
+private final class AVPlayerLayer { var player: AVPlayer?; var isReadyForDisplay = true }
+private final class AVPictureInPictureController {
+    let playerLayer: AVPlayerLayer
+    init(playerLayer: AVPlayerLayer) { self.playerLayer = playerLayer }
+}
+#endif
+
+private struct PlayerLoadToken: Equatable { let id = UUID() }
+@MainActor private protocol PlayerEngine: AnyObject { var activeLoadToken: PlayerLoadToken? { get } }
+@MainActor private class TestPlayer: PlayerEngine { var activeLoadToken: PlayerLoadToken? = PlayerLoadToken() }
+@MainActor private final class Control {
+    var state = AVPlayerPictureInPictureState()
+    var starts = 0, stops = 0
+    init() { state.attach(supported: true, possible: true, active: false) }
+    func startPictureInPicture() -> Bool {
+        guard state.requestStart() != nil else { return false }
+        starts += 1
+        return true
+    }
+    func stopPictureInPicture() -> Bool {
+        guard state.requestStop() != nil else { return false }
+        stops += 1
+        return true
+    }
+    func invalidate() { state.invalidate() }
+}
+@MainActor private final class AetherEngineController: TestPlayer { let pictureInPicture = Control() }
+@MainActor private final class AVPlayerEngineController: TestPlayer {
+    struct Latch { var hasEmitted = false }
+    let player = AVPlayer(), control = Control()
+    var item: AVPlayerItem?
+    var playerLayer: AVPlayerLayer?
+    var pipController: AVPictureInPictureController?
+    var pipState: AVPlayerPictureInPictureState { control.state }
+    var isReady = true, fatalErrorEmitted = false
+    var terminalLatch = Latch()
+    var nativeMediaAdmission: (@Sendable () -> Bool)?
+    var lastLoadURL = URL(string: "https://example.invalid/play.m3u8")
+    var isRemuxMounted = false
+    var currentItemGeneration: UInt64 = 1
+    func installPictureInPictureController(on layer: AVPlayerLayer) {
+        pipController = AVPictureInPictureController(playerLayer: layer)
+        control.state.attach(supported: true, possible: true, active: false)
+    }
+    func resetPictureInPictureController(for event: AVPlayerPictureInPictureOwnershipEvent) {
+        if event.invalidatesController { pipController = nil; control.invalidate() }
+    }
+    func startPictureInPicture() -> Bool { control.startPictureInPicture() }
+    func stopPictureInPicture() -> Bool { control.stopPictureInPicture() }
+    // Direct controller methods
+}
+
+@MainActor private final class Panel {
+    struct OptionRow {
+        let accessibilityID: String
+        let label: String
+        let action: () -> Void
+    }
+    struct Viewer: Equatable {
+        var current = true
+        func stillOwnsCurrentContext(core: Int) -> Bool { current }
+    }
+    var player: (any PlayerEngine)?
+    var coordinator: Panel { self }
+    var playbackMutationTarget = Viewer()
+    let core = 0
+    var sourceSwitchGeneration = 0, episodeSwitchGeneration = 0
+    var leftPlayback = false, loadFailed = false, switchingEpisode = false, hasStartedPlaying = true
+    var hasUncommittedIssuedMedia = false, avToMPVHandoffBlocked = false
+    var pendingAdvance: Int?, supersededAdvance: Int?, avToMPVHandoff: Int?
+    var sourceHint: String?, curHint: String?
+    let url = URL(string: "https://example.invalid/play.m3u8")!
+    var curURL: URL?
+    var isTorrentPlayback = false
+    var activeNativeLease: Int?
+    var closes = 0
+    func closePanel() { closes += 1 }
+    func refreshPanelRowsPreservingAccessibilityFocus() {}
+    // Player Settings methods
+    var row: OptionRow? { pictureInPictureRow() }
+    func changeViewer() { retirePictureInPictureForViewerChange() }
+}
+
+#if !os(tvOS)
+@main private enum TVPictureInPictureTests {
+    @MainActor static func main() {
+        var failures = 0
+        func check(_ name: String, _ result: Bool) {
+            print(result ? "PASS" : "FAIL", name)
+            if !result { failures += 1 }
+        }
+        let menu = Panel(), player = AVPlayerEngineController(), layer = AVPlayerLayer()
+        let item = AVPlayerItem()
+        menu.player = TestPlayer()
+        check("libmpv has no TV PiP action", menu.row == nil)
+        menu.player = player
+        check("absent physical layer has no action", menu.row == nil)
+        player.playerLayer = layer
+        player.player.currentItem = item
+        layer.player = player.player
+        player.installPictureInPictureController(on: layer)
+        check("an unclaimed native item has no action", menu.row == nil)
+        player.item = item
+        layer.isReadyForDisplay = false
+        check("a layer must be ready for presentation", menu.row == nil)
+        layer.isReadyForDisplay = true
+        player.nativeMediaAdmission = { false }
+        check("a revoked source never has a start action", menu.row == nil)
+        player.nativeMediaAdmission = nil
+        menu.isTorrentPlayback = true
+        check("a server torrent is not background playback", menu.row == nil)
+        menu.isTorrentPlayback = false
+        menu.activeNativeLease = 1
+        check("a protected server lease cannot cross background suspension", menu.row == nil)
+        menu.activeNativeLease = nil
+        player.lastLoadURL = URL(string: "http://127.0.0.1:11470/proxy/media")
+        check("the actual app proxy wins over a remote title", menu.row == nil)
+        player.lastLoadURL = menu.url
+        item.asset = AVAsset()
+        check("an unknown AVPlayer producer is ineligible", menu.row == nil)
+        item.asset = AVURLAsset(url: URL(string: "http://[::1]:1234/stream")!)
+        check("a local redirected asset is ineligible", menu.row == nil)
+        item.asset = AVURLAsset(url: menu.url)
+        player.isRemuxMounted = true
+        check("app remux output cannot start TV PiP", menu.row == nil)
+        player.isRemuxMounted = false
+        player.lastLoadURL = URL(fileURLWithPath: "/media/movie.mp4")
+        item.asset = AVURLAsset(url: player.lastLoadURL!)
+        check("a native local file is eligible", menu.row != nil)
+        item.asset = AVURLAsset(url: menu.url)
+        player.lastLoadURL = menu.url
+        menu.pendingAdvance = 1
+        check("no request is advertised between episodes", menu.row == nil)
+        menu.pendingAdvance = nil
+        let old = menu.row!
+        player.currentItemGeneration += 1
+        old.action()
+        check("same-load item replacement refuses a captured request", player.control.starts == 0)
+        let rebound = menu.row!
+        player.installPictureInPictureController(on: layer)
+        rebound.action()
+        check("same-item controller replacement refuses a captured request", player.control.starts == 0)
+        let oldSource = menu.row!
+        menu.sourceSwitchGeneration += 1
+        oldSource.action()
+        check("source intent retires the old action before a new load", player.control.starts == 0)
+        let oldViewer = menu.row!
+        menu.playbackMutationTarget.current = false
+        oldViewer.action()
+        check("retired viewer cannot enter PiP", menu.row == nil && player.control.starts == 0)
+        menu.playbackMutationTarget.current = true
+        menu.curHint = "Movie.2160p.DoVi.P7.FEL"
+        check("an explicitly announced Profile 7 is withheld", menu.row == nil)
+        menu.curHint = "Movie.2160p.DVP7"
+        check("a compact DVP7 tag is withheld", menu.row == nil)
+        menu.curHint = "Season 7 Episode 7 1080p"
+        check("unrelated season or episode numbers are harmless", menu.row != nil)
+        menu.curHint = "Movie.2160p.DV.P8.1"
+        let first = menu.row!
+        first.action()
+        first.action()
+        check("remote starts once without exiting playback", player.control.starts == 1 && menu.closes == 1
+              && !menu.leftPlayback && menu.row == nil)
+        let generation = player.control.state.generation
+        player.control.state.didStart(possible: false, active: true, generation: generation)
+        layer.isReadyForDisplay = false
+        let stop = menu.row!
+        stop.action()
+        check("active PiP can exit when inline readiness is gone", player.control.stops == 1
+              && stop.label != first.label && stop.accessibilityID == first.accessibilityID)
+        player.control.state.didStop(possible: true, active: false, generation: generation)
+        layer.isReadyForDisplay = true
+        stop.action()
+        check("a stale stop can never become a start", player.control.starts == 1)
+        player.isRemuxMounted = true
+        player.reconcileTVPictureInPicture()
+        check("a reused AVPlayer layer detaches its prior controller on remux", player.pipController == nil)
+        player.isRemuxMounted = false
+        player.reconcileTVPictureInPicture()
+        check("later native content can bind the same layer again", menu.row != nil)
+        menu.changeViewer()
+        check("retiring a viewer retires AVKit ownership", player.pipController == nil && menu.row == nil)
+        let aether = AetherEngineController()
+        menu.player = aether
+        menu.curURL = URL(string: "http://localhost:9999/nzb/stream")
+        check("a local server input also blocks native Aether", menu.row == nil)
+        menu.curURL = URL(string: "vortx-local://unknown/stream")
+        check("unknown player inputs remain ineligible", menu.row == nil)
+        menu.curURL = menu.url
+        let stale = menu.row!
+        aether.activeLoadToken = PlayerLoadToken()
+        stale.action()
+        check("Aether rejects the previous logical load", aether.pictureInPicture.starts == 0)
+        let detached = menu.row!
+        aether.pictureInPicture.state.attach(supported: true, possible: true, active: false)
+        detached.action()
+        check("Aether rejects a retired display layer", aether.pictureInPicture.starts == 0)
+        menu.row!.action()
+        check("Aether uses the same remote gesture", aether.pictureInPicture.starts == 1)
+        menu.changeViewer()
+        check("viewer retirement invalidates Aether pending state", !aether.pictureInPicture.state.isSupported)
+        if failures > 0 { exit(1) }
+    }
+}
+#endif

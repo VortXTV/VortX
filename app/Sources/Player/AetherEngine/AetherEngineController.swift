@@ -95,11 +95,17 @@ final class AetherEngineController: NSObject, PlayerEngine {
         generation == mount && activeLoadToken != nil && nativeMediaAdmission?() != false
     }
 
-    private func wire(generation: UInt64) {
+    private func wire(generation: UInt64, input: URL) {
         guard let player else { return }
+        #if os(tvOS)
+        let supportsPictureInPicture = TVPictureInPictureInput.supports(input)
+        #endif
         #if os(iOS) || os(tvOS)
         player.observePictureInPicture? { [weak self] opaque in
             guard let self, generation == mount else { return }
+            #if os(tvOS)
+            guard supportsPictureInPicture else { pictureInPicture.invalidate(); return }
+            #endif
             guard ownsMount(generation), let controller = opaque as? AVPictureInPictureController else {
                 pictureInPicture.invalidate()
                 return
@@ -247,7 +253,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
             return token
         }
         if VXProbe.enabled { trace = AetherPlaybackTrace(atLoad: true) }
-        wire(generation: generation)
+        wire(generation: generation, input: url)
         loadedResumeOriginSeconds = start?.doubleValue ?? 0
         player.keepsPlayingInBackground = Self.keepsPlayingInBackground
         if let admission {

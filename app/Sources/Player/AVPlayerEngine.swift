@@ -82,18 +82,19 @@ enum AVPlayerPictureInPictureCommand: Equatable, Sendable {
 }
 
 /// PiP is bound to the AVPlayerLayer, not to one AVPlayerItem. Replacing an episode or source on the same
-/// layer therefore keeps the controller generation alive. Only an engine stop or an actual layer-identity
-/// change retires it. Active/transitioning PiP also keeps the old item mounted until the prepared replacement
+/// layer normally keeps the controller generation alive. The TV presentation can also retire when the
+/// viewer or supported route changes. Active/transitioning PiP keeps the old item until the prepared replacement
 /// is attached, avoiding a transient nil currentItem that can make AVKit tear down the floating session.
 enum AVPlayerPictureInPictureOwnershipEvent: Equatable, Sendable {
     case itemReplacement(isActive: Bool, isTransitioning: Bool)
     case engineStop
     case layerReplacement
+    case presentationRetired
 
     var invalidatesController: Bool {
         switch self {
         case .itemReplacement: false
-        case .engineStop, .layerReplacement: true
+        case .engineStop, .layerReplacement, .presentationRetired: true
         }
     }
 
@@ -101,7 +102,7 @@ enum AVPlayerPictureInPictureOwnershipEvent: Equatable, Sendable {
         switch self {
         case let .itemReplacement(isActive, isTransitioning):
             !isActive && !isTransitioning
-        case .engineStop, .layerReplacement:
+        case .engineStop, .layerReplacement, .presentationRetired:
             true
         }
     }
@@ -432,6 +433,20 @@ final class AVPlayerPiPDelegateBridge: NSObject, AVPictureInPictureControllerDel
 }
 
 #if os(tvOS)
+/// The app streaming server stops on background. Check the original source
+/// and the actual player input, since a remote title can use a local proxy.
+enum TVPictureInPictureInput {
+    static func supports(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        if url.isFileURL { return (url.host ?? "").isEmpty && !url.path.isEmpty }
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[].")),
+              !host.isEmpty else { return false }
+        return host != "localhost" && !host.hasSuffix(".localhost") && !host.hasPrefix("127.")
+            && host != "::1" && !host.hasPrefix("::ffff:127.") && host != "0.0.0.0" && host != "::"
+    }
+}
+
 extension AVPictureInPictureController {
     /// On tvOS a stop request can also stop another app's PiP. Release our
     /// own layer even if a pending start has not yet made it into AVKit.
@@ -3425,17 +3440,54 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
     func setMuted(_ muted: Bool) { player.isMuted = muted }
 
+    #if os(tvOS)
+    private var supportsTVPictureInPicture: Bool {
+        // A local file or an AVFoundation URL can stand alone. App remux
+        // output (including rewritten Profile 7) is a different producer.
+        guard !isRemuxMounted, TVPictureInPictureInput.supports(lastLoadURL),
+              let asset = item?.asset as? AVURLAsset else { return false }
+        return TVPictureInPictureInput.supports(asset.url)
+    }
+
+    var tvPictureInPictureState: AVPlayerPictureInPictureState? {
+        guard let item, player.currentItem === item, let playerLayer, playerLayer.player === player,
+              let pipController, pipController.playerLayer === playerLayer,
+              activeLoadToken != nil, nativeMediaAdmission?() != false, !fatalErrorEmitted, !terminalLatch.hasEmitted,
+              supportsTVPictureInPicture,
+              pipState.isActive || (isReady && playerLayer.isReadyForDisplay) else { return nil }
+        return pipState
+    }
+
+    /// An AVPlayerLayer can move between direct and server-backed items.
+    /// A new presentation may rebind but never starts automatically.
+    func reconcileTVPictureInPicture() {
+        if !supportsTVPictureInPicture {
+            retireTVPictureInPicture()
+        } else if pipController == nil, let playerLayer, playerLayer.player === player {
+            installPictureInPictureController(on: playerLayer)
+        }
+    }
+
+    func retireTVPictureInPicture() {
+        if pipController != nil { resetPictureInPictureController(for: .presentationRetired) }
+    }
+    #endif
+
     /// Start PiP only when the current controller says it is possible. The state latch suppresses a second
     /// request while AVKit is still deciding, so repeated taps cannot queue duplicate starts.
     @discardableResult
     func startPictureInPicture() -> Bool {
+        #if os(tvOS)
+        guard tvPictureInPictureState != nil else { return false }
+        #endif
         guard let pictureInPictureController = pipController,
               let generation = pictureInPictureGeneration(for: pictureInPictureController) else { return false }
         refreshPictureInPictureState(for: pictureInPictureController, generation: generation)
-        guard case .start(let requestGeneration) = pipState.requestStart(),
-              requestGeneration == generation,
+        guard pictureInPictureGeneration(for: pictureInPictureController) == generation,
               pictureInPictureController.isPictureInPicturePossible,
-              !pictureInPictureController.isPictureInPictureActive else { return false }
+              !pictureInPictureController.isPictureInPictureActive,
+              case .start(let requestGeneration) = pipState.requestStart(),
+              requestGeneration == generation else { return false }
         pictureInPictureController.startPictureInPicture()
         return true
     }
@@ -3447,9 +3499,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard let pictureInPictureController = pipController,
               let generation = pictureInPictureGeneration(for: pictureInPictureController) else { return false }
         refreshPictureInPictureState(for: pictureInPictureController, generation: generation)
-        guard case .stop(let requestGeneration) = pipState.requestStop(),
-              requestGeneration == generation,
-              pictureInPictureController.isPictureInPictureActive else { return false }
+        guard pictureInPictureGeneration(for: pictureInPictureController) == generation,
+              pictureInPictureController.isPictureInPictureActive,
+              case .stop(let requestGeneration) = pipState.requestStop(),
+              requestGeneration == generation else { return false }
         pictureInPictureController.stopPictureInPicture()
         return true
     }
@@ -5430,6 +5483,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func observe(_ item: AVPlayerItem, loadToken: PlayerLoadToken) {
+        #if os(tvOS)
+        if owns(item, loadToken: loadToken) { reconcileTVPictureInPicture() }
+        #endif
         let observedGeneration = itemGeneration
         nativeStartupClock.reset(generation: observedGeneration)
         observations.append(item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
