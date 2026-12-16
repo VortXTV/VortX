@@ -25,7 +25,7 @@ class CastCaptionHandoffTest {
         val withTrack = video.copy(externalSubtitles = listOf(english))
         assertNull(CastEligibility.permittedCaption(withTrack.copy(isLive = true), key))
         assertNull(CastEligibility.permittedCaption(withTrack.copy(url = video.url + "?access=private"), key))
-        assertFalse(CastEligibility.isCastable(withTrack.copy(isLive = true)))
+        assertTrue(CastEligibility.isCastable(withTrack.copy(isLive = true)))
     }
 
     @Test fun `only a uniquely selected approved public WebVTT caption may leave the device`() {
@@ -99,6 +99,8 @@ class CastCaptionHandoffTest {
         assertTrue(request.contains("setActiveTrackIds(longArrayOf(SUBTITLE_TRACK_ID))"))
         assertFalse(request.contains("externalSubtitles"))
         assertFalse(request.contains("externalSubtitleTracks"))
+        assertTrue(request.contains("if (playable.isLive) MediaInfo.STREAM_TYPE_LIVE"))
+        assertTrue(request.contains("if (!playable.isLive) setCurrentTime("))
         assertTrue(source("player/ExoPlayerEngine.kt").contains("sidecarIdentities.existingId(it.url) == selected"))
         assertTrue(source("player/PlayerEngine.kt").contains("fun castSubtitleKey(trackId: Int): String? = mountedSubtitleKey(trackId)"))
     }

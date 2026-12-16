@@ -35,7 +35,7 @@ object CastMediaRequest {
         }
 
         val mediaInfo = MediaInfo.Builder(playable.url)
-            .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+            .setStreamType(if (playable.isLive) MediaInfo.STREAM_TYPE_LIVE else MediaInfo.STREAM_TYPE_BUFFERED)
             .setContentType(CastEligibility.receiverContentType(playable))
             .setMetadata(metadata)
             .setCustomData(JSONObject().put(LOAD_ID_KEY, loadId))
@@ -46,7 +46,7 @@ object CastMediaRequest {
             .setMediaInfo(mediaInfo)
             .apply { if (caption != null) setActiveTrackIds(longArrayOf(SUBTITLE_TRACK_ID)) }
             .setAutoplay(autoplay)
-            .setCurrentTime(startPositionMs.coerceAtLeast(0L))
+            .apply { if (!playable.isLive) setCurrentTime(startPositionMs.coerceAtLeast(0L)) }
             .build()
     }
 }

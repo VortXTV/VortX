@@ -18,7 +18,7 @@ object CastEligibility {
     /// chosen remote streaming server may serve it. Ordinary self-hosted LAN/Tailscale URLs retain
     /// their existing receiver route; only a torrent requires selected-server origin/path authority.
     fun isCastable(playable: Playable): Boolean {
-        if (playable.isLive || playable.isTrailer || playable.headers.isNotEmpty() || playable.audioUrl != null ||
+        if (playable.isTrailer || playable.headers.isNotEmpty() || playable.audioUrl != null ||
             playable.userAgent != null) return false
         // The receiver always gets playable.url. A video buffer belongs to the local player only.
         val lease = playable.playbackLease
@@ -43,7 +43,7 @@ object CastEligibility {
     )
 
     internal fun permittedCaption(playable: Playable, selectedKey: String?): String? {
-        if (selectedKey == null || playable.communityJsTransport || !playable.providerIsCurrent() ||
+        if (selectedKey == null || playable.isLive || playable.communityJsTransport || !playable.providerIsCurrent() ||
             !isCastable(playable)) return null
         val candidates = playable.externalSubtitleTracks.ifEmpty {
             playable.externalSubtitles.map { ExternalSubtitle(it) }
