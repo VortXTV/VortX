@@ -178,6 +178,9 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
                 Text("Replay is checked on request for completed recordings. Manage recordings on your server.",
                     style = VortXTheme.type.label.copy(color = colors.textSecondary))
             }
+            result?.notice?.let { note ->
+                Text(note, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+            }
             shelf.archive?.let { archive ->
                 Chip(archive.label, selected = false, onClick = {
                     if (here === location && library.current()) {

@@ -96,7 +96,7 @@ class ServerLibraryTest {
           {"type":"movie","key":"7","title":"Films"},
           {"type":"movie","key":"../8","title":"Bad path"},
           {"type":"artist","key":"9","title":"Unknown shelf"}]}}"""
-        val section = library.shelves.single().page(0).rows.single()
+        val section = library.shelves.single { it.label == "Libraries" }.page(0).rows.single()
         assertEquals("Films", section.title)
         f.body = """{"MediaContainer":{"size":3,"offset":0,"totalSize":3,"librarySectionID":7,"Metadata":[
           {"type":"collection","ratingKey":"42","title":"Classics","key":"https://other.invalid/private"},
@@ -125,10 +125,103 @@ class ServerLibraryTest {
         assertEquals(3,f.requests.size)
     }
 
+    @Test fun plexScheduleShowsOnlyFutureRequestedAiringsWithoutTurningThemIntoPlayerLinks() = runBlocking {
+        val f = Fixture()
+        val library = f.library(config(MediaServerKind.PLEX))
+        val schedule = library.shelves.single { it.label == "DVR schedule" }
+        assertTrue(f.requests.isEmpty())
+        val starts = java.time.Instant.now().plusSeconds(3600).epochSecond
+        val ends = starts + 1200
+        val media = """{"beginsAt":$starts,"endsAt":"$ends","channelIdentifier":"004","protocol":"livetv",
+            "Part":[{"key":"https://other.invalid/untrusted"}]}"""
+        val operation = """{"mediaSubscriptionID":9,"status":"scheduled","Metadata":{"title":"Storm",
+            "grandparentTitle":"Weather","type":"episode","key":"/foreign","Media":[$media]}}"""
+        val all = listOf(operation, operation.replace("scheduled","completed"),
+            operation.replace("Storm",secret), operation.replace("livetv","https"),
+            operation.replace(starts.toString(), ends.toString()), operation.replace(media,"$media,$media"),
+            operation.replace(starts.toString(),"1").replace(ends.toString(),"2"))
+        f.body = """{"MediaContainer":{"size":7,"MediaGrabOperation":[${all.joinToString()}]}}"""
+        val result = schedule.page(0)
+        val row = result.rows.single()
+        assertTrue("Weather" in row.title && "Storm" in row.title)
+        assertTrue("004" in row.detail && "other.invalid" !in row.detail)
+        assertEquals(starts, row.endsAt?.epochSecond)
+        assertTrue(row.shelves.isEmpty())
+        assertNull(row.replay)
+        assertNull(result.next)
+        val request = f.requests.single()
+        assertEquals("GET", request.method)
+        assertEquals("/subpath/media/subscriptions/scheduled", request.url.encodedPath)
+        assertNull(request.url.query)
+        assertEquals(secret, request.header("X-Plex-Token"))
+        assertEquals("client", request.header("X-Plex-Client-Identifier"))
+        assertEquals("no-cache", request.header("Cache-Control"))
+        f.body = """{"MediaContainer":{"size":25,"MediaGrabOperation":[${List(25) { operation }.joinToString()}]}}"""
+        val first = schedule.page(0)
+        assertEquals(24, first.rows.size)
+        assertEquals(1, schedule.page(checkNotNull(first.next)).rows.size)
+        f.body = """{"MediaContainer":{"size":1,"offset":0,"totalSize":2,"MediaGrabOperation":[$operation]}}"""
+        assertEquals(1, schedule.page(0).next)
+        assertTrue(runCatching { schedule.page(1) }.isFailure)
+    }
+
+    @Test fun plexDvrRefusalsStayScopedAndRetiredReadersCannotSurfaceScheduleData() = runBlocking {
+        for (code in listOf(401, 403, 429)) {
+            val f = Fixture()
+            val library = f.library(config(MediaServerKind.PLEX))
+            val schedule = library.shelves.single { it.label == "DVR schedule" }
+            f.status = code
+            val result = runCatching { schedule.page(0) }
+            when (code) {
+                401 -> assertTrue(result.isFailure && !library.current() && f.refused == listOf(401))
+                403 -> {
+                    assertTrue(result.getOrThrow().emptyMessage.contains("access", ignoreCase = true))
+                    assertTrue(library.current() && f.refused.isEmpty())
+                    f.status = 200
+                    f.body = """{"MediaContainer":{"size":0}}"""
+                    assertTrue(library.shelves.first().page(0).rows.isEmpty())
+                }
+                else -> assertTrue(result.exceptionOrNull() is LibraryRequestLimited && f.refused.isEmpty())
+            }
+        }
+        val f = Fixture()
+        val schedule = f.library(config(MediaServerKind.PLEX)).shelves.single { it.label == "DVR schedule" }
+        f.body = """{"MediaContainer":{"size":0}}"""
+        f.afterSend = { f.active = false }
+        repeat(2) { assertTrue(runCatching { schedule.page(0) }.isFailure) }
+        assertEquals(1, f.requests.size)
+    }
+
+    @Test fun plexShowsOpenOnlyTheirOwnLibraryEpisodesAndNeverAssumeARecording() = runBlocking {
+        val f = Fixture()
+        val library = f.library(config(MediaServerKind.PLEX))
+        f.body = """{"MediaContainer":{"size":1,"Directory":[{"type":"show","key":"3","title":"TV"}]}}"""
+        val section = library.shelves.first().page(0).rows.single()
+        f.body = """{"MediaContainer":{"size":1,"Metadata":[{"type":"show","ratingKey":"22","title":"Weather"}]}}"""
+        val show = section.shelves.first().page(0).rows.single()
+        val episodes = show.shelves.single { it.label == "Episodes" }
+        val episode = """{"type":"episode","ratingKey":"73","title":"Storm","grandparentRatingKey":"22",
+            "librarySectionID":3,"index":2,"parentIndex":1,"key":"https://other.invalid/private"}"""
+        f.body = """{"MediaContainer":{"size":3,"totalSize":4,"Metadata":[$episode,
+            ${episode.replace("22","23")},${episode.replace("ID\":3","ID\":4")}]}}"""
+        val page = episodes.page(0)
+        val row = page.rows.single()
+        assertEquals("Storm", row.title)
+        assertTrue("S1" in row.detail && "E2" in row.detail && "record" !in row.detail.lowercase())
+        assertNull(row.replay)
+        assertEquals("/subpath/library/metadata/22/allLeaves", f.requests.last().url.encodedPath)
+        assertEquals(3, page.next)
+        f.body = """{"MediaContainer":{"size":1,"offset":3,"totalSize":4,"librarySectionID":5,"Metadata":[$episode]}}"""
+        assertTrue(runCatching { episodes.page(3) }.isFailure)
+        assertEquals("3", f.requests.last().header("X-Plex-Container-Start"))
+        f.body = """{"MediaContainer":{"size":1,"Metadata":[${episode.replace("librarySectionID", "unverified")} ]}}"""
+        assertTrue(episodes.page(0).rows.isEmpty())
+    }
+
     @Test fun plexTitlesUseHeaderPaginationAndRejectMismatchedSections() = runBlocking {
         val f = Fixture()
         f.body = """{"MediaContainer":{"size":1,"Directory":[{"type":"show","key":"3","title":"Series"}]}}"""
-        val section = f.library(config(MediaServerKind.PLEX)).shelves.single().page(0).rows.single()
+        val section = f.library(config(MediaServerKind.PLEX)).shelves.single { it.label == "Libraries" }.page(0).rows.single()
         val titles = section.shelves.first()
         f.body = """{"MediaContainer":{"size":1,"offset":0,"totalSize":10000,"librarySectionID":"3",
           "Metadata":[{"type":"show","ratingKey":"400","title":"Example series","year":2020}]}}"""
@@ -176,7 +269,7 @@ class ServerLibraryTest {
             val f = Fixture()
             f.status = status
             val library = f.library(config(MediaServerKind.PLEX).copy(urls = listOf(root,"https://other.invalid")))
-            val failure = runCatching { library.shelves.single().page(0) }.exceptionOrNull()
+            val failure = runCatching { library.shelves.single { it.label == "Libraries" }.page(0) }.exceptionOrNull()
             assertNotNull(failure)
             assertEquals(1, f.requests.size)
             assertEquals(if (status == 401 || status == 403) listOf(status) else emptyList<Int>(), f.refused)

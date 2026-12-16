@@ -26,6 +26,7 @@ internal class ServerPage(
     val rows: List<ServerRow>,
     val next: Int?,
     val emptyMessage: String = "No available titles or folders on this page.",
+    val notice: String? = null,
 )
 internal class ServerRow(
     val title: String,
@@ -82,7 +83,10 @@ internal class ServerLibrary(
     }
 
     val shelves = when (config.kind) {
-        MediaServerKind.PLEX -> listOf(shelf("Libraries") { offset -> plexSections(offset) })
+        MediaServerKind.PLEX -> listOf(
+            shelf("Libraries", read = ::plexSections),
+            shelf("DVR schedule", read = ::plexSchedule),
+        )
         MediaServerKind.JELLYFIN, MediaServerKind.EMBY -> buildList {
             add(shelf("Movies") { offset -> items(offset, "Movie") })
             add(shelf("Series") { offset -> items(offset, "Series") })
@@ -352,16 +356,56 @@ internal class ServerLibrary(
         }
     }
 
-    private suspend fun plex(path: String, offset: Int): JSONObject {
+    private suspend fun plex(path: String, offset: Int, schedule: Boolean = false): JSONObject {
         check(validServerField(plexClientId))
-        return get(path, mapOf(
+        val headers = mutableMapOf(
             "X-Plex-Token" to config.apiKey,
             "X-Plex-Client-Identifier" to plexClientId,
             "X-Plex-Product" to PlexClient.PRODUCT,
             "X-Plex-Container-Start" to offset.toString(),
             "X-Plex-Container-Size" to PAGE_SIZE.toString(),
             "Accept" to "application/json",
-        )).getJSONObject("MediaContainer")
+        )
+        if (schedule) headers["Cache-Control"] = "no-cache"
+        return get(path, headers, television = schedule, optional = schedule).getJSONObject("MediaContainer")
+    }
+
+    /** The schedule contains requests, not completed files. Never follow guide keys or Part links. */
+    private suspend fun plexSchedule(offset: Int): ServerPage {
+        val data = try {
+            plex("/media/subscriptions/scheduled", offset, schedule = true)
+        } catch (_: MediaServerProviderException.Denied) {
+            return ServerPage(emptyList(), null, "This account does not have access to the Plex DVR schedule.")
+        }
+        val items = plexArray(data, "MediaGrabOperation")
+        // Some servers return the complete schedule without pagination metadata. Keep each view
+        // bounded and recheck the authenticated listing when the viewer requests another page.
+        val complete = !data.has("offset") && !data.has("totalSize")
+        val first = if (complete) offset else 0
+        val limit = minOf(first + PAGE_SIZE, items.length())
+        val next = if (complete) limit.takeIf { it < items.length() }
+            else nextOffset(items, offset, data, "offset", "totalSize")
+        val zone = ZoneId.systemDefault()
+        val format = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withZone(zone)
+        val rows = (first until limit).mapNotNull { index ->
+            val request = items.optJSONObject(index) ?: return@mapNotNull null
+            if (request.opt("status") != "scheduled" || number(request, "mediaSubscriptionID") == null) return@mapNotNull null
+            val item = request.optJSONObject("Metadata") ?: return@mapNotNull null
+            val title = text(item, "title") ?: return@mapNotNull null
+            val media = item.optJSONArray("Media")?.takeIf { it.length() == 1 }?.optJSONObject(0) ?: return@mapNotNull null
+            if (media.opt("protocol") != "livetv") return@mapNotNull null
+            // PMS uses epoch seconds, sometimes encoded as a string. Reject millisecond values.
+            fun time(key: String) = number(media, key)?.takeIf { it <= 253_402_300_799L }?.let(Instant::ofEpochSecond)
+            val start = time("beginsAt") ?: return@mapNotNull null
+            val end = time("endsAt") ?: return@mapNotNull null
+            if (end <= start || start <= now()) return@mapNotNull null
+            val channel = text(media, "channelIdentifier")?.serverText(config.apiKey)
+            val interval = listOf(start, end).joinToString(" to ") { "${format.format(it)} ${zone.rules.getOffset(it)}" }
+            ServerRow(listOfNotNull(text(item, "grandparentTitle"), title).joinToString(" · "),
+                listOfNotNull("Scheduled", channel, interval).joinToString(" · "), endsAt = start)
+        }
+        return ServerPage(rows, next, "No upcoming recordings confirmed on this page.",
+            "Upcoming recordings only. For saved programmes, open the movie or TV library selected in Plex.")
     }
 
     private suspend fun plexSections(offset: Int): ServerPage {
@@ -406,11 +450,33 @@ internal class ServerLibrary(
             if (item.opt("type") != kind || !matchesSection(item, section)) return@entries null
             // The collection route has no section in its path. Require a positive membership witness.
             if (collection != null && !data.has("librarySectionID") && !item.has("librarySectionID")) return@entries null
-            if (number(item, "ratingKey") == null) return@entries null
+            val ratingKey = number(item, "ratingKey") ?: return@entries null
             val title = text(item, "title") ?: return@entries null
-            ServerRow(title, details(if (kind == "movie") "Movie" else "Series", item, "year"), text(item, "summary", 600))
+            val shelves = if (kind == "show") listOf(
+                shelf("Episodes") { start -> plexEpisodes(section, ratingKey, start) }
+            ) else emptyList()
+            ServerRow(title, details(if (kind == "movie") "Movie" else "Series", item, "year"), text(item, "summary", 600), shelves)
         }
         return ServerPage(rows, next)
+    }
+
+    /** Saved DVR programmes live alongside ordinary episodes. A library title is no proof of DVR provenance. */
+    private suspend fun plexEpisodes(section: Long, show: Long, offset: Int): ServerPage {
+        val data = plex("/library/metadata/$show/allLeaves", offset)
+        check(matchesSection(data, section))
+        val items = plexArray(data, "Metadata")
+        val next = nextOffset(items, offset, data, "offset", "totalSize")
+        val rows = entries(items) { item ->
+            if (item.opt("type") != "episode" || number(item, "ratingKey") == null ||
+                number(item, "grandparentRatingKey") != show || !matchesSection(item, section) ||
+                (!data.has("librarySectionID") && !item.has("librarySectionID"))) return@entries null
+            val title = text(item, "title") ?: return@entries null
+            val season = number(item, "parentIndex")
+            val episode = number(item, "index")
+            val label = if (season != null && episode != null) "S$season · E$episode" else "Episode"
+            ServerRow(title, details(label, item, "year"), text(item, "summary", 600))
+        }
+        return ServerPage(rows, next, "No matching episodes on this page.")
     }
 
     private fun plexArray(data: JSONObject, field: String): JSONArray {
