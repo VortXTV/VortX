@@ -30,6 +30,63 @@ export function renderSearchShell(host: HTMLElement, query: string): void {
     </div>`;
 }
 
+/** Live search and typeahead share the same form, viewer and installed add-ons.
+ * A queued timer from a replaced form must never use its replacement's providers. */
+export function bindSearchForm(getAddons: () => Addon[], submit: (query: string) => void): void {
+  const form = document.getElementById("search-form");
+  const input = document.getElementById("search-input") as HTMLInputElement | null;
+  if (!form || !input) return;
+  const addons = getAddons(), viewer = addonOrder(addons, "search").current;
+  const mounted = () => document.getElementById("search-form") === form &&
+    document.getElementById("search-input") === input && getAddons() === addons && viewer();
+  let timer = 0, revision = 0;
+  const cancel = () => {
+    window.clearTimeout(timer);
+    revision++;
+    suggestToken++;
+  };
+  const defer = (ms: number, perform: () => void) => {
+    if (!mounted()) return;
+    cancel();
+    const token = revision, route = location.hash;
+    timer = window.setTimeout(() => {
+      if (token === revision && location.hash === route && mounted()) perform();
+    }, ms);
+  };
+  form.addEventListener("submit", ev => {
+    ev.preventDefault();
+    if (!mounted()) return;
+    cancel();
+    hideSuggestions();
+    submit(input.value.trim());
+  });
+  input.addEventListener("input", () => {
+    const q = input.value.trim();
+    defer(220, () => {
+      if (q !== input.value.trim()) return;
+      try {
+        history.replaceState(null, "", q ? `#/search/${encodeURIComponent(q)}` : "#/search/");
+      } catch {
+        /* hash routing still works without replaceState */
+      }
+      void updateSearchSuggestions(addons, q);
+      if (q) void loadSearch(addons, q, false);
+    });
+  });
+  input.addEventListener("focus", () => {
+    if (!mounted()) return;
+    cancel();
+    void updateSearchSuggestions(addons, input.value.trim());
+  });
+  input.addEventListener("keydown", ev => {
+    if (ev.key !== "Escape" || !mounted()) return;
+    cancel();
+    hideSuggestions();
+  });
+  // Allow the suggestion's click to land before hiding the panel.
+  input.addEventListener("blur", () => defer(150, hideSuggestions));
+}
+
 // A repeated provider page ends only that source. Merge titles across sources separately.
 let searchReqToken = 0;
 interface SearchPaging {
@@ -112,7 +169,7 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
       ready.set(custom ? index : next, metas);
       const fresh: MetaItem[] = [];
       while (ready.has(next)) {
-        fresh.push(...distinctTitles(ready.get(next)!, p.seen));
+        for (const item of distinctTitles(ready.get(next)!, p.seen)) fresh.push(item);
         ready.delete(next++);
       }
       if (fresh.length) {

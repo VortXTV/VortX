@@ -16,7 +16,9 @@ const mocks = {
     export const play=async(url,title,options)=>{f.token++;f.web.push({url,options});f.player.classList.remove("hidden");
       f.player.innerHTML="<div>Web playback</div>";};`,
   "../lib/profiles": `export const activeProfile=()=>f.profile;`,
-  "../lib/store": `export const installedUrls=()=>[];
+  "../lib/streamBackups": `import {streamLookup as real} from "${new URL("./streamBackups.ts",import.meta.url).href}";
+    export const streamLookup=(...args)=>{const lookup=real(...args); if(f.backup)lookup.more=f.backup;return lookup;};`,
+  "../lib/store": `export const installedUrls=()=>f.providers.map(addon=>addon.transportUrl);
     export const captureProgressAdmission=()=>{const a=f.account;return ()=>a===f.account};
     export const cwPosition=()=>f.resume; export const cwProgress=()=>0;export const cwResumeId=()=>null;
     export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
@@ -75,13 +77,13 @@ function element() {
 async function open(hash="#/watch/series/tt9?s=1&e=1") {
   location.hash=hash;
   const series=hash.includes("series/");
-  await openDetail(fixture.detail,[],series?"series":"movie",series?"tt9":"tt5");
+  await openDetail(fixture.detail,fixture.providers,series?"series":"movie",series?"tt9":"tt5");
   await flush();
 }
 async function setup(hash, legacy = false) {
   const f=fixture;
   Object.assign(f,{player:element(),detail:element(),profile:{id:"A",nativeBinding:"a"},account:1,token:0,
-    metadata:null,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
+    metadata:null,providers:[],backup:null,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
     progress:null,status:"playing",readStatus:null,delayed:null,failed:false,stopped:false,pause:null,manifest:null});
   f.player.id = "player";
   f.player.classList.add("hidden");
@@ -483,6 +485,35 @@ test("an unnumbered desktop video needs explicit confirmation of its displayed p
   assert.equal(f.creates.length,2);
   assert.ok(f.urls[0].endsWith("/1"));
 });
+
+for (const action of ["retry-provider", "all-backups"]) {
+  test(`a late ${action} cannot invalidate a healthy episode file confirmation`, async () => {
+    const f = await setup(episodeLink);
+    const held = later(), fault = {addonName:"B", transportUrl:"b", streams:[], issue:"HTTP 503"};
+    f.providers = ["a","b"].map(transportUrl => ({transportUrl, manifest:{name:transportUrl}}));
+    f.rows = async () => [...rows(), fault];
+    let pending = false;
+    const load = async () => { pending = true; await held.promise; return [...rows(), fault]; };
+    if (action === "all-backups") f.backup = {current:()=>true, sufficient:()=>true, load};
+    await open(episodeLink);
+    f.rows = async () => (await load()).slice(1);
+    const retry = press(`[data-action="${action}"]`);
+    await flush();
+    assert.equal(pending, true);
+    f.manifest = m => {
+      Object.assign(m.files[1], {name:"Bonus.mkv", path:"Season 1/Bonus.mkv"});
+      return new Response(JSON.stringify(m));
+    };
+    await press();
+    const confirm = '[data-action="confirm-torrent-file"]';
+    assert.ok(f.detail.querySelector(confirm));
+    held.release();
+    await retry;
+    await press(confirm);
+    assert.deepEqual(f.starts, [94]);
+    assert.equal(f.creates.length, 1);
+  });
+}
 
 test("a slow file check cannot authorize a changed file index or account", async () => {
   const f = await setup(episodeLink);

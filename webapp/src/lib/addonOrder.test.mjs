@@ -1,7 +1,7 @@
 import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { createFakeDom, keydown } from "./fixtures/fakeDom.mjs";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
 // Real Add-ons, board, Discover, search, Detail, vault, profile and provider clients. No external requests.
 registerHooks({ resolve(specifier, context, next) {
@@ -54,7 +54,7 @@ vault.startSessionAuthority();
 const { renderAddons, wireAddons } = await import("../views/addons.ts");
 const { renderBoardShell, loadBoard, disposeFeatured } = await import("../views/board.ts");
 const { renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
-const { renderSearchShell, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
+const { renderSearchShell, bindSearchForm, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
 const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
 const store = await import("./store.ts"), profiles = await import("./profiles.ts");
 const host = document.body.appendChild(document.createElement("main"));
@@ -1163,10 +1163,17 @@ test("Detail distinguishes a failed provider from no results and retries only th
   const check = handleDetailClick(stale);
   await handleDetailClick(stale);
   prior.focus();
-  await finish("alpha");
-  await check;
+  const prototype = Object.getPrototypeOf(prior);
+  const scroll = prototype.scrollIntoView;
+  let visible;
+  prototype.scrollIntoView = function () { visible = this; };
+  try {
+    await finish("alpha");
+    await check;
+  } finally { prototype.scrollIntoView = scroll; }
   assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie", "alpha"]);
   assert.equal(document.activeElement.dataset.base, C.transportUrl);
+  assert.ok(visible === document.activeElement);
   assert.ok(host.contains(document.activeElement));
   assert.equal(host.querySelectorAll(".stream").length, 2);
   assert.equal(retrySource(0), null);
@@ -1424,4 +1431,146 @@ test("a retry behind a trailer leaves the trailer open and shows recovered rows 
   assert.equal(retrySource(0), null);
   assert.equal(host.querySelectorAll(".stream").length, 3);
   assert.equal(streamHosts().length, 4);
+});
+
+test("an overdue reader cannot start between timer tasks or accept a body ahead of its own overdue timer", async t => {
+  const { catalogPages, fetchStreams } = await import("./addon.ts");
+  const fetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = fetch; });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0, calls = 0;
+  t.mock.method(performance, "now", () => now);
+  globalThis.fetch = async (_, { signal }) => {
+    if (++calls > 4) return Response.json({ metas: [] });
+    return new Response(new ReadableStream({ start(controller) {
+      signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+    } }));
+  };
+  const active = fetchStreams([...base, make("Delta")], "movie", "tt123");
+  await tick();
+  now = 100;
+  t.mock.timers.tick(100);
+  const cursor = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
+  const queued = cursor.read(() => true);
+  // A slow event loop wakes after both deadlines. Only the older timers have run.
+  now = 13000;
+  t.mock.timers.tick(11900);
+  await active;
+  await tick();
+  assert.equal(calls, 4);
+  assert.deepEqual(await queued, []);
+  assert.match(cursor.issue, /timed out/i);
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    pull(controller) {
+      now += 12001;
+      controller.enqueue(new TextEncoder().encode('{"metas":[]}'));
+      controller.close();
+    },
+  }));
+  assert.deepEqual(await cursor.read(() => true), []);
+  assert.match(cursor.issue, /timed out/i);
+  assert.equal(cursor.done, false);
+});
+
+function deferredSearch(t) {
+  const timers = new Map(), writes = [], submitted = [];
+  const saved = {hash:location.hash, history:globalThis.history, set:window.setTimeout};
+  t.after(() => {
+    location.hash = saved.hash;
+    window.setTimeout = saved.set;
+    globalThis.history = saved.history;
+  });
+  location.hash = "#/search/";
+  globalThis.history = {replaceState(_state,_title,url) { writes.push(url); location.hash = url; }};
+  // Callbacks may already be queued for dispatch when clearTimeout is called.
+  window.setTimeout = (callback,delay) => { timers.set(delay,callback); return delay; };
+  let installed = base;
+  const mount = () => {
+    renderSearchShell(host, "");
+    bindSearchForm(() => installed, q => submitted.push(q));
+    return find("#search-input");
+  };
+  const input = mount();
+  input.value = "first";
+  input.dispatchEvent(new FakeEvent("input"));
+  return {input, writes, submitted, mount, replace:()=>{ installed = [C]; }, invoke:delay=>timers.get(delay)()};
+}
+
+for (const retire of ["remount", "profile", "installations", "route", "escape", "blur"]) {
+  test("a held search debounce cannot publish after " + retire, async t => {
+    const page = deferredSearch(t);
+    switch (retire) {
+      case "remount": page.mount(); break;
+      case "profile": window.dispatchEvent(new Event("vortx:profile-changed")); break;
+      case "installations": page.replace(); break;
+      case "route": location.hash = "#/settings"; break;
+      case "escape": page.input.dispatchEvent(keydown("Escape")); break;
+      case "blur": page.input.dispatchEvent(new FakeEvent("blur")); page.invoke(150); break;
+    }
+    page.invoke(220);
+    await tick();
+    assert.deepEqual(page.writes, []);
+    assert.deepEqual(requests, []);
+  });
+}
+
+test("an old search blur cannot close newer suggestions, and the current form still searches", async t => {
+  const page = deferredSearch(t);
+  page.input.dispatchEvent(new FakeEvent("blur"));
+  const input = page.mount();
+  input.value = "second";
+  input.dispatchEvent(new FakeEvent("input"));
+  page.invoke(220);
+  await tick();
+  const panel = find("#search-suggest");
+  assert.ok(panel.textContent);
+  page.invoke(150);
+  assert.ok(panel.textContent);
+  assert.deepEqual(page.writes, ["#/search/second"]);
+  assert.ok(requests.length);
+  find("#search-form").dispatchEvent(new FakeEvent("submit"));
+  assert.deepEqual(page.submitted, ["second"]);
+});
+
+test("route-invalid catalogue entries never advance a cursor or bury a valid sibling", async t => {
+  const { catalogPages, fetchCatalog } = await import("./addon.ts");
+  const fetch = globalThis.fetch, reads = [];
+  t.after(() => { globalThis.fetch = fetch; });
+  const metas = [
+    {id:"orphan\uD800", type:"movie", name:"bad id"},
+    {id:"title", type:"\uDFFF", name:"bad type"},
+    {id:"title", type:"movie", name:"\uDC00"},
+  ];
+  globalThis.fetch = async url => { reads.push(url); return Response.json({ metas }); };
+  const ref = {addon:A, def:A.manifest.catalogs[0]};
+  const cursor = catalogPages(ref);
+  assert.deepEqual(await cursor.read(()=>true), []);
+  assert.equal(cursor.failed, true);
+  metas.push({id:"title", type:"movie", name:"Chosen 🎞"});
+  assert.deepEqual((await cursor.read(()=>true)).map(m=>m.name), ["Chosen 🎞"]);
+  assert.equal(reads[0], reads[1]);
+  assert.deepEqual((await fetchCatalog(ref)).map(m=>m.name), ["Chosen 🎞"]);
+  renderSearchShell(host, "sample");
+  await updateSearchSuggestions(base, "sample");
+  assert.match(find("#search-suggest").textContent, /Chosen/);
+});
+
+test("a permitted search page can exceed the argument limit of Array.push", async t => {
+  const fetch = globalThis.fetch;
+  const hook = registerHooks({resolve(specifier, context, next) {
+    if (specifier === "./board" && context.parentURL?.endsWith("/views/search.ts?batch")) {
+      // Count the real search merge without constructing a hundred thousand fake poster elements.
+      return {url:"data:text/javascript,export const posterCard=()=>'x',updatePageAction=()=>{}", shortCircuit:true};
+    }
+    return next(specifier, context);
+  }});
+  t.after(() => { globalThis.fetch = fetch; hook.deregister(); });
+  const search = await import(new URL("../views/search.ts?batch", import.meta.url).href);
+  const count = 140000;
+  globalThis.fetch = async () => Response.json({metas:Array.from({length:count}, (_,i)=>({id:String(i),type:"movie",name:"a"}))});
+  search.renderSearchShell(host, "query");
+  let painted = 0;
+  find("#search-grid").insertAdjacentHTML = (_, html) => { painted += html.length; };
+  await search.loadSearch([A], "query", false);
+  assert.equal(painted, count);
 });

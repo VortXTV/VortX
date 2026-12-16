@@ -20,7 +20,7 @@ import {
   renderDiscoverShell,
   selectDiscoverCatalog,
 } from "./views/discover";
-import { loadMoreSearch, loadSearch, renderSearchShell, updateSearchSuggestions, hideSuggestions } from "./views/search";
+import { bindSearchForm, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
 import { renderLibrary } from "./views/library";
 import { liveChannelLookup, loadLive, renderLive } from "./views/live";
@@ -208,42 +208,9 @@ async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon):
   await renderRoute(route);
 }
 
-/** Wire the search box: Enter commits to the shareable route; typing runs a debounced live search that
- *  streams results in (no route churn), so it feels instant like the apps. */
-let searchDebounce = 0;
+/** Wire the search box: let the form recheck the current installations before a delayed lookup. */
 function wireSearchForm(): void {
-  const form = document.getElementById("search-form") as HTMLFormElement | null;
-  const input = document.getElementById("search-input") as HTMLInputElement | null;
-  form?.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    window.clearTimeout(searchDebounce);
-    hideSuggestions();
-    navigate({ name: "search", query: input?.value.trim() ?? "" });
-  });
-  // As-you-type: debounced, results stream into the grid as each catalog responds; the URL is kept in
-  // sync via replaceState (shareable on the spot) without a full route re-render, and it is not recorded
-  // as a recent search on every keystroke. The typeahead panel updates in the same debounce: recents
-  // paint instantly, title suggestions append once the quick lookup resolves.
-  input?.addEventListener("input", () => {
-    window.clearTimeout(searchDebounce);
-    const q = input.value.trim();
-    searchDebounce = window.setTimeout(() => {
-      try {
-        history.replaceState(null, "", q ? `#/search/${encodeURIComponent(q)}` : "#/search/");
-      } catch {
-        /* hash routing still works without replaceState */
-      }
-      void updateSearchSuggestions(addons, q);
-      if (q) void loadSearch(addons, q, false);
-    }, 220);
-  });
-  // Show recent-search suggestions the moment the box is focused (before any typing).
-  input?.addEventListener("focus", () => void updateSearchSuggestions(addons, input.value.trim()));
-  // Escape closes the panel; a delayed blur lets a click on a suggestion land before it hides.
-  input?.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") hideSuggestions();
-  });
-  input?.addEventListener("blur", () => window.setTimeout(hideSuggestions, 150));
+  bindSearchForm(() => addons, query => navigate({ name: "search", query }));
 }
 
 /** Global click delegation: Detail overlay clicks, player close, Escape-like back affordances. */

@@ -52,6 +52,13 @@ function providerIssue(error: unknown): string {
 
 async function resourceJson<T>(url: string, current: () => boolean): Promise<T> {
   const controller = new AbortController();
+  // A resumed promise can run ahead of its overdue timer on a busy browser event loop.
+  const deadline = performance.now() + REQUEST_TIMEOUT_MS;
+  const expired = () => controller.signal.aborted || performance.now() >= deadline;
+  const check = () => {
+    if (!current()) throw new ProviderError("Request cancelled");
+    if (expired()) throw new ProviderError("Request timed out");
+  };
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   let admitted = false;
   try {
@@ -69,25 +76,27 @@ async function resourceJson<T>(url: string, current: () => boolean): Promise<T> 
       controller.signal.addEventListener("abort", expire, { once: true });
     });
     admitted = true;
-    if (!current()) throw new ProviderError("Request cancelled");
+    check();
     const response = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
-    if (!current()) throw new ProviderError("Request cancelled");
+    check();
     if (!response.ok) throw new ProviderError(`HTTP ${response.status}`);
     if (response.status === 206 || response.headers.has("content-range")) throw new ProviderError("Incomplete response");
     if (!response.body?.getReader) throw new ProviderError("Invalid response");
     const bytes = await readCappedBytes(response, RESOURCE_BYTES);
     if (!bytes) throw new ProviderError("Response too large");
-    if (controller.signal.aborted) throw new ProviderError("Request timed out");
-    if (!current()) throw new ProviderError("Request cancelled");
+    check();
+    let result: T;
     try {
-      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      result = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     } catch {
       throw new ProviderError("Invalid response");
     }
+    if (expired()) throw new ProviderError("Request timed out");
+    return result;
   } catch (error) {
-    const expired = controller.signal.aborted;
+    const timeout = expired();
     controller.abort();
-    if (expired) throw new ProviderError("Request timed out");
+    if (timeout) throw new ProviderError("Request timed out");
     throw error;
   } finally {
     clearTimeout(timer);
@@ -290,19 +299,19 @@ function catalogUrl(ref: CatalogRef, extra?: Record<string, string | number>): s
   return `${base}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(id)}${extras}.json`;
 }
 
-/** Keep only well-formed meta items (a non-null object with a string id). A misbehaving add-on can
- *  return null / non-object entries (or a non-array `metas`); without this they throw in id de-dup or
- *  blank a whole rail. Mirrors the boundary validation `fetchSubtitles` already does for tracks. */
+// Like libraryText, reject isolated surrogates before URL encoding or cursor advancement.
+function catalogText(value: unknown): value is string {
+  return typeof value === "string" && !!value.trim() && !/[\uD800-\uDFFF]/u.test(value);
+}
+
 function validMetas(list: unknown): MetaItem[] {
   if (!Array.isArray(list)) return [];
-  return list.filter(
-    (m): m is MetaItem => m !== null && typeof m === "object" && typeof (m as MetaItem).id === "string",
-  );
+  return list.filter((m): m is MetaItem => catalogText(m?.id) && catalogText(m.type) && catalogText(m.name));
 }
 
 // Validate before removing duplicates. A broken card cannot reserve a valid sibling's ID.
 function catalogCards(list: unknown): MetaItem[] {
-  return validMetas(list).filter(item => item.id.trim() && typeof item.type === "string" && item.type.trim())
+  return validMetas(list)
     .map(item => detailMeta(item, item.type, item.id))
     .filter(item => item !== null);
 }
@@ -360,7 +369,7 @@ export async function fetchCatalog(ref: CatalogRef, skip = 0, current = () => tr
   const url = catalogUrl(ref, skip > 0 ? { skip } : undefined);
   try {
     const data = await resourceJson<CatalogResponse>(url, current);
-    return validMetas(data.metas);
+    return catalogCards(data.metas);
   } catch {
     return [];
   }

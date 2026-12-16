@@ -589,8 +589,10 @@ function renderProviderUpdate(): void {
   if (file) {
     const same = Array.from(hostEl.querySelectorAll<HTMLElement>("[data-action]")).find(button =>
       button.dataset.action === action && !button.hasAttribute("disabled") && fileAt(button.dataset) === file);
-    if (same) same.focus({ preventScroll: true });
-    else restoreControlFocus(hostEl, null, [{ action: "toggle-sources" }]);
+    if (same) {
+      same.focus({ preventScroll: true });
+      same.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } else restoreControlFocus(hostEl, null, [{ action: "toggle-sources" }]);
   } else if (action === "retry-provider" || action === "all-backups") {
     restoreControlFocus(hostEl, null, [before.data, { action: "toggle-sources" }, { action: "refresh-sources" }]);
   } else if (!tvFocusOn()) restoreControlFocus(hostEl, before);
@@ -610,7 +612,7 @@ async function retryProvider(node: HTMLElement): Promise<boolean> {
   node.setAttribute("aria-disabled", "true");
   node.textContent = `Checking ${group.addonName}…`;
   const [result] = await fetchStreams([addon], owner.type, episode?.id ?? owner.id, { current });
-  if (!owner.retrying?.delete(group) || !sourcesCurrent(owner)) return true;
+  if (token !== streamReqToken || !owner.retrying?.delete(group) || !sourcesCurrent(owner)) return true;
   if (!current()) {
     hostEl?.querySelector("[data-provider-issues]")?.remove();
     return true;
@@ -642,6 +644,11 @@ async function showBackups(node: HTMLElement): Promise<boolean> {
   const groups = await pending.load(owner.groups, current);
   if (state !== owner || token !== streamReqToken || owner.backups !== pending || !hostEl) return true;
   if (!sourcesCurrent(owner)) return true;
+  if (isPlayerOpen() || desktop.nativePlaybackOwned()) {
+    pending.busy = false;
+    renderProviderUpdate();
+    return true;
+  }
   if (!current()) {
     owner.backups = undefined;
     owner.groups = [];
@@ -2117,6 +2124,14 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       announceOnPage(TORRENT_FILE_NOTE);
     }
     return;
+  }
+  // The exact listing now belongs to file verification and playback. Retire background
+  // lookups before the first await, including the gap before the native player takes over.
+  if (owner && (owner.retrying?.size || owner.backups?.busy)) {
+    ++streamReqToken;
+    owner.retrying = undefined;
+    if (owner.backups) owner.backups.busy = false;
+    render();
   }
   if (file && !movie && owner && !checkedEpisode) return checkDesktopEpisode(owner, stream, file, how);
   if (how === "viewer") ++detailActionToken;
