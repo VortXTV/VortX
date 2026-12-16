@@ -1474,7 +1474,10 @@ internal class NativeCatalogRepository(
             }
             val ticket = requireNotNull(lastTicket)
             session.publish("meta", read.owner, lastPages, ticket) {
-                val detail = checkNotNull(primary) { "Native metadata unavailable or blocked" }
+                val detail = checkNotNull(primary) {
+                    val fallback = "Native metadata unavailable or blocked"
+                    if (restricted) fallback else lastPages.flatMap { it.groups }.resourceFailureMessage(fallback)
+                }
                 val result = decorate(detail, session.read())
                 caller.ensureActive()
                 check(stationCurrent() && sessionProvider() === session && stillAllowed()) { "Metadata approval retired" }
@@ -1789,7 +1792,9 @@ internal class NativeCatalogRepository(
                 }
             }
             if (terminal && groups.none { it.streams.isNotEmpty() } && addons.isNotEmpty()) {
-                check(update.pages.any { it.request == stream && it.groups.any { group -> group.status == "ready" } }) { "Native resources unavailable" }
+                check(update.pages.any { it.request == stream && it.groups.any { group -> group.status == "ready" } }) {
+                    update.pages.filter { it.request == stream }.flatMap { it.groups }.resourceFailureMessage()
+                }
             }
             val bound = synchronized(this) {
                 if (detail != null && !context.downloadOnly && !context.partyLookup && context.station?.exclusive != true) detailCache[type to id] = read.owner to detail
@@ -2064,11 +2069,11 @@ internal class NativeCatalogRepository(
     }
     private fun requireSettled(page: VortxResourceSnapshot) {
         // Empty registry is a legitimate empty account; failed requested providers are never empty success.
-        check(page.groups.isEmpty() || page.groups.any { it.status == "ready" }) { "Native resources unavailable" }
+        check(page.groups.isEmpty() || page.groups.any { it.status == "ready" }) { page.groups.resourceFailureMessage() }
     }
     private fun requireAnySettled(pages: List<VortxResourceSnapshot>) {
         val groups = pages.flatMap { it.groups }
-        check(groups.isEmpty() || groups.any { it.status == "ready" }) { "Native resources unavailable" }
+        check(groups.isEmpty() || groups.any { it.status == "ready" }) { groups.resourceFailureMessage() }
     }
     private fun decorate(detail: MetaDetail, read: VortxNativeRead): MetaDetail {
         val saved = savedItems(read).any { it.id == detail.id && it.type == detail.type }
