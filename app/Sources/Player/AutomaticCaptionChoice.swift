@@ -35,7 +35,7 @@ struct AutomaticCaptionChoice: Sendable {
 
     init?(preferred: String, labels: [(language: String, title: String?)], rejected: [String],
           canonical: (String) -> String) {
-        guard (2...128).contains(labels.count), rejected.count <= 64 else { return nil }
+        guard (1...128).contains(labels.count), rejected.count <= 64 else { return nil }
         func code(_ raw: String) -> String? {
             guard raw.utf8.count <= 16,
                   raw.range(of: #"^[a-zA-Z]{2,3}(?:-[a-zA-Z]{4})?(?:-(?:[a-zA-Z]{2}|[0-9]{3}))?\z"#,
@@ -75,6 +75,12 @@ struct AutomaticCaptionChoice: Sendable {
         let offset = reply.selected.track_index
         guard tracks.indices.contains(offset), !tracks[offset].forced else { return nil }
         return indices[offset]
+    }
+
+    /// The original first-language match is safe only if it survived the script and role filters.
+    func eligibleFallback(_ index: Int) -> Int? {
+        guard let offset = indices.firstIndex(of: index), !tracks[offset].forced else { return nil }
+        return index
     }
 
     #if canImport(VortxEngine)

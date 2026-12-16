@@ -71,9 +71,14 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
                   !query.contains("First") && !query.contains("English") && !query.contains("zh-hans"))
             return #"{"kind":"subtitles","selected":{"track_index":1}}"#
         }
-        let automatic = trialIndex.map { offers[$0] } ?? original
+        let automatic = (trialIndex ?? trial?.eligibleFallback(0)).map { offers[$0] }
         check("full external dialogue follows an explicit script before provider order", automatic?.id == 3)
         check("legacy order stays available when the trial is disabled", original?.id == 1)
+        check("an enabled trial cannot fall back across scripts or onto a forced-only row",
+              trial?.eligibleFallback(0) == nil && trial?.eligibleFallback(1) == nil &&
+              trial?.eligibleFallback(2) == 2 && trial?.eligibleFallback(3) == nil &&
+              AutomaticCaptionChoice(preferred: "zh-Hant", labels: [("zh-Hans", nil), ("zh-Hant", "forced")],
+                                     rejected: [], canonical: TrackSelector.canonical) == nil)
         for reply in [#"{"kind":"subtitles","selected":{"track_index":0}}"#,
                       #"{"kind":"subtitles","selected":{"track_index":2}}"#,
                       #"{"kind":"subtitles","selected":{"track_index":-1}}"#,
