@@ -171,6 +171,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             case hostCarrierChanged(HostChangeReceipt)
             case mutationAccepted
             case progressAccepted
+            case progressSaveNoticeChanged
         }
         let producer: VortxNativeCoreFacade
         let sourceID: UUID
@@ -231,6 +232,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     // the returned delivery, never the client callback, is invoked after the outermost F.
     private var sourceChangedDelivery: (@Sendable ([String], ChangeReceipt?) -> (@Sendable () -> Void)?)?
     private var sourceHostChangeDelivery: (@Sendable (HostChangeReceipt) -> (@Sendable () -> Void)?)?
+    private var sourceProgressNoticeDelivery: (@Sendable () -> (@Sendable () -> Void)?)?
     private var sourceAcceptedDelivery: (@Sendable (Bool) -> (@Sendable () -> Void)?)?
     private let ownedChange: (@Sendable (ChangeReceipt) -> Void)?
     private let changed: @Sendable ([String]) -> Void
@@ -334,6 +336,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     }
 
     private struct HeldOwnerProgress {
+        let sample: ProgressAdmission?
         let raw: String
         let binding: WatchlistBinding
         let edition: EditionProgress?
@@ -521,6 +524,11 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             sourceHostChangeDelivery = { [weak self] receipt in
                 guard let self else { return nil }
                 let event = SourceEvent(producer: self, kind: .hostCarrierChanged(receipt))
+                return { sourceEvent(event) }
+            }
+            sourceProgressNoticeDelivery = { [weak self] in
+                guard let self else { return nil }
+                let event = SourceEvent(producer: self, kind: .progressSaveNoticeChanged)
                 return { sourceEvent(event) }
             }
             sourceAcceptedDelivery = { [weak self] progressOnly in
@@ -1049,13 +1057,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                                  sourceAuthority: (any VortxMutationAuthority)? = nil, authenticatedSourceArchive: Data? = nil,
                                  fifoMember: VortxNativeFIFOAdmission.Member? = nil, forceProfileTransition: Bool = false,
                                  forceSubtitleOwnerTransition: Bool = false,
-                                 forceProgress: Bool = false, edition: EditionProgress? = nil,
+                                 flushing: HeldOwnerProgress? = nil, edition: EditionProgress? = nil,
                                  ownerOperation: (@Sendable () async throws -> Void)? = nil,
                                  completion: (@Sendable (Result<VortxJSON, Error>) -> Void)? = nil,
                                  hostRemoteRaw: Data? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }; guard !closed else { return false }
         guard !checkpointReopenRequired else { return fail("checkpoint_uncertain_reopen_required") }
-        if !forceProgress, !admitProgress(type: type, raw: raw), completion == nil { return true }
+        if flushing == nil, !admitProgress(type: type, raw: raw), completion == nil { return true }
+        let sample = flushing == nil ? lastProgressAdmission : flushing?.sample
         if type == "report_progress", let held = heldOwnerProgress {
             let old = try? JSONDecoder().decode(VortxJSON.self, from: Data(held.raw.utf8))
             let next = try? JSONDecoder().decode(VortxJSON.self, from: Data(raw.utf8))
@@ -1063,11 +1072,11 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 guard flushHeldOwnerProgress() else { return false }
             }
         }
-        if ownerHistoryActive, type == "report_progress", !forceProgress,
+        if ownerHistoryActive, type == "report_progress", flushing == nil,
            completion == nil, fifoMember == nil, sourceAuthority == nil,
            let binding = watchlistBinding, let last = lastOwnerProgressCommit,
            ProcessInfo.processInfo.systemUptime - last < VortxNativeSession.progressCommitInterval {
-            heldOwnerProgress = HeldOwnerProgress(raw: raw, binding: binding, edition: edition)
+            heldOwnerProgress = HeldOwnerProgress(sample: sample, raw: raw, binding: binding, edition: edition)
             return true // retained intent only; no native mutation/publication/ACK
         }
         if type != "report_progress", !flushHeldOwnerProgress() { return false }
@@ -1078,7 +1087,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 mutationAuthority = try mutationFIFO.capturedAuthority(for: fifoMember)
                 queueMember = fifoMember
             } else { queueMember = try mutationFIFO.admit(); mutationAuthority = sourceAuthority }
-        } catch { return fail("native_fifo_unavailable") }
+        } catch {
+            if let sample { recordProgressRejection(sample.binding, sample: sample, error: error) }
+            return fail("native_fifo_unavailable")
+        }
         if type == "report_progress" { heldOwnerProgress = nil }
         let predecessor = tasks["native_state"]
         let ticket = UUID(); generations["native_state"] = ticket
@@ -1222,6 +1234,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                     let saved = publication?.fields["library"]?["catalog"]?.array?.count ?? 0
                     NSLog("[VortXNative] mutation=%@ result=acknowledged continueWatching=%ld savedLibrary=%ld", type, count, saved)
                 }
+                if let sample { self.clearRecoveredPosition(sample) }
                 if type == "report_progress", hostEdits.isEmpty, !websiteChanged, let progressAccepted = self.progressAccepted {
                     self.stageAccepted(progressOnly: true, legacy: progressAccepted)
                 } else if !["get_state", "merge_native_sync", "bind_sync_scope"].contains(type) || !hostEdits.isEmpty || websiteChanged {
@@ -1240,6 +1253,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 if let uncertainSubtitleRetirement {
                     await CredentialPublicationOutbox.waitForSubtitleRetirement(uncertainSubtitleRetirement)
                 }
+                if let sample { self.recordProgressRejection(sample.binding, sample: sample, error: VortxNativeError.checkpointUncertain) }
                 _ = self.fail("checkpoint_uncertain_reopen_required"); completion?(.failure(VortxNativeError.checkpointUncertain))
             } catch {
                 if ownerOperation != nil || self.lock.withLock({ self.ownerHistoryActive }) {
@@ -1257,6 +1271,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         await CredentialPublicationOutbox.waitForSubtitleRetirement(uncertainSubtitleRetirement)
                     }
                     if status.requiresAuthenticatedReopen {
+                        if let sample { self.recordProgressRejection(sample.binding, sample: sample, error: VortxNativeError.checkpointUncertain) }
                         _ = self.fail("checkpoint_uncertain_reopen_required")
                         completion?(.failure(VortxNativeError.checkpointUncertain))
                         return
@@ -1268,7 +1283,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                     let closeSubtitleRetirement = self.close()
                     await CredentialPublicationOutbox.waitForSubtitleRetirement(closeSubtitleRetirement)
                     _ = self.fail("native_projection_unavailable_reopen_required")
-                } else { _ = self.fail("native_mutation_failed") }
+                } else {
+                    if let sample { self.recordProgressRejection(sample.binding, sample: sample, error: error) }
+                    _ = self.fail("native_mutation_failed")
+                }
                 completion?(.failure(error))
             }
         }
@@ -1279,8 +1297,48 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// checkpoint. The second is dropped: same active profile and title (a movie's videoId equal to its metaId
     /// counts as none), within 3 s and 1.5 s of position of the last admitted report. Any other mutation, a
     /// different title or episode, or a real move still goes through. Caller holds `lock`.
-    private struct ProgressAdmission {
-        let profile: String, metaId: String, videoId: String?, positionMs: UInt64, at: TimeInterval
+    private struct ProgressAdmission: Sendable {
+        let id = UUID()
+        let binding: WatchlistBinding, metaId: String, videoId: String?, positionMs: UInt64, at: TimeInterval
+    }
+    struct ProgressSaveNotice: Sendable {
+        let id = UUID()
+        let requiresReopen: Bool
+    }
+    private var progressIssue: (binding: WatchlistBinding, sample: ProgressAdmission?, notice: ProgressSaveNotice)?
+    var progressSaveNotice: ProgressSaveNotice? {
+        lock.withLock {
+            guard let issue = progressIssue, issue.binding == watchlistBinding else { return nil }
+            return issue.notice
+        }
+    }
+    private func recordProgressRejection(_ binding: WatchlistBinding, sample: ProgressAdmission?, error: Error) {
+        lock.withLock {
+            guard watchlistBinding == binding else { return }
+            // Never re-submit the rejected action. Only its own duplicate guard may be released.
+            if let sample, lastProgressAdmission?.id == sample.id { lastProgressAdmission = nil }
+            guard !(error is CancellationError), (error as? VortxNativeError) != .superseded,
+                  (error as? VortxNativeError) != .closed else { return }
+            let reopen = checkpointReopenRequired
+            if let issue = progressIssue, issue.binding == binding, issue.notice.requiresReopen == reopen,
+               issue.sample?.metaId == sample?.metaId, issue.sample?.videoId == sample?.videoId { return }
+            progressIssue = (binding, sample, ProgressSaveNotice(requiresReopen: reopen))
+            stageProgressNotice()
+        }
+    }
+    private func clearRecoveredPosition(_ sample: ProgressAdmission) {
+        lock.withLock {
+            guard let issue = progressIssue, !issue.notice.requiresReopen,
+                  issue.binding == sample.binding, let failed = issue.sample,
+                  failed.metaId == sample.metaId, failed.videoId == sample.videoId else { return }
+            progressIssue = nil
+            stageProgressNotice()
+        }
+    }
+    /// Only changes to the warning reach the UI. They never pass through an acknowledgement callback.
+    private func stageProgressNotice() {
+        guard let deliver = sourceProgressNoticeDelivery?() else { return }
+        lock.afterOutermostUnlock(deliver)
     }
     private var lastProgressAdmission: ProgressAdmission?
     private static let progressDuplicateWindow: TimeInterval = 3
@@ -1288,19 +1346,19 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     private func admitProgress(type: String, raw: String) -> Bool {
         guard type == "report_progress",
               let action = try? JSONDecoder().decode(VortxJSON.self, from: Data(raw.utf8)),
-              let metaId = string(action["metaId"]), let profile = string(values["native_state"]?["activeProfileId"]),
+              let metaId = string(action["metaId"]), let binding = watchlistBinding,
               let position = try? action["positionMs"]?.decode(UInt64.self) else {
             lastProgressAdmission = nil
             return true
         }
         let videoId = string(action["videoId"]).flatMap { $0 == metaId ? nil : $0 }
         let now = ProcessInfo.processInfo.systemUptime
-        if let last = lastProgressAdmission, last.profile == profile, last.metaId == metaId, last.videoId == videoId,
+        if let last = lastProgressAdmission, last.binding == binding, last.metaId == metaId, last.videoId == videoId,
            now - last.at < Self.progressDuplicateWindow,
            (position > last.positionMs ? position - last.positionMs : last.positionMs - position) <= Self.progressDuplicateDistanceMs {
             return false
         }
-        lastProgressAdmission = ProgressAdmission(profile: profile, metaId: metaId, videoId: videoId, positionMs: position, at: now)
+        lastProgressAdmission = ProgressAdmission(binding: binding, metaId: metaId, videoId: videoId, positionMs: position, at: now)
         return true
     }
     /// Caller owns the existing Facade lock. Install on the SAME native_state FIFO before
@@ -1312,7 +1370,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             admission: { [weak self] in
                 guard let self else { return false }
                 return self.lock.withLock { self.watchlistBinding == held.binding }
-            }, forceProgress: true, edition: held.edition)
+            }, flushing: held, edition: held.edition)
         if !accepted { heldOwnerProgress = held }
         return accepted
     }
@@ -1324,6 +1382,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         guard !closed, !checkpointReopenRequired else { completion?(); return }
         guard flushHeldOwnerProgress() else { completion?(); return }
         lastOwnerProgressCommit = nil
+        let binding = watchlistBinding
         guard let queueMember = try? mutationFIFO.admit() else { completion?(); return }
         let predecessor = tasks["native_state"]
         tasks["native_state"] = Task { [weak self] in
@@ -1343,8 +1402,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 if let uncertainSubtitleRetirement {
                     await CredentialPublicationOutbox.waitForSubtitleRetirement(uncertainSubtitleRetirement)
                 }
+                if let binding { self.recordProgressRejection(binding, sample: nil, error: VortxNativeError.checkpointUncertain) }
                 _ = self.fail("checkpoint_uncertain_reopen_required")
             } catch {
+                if let binding { self.recordProgressRejection(binding, sample: nil, error: error) }
                 _ = self.fail("native_progress_flush_failed")
             }
             completion?()

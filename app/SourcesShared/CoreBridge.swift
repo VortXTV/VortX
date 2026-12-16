@@ -120,6 +120,17 @@ final class CoreBridge: ObservableObject {
     #endif
     var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nativeFacade?.registryBinding }
     var hasNativeSession: Bool { nativeFacade?.isAvailable == true }
+
+    @MainActor private var hiddenProgressNotice: UUID?
+    @MainActor var progressSaveNotice: VortxNativeCoreFacade.ProgressSaveNotice? {
+        guard let notice = nativeFacade?.progressSaveNotice, notice.id != hiddenProgressNotice else { return nil }
+        return notice
+    }
+    @MainActor func hideProgressSaveNotice(_ id: UUID) {
+        guard progressSaveNotice?.id == id else { return }
+        hiddenProgressNotice = id
+        objectWillChange.send()
+    }
     var nativeCheckpointRequiresReopen: Bool { nativeFacade?.requiresCheckpointReopen == true }
     @MainActor
     func hasCertifiedNativeSession(capture: CredentialScopeRegistry.Capture, profileID: UUID?) -> Bool {
@@ -7845,6 +7856,11 @@ extension CoreBridge {
                 VortXSyncManager.shared.nativeMutationDidCommit(credentialCapture: origin.credential)
             case .progressAccepted:
                 VortXSyncManager.shared.nativeMutationDidCommit(credentialCapture: origin.credential, progressOnly: true)
+            case .progressSaveNoticeChanged:
+                // An uncertain write blocks data publication. The warning must still invalidate
+                // this viewer's UI while the exact installation, credential and epoch are live.
+                guard core.publicationEpochMatches(origin.publication) else { return }
+                core.objectWillChange.send()
             case .hostCarrierChanged(let receipt):
                 core.receiveNativePlaylistHostChange(receipt, producer: event.producer, origin: origin)
             case .changed:

@@ -12,6 +12,8 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
     private var sharedPlaybackProfiles: [String?] = []
     var stateReads: Int { lock.withLock { stateReadCount } }
     var publishedProfiles: [String?] { lock.withLock { sharedPlaybackProfiles } }
+    private var rejectProgress = false
+    func rejectNextProgress() { lock.withLock { rejectProgress = true } }
     private var progressCount = 0
     var progressDispatches: Int { lock.withLock { progressCount } }
     func failPlaybackQueries() { lock.withLock { playbackUnavailable = true } }
@@ -26,7 +28,13 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
         guard var state = try? JSONSerialization.jsonObject(with: Data(states[handle]!.utf8)) as? [String: Any],
               let action = try? JSONSerialization.jsonObject(with: Data(action.utf8)) as? [String: Any] else { return nil }
         if action["type"] as? String == "fail" { return "{\"ok\":false}" }
-        if action["type"] as? String == "report_progress" { progressCount += 1 }
+        if action["type"] as? String == "report_progress" {
+            progressCount += 1
+            if rejectProgress {
+                rejectProgress = false
+                return #"{"ok":false}"#
+            }
+        }
         if action["type"] as? String == "bind_sync_scope" {
             let roster = state["roster"] as! [String: Any]
             let profiles = roster["profiles"] as! [String: [String: Any]]
@@ -1413,10 +1421,13 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         catch VortxNativeError.checkpointUncertain {}
         await session.close()
 
-        let laneABI = SessionABI()
+        let laneABI = SessionABI(), laneStore = SessionStore()
+        let noticeChanges = MutationCounter()
         let laneSession = try VortxNativeSession(scope: .init(account: "progress-lanes", ownerProfileID: "owner"), ownerName: "Owner",
-                                                 abi: laneABI, store: SessionStore(), transport: SessionTransport(), allowNewAccount: true)
-        let facade = try await VortxNativeCoreFacade.create(session: laneSession, registry: [], changed: { _ in })
+                                                 abi: laneABI, store: laneStore, transport: SessionTransport(), allowNewAccount: true)
+        let facade = try await VortxNativeCoreFacade.create(session: laneSession, registry: [], sourceEvent: { event in
+            if case .progressSaveNoticeChanged = event.kind { noticeChanges.increment() }
+        }, changed: { _ in })
         let editionACKs = MutationCounter()
         func report(_ meta: String, _ video: String?, _ ms: UInt64) -> Bool {
             var action: [String: VortxJSON] = ["type": .string("report_progress"), "metaId": .string(meta), "name": .string(meta),
@@ -1450,7 +1461,41 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(report("tt2", "tt2:1:1", 65_000)); await facade.settleNativeMutations()
         check(laneABI.progressDispatches == base + 4)                                      // a watched change lets it through
         check(editionACKs.value == 4) // only actual engine publications may mint an edition receipt
+        laneABI.rejectNextProgress()
+        check(report("tt3", nil, 71_000)); await facade.settleNativeMutations()
+        check(editionACKs.value == 4 && laneABI.progressDispatches == base + 5)
+        check(facade.progressSaveNotice?.requiresReopen == false && noticeChanges.value == 1)
+        check(report("tt3", nil, 71_000)); await facade.settleNativeMutations()
+        check(laneABI.progressDispatches == base + 6, "rejected sample suppressed an identical retry")
+        check(editionACKs.value == 5)
+        check(report("tt3", nil, 71_000)); await facade.settleNativeMutations()
+        check(laneABI.progressDispatches == base + 6 && editionACKs.value == 5)
+        check(facade.progressSaveNotice == nil && noticeChanges.value == 2)
+        laneABI.rejectNextProgress()
+        check(report("tt4", "tt4:1:1", 46_000)); await facade.settleNativeMutations()
+        let firstFailure = facade.progressSaveNotice?.id
+        laneABI.rejectNextProgress()
+        check(report("tt4", "tt4:1:2", 30_000)); await facade.settleNativeMutations()
+        let nextFailure = facade.progressSaveNotice?.id
+        check(firstFailure != nil && nextFailure != nil && nextFailure != firstFailure,
+              "later episode inherited a hidden warning")
+        laneABI.rejectNextProgress()
+        check(report("tt4", "tt4:1:2", 30_000)); await facade.settleNativeMutations()
+        check(facade.progressSaveNotice?.id == nextFailure && noticeChanges.value == 4)
+        check(report("tt4", "tt4:1:1", 46_000)); await facade.settleNativeMutations()
+        check(facade.progressSaveNotice?.id == nextFailure)
+        check(report("tt4", "tt4:1:2", 30_000)); await facade.settleNativeMutations()
+        check(facade.progressSaveNotice == nil && noticeChanges.value == 5)
+        let beforeFlush = laneABI.progressDispatches, confirmedBeforeFlush = editionACKs.value
+        laneStore.failWrites()
+        facade.flushPendingProgress()
+        await facade.settleNativeMutations()
+        check(facade.progressSaveNotice?.requiresReopen == true && noticeChanges.value == 6)
+        laneStore.recover()
+        check(!report("tt3", nil, 83_000))
+        check(editionACKs.value == confirmedBeforeFlush && laneABI.progressDispatches == beforeFlush)
         await facade.shutdown()
+        check(facade.progressSaveNotice == nil)
         print("Native progress writes: duplicate lane dropped, 30 s coalescing, immediate non-progress writes, flush and failure passed")
     }
     // Actual Facade/Session task-chain tests; only kernel, transport, checkpoint and

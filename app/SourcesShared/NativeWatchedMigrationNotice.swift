@@ -10,6 +10,21 @@ struct NativeWatchedMigrationNotice: View {
     @State private var retryGeneration: UUID?
 
     var body: some View {
+        if let notice = core.progressSaveNotice {
+            Label(notice.requiresReopen
+                  ? "Reopen VortX to resume saving playback positions."
+                  : "Your last playback position may not be saved.", systemImage: "exclamationmark.circle")
+                .font(.callout)
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .padding(Theme.Space.md)
+                .frame(maxWidth: .infinity)
+                .vortxGlassStrip(edge: .top)
+                .allowsHitTesting(false)
+                .task(id: notice.id) {
+                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                    core.hideProgressSaveNotice(notice.id)
+                }
+        }
         if sync.isSignedIn, !sync.nativeWatchedMigrationPending.isEmpty {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
