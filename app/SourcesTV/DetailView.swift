@@ -2467,6 +2467,8 @@ struct CoreSeasonedEpisodes: View {
                     .padding(.trailing, Theme.Space.screenEdge)
                 }
             }
+            // A single season poster is at the opposite edge from the order chip.
+            .focusSection()
 
             // Always render the season chips, even for a single season: they are the
             // only home of the bulk watched menu (long press), so hiding them left

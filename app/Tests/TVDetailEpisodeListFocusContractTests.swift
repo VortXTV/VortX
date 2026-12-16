@@ -113,6 +113,12 @@ private struct TVDetailEpisodeListFocusContractTests {
                     && detailView.contains("chips.scrollTo(selectedSeason, anchor: .center)")
                     && detailView.contains("focusedSeason = selectedSeason"),
                "selected season chip is horizontally revealed before focus is seated")
+        let header = detailView.components(separatedBy: "struct CoreSeasonedEpisodes: View {").last?
+            .components(separatedBy: "if !seasons.isEmpty {").first ?? ""
+        let order = header.components(separatedBy: "if episodes.count > 1 {").last ?? ""
+        expect(order.contains("Spacer()") && order.contains("Button(action: reverseEpisodeOrder)")
+                   && order.contains(".focusSection()"),
+               "Up from one season can enter the full-width order header")
         expect(!detailView.contains("onEpisodeMove:"),
                "episode boundary no longer has the old hero escape callback")
         expect(!detailView.contains("onEpisodeMove: { direction in\n                                                 handleDetailMove(direction, from: .lower, using: proxy)\n                                             }"),
