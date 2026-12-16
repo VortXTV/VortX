@@ -69,13 +69,15 @@ enum VortxNativeSession {
 @MainActor final class CoreBridge {
     static let shared = CoreBridge()
     var queries = 0
-    var retire = false
+    var hold = false
+    var suspended: CheckedContinuation<Void, Never>?
+    var answer: Double? = 20.125
     func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget,
-                             edition: VortxNativeSession.ServerEdition) async -> Double {
+                             edition: VortxNativeSession.ServerEdition) async -> Double? {
         queries += 1
-        precondition(edition.digest.count == 64 && edition.duration == 100000 && edition.updated == 9)
-        if retire { MediaServerOwner.current = nil }
-        return Double(edition.offset) / 1000
+        precondition(edition.digest.count == 64 && edition.duration == 100000 && edition.updated == 9 && edition.offset == 20125)
+        if hold { await withCheckedContinuation { suspended = $0 } }
+        return answer
     }
 }
 
@@ -148,17 +150,40 @@ enum VortxNativeSession {
         precondition(denied == 0 && stale == 0 && CoreBridge.shared.queries == 0)
         let offset = await next.offset(fresh, meta: meta)
         precondition(offset == 20.125 && CoreBridge.shared.queries == 1)
-        CoreBridge.shared.retire = true
-        let retired = await next.offset(fresh, meta: meta)
-        precondition(retired == 0)
+        CoreBridge.shared.answer = nil
+        let unavailable = await next.offset(fresh, meta: meta)
+        precondition(unavailable == nil && admission() && automatic.isCurrent())
+        CoreBridge.shared.answer = 0
+        let cleared = await next.offset(fresh, meta: meta)
+        precondition(cleared == 0)
+        CoreBridge.shared.answer = 20.125
+        func delayed(_ revoke: (Task<Double?, Never>) -> Void) async -> Double? {
+            let bridge = CoreBridge.shared
+            bridge.hold = true
+            let lookup = Task<Double?, Never> { await next.offset(fresh, meta: meta) }
+            while bridge.suspended == nil { await Task.yield() }
+            revoke(lookup)
+            bridge.hold = false
+            bridge.suspended?.resume()
+            bridge.suspended = nil
+            return await lookup.value
+        }
+        let cancelled = await delayed { $0.cancel() }
+        precondition(cancelled == nil, "Cancellation must not become a zero-second launch")
+        let retry = await next.offset(fresh, meta: meta)
+        precondition(retry == 20.125)
+        let retired = await delayed { _ in MediaServerOwner.current = nil }
+        precondition(retired == nil, "A revoked playback owner cannot start over")
         MediaServerOwner.current = newOwner
         RemoteConfig.snapshot.available = false
+        let count = CoreBridge.shared.queries
         let disabled = await next.offset(fresh, meta: meta)
-        precondition(disabled == 0 && CoreBridge.shared.queries == 2)
-        precondition(next.setEnabled(false, for: newOwner))
+        precondition(disabled == 0 && CoreBridge.shared.queries == count)
         RemoteConfig.snapshot.available = true
+        let revoked = await delayed { _ in precondition(next.setEnabled(false, for: newOwner)) }
+        precondition(revoked == nil && !admission())
         precondition(!open().enabled(newOwner) && !admission() && !automatic.isCurrent())
         precondition(next.setEnabled(true, for: newOwner) && !admission() && !automatic.isCurrent())
-        print("PASS exact cut, refreshed route, duplicate tap, stale grants, launch, progress callback and restart")
+        print("PASS exact cut, refreshed route, duplicate tap, failed reply, confirmed zero, retry, cancellation and delayed revocation")
     }
 }

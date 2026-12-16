@@ -61,6 +61,8 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
                   query["updatedAt"] as? UInt64 == 1700000000, query["durationMs"] as? UInt64 == 100000 else { return nil }
             switch query["id"] as? String {
             case "movie": return #"{"kind":"edition_resume","version":1,"offsetMs":20001}"#
+            case "cleared": return #"{"kind":"edition_resume","version":1,"offsetMs":0}"#
+            case "invalid-zero": return #"{"kind":"edition_resume","version":1,"offsetMs":false}"#
             case "stale": return #"{"kind":"edition_resume","version":1,"offsetMs":20002}"#
             case "floating": return #"{"kind":"edition_resume","version":1.0,"offsetMs":20001.0}"#
             case "malformed": return #"{"kind":"edition_resume","version":1,"offsetMs":20001,"extra":1}"#
@@ -1225,6 +1227,26 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         }
         print("Hydration preservation: derived additions accepted; deletion, name/duration changes, null/missing contexts and changed native authority rejected")
     }
+    static func editionResponseTests() async throws {
+        let scope = VortxAccountScope(account: "edition-check", ownerProfileID: "owner")
+        let session = try VortxNativeSession(scope: scope, ownerName: "Owner", abi: SessionABI(), store: SessionStore(),
+                                             transport: SessionTransport(), allowNewAccount: true)
+        let facade = try await VortxNativeCoreFacade.create(session: session, registry: [], changed: { _ in })
+        let resumeReader = facade.watchlistBinding!
+        let edition = VortxNativeSession.ServerEdition(digest: String(repeating: "a", count: 64),
+            offset: 20001, duration: 100000, updated: 1700000000)
+        check(try await facade.resumeSeconds(id: "movie", expected: resumeReader,
+            edition: edition) == 20.001)
+        check(try await facade.resumeSeconds(id: "cleared", expected: resumeReader, edition: edition) == 0)
+        for id in ["stale", "malformed", "floating", "unsupported", "invalid-zero"] {
+            let offset = try? await facade.resumeSeconds(id: id, expected: resumeReader,
+                edition: edition)
+            check(offset == nil)
+        }
+        await facade.shutdown()
+        print("PASS edition response distinguishes exact position and confirmed zero from malformed or unavailable replies")
+    }
+
 #if canImport(VortxEngine) && VORTX_ENGINE_STATE_BRIDGE
     static func liveEditionResumeTests() async throws {
         let profile = "10000000-0000-0000-0000-000000000124"
@@ -1257,7 +1279,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(try await reopened.resumeSeconds(id: "tt123456", profileID: profile, edition: proof) == 20.001)
         let stale = VortxNativeSession.ServerEdition(digest: proof.digest, offset: proof.offset, duration: proof.duration,
                                                      updated: stamp + 1)
-        check((try? await reopened.resumeSeconds(id: "tt123456", profileID: profile, edition: stale)) == nil)
+        check(try await reopened.resumeSeconds(id: "tt123456", profileID: profile, edition: stale) == 0)
         await reopened.close()
         print("PASS native progress acknowledgement, checkpoint reopen, exact server edition and stale timestamp rejection")
     }
@@ -1623,6 +1645,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
     static func main() async throws {
 #if canImport(VortxEngine) && VORTX_ENGINE_STATE_BRIDGE
         if CommandLine.arguments.contains("--server-edition") {
+            try await editionResponseTests()
             try await liveEditionResumeTests(); return
         }
 #endif
@@ -1642,6 +1665,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         try await migrationDraftProtocolTests()
         try await migrationProgressLeaseTests()
         try hydrationPreservationTests()
+        try await editionResponseTests()
         try await progressWriteTests()
         try await fifoHandoffTests()
 #if canImport(VortxEngine) && VORTX_ENGINE_STATE_BRIDGE
@@ -2066,15 +2090,6 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         let position = facade.episodePosition(id: "unsaved-series", type: "series", expected: resumeReader)
         check(position?.videoId == "opaque-video" && position?.timeOffsetMs == 120_001 && position?.durationMs == 1_200_001)
         check(try await facade.resumeSeconds(id: "unknown", expected: resumeReader) == 3.001)
-        let edition = VortxNativeSession.ServerEdition(digest: String(repeating: "a", count: 64),
-            offset: 20001, duration: 100000, updated: 1700000000)
-        check(try await facade.resumeSeconds(id: "movie", expected: resumeReader,
-            edition: edition) == 20.001)
-        for id in ["stale", "malformed", "floating", "unsupported"] {
-            let offset = try? await facade.resumeSeconds(id: id, expected: resumeReader,
-                edition: edition)
-            check(offset == nil)
-        }
         check(facade.reorderAddonURLs([], profileID: "owner"))
         await facade.settled()
         check(mutations.value == 1) // The owner can change the installation order.

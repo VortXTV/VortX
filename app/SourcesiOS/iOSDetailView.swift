@@ -643,6 +643,7 @@ struct iOSDetailView: View {
     @State private var quickWatchRouteGeneration = 0
     @State private var trackerPlaybackTask: Task<Void, Never>?
     @State private var moviePlaybackMessage: String?
+    @State private var retryServerSelection: UUID?
     /// The TorBox waits this page began for tapped NZB rows; leaving the page stops them and keeps the jobs.
     @State private var torBoxWaits = TorBoxUsenetWaitPage()
     @State private var launchEnginePreference: PlayerEngineRouter.Override? = nil
@@ -1288,7 +1289,7 @@ struct iOSDetailView: View {
         detailLifecycle
         .alert("Playback", isPresented: Binding(
             get: { moviePlaybackMessage != nil },
-            set: { if !$0 { moviePlaybackMessage = nil } }
+            set: { if !$0 { moviePlaybackMessage = nil; retryServerSelection = nil } }
         )) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -3066,6 +3067,7 @@ struct iOSDetailView: View {
             // Hero already shows Watch + Quality + the "Sources" scroll button, so suppress this list's
             // duplicate control bar; the grouped per-add-on list shows directly instead.
             showsPrimaryControls: false,
+            retryServerSelection: retryServerSelection,
             play: { stream, url in Task { await playStream(stream, url: url) } },
             playUnresolvedSource: { stream, origin, preference in
                 Task { await playStream(stream, sourceOrigin: origin, enginePreference: preference) }
@@ -3815,7 +3817,7 @@ struct iOSDetailView: View {
         fromStart: Bool,
         resumeSuggestion: AcceptedTrackerResume?,
         source: CoreStream? = nil
-    ) async -> AccountBoundResumeProposal<TraktSessionID> {
+    ) async -> AccountBoundResumeProposal<TraktSessionID>? {
         if let resumeSuggestion {
             return resumeSuggestion.proposal
         }
@@ -3840,7 +3842,8 @@ struct iOSDetailView: View {
         }
         let seconds: Double
         if let source, source.mediaServerPlaybackURL != nil {
-            seconds = await ServerEditionPlayback.shared.offset(source, meta: pm)
+            guard let checked = await ServerEditionPlayback.shared.offset(source, meta: pm) else { return nil }
+            seconds = checked
         } else { seconds = await resume(pm) }
         return AccountBoundResumeProposal(
             seconds: seconds,
@@ -3905,11 +3908,11 @@ struct iOSDetailView: View {
             if refreshed, !url.isFileURL {
                 core.loadEnginePlayer(for: stream)
                 let pm = moviePlaybackMeta
-                let resumeProposal = await proposedResume(
+                guard let resumeProposal = await proposedResume(
                     pm,
                     fromStart: fromStart,
                     resumeSuggestion: resumeSuggestion
-                )
+                ) else { return }
                 if let quickWatchScope {
                     guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
                 }
@@ -3959,11 +3962,11 @@ struct iOSDetailView: View {
             guard trackerChoiceIsCurrent() else { return }
             core.loadEnginePlayer(for: win.stream)
             let pm = moviePlaybackMeta
-            let resumeProposal = await proposedResume(
+            guard let resumeProposal = await proposedResume(
                 pm,
                 fromStart: fromStart,
                 resumeSuggestion: resumeSuggestion
-            )
+            ) else { return }
             if let quickWatchScope {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
             }
@@ -4063,8 +4066,14 @@ struct iOSDetailView: View {
         if let quickWatchScope {
             guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
         }
+        guard !Task.isCancelled else { return }
         guard editionIsCurrent(), mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
             moviePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
+        guard let resumeProposal else {
+            retryServerSelection = stream.mediaServerSelectionID
+            moviePlaybackMessage = ServerEditionPlayback.retryMessage
             return
         }
         guard initialContinueWatchingIntent?.isCurrent() != false,
@@ -4220,8 +4229,14 @@ struct iOSDetailView: View {
             core.loadEnginePlayer(for: stream, sourceGroupID: chosen.id)
             guard partyLaunch.isCurrent else { return }
         }
+        guard !Task.isCancelled else { return }
         guard editionIsCurrent(), mediaServers.admits(stream, for: mediaServerTarget, url: playURL) else {
             moviePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
+        guard let resumeProposal else {
+            retryServerSelection = stream.mediaServerSelectionID
+            moviePlaybackMessage = ServerEditionPlayback.retryMessage
             return
         }
         guard initialContinueWatchingIntent?.isCurrent() != false,
@@ -5881,6 +5896,7 @@ struct iOSEpisodeStreams: View {
     @State private var preparation = PlaybackPreparationState()
     private var preparing: Bool { preparation.isActive }
     @State private var episodePlaybackMessage: String?
+    @State private var retryServerSelection: UUID?
     /// The TorBox waits this page began for tapped NZB rows; leaving the page stops them and keeps the jobs.
     @State private var torBoxWaits = TorBoxUsenetWaitPage()
     @State private var launchEnginePreference: PlayerEngineRouter.Override? = nil
@@ -6114,7 +6130,7 @@ struct iOSEpisodeStreams: View {
         #endif
         .alert("Playback", isPresented: Binding(
             get: { episodePlaybackMessage != nil },
-            set: { if !$0 { episodePlaybackMessage = nil } }
+            set: { if !$0 { episodePlaybackMessage = nil; retryServerSelection = nil } }
         )) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -6529,6 +6545,7 @@ struct iOSEpisodeStreams: View {
             unresolvedEpisodeResolutionAvailable: hasOwnEpisodeResolver,
             unresolvedTorrentResolutionAvailable: debridKeys.hasAnyKey,
             showsPrimaryPlayButton: !heroOwnsPrimaryPlay,
+            retryServerSelection: retryServerSelection,
             play: { stream, url in Task { await play(stream, url: url) } },
             playUnresolvedSource: { stream, origin, preference in
                 Task { await play(stream, enginePreference: preference, sourceOrigin: origin) }
@@ -6829,8 +6846,14 @@ struct iOSEpisodeStreams: View {
         guard partyLaunch?.isCurrent != false, presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
+        guard !Task.isCancelled else { return }
         guard editionIsCurrent(), mediaServers.admits(stream, for: mediaServerTarget, url: playURL) else {
             episodePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
+        guard let resumeProposal else {
+            retryServerSelection = stream.mediaServerSelectionID
+            episodePlaybackMessage = ServerEditionPlayback.retryMessage
             return
         }
         let bindingBase = iOSEngineAddonBase(for: stream, in: sourceList.groups, clicked: sourceOrigin,
@@ -6922,7 +6945,7 @@ struct iOSEpisodeStreams: View {
                                   name: meta.name, poster: target.thumbnail ?? meta.poster,
                                   season: target.season, episode: target.episode)
             guard offeredPlaybackIsCurrent(pm) else { return }
-            let resumeProposal = await proposedResume(pm)
+            guard let resumeProposal = await proposedResume(pm) else { return }
             guard !Task.isCancelled, await playbackOwner.isCurrent(), presentation == nil,
                   episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
             let bindingBase = iOSEngineAddonBase(for: win.stream, in: sourceList.groups,
@@ -7099,7 +7122,7 @@ struct iOSEpisodeStreams: View {
         _ pm: PlaybackMeta,
         localFallback: Double? = nil,
         source: CoreStream? = nil
-    ) async -> AccountBoundResumeProposal<TraktSessionID> {
+    ) async -> AccountBoundResumeProposal<TraktSessionID>? {
         if initialTraktNextEpisodeOffer != nil {
             return AccountBoundResumeProposal(seconds: nil, expectedSessionID: nil, consumesInitial: false)
         }
@@ -7119,7 +7142,8 @@ struct iOSEpisodeStreams: View {
         }
         let seconds: Double
         if let source, source.mediaServerPlaybackURL != nil {
-            seconds = await ServerEditionPlayback.shared.offset(source, meta: pm)
+            guard let checked = await ServerEditionPlayback.shared.offset(source, meta: pm) else { return nil }
+            seconds = checked
         } else if let localFallback {
             seconds = localFallback
         } else {
@@ -7954,6 +7978,7 @@ struct iOSSourceList: View {
     var showsPrimaryControls = true
     /// Episode detail on phones places Play at the hero seam; selectors and source controls remain here.
     var showsPrimaryPlayButton = true
+    var retryServerSelection: UUID? = nil
     let play: (CoreStream, URL) -> Void
     /// In-app resolver-only action. No invented URL, external handoff or download authority is supplied.
     var playUnresolvedSource: ((CoreStream, SourceOrigin?, PlayerEngineRouter.Override?) -> Void)? = nil
@@ -8390,6 +8415,12 @@ struct iOSSourceList: View {
         // changes (a new title must not inherit the previous one's grown window). pinContext carries the metaId,
         // so it flips on a title change even while this view stays mounted across a navigation.
         .onValueChange(of: showAllSources) { _ in if !showAllSources { resetSourceWindow() } }
+        .onValueChange(of: retryServerSelection) { id in
+            guard let id, let group = groups.first(where: { group in
+                group.streams.contains { $0.mediaServerSelectionID == id }
+            }) else { return }
+            selectSourceAddon(group.id)
+        }
         .onValueChange(of: pinContext) { _ in
             resetSourceWindow()
             sourceFilter = nil

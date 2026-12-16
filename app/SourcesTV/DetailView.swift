@@ -5238,6 +5238,14 @@ struct CoreStreamList: View {
                   targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt),
                   mediaServers.admits(stream, for: mediaServerTarget, url: url),
                   sourceOrigin == nil || admittedSourceOrigin(for: stream, clicked: sourceOrigin) != nil else { return }
+            guard serverStart != nil else {
+                sourceFilter = sourceList.groups.first { group in
+                    group.streams.contains { $0.mediaServerSelectionID == stream.mediaServerSelectionID }
+                }?.id
+                showAllSources = true
+                sourcePlaybackMessage = ServerEditionPlayback.retryMessage
+                return
+            }
         }
         guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         let engineVideoID = bindEngine(to: stream, sourceOrigin: sourceOrigin)

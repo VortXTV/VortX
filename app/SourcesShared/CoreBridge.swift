@@ -437,12 +437,16 @@ final class CoreBridge: ObservableObject {
     }
     @MainActor
     func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget,
-                             edition: VortxNativeSession.ServerEdition? = nil) async -> Double {
+                             edition: VortxNativeSession.ServerEdition?) async -> Double? {
         let id = meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId
         guard let reader = captureNativeWatchlistTarget(), nativePlaybackBinding(target)?.0 === reader.facade,
               let value = try? await reader.facade.resumeSeconds(id: id, expected: reader.binding, edition: edition),
-              nativeWatchlistTargetIsCurrent(reader), nativePlaybackBinding(target)?.0 === reader.facade else { return 0 }
+              nativeWatchlistTargetIsCurrent(reader), nativePlaybackBinding(target)?.0 === reader.facade else { return nil }
         return value
+    }
+    @MainActor
+    func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget) async -> Double {
+        await nativeResumeSeconds(for: meta, target: target, edition: nil) ?? 0
     }
     func reportNativeProgress(for meta: PlaybackMeta, positionSeconds: Double, durationSeconds: Double,
                               target: PlaybackMutationTarget, edition: VortxNativeCoreFacade.EditionProgress? = nil) {

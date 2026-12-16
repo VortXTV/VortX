@@ -2808,9 +2808,11 @@ actor VortxNativeSession {
             }
             guard let fields = try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any],
                   fields.count == 3, fields["kind"] as? String == "edition_resume",
-                  number(fields["version"]) == 1, number(fields["offsetMs"]) == edition.offset
+                  number(fields["version"]) == 1, let offset = number(fields["offsetMs"]),
+                  offset == 0 || offset == edition.offset
             else { throw VortxNativeError.invalidResponse }
-            return Double(edition.offset) / 1000
+            // A valid zero is the engine's rejection of a stale or cleared position.
+            return Double(offset) / 1000
         }
         let response = try JSONDecoder().decode(VortxJSON.self, from: Data(result.utf8))
         guard response["kind"] == .string("resume_point") else { throw VortxNativeError.invalidResponse }

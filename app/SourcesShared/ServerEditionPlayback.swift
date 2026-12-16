@@ -119,14 +119,17 @@ final class ServerEditionPlayback {
         }
     }
 
-    /// Explicit user starts are handled by the caller. An unproved server position must start at zero.
-    func offset(_ stream: CoreStream, meta: PlaybackMeta?) async -> Double {
+    static let retryMessage = String(localized: "Couldn’t check your saved position. Select this version again in Sources to retry.")
+
+    /// Zero means no matching position. A failed or superseded check cannot authorize playback.
+    func offset(_ stream: CoreStream, meta: PlaybackMeta?) async -> Double? {
+        guard !Task.isCancelled else { return nil }
         guard let meta, let chosen = selection(stream, meta: meta), let point = history?.saved(chosen.ticket) else { return 0 }
         let proof = VortxNativeSession.ServerEdition(digest: chosen.ticket.edition, offset: point.offset,
                                                        duration: point.duration, updated: point.updated)
         let seconds = await CoreBridge.shared.nativeResumeSeconds(for: meta, target: chosen.owner.target, edition: proof)
         guard !Task.isCancelled, chosen.owner == .current, selection(stream, meta: meta)?.ticket == chosen.ticket,
-              history?.saved(chosen.ticket) == point else { return 0 }
+              history?.saved(chosen.ticket) == point else { return nil }
         return seconds
     }
 

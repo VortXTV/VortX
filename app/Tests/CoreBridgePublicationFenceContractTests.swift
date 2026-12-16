@@ -72,7 +72,8 @@ check(episodePosition.contains("let reader = captureNativeWatchlistTarget()")
       && appearsBefore("return value", "ProfileStore.shared.watch[id]", in: episodePosition),
       "native episode hints are tied to a single accepted viewer and cannot fall back to a legacy overlay")
 let cachedResume = member(bridge, "private func cachedNativeResumeSeconds(")
-let resolvedResume = member(bridge, "func nativeResumeSeconds(")
+let resolvedResume = member(bridge, "func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget,")
+let titleResume = member(bridge, "func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget)")
 check(bridge.components(separatedBy: "if usesNativeProfileState { return cachedNativeResumeSeconds(for: meta) }").count == 3
       && !bridge.contains("nativeFacade?.cachedResumeSeconds(")
       && cachedResume.contains("let reader = captureNativeWatchlistTarget()")
@@ -81,7 +82,9 @@ check(bridge.components(separatedBy: "if usesNativeProfileState { return cachedN
                        "nativePlaybackBinding(.native(reader.owner))?.0 === reader.facade", in: cachedResume)
       && resolvedResume.contains("nativePlaybackBinding(target)?.0 === reader.facade")
       && resolvedResume.contains("reader.facade.resumeSeconds(id: id, expected: reader.binding, edition: edition)")
-      && resolvedResume.contains("nativeWatchlistTargetIsCurrent(reader)"),
+      && resolvedResume.contains("nativeWatchlistTargetIsCurrent(reader)")
+      && resolvedResume.contains("else { return nil }") && !resolvedResume.contains("return 0")
+      && titleResume.contains("nativeResumeSeconds(for: meta, target: target, edition: nil) ?? 0"),
       "both native resume previews and the player stay bound to one account, installation and profile generation")
 
 let stremioCard = source("SourcesShared/StremioConnectCard.swift")
