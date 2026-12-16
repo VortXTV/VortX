@@ -3057,6 +3057,7 @@ struct iOSDetailView: View {
             continuity: rememberedQuality,
             pinContext: pinContext,
             cachedHashes: debridCache.cachedHashes,
+            checkedSwarms: torboxSearch.currentSwarmCounts(),
             cachedUsenetURLs: debridCache.cachedUsenetURLs,
             unresolvedTorrentResolutionAvailable: debridKeys.hasAnyKey,
             // Hero already shows Watch + Quality + the "Sources" scroll button, so suppress this list's
@@ -4451,6 +4452,7 @@ struct iOSDetailView: View {
             sourcesSettled: sourceList.isSettled,
             pinContext: pinContext,
             cachedHashes: debridCache.cachedHashes,
+            checkedSwarms: torboxSearch.currentSwarmCounts(),
             cachedUsenetURLs: debridCache.cachedUsenetURLs,
             play: { stream, url in Task { await playLiveStream(stream, url: url) } },
             playWithEngine: { stream, url, preference in
@@ -6517,6 +6519,7 @@ struct iOSEpisodeStreams: View {
             continuity: rememberedQuality,
             pinContext: pinContext,
             cachedHashes: debridCache.cachedHashes,
+            checkedSwarms: torboxSearch.currentSwarmCounts(),
             cachedUsenetURLs: debridCache.cachedUsenetURLs,
             isEpisode: true,
             unresolvedEpisodeResolutionAvailable: hasOwnEpisodeResolver,
@@ -7932,6 +7935,7 @@ struct iOSSourceList: View {
     /// Raw-torrent infoHashes the user's debrid account has cached, lowercased, for the per-row "Cached"
     /// chip. Empty by default (no key / not yet checked) → no badges, identical to today.
     var cachedHashes: Set<String> = []
+    var checkedSwarms: [String: Int] = [:]
     /// nzb links whose TorBox usenet download is confirmed cached, for the per-row ⚡ on USENET rows. Empty
     /// by default (no TorBox key / not yet checked) → no usenet badges, identical to today.
     var cachedUsenetURLs: Set<String> = []
@@ -8825,7 +8829,7 @@ struct iOSSourceList: View {
             HStack(spacing: Theme.Space.sm) {
                 Button { playSourceRow(stream, url, origin: origin) } label: {
                     iOSStreamLabel(addon: addon, stream: stream, enabled: true, pinned: isPinned(origin, stream),
-                                   debridCached: isDebridCached(stream))
+                                   debridCached: isDebridCached(stream), checkedSwarms: checkedSwarms)
                 }
                 .buttonStyle(iOSSourceRowFocusStyle(
                     reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased))
@@ -8889,7 +8893,7 @@ struct iOSSourceList: View {
         } else if canResolveWithoutURL(stream) {
             Button { playUnresolvedSource?(stream, origin, nil) } label: {
                 iOSStreamLabel(addon: addon, stream: stream, enabled: true, pinned: isPinned(origin, stream),
-                               debridCached: isDebridCached(stream))
+                               debridCached: isDebridCached(stream), checkedSwarms: checkedSwarms)
             }
             .buttonStyle(iOSSourceRowFocusStyle(
                 reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased))
@@ -8902,7 +8906,7 @@ struct iOSSourceList: View {
             }
         } else {
             iOSStreamLabel(addon: addon, stream: stream, enabled: false, pinned: false,
-                           debridCached: isDebridCached(stream))
+                           debridCached: isDebridCached(stream), checkedSwarms: checkedSwarms)
                 .vortxGlassTintedSurface(
                     in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
                     fillAlpha: VortXGlass.cardFillAlpha,
@@ -9039,6 +9043,7 @@ extension iOSSourceList: @MainActor Equatable {
             && lhs.continuity == rhs.continuity
             && lhs.pinContext == rhs.pinContext
             && lhs.cachedHashes == rhs.cachedHashes
+            && lhs.checkedSwarms == rhs.checkedSwarms
             && lhs.cachedUsenetURLs == rhs.cachedUsenetURLs
             && lhs.states == rhs.states
             && lhs.bestStream == rhs.bestStream
@@ -9065,6 +9070,7 @@ struct iOSStreamLabel: View {
     /// the "⚡ CACHED" badge when the add-on's own text marks the source cached, so this only needs to be the
     /// native-hash signal; false by default so a coordinator with no key still defers to the text markers.
     var debridCached: Bool = false
+    var checkedSwarms: [String: Int] = [:]
     /// Compact rows (#117): keep only the parsed line (quality badge + flavour tags + size + add-on) and
     /// hide the raw release-name line beneath it. Device-local display preference; tvOS reads the SAME key.
     @AppStorage("vortx.streams.compactLabels") private var compactLabels = false
@@ -9075,7 +9081,8 @@ struct iOSStreamLabel: View {
         // the add-on's own text carries a cache marker (⚡ / [RD+] / "cached" / …), never for the viewer's own
         // media server. Owner's streams are pre-resolved debrid-ADDON links, so the native hash check collects
         // nothing; the text-marker path is what actually lights the badge for him.
-        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached).admitted(showSwarm: enabled)
+        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached, checkedSwarms: checkedSwarms)
+            .admitted(showSwarm: enabled)
         // A usenet release this device remembers: missing on every provider (listed last) or played.
         let release = StreamRanking.releaseLabel(stream)
         return HStack(alignment: .top, spacing: Theme.Space.md) {
@@ -9101,6 +9108,7 @@ struct iOSStreamLabel: View {
                     )
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                         Text(verbatim: line)
+                            .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(line)))
                             .font(Theme.Typography.label)
                             .foregroundStyle(Theme.Palette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)

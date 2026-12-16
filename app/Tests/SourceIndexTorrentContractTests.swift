@@ -36,6 +36,7 @@ protocol ObservableObject: AnyObject {}
 // The client also references the separate subtitle contribution path. This
 // torrent-only fixture must never resume a task or grant an account capability.
 enum LegacyWatchOwnership {
+    static func captureApplicationEpoch() -> UUID? { nil }
     enum TaskAdmission { case stale }
 }
 final class CredentialScopeRegistry: Sendable {
@@ -137,6 +138,7 @@ enum MoatConsent {
 final class ProfileStore {
     static let shared = ProfileStore()
     var activeID: UUID? = UUID()
+    var needsPicker = false
 }
 
 enum DebridService: String, CaseIterable { case realDebrid, allDebrid, premiumize, torBox }

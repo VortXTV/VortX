@@ -53,9 +53,16 @@ struct CoreStreamSourceGroup {
 enum DebridService { case torBox }
 
 @MainActor
+enum LegacyWatchOwnership {
+    static var epoch = UUID()
+    static func captureApplicationEpoch() -> UUID? { epoch }
+}
+
+@MainActor
 final class ProfileStore {
     static let shared = ProfileStore()
     var activeID: UUID? = UUID()
+    var needsPicker = false
 }
 
 @MainActor
@@ -445,7 +452,8 @@ struct TorBoxIdentityBoundaryTests {
         )
         var privateRow = rowA
         privateRow.waitingSeeders = 2
-        privateRow.waitingObservedAt = Date()
+        let checked = Date()
+        privateRow.waitingObservedAt = checked
         let content = targetA.target!.contentID
         scoped.refresh(target: targetA)
         await waitUntil { await ownerProbe.requestIDs(for: content).count == 1 }
@@ -454,7 +462,12 @@ struct TorBoxIdentityBoundaryTests {
         }
         await waitUntil { scoped.streams == [privateRow] }
         expect(scoped.merged(into: [], for: targetA).first?.streams == [privateRow], "current owner gets measured rows")
+        expect(scoped.currentSwarmCounts(now: checked.addingTimeInterval(119)) == [String(repeating: "a", count: 40): 2],
+               "current viewer can use a live count")
+        expect(scoped.currentSwarmCounts(now: checked.addingTimeInterval(-1)).isEmpty &&
+               scoped.currentSwarmCounts(now: checked.addingTimeInterval(120)).isEmpty, "no future or expired counts")
         DebridKeys.shared.revision += 1
+        expect(scoped.currentSwarmCounts().isEmpty, "rotated key retires the count immediately")
         expect(scoped.merged(into: [], for: targetA).isEmpty, "rotated provider keys immediately retire previous rows")
         scoped.clearResults()
         scoped.refresh(target: targetA)
@@ -473,9 +486,20 @@ struct TorBoxIdentityBoundaryTests {
             await ownerProbe.release(last, streams: [privateRow])
         }
         await waitUntil { scoped.streams == [privateRow] }
+        let profile = ProfileStore.shared.activeID
+        ProfileStore.shared.needsPicker = true
+        expect(scoped.currentSwarmCounts().isEmpty, "the profile picker has no viewer")
+        ProfileStore.shared.needsPicker = false
         ProfileStore.shared.activeID = UUID()
+        LegacyWatchOwnership.epoch = UUID()
+        expect(scoped.currentSwarmCounts().isEmpty, "a different viewer cannot see the previous count")
         expect(scoped.merged(into: [], for: targetA).isEmpty, "a new viewer cannot inherit a waiting observation")
 
+        ProfileStore.shared.activeID = profile
+        expect(scoped.currentSwarmCounts().isEmpty, "switching back cannot restore the old sample")
+        scoped.clearResults()
+        scoped.refresh(target: targetA)
+        expect(scoped.currentSwarmCounts().isEmpty, "a title cache hit cannot rebind the old viewer")
         let revisitProbe = CacheHitRevisitSearch()
         let revisitSource = TorBoxSearchSource(
             fetchStreams: { target, key in await revisitProbe.run(target: target, apiKey: key) },

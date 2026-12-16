@@ -259,7 +259,7 @@ private func checkPlayerReuse(_ failures: inout Failures) {
         TrackPreferences.$audioLanguagesOverride.withValue(german ? ["de"] : ["en"]) {
             let reused = StreamRanking.displayedRowFacts(swarm, debridCached: german)
             failures.check("viewer", "current language first", reused?.languageCodes.first, german ? "de" : "en")
-            failures.check("viewer", "current cache evidence", reused?.swarmDescription, german ? nil : "33 seeders")
+            failures.check("viewer", "current cache evidence", reused?.swarmDescription, nil)
         }
     }
     print("Checked 243 rows across three groups in 20 cold and warm presentation passes")
@@ -268,29 +268,50 @@ private func checkPlayerReuse(_ failures: inout Failures) {
 private func checkSwarmPresentation(_ failures: inout Failures) {
     let hash = String(repeating: "a", count: 40)
     let plain = ["name": "1080p WEB", "infoHash": hash]
-    for (label, suffix, cached, expected) in [
-        ("one", "Seeders: 1", false, "1 seeder"), ("worded", "Seeds 17 Peers 3", false, "17 seeders"),
-        ("emoji", "👤 1000", false, "1,000 seeders"), ("zero", "Seeds: 0", false, ""),
-        ("peers", "Seeders 28 | Leechers 91", false, "28 seeders"),
-        ("inline", "👤 42 💾 7.4GB", false, "42 seeders"),
-        ("mixed fields", "Seeders: 63\n👤 63", false, "63 seeders"),
-        ("cut off", "Seeders:\n2025 Film", false, ""),
-        ("fraction", "Seeders: 2.3", false, ""), ("suffix", "👤 34kb", false, ""),
-        ("exponent", "Seeders: 1e3", false, ""), ("prefix", "Seeders: +7", false, ""),
-        ("over limit", "Seeders: 1000001", false, ""), ("separate", "Seeders: 12,345", false, ""),
-        ("ambiguous", "👤 52 Seeders: 28", false, ""), ("marker", "⚡ Seeders: 14", false, ""),
-        ("thin space", "Seeders: 1 402", false, ""), ("range", "Seeders: 3 - 5", false, ""),
-        ("en dash", "Seeders: 3–7", false, ""), ("ratio", "Seeders: 3/4", false, ""),
-        ("at least", "Seeders: 21+", false, ""), ("percent", "👤 9%", false, ""),
-        ("usenet", "NZB 720p Seeders: 42", false, ""), ("provider", "TorBox Seeders: 42", false, ""),
-        ("conflicting", "⚡ uncached Seeders: 3", false, ""), ("cache words", "cached uncached 👤 21", false, ""),
-        ("confirmed", "Seeders: 44", true, ""), ("unknown", "Peers 20", false, "")
+    for (label, suffix, cached) in [
+        ("one", "Seeders: 1", false), ("worded", "Seeds 17 Peers 3", false),
+        ("emoji", "👤 1000", false), ("zero", "Seeds: 0", false),
+        ("peers", "Seeders 28 | Leechers 91", false),
+        ("inline", "👤 42 💾 7.4GB", false),
+        ("mixed fields", "Seeders: 63\n👤 63", false),
+        ("cut off", "Seeders:\n2025 Film", false),
+        ("fraction", "Seeders: 2.3", false), ("suffix", "👤 34kb", false),
+        ("exponent", "Seeders: 1e3", false), ("prefix", "Seeders: +7", false),
+        ("over limit", "Seeders: 1000001", false), ("separate", "Seeders: 12,345", false),
+        ("ambiguous", "👤 52 Seeders: 28", false), ("marker", "⚡ Seeders: 14", false),
+        ("thin space", "Seeders: 1 402", false), ("range", "Seeders: 3 - 5", false),
+        ("en dash", "Seeders: 3–7", false), ("ratio", "Seeders: 3/4", false),
+        ("at least", "Seeders: 21+", false), ("percent", "👤 9%", false),
+        ("usenet", "NZB 720p Seeders: 42", false), ("provider", "TorBox Seeders: 42", false),
+        ("conflicting", "⚡ uncached Seeders: 3", false), ("cache words", "cached uncached 👤 21", false),
+        ("confirmed", "Seeders: 44", true), ("unknown", "Peers 20", false)
     ] {
         var input = plain
         input["description"] = suffix
         let facts = StreamRanking.rowFacts(stream(input), debridCached: cached).admitted()
-        failures.check("swarm " + label, "announced", facts.facts.first { $0.contains("seeder") } ?? "", expected)
+        failures.check("swarm " + label, "announced", facts.facts.first { $0.contains("seeder") }, nil)
     }
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let proof = [hash: 1402]
+    var measured = stream(["name": "1080p WEB", "infoHash": hash, "description": "TorBox Search · 👤 1402"])
+    measured.waitingObservedAt = now
+    measured.waitingSeeders = 1402
+    let verified = StreamRanking.rowFacts(measured, checkedSwarms: proof, now: now).admitted()
+    failures.check("checked", "exact visual", verified.seeders, "1,402 seeders")
+    failures.check("checked", "spoken once", StreamRanking.spokenFacts(verified).components(separatedBy: "1,402 seeders").count, 2)
+    failures.check("checked", "disabled", verified.admitted(showSwarm: false).seeders, nil)
+    failures.check("checked", "current hit", StreamRanking.rowFacts(measured, debridCached: true,
+                   checkedSwarms: proof, now: now).admitted().seeders, nil)
+    failures.check("checked", "different hash", StreamRanking.rowFacts(measured, checkedSwarms:
+                   [String(repeating: "b", count: 40): 1402], now: now).admitted().seeders, nil)
+    failures.check("checked", "wrong count", StreamRanking.rowFacts(measured, checkedSwarms: [hash: 12], now: now).admitted().seeders, nil)
+    failures.check("checked", "withdrawn", StreamRanking.rowFacts(measured, now: now).admitted().seeders, nil)
+    for age: TimeInterval in [-1, 119, 120, 300] {
+        let facts = StreamRanking.rowFacts(measured, checkedSwarms: proof, now: now.addingTimeInterval(age)).admitted()
+        failures.check("expiry", String(age), facts.seeders, age == 119 ? "1,402 seeders" : nil)
+    }
+    failures.check("authored", "preserves title", StreamRanking.spokenSourceText("The Bad Seed 2018 👤 1402"), "The Bad Seed 2018")
+    failures.check("authored", "no repeated claim", StreamRanking.spokenSourceText("4K • Seeders: 47").contains("47"), false)
     let split = stream(["infoHash": hash, "name": "Seeders:", "description": "2025 Film"])
     failures.check("cross-field", "title year cannot become seeders", StreamRanking.rowFacts(split).admitted().seeders, nil)
     for (label, field, value) in [
@@ -301,7 +322,10 @@ private func checkSwarmPresentation(_ failures: inout Failures) {
         var input = plain
         input["description"] = "Seeders: 52"
         input[field] = value
-        let facts = StreamRanking.rowFacts(stream(input)).admitted()
+        var mixed = stream(input)
+        mixed.waitingObservedAt = now
+        mixed.waitingSeeders = 52
+        let facts = StreamRanking.rowFacts(mixed, checkedSwarms: [hash: 52], now: now).admitted()
         failures.check("non-swarm " + label, "no count", facts.facts.contains("52 seeders"), false)
     }
 }

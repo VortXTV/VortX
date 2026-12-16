@@ -1867,9 +1867,10 @@ enum StreamRanking {
     /// (source class, codec, Direct, size, seeders for torrents, advertised audio languages) and whether
     /// the CACHED pill shows. `debridCached` is the coordinator's proof for a raw torrent. A media server
     /// is never shown as cached: it plays directly from the viewer's own server.
-    static func rowFacts(_ s: CoreStream, debridCached: Bool = false) -> SourceRowFacts {
+    static func rowFacts(_ s: CoreStream, debridCached: Bool = false, checkedSwarms: [String: Int] = [:],
+                         now: Date = Date()) -> SourceRowFacts {
         let parse = rowParseCache.value(for: ScoreStreamKey(s)) { parseRow(s) }
-        return projectRow(s, parse: parse, debridCached: debridCached)
+        return projectRow(s, parse: parse, debridCached: debridCached, checkedSwarms: checkedSwarms, now: now)
     }
 
     /// The chooser and player borrow only an already drawn row. Reapply the
@@ -1886,18 +1887,26 @@ enum StreamRanking {
         return result
     }
 
-    private static func projectRow(_ s: CoreStream, parse: RowParse, debridCached: Bool) -> SourceRowFacts {
+    private static func projectRow(_ s: CoreStream, parse: RowParse, debridCached: Bool,
+                                   checkedSwarms: [String: Int] = [:], now: Date = Date()) -> SourceRowFacts {
         let codes = viewerFirst(parse.languageCodes)
         let languages = codes.isEmpty ? [] : [codes.map { $0.uppercased() }.joined(separator: " ")]
         let cached = s.vortxProvider == nil && (debridCached || parse.tags.contains("Cached"))
         var result = SourceRowFacts(quality: parse.quality, pills: parse.pills, facts: parse.facts + languages,
                                     showsCached: cached, languageCodes: codes, flavorTags: parse.tags, size: parse.size)
         result.reportedSeeders = parse.reportedSeeders
-        if !cached, parse.supportsSwarm, s.externalUrl == nil, s.ytId == nil,
-           s.nzbUrl == nil, s.nzbUrls?.isEmpty != false,
-           let hash = s.infoHash, hash.utf8.count == 40, hash.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+        // A missing cache hit is unknown. Read only this viewer's live direct-search observation,
+        // separately from the text memo, and reject copied rows with mixed or resolved transport.
+        if !cached, parse.supportsSwarm, s.url == nil, s.externalUrl == nil, s.ytId == nil,
+           s.fileIdx == nil, s.vortxProvider == nil, s.nzbUrl == nil, s.nzbUrls == nil,
+           s.servers == nil, s.fileMustInclude == nil,
+           let sampled = s.waitingObservedAt, sampled <= now, now.timeIntervalSince(sampled) < 120,
+           let hash = s.infoHash, hash.utf8.count == 40, hash.contains(where: { $0 != "0" }),
+           hash.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+           let count = checkedSwarms[hash.lowercased()], count == s.waitingSeeders,
+           (1...1_000_000).contains(count), parse.validCount, parse.reportedSeeders == seedersText(count) {
             result.isSwarm = true
-            if parse.validCount { result.seeders = parse.reportedSeeders }
+            result.seeders = parse.reportedSeeders
         }
         return result
     }
@@ -1940,7 +1949,8 @@ enum StreamRanking {
         let size = sizeText(s)
         if let size { facts.append(size) }
         let text = qualityText(s)
-        let supportsSwarm = s.isTorrent && sourceType(s, text) == .torrent
+        // The direct account search calls itself "TorBox Search" even for raw torrents.
+        let supportsSwarm = s.isTorrent && sourceType(s, text) != .usenet
             && !advertisesCache(text) && !boundedMatch(text, "cached")
         let count = s.isTorrent ? displaySeeders(s) : nil
         let reported = count.map(seedersText)
@@ -1949,6 +1959,13 @@ enum StreamRanking {
                         reportedSeeders: reported, supportsSwarm: supportsSwarm,
                         validCount: supportsSwarm && (count.map { exactCount($0, in: s) } ?? false),
                         cacheClaim: cacheClaim, languageCodes: audioLanguageCodes(s))
+    }
+
+    /// Speak the checked fact once. Keep the full add-on text visible and all other title details audible.
+    static func spokenSourceText(_ text: String) -> String {
+        let pattern = #"(?i)(?:👤️?[:\h]*|\bseed(?:er)?s?\h*:\h*|\b(?:seeds|seeders)\h+)[+-]?\d[\d,.\x{202f}]*(?:e[+-]?\d+|k)?|\b\d[\d,.\x{202f}]*\h+seeders?\b"#
+        return regex(pattern)?.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
+                                                        withTemplate: " ").trimmingCharacters(in: .whitespacesAndNewlines) ?? text
     }
 
     /// Ranking can clamp a numeric prefix. A displayed count needs a whole,

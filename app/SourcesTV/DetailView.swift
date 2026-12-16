@@ -5318,7 +5318,7 @@ struct CoreStreamList: View {
         let addon = origin.addon
         if playableURL(for: stream) != nil || (canResolveNatively(stream) && (stream.isTorrent || stream.isUsenet)) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(origin, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream)) }
+                Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(origin, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream), checkedSwarms: torboxSearch.currentSwarmCounts()) }
                     .buttonStyle(RowFocusStyle())
                     .accessibilityHint("Press to play. Long-press for player options and source actions.")
                     .contextMenu {
@@ -5469,11 +5469,13 @@ struct CoreStreamList: View {
     }
 
     private func streamLabel(_ addon: String, _ stream: CoreStream, enabled: Bool, pinned: Bool = false,
-                             debridCached: Bool = false, lastPlayed: Bool = false) -> some View {
+                             debridCached: Bool = false, lastPlayed: Bool = false,
+                             checkedSwarms: [String: Int] = [:]) -> some View {
         // One parse per row: the quality, range and audio pills, the facts line and the CACHED pill. Cached
         // when EITHER the native coordinator confirmed this raw torrent's hash OR the add-on's own text
         // advertises it cached (⚡ / [RD+] / "cached" / …), and never for the viewer's own media server.
-        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached).admitted(showSwarm: enabled)
+        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached, checkedSwarms: checkedSwarms)
+            .admitted(showSwarm: enabled)
         // A usenet release this device remembers: missing on every provider (listed last) or played. Compact
         // rows already lead their detail line with it.
         // A row that already shows "✓ PLAYED" (the source this title last played) does not repeat "Played fine".
@@ -5503,12 +5505,14 @@ struct CoreStreamList: View {
                 } else {
                     if let name = stream.name, !name.isEmpty {
                         Text(name).font(Theme.Typography.cardTitle)
+                            .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(name)))
                             .foregroundStyle(enabled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
                             .fixedSize(horizontal: false, vertical: true)
                             .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                     }
                     if let desc = stream.description, !desc.isEmpty {
                         Text(desc).font(.system(size: 18)).foregroundStyle(Theme.Palette.textSecondary)
+                            .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(desc)))
                             .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
                             .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                     }

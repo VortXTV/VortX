@@ -53,7 +53,9 @@ def wired(paths):
             assert marker in text, f"{source} lost {marker}"
         if source.endswith("/DetailView.swift") or source.endswith("/iOSDetailView.swift"):
             assert "StreamRanking.displayedRowFacts(stream, debridCached: nil)" in text, "chooser must not infer swarm eligibility"
-            assert "rowFacts(stream, debridCached: debridCached).admitted(showSwarm: enabled)" in text
+            assert "checkedSwarms: torboxSearch.currentSwarmCounts()" in text
+            assert "rowFacts(stream, debridCached: debridCached, checkedSwarms: checkedSwarms)" in text
+            assert ".admitted(showSwarm: enabled)" in text and "StreamRanking.spokenSourceText(" in text
             assert "facts.swarmDescription" in text
 wired({
     "SourcesTV/TVSourceRowBadgeLine.swift": ["if let palette", "SourceBadgeLines(row: SourceBadgeRow(", "languageCodes: facts.languageCodes"],

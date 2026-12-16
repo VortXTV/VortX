@@ -385,7 +385,37 @@ final class TorBoxSearchSource: ObservableObject {
 
     /// The extra streams from the search index, ready to merge. Empty until a fetch completes (and always
     /// with no TorBox key). One group so the source list shows a single "TorBox Search" section.
-    @Published private(set) var streams: [CoreStream] = [] { didSet { epoch &+= 1 } }
+    @Published private(set) var streams: [CoreStream] = [] {
+        didSet {
+            epoch &+= 1
+            // Search has one torrent response per title. Index it once, outside row rendering.
+            checkedCounts.removeAll(keepingCapacity: true)
+            checkedAt = nil
+            var seen = Set<String>()
+            for row in streams {
+                guard let hash = row.infoHash?.lowercased() else { continue }
+                guard seen.insert(hash).inserted else {
+                    checkedCounts.removeValue(forKey: hash)
+                    continue
+                }
+                guard let count = row.waitingSeeders, (1...1_000_000).contains(count),
+                      let time = row.waitingObservedAt else { continue }
+                checkedAt = min(time, checkedAt ?? time)
+                checkedCounts[hash] = count
+            }
+        }
+    }
+    private var checkedCounts: [String: Int] = [:]
+    private var checkedAt: Date?
+
+    /// The account search is the only issuer. Its session cache retains the original sample time.
+    func currentSwarmCounts(now: Date = Date()) -> [String: Int] {
+        guard let checkedAt, checkedAt <= now, now.timeIntervalSince(checkedAt) < 120,
+              currentOwnerToken != nil, let key = shownKey, let epoch = cache[key]?.viewer,
+              ProfileStore.shared.activeID != nil, !ProfileStore.shared.needsPicker,
+              LegacyWatchOwnership.captureApplicationEpoch() == epoch else { return [:] }
+        return checkedCounts
+    }
     /// Monotonic epoch bumped whenever `streams` is REPLACED. `SourceListModel` folds this into its
     /// O(1) rebuild signature (a single Int compare instead of hashing the array).
     private(set) var epoch = 0
@@ -433,7 +463,7 @@ final class TorBoxSearchSource: ObservableObject {
     /// Session cache of completed results, keyed by "imdb|season|episode". A hit re-publishes with no network,
     /// so browsing back and forth never re-hits the TorBox scraper. Re-hitting on every open is exactly what
     /// exhausts the account's small daily search allowance and trips its ~24h `cooldown_until`.
-    private var cache: [String: [CoreStream]] = [:]
+    private var cache: [String: (rows: [CoreStream], viewer: UUID?)] = [:]
     /// The 429/request-failure backoff itself is NOT instance state anymore: it lives in the shared
     /// `ProviderCircuitBreaker`, keyed by the provider account. This type is a per-detail-view
     /// `@StateObject`, so a `cooldownUntil` kept HERE was forgotten every time a view was torn down and
@@ -566,6 +596,7 @@ final class TorBoxSearchSource: ObservableObject {
             clearResults(); return
         }
         let fetchKey = target.contentID
+        let viewer = ProfileStore.shared.needsPicker ? nil : LegacyWatchOwnership.captureApplicationEpoch()
         let circuitKnownOpen = Self.knownCircuitOpenUntil.map { $0 > Date() } ?? false
         // New title: publish its cached results (or clear), so the prior title's streams never linger.
         if fetchKey != shownKey {
@@ -574,7 +605,7 @@ final class TorBoxSearchSource: ObservableObject {
             inFlightKey = nil
             shownKey = fetchKey
             targetForOwner = target
-            streams = cache[fetchKey] ?? []
+            streams = cache[fetchKey]?.rows ?? []
             publishSettlement(contentID: fetchKey, terminal: cache[fetchKey] != nil || circuitKnownOpen)
         }
         if cache[fetchKey] != nil {
@@ -669,7 +700,7 @@ final class TorBoxSearchSource: ObservableObject {
             self.inFlightKey = nil
             self.task = nil
             VXProbe.log("torbox-search", "fetched \(result.streams.count) stream(s) for id=\(VXProbeRedaction.identityToken(target.titleID))")
-            self.cache[fetchKey] = result.streams
+            self.cache[fetchKey] = (result.streams, viewer)
             self.streams = result.streams
             self.publishSettlement(contentID: fetchKey, terminal: true)
         }
