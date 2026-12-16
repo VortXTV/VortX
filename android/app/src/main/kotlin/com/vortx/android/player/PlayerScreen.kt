@@ -2688,13 +2688,33 @@ fun PlayerScreen(
             trackSelectionPhases = trackSelectionPhases.recordAddonAttempt()
             return@LaunchedEffect
         }
-        val sub = languages.asSequence().mapNotNull { language ->
+        val fallback = languages.asSequence().mapNotNull { language ->
             addonSubtitles.firstOrNull { TrackSelector.matches(it.lang, language) }
         }.firstOrNull() ?: return@LaunchedEffect
+        val original = engine.captureSubtitleSelection() ?: return@LaunchedEffect
+        val inventory = addonSubtitles
+        val sub = if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, false) &&
+            inventory.size in 2..128 && !currentPlayable.isLive && !currentPlayable.isTrailer &&
+            trackViewer != null && trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication))) {
+            val wanted = languages.first { TrackSelector.matches(fallback.lang, it) }
+            val before = latestState
+            val chosen = withContext(Dispatchers.Default) {
+                AutomaticCaptionChoice.pick(inventory, wanted, trackPreferences.preferSdh, trackPreferences.rejectTerms)
+            }
+            if (!trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) ||
+                !admitCurrentSubtitleEngine { engine.isSubtitleSelectionCurrent(original) } ||
+                inventory !== addonSubtitles || before.audioTracks != latestState.audioTracks ||
+                before.subtitleTracks != latestState.subtitleTracks ||
+                !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty()) ||
+                automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks) != languages) {
+                return@LaunchedEffect
+            }
+            if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, false)) chosen ?: fallback else fallback
+        } else fallback
         // Reserve before mounting: the engine publishes a new inventory for the sidecar, which recomposes
         // this effect. The reservation prevents a second automatic overlay for the same loaded engine.
         trackSelectionPhases = trackSelectionPhases.recordAddonSelection()
-        engine.captureSubtitleSelection()?.let { original -> mountAddonSubtitle(sub, original) }
+        mountAddonSubtitle(sub, original)
     }
 
     // Tier 2 follows settled native/add-on decisions. Reserve once, but do not key the
