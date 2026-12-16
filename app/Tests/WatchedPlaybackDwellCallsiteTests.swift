@@ -16,7 +16,10 @@ private struct Meta {
 private final class Core {
     var marks = 0
     var finishes = 0
-    func markPlaybackWatched(_ meta: Meta, target: Int, allowEngineWrite: Bool) { marks += 1 }
+    func markPlaybackWatched(_ meta: Meta, target: Int, sessionToken: String = "baseline", allowEngineWrite: Bool) {
+        precondition(sessionToken == "fixture-session" || !NEW_IMPLEMENTATION)
+        marks += 1
+    }
     func finishedWatching(libraryId: String, target: Int) { finishes += 1 }
 }
 private struct Sanity { var accepted = true; func isAccepted(owner: PlayerLoadToken?) -> Bool { accepted } }
@@ -39,6 +42,7 @@ private class State {
     var episodeSwitchGeneration = 0
     var sourceSwitchGeneration = 0
     var playbackMutationTarget = 0
+    var playbackSessionID = "fixture-session"
     var engineWritesOpen = true
     var enginePlayerVideoId: String? = "fixture-episode"
     var isEpisodePlaybackContext = false

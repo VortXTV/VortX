@@ -3847,7 +3847,7 @@ final class CoreBridge: ObservableObject {
     /// Called by the player when a title is effectively watched (~end of playback) so the marker
     /// flips live instead of waiting for a library sync. CW launches and refreshes can temporarily
     /// unload meta_details; retain the exact episode mark until matching metadata becomes available.
-    @MainActor func markPlaybackWatched(_ meta: PlaybackMeta, target: PlaybackMutationTarget? = nil,
+    @MainActor func markPlaybackWatched(_ meta: PlaybackMeta, target: PlaybackMutationTarget? = nil, sessionToken: String,
                              allowEngineWrite: Bool = true) {
         let target = target ?? PlaybackMutationTarget.capture(core: self)
         guard target.stillOwnsCurrentContext(core: self) else {
@@ -3855,7 +3855,7 @@ final class CoreBridge: ObservableObject {
             return
         }
         if usesNativeProfileState {
-            ScrobbleCoordinator.shared.watched(meta)
+            ScrobbleCoordinator.shared.watched(meta, sessionToken: sessionToken)
             guard allowEngineWrite else { return }
             nativeWatchedIntent(id: meta.libraryId, videoID: meta.usesSeriesLifecycle ? meta.videoId : nil,
                                 name: meta.name, type: meta.type, poster: meta.poster, watched: true, target: target)
@@ -3874,7 +3874,7 @@ final class CoreBridge: ObservableObject {
         // (the 90% marker, the EOF path, and manual in-player marks all route here). Additive + fail-soft +
         // gated + once-latched inside the coordinator (owner profile only; a no-op with empty creds). It
         // never touches an engine libraryItem field, honoring the poison invariant.
-        ScrobbleCoordinator.shared.watched(meta)
+        ScrobbleCoordinator.shared.watched(meta, sessionToken: sessionToken)
         // Scrobble and overlay-profile state above are keyed by the explicit PlaybackMeta and remain safe even
         // when an episodic engine re-point failed. Only the owner-engine dispatch depends on confirmed Player
         // attribution; callers close this leg rather than suppressing the correct external watched signal.

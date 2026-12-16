@@ -11,6 +11,17 @@ struct TrackerConfirmation<Viewer: Equatable & Sendable, Session: Equatable & Se
     }
 }
 
+/// A conflict and an accepted check-in each authorise at most their own explicit removal.
+/// Once a known expiry has passed the account-wide slot may belong to a different watch.
+struct TrackerCheckInReceipt: Equatable, Sendable {
+    private let id = UUID()
+    let expiresAt: Date?
+
+    func valid(at date: Date = Date()) -> Bool {
+        expiresAt.map { date < $0 } ?? true
+    }
+}
+
 enum TrackerTitle {
     static func valid(isSeries: Bool, season: Int?, episode: Int?) -> Bool {
         !isSeries || ((season ?? -1) >= 0 && (episode ?? 0) > 0)

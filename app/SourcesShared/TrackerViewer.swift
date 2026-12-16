@@ -6,10 +6,11 @@ struct TrackerViewer: Equatable, Sendable {
     let target: PlaybackMutationTarget
     let profileID: UUID
     @TaskLocal static var origin: TrackerViewer?
+    @TaskLocal static var removal: TrackerCheckInReceipt?
 
     @MainActor static func capture() -> Self? {
         let store = ProfileStore.shared
-        guard let profile = store.active, profile.usesEngineHistory, !profile.isKids else { return nil }
+        guard !store.needsPicker, let profile = store.active, profile.usesEngineHistory, !profile.isKids else { return nil }
         let target = PlaybackMutationTarget.capture(core: .shared)
         guard case .native(let binding?) = target, binding.profileID == profile.id,
               store.nativePreferenceProjectionMatches(target) else { return nil }
@@ -19,9 +20,12 @@ struct TrackerViewer: Equatable, Sendable {
     @MainActor func isCurrent() -> Bool { !Task.isCancelled && Self.capture() == self }
 
     /// Only a saved watch with its original profile and the same provider session can resume after relaunch.
-    @MainActor static func traktWrite(path: String) throws -> Self? {
+    @MainActor static func traktWrite(path: String, method: String = "POST") throws -> Self? {
         let checkIn = path == "/checkin"
         guard checkIn || path.hasPrefix("/scrobble/") else { return nil }
+        if checkIn && method == "DELETE" && removal?.valid() != true {
+            throw TraktAuthError.sessionChanged
+        }
         guard let viewer = capture(), !Task.isCancelled,
               checkIn ? ExternalSyncToggle.isOn(ExternalSyncToggle.traktCheckin, default: false)
                       : ExternalSyncToggle.isOn(ExternalSyncToggle.traktScrobble)

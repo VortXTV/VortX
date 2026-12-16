@@ -5447,7 +5447,7 @@ struct PlayerScreen: View {
             // Mark watched if the 90% tick didn't already, then advance or finish.
             if !markedWatched, !effectivelyLive, let m = curMeta {
                 markedWatched = true
-                core.markPlaybackWatched(m, target: playbackMutationTarget,
+                core.markPlaybackWatched(m, target: playbackMutationTarget, sessionToken: playbackSessionID,
                                          allowEngineWrite: engineWritesOpen)
             }
             // External sync (Trakt/SIMKL): scrobble STOP at end-of-file (a completion). Additive + fail-soft +
@@ -6309,7 +6309,7 @@ struct PlayerScreen: View {
         )
         if watched {
             markedWatched = true
-            core.markPlaybackWatched(m, target: playbackMutationTarget,
+            core.markPlaybackWatched(m, target: playbackMutationTarget, sessionToken: playbackSessionID,
                                      allowEngineWrite: engineWritesOpen)
         }
     }

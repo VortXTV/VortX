@@ -167,8 +167,8 @@ final class ScrobbleCoordinator: Sendable {
 
     /// The shared watched chokepoint (`CoreBridge.markPlaybackWatched`): the 90% marker, the EOF path, or
     /// a manual in-player mark. Records the definitive watch exactly once per session.
-    @MainActor func watched(_ meta: PlaybackMeta) {
-        guard let providerSessions = attachSession(meta, token: nil) else { return }
+    @MainActor func watched(_ meta: PlaybackMeta, sessionToken: String) {
+        guard let providerSessions = attachSession(meta, token: sessionToken) else { return }
         recordCompletion(meta, providerSessions: providerSessions)
     }
 
@@ -201,7 +201,7 @@ final class ScrobbleCoordinator: Sendable {
 
     /// A late callback cannot take over the current playback or reset its once-only latches.
     @MainActor private func attachSession(
-        _ meta: PlaybackMeta, token: String?
+        _ meta: PlaybackMeta, token: String
     ) -> PlaybackProviderSessionSnapshot<TraktSessionID, SIMKLSessionID>? {
         guard let viewer = TrackerViewer.capture() else { return nil }
         let key = sessionKey(meta)

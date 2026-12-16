@@ -26,8 +26,12 @@ struct TraktCheckinChip: View {
     /// never-touched switch and the runtime gate would disagree.
     @AppStorage(ExternalSyncToggle.traktCheckin) private var enabled = false
 
-    @State private var conflictUntil: Date?
-    @State private var confirmation: TraktCheckinModel.Confirmation?
+    private struct Prompt {
+        let confirmation: TraktCheckinModel.Confirmation
+        let receipt: TrackerCheckInReceipt
+    }
+    @State private var prompt: Prompt?
+    @State private var request: Task<Void, Never>?
     @State private var showConflict = false
     @State private var errorMessage: String?
     @State private var showError = false
@@ -38,17 +42,20 @@ struct TraktCheckinChip: View {
             let key = TraktCheckinModel.key(id: meta.id, season: season, episode: episode)
             if TraktCheckinModel.canOffer(isSeries: isSeries, season: season, episode: episode),
                let displayed = TraktCheckinModel.confirmation(key: key) {
-                let isActive = model.isActive(key)
-                Button { act(meta, isSeries: isSeries, isActive: isActive, displayed: displayed) } label: {
+                let active = model.isActive(key) ? model.active?.receipt : nil
+                let isActive = active != nil
+                Button { act(meta, isSeries: isSeries, active: active, displayed: displayed) } label: {
                     Label(label(isActive: isActive), systemImage: isActive ? "eye.fill" : "eye")
                 }
                 .buttonStyle(ChipButtonStyle(selected: isActive))
                 .disabled(model.working)
-                .alert("Already watching something", isPresented: $showConflict) {
-                    Button("Keep it", role: .cancel) { confirmation = nil }
-                    Button("Check in here") { replace(meta, isSeries: isSeries, displayed: displayed) }
-                } message: {
-                    Text(conflictMessage)
+                .onDisappear { retire() }
+                .onValueChange(of: displayed) { _ in retire() }
+                .alert("Already watching something", isPresented: $showConflict, presenting: prompt) { shown in
+                    Button("Keep it", role: .cancel) { prompt = nil }
+                    Button("Check in here") { replace(meta, isSeries: isSeries, displayed: displayed, shown: shown) }
+                } message: { shown in
+                    Text(conflictMessage(until: shown.receipt.expiresAt))
                 }
                 .alert("Could not check in", isPresented: $showError) {
                     Button("OK", role: .cancel) {}
@@ -69,17 +76,27 @@ struct TraktCheckinChip: View {
 
     /// The conflict copy names the obstacle and its clock, so "Check in here" is a decision rather than a
     /// guess. The vaguer no-expiry wording is used when Trakt did not tell us when the slot frees.
-    private var conflictMessage: String {
-        guard let until = conflictUntil else {
+    private func conflictMessage(until: Date?) -> String {
+        guard let until else {
             return "Trakt already shows you as watching something else. Checking in here will stop that."
         }
         return "Trakt already shows you as watching something else until \(until.formatted(date: .omitted, time: .shortened)). Checking in here will stop that."
     }
 
-    private func act(_ meta: CoreMetaItem, isSeries: Bool, isActive: Bool, displayed: TraktCheckinModel.Confirmation) {
-        Task {
-            if isActive {
-                await model.cancelActive(confirmation: displayed)
+    private func retire() {
+        request?.cancel()
+        request = nil
+        prompt = nil
+        showConflict = false
+        showError = false
+        errorMessage = nil
+    }
+
+    private func act(_ meta: CoreMetaItem, isSeries: Bool, active: TrackerCheckInReceipt?, displayed: TraktCheckinModel.Confirmation) {
+        request = Task {
+            guard !Task.isCancelled else { return }
+            if let active {
+                await model.cancelActive(confirmation: displayed, receipt: active)
                 return
             }
             let outcome = await model.checkIn(confirmation: displayed, id: meta.id, isSeries: isSeries,
@@ -88,24 +105,25 @@ struct TraktCheckinChip: View {
         }
     }
 
-    private func replace(_ meta: CoreMetaItem, isSeries: Bool, displayed: TraktCheckinModel.Confirmation) {
-        guard confirmation == displayed else { return }
-        confirmation = nil
-        Task {
-            let outcome = await model.replaceActive(confirmation: displayed, id: meta.id, isSeries: isSeries,
-                                                    season: season, episode: episode, title: meta.name)
+    private func replace(_ meta: CoreMetaItem, isSeries: Bool, displayed: TraktCheckinModel.Confirmation, shown: Prompt) {
+        guard shown.confirmation == displayed, prompt?.receipt == shown.receipt else { return }
+        prompt = nil
+        request = Task {
+            guard !Task.isCancelled else { return }
+            let outcome = await model.replaceActive(confirmation: displayed, receipt: shown.receipt, id: meta.id,
+                                                    isSeries: isSeries, season: season, episode: episode)
             handle(outcome, displayed: displayed)
         }
     }
 
     private func handle(_ outcome: TraktCheckinOutcome, displayed: TraktCheckinModel.Confirmation) {
+        guard !Task.isCancelled else { return }
         switch outcome {
         case .checkedIn:
             // The chip's own label flips to "Watching until …", which is the confirmation. No extra popup.
             break
-        case .conflict(let until):
-            confirmation = displayed
-            conflictUntil = until
+        case .conflict(let receipt):
+            prompt = Prompt(confirmation: displayed, receipt: receipt)
             showConflict = true
         case .failed(let message):
             errorMessage = message

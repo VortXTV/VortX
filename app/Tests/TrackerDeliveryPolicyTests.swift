@@ -9,6 +9,13 @@ import Foundation
         precondition(!earlier.matches(viewer: "a", session: 1, item: "two"))
         precondition(!earlier.matches(viewer: nil, session: 1, item: "one"))
 
+        let now = Date(timeIntervalSince1970: 1_000)
+        let conflict = TrackerCheckInReceipt(expiresAt: now)
+        precondition(conflict != TrackerCheckInReceipt(expiresAt: now))
+        precondition(conflict.valid(at: now.addingTimeInterval(-1)))
+        precondition(!conflict.valid(at: now) && !conflict.valid(at: now.addingTimeInterval(1)))
+        precondition(TrackerCheckInReceipt(expiresAt: nil).valid(at: now))
+
         let stop = TrackerSample(.stop, position: 899.9, duration: 1_000)
         precondition(!stop.watched)
         let valid = stop.decision { input in

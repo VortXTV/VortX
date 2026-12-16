@@ -3320,7 +3320,7 @@ struct TVPlayerView: View {
             if !markedWatched, let m = curMeta {
                 markedWatched = true
                 core.markPlaybackWatched(
-                    m, target: playbackMutationTarget, allowEngineWrite: EpisodePlaybackIdentity.engineWritesAllowed(
+                    m, target: playbackMutationTarget, sessionToken: playbackSessionID, allowEngineWrite: EpisodePlaybackIdentity.engineWritesAllowed(
                         boundVideoID: isEpisodePlaybackContext ? enginePlayerVideoId : m.videoId,
                         displayedVideoID: m.videoId
                     )
@@ -7560,7 +7560,7 @@ struct TVPlayerView: View {
         if watched {
             markedWatched = true
             core.markPlaybackWatched(
-                m, target: playbackMutationTarget, allowEngineWrite: EpisodePlaybackIdentity.engineWritesAllowed(
+                m, target: playbackMutationTarget, sessionToken: playbackSessionID, allowEngineWrite: EpisodePlaybackIdentity.engineWritesAllowed(
                     boundVideoID: isEpisodePlaybackContext ? enginePlayerVideoId : m.videoId,
                     displayedVideoID: m.videoId
                 )
