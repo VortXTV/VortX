@@ -88,7 +88,9 @@ class SeriesSubtitleMemory internal constructor(
                 cache?.let { return it[seriesKey] }
             }
         }
-        val (decoded, revision) = synchronized(processLock) { decodeStored(profile, tag) to processRevision }
+        val (decoded, revision) = synchronized(processLock) {
+            (decodeStored(profile, tag) ?: return null) to processRevision
+        }
         synchronized(lock) {
             cachedProfile = profile
             cachedOwner = tag
@@ -115,7 +117,8 @@ class SeriesSubtitleMemory internal constructor(
         val tag = confirmedOwnerTag() ?: return null
         val profile = profile()
         if (seriesKey.isBlank()) return null
-        val choice = choice(seriesKey)
+        // Confirm a fresh, readable preference before presenting it as editable.
+        val choice = synchronized(processLock) { (decodeStored(profile, tag) ?: return null)[seriesKey] }
         return Review(seriesKey, profile, tag, choice).takeIf { profile == profile() && tag == confirmedOwnerTag() }
     }
 
@@ -125,12 +128,12 @@ class SeriesSubtitleMemory internal constructor(
         if (review.seriesKey != seriesKey || review.choice == null || !admitted()) return false
         return synchronized(processLock) {
             val key = storageKey(review.profile)
-            val raw = persistence.read(key) ?: return@synchronized false
             val updated = runCatching {
+                val raw = persistence.read(key) ?: return@synchronized false
                 if (decodeOwned(raw, review.ownerTag)[seriesKey] != review.choice) return@synchronized false
                 JSONObject(raw).apply { remove(seriesKey) }.toString()
             }.getOrNull() ?: return@synchronized false
-            if (!admitted() || !persistence.write(key, updated)) return@synchronized false
+            if (!admitted() || !writeStored(key, updated)) return@synchronized false
             processRevision += 1L
             true
         }
@@ -152,9 +155,9 @@ class SeriesSubtitleMemory internal constructor(
         // Merge against the latest persisted map: several player instances may write in one process. Only this
         // owner's choices are kept: what another owner left is not this owner's to read or extend.
         synchronized(processLock) {
-            val latest = decodeStored(profile, tag)
+            val latest = decodeStored(profile, tag) ?: return
             val updated = prune(latest + (seriesKey to make(latest[seriesKey])))
-            if (!persistence.write(storageKey(profile), encode(updated, tag))) return
+            if (!writeStored(storageKey(profile), encode(updated, tag))) return
             processRevision += 1L
             synchronized(lock) {
                 cachedProfile = profile
@@ -165,9 +168,15 @@ class SeriesSubtitleMemory internal constructor(
         }
     }
 
-    // Fail open: a preference loss costs one re-pick, never playback.
-    private fun decodeStored(profile: String, ownerTag: String): Map<String, SeriesSubtitleChoice> =
-        persistence.read(storageKey(profile))?.let { runCatching { decodeOwned(it, ownerTag) }.getOrNull() } ?: emptyMap()
+    // An absent key starts empty. An unreadable one must not be cached or overwritten.
+    private fun decodeStored(profile: String, ownerTag: String): Map<String, SeriesSubtitleChoice>? =
+        runCatching {
+            val raw = persistence.read(storageKey(profile)) ?: return emptyMap()
+            decodeOwned(raw, ownerTag)
+        }.getOrNull()
+
+    private fun writeStored(key: String, value: String): Boolean =
+        runCatching { persistence.write(key, value) }.getOrDefault(false)
 
     private fun referenceSeconds(): Double = nowMs() / 1000.0 - APPLE_REFERENCE_UNIX_SECONDS
 

@@ -27,8 +27,14 @@ class SeriesSubtitleMemoryAccountOwnerTest {
     private class MemoryPersistence : SeriesSourceStickyPersistence {
         val values = mutableMapOf<String, String>()
         var writable = true
-        override fun read(key: String): String? = values[key]
+        var failRead = false
+        var failWrite = false
+        override fun read(key: String): String? {
+            if (failRead) throw ClassCastException("Expected a string preference")
+            return values[key]
+        }
         override fun write(key: String, value: String): Boolean {
+            if (failWrite) throw IllegalStateException("Preference storage unavailable")
             if (!writable) return false
             values[key] = value
             return true
@@ -71,6 +77,57 @@ class SeriesSubtitleMemoryAccountOwnerTest {
         assertEquals(other, memory().choice("second"))
         assertEquals(9, JSONObject(persistence.values.getValue(ownerKey)).getJSONObject("future-format").getInt("unknown"))
         assertFalse("confirmation is one-use", detail.reset(shown, "first") { true })
+    }
+
+    @Test fun `unreadable subtitle storage hides the review and refuses a pending reset`() {
+        LastStreamStore.activateAccount("account-a")
+        val detail = memory()
+        detail.recordOff("first")
+        val shown = requireNotNull(detail.review("first"))
+        val original = persistence.values.getValue(ownerKey)
+        persistence.failRead = true
+        assertNull(memory().review("first"))
+        assertNull("a cached view must not make an unreadable preference look editable", detail.review("first"))
+        assertFalse(detail.reset(shown, "first") { true })
+        assertEquals(original, persistence.values[ownerKey])
+        persistence.failRead = false
+        assertEquals("Off", detail.review("first")?.summary)
+    }
+
+    @Test fun `the player does not replace unreadable storage or cache a failed read`() {
+        LastStreamStore.activateAccount("account-a")
+        memory().recordOff("first")
+        val original = persistence.values.getValue(ownerKey)
+        val player = memory()
+        persistence.failRead = true
+        assertNull(player.choice("first"))
+        player.recordOff("second")
+        assertEquals(original, persistence.values[ownerKey])
+        persistence.failRead = false
+        assertEquals(false, player.choice("first")?.enabled)
+        persistence.failWrite = true
+        player.recordOff("second")
+        assertEquals(original, persistence.values[ownerKey])
+        persistence.failWrite = false
+        val shown = requireNotNull(player.review("first"))
+        persistence.values[ownerKey] = "wrong shape"
+        assertNull(memory().review("first"))
+        assertFalse(player.reset(shown, "first") { true })
+        assertEquals("wrong shape", persistence.values[ownerKey])
+    }
+
+    @Test fun `a storage exception refuses a reset without losing the displayed choice`() {
+        LastStreamStore.activateAccount("account-a")
+        val detail = memory()
+        detail.recordOff("first")
+        val shown = requireNotNull(detail.review("first"))
+        val original = persistence.values.getValue(ownerKey)
+        persistence.failWrite = true
+        assertFalse(detail.reset(shown, "first") { true })
+        assertEquals(original, persistence.values[ownerKey])
+        assertEquals("Off", detail.review("first")?.summary)
+        persistence.failWrite = false
+        assertTrue(detail.reset(shown, "first") { true })
     }
 
     @Test fun `stale or refused subtitle resets never overwrite an active choice`() {
