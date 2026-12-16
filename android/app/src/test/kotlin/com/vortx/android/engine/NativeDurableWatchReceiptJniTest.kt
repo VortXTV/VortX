@@ -70,6 +70,47 @@ class NativeDurableWatchReceiptJniTest {
             override fun load(requestJson: String, cancellation: VortxResourceCancellation): String = error("No network allowed")
     }
     private fun open(store: VortxCheckpointStore) = VortxNativeSession.open(scope, "Owner", bindings(), store, noNetwork(), true)
+
+    @Test fun movieChoiceAndExplicitFileRetireOnNativeMountReplacement() = runBlocking {
+        open(Store()).use { first -> open(Store()).use { replacement ->
+            var mounted = first
+            val owner = NativePlaybackLifetime({ mounted }, first, first.read().owner)
+            val hash = "a".repeat(40)
+            val movie = StreamSource("movie", "test", "Movie", infoHash = hash, isTorrent = true)
+            val chooser = MovieFileChooser()
+            fun files(firstName: String) =
+                """{"infoHash":"$hash","files":[{"name":"$firstName","length":10},{"name":"Movie.mkv","length":200}]}""".toByteArray()
+            assertNull(nativeTorrentFallbackFileIndex(movie.fileIdx, false))
+            val verified = resolveMovieFile(movie, hash, chooser, owner::retained, owner) { files("Sample.mkv") }
+            assertEquals(1, nativeTorrentFallbackFileIndex(movie.fileIdx, false, verified))
+            assertEquals(0, nativeTorrentFallbackFileIndex(0, false, verified))
+            val server = ChosenStreamingServer("https://media.example.test")
+            var requests = 0
+            suspend fun explicit() = resolveSelectedStreamingServerTorrent(server, hash, 0, "Movie",
+                owner, owner::retained) { _, _, index ->
+                requests++
+                assertEquals(0, index)
+                StreamingServerPreparedFile("Movie.mkv")
+            }
+            val file = explicit()
+            val route = requireNotNull(file.streamingServerRoute)
+            assertTrue(route.permits(file.url))
+            assertFalse(route.permits(file.url.dropLast(1) + "1"))
+            val pending = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                resolveMovieFile(movie, hash, chooser, owner::retained, owner) { files("Other.mkv") }
+            }
+            val question = requireNotNull(chooser.shown.value)
+            mounted = replacement
+            chooser.answer(question, question.files.last())
+            pending.join()
+            assertTrue(pending.isCancelled)
+            assertNull(chooser.shown.value)
+            assertFalse(route.permits(file.url))
+            assertTrue(runCatching { explicit() }.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+            assertEquals(1, requests)
+        } }
+    }
+
     private fun repository(session: () -> VortxNativeSession) = NativeCatalogRepository(
         captureReclaimAdmission = { _, _ -> { action -> action() } }, sessionProvider = session)
     private fun context(video: String = "movie", series: Boolean = false) = PlaybackContext(

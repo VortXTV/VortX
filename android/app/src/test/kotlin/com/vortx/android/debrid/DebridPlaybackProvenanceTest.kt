@@ -173,7 +173,12 @@ class DebridPlaybackProvenanceTest {
             coordinator.contains("permitsUsenetFallbackCreate = true"))
         val resolver = flat("src/main/kotlin/com/vortx/android/engine/NativePlaybackResolver.kt")
         assertTrue("the platform resolver hands the caller's permission to the coordinator, never its own",
-            resolver.contains("playbackLifetimeIsCurrent = playbackIsCurrent, permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)"))
+            resolver.contains("playbackLifetimeIsCurrent = nzbOwner, permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)"))
+        assertTrue("the coordinator also retains the tapped viewer and native mount", resolver.contains(
+            "val nzbOwner = nzbPlaybackLifetime(playbackIsCurrent, lifetime?.let { it::retained }) { " +
+                "com.vortx.android.profile.ProfileStore.sharedOrNull()?.preparedPlaybackAccess }"))
+        assertTrue(resolver.contains("viewer != null && PlaybackOwnerEpoch.isCurrent(viewer) && access != null && " +
+            "profileAccess() === access && retained?.invoke() == true"))
         assertFalse(resolver.contains("permitsUsenetFallbackCreate = true"))
         val repository = flat("src/main/kotlin/com/vortx/android/engine/NativeCatalogRepository.kt")
         assertEquals("the repository grants the permission from the tapped-source entry only", 1,

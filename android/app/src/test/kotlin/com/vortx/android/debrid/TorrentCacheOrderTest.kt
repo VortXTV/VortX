@@ -116,7 +116,9 @@ class TorrentCacheOrderTest {
         val series = plan(true)
         for (selected in TorrentRoutePlan.PeerRoute.entries) {
             route = selected
-            assertEquals(selected.label, movie.label(torrent))
+            assertNull(movie.label(torrent))
+            assertEquals(selected.label, movie.label(torrent.copy(fileIdx = 0)))
+            assertEquals(selected.label, movie.label(torrent.copy(fileIdx = 3)))
             assertNull(movie.label(torrent.copy(fileIdx = -1)))
             assertNull(series.label(torrent))
             assertNull(series.label(torrent.copy(fileIdx = -1)))
@@ -125,6 +127,22 @@ class TorrentCacheOrderTest {
         }
         route = null
         assertNull(movie.label(torrent))
+    }
+
+    @Test fun aMovieNeedsAnIndexAndTheSameOwnerBeforeAndAfterReadingAPeerRoute() {
+        var live = true
+        var reads = 0
+        val plan = TorrentRoutePlan(emptyList(), emptyMap(), emptyList(), false, {
+            reads++
+            live = false
+            TorrentRoutePlan.PeerRoute.EMBEDDED
+        }) { live }
+        assertNull(plan.label(torrent))
+        assertEquals(0, reads)
+        assertNull(plan.label(torrent.copy(fileIdx = 0)))
+        assertEquals(1, reads)
+        assertNull(plan.label(torrent.copy(fileIdx = 3)))
+        assertEquals(1, reads)
     }
 
     @Test fun exactLiveOwnerProfileCredentialAndTorrentAreRequired() {
