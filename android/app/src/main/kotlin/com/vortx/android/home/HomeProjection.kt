@@ -52,7 +52,7 @@ internal object HomeProjection {
             }
             if (picked.isEmpty()) null else Selection(slot, picked)
         }
-        if (!trial || rows.size > 4096 || excluded.size > 4096 ||
+        if (!trial || !tasteEnabled || result.isEmpty() || rows.size > 4096 || excluded.size > 4096 ||
             rows.sumOf { it.items.size.toLong() } > 4096L) return result
         val encoded = JSONArray(rows.mapIndexed { slot, row ->
             val items = JSONArray(row.items.mapIndexed { index, item ->

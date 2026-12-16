@@ -1,6 +1,7 @@
 // Standalone fixture. Every provider, account and preference suite here is isolated from the app.
 import Combine
 import Foundation
+import os
 
 @MainActor final class CoreBridge {
     static let shared = CoreBridge()
@@ -108,13 +109,24 @@ enum DetailMetaRecoveryPolicy {
     }
 }
 @MainActor enum RemoteConfig {
-    struct Snapshot { func isFeatureOn(_ key: String, default value: Bool) -> Bool { value } }
-    static let snapshot = Snapshot()
+    struct Snapshot {
+        var homeProjection: Bool?
+        func isFeatureOn(_ key: String, default value: Bool) -> Bool {
+            precondition(key == "homeProjection")
+            return homeProjection ?? value
+        }
+    }
+    static var snapshot = Snapshot()
 }
 #if !VORTX_HOME_NATIVE
 enum SourcePolicy {
+    static let calls = OSAllocatedUnfairLock(initialState: 0)
     static func resolve(action: String, input: [String: Any]) -> OwnerHistoryExactJSON.Object? {
-        fatalError("Home trial must be off by default")
+        precondition(action == "homeProjection")
+        let text = String(decoding: try! JSONSerialization.data(withJSONObject: input), as: UTF8.self)
+        precondition(!text.contains("tt2222222") && !text.contains("movie") && !text.contains("Two"))
+        calls.withLock { $0 += 1 }
+        return nil // Unavailable engine must keep the host result.
     }
 }
 
@@ -145,8 +157,39 @@ enum SourcePolicy {
                      "a fresh viewer sent unapproved history to a provider")
         let taste = HomeTaste.shared
         let viewer = taste.viewer!
+        func localRows() -> [MetaPreview] {
+            taste.visible(top: AddonClient.items, watched: nil, interests: [], order: [.topPicks]).top
+        }
+        precondition(localRows().isEmpty)
+        func disabled(_ input: [String: Any]) -> [HomeProjection.Selection]? {
+            preconditionFailure("disallowed Home query")
+        }
+        let denied = HomeProjection.suggestions(top: ["a"], watched: ["b"], watchedFirst: false, favourites: [])
+        let explicit = HomeProjection.Row(false, 1, [.init(1)])
+        precondition(HomeProjection.project(viewerEligible: true, tasteEnabled: false, excluded: [],
+                     rows: denied + [explicit], trial: true, query: disabled) == [.init(2, [0])])
+        precondition(HomeProjection.project(viewerEligible: true, tasteEnabled: true, excluded: [1,2],
+                     rows: denied, trial: true, query: disabled).isEmpty)
         taste.setEnabled(true, for: viewer)
         defer { taste.setEnabled(false, for: viewer) }
+        #if !VORTX_HOME_NATIVE
+        precondition(SourcePolicy.calls.withLock { $0 } == 0)
+        for _ in 0..<5 { precondition(localRows() == AddonClient.items) }
+        precondition(SourcePolicy.calls.withLock { $0 } == 1, "one default projection per unchanged Home")
+        RemoteConfig.snapshot.homeProjection = false
+        precondition(localRows() == AddonClient.items)
+        precondition(SourcePolicy.calls.withLock { $0 } == 1, "explicit false must win")
+        RemoteConfig.snapshot.homeProjection = nil
+        precondition(localRows() == AddonClient.items)
+        precondition(SourcePolicy.calls.withLock { $0 } == 2, "a flag change must retire the cached selection")
+        HomeRailPreferences.shared.hidden = [HomeRail.topPicks.rawValue]
+        precondition(localRows().isEmpty)
+        HomeRailPreferences.shared.hidden = []
+        profiles.needsPicker = true
+        precondition(localRows().isEmpty)
+        profiles.needsPicker = false
+        precondition(SourcePolicy.calls.withLock { $0 } == 2)
+        #endif
         refresh()
         await wait { top.items.count == 2 && watched.rail != nil }
         let suggestions = taste.visible(top: top.items, watched: watched.rail, interests: [AddonClient.items[1]],
@@ -247,6 +290,30 @@ enum SourcePolicy {
             return exact
         }
         precondition(exact == result && result.map(\.items) == [[1,0], [1,2]])
+        let pair = (0..<2).map { row in
+            let candidates = (0..<20).map { slot in
+                let id = slot == 1 ? UInt32(0) : UInt32(row * 13 + slot + 1)
+                return HomeProjection.Item(id, UInt16(slot % 3), slot != 8)
+            }
+            return HomeProjection.Row(true, 16, candidates)
+        }
+        let exclusions: Set<UInt32> = [0, 3, 14]
+        let expected = HomeProjection.project(viewerEligible: true, tasteEnabled: true, excluded: exclusions,
+                                              rows: pair, trial: false, query: disabled)
+        var samples: [UInt64] = []
+        for _ in 0..<100 {
+            exact = nil
+            let start = DispatchTime.now().uptimeNanoseconds
+            let selected = HomeProjection.project(viewerEligible: true, tasteEnabled: true, excluded: exclusions,
+                                                  rows: pair, trial: true) { input in
+                exact = HomeTaste.query(input)
+                return exact
+            }
+            samples.append((DispatchTime.now().uptimeNanoseconds - start) / 1_000)
+            precondition(exact == expected && selected == expected)
+        }
+        samples.sort()
+        print("Home native 40 candidates, 100 uncached calls in us, median=\(samples[49]) p95=\(samples[94])")
         print("PASS native Home selection via stateless runtime")
         #endif
     }

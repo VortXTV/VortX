@@ -88,12 +88,15 @@ import Foundation
     /// Read only published suggestions. Interests come from the same viewer's already loaded rows.
     func visible(top: [MetaPreview], watched: CuratedCollection?, interests: [MetaPreview],
                  order: [HomeRail]) -> Visible {
-        guard !top.isEmpty || watched != nil, let viewer, enabled(viewer) else { return Visible() }
+        let top = HomeRailPreferences.shared.isHidden(.topPicks) ? [] : top
+        let watched = HomeRailPreferences.shared.isHidden(.becauseYouWatched) ? nil : watched
+        guard !top.isEmpty || watched?.items.isEmpty == false, let viewer, enabled(viewer) else { return Visible() }
         let watchedFirst = order.first { $0 == .topPicks || $0 == .becauseYouWatched } == .becauseYouWatched
         func key(_ preview: MetaPreview) -> String? { HomeProjection.identity(type: preview.type, id: preview.id) }
         let rows = HomeProjection.suggestions(top: top.map(key), watched: watched?.items.map(key) ?? [],
                                               watchedFirst: watchedFirst, favourites: Set(interests.compactMap(key)))
-        let trial = RemoteConfig.snapshot.isFeatureOn("homeProjection", default: false)
+        // Local ranking only. The runtime must return the exact host selection or the host wins.
+        let trial = RemoteConfig.snapshot.isFeatureOn("homeProjection", default: true)
         if cached?.input != rows || cached?.trial != trial {
             let result = HomeProjection.project(viewerEligible: true, tasteEnabled: true,
                                                 excluded: [], rows: rows, trial: trial, query: Self.query)

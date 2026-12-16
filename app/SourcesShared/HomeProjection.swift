@@ -84,7 +84,7 @@ enum HomeProjection {
             }
             if !picked.isEmpty { result.append(Selection(slot, picked)) }
         }
-        guard trial, rows.count <= 4096, excluded.count <= 4096,
+        guard trial, tasteEnabled, !result.isEmpty, rows.count <= 4096, excluded.count <= 4096,
               rows.reduce(0, { $0 + $1.items.count }) <= 4096 else { return result }
         let encoded: [[String: Any]] = rows.enumerated().map { slot, row in
             let items: [[String: Any]] = row.items.enumerated().map { index, item in

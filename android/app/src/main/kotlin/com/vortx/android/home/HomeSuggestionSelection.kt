@@ -9,7 +9,9 @@ import org.json.JSONObject
 
 /** Rank only already-admitted suggestions. The cache holds anonymous ordinals, never cards. */
 internal class HomeSuggestionSelection(
-    private val trial: () -> Boolean = { RemoteConfig.isFeatureOn("homeProjection", false) },
+    private val resolve: (JSONObject) -> List<HomeProjection.Selection>? = Companion::query,
+    // Local ranking only. The runtime must return the exact host selection or the host wins.
+    private val trial: () -> Boolean = { RemoteConfig.isFeatureOn("homeProjection", true) },
 ) {
     private data class Cached(
         val input: List<HomeProjection.Row>, val trial: Boolean, val result: List<HomeProjection.Selection>,
@@ -22,8 +24,9 @@ internal class HomeSuggestionSelection(
         watched: Catalog?,
         interests: List<Catalog>,
         watchedFirst: Boolean,
+        isLive: (HomeTaste.Permit) -> Boolean = { it.choice.viewer.epoch.isActive },
     ): Pair<List<MetaItem>, Catalog?> {
-        if (permit == null || !permit.choice.enabled || !permit.choice.viewer.epoch.isActive) return emptyList<MetaItem>() to null
+        if (permit == null || !permit.choice.enabled || !isLive(permit)) return emptyList<MetaItem>() to null
         val picks = if (permit.top) top else emptyList()
         val history = if (permit.watched) watched?.items.orEmpty() else emptyList()
         if (picks.isEmpty() && history.isEmpty()) return emptyList<MetaItem>() to null
@@ -33,8 +36,10 @@ internal class HomeSuggestionSelection(
         val rows = HomeProjection.suggestions(picks.map(::key), history.map(::key), watchedFirst, favourites)
         val enabled = trial()
         val projected = cache?.takeIf { it.input == rows && it.trial == enabled }?.result
-            ?: HomeProjection.project(true, true, emptySet(), rows, enabled, ::query)
+            ?: HomeProjection.project(true, true, emptySet(), rows, enabled, resolve)
                 .also { cache = Cached(rows, enabled, it) }
+        // Picker, profile and consent tokens can rotate during a native call.
+        if (!isLive(permit)) return emptyList<MetaItem>() to null
         fun selected(slot: Int, items: List<MetaItem>) =
             projected.firstOrNull { it.slot == slot }?.items.orEmpty().map { items[it] }
         val first = if (watchedFirst) 1 else 0

@@ -190,6 +190,72 @@ class HomeTasteTest {
         assertNull(parse(result.replace("\"slot\":0", "\"unknown\":1,\"slot\":0")))
     }
 
+    @Test fun approvedRowsUseTheLocalPolicyByDefaultWithoutTurningOnRecommendations() {
+        val taste = HomeTaste({ auth }, { false }, { _, _ -> }, { auth.access })
+        val enabled = HomeTaste.Permit(HomeTaste.Choice(auth, true, 1), owner, true, true)
+        val picks = listOf(item("tt0000001"), item("tt0000002"))
+        val history = Catalog(BECAUSE_YOU_WATCHED_CATALOG_ID, "Because", picks.reversed() + item("tt0000003"))
+        var calls = 0
+        val select = HomeSuggestionSelection(resolve = { input ->
+            calls++
+            val text = input.toString()
+            assertFalse(text.contains("tt0000") || text.contains("profile") || text.contains("account"))
+            // A missing or incompatible engine never changes the host result.
+            if (calls == 1) null else listOf(HomeProjection.Selection(999, listOf(0)))
+        })
+        fun show(permit: HomeTaste.Permit?, watchedFirst: Boolean = false) =
+            select.visible(permit, picks, history, emptyList(), watchedFirst)
+        assertNull(taste.permit(owner, emptySet()))
+        assertTrue(show(null).first.isEmpty())
+        assertTrue(show(enabled.copy(choice = enabled.choice.copy(enabled = false))).first.isEmpty())
+        assertTrue(show(enabled.copy(top = false, watched = false)).first.isEmpty())
+        assertEquals(0, calls)
+        repeat(5) { assertEquals(picks, show(enabled).first) }
+        assertEquals("one anonymous projection for an unchanged Home", 1, calls)
+        assertEquals(history.items, show(enabled, true).second?.items)
+        assertEquals(2, calls)
+        val off = HomeSuggestionSelection(resolve = { error("remote force-off") }, trial = { false })
+        assertEquals(show(enabled, true), off.visible(enabled, picks, history, emptyList(), true))
+        auth.epoch.retire()
+        assertTrue(show(enabled).first.isEmpty())
+        assertEquals(2, calls)
+    }
+
+    @Test fun ownershipLostDuringTheLocalCallCannotPublishEarlierCards() {
+        val taste = HomeTaste({ auth }, { true }, { _, _ -> }, { auth.access })
+        val permit = taste.permit(owner, emptySet())!!
+        val select = HomeSuggestionSelection(resolve = {
+            auth.epoch.retire()
+            null
+        })
+        val result = select.visible(permit, listOf(item("tt0000001")), null, emptyList(), false)
+        assertFalse(taste.isLive(permit))
+        assertTrue(result.first.isEmpty())
+    }
+
+    @Test fun sameViewerLosesApprovalWhileAnAnonymousSelectionIsReturning() {
+        var access: Any? = auth.access
+        val taste = HomeTaste({ auth }, { true }, { _, _ -> }, { access })
+        val permit = taste.permit(owner, emptySet())!!
+        val select = HomeSuggestionSelection(resolve = {
+            access = Any()
+            listOf(HomeProjection.Selection(0, listOf(0)))
+        })
+        val result = select.visible(permit, listOf(item("tt0000001")), null, emptyList(), false, taste::isLive)
+        assertTrue(auth.epoch.isActive)
+        assertFalse(taste.isLive(permit))
+        assertTrue(result.first.isEmpty())
+    }
+
+    @Test fun noPolicyCallForRejectedSuggestionsOrExplicitRowsWithoutConsent() {
+        val suggestions = HomeProjection.suggestions(listOf("a"), listOf("b"), false, emptySet())
+        val explicit = HomeProjection.Row(false, 1, listOf(HomeProjection.Item(1)))
+        val noRead = { _: org.json.JSONObject -> error("disallowed Home query") }
+        assertEquals(listOf(HomeProjection.Selection(2, listOf(0))),
+            HomeProjection.project(true, false, emptySet(), suggestions + explicit, true, noRead))
+        assertTrue(HomeProjection.project(true, true, setOf(1, 2), suggestions, true, noRead).isEmpty())
+    }
+
     @Test fun realNativeSelectionWhenRequested() {
         org.junit.Assume.assumeTrue("Needs the development JNI library", java.lang.Boolean.getBoolean("vortx.test.projection"))
         var actual: List<HomeProjection.Selection>? = null
@@ -199,5 +265,24 @@ class HomeTasteTest {
         }
         assertEquals(listOf(HomeProjection.Selection(0,listOf(1,0)),HomeProjection.Selection(1,listOf(1))), actual)
         assertEquals(actual, output)
+
+        val pair = List(2) { row ->
+            HomeProjection.Row(true, 16, List(20) { slot ->
+                HomeProjection.Item(if (slot == 1) 0 else row * 13 + slot + 1, slot % 3, slot != 8)
+            })
+        }
+        val exclusions = setOf(0, 3, 14)
+        val expected = HomeProjection.project(true, true, exclusions, pair, false) { error("disabled") }
+        val samples = List(100) {
+            val start = System.nanoTime()
+            val selected = HomeProjection.project(true, true, exclusions, pair, true) { input ->
+                HomeSuggestionSelection.query(input).also { actual = it }
+            }
+            val elapsed = System.nanoTime() - start
+            assertEquals(expected, actual)
+            assertSame(actual, selected)
+            elapsed / 1_000
+        }.sorted()
+        println("Home native 40 candidates, 100 uncached calls in us, median=${samples[49]} p95=${samples[94]}")
     }
 }

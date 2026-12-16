@@ -909,7 +909,8 @@ class HomeViewModel internal constructor(
             ui.openingState == forYouStore?.state?.value && HomeRail.FOR_YOU !in prefs.state.value.hidden
         val first = prefs.ordered(railSurface).firstOrNull { it == HomeRail.TOP_PICKS || it == HomeRail.BECAUSE_YOU_WATCHED }
         return homeSelection.visible(ticket, topPicksItems, becauseYouWatchedRail,
-            if (allowed) forYouCatalogs else emptyList(), first == HomeRail.BECAUSE_YOU_WATCHED)
+            if (allowed) forYouCatalogs else emptyList(), first == HomeRail.BECAUSE_YOU_WATCHED,
+            isLive = prefs.taste::isLive)
     }
 
     private fun personalizedOwnerKey(owner: ContinueWatchingOwner): String = buildString {
