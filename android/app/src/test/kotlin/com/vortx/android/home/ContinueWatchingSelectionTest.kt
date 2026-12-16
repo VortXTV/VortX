@@ -36,6 +36,84 @@ class ContinueWatchingSelectionTest {
     private val now = parseContinueWatchingActivity("2026-10-09T00:00:00Z")!!
     private fun item(id: String, at: Long? = now) = MetaItem(id, MediaType.MOVIE, id, continueWatchingActivityAtMillis = at)
 
+    @Test fun `focus and home share a read and replacement cancels only the retired request`() = runBlocking {
+        val owner = ContinueWatchingOwner("profile-a", "slot-a", "account-a", true, 1)
+        val permit = ContinueWatchingPermit(owner, "profile-a", "signed-in:account-a", ContinueWatchingSelection(ContinueWatchingSource.TRAKT), 2)
+        val work = ContinueWatchingRefreshJob()
+        var calls = 0
+        val entered = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        work.start(this, permit, null) { calls++ }
+        work.start(this, permit, owner.copy(revision = 2)) { calls++ }
+        kotlinx.coroutines.yield()
+        assertEquals(0, calls)
+        work.start(this, permit, owner) {
+            calls++
+            entered.complete(Unit)
+            try { kotlinx.coroutines.awaitCancellation() } finally { cancelled.complete(Unit) }
+        }
+        entered.await()
+        work.start(this, permit.copy(), owner) { calls++ }
+        kotlinx.coroutines.yield()
+        assertEquals(1, calls)
+        val replacement = CompletableDeferred<Unit>()
+        work.start(this, permit.copy(sessionEpoch = 3), owner) { calls++; replacement.complete(Unit) }
+        kotlinx.coroutines.withTimeout(5_000) { cancelled.await(); replacement.await() }
+        assertEquals(2, calls)
+        assertEquals(3L, work.permit?.sessionEpoch)
+        work.clear()
+        assertNull(work.permit)
+    }
+
+    @Test fun `only visible typed cards resolve with six workers even when artwork finishes backwards`() = runBlocking {
+        val items = (0 until 103).map { item("tt" + (1000000 + it)) }.reversed() +
+            item("tt1000000").copy(type = MediaType.SERIES)
+        var peak = 0
+        var inflight = 0
+        var count = 0
+        val firstGroup = CompletableDeferred<Unit>()
+        val hydrated = continueWatchingArtwork(items, ContinueWatchingWindow.ITEMS_20, now,
+            fallback = { it }) { card ->
+            count++
+            inflight++
+            peak = maxOf(inflight, peak)
+            if (inflight == 6) firstGroup.complete(Unit)
+            kotlinx.coroutines.withTimeout(5_000) { firstGroup.await() }
+            if (count % 2 == 0) kotlinx.coroutines.yield()
+            inflight--
+            card.copy(name = "hydrated")
+        }
+        assertEquals(6, peak)
+        assertEquals(20, count)
+        assertEquals(items.map { it.id }, hydrated.map { it.id })
+        assertEquals(items.take(83), hydrated.take(83))
+        assertEquals(20, hydrated.count { it.name == "hydrated" })
+        assertTrue(boundContinueWatching(hydrated, ContinueWatchingWindow.ITEMS_20, now).all { it.name == "hydrated" })
+    }
+
+    @Test fun `date limited views skip artwork outside the exact inclusive cutoff`() = runBlocking {
+        val start = now - 90L * 86400 * 1000
+        val items = listOf(item("past", start - 1), item("boundary", start), item("unknown", null), item("now"), item("future", now + 1))
+        val resolved = mutableSetOf<String>()
+        val all = continueWatchingArtwork(items, ContinueWatchingWindow.LAST_90_DAYS, now, { it }) {
+            resolved += it.id
+            it
+        }
+        assertEquals(setOf("boundary", "now"), resolved)
+        assertEquals(items, all)
+    }
+
+    @Test fun `late bridge keeps earliest group and stable winner within tied components`() {
+        val seeds = listOf("other", "a", "c", "d", "b", "bridge", "e")
+        val fields = mapOf("a" to setOf("1"), "c" to setOf("2"), "d" to setOf("3"),
+            "b" to setOf("3", "4"), "bridge" to linkedSetOf("4", "2", "1"))
+        fun merge(priority: Set<String>) = dedupeContinueWatchingSeeds(seeds, { fields[it].orEmpty() },
+            compareByDescending { it in priority })
+        assertEquals(listOf("a", "other", "e"), merge(setOf("a", "bridge", "b")))
+        assertEquals(listOf("bridge", "other", "e"), merge(setOf("bridge", "b", "c")))
+        assertEquals(listOf("c", "other", "e"), merge(setOf("c", "b")))
+    }
+
     @Test fun `new profile defaults and unknown source fail closed`() {
         assertEquals(ContinueWatchingSource.LOCAL, ContinueWatchingSource.fromRaw(null))
         assertEquals(ContinueWatchingWindow.ITEMS_20, ContinueWatchingWindow.fromRaw(null))

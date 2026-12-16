@@ -48,6 +48,8 @@ import com.vortx.android.home.SimklContinueWatchingModel
 import com.vortx.android.home.continueWatchingOwnerIsKnown
 import com.vortx.android.home.matchesContinueWatchingResume
 import com.vortx.android.home.withSelectedContinueWatchingRail
+import com.vortx.android.home.ContinueWatchingRefreshJob
+import com.vortx.android.home.boundContinueWatching
 import com.vortx.android.home.importedCatalogRails
 import com.vortx.android.home.upcomingMetaBases
 import com.vortx.android.home.withBecauseYouWatchedRail
@@ -258,6 +260,9 @@ class HomeViewModel internal constructor(
     private val scope: CoroutineScope get() = scopeOverride ?: viewModelScope
     private var collectJob: Job? = null
     private var personalizedJob: Job? = null
+    private val continueWatchingRefresh = ContinueWatchingRefreshJob()
+    private var publishedPauses: List<MetaItem>? = null
+    private var publishedPauseFailure: String? = null
     /** Monotonic guard for client-side rails; cancellation alone cannot stop a provider that ignores it. */
     private var personalizedGeneration = 0L
     private var baseRows: List<Catalog> = emptyList()
@@ -447,13 +452,14 @@ class HomeViewModel internal constructor(
         _state.value = UiState.Loading
         collectJob = scope.launch {
             val reducer = HomeUpdateReducer()
-            // Watchdog: an engine that produces no rails at all (no network AND no cache) must show
-            // the composed error card, never shimmer/black forever. A child job, so cancel-on-reload
-            // covers it too; it no-ops once real data has landed.
+            // A profile change can start a second wait long after the launch timeout.
             launch {
-                delay(EMPTY_TIMEOUT_MS)
-                if (_state.value is UiState.Loading) {
-                    _state.value = UiState.Error("Couldn't load your catalogs. Check your connection and try again.")
+                _state.map { it is UiState.Loading }.distinctUntilChanged().collectLatest { loading ->
+                    if (!loading) return@collectLatest
+                    delay(EMPTY_TIMEOUT_MS)
+                    if (_state.value is UiState.Loading) {
+                        _state.value = UiState.Error("Couldn't load your catalogs. Check your connection and try again.")
+                    }
                 }
             }
             val homeUpdates = railPreferences?.let { preferences ->
@@ -466,9 +472,24 @@ class HomeViewModel internal constructor(
                     _state.value = UiState.Error(error.message ?: "Something went wrong loading your add-ons.")
                 }
                 .collect { (hasRows, update) ->
-                    val reduced = reducer.reduce(update) ?: return@collect
                     val owner = update.owner
                     val previousOwner = renderedOwner
+                    if (owner != previousOwner && owner != repo.continueWatchingOwner()) return@collect
+                    // A disconnected native session has no generation. Revoke the old
+                    // board without rolling back the reducer's last accepted generation.
+                    if (update.authoritative && update.rows.isEmpty() && owner.usesEngineHistory &&
+                        owner.revision == 0L && !continueWatchingOwnerIsKnown(owner, owner.profileId)) {
+                        renderedOwner = null
+                        baseRows = emptyList()
+                        sourceHasRows = false
+                        latestAuthoritativeRows = null
+                        pendingContinueWatchingDismissals.clear()
+                        continueWatchingRollbacks.clear()
+                        clearOwnerPersonalizedRows()
+                        _state.value = UiState.Error("Your profile is unavailable. Reconnect and try again.")
+                        return@collect
+                    }
+                    val reduced = reducer.reduce(update) ?: return@collect
                     // A queued emission remains stamped with the owner/revision it was produced under. Once
                     // a newer revision rendered, never let an older owner overwrite it.
                     if (previousOwner != null && owner.revision < previousOwner.revision) return@collect
@@ -530,6 +551,7 @@ class HomeViewModel internal constructor(
     }
 
     override fun onCleared() {
+        continueWatchingRefresh.clear()
         continueWatchingPreferences?.close()
         collectionsHub?.close()
         curatedCollections?.close()
@@ -539,14 +561,13 @@ class HomeViewModel internal constructor(
     private fun refreshPersonalizedRails() {
         val owner = currentReleaseOwner()
         val historyOwner = repo.continueWatchingOwner()
-        val cwPermit = currentContinueWatchingPermit()
         val generation = ++personalizedGeneration
         if (applyReleaseCalendar(releaseCalendar.activate(owner))) publishHome()
         val rows = baseRows
         personalizedJob?.cancel()
+        // Refresh independently: the calendar and other rails need not wait for artwork.
+        refreshContinueWatchingOnFocus()
         personalizedJob = scope.launch {
-            // Publish service state immediately; it does not wait for unrelated library/provider rails.
-            val selectedWork = async { refreshSelectedContinueWatching(cwPermit, generation) }
             val libraryWork = async { repo.library() }
             val addonsWork = async { repo.installedAddons() }
             val libraryResult = libraryWork.await()
@@ -591,7 +612,6 @@ class HomeViewModel internal constructor(
             }
             val upcoming = releaseWork.await()
             val trakt = traktWork.await()
-            selectedWork.await()
             val simkl = simklWork.await()
             val media = mediaServerWork.await()
             if (!requestIsCurrent()) return@launch
@@ -665,14 +685,18 @@ class HomeViewModel internal constructor(
     }
 
     private fun clearSelectedContinueWatching() {
+        continueWatchingRefresh.clear()
+        publishedPauses = null
+        publishedPauseFailure = null
         traktContinueWatching.clear(); simklContinueWatching.clear()
         traktContinueWatchingItems = emptyList(); acceptedContinueWatchingPermit = null; continueWatchingPermitToken = null
         val source = currentContinueWatchingPermit().selection.source
         continueWatchingStatus = if (source == ContinueWatchingSource.LOCAL) null else "Loading ${source.label} Continue Watching…"
     }
 
-    private suspend fun refreshSelectedContinueWatching(permit: ContinueWatchingPermit, generation: Long) {
-        fun current() = generation == personalizedGeneration && permit == currentContinueWatchingPermit()
+    private suspend fun refreshSelectedContinueWatching(permit: ContinueWatchingPermit) {
+        val context = kotlinx.coroutines.currentCoroutineContext()
+        fun current() = context.isActive && permit == currentContinueWatchingPermit()
         if (!current()) return
         val source = permit.selection.source
         if (source == ContinueWatchingSource.LOCAL) {
@@ -697,9 +721,17 @@ class HomeViewModel internal constructor(
             acceptedContinueWatchingPermit = null; continueWatchingPermitToken = null; publishHome()
         }
         val (items, failure) = when (source) {
-            ContinueWatchingSource.TRAKT -> traktContinueWatching.refresh(true).let { it.items to it.errorMessage }
-            ContinueWatchingSource.SIMKL -> simklContinueWatching.refresh(true).let { it.items to it.errorMessage }
+            ContinueWatchingSource.TRAKT -> traktContinueWatching.refresh(true, permit.selection.window).let { it.items to it.errorMessage }
+            ContinueWatchingSource.SIMKL -> simklContinueWatching.refresh(true, permit.selection.window).let { it.items to it.errorMessage }
             else -> emptyList<MetaItem>() to null
+        }
+        if (!current()) return
+        // A page arriving during the cache interval must not recreate every tap admission.
+        // Date windows can shrink as the clock advances, even for the same pause list.
+        if (permit.selection.window.cap != null && acceptedContinueWatchingPermit == permit &&
+            publishedPauses === items && publishedPauseFailure == failure) return
+        val visible = withContext(Dispatchers.Default) {
+            boundContinueWatching(items, permit.selection.window, System.currentTimeMillis())
         }
         if (!current()) return
         val token = continueWatchingPermitToken?.takeIf { acceptedContinueWatchingPermit == permit }
@@ -709,8 +741,10 @@ class HomeViewModel internal constructor(
             com.vortx.android.home.continueWatchingPermitIsCurrent(permit, currentContinueWatchingPermit(), renderedOwner,
                 token, continueWatchingPermitToken) && acceptedContinueWatchingPermit == permit
         }
-        traktContinueWatchingItems = items.map { com.vortx.android.home.continueWatchingItemWithAdmission(it, token, admission) }
-        continueWatchingStatus = failure ?: if (items.isEmpty()) "No titles in progress on ${source.label}." else null
+        publishedPauses = items
+        publishedPauseFailure = failure
+        traktContinueWatchingItems = visible.map { com.vortx.android.home.continueWatchingItemWithAdmission(it, token, admission) }
+        continueWatchingStatus = failure ?: if (visible.isEmpty()) "No titles in progress on ${source.label}." else null
         publishHome()
     }
 
@@ -782,8 +816,22 @@ class HomeViewModel internal constructor(
     /** Home re-entry is a read-only refresh; provider models retain their activities-first throttle. */
     fun refreshContinueWatchingOnFocus() {
         val permit = currentContinueWatchingPermit()
-        val generation = personalizedGeneration
-        scope.launch { refreshSelectedContinueWatching(permit, generation) }
+        val changed = continueWatchingRefresh.permit?.let { it != permit } == true
+        if (changed) clearSelectedContinueWatching()
+        if (!homeOwnerReady(permit)) return
+        if (changed) publishHome()
+        continueWatchingRefresh.start(scope, permit, renderedOwner) { refreshSelectedContinueWatching(permit) }
+    }
+
+    // Auth or profile changes can precede the next Home emission. Retire the old
+    // board now and reject queued pages from it while the new board is loading.
+    private fun homeOwnerReady(permit: ContinueWatchingPermit): Boolean {
+        // Preview has no profile binding. Disconnected sessions are handled before reduction.
+        val profileBound = continueWatchingPreferences != null && permit.owner.usesEngineHistory &&
+            continueWatchingOwnerIsKnown(permit.owner, permit.owner.profileId)
+        if (renderedOwner == permit.owner && (!profileBound || permit.profileId == permit.owner.profileId)) return true
+        if (_state.value is UiState.Success) _state.value = UiState.Loading
+        return false
     }
 
     private fun currentReleaseBoundary() = ReleaseCalendarBoundary(
@@ -915,6 +963,8 @@ class HomeViewModel internal constructor(
 
     private fun publishHome() {
         if (renderedOwner == null) return
+        val permit = currentContinueWatchingPermit()
+        if (!homeOwnerReady(permit)) return
         // Revoke pending providers before painting a replacement base, even while Library is still loading.
         if (suggestionPermit != null && (pendingContinueWatchingDismissals.isNotEmpty() ||
                 suggestionHistory != baseRows.firstOrNull { it.id == HomeRail.CONTINUE_CATALOG_ID }?.items.orEmpty())) {
@@ -930,7 +980,6 @@ class HomeViewModel internal constructor(
         val watched = if (ticket?.watched == true) becauseYouWatchedRail else null
         val topRows = withTopPicksRail(baseRows, picks)
         val becauseRows = withBecauseYouWatchedRail(topRows, watched)
-        val permit = currentContinueWatchingPermit()
         val local = permit.selection.source == ContinueWatchingSource.LOCAL
         if (local && renderedOwner == permit.owner && acceptedContinueWatchingPermit != permit) {
             acceptedContinueWatchingPermit = permit; continueWatchingPermitToken = java.util.UUID.randomUUID().toString()

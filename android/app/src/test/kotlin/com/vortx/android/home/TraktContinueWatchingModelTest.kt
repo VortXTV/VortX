@@ -155,6 +155,53 @@ class TraktContinueWatchingModelTest {
         assertTrue(rows.last().readOnly)
     }
 
+    @Test
+    fun `newer same-session fetch survives a late success or failure`() = runBlocking {
+        for (fail in listOf(false, true)) {
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val source = FakeSource(response = if (fail) Result.failure(IllegalStateException("late"))
+                else Result.success(listOf(item("tt-old"))))
+            val model = TraktContinueWatchingModel(source)
+            source.beforeReturn = { entered.complete(Unit); release.await() }
+            val pending = async { model.refresh(true) }
+            entered.await()
+            source.beforeReturn = null
+            source.response = Result.success(listOf(item("tt-new")))
+            assertEquals("tt-new", model.refresh(true).items.single().id)
+            release.complete(Unit)
+            val late = pending.await()
+            assertEquals("tt-new", late.items.single().id)
+            assertEquals(null, late.errorMessage)
+            assertEquals("tt-new", model.refresh(true).items.single().id)
+            assertEquals(2, source.fetches)
+        }
+    }
+
+    @Test
+    fun `a backwards clock cannot keep yesterday's paused title fresh`() = runBlocking {
+        var now = 20_000L
+        val source = FakeSource(response = Result.success(listOf(item("tt-old"))))
+        val model = TraktContinueWatchingModel(source) { now }
+        assertEquals("tt-old", model.refresh(true).items.single().id)
+        source.response = Result.success(listOf(item("tt-new")))
+        now = 1_000L
+        assertEquals("tt-new", model.refresh(true).items.single().id)
+    }
+
+    @Test
+    fun `cancelled fetch that returns normally must not seed the cache`() = runBlocking {
+        val source = FakeSource(response = Result.success(listOf(item("tt-old"))))
+        val model = TraktContinueWatchingModel(source)
+        source.beforeReturn = { kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.cancel() }
+        val pending = async { model.refresh(true) }
+        pending.join()
+        assertTrue(pending.isCancelled)
+        source.beforeReturn = null
+        source.response = Result.success(listOf(item("tt-new")))
+        assertEquals("tt-new", model.refresh(true).items.single().id)
+    }
+
     private class FakeSource(
         var epoch: Long? = 1L,
         var enabled: Boolean = true,
@@ -166,10 +213,11 @@ class TraktContinueWatchingModelTest {
         override fun sessionEpoch(): Long? = epoch
         override fun toggleRevision(): Long = toggleRevision
         override fun isEnabled(): Boolean = enabled
-        override suspend fun fetch(expectedEpoch: Long): Result<List<MetaItem>> {
+        override suspend fun fetch(expectedEpoch: Long, window: ContinueWatchingWindow, nowMillis: Long): Result<List<MetaItem>> {
             fetches += 1
+            val snapshot = response
             beforeReturn?.invoke()
-            return response
+            return snapshot
         }
     }
 
