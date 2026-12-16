@@ -22,9 +22,15 @@ internal class MovieTorrentFile private constructor(
     val quality: String,
     private val needsChoice: Boolean,
 ) {
+    /** A sibling cannot inherit a different file's hash or track claims. */
+    fun playbackMetadata(source: StreamSource) = source.copy(
+        title = name, description = null, quality = quality, filename = name, videoHash = null, videoSize = bytes,
+    )
+
     companion object {
         private val media = Regex("""(?i)\.(?:mp4|m4v|mkv|avi|mov|webm|mpg|mpeg|m2ts|ts|wmv|ogv)$""")
-        private val extra = Regex("""(?i)(?:^|[^\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?|extras?|bonus)\d*(?![\p{L}\p{N}])|(?:^|[^a-z0-9])(?:s\d{1,3}[ ._-]*e\d{1,4}|\d{1,2}x\d{1,3})(?!\d)""")
+        private val extra = Regex("""(?i)(?:^|[^\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?|extras?|bonus)\d*(?![\p{L}\p{N}])""")
+        private val episode = Regex("""(?i)(?:^|[^a-z0-9])(?:s\d{1,3}[ ._-]*e\d{1,4}|\d{1,2}x\d{1,3})(?!\d)""")
         private val unsafe = Regex("""[\\\p{Cc}\u202a-\u202e\u2066-\u2069]|(?:^|/)[A-Za-z]:""")
         private val height = Regex("""(?:^|[^a-z0-9])(4k|uhd|(?:\d{3,5}[x×])?(?:2160|1440|1080|720|576|540|480|360|240)[pi]?)(?![a-z0-9]|\s*(?:kb|mb|gb|tb|seeders?)\b)""")
         private fun heights(text: String): Set<String> = height.findAll(
@@ -36,7 +42,7 @@ internal class MovieTorrentFile private constructor(
             }
         }.toSet()
 
-        fun checked(bytes: ByteArray, hash: String, source: StreamSource): List<MovieTorrentFile> = try {
+        fun checked(bytes: ByteArray, hash: String, source: StreamSource, magnet: Boolean = false): List<MovieTorrentFile> = try {
             require(bytes.size in 1..1024 * 1024 && Regex("[a-f0-9]{40}").matches(hash))
             val root = OHJson.Obj(bytes)
             require(root.text("infoHash").equals(hash, ignoreCase = true))
@@ -54,8 +60,9 @@ internal class MovieTorrentFile private constructor(
                     val path = file["path"]?.let(OHJson::text) ?: name
                     require(path.length <= 4096 && !unsafe.containsMatchIn(path) && path.substringAfterLast('/') == name &&
                         path.split('/').none { it.isBlank() || it == "." || it == ".." })
-                    if (length == 0L || !media.containsMatchIn(name) ||
-                        extra.containsMatchIn(Normalizer.normalize(path, Normalizer.Form.NFKC))) return@forEachIndexed
+                    val normalized = Normalizer.normalize(path, Normalizer.Form.NFKC)
+                    if (length == 0L || !media.containsMatchIn(name) || extra.containsMatchIn(normalized) ||
+                        (!magnet && episode.containsMatchIn(normalized))) return@forEachIndexed
                     require(size < 64)
                     val actual = heights(path)
                     val different = declared != null && declared.replace('\\', '/') != path && declared != name
@@ -70,7 +77,7 @@ internal class MovieTorrentFile private constructor(
 }
 
 /** Only a mounted movie or magnet Play may present a choice. No process-wide or saved file grant. */
-internal class MovieFileChooser : AbstractCoroutineContextElement(Key) {
+internal class MovieFileChooser(val magnet: Boolean = false) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<MovieFileChooser>
     class Prompt(val files: List<MovieTorrentFile>) {
         internal val result = CompletableDeferred<MovieTorrentFile?>()
@@ -132,9 +139,9 @@ internal suspend fun resolveMovieFile(
         check(retained() && admitted() && retained()) { "Movie selection changed. Choose the source again." }
     }
     checkCurrent()
-    val files = MovieTorrentFile.checked(manifest(), hash, source)
+    val files = MovieTorrentFile.checked(manifest(), hash, source, chooser.magnet)
     checkCurrent()
-    val chosen = chooser.choose(files, retained)
+    val chosen = chooser.choose(files) { retained() && admitted() && retained() }
     checkCurrent()
     return chosen
 }

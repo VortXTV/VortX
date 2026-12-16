@@ -151,6 +151,7 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
         val server = if (source.isTorrent) StreamingServerSelectionStore.instance(context).movieSelection() else null
         val selectedServer = server?.first
         val direct = nativeDirectPlayable(source)
+        var playbackMetadata = source
         val retry = currentCoroutineContext()[ProviderRenewal]
         var localAdmission: (() -> Boolean)? = direct?.takeIf { it.communityJsTransport }?.let { it::providerIsCurrent }
         val playable = when {
@@ -253,6 +254,7 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                             StreamingServerTransport.movieManifest(selectedServer, local, hash) { retained() && admitted() }
                         }
                         localAdmission = ::retained
+                        playbackMetadata = file.playbackMetadata(source)
                         return file
                     }
                     if (selectedServer != null) {
@@ -298,7 +300,7 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
         val provider = currentCoroutineContext()[ProviderSource]
         return playable.copy(providerRenewal = retry ?: provider?.renewal,
             providerAdmission = mediaAdmission(provider?.admission, localAdmission, playbackIsCurrent),
-            isDolbyVision = StreamRanking.isDolbyVision(source), isAtmos = StreamRanking.isAtmos(source),
-            subtitleMetadata = SubtitleRequestMetadata(source.filename, source.videoHash, source.videoSize))
+            isDolbyVision = StreamRanking.isDolbyVision(playbackMetadata), isAtmos = StreamRanking.isAtmos(playbackMetadata),
+            subtitleMetadata = SubtitleRequestMetadata(playbackMetadata.filename, playbackMetadata.videoHash, playbackMetadata.videoSize))
     }
 }

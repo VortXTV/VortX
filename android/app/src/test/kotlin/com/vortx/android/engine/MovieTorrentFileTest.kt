@@ -137,6 +137,56 @@ class MovieTorrentFileTest {
         assertTrue(runCatching { local.read { fail("Retired listener was read") } }.isFailure)
     }
 
+    @Test fun selectedSiblingUsesOnlyItsOwnPlaybackMetadata() {
+        val previous = source.copy(title = "Original Dolby Vision Atmos", filename = "Original.mkv",
+            videoHash = "other", videoSize = 99)
+        val chosen = files("$film,$other", previous).last().playbackMetadata(previous)
+        assertEquals("Other.mp4", chosen.filename)
+        assertNull(chosen.videoHash)
+        assertEquals(30L, chosen.videoSize)
+        assertFalse(StreamRanking.isDolbyVision(chosen))
+        assertFalse(StreamRanking.isAtmos(chosen))
+    }
+
+    @Test fun linkRetirementReleasesBusyButNeverConsumesCoroutineCancellation() = runBlocking {
+        var working = true
+        val expired = com.vortx.android.ui.search.resolvePlayLinkChoice({
+            throw kotlinx.coroutines.CancellationException("retired")
+        }) { working = false }
+        assertTrue(expired.isFailure)
+        assertFalse(working)
+        working = true
+        val held = async(start = CoroutineStart.UNDISPATCHED) {
+            com.vortx.android.ui.search.resolvePlayLinkChoice({ kotlinx.coroutines.awaitCancellation() }) { working = false }
+        }
+        held.cancelAndJoin()
+        assertTrue(held.isCancelled)
+        assertFalse(working)
+    }
+
+    @Test fun aUserMagnetCanListAnEpisodeButNoMovieCanBorrowIt() {
+        val data = """{"infoHash":"$hash","files":[${film.replace("Folder", "S01E01")}]}""".toByteArray()
+        assertTrue(MovieTorrentFile.checked(data, hash, source).isEmpty())
+        assertEquals(1, MovieTorrentFile.checked(data, hash, source, magnet = true).size)
+    }
+
+    @Test fun withdrawingTheSourceClosesEvenAnUntouchedDialog() = runBlocking {
+        var listed = true
+        val chooser = MovieFileChooser()
+        val held = async(start = CoroutineStart.UNDISPATCHED) {
+            resolveMovieFile(source, hash, chooser, { true }, { listed }) {
+                """{"infoHash":"$hash","files":[$film,$other]}""".toByteArray()
+            }
+        }
+        assertNotNull(chooser.shown.value)
+        listed = false
+        try {
+            kotlinx.coroutines.withTimeoutOrNull(1_500) { held.join() }
+            assertNull(chooser.shown.value)
+            assertTrue(held.isCancelled)
+        } finally { held.cancelAndJoin() }
+    }
+
     @Test fun lateOrForeignAnswersCannotChooseForTheNextAttempt() = runBlocking {
         val chooser = MovieFileChooser()
         val options = files("$film,$other")
