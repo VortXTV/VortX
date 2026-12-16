@@ -1116,15 +1116,30 @@ private struct PlayerBottomBarLayout: View {
     }
 }
 
-/// Pinch is a mode change on the existing engine, never a scale transform on the player UI.
-private enum PlayerVideoSizeGesturePolicy {
-    static func mode(scale: CGFloat, current: String, enabled: Bool, locked: Bool, panelOpen: Bool) -> String? {
-        guard enabled, !locked, !panelOpen, scale.isFinite, scale > 0 else { return nil }
-        let requested: String
-        if scale >= 1.08 { requested = "fill" }
-        else if scale <= 0.92 { requested = "original" }
-        else { return nil }
-        return requested == current ? nil : requested
+/// Pinch is a mode change for this picture only. It never rewrites the saved aspect setting.
+/// Recognizer samples are cumulative from contact, not deltas from the preceding sample.
+private struct PlayerVideoSizeGesturePolicy<Owner: Equatable> {
+    private var owner: Owner?
+    private var committed: CGFloat = 1
+    private var active = false
+
+    mutating func begin(for owner: Owner) {
+        if self.owner != owner { committed = 1 }
+        self.owner = owner
+        active = true
+    }
+
+    mutating func update(_ scale: CGFloat, for owner: Owner, commit: Bool = false) -> CGFloat? {
+        guard active, self.owner == owner, scale.isFinite, scale > 0 else { return nil }
+        let next = min(3, max(1, committed * scale))
+        if commit { committed = next; active = false }
+        return next
+    }
+
+    mutating func cancel() -> (owner: Owner, scale: CGFloat)? {
+        guard active, let owner else { return nil }
+        active = false
+        return (owner, committed)
     }
 }
 
@@ -1190,6 +1205,7 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
     private var swipeOwned = false
     private var tapDelivered = false
     private var pinchDelivered = false
+    private(set) var pinchInterrupted = false
 
     mutating func began(_ touches: Set<TouchID>) -> UInt64 {
         guard !touches.isEmpty else { return cycle }
@@ -1200,8 +1216,12 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
             swipeOwned = false
             tapDelivered = false
             pinchDelivered = false
+            pinchInterrupted = false
+        } else if multiTouchOwned {
+            pinchInterrupted = true
         }
         activeTouches.formUnion(touches)
+        if activeTouches.count > 2 { pinchInterrupted = true }
         if activeTouches.count > 1 { multiTouchOwned = true }
         return cycle
     }
@@ -1223,13 +1243,13 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
     }
 
     mutating func claimPinch() -> UInt64? {
-        guard cycle != 0, !swipeOwned else { return nil }
+        guard cycle != 0, !swipeOwned, !pinchInterrupted else { return nil }
         multiTouchOwned = true
         return cycle
     }
 
     mutating func consumePinch(_ expectedCycle: UInt64) -> Bool {
-        guard expectedCycle == cycle, multiTouchOwned, !pinchDelivered else { return false }
+        guard expectedCycle == cycle, multiTouchOwned, !pinchDelivered, !pinchInterrupted else { return false }
         pinchDelivered = true
         return true
     }
@@ -1300,6 +1320,14 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
     }
 }
 
+/// A native retry can retain its logical load token and install a different AVPlayerItem.
+private struct PlayerPictureZoomOwner: Equatable {
+    let engine: ObjectIdentifier
+    let token: PlayerLoadToken
+    let mount: UInt64
+    let aspectRevision: UInt64
+}
+
 @MainActor private struct PlayerVideoInteractionSurface: UIViewRepresentable {
     let locked: Bool
     let pinchEnabled: Bool
@@ -1312,7 +1340,8 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
     let adjust: (PlayerLoadToken, PlayerPictureAdjustment.Side, UIScreen, Double) -> Void
     let seek: (PlayerLoadToken, Int) -> Void
     let onTap: () -> Void
-    let onPinch: (CGFloat) -> Void
+    let zoomOwner: PlayerPictureZoomOwner?
+    let onPinch: (PlayerPictureZoomOwner, CGFloat, Bool) -> Bool
     /// A hold is due; the player decides the speeds. Returns false when the player turned the hold down, so
     /// the press stays a tap.
     let onHoldBegan: () -> Bool
@@ -1356,11 +1385,12 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         context.coordinator.swipe = swipe
         context.coordinator.wheel = wheel
         context.coordinator.picture = view
-        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.cancelAdjustment),
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.cancelTouches),
             name: UIApplication.willResignActiveNotification, object: nil)
         view.began = { [weak coordinator = context.coordinator] touches in
             guard let coordinator else { return }
             coordinator.tapCycle = coordinator.ownership.began(touches)
+            if coordinator.ownership.pinchInterrupted { coordinator.cancelPinch() }
             if coordinator.adjustment != nil { coordinator.cancelAdjustment() }
         }
         view.finished = { [weak coordinator = context.coordinator] touches in
@@ -1376,8 +1406,16 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
     }
 
     func updateUIView(_ view: TouchView, context: Context) {
-        // Refresh callbacks BEFORE toggling recognition, since disabling a live pinch cancels it.
+        // A new playback owner or manual aspect choice retires the old contacts. The aspect
+        // selection has already reset the engine, so never replay a pending preview over it.
         let coordinator = context.coordinator
+        if coordinator.zoomOwner != zoomOwner {
+            coordinator.zoom = .init()
+            coordinator.zoomOwner = zoomOwner
+            coordinator.cancelPinch()
+        } else if coordinator.inputOwner != inputOwner || !pinchEnabled || locked {
+            coordinator.cancelPinch()
+        }
         coordinator.onTap = onTap
         coordinator.onPinch = onPinch
         coordinator.onHoldBegan = onHoldBegan
@@ -1412,11 +1450,11 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         coordinator.adjust = nil
         coordinator.seek = nil
         coordinator.ownership.invalidate()
-        coordinator.pinchCycle = nil
+        coordinator.cancelPinch()
         if coordinator.holdCycle != nil { coordinator.onHoldEnded() }
         coordinator.holdCycle = nil
         coordinator.onTap = {}
-        coordinator.onPinch = { _ in }
+        coordinator.onPinch = { _, _, _ in false }
         coordinator.onHoldBegan = { false }
         coordinator.onHoldEnded = {}
         view.began = nil
@@ -1476,7 +1514,9 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         var locked = false
         var pinchEnabled = false
         var onTap: () -> Void = {}
-        var onPinch: (CGFloat) -> Void = { _ in }
+        var zoom = PlayerVideoSizeGesturePolicy<PlayerPictureZoomOwner>()
+        var zoomOwner: PlayerPictureZoomOwner?
+        var onPinch: (PlayerPictureZoomOwner, CGFloat, Bool) -> Bool = { _, _, _ in false }
         var onHoldBegan: () -> Bool = { false }
         var onHoldEnded: () -> Void = {}
 
@@ -1497,7 +1537,12 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
             return scene.screen
         }
 
-        @objc func cancelAdjustment() {
+        @objc func cancelTouches() {
+            cancelPinch()
+            cancelAdjustment()
+        }
+
+        func cancelAdjustment() {
             adjustment = nil
             wheelOwner = nil
             picture?.showAdjustment(nil)
@@ -1582,19 +1627,43 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
             onTap() // The current caller chooses toggle versus locked unlock-chip behavior.
         }
 
+        func cancelPinch() {
+            guard pinchCycle != nil else { return }
+            pinchCycle = nil
+            if let before = zoom.cancel() { _ = onPinch(before.owner, before.scale, true) }
+            picture?.showAdjustment(nil)
+        }
+
+        private func updateZoom(_ recognizer: UIPinchGestureRecognizer, commit: Bool) {
+            guard attached, pinchEnabled, !locked, let pinchCycle, pinchCycle == ownership.cycle,
+                  let owner = zoomOwner, owner.token == inputOwner, activeScreen != nil,
+                  commit || recognizer.numberOfTouches == 2,
+                  let scale = zoom.update(recognizer.scale, for: owner),
+                  onPinch(owner, scale, false) else { cancelPinch(); return }
+            if commit {
+                _ = zoom.update(recognizer.scale, for: owner, commit: true)
+                self.pinchCycle = nil
+                picture?.showAdjustment(nil)
+            } else {
+                picture?.showAdjustment("\(Int((scale * 100).rounded()))%")
+            }
+        }
+
         @objc func pinched(_ recognizer: UIPinchGestureRecognizer) {
             switch recognizer.state {
             case .began:
+                guard recognizer.numberOfTouches == 2, let owner = zoomOwner, owner.token == inputOwner else { return }
                 pinchCycle = ownership.claimPinch()
+                guard pinchCycle != nil else { return }
+                zoom.begin(for: owner)
+                updateZoom(recognizer, commit: false)
             case .changed:
-                break // Ownership remains with this cycle, without repeated engine actions.
+                updateZoom(recognizer, commit: false)
             case .ended:
-                defer { pinchCycle = nil }
-                guard attached, pinchEnabled, !locked, let pinchCycle,
-                      ownership.consumePinch(pinchCycle) else { return }
-                onPinch(recognizer.scale) // Existing size policy still validates scale/current mode.
+                guard let pinchCycle, ownership.consumePinch(pinchCycle) else { cancelPinch(); return }
+                updateZoom(recognizer, commit: true)
             case .cancelled, .failed:
-                pinchCycle = nil // Do not reset touch-cycle ownership here.
+                cancelPinch()
             default:
                 break
             }
@@ -2506,6 +2575,9 @@ struct PlayerScreen: View {
     @State private var isLocked = false
     @State private var touchOptionsVisible = false
     @State private var videoSizeNotice: String?
+    #if os(iOS)
+    @State private var zoomRevision: UInt64 = 0
+    #endif
     /// The transient unlock affordance a locked player shows on tap; auto-hides after a few seconds.
     @State private var unlockChipVisible = false
     @State private var unlockChipHideTask: Task<Void, Never>?
@@ -3680,7 +3752,7 @@ struct PlayerScreen: View {
                 pointerSeekEnabled: !effectivelyLive && duration.isFinite && duration > 0 && isSeekable,
                 adjust: applyPictureAdjustment, seek: seekFromPointer,
                 onTap: { if isLocked { revealUnlockChip() } else { toggleControls() } },
-                onPinch: handleVideoPinch,
+                zoomOwner: pictureZoomOwner, onPinch: handleVideoPinch,
                 onHoldBegan: { beginHoldSpeed() },
                 onHoldEnded: { endHoldSpeed() })
                 .modifier(PlayerKeyboardShortcuts(handle: handlePlayerKeyboardAction))
@@ -11580,16 +11652,26 @@ struct PlayerScreen: View {
         _ = handlePlayerKeyboardAction(step > 0 ? .seekForward : .seekBackward, false)
     }
 
-    private var touchPinchEnabled: Bool {
-        !isLocked && panel == nil && !touchOptionsVisible && !showExternalChooser &&
-        !showShare && !loadFailed && !scrubbing
+    private var pictureZoomOwner: PlayerPictureZoomOwner? {
+        guard let player = coordinator.player, let token = player.activeLoadToken else { return nil }
+        return PlayerPictureZoomOwner(engine: ObjectIdentifier(player), token: token,
+            mount: (player as? AVPlayerEngineController)?.currentItemGeneration ?? 0, aspectRevision: zoomRevision)
     }
 
-    private func handleVideoPinch(_ scale: CGFloat) {
-        guard let mode = PlayerVideoSizeGesturePolicy.mode(
-            scale: scale, current: coordinator.player?.videoSizeMode ?? videoSize,
-            enabled: touchPinchEnabled, locked: isLocked, panelOpen: panel != nil) else { return }
-        applyVideoSize(mode)
+    private var touchPinchEnabled: Bool {
+        guard !isLocked, panel == nil, !touchOptionsVisible, !showExternalChooser,
+              !showShare, !loadFailed, !scrubbing, !playbackExited, pictureInputOwner != nil else { return false }
+        if let av = coordinator.player as? AVPlayerEngineController {
+            return !av.isPictureInPictureActive && !av.isPictureInPictureTransitioning && !av.player.isExternalPlaybackActive
+        }
+        return true
+    }
+
+    private func handleVideoPinch(_ owner: PlayerPictureZoomOwner, _ scale: CGFloat, _ restoring: Bool) -> Bool {
+        guard let player = coordinator.player, pictureZoomOwner == owner,
+              restoring || (touchPinchEnabled && pictureInputOwner == owner.token) else { return false }
+        player.setPictureZoom(scale)
+        return true
     }
     #endif
 
@@ -11651,7 +11733,9 @@ struct PlayerScreen: View {
         videoSize = mode
         coordinator.player?.setVideoSize(mode)
         #if os(iOS)
-        videoSizeNotice = mode == "fill" ? "Fill · pinch in to fit" : mode == "stretch" ? "Stretch" : "Fit · pinch out to fill"
+        zoomRevision &+= 1
+        coordinator.player?.setPictureZoom(1)
+        videoSizeNotice = mode == "fill" ? "Fill" : mode == "stretch" ? "Stretch" : "Fit"
         #endif
         scheduleHide()
     }

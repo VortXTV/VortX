@@ -331,25 +331,30 @@ enum PlayerBottomBarConstructionProbe {
     }
 
     static func verifyPinchPolicy() {
-        for current in ["original", "fill", "stretch"] {
-            for scale: CGFloat in [0.7, 0.92, 1, 1.08, 1.4, .nan, .infinity, -1] {
-                for enabled in [false, true] {
-                    for locked in [false, true] {
-                        for panelOpen in [false, true] {
-                            let mode = PlayerVideoSizeGesturePolicy.mode(scale: scale, current: current,
-                                enabled: enabled, locked: locked, panelOpen: panelOpen)
-                            if !enabled || locked || panelOpen || !scale.isFinite || scale <= 0 || scale == 1 {
-                                precondition(mode == nil)
-                            } else if scale > 1 {
-                                precondition(mode == (current == "fill" ? nil : "fill"))
-                            } else {
-                                precondition(mode == (current == "original" ? nil : "original"))
-                            }
-                        }
-                    }
-                }
-            }
+        var zoom = PlayerVideoSizeGesturePolicy<Int>()
+        precondition(zoom.update(1.2, for: 1) == nil)
+        zoom.begin(for: 1)
+        precondition(zoom.update(1.25, for: 1) == 1.25)
+        precondition(zoom.update(1.5, for: 1) == 1.5)
+        precondition(zoom.update(8, for: 1) == 3)
+        precondition(zoom.update(2, for: 1, commit: true) == 2)
+        precondition(zoom.update(2, for: 1, commit: true) == nil)
+        zoom.begin(for: 1)
+        precondition(zoom.update(0.75, for: 1) == 1.5)
+        precondition(zoom.cancel()?.scale == 2)
+        precondition(zoom.cancel() == nil)
+        for invalid in [CGFloat.nan, .infinity, 0, -1] {
+            zoom.begin(for: 1)
+            precondition(zoom.update(invalid, for: 1) == nil)
+            precondition(zoom.cancel()?.scale == 2)
         }
+        zoom.begin(for: 1)
+        precondition(zoom.update(0.25, for: 1, commit: true) == 1)
+        zoom.begin(for: 1)
+        precondition(zoom.update(1.5, for: 2) == nil)
+        precondition(zoom.update(2, for: 1, commit: true) == 2)
+        zoom.begin(for: 2)
+        precondition(zoom.update(1.25, for: 2, commit: true) == 1.25)
     }
 
     static func verifyPreviewExit() {

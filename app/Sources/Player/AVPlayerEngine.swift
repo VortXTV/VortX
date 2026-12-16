@@ -1241,6 +1241,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // MARK: Loading + transport
 
     func invalidateLoadToken() {
+        #if os(iOS)
+        setPictureZoom(1)
+        #endif
         retireSubtitleContributionLoad()
         retireSubtitleAlignment(cause: .successor)
         nextVideoRemuxInput = nil
@@ -3516,6 +3519,18 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         syncSubtitleVideoInset()   // gravity change moves the picture: re-seat the external-cue overlay over it
     }
 
+    #if os(iOS)
+    func setPictureZoom(_ scale: CGFloat) {
+        guard let layer = playerLayer, scale.isFinite, (1...3).contains(scale),
+              layer.affineTransform().a != scale else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale))
+        CATransaction.commit()
+        syncSubtitleVideoInset()
+    }
+    #endif
+
     /// Re-seat the external-subtitle overlay above the bottom of the actual picture. `videoRect` reflects the
     /// current gravity synchronously, so the letterbox bar height (host-bottom to picture-bottom) is exact here.
     /// The host view also calls this on layout; this call catches a gravity change that does not trigger a layout.
@@ -3523,7 +3538,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard let layer = playerLayer, let overlay = subtitleOverlay else { return }
         let video = layer.videoRect
         guard video.height > 0, layer.bounds.height > 0 else { return }
-        overlay.setVideoBottomInset(max(0, layer.bounds.maxY - video.maxY))
+        let crop = video.height * (layer.affineTransform().d - 1) / 2
+        overlay.setVideoBottomInset(max(0, layer.bounds.maxY - video.maxY - crop))
     }
     private static func gravity(for mode: String) -> AVLayerVideoGravity {
         switch mode {

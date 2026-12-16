@@ -139,6 +139,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
         let admission = nextNativeMediaAdmission
         nextNativeMediaAdmission = nil
         guard admission?() != false else { return PlayerLoadToken() }
+        #if os(iOS)
+        setPictureZoom(1)
+        #endif
         let token = loadToken ?? PlayerLoadToken()
         // Configuration belongs to this issue, including an issue that cannot start.
         let start = !live && resumeOriginSeconds > 0 ? NSNumber(value: resumeOriginSeconds) : nil
@@ -300,6 +303,13 @@ final class AetherEngineController: NSObject, PlayerEngine {
         replaceSidecarFile(with: nil); externalRecords.removeAll()
         subtitleOverlay.setText(nil)
     }
+
+    #if os(iOS)
+    func setPictureZoom(_ scale: CGFloat) {
+        guard let video = player?.view, scale.isFinite, (1...3).contains(scale) else { return }
+        video.transform = CGAffineTransform(scaleX: scale, y: scale)
+    }
+    #endif
 
     func setVideoSize(_ mode: String) {
         videoSizeMode = mode

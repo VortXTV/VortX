@@ -108,6 +108,7 @@ struct AetherEngineView: PlatformViewRepresentable {
 
         override init(frame: CGRect) {
             super.init(frame: frame)
+            clipsToBounds = true
             backgroundColor = .black
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }

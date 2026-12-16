@@ -2220,6 +2220,9 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func invalidateLoadToken() {
+        #if os(iOS)
+        setPictureZoom(1)
+        #endif
         #if os(macOS)
         resetMacVolumeBoost()
         #endif
@@ -2645,6 +2648,9 @@ final class MPVMetalViewController: PlatformViewController {
         guard admitsNativeLoad(url, preserving: preservingSeekEOFRecovery) else { return PlayerLoadToken() }
         #if os(macOS)
         guard resetMacVolumeBoost() else { return PlayerLoadToken() }
+        #endif
+        #if os(iOS)
+        setPictureZoom(1)
         #endif
         // Covers internal reloads and the asynchronous trailer continuation as well as UI loads.
         native.retireContributionLoad()
@@ -6577,6 +6583,17 @@ final class MPVMetalViewController: PlatformViewController {
         UserDefaults.standard.set(mode, forKey: "stremiox.videoSize")
         applyVideoSize { self.setString($0, $1) }
     }
+
+    #if os(iOS)
+    private var pictureZoom: CGFloat = 1
+
+    func setPictureZoom(_ scale: CGFloat) {
+        guard scale.isFinite, (1...3).contains(scale), scale != pictureZoom else { return }
+        pictureZoom = scale
+        // mpv uses powers of two and keeps its subtitle renderer outside this transform.
+        setString("video-zoom", String(log2(Double(scale))))
+    }
+    #endif
 
     /// Apply `videoSizeMode` via `set`, `mpv_set_option_string` before init, `setString` (property)
     /// after, so the mode is realised identically at startup and on every video-output rebuild.

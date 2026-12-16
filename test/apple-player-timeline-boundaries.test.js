@@ -175,7 +175,9 @@ test("pinch owns its multi-touch cycle without also delivering a tap", () => {
         "coordinator.pinch?.isEnabled = pinchEnabled && !locked", "coordinator.ownership.invalidate()",
         "ownership.consumeTap(tapCycle)", "pinchCycle = ownership.claimPinch()",
         "guard attached, pinchEnabled, !locked, let pinchCycle,",
-        "ownership.consumePinch(pinchCycle)", "onPinch(recognizer.scale)"]) {
+        "ownership.consumePinch(pinchCycle)", "zoom.update(recognizer.scale, for: owner)",
+        "updateZoom(recognizer, commit: false)", "updateZoom(recognizer, commit: true)",
+        "onPinch(owner, scale, false)", "onPinch(before.owner, before.scale, true)"]) {
         assert(interaction.includes(contract), "retained actual touch ownership: " + contract);
     }
     const ownership = section("private struct PlayerVideoTouchPolicy<", "\n}\n");
@@ -189,6 +191,11 @@ test("pinch owns its multi-touch cycle without also delivering a tap", () => {
     }
     const apply = source.slice(source.indexOf("private func applyVideoSize("),
         source.indexOf("private func restartFromBeginning("));
+    assert(apply.includes("coordinator.player?.setPictureZoom(1)"));
+    assert(enabled.includes("pictureZoomOwner == owner"));
+    assert(enabled.includes("pictureInputOwner == owner.token"));
+    assert(enabled.includes("!av.isPictureInPictureActive") && enabled.includes("!av.player.isExternalPlaybackActive"));
+    assert(!enabled.includes("applyVideoSize(mode)"));
     assert(apply.includes("videoSize = mode"));
     assert(apply.includes("coordinator.player?.setVideoSize(mode)"));
     assert(!apply.includes("scaleEffect") && !apply.includes("load("));

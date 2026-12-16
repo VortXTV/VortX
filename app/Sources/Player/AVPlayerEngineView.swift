@@ -151,16 +151,22 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
         view.engine?.stop(); view.engine = nil
     }
 
-    /// A UIView whose backing layer is an AVPlayerLayer (so the video fills + resizes with the view), holding
-    /// a STRONG reference to the engine because `Coordinator.player` is weak.
+    /// The video and captions are siblings so magnification never crops external cues.
     final class AVPlayerLayerHostView: UIView {
+        #if os(iOS)
+        let playerLayer = AVPlayerLayer()
+        #else
         override static var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        #endif
         let subtitleOverlay = SubtitleOverlayView()   // external srt/vtt subs, drawn above the video
         var engine: AVPlayerEngineController?
         override init(frame: CGRect) {
             super.init(frame: frame)
-            // The backing layer IS the AVPlayerLayer; the overlay is a subview, so it renders above the video.
+            #if os(iOS)
+            clipsToBounds = true
+            layer.addSublayer(playerLayer)
+            #endif
             subtitleOverlay.frame = bounds
             subtitleOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             addSubview(subtitleOverlay)
@@ -168,11 +174,20 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
         required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
         override func layoutSubviews() {
             super.layoutSubviews()
+            #if os(iOS)
+            // A transformed CALayer has no stable frame. Keep its unscaled bounds and centre.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer.bounds = CGRect(origin: .zero, size: bounds.size)
+            playerLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            CATransaction.commit()
+            #endif
             // Push the bottom letterbox bar height (host-bottom to picture-bottom, for the current videoGravity)
             // into the subtitle overlay so external cues ride over the picture rather than the black bar.
             let video = playerLayer.videoRect            // picture rect in the layer's coordinate space
             guard video.height > 0, playerLayer.bounds.height > 0 else { return }
-            let bottomBar = max(0, playerLayer.bounds.maxY - video.maxY)
+            let crop = video.height * (playerLayer.affineTransform().d - 1) / 2
+            let bottomBar = max(0, playerLayer.bounds.maxY - video.maxY - crop)
             subtitleOverlay.setVideoBottomInset(bottomBar)
         }
     }
