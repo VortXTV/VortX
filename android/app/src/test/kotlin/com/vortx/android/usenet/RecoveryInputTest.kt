@@ -5,6 +5,16 @@ import org.junit.Test
 import java.security.MessageDigest
 
 class RecoveryInputTest {
+    @Test fun requirementsDescribeTheActualPerFileLimitAndUnsupportedSources() {
+        val size = RecoveryInput.LIMIT / (1024 * 1024)
+        assertEquals(8, size)
+        for (term in listOf("raw MP4 or MKV", "original length", "Archive entries cannot", "verified start",
+                            "missing parts", "matching PAR2", "SHA-256", "Each local file", "$size MiB")) {
+            assertTrue(term, RecoveryInput.requirements.contains(term))
+        }
+        assertTrue(RepairOptIn.PROTECTED_NOTE.contains("unavailable while protected playback is active"))
+    }
+
     private val media = byteArrayOf(0x1a, 0x45, 0xdf.toByte(), 0xa3.toByte()).copyOf(40)
     private val packets = "PAR2\u0000PKT".toByteArray().copyOf(64)
     private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)

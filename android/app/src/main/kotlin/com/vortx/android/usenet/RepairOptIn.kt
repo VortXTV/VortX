@@ -16,6 +16,8 @@ import kotlinx.coroutines.flow.asStateFlow
 /** Process-only permission to show the option. Each download still needs a fresh foreground confirmation. */
 internal object RepairOptIn {
     const val FLAG = "usenetDownloadRepair"
+    const val PROTECTED_NOTE = "Download repair is unavailable while protected playback is active. " +
+        "Reopen the app without saved server limits to use repair with unmetered servers."
     class Grant(val account: DebridOwnerToken, val epoch: PlaybackOwnerToken, val viewer: String)
 
     val local = Session { eligible(it.account, it.epoch, it.viewer) }

@@ -51,6 +51,7 @@ import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.usenet.NativeNzbInputs
+import com.vortx.android.usenet.RecoveryInput
 import com.vortx.android.usenet.RepairOptIn
 import com.vortx.android.usenet.UsenetAutomaticUse
 import com.vortx.android.usenet.UsenetLoginResult
@@ -313,6 +314,11 @@ internal fun UsenetServersSettingsScreen(
                 }
             }
             if (showDownloadRepair && renderedOwner != null && features and 4 != 0 && epoch != null && viewer != null &&
+                VortxServer.protectedTrial && RepairOptIn.enabled(RemoteConfig.current()) &&
+                RepairOptIn.viewerCurrent(renderedOwner, epoch, viewer)) {
+                Text(RepairOptIn.PROTECTED_NOTE)
+            }
+            if (showDownloadRepair && renderedOwner != null && features and 4 != 0 && epoch != null && viewer != null &&
                 RepairOptIn.eligible(renderedOwner, epoch, viewer)) {
                 val ready = remember(renderedServers) { NativeNzbInputs.lookupServers(renderedServers).isNotEmpty() }
                 val enabled = RepairOptIn.local.current(grant)
@@ -320,8 +326,9 @@ internal fun UsenetServersSettingsScreen(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(label)
-                        Text("Off on restart or when you change viewer. Choose Repair from a source menu, " +
-                            "then confirm the local video, PAR2 file and original checksum. Leave the app to cancel.")
+                        Text("Choose Repair from a source menu. Leaving the app cancels an active repair. " +
+                            "Permission ends on restart or when you change viewer.")
+                        Text(RecoveryInput.requirements)
                         if (!ready) Text("Use only unmetered, encrypted servers to enable repair.")
                     }
                     Switch(checked = enabled, enabled = enabled || (ready && repairCheck == null),

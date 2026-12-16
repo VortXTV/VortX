@@ -50,6 +50,22 @@ class DebridKeysScreenContractTest {
     }
 
     @Test
+    fun launchAndFileRestrictionsAppearBeforeSelectingEitherRepairDocument() {
+        val settings = readSource("UsenetServersSettingsScreen.kt")
+            .substringAfter("if (showDownloadRepair && renderedOwner != null")
+        val beforeSwitch = settings.substringBefore("val label = \"Allow download repair for this session\"")
+        assertTrue(beforeSwitch.contains("VortxServer.protectedTrial") &&
+            beforeSwitch.contains("RepairOptIn.viewerCurrent(") && beforeSwitch.contains("RepairOptIn.enabled(") &&
+            beforeSwitch.contains("Text(RepairOptIn.PROTECTED_NOTE)"))
+        assertTrue(settings.contains("RepairOptIn.eligible(") && settings.contains("Text(RecoveryInput.requirements)"))
+        val picker = readSource("RecoveryDialog.kt")
+        assertTrue(picker.contains("key(offer) { RecoveryForm("))
+        assertTrue(picker.substringBefore("choose(true)").contains("Text(RecoveryInput.requirements)"))
+        val choose = picker.substringAfter("fun choose(original: Boolean)").substringBefore("chooseRaw.launch(")
+        assertTrue(choose.contains("offer.current") && choose.contains("Lifecycle.State.RESUMED"))
+    }
+
+    @Test
     fun onlyTheSourceMenuWithADocumentPickerEnablesTheSessionRepairSetting() {
         val phone = readSource("../VortXApp.kt")
         val tv = readSource("../tv/TvSettingsScreen.kt")

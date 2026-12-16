@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,6 +48,13 @@ internal fun localRecoveryPicker(context: Context): Boolean =
 internal fun RecoveryDialog(
     offer: RecoveryOffer, dismiss: () -> Unit, confirm: suspend (Uri, Uri, String) -> Unit,
 ) {
+    key(offer) { RecoveryForm(offer, dismiss, confirm) }
+}
+
+@Composable
+private fun RecoveryForm(
+    offer: RecoveryOffer, dismiss: () -> Unit, confirm: suspend (Uri, Uri, String) -> Unit,
+) {
     val scope = rememberCoroutineScope()
     var raw by remember { mutableStateOf<Uri?>(null) }
     var parity by remember { mutableStateOf<Uri?>(null) }
@@ -66,6 +74,7 @@ internal fun RecoveryDialog(
         }
     }
     var error by remember { mutableStateOf<String?>(null) }
+    var checking by remember { mutableStateOf(false) }
     val chooseRaw = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == Activity.RESULT_OK && !busy) raw = it.data?.data
     }
@@ -73,12 +82,23 @@ internal fun RecoveryDialog(
         if (it.resultCode == Activity.RESULT_OK && !busy) parity = it.data?.data
     }
     fun choose(original: Boolean) {
-        val request = recoveryDocument()
+        if (checking || busy) return
+        checking = true
         error = null
-        try {
-            if (original) chooseRaw.launch(request) else chooseParity.launch(request)
-        } catch (_: Exception) {
-            error = "The local file picker is unavailable."
+        scope.launch {
+            try {
+                val current = withContext(Dispatchers.IO) { runCatching(offer.current).getOrDefault(false) }
+                if (!current) return@launch dismiss()
+                if (busy || lifecycle.currentState != Lifecycle.State.RESUMED) return@launch
+                val request = recoveryDocument()
+                try {
+                    if (original) chooseRaw.launch(request) else chooseParity.launch(request)
+                } catch (_: Exception) {
+                    error = "The local file picker is unavailable."
+                }
+            } finally {
+                checking = false
+            }
         }
     }
     LaunchedEffect(offer) {
@@ -92,11 +112,11 @@ internal fun RecoveryDialog(
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(offer.title)
                 offer.file.episode?.let { Text("Season ${offer.file.season}, episode $it") }
-                Text("Choose a damaged MP4 or MKV with its original length and one complete PAR2 file from local storage. Each file can be up to 8 MiB.")
-                TextButton(enabled = !busy, onClick = { choose(true) }) {
+                Text(RecoveryInput.requirements)
+                TextButton(enabled = !busy && !checking, onClick = { choose(true) }) {
                     Text(if (raw == null) "Choose damaged video" else "Video selected · Change")
                 }
-                TextButton(enabled = !busy, onClick = { choose(false) }) {
+                TextButton(enabled = !busy && !checking, onClick = { choose(false) }) {
                     Text(if (parity == null) "Choose PAR2 file" else "PAR2 selected · Change")
                 }
                 OutlinedTextField(
@@ -115,7 +135,7 @@ internal fun RecoveryDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = !busy && raw != null && parity != null && raw != parity && RecoveryInput.validDigest(hash),
+                enabled = !busy && !checking && raw != null && parity != null && raw != parity && RecoveryInput.validDigest(hash),
                 onClick = {
                     val video = raw ?: return@TextButton
                     val packets = parity ?: return@TextButton

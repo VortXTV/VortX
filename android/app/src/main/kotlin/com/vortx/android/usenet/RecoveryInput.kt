@@ -34,6 +34,10 @@ internal class RecoveryInput(val original: ByteArray, val parity: ByteArray, val
 
     companion object {
         const val LIMIT = 8 * 1024 * 1024
+        val requirements = "Use a raw MP4 or MKV at its original length. Archive entries cannot be repaired. " +
+            "The source must have a verified start and confirmed missing parts. " +
+            "Choose a matching PAR2 file and supply the original video’s SHA-256. " +
+            "Each local file can be up to ${LIMIT / (1024 * 1024)} MiB."
         private const val MAX_WORK_BYTES = 40L * 1024 * 1024
         private val PAR2 = "PAR2\u0000PKT".toByteArray()
         private val EBML = byteArrayOf(0x1a, 0x45, 0xdf.toByte(), 0xa3.toByte())
