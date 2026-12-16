@@ -20,13 +20,21 @@ import os
         UsenetLocalResolver.invalidateRecovery = { [weak self] in self?.disable() }
     }
 
-    func mayOffer(_ capture: CredentialScopeRegistry.Capture) -> Bool {
+    static let protectedNote = "Download repair is unavailable while protected playback is active. "
+        + "Reopen the app without saved server limits to use repair with unmetered servers."
+    static let serverNote = "Repair needs a saved server. Enable only unmetered servers with secure logins."
+
+    func mayExplain(_ capture: CredentialScopeRegistry.Capture) -> Bool {
         guard case .account = capture.scope else { return false }
-        return !PlaybackSettings.torrentsDisabled && !UsenetLocalResolver.usesProtectedControl
+        return !PlaybackSettings.torrentsDisabled
             && !ProcessInfo.processInfo.arguments.contains("-stremiox-no-server")
             && CredentialScopeRegistry.shared.isCurrent(capture) && RemoteConfig.verifiedArchiveRepairGate != nil
             && !ProfileStore.shared.needsPicker && ProfileStore.shared.active?.isKids == false
             && ProfileStore.shared.activeID != nil
+    }
+
+    func mayOffer(_ capture: CredentialScopeRegistry.Capture) -> Bool {
+        mayExplain(capture) && !UsenetLocalResolver.usesProtectedControl
     }
 
     func accepts(_ original: Grant) -> Bool {
@@ -64,32 +72,43 @@ import os
 
 struct UsenetRepairToggle: View {
     let capture: CredentialScopeRegistry.Capture
+    let ready: Bool
     @ObservedObject private var access = UsenetRepairAccess.shared
     @State private var check: Task<Void, Never>?
     @State private var unavailable = false
 
     var body: some View {
-        if access.mayOffer(capture), ProtectedNzbControl.linkedRecovery() != nil {
-            Toggle("Allow local download repair for this session", isOn: Binding(
-                get: { access.grant.map(access.accepts) == true },
-                set: { enabled in
-                    unavailable = false
-                    guard enabled else { access.disable(); return }
-                    guard let candidate = access.begin(capture) else { return }
-                    check = Task {
-                        await access.enable(candidate)
-                        guard !Task.isCancelled else { return }
-                        unavailable = access.grant == nil
-                        check = nil
-                    }
-                }))
-                .disabled(check != nil)
-                .onDisappear { check?.cancel(); check = nil }
-            Text(unavailable ? "Local repair is unavailable. Check your server settings and try again."
-                : "Choose Repair from a Usenet source menu. Each local file can be up to 8 MiB. You need the original checksum and a matching PAR2 file.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        if access.mayExplain(capture), ProtectedNzbControl.linkedRecovery() != nil {
+            if UsenetLocalResolver.usesProtectedControl {
+                Text(UsenetRepairAccess.protectedNote).font(.caption).foregroundStyle(.secondary)
+            } else if !ready {
+                Text(UsenetRepairAccess.serverNote).font(.caption).foregroundStyle(.secondary)
+            } else {
+                availableToggle
+            }
         }
+    }
+
+    @ViewBuilder private var availableToggle: some View {
+        Toggle("Allow local download repair for this session", isOn: Binding(
+            get: { access.grant.map(access.accepts) == true },
+            set: { enabled in
+                unavailable = false
+                guard enabled else { access.disable(); return }
+                guard let candidate = access.begin(capture) else { return }
+                check = Task {
+                    await access.enable(candidate)
+                    guard !Task.isCancelled else { return }
+                    unavailable = access.grant == nil
+                    check = nil
+                }
+            }))
+            .disabled(check != nil)
+            .onDisappear { check?.cancel(); check = nil }
+        Text(unavailable ? "Local repair is unavailable. Check your server settings and try again."
+            : "Choose Repair from a Usenet source menu. " + UsenetDownloadRepair.requirements)
+            .font(.caption)
+            .foregroundStyle(.secondary)
     }
 }
 
@@ -144,15 +163,15 @@ struct UsenetRepairView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Repair a local download").font(.headline)
-            Text("Repair checks the selected source with your saved unmetered servers. Choose two local files up to 8 MiB each. They stay on this device during repair.")
+            Text(UsenetDownloadRepair.requirements).fixedSize(horizontal: false, vertical: true)
+            Text("Repair checks the selected source with your saved unmetered servers. Your files and checksum stay on this device.")
+                .font(.caption)
             Group {
                 Button(original == nil ? "Choose damaged video…" : "Change damaged video…") {
-                    choosingParity = false
-                    picking = true
+                    choose(parity: false)
                 }
                 Button(parity == nil ? "Choose PAR2 file…" : "Change PAR2 file…") {
-                    choosingParity = true
-                    picking = true
+                    choose(parity: true)
                 }
                 TextField("Expected SHA-256 of the undamaged video", text: $digest)
                     .textFieldStyle(.roundedBorder)
@@ -198,26 +217,56 @@ struct UsenetRepairView: View {
         verified = nil
     }
 
-    private func repair() {
-        guard ready, let original, let parity, let saved = UsenetProviderStore.loadEnabledServers(ownerCapture: grant.credential),
-              !saved.isEmpty, saved.allSatisfy({ $0.canConnect && $0.usage == .unmetered }) else {
-            status = "Check your saved Usenet servers."
-            return
+    private func conflict(_ servers: [String]) -> String? {
+        #if os(macOS)
+        switch NativeTransportPolicy.MacAdmission.shared.repairConflict(servers) {
+        case .inUse: return "Finish playback and downloads using this server login before repairing."
+        case .awaitingExit: return "The streaming server could not confirm that all connections closed. Quit and reopen VortX before repairing with this login."
+        case nil: return nil
         }
+        #else
+        return nil
+        #endif
+    }
+
+    private func checkedServers() -> [String]? {
+        guard active, let saved = UsenetProviderStore.loadEnabledServers(ownerCapture: grant.credential),
+              (1...UsenetNodeClient.providerLimit).contains(saved.count),
+              saved.allSatisfy({ $0.canConnect && $0.usage == .unmetered }) else {
+            status = UsenetRepairAccess.serverNote
+            return nil
+        }
+        let servers = saved.map(\.nntpServerURL)
+        guard servers.allSatisfy({ UsenetNodeClient.outcomeServer($0) != nil }) else {
+            status = UsenetRepairAccess.serverNote
+            return nil
+        }
+        status = conflict(servers)
+        return status == nil && active ? servers : nil
+    }
+
+    private func choose(parity: Bool) {
+        guard active, work == nil, !picking, checkedServers() != nil else { return }
+        choosingParity = parity
+        picking = true
+    }
+
+    private func repair() {
+        guard ready, let original, let parity, let servers = checkedServers() else { return }
         let token = retired, allowed = grant.current, source = sourceCurrent
         let current: ProtectedNzbControl.Current = { !token.withLock { $0 } && source() && allowed() }
         status = nil
         work = Task {
             defer { work = nil }
             let result = await UsenetDownloadRepair.shared.repair(
-                link: link, servers: saved.map(\.nntpServerURL), selection: selection, digest: checksum,
+                link: link, servers: servers, selection: selection, digest: checksum,
                 read: { useParity, accepts in
                     guard current() else { return nil }
                     return UsenetDownloadRepair.readLocal(useParity ? parity : original, accepts: accepts)
                 }, disk: { UsenetDiskAllowance.protectedRequest() }, current: current)
             guard !Task.isCancelled, current(), active else { close(); return }
             guard let result else {
-                status = "No verified repair. Check the source, local files, checksum and available space."
+                status = conflict(servers) ?? "No verified repair. Check the source, local files, checksum and available space."
                 return
             }
             verified = UsenetRepairedCopy(result, current: current)

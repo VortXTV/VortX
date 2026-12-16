@@ -16,6 +16,10 @@ actor UsenetDownloadRepair {
 
     static let shared = UsenetDownloadRepair { Control.linkedRecovery() }
     static let maximum = 8 * 1024 * 1024
+    static let requirements = "Use a raw MP4 or MKV at its original length. Archive entries cannot be repaired. "
+        + "The source must have a verified start and confirmed missing parts. "
+        + "Choose a matching PAR2 file and supply the original video’s SHA-256. "
+        + "Each local file can be up to \(maximum / (1024 * 1024)) MiB."
     private let factory: @Sendable () -> Control?
     private var busy = false
     private var uncertain: Control?

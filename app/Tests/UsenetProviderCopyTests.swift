@@ -48,6 +48,11 @@ private enum UsenetProviderCopyTests {
                 require(note?.contains(active ? "playback is paused" : "enabling") == true,
                         "the warning distinguishes an active restriction from a saved, disabled one")
                 require(note?.contains("primaries") == true, "the warning names the effect on primaries")
+                #if os(macOS)
+                require(note?.contains("Mac") == true && note?.contains("all saved servers") == true &&
+                        note?.contains("server limits") == true,
+                        "explain the Mac saved-set restriction before editing or saving")
+                #endif
             } else {
                 require(note == nil, "Lite never suggests switching off a backup to enable saved playback")
             }
@@ -72,10 +77,28 @@ private enum UsenetProviderCopyTests {
                 "the list warns about every enabled restriction even with a working primary")
         require(editor.contains("usage != .unmetered") && editor.contains("UsenetProviderCopy.restrictionNote("),
                 "the editor warns before saving a restricted role")
-        require(screen.contains("UsenetLocalResolver.usesProtectedControl && RemoteConfig.protectedUsenetGate != nil"),
+        let gate = read("app/SourcesShared/VortxNativeServer.swift")
+            .components(separatedBy: "static func permitsLimits(").last?
+            .components(separatedBy: "static let protectedSession:").first ?? ""
+        require(screen.contains("VortxNativeServer.permitsLimits(VortxNativeServer.limitsViewer(ownerCapture), servers: servers)") &&
+                gate.contains("guard let viewer, RemoteConfig.protectedUsenetGate != nil else { return false }") &&
+                gate.contains("guard let launch else { return false }") &&
+                gate.contains("launch.required == requiredFeatures(servers) && launch.fingerprint == fingerprint(viewer, servers: servers)"),
                 "a remote flag alone never suppresses the saved-server warning")
         require(settings.contains("if let note = UsenetProviderCopy.settingsNote"),
                 "Apple TV Settings shows the build's note under the usenet provider link")
+
+        let repair = read("app/SourcesiOS/UsenetRepairView.swift")
+        let form = repair.components(separatedBy: "Text(\"Repair a local download\")").last ?? ""
+        let beforeFiles = form.components(separatedBy: "Button(original == nil").first ?? ""
+        require(beforeFiles.contains("Text(UsenetDownloadRepair.requirements)") &&
+                repair.contains("Text(UsenetRepairAccess.protectedNote)"),
+                "the file limits precede the picker and the current protected launch is explained")
+        require(list.contains("UsenetRepairToggle(capture: ownerCapture,") && repair.contains("access.mayExplain(capture)"),
+                "incompatible launches have a reason even when the saved list has a backup")
+        require(repair.contains("choose(parity: false)") && repair.contains("choose(parity: true)") &&
+                repair.contains("guard active, work == nil,") && repair.contains("guard active, let saved ="),
+                "both local file pickers must revalidate the permission and the complete saved set")
 
         if failures > 0 {
             print("\(failures) failure(s)")

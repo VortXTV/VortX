@@ -92,14 +92,22 @@ enum AppleDownloadRepairTests {
         let protectedGate = RemoteConfig.protectedUsenetGate
         RemoteConfig.repair.withLock { $0 = nil }
         await enable()
-        precondition(access.grant == nil && fake.calls.isEmpty, "the repair switch suppresses even the readiness check")
+        precondition(access.grant == nil && fake.calls.isEmpty && !access.mayExplain(credentials),
+                     "the repair switch suppresses even the readiness check")
         RemoteConfig.repair.withLock { $0 = UUID() }
         precondition(protectedGate != nil && RemoteConfig.protectedUsenetGate == protectedGate)
         let profiles = ProfileStore.shared
         profiles.active?.isKids = true
         await enable()
-        precondition(access.grant == nil && fake.calls.isEmpty)
+        precondition(access.grant == nil && fake.calls.isEmpty && !access.mayExplain(credentials))
         profiles.active?.isKids = false
+        precondition(access.mayExplain(credentials))
+        precondition(UsenetDownloadRepair.maximum == 8 * 1024 * 1024)
+        for term in ["raw MP4 or MKV", "original length", "Archive entries cannot", "verified start", "missing parts",
+                     "matching PAR2", "SHA-256", "Each local file", "8 MiB"] {
+            precondition(UsenetDownloadRepair.requirements.contains(term), "missing recovery limit " + term)
+        }
+        precondition(UsenetRepairAccess.protectedNote.contains("unavailable while protected playback is active"))
         profiles.pickedThisLaunch = false
         guard let stale = access.begin(credentials) else { preconditionFailure("missing candidate") }
         profiles.needsPicker = true

@@ -855,10 +855,9 @@ struct UsenetProviderView: View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
             let saved = servers.filter(\.enabled)
-            if (1...UsenetNodeClient.providerLimit).contains(saved.count),
-               saved.allSatisfy({ $0.usage == .unmetered && $0.useSSL && storedPasswordIDs.contains($0.id) }) {
-                UsenetRepairToggle(capture: ownerCapture)
-            }
+            let ready = (1...UsenetNodeClient.providerLimit).contains(saved.count)
+                && saved.allSatisfy { $0.usage == .unmetered && $0.useSSL && storedPasswordIDs.contains($0.id) }
+            UsenetRepairToggle(capture: ownerCapture, ready: ready)
             #endif
             #if (os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER
             if let viewer = limitsViewer, viewer == VortxNativeServer.limitsViewer(ownerCapture),

@@ -37,8 +37,14 @@ enum UsenetProviderCopy {
         if canRequestLimits {
             return "If your player cannot enforce every enabled server role, it pauses playback from all saved servers. Turn off restricted servers to use just your unmetered primaries."
         }
+        #if os(macOS)
+        return active
+            ? "Mac cannot apply saved server limits, so playback is paused for all saved servers, including unmetered primaries. To resume, disable every backup, metered and blocked server. Your logins stay saved."
+            : "Mac cannot apply saved server limits, so enabling a backup, metered or blocked server pauses playback from all saved servers, including unmetered primaries."
+        #else
         return active
             ? "Saved Usenet playback is paused. Turn off all backup, metered and blocked servers to use your unmetered primaries. Your logins stay saved."
             : "On this device, enabling a backup, metered or blocked server pauses playback from all saved servers, including your primaries."
+        #endif
     }
 }
