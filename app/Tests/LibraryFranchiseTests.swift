@@ -124,9 +124,16 @@ enum PlaybackMutationTarget: Equatable {
         check(groups([a, unseen, remake]).isEmpty, "conflicting providers for a member leave that member flat")
         record(proof(remake.id, 303, 22)!)
         check(groups([a, unseen]).first?.items == [a, unseen], "a replacement snapshot retires only its own evidence")
+        let oldAnchor = lookup.begin(id: a.id, type: "movie", imdb: a.id)!
         let retiredPart = lookup.begin(id: unseen.id, type: "movie", imdb: b.id)!
         lookup.finish(retiredPart, fact: nil)
         check(groups([a, unseen]).isEmpty, "a denied first visit retires older direct TMDB membership")
+        lookup.finish(oldAnchor, fact: members)
+        check(groups([a, unseen]).isEmpty, "a delayed anchor cannot resurrect an explicitly withdrawn sibling")
+        check(changing(2, field: "belongs_to_collection", to: ["id": 17]) == nil &&
+              changing(2, field: "belongs_to_collection", to: NSNull()) == nil &&
+              changing(2, field: "belongs_to_collection", to: ["id": 11]) == first,
+              "the anchor itself must not disagree with the collection")
         record(members)
         record(sequel)
         let removed = lookup.begin(id: b.id, type: "movie", imdb: b.id)!

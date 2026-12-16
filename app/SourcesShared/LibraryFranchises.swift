@@ -39,6 +39,11 @@ struct LibraryFranchise: Equatable, Sendable {
             (record["media_type"] == nil || record["media_type"] as? String == "movie")
                 && (record["imdb_id"] == nil || record["imdb_id"] as? String == imdb)
         }
+        func agreesWithGroup(_ record: [String: Any], _ collection: Int) -> Bool {
+            guard let group = record["belongs_to_collection"] else { return true }
+            guard let details = group as? [String: Any] else { return false }
+            return positiveID(details["id"]) == collection
+        }
         guard acceptsPage(imdb, imdb: imdb),
               let results = find["movie_results"] as? [[String: Any]], results.count == 1,
               let id = positiveID(results[0]["id"]), positiveID(movie["id"]) == id,
@@ -47,7 +52,7 @@ struct LibraryFranchise: Equatable, Sendable {
               let collection = positiveID(group["id"]), positiveID(payload["id"]) == collection,
               let parts = payload["parts"] as? [[String: Any]],
               let part = parts.first(where: { positiveID($0["id"]) == id }),
-              consistent(part),
+              consistent(part), agreesWithGroup(part, collection), agreesWithGroup(results[0], collection),
               parts.filter({ positiveID($0["id"]) == id }).count == 1,
               let rawName = payload["name"] as? String else { return nil }
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -62,9 +67,7 @@ struct LibraryFranchise: Equatable, Sendable {
                 guard let other = positiveID(part["id"]), other != id else { continue }
                 guard seen.insert(other).inserted else { siblings.remove(other); continue }
                 guard part["media_type"] == nil || part["media_type"] as? String == "movie" else { continue }
-                if let group = part["belongs_to_collection"] {
-                    guard let details = group as? [String: Any], positiveID(details["id"]) == collection else { continue }
-                }
+                guard agreesWithGroup(part, collection) else { continue }
                 if let external = part["imdb_id"] {
                     guard let alias = external as? String, acceptsPage(alias, imdb: alias), alias != imdb else { continue }
                 }
@@ -112,7 +115,13 @@ struct LibraryFranchise: Equatable, Sendable {
     }
 
     private var owner: Viewer?
-    private var pending: [String: UUID] = [:]
+    private struct Pending {
+        let nonce: UUID
+        // A newer denial takes precedence over in-flight collection snapshots.
+        // A nil set conservatively drops all sibling claims after too many denials.
+        var withdrawals: Set<Int>? = []
+    }
+    private var pending: [String: Pending] = [:]
     @Published private var facts: [String: LibraryFranchise] = [:]
     @Published private(set) var groupedFor: Viewer?
 
@@ -127,22 +136,26 @@ struct LibraryFranchise: Equatable, Sendable {
         }
         guard pending[imdb] != nil || pending.count < 128 else { return nil }
         let request = Request(viewer: viewer, id: id, imdb: imdb)
-        pending[imdb] = request.nonce
+        pending[imdb] = Pending(nonce: request.nonce)
         return request
     }
 
     func discard(_ request: Request) {
-        if pending[request.imdb] == request.nonce { pending[request.imdb] = nil }
+        if pending[request.imdb]?.nonce == request.nonce { pending[request.imdb] = nil }
     }
 
     func finish(_ request: Request, fact: LibraryFranchise?) {
-        guard pending[request.imdb] == request.nonce else { return }
+        guard let snapshot = pending[request.imdb], snapshot.nonce == request.nonce else { return }
         pending[request.imdb] = nil
         guard owner == request.viewer, Viewer.current() == request.viewer else { return }
-        guard let fact, fact.imdb == request.imdb, fact.identifies(request.id) else {
+        guard var fact, fact.imdb == request.imdb, fact.identifies(request.id) else {
             let old = facts[request.imdb]
             let retiring = old?.identifies(request.id) == true
             guard let movie = retiring ? old?.movie : LibraryFranchise.tmdbMovie(request.id) else { return }
+            for key in pending.keys {
+                if pending[key]?.withdrawals?.count == 512 { pending[key]?.withdrawals = nil }
+                pending[key]?.withdrawals?.insert(movie)
+            }
             var retained = facts
             if retiring { retained[request.imdb] = nil }
             for key in retained.keys where retained[key]?.siblings.contains(movie) == true {
@@ -152,6 +165,8 @@ struct LibraryFranchise: Equatable, Sendable {
             return
         }
         if facts.count >= 512, facts[fact.imdb] == nil, let first = facts.keys.min() { facts[first] = nil }
+        if let withdrawals = snapshot.withdrawals { fact.siblings.subtract(withdrawals) }
+        else { fact.siblings.removeAll() }
         facts[fact.imdb] = fact
     }
 
