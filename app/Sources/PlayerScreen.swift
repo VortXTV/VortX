@@ -6238,6 +6238,7 @@ struct PlayerScreen: View {
                                 preservingAbandonedResume: Bool = false,
                                 preservingViewerPause: Bool = false,
                                 recoveryOwner: PlayerLoadToken? = nil,
+                                audioRecoveryOwner: PlayerLoadToken? = nil,
                                 preparedRemux: VortXPreparedRemuxAttachment? = nil,
                                 expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
                                 finalTransport: URL? = nil,
@@ -6335,6 +6336,9 @@ struct PlayerScreen: View {
             }
         }
         coordinator.prepareNativeLoad(u, lease: nativeSource.lease(mounted: activeNativeLease), on: player)
+        #if VORTX_AETHER_ENGINE
+        (player as? AetherEngineController)?.prepareAudioDelayRecovery(from: audioRecoveryOwner)
+        #endif
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused
         (player as? AVPlayerEngineController)?.nextVideoRemuxInput = bufferedInput
@@ -6546,11 +6550,12 @@ struct PlayerScreen: View {
         headers: [String: String]?,
         live: Bool,
         resumeTarget: Double,
-        recoveryOwner: PlayerLoadToken? = nil
+        recoveryOwner: PlayerLoadToken? = nil,
+        audioRecoveryOwner: PlayerLoadToken? = nil
     ) -> PlayerLoadToken? {
         guard let issuedToken = loadIntoPlayer(
             u, headers: headers, live: live, resumeOrigin: resumeTarget,
-            preservingAbandonedResume: true, recoveryOwner: recoveryOwner
+            preservingAbandonedResume: true, recoveryOwner: recoveryOwner, audioRecoveryOwner: audioRecoveryOwner
         ) else { return nil }
         if !live && resumeTarget > 5 {
             nudgeResume(to: resumeTarget)
@@ -7006,7 +7011,7 @@ struct PlayerScreen: View {
         curURL = liveMountURL()   // self-heal a drifted embedded-server port before replaying the mount
         guard loadRetryIntoPlayer(
             curURL ?? url, headers: curHeaders, live: isLive, resumeTarget: resume,
-            recoveryOwner: recoveryOwner
+            recoveryOwner: recoveryOwner, audioRecoveryOwner: recoveryOwner
         ) != nil else {
             presentTerminalLoadFailure()
             return
@@ -7708,7 +7713,7 @@ struct PlayerScreen: View {
         appliedSize = false; hasStartedPlaying = false; isSeekable = true; buffering = true
         srcProbeLoadStart = Date()
         let issuedToken = loadRetryIntoPlayer(
-            curURL ?? url, headers: curHeaders, live: isLive, resumeTarget: resume
+            curURL ?? url, headers: curHeaders, live: isLive, resumeTarget: resume, audioRecoveryOwner: owner
         )
         // Arm the watchdog ONLY for a load the engine actually took. A refused load leaves the OLD mount in
         // place, and the cleared flags above would then strand the viewer on a spinner nothing owns: no
@@ -8158,6 +8163,7 @@ struct PlayerScreen: View {
             }
         }
         #endif
+        let audioRecoveryOwner = coordinator.player?.activeLoadToken
         let recoveryToken = coordinator.player is AVPlayerEngineController
             ? coordinator.player?.activeLoadToken : nil
         srcProbe("recoverFromStall ENTER (mid-play freeze) stallRecoveries=\(stallRecoveries)/3 at pos=\(String(format: "%.1f", currentTime))s")
@@ -8191,7 +8197,8 @@ struct PlayerScreen: View {
         curURL = liveMountURL()   // self-heal a drifted embedded-server port before replaying the mount
         let issuedToken = loadIntoPlayer(
             curURL ?? url, headers: curHeaders, live: isLive,
-            reusing: recoveryToken, resumeOrigin: resume, preservingAbandonedResume: true
+            reusing: recoveryToken, resumeOrigin: resume, preservingAbandonedResume: true,
+            audioRecoveryOwner: audioRecoveryOwner
         )
         if issuedToken == nil, localNNTPStarvation {
             // A refused local retry must not leave a cleared first-frame flag and an ownerless spinner.

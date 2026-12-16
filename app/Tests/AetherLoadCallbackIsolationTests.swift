@@ -203,12 +203,13 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
             func retry() -> Receipt<Bool> {
                 let entered = Receipt<Bool>()
                 fake.onLoadStarted = { entered.record(true) }
-                controller.loadFile(sourceA, headers: nil, live: false, audioSidecar: nil, reusing: original)
+                controller.prepareAudioDelayRecovery(from: controller.activeLoadToken)
+                controller.loadFile(sourceA, headers: nil, live: false, audioSidecar: nil, reusing: nil)
                 return entered
             }
             _ = await retry().value()
-            check(fake.requestedAudioDelaySeconds == -0.3 && fake.liveAudioDelays == [-0.3],
-                  "a retry restores the offset at opening without a second live command")
+            check(controller.activeLoadToken != original && fake.requestedAudioDelaySeconds == -0.3 &&
+                  fake.liveAudioDelays == [-0.3], "in-place recovery changes the load token and keeps the offset")
             let queued = retry()
             viewer.current = false
             _ = await queued.value()

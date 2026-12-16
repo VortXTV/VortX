@@ -22,7 +22,12 @@ final class AetherEngineController: NSObject, PlayerEngine {
     let subtitleOverlay = SubtitleOverlayView()
 
     private(set) var activeLoadToken: PlayerLoadToken? {
-        didSet { if activeLoadToken == nil { issuedAudioDelay = nil } }
+        didSet {
+            if activeLoadToken == nil {
+                issuedAudioDelay = nil
+                nextAudioRecoveryOwner = nil
+            }
+        }
     }
     private var resumeOriginSeconds = 0.0
     private var loadedResumeOriginSeconds: Double?
@@ -188,12 +193,15 @@ final class AetherEngineController: NSObject, PlayerEngine {
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
         let admission = nextNativeMediaAdmission
         nextNativeMediaAdmission = nil
+        let audioOwner = nextAudioRecoveryOwner
+        nextAudioRecoveryOwner = nil
         guard admission?() != false else { return PlayerLoadToken() }
         #if os(iOS)
         setPictureZoom(1)
         #endif
         let token = loadToken ?? PlayerLoadToken()
-        let retryDelay = activeLoadToken == token ? issuedAudioDelay : nil
+        let recoversAudio = activeLoadToken.map { $0 == token || $0 == audioOwner } ?? false
+        let retryDelay = recoversAudio ? issuedAudioDelay : nil
         // Configuration belongs to this issue, including an issue that cannot start.
         let start = !live && resumeOriginSeconds > 0 ? NSNumber(value: resumeOriginSeconds) : nil
         resumeOriginSeconds = 0
@@ -729,6 +737,12 @@ final class AetherEngineController: NSObject, PlayerEngine {
         player?.setSubtitleDelay(seconds)
     }
     private var issuedAudioDelay: (seconds: Double, current: (() -> Bool)?)?
+    private var nextAudioRecoveryOwner: PlayerLoadToken?
+
+    /// An in-place recovery keeps audio intent but still earns a fresh callback token.
+    func prepareAudioDelayRecovery(from owner: PlayerLoadToken?) {
+        nextAudioRecoveryOwner = owner == activeLoadToken ? owner : nil
+    }
 
     func audioDelayReading(for load: PlayerLoadToken) -> (entry: Int64, track: Int, seconds: Double)? {
         guard activeLoadToken == load, hasFirstFrame, !awaitingSeekCompletion, nativeMediaAdmission?() != false,

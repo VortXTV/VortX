@@ -626,6 +626,21 @@ enum SubtitleFileFetcher {
             fake.onFirstFrame?()
             check(fake.requestedAudioDelaySeconds == 0 && fake.requestedAudioDelays == [-2, 0.7, 0],
                   "reset discards the pending offset without an extra seek on retry")
+            _ = controller.requestAudioDelay(0.2, whileCurrent: { true })
+            controller.prepareAudioDelayRecovery(from: load)
+            controller.nextNativeMediaAdmission = { false }
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            check(controller.activeLoadToken == load && fake.requestedAudioDelaySeconds == 0.2,
+                  "a refused recovery leaves the playing session alone")
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            fake.onFirstFrame?()
+            check(fake.requestedAudioDelaySeconds == 0,
+                  "a refused recovery consumes its one-use request before another media load")
+            _ = controller.requestAudioDelay(0.3, whileCurrent: { true })
+            controller.prepareAudioDelayRecovery(from: load)
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            check(fake.requestedAudioDelaySeconds == 0,
+                  "a stale owner cannot authorise delay recovery from a different load")
         }
         do {
             let (controller, fake) = fresh()

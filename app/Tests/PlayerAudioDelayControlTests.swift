@@ -31,7 +31,35 @@ struct PlaybackMutationTarget: Equatable {
 }
 
 @main @MainActor enum PlayerAudioDelayControlTests {
-    static func main() {
+    private static func verifyRecoveryActions() throws {
+        for (path, stall) in [("app/Sources/PlayerScreen.swift", "recoverFromStall"),
+                              ("app/SourcesTV/TVPlayerView.swift", "reloadAtPlayhead")] {
+            let source = try String(contentsOfFile: path, encoding: .utf8)
+            func body(_ name: String) -> Substring {
+                let start = source.range(of: "private func " + name + "(")!.upperBound
+                let end = source.range(of: "\n    }", range: start..<source.endIndex)!.lowerBound
+                return source[start..<end]
+            }
+            let load = body("loadIntoPlayer")
+            guard load.contains("prepareAudioDelayRecovery(from: audioRecoveryOwner)"),
+                  body("retryLoad").contains("audioRecoveryOwner: recoveryOwner"),
+                  body("healLoopbackMountOnForeground").contains("audioRecoveryOwner: owner"),
+                  body(stall).contains("audioRecoveryOwner: audioRecoveryOwner"),
+                  body(stall).contains("coordinator.player is AVPlayerEngineController"),
+                  body(stall).contains("reusing: recoveryToken") else {
+                print("FAIL missing same-source audio recovery in", path)
+                exit(1)
+            }
+            if path.hasSuffix("PlayerScreen.swift") {
+                precondition(body("loadRetryIntoPlayer").contains("audioRecoveryOwner: audioRecoveryOwner"))
+                precondition(!body("reconcileAdvanceOnForeground").contains("audioRecoveryOwner:"))
+            }
+            print("PASS same-source audio recovery in", path)
+        }
+    }
+
+    static func main() throws {
+        try verifyRecoveryActions()
         let core = CoreBridge(), viewer = PlaybackMutationTarget(id: 1)
         let player = MPVMetalViewController(), replacement = MPVMetalViewController()
         let load = player.activeLoadToken

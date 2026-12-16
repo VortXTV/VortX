@@ -5470,6 +5470,7 @@ struct TVPlayerView: View {
                                 resumeOrigin: Double? = nil,
                                 preservingAbandonedResume: Bool = false,
                                 recoveryOwner: PlayerLoadToken? = nil,
+                                audioRecoveryOwner: PlayerLoadToken? = nil,
                                 preparedRemux: VortXPreparedRemuxAttachment? = nil,
                                 expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
                                 finalTransport: URL? = nil,
@@ -5541,6 +5542,9 @@ struct TVPlayerView: View {
             }
         }
         coordinator.prepareNativeLoad(url, lease: nativeSource.lease(mounted: activeNativeLease), on: player)
+        #if VORTX_AETHER_ENGINE
+        (player as? AetherEngineController)?.prepareAudioDelayRecovery(from: audioRecoveryOwner)
+        #endif
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused
         let bufferedInput = nextVideo.openingInput(matching: finalTransport)
@@ -7426,7 +7430,8 @@ struct TVPlayerView: View {
         buffering = true
         hasStartedPlaying = false
         let issuedToken = loadIntoPlayer(curURL ?? url, headers: curHeaders, live: isCurrentLiveStream,
-                                         resumeOrigin: resume, preservingAbandonedResume: true)
+                                         resumeOrigin: resume, preservingAbandonedResume: true,
+                                         audioRecoveryOwner: owner)
         // Arm the watchdog ONLY for a load the engine actually took. A refused load leaves the OLD mount in
         // place, so a watchdog armed over it would declare a source dead 30s later and hop off it for nothing,
         // and the cleared flags above would strand the viewer on a spinner nothing owns. Put the playing state
@@ -7703,6 +7708,7 @@ struct TVPlayerView: View {
     /// the stall ladder and by the buffered-retirement gate ahead of an AVPlayer-to-libmpv demote (B3).
     @discardableResult
     private func reloadAtPlayhead() -> Bool {
+        let audioRecoveryOwner = coordinator.player?.activeLoadToken
         let recoveryToken = coordinator.player is AVPlayerEngineController
             ? coordinator.player?.activeLoadToken : nil
         let recoveryOrigin = recoveryResumeTarget()
@@ -7756,7 +7762,7 @@ struct TVPlayerView: View {
         curURL = replacementURL   // self-heal a drifted embedded-server port before replaying the mount
         let issuedToken = loadIntoPlayer(curURL ?? url, headers: curHeaders, live: isCurrentLiveStream,
                                          reusing: recoveryToken, resumeOrigin: recoveryOrigin,
-                                         preservingAbandonedResume: true)
+                                         preservingAbandonedResume: true, audioRecoveryOwner: audioRecoveryOwner)
         guard issuedToken != nil else {
             // The old mount remains authoritative if the replacement was refused, including its external
             // subtitle rows. Restore every live-state bit changed above; dropping only the subtitle snapshot
@@ -9827,7 +9833,7 @@ struct TVPlayerView: View {
         prepareRawTorrentAfterLoopbackRebind(from: previousURL, to: replacementURL)
         let issuedToken = loadIntoPlayer(replacementURL ?? url, headers: curHeaders, live: isCurrentLiveStream,
                                          resumeOrigin: resume, preservingAbandonedResume: true,
-                                         recoveryOwner: recoveryOwner)
+                                         recoveryOwner: recoveryOwner, audioRecoveryOwner: recoveryOwner)
         guard issuedToken != nil else {
             // No new mount owns these resets or a load timeout. The previous surface, position,
             // selections and first-frame state remain authoritative until a replacement is accepted.
