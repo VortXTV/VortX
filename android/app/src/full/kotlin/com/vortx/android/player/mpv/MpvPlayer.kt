@@ -37,6 +37,7 @@ import com.vortx.android.player.MpvPrefetchReplaceOutcome
 import com.vortx.android.player.freshPlayerStateForLoad
 import com.vortx.android.player.observedDurationMs
 import com.vortx.android.diagnostics.DiagnosticRedaction
+import com.vortx.android.player.LoadTimingOwner
 import com.vortx.android.player.PlayerLoadTimingLedger
 import com.vortx.android.player.DiskCacheSetting
 import com.vortx.android.player.EngineFallbackReason
@@ -509,17 +510,15 @@ class MpvPlayer private constructor(
     }
 
     /** FILE_LOADED of the advanced file: whether its open was the prefetch, on the handoff line and the log. */
-    private fun notePrefetchVerdict() {
-        val generation = subtitleLoadGeneration.get()
+    private fun notePrefetchVerdict(owner: LoadTimingOwner) {
         val outcome = synchronized(prefetchLock) {
-            val verdict = prefetchVerdict?.takeIf { it.first == generation }
+            val verdict = prefetchVerdict?.takeIf { it.first == owner.generation } ?: return
             prefetchVerdict = null
-            verdict?.second
-        } ?: return
-        val openMs = loadTimingLedger.sinceIssueMs()
-        val label = BingePrefetchLabel.label(outcome, openMs)
-        loadTimingLedger.currentOwner()?.let { owner -> BingeHandoffTrace.recorder.notePrefetch(label, owner) }
-        DiagnosticsLog.log("binge", "prefetch verdict token=$generation prefetch=${label.wire} open=${openMs ?: "-"}ms")
+            verdict.second
+        }
+        val label = BingePrefetchLabel.label(outcome, owner.elapsedMs)
+        BingeHandoffTrace.recorder.notePrefetch(label, owner.url, owner.mount)
+        DiagnosticsLog.log("binge", "prefetch verdict token=${owner.generation} prefetch=${label.wire} open=${owner.elapsedMs}ms")
     }
 
     private fun reapplyDemuxerMaxBytes() {
@@ -560,6 +559,14 @@ class MpvPlayer private constructor(
 
     /** Release timing of each load: loadfile issued, START_FILE and FILE_LOADED open stats. */
     private val loadTimingLedger = PlayerLoadTimingLedger()
+
+    // Capture the issuing mount before native reads or track refresh can cross a load or retirement.
+    private fun currentLoadTimingLocked(): LoadTimingOwner? {
+        val generation = subtitleLoadGeneration.get()
+        // Use no recovery read here. Diagnostics must never restore a clock after queue overflow.
+        if (released.get() || !metadataLoadIdentity.acceptsClock(generation)) return null
+        return loadTimingLedger.currentOwner(generation)
+    }
 
     private val observer = object : MPVLib.EventObserver {
         override fun eventProperty(name: String) {
@@ -671,16 +678,17 @@ class MpvPlayer private constructor(
 
         override fun eventStartFile(entryID: Long) {
             val unexpectedPrefetch = removeUnexpectedPrefetchAdvance(entryID)
-            synchronized(subtitleGenerationGate) {
+            val start = synchronized(subtitleGenerationGate) {
                 metadataLoadIdentity.started(if (unexpectedPrefetch) -1L else entryID)
                 startupSample = null
                 sessionAudioPreset.loading()
                 audioPresetReconciledRead = null
                 _state.update { it.copy(metadata = com.vortx.android.player.PlaybackMetadata(),
                     sessionAudioPreset = sessionAudioPreset.state) }
+                if (unexpectedPrefetch || released.get()) null else loadTimingLedger.startFile(entryID, subtitleLoadGeneration.get())
             }
-            loadTimingLedger.startFile(entryID)?.let { (line, owner) ->
-                if (owner != null) BingeHandoffTrace.recorder.mark(BingeHandoffMark.START_FILE, owner)
+            start?.let { (line, owner) ->
+                if (owner != null) BingeHandoffTrace.recorder.mark(BingeHandoffMark.START_FILE, owner.url, owner.mount)
                 DiagnosticsLog.log("player", line)
             }
         }
@@ -710,9 +718,10 @@ class MpvPlayer private constructor(
                     scheduleAudioOutputHealthCheck()
                 }
                 MPVLib.Event.FILE_LOADED -> {
-                    synchronized(subtitleGenerationGate) {
+                    val owner = synchronized(subtitleGenerationGate) {
                         metadataLoadIdentity.loaded()
                         reconcileSessionAudioPresetLocked()
+                        currentLoadTimingLocked()
                     }
                     synchronized(audioHealthLock) {
                         audioFileLoadedGeneration = subtitleLoadGeneration.get()
@@ -722,19 +731,21 @@ class MpvPlayer private constructor(
                     refreshTracks()
                     scheduleAudioOutputHealthCheck(replaceExisting = true)
                     // The demuxer mpv chose, the time from loadfile and the byte-level seeks the open needed.
-                    loadTimingLedger.loaded(mpv.getPropertyString(PROP_FILE_FORMAT), mpv.getPropertyString(PROP_DEMUXER_CACHE_STATE))?.let { (line, owner) ->
-                        if (owner != null) BingeHandoffTrace.recorder.mark(BingeHandoffMark.LOADED, owner)
+                    if (owner != null) {
+                        val line = owner.openStats(mpv.getPropertyString(PROP_FILE_FORMAT), mpv.getPropertyString(PROP_DEMUXER_CACHE_STATE))
+                        BingeHandoffTrace.recorder.mark(BingeHandoffMark.LOADED, owner.url, owner.mount)
                         DiagnosticsLog.log("player", line)
+                        notePrefetchVerdict(owner)
                     }
-                    notePrefetchVerdict()
                 }
                 MPVLib.Event.VIDEO_RECONFIG -> refreshTracks()
                 MPVLib.Event.AUDIO_RECONFIG -> {
+                    val owner = synchronized(subtitleGenerationGate) { currentLoadTimingLocked() }
                     refreshTracks(rearmHealth = false)
                     scheduleAudioOutputHealthCheck()
                     // The handoff's audio point: a reconfigure that leaves an audio output open.
-                    if (mpv.getPropertyString(PROP_CURRENT_AO) != null) {
-                        loadTimingLedger.currentOwner()?.let { BingeHandoffTrace.recorder.mark(BingeHandoffMark.AUDIO, it) }
+                    if (owner != null && mpv.getPropertyString(PROP_CURRENT_AO) != null) {
+                        BingeHandoffTrace.recorder.mark(BingeHandoffMark.AUDIO, owner.url, owner.mount)
                     }
                 }
                 MPVLib.Event.QUEUE_OVERFLOW -> synchronized(subtitleGenerationGate) {
@@ -969,8 +980,8 @@ class MpvPlayer private constructor(
                 finalTransportFallback.clear()
             }
             if (playable.isTrailer) loadTimingLedger.clear() else {
-                loadTimingLedger.begin(loadGeneration, playable.url, playable.startPositionMs, openedUrl = target)
-                BingeHandoffTrace.recorder.mark(BingeHandoffMark.LOADFILE, playable.url)
+                loadTimingLedger.begin(loadGeneration, playable.url, playable.startPositionMs, openedUrl = target, mount = playable.mountIdentity)
+                BingeHandoffTrace.recorder.mark(BingeHandoffMark.LOADFILE, playable.url, playable.mountIdentity)
             }
             val previousEntryID = mpv.getPropertyString("playlist/0/id")?.toLongOrNull()
             val previousKnown = previousEntryID != null || mpv.getPropertyInt("playlist-count") == 0
@@ -987,7 +998,7 @@ class MpvPlayer private constructor(
                 downloadClock = MpvDownloadCaptionClock(admission, MpvMetadataLoadIdentity.Read(loadGeneration, metadataEntryID))
             }
             reconcileSessionAudioPresetLocked()
-            loadTimingLedger.issued(metadataEntryID)
+            loadTimingLedger.issued(metadataEntryID, clockFallback)
         }
         issuedLine?.let { line -> DiagnosticsLog.log("player", line) }
         // The replace already adopted or abandoned the prefetch: only now do keep-open and the playlist prefetch

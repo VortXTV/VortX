@@ -424,12 +424,12 @@ class BingePrefetchHandoffTest {
     @Test fun `the ledger times the open from loadfile for the prefetch label`() {
         var now = 100L
         val ledger = PlayerLoadTimingLedger { now }
-        assertNull(ledger.sinceIssueMs())
+        assertNull(ledger.currentOwner(1L)?.elapsedMs)
         ledger.begin(1L, "https://addon.example/e2", 0L)
         now = 350L
-        assertEquals(250L, ledger.sinceIssueMs())
+        assertEquals(250L, ledger.currentOwner(1L)?.elapsedMs)
         ledger.clear()
-        assertNull(ledger.sinceIssueMs())
+        assertNull(ledger.currentOwner(1L)?.elapsedMs)
     }
 
     @Test fun `a verdict noted before the bind is kept for the staged load`() {

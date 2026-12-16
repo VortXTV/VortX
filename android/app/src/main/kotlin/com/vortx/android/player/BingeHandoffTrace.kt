@@ -61,8 +61,13 @@ internal object PlayerLoadDiagnostics {
         cacheState?.let { byteSeeksField.find(it)?.groupValues?.get(1)?.toLongOrNull() }
 }
 
-/** One narrated line plus the handoff owner (the load's URL) it belongs to, when known. */
-internal data class LoadNarration(val line: String, val owner: String?)
+/** An event holds the original mount, even when another load reuses this URL during a native read. */
+internal class LoadTimingOwner(val generation: Long, val url: String, val mount: Any?, val elapsedMs: Long) {
+    fun openStats(fileFormat: String?, cacheState: String?): String =
+        PlayerLoadDiagnostics.openStatsLine(generation, fileFormat, elapsedMs, PlayerLoadDiagnostics.byteLevelSeeks(cacheState))
+}
+
+internal data class LoadNarration(val line: String, val owner: LoadTimingOwner?)
 
 /**
  * One engine's load timing. [begin] stamps the time before `loadfile`, because START_FILE (and even
@@ -71,14 +76,14 @@ internal data class LoadNarration(val line: String, val owner: String?)
  */
 internal class PlayerLoadTimingLedger(private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L }) {
     private data class Issue(val token: Long, val url: String, val startMs: Long, val atMs: Long, val entryId: Long?,
-                             val openedUrl: String)
+                             val openedUrl: String, val mount: Any?, val returned: Boolean = false)
 
     private var issue: Issue? = null
 
     /** [url] owns the load's marks; [openedUrl] is what the engine opened (a prepared final URL, else [url]). */
     @Synchronized
-    fun begin(token: Long, url: String, startMs: Long, openedUrl: String = url) {
-        issue = Issue(token, url, startMs, nowMs(), entryId = null, openedUrl = openedUrl)
+    fun begin(token: Long, url: String, startMs: Long, openedUrl: String = url, mount: Any? = null) {
+        issue = Issue(token, url, startMs, nowMs(), entryId = null, openedUrl = openedUrl, mount = mount)
     }
 
     /** A load this ledger does not narrate (a trailer). Later events are not attributed to an older load. */
@@ -88,37 +93,28 @@ internal class PlayerLoadTimingLedger(private val nowMs: () -> Long = { System.n
     }
 
     @Synchronized
-    fun issued(entryId: Long?): String? {
+    fun issued(entryId: Long?, clockFallback: Long? = null): String? {
         val current = issue ?: return null
-        issue = current.copy(entryId = entryId)
+        // A missing command result after return is different from a command still in flight.
+        // Only the proven replacement used for clock admission can stand in for the missing ID.
+        val expected = entryId?.takeIf { it >= 0L } ?: clockFallback?.takeIf { it >= 0L }
+        issue = current.copy(entryId = expected, returned = true)
         return PlayerLoadDiagnostics.issuedLine(current.token, entryId,
             PlayerLoadTransportKind.classify(current.openedUrl, resolvedFinal = current.openedUrl != current.url),
             current.openedUrl, current.startMs)
     }
 
     @Synchronized
-    fun startFile(entryId: Long): LoadNarration? {
-        val current = issue ?: return null
-        val owns = current.entryId == null || current.entryId == entryId
-        val line = PlayerLoadDiagnostics.startFileLine(
-            if (owns) current.token else null, entryId, if (owns) nowMs() - current.atMs else null)
-        return LoadNarration(line, if (owns) current.url else null)
+    fun startFile(entryId: Long, generation: Long): LoadNarration? {
+        val current = issue?.takeIf { it.token == generation } ?: return null
+        val owner = if (entryId >= 0L && (!current.returned || current.entryId == entryId)) currentOwner(generation) else null
+        return LoadNarration(PlayerLoadDiagnostics.startFileLine(owner?.generation, entryId, owner?.elapsedMs), owner)
     }
 
     @Synchronized
-    fun loaded(fileFormat: String?, cacheState: String?): LoadNarration? {
-        val current = issue ?: return null
-        val line = PlayerLoadDiagnostics.openStatsLine(current.token, fileFormat, nowMs() - current.atMs,
-            PlayerLoadDiagnostics.byteLevelSeeks(cacheState))
-        return LoadNarration(line, current.url)
+    fun currentOwner(generation: Long): LoadTimingOwner? = issue?.takeIf { it.token == generation }?.let {
+        LoadTimingOwner(it.token, it.url, it.mount, nowMs() - it.atMs)
     }
-
-    @Synchronized
-    fun currentOwner(): String? = issue?.url
-
-    /** Milliseconds since the narrated load's loadfile, or null when no load is narrated. */
-    @Synchronized
-    fun sinceIssueMs(): Long? = issue?.let { nowMs() - it.atMs }
 }
 
 /** One point of a binge handoff, from the end of an episode to the next one's first frame and audio. */
@@ -156,7 +152,8 @@ internal class BingeHandoffRecorder<Owner : Any>(
     }
 
     private var eofAtMs: Long? = null
-    private var prefetch = BingeHandoffPrefetch.NOT_ARMED
+    private var initialPrefetch = BingeHandoffPrefetch.NOT_ARMED
+    private var prefetch = initialPrefetch
     private var transport = BingeHandoffTransport.ADDON
     private var owner: Owner? = null
     private var mount: Any? = null
@@ -165,6 +162,8 @@ internal class BingeHandoffRecorder<Owner : Any>(
      *  engine after the accepted switch, so its loadfile comes after the bind. */
     private var loadfileProvisional = false
     private var stagedOwner: Owner? = null
+    private var stagedMount: Any? = null
+    private var stagedPrefetch: BingeHandoffPrefetch? = null
     private var stagedMarks = mutableMapOf<BingeHandoffMark, Long>()
     private var written = false
 
@@ -172,13 +171,12 @@ internal class BingeHandoffRecorder<Owner : Any>(
         val now = nowMs()
         synchronized(this) {
             eofAtMs = now
-            this.prefetch = prefetch
+            initialPrefetch = prefetch
             transport = BingeHandoffTransport.ADDON
             owner = null
             mount = null
             // The outgoing file can have exactly the same URL. Only adopt marks after this EOF.
-            stagedOwner = null
-            stagedMarks = mutableMapOf()
+            clearStage()
             marks = mutableMapOf()
             loadfileProvisional = false
             written = false
@@ -194,29 +192,36 @@ internal class BingeHandoffRecorder<Owner : Any>(
             this.owner = owner
             this.mount = mount
             this.transport = transport
-            marks = if (stagedOwner == owner) stagedMarks else mutableMapOf()
+            val staged = stagedOwner == owner && stagedMount === mount
+            marks = if (staged) stagedMarks else mutableMapOf()
+            prefetch = if (staged) stagedPrefetch ?: initialPrefetch else initialPrefetch
+            clearStage()
             loadfileProvisional = BingeHandoffMark.LOADFILE !in marks
             if (loadfileProvisional) marks[BingeHandoffMark.LOADFILE] = now
-            if (stagedOwner == owner) {
-                stagedOwner = null
-                stagedMarks = mutableMapOf()
-            }
         }
     }
 
-    /** The engine's prefetch verdict for [owner]'s load, bound or still staged (Apple `notePrefetch`). */
-    fun notePrefetch(prefetch: BingeHandoffPrefetch, owner: Owner) {
-        synchronized(this) {
-            if (eofAtMs == null || written || (owner != this.owner && owner != stagedOwner)) return
-            this.prefetch = prefetch
-        }
+    private fun clearStage() {
+        stagedOwner = null
+        stagedMount = null
+        stagedPrefetch = null
+        stagedMarks = mutableMapOf()
+    }
+
+    /** The engine's prefetch verdict belongs only to the bound or staged load that produced it. */
+    @Synchronized
+    fun notePrefetch(prefetch: BingeHandoffPrefetch, owner: Owner, mount: Any? = null) {
+        if (eofAtMs == null || written) return
+        if (owner == this.owner && mount === this.mount) this.prefetch = prefetch
+        else if (owner == stagedOwner && mount === stagedMount) stagedPrefetch = prefetch
     }
 
     fun mark(mark: BingeHandoffMark, owner: Owner, mount: Any? = null) {
         val now = nowMs()
         val line = synchronized(this) {
-            if (mark.presentation && (owner != this.owner || mount !== this.mount)) return
-            if (owner == this.owner && !written) {
+            val eof = eofAtMs ?: return
+            if (written || now < eof) return
+            if (owner == this.owner && mount === this.mount) {
                 if (mark == BingeHandoffMark.LOADFILE && loadfileProvisional) {
                     marks[BingeHandoffMark.LOADFILE] = now
                     loadfileProvisional = false
@@ -227,10 +232,13 @@ internal class BingeHandoffRecorder<Owner : Any>(
                 written = true
                 summary(label(owner))
             } else {
+                if (mark.presentation) return
                 if (mark == BingeHandoffMark.LOADFILE) {
                     stagedOwner = owner
+                    stagedMount = mount
+                    stagedPrefetch = null
                     stagedMarks = mutableMapOf(BingeHandoffMark.LOADFILE to now)
-                } else if (owner == stagedOwner) {
+                } else if (owner == stagedOwner && mount === stagedMount) {
                     stagedMarks.putIfAbsent(mark, now)
                 }
                 return
@@ -264,7 +272,7 @@ internal class BingeHandoffRecorder<Owner : Any>(
     }
 }
 
-/** The app's one handoff summary, keyed by the next file's URL and labelled with its log hash. */
+/** The app's one handoff summary, bound to a mount and labelled with a URL hash. */
 internal object BingeHandoffTrace {
     val recorder = BingeHandoffRecorder<String>(
         label = { DiagnosticRedaction.token("url", it) },

@@ -136,7 +136,7 @@ class PreparedTransportTest {
         val line = requireNotNull(ledger.issued(9L))
         assertTrue(line, line.contains("kind=final host=cdn.example"))
         assertFalse(line, line.contains("secret"))
-        assertEquals(source, ledger.currentOwner())
+        assertEquals(source, ledger.currentOwner(3L)?.url)
         ledger.begin(4L, source, 0L)
         assertTrue(requireNotNull(ledger.issued(10L)).contains("kind=addon host=addon.example"))
     }
