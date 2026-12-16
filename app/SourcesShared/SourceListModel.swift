@@ -261,12 +261,18 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         return UsenetReleaseLookups(endpoint: endpoint, servers: servers)
     }()
 
-    private struct OutputIdentity: Equatable {
+    // The deadline and one-shot recovery belong to the page. Starting or changing a
+    // search retires its selectable output without creating a new page.
+    private struct PageIdentity: Equatable {
         let metaId: String
         let streamId: String?
         let auxiliaryContentToken: String?
-        let searchOwner: UUID?
         let mediaServerTargetToken: String?
+    }
+
+    private struct OutputIdentity: Equatable {
+        let page: PageIdentity
+        let searchOwner: UUID?
     }
 
     private weak var core: CoreBridge?
@@ -297,7 +303,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private var settlementDeadlineExpired = false
     /// The page target whose undispatched episode Load this model already re-issued. Once per target: a
     /// re-issue makes a new request, so a per-request budget alone could not stop a refusal loop.
-    private var undispatchedReissueIdentity: OutputIdentity?
+    private var undispatchedReissueIdentity: PageIdentity?
     private var settlementDeadlineTask: Task<Void, Never>?
     private let settlementMaximumWait: TimeInterval
 
@@ -412,7 +418,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             pendingSignature = nil
             publishedSignature = nil
             publishedSettlement = .waiting
-            resetSettlementDeadline(for: outputIdentity(for: next))
+            resetSettlementDeadline(for: pageIdentity(for: next))
         }
         trigger.send()
     }
@@ -429,11 +435,11 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         pendingSignature = nil
         publishedSignature = nil
         publishedSettlement = .waiting
-        resetSettlementDeadline(for: outputIdentity(for: context))
+        resetSettlementDeadline(for: pageIdentity(for: context))
         trigger.send()
     }
 
-    private func resetSettlementDeadline(for identity: OutputIdentity) {
+    private func resetSettlementDeadline(for identity: PageIdentity) {
         settlementDeadlineTask?.cancel()
         settlementDeadlineExpired = false
         let maximumWait = settlementMaximumWait
@@ -444,7 +450,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 return
             }
             guard let self, !Task.isCancelled,
-                  self.outputIdentity(for: self.context) == identity else { return }
+                  self.pageIdentity(for: self.context) == identity else { return }
             self.settlementDeadlineTask = nil
             self.settlementDeadlineExpired = true
             self.trigger.send()
@@ -452,11 +458,14 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     private func outputIdentity(for context: Context) -> OutputIdentity {
-        OutputIdentity(
+        OutputIdentity(page: pageIdentity(for: context), searchOwner: torbox?.currentOwnerToken)
+    }
+
+    private func pageIdentity(for context: Context) -> PageIdentity {
+        PageIdentity(
             metaId: context.metaId,
             streamId: context.streamId,
             auxiliaryContentToken: SourceIndexIdentity.validatedTarget(context.auxiliaryTarget)?.contentID,
-            searchOwner: torbox?.currentOwnerToken,
             mediaServerTargetToken: context.mediaServerTarget?.token
         )
     }
@@ -543,10 +552,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             ?? core.streamLoadProgress()
         let rawSettlement = core.streamContributorSettlement(metaId: ctx.metaId, streamId: ctx.streamId)
         if rawSettlement == .notDispatched, let streamId = ctx.streamId,
-           undispatchedReissueIdentity != outputIdentity(for: ctx) {
+           undispatchedReissueIdentity != pageIdentity(for: ctx) {
             // The page's one-shot Load for this episode was never admitted. Re-issue it once, off this
             // rebuild turn, instead of letting the list settle empty at the deadline.
-            undispatchedReissueIdentity = outputIdentity(for: ctx)
+            undispatchedReissueIdentity = pageIdentity(for: ctx)
             let metaId = ctx.metaId
             Task { @MainActor [weak core] in core?.reissueUndispatchedMetaLoad(metaId: metaId, streamId: streamId) }
         }
@@ -567,7 +576,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             // otherwise a hung retry would leave auto-pick waiting forever.
             pendingSignature = nil
             publishedSettlement = .waiting
-            resetSettlementDeadline(for: outputIdentity(for: ctx))
+            resetSettlementDeadline(for: pageIdentity(for: ctx))
             trigger.send()
             return
         }
