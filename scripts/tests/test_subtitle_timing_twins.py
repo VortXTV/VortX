@@ -467,9 +467,9 @@ class QuietCandidateCheckTest(unittest.TestCase):
         for path in (IOS, TV):
             pick = declaration(read(path), "private func selectAddonSubtitle(")
             self.has("let restoringForced = automatic && AutomaticCaptionChoice.isForced(", pick)
-            self.has("if restoringForced { subtitlePoolRequests.invalidateSelection() }", pick)
-            self.has("guard !restoringForced else { return [] }", pick)
-            refresh = declaration(pick, "if !restoringForced {")
+            self.has("if restoringForced || sub.streamSession != nil { subtitlePoolRequests.invalidateSelection() }", pick)
+            self.has("guard !restoringForced, sub.streamSession == nil else { return [] }", pick)
+            refresh = declaration(pick, "if !restoringForced && sub.streamSession == nil {")
             self.has("self.fetchPooledSubtitles()", refresh)
             self.lacks("fetchPooledSubtitles()", without(pick, refresh))
 

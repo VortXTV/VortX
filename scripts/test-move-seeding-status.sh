@@ -89,6 +89,13 @@ xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=complete -wa
     grep -E '^    static let (fallbackKeyPrefix|invalidationKeyPrefix) = ' app/SourcesShared/Keychain.swift
     echo '}'
 } > "$fixture_dir/BackupKeys.swift"
+# Compile the exact restore-time tracking gates without provider sessions.
+{
+    echo 'import Foundation'
+    echo 'import os'
+    sed -n '/^enum ExternalSyncToggle {$/,/^}$/p' app/SourcesShared/ExternalScrobbleProvider.swift
+    sed -n '/^struct TrackerPermission: Equatable, Sendable {$/,/^}$/p' app/SourcesShared/ExternalSyncToggleSync.swift
+} > "$fixture_dir/RestoreTracking.swift"
 # The policy fixture writes a complete preferences domain. Give this process its own.
 plutil -create xml1 "$fixture_dir/Info.plist"
 plutil -insert CFBundleIdentifier -string "local.vortx.tests.reminder.$(uuidgen)" "$fixture_dir/Info.plist"
@@ -97,7 +104,7 @@ xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=complete -wa
     app/SourcesShared/SettingsBackup.swift \
     app/SourcesShared/LegacySyncRetention.swift \
     app/Tests/MoveSeedingPolicyTests.swift \
-    "$fixture_dir/BackupKeys.swift" \
+    "$fixture_dir/BackupKeys.swift" "$fixture_dir/RestoreTracking.swift" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$fixture_dir/Info.plist" \
     -o "$fixture_dir/move-seeding-policy-tests"
 

@@ -118,7 +118,11 @@ if (end < 0) { console.error("SourceListModel.bind: unbalanced"); process.exit(1
 const bind = source.slice(begin, end);
 if (!bind.includes("UsenetReleaseMemory.didChange")) { console.error("SourceListModel.bind no longer observes the memory"); process.exit(1); }
 if (!fixture.includes("    // PRODUCTION_BIND\n")) { console.error("fixture marker missing"); process.exit(1); }
-fs.writeFileSync(out, fixture.replace("    // PRODUCTION_BIND\n", bind + "\n"));
+const refusals = fs.readFileSync("app/SourcesShared/UsenetIndexerRefusals.swift", "utf8");
+const signals = refusals.match(/^    static let didChange = Notification\.Name\("[^"]+"\)$/gm);
+if (signals?.length !== 1 || !bind.includes("UsenetIndexerRefusals.didChange")) throw Error("missing refusal observer");
+fs.writeFileSync(out, fixture.replace("    // PRODUCTION_BIND\n", bind + "\n") +
+  "\n@MainActor enum UsenetIndexerRefusals {\n" + signals[0] + "\n}\n");
 JS
 nice -n 15 xcrun swiftc "${swift_flags[@]}" \
   app/SourcesShared/UsenetReleaseMemory.swift "$release_dir/source-list.swift" -o "$release_dir/source-list"

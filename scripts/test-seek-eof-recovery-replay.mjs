@@ -20,7 +20,9 @@ const completion=read('app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift
 const fixture=candidate?fs.readFileSync(candidate+'ReplayTests.swift','utf8'):fs.readFileSync(path.join(root,'app/Tests/SeekEOFRecoveryReplayTests.swift'),'utf8');
 const helpers=text=>['private func handleExhaustedSeekEOFRecovery(','private func rejectPrematureEOFIfNeeded(','private func retryBufferedInputIfNeeded(']
  .map(marker=>block(text,marker).replace('private func ','func ')).join('\n');
-const production=[block(policy,'struct SeekEOFRecoveryExhaustion:'),block(policy,'struct SeekEOFTerminalParkPolicy<'),block(policy,'enum SeekEOFRecoveryContinuationPolicy'),block(policy,'struct SeekEOFRecoveryPolicy<'),
+const segments=read('app/Sources/Player/SkipSegments.swift');
+const production=['struct FixtureTimeline { var protectedUntil = 0.0\n'+block(segments,'    func terminalBoundary(pending:')+'\n}',
+ block(policy,'struct SeekEOFRecoveryExhaustion:'),block(policy,'struct SeekEOFTerminalParkPolicy<'),block(policy,'enum SeekEOFRecoveryContinuationPolicy'),block(policy,'struct SeekEOFRecoveryPolicy<'),
  block(read('app/SourcesShared/PreparedTransportPolicy.swift'),'struct PreparedTransportFallback<')].join('\n');
 const baselinePath=option('--baseline-witness');
 const controllerFixture=candidate?fs.readFileSync(candidate+'ControllerTests.swift','utf8'):fs.readFileSync(path.join(root,'app/Tests/SeekEOFControllerExtractionTests.swift'),'utf8');
@@ -36,8 +38,8 @@ const controllerMethods=[
 function dispatchBefore(marker){const end=controller.indexOf(marker);if(end<0)throw Error(marker);
  const start=controller.lastIndexOf('DispatchQueue.main.async { [weak self] in',end);
  return block(controller.slice(start),'DispatchQueue.main.async { [weak self] in');}
-// Only load diagnostics may sit between the unlock and the accepted-command guard.
-const loadGuard='        '+block(controller,'loadTokenLock.unlock()\n        if narratesLoad {')+
+// Verify the exact multipart owner notification and diagnostics before the accepted-command guard.
+const loadGuard='        '+block(controller,'loadTokenLock.unlock()\n        multipartPlayback?.didLoad(url, token: issuedToken, on: self)\n        if narratesLoad {')+
  '\n        if commandResult >= 0 {\n            if !preservingSeekEOFRecovery {';
 const loadGuardAt=controller.indexOf(loadGuard);
 if(loadGuardAt<0)throw Error('Missing exact accepted-load admission boundary');

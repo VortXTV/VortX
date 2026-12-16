@@ -16,7 +16,8 @@ function contract(source) {
     'self.registryGeneration == capturedRegistry',
     'self.values["native_state"]?["activeProfileId"] == .string(profile)',
     'VortxMetaLoadingProjection.retainingReadyMetadata(previous: previous,',
-    'incoming: incoming, ownerIsCurrent: current)', 'initial: project(loading)',
+    'let sameProvider = previous?["selected"]?["liveProvider"] == liveProvider',
+    'incoming: incoming, ownerIsCurrent: current && sameProvider)', 'initial: project(loading)',
     'expectedProfileID: profile, onUpdate: { value in publish(project(value)) }', 'return [field: project(result)]']) {
     need(load.includes(token), 'actual transition binding missing: ' + token);
   }
@@ -39,6 +40,7 @@ contract(facade);
 for (const token of ['initial: project(loading)', 'publish(project(value))', 'return [field: project(result)]',
   'self.accountEpoch == account', 'self.watchlistProfileGeneration == profileGeneration',
   'self.registryGeneration == capturedRegistry', 'self.resourceRegistryValid',
+  'ownerIsCurrent: current && sameProvider', 'previous?["selected"]?["liveProvider"] == liveProvider',
   'self.values["native_state"]?["activeProfileId"] == .string(profile)']) {
   const start = facade.indexOf('if name == "Load", model == "MetaDetails", field == "meta_details" {');
   const mutated = facade.slice(0, start) + facade.slice(start).replace(token, '/* removed transition fence */');

@@ -23,6 +23,7 @@ function before(text, first, second, label) {
 }
 const movieHandoff = [
   'let launchOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)',
+  'if prime, let movieAttempt { guard movieFiles.admits(movieAttempt), movieCurrent() else { return } }',
   'guard sourceOrigin == nil || launchOrigin != nil,',
   '      admitQueuedSource(pm, ref: ref) else { return }',
   'if stream.mediaServerPlaybackURL != nil { primePlayback(stream, origin: launchOrigin) }',
@@ -105,7 +106,7 @@ function contract(text) {
   }
   need((playMovie.match(/guard admitRandomPickPlayback\(quickWatchScope: quickWatchScope, ref: /g) || []).length === 3,
     'movie fast resume, race and fallback all admit');
-  need(playMovie.includes('if stream.mediaServerPlaybackURL == nil {\n            if prime { primePlayback(stream) } else { core.loadEnginePlayer(for: stream) }'),
+  need(playMovie.includes('if stream.mediaServerPlaybackURL == nil {\n            if prime && movieAttempt == nil { primePlayback(stream); attemptPrime = torrentPrime } else { core.loadEnginePlayer(for: stream) }'),
     'a server movie cannot bind the player before position admission');
   need(playMovie.includes('guard let resumeProposal else {') &&
     playMovie.includes('guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }\n        if stream.mediaServerPlaybackURL != nil { primePlayback(stream) }'),
@@ -141,7 +142,7 @@ function contract(text) {
   }
   need(playMovie.includes('if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() }') &&
     method(episode, 'play').includes('if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() }'), 'rejected attempt closes its own lease and prime');
-  need(playMovie.includes('if prime { attemptPrime = torrentPrime }') && method(episode, 'play').includes('attemptPrime = torrentPrime'), 'cleanup captures only its own prime, never a newer manual task');
+  need(playMovie.includes('primePlayback(stream); attemptPrime = torrentPrime') && method(episode, 'play').includes('attemptPrime = torrentPrime'), 'cleanup captures only its own prime, never a newer manual task');
   const autoEpisode = method(episode, 'autoPickAndPlayEpisode');
   need(autoEpisode.includes('randomPickPlayIntent == nil || sourceList.playbackReceipt(pin: sourcePin) != nil { break }'), 'episode waits for authoritative source receipt');
   before(autoEpisode, 'randomPickSourceReceipt = receipt', 'StreamRanking.rankedCandidates(', 'episode receipt predates candidate capture');
@@ -162,6 +163,7 @@ const mutations = [
   ['guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }', '', 'movie fallback skips admission'],
   ['return admitQueuedSource(meta, ref: ref)', 'return true', 'manual source skips original queue admission'],
   ['admitQueuedSource(pm, ref: ref)', 'true', 'manual movie skips queue admission'],
+  [movieHandoff, movieHandoff.replace('movieFiles.admits(movieAttempt), movieCurrent()', 'true'), 'manual movie loses file admission'],
   [movieHandoff, movieHandoff.replace('sourceOrigin == nil || launchOrigin != nil', 'true'), 'manual movie loses final clicked-source admission'],
   [movieHandoff, movieHandoff.replace('didTransferPlayback = true', 'didTransferPlayback = false'), 'manual movie fails lease ownership transfer'],
   [movieHandoff, movieHandoff.replace('didTransferPlayback = true', 'await Task.yield()\n        didTransferPlayback = true'), 'manual movie suspends after final admission'],
@@ -174,6 +176,7 @@ const mutations = [
   ['await proposedResume(pm, source: stream)\n        guard torBoxWaits.permitsPlayback(torBoxWait) else { return }', 'await proposedResume(pm, source: stream)', 'episode ignores Back during resume lookup'],
   ['if partyLaunch == nil, stream.mediaServerPlaybackURL == nil {', 'if partyLaunch == nil {', 'unverified explicit server movie takes progress'],
   ['if stream.mediaServerPlaybackURL == nil { core.loadEnginePlayer(for: stream, sourceGroupID: chosen.id) }', 'core.loadEnginePlayer(for: stream, sourceGroupID: chosen.id)', 'unverified party server movie takes progress'],
+  ['if stream.mediaServerPlaybackURL == nil {\n            if prime && movieAttempt == nil', 'if true {\n            if prime && movieAttempt == nil', 'autoplay server movie bypasses position admission'],
   ['if stream.mediaServerPlaybackURL != nil { primePlayback(stream) }', '', 'verified server movie never primes'],
   ['core.loadEnginePlayer(for: stream, sourceGroupID: current.id)', 'core.loadEnginePlayer(for: stream)', 'synthetic server movie borrows an add-on'],
   ['torBoxWait?.played()\n        didTransferPlayback = true\n        presentation = .player(iOSDetailView.PlayerLaunch', 'torBoxWait?.played()\n        await Task.yield()\n        didTransferPlayback = true\n        presentation = .player(iOSDetailView.PlayerLaunch', 'episode suspends after final admission'],
@@ -187,7 +190,7 @@ const mutations = [
   ['randomPickSourceReceipt = nil', '// old receipt retained', 'manual cancellation keeps old source receipt'],
   ['randomPickSourceReceipt = receipt', '// receipt omitted', 'movie receipt not captured'],
   ['attemptPrime?.cancel()', '// rejected prime retained', 'obsolete prime keeps retrying'],
-  ['if prime { attemptPrime = torrentPrime }', '', 'cleanup cannot identify its own prime'],
+  ['primePlayback(stream); attemptPrime = torrentPrime', 'primePlayback(stream)', 'cleanup cannot identify its own prime'],
   ['preparation.finish(preparingAttempt)', 'preparation.cancel()', 'old automatic callback clears manual spinner'],
   ['!intent.bind(meta: m, video: primary.video, core: core, profiles: profiles)', 'false', 'Library series drops authoritative coordinates'],
   ['!intent.bind(meta: meta, video: shownVideo, core: core, profiles: profiles)', 'false', 'episode child loses metadata admission'],

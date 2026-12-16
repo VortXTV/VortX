@@ -2222,14 +2222,14 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func invalidateLoadToken() {
+        native.retireContributionLoad()
+        retireSubtitleAlignment()
         #if os(iOS)
         setPictureZoom(1)
         #endif
         #if os(macOS)
         resetMacVolumeBoost()
         #endif
-        native.retireContributionLoad()
-        retireSubtitleAlignment()
         resetSubtitleTimingSeam()
         retirePendingTrailerPreparation(invalidateNativeLease: true)
         finishCacheFlushFlight(cacheFlushFlight.reset())
@@ -2602,6 +2602,9 @@ final class MPVMetalViewController: PlatformViewController {
         audioSidecar: URL? = nil,
         reusing loadToken: PlayerLoadToken? = nil
     ) -> PlayerLoadToken {
+        // Even a declined multipart request retires work for the previous load.
+        native.retireContributionLoad()
+        retireSubtitleAlignment()
         let editionOrigin = nextEditionOrigin
         nextEditionOrigin = 0
         if url.scheme == "vortx-plex" {
@@ -2609,10 +2612,6 @@ final class MPVMetalViewController: PlatformViewController {
             requestedLoadStartOrigin = nil
             return PlexMultipartPlayback.load(url, on: self, origin: start, live: live, headers: headers, sidecar: audioSidecar)
         }
-        // Optional sharing fails closed on intent, even if the old primary load is later retained.
-        native.retireContributionLoad()
-        // A deferred trailer preparation is already a new intent, before its native load can start.
-        retireSubtitleAlignment()
         let isGoogleVideo = { (u: URL?) in u?.host?.contains("googlevideo") ?? false }
         let needsTrailerProxy =
             (isGoogleVideo(url) && !YouTubeDirectResolver.isManifestURL(url)) ||
@@ -2656,6 +2655,10 @@ final class MPVMetalViewController: PlatformViewController {
         preparedTrailer: VXTrailerPreparedURLs? = nil,
         preissuedToken: PlayerLoadToken? = nil
     ) -> PlayerLoadToken {
+        // Covers internal reloads and the asynchronous trailer continuation as well as UI loads.
+        native.retireContributionLoad()
+        // Even a retry/rejected replacement retires work prepared before this new load intent.
+        retireSubtitleAlignment()
         // A rejected replacement cannot lend its authority to the old seek-recovery source.
         guard admitsNativeLoad(url, preserving: preservingSeekEOFRecovery) else { return PlayerLoadToken() }
         #if os(macOS)
@@ -2664,10 +2667,6 @@ final class MPVMetalViewController: PlatformViewController {
         #if os(iOS)
         setPictureZoom(1)
         #endif
-        // Covers internal reloads and the asynchronous trailer continuation as well as UI loads.
-        native.retireContributionLoad()
-        // Even a retry/rejected replacement retires work prepared before this new load intent.
-        retireSubtitleAlignment()
         resetSubtitleTimingSeam()
         // libmpv has no exact AVPlayerItem-style ownership fence. Every load therefore mints a fresh token,
         // including internal reloads, so a queued callback can never become valid again through token reuse.

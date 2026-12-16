@@ -164,7 +164,9 @@ function contract(s) {
   has(s.tvSearch, ['next.search = SourceSearch.Query(text)', 'next.search = .empty',
     'let change: @MainActor (SourceQuickFilterPolicy.Selection) -> Void', 'Search sources'], 'TV search field is a list filter');
   const tags = between(s.ranking, 'static func flavorTags(', '    /// The parsed file size');
-  has(tags, ['let t = qualityText(s)', 'tags.append("DV")', 'tags.append("HDR10+")',
+  has(s.ranking, ['static func hdrTag(_ text: String) -> String?', 'let text = positiveRangeEvidence(text)',
+    'if boundedMatch(text, #"hdr10(?:\\+|plus|p)"#) { return "HDR10+" }'], 'HDR evidence is bounded');
+  has(tags, ['let t = qualityText(s)', 'tags.append("DV")', 'if let hdr = hdrTag(t) { tags.append(hdr) }',
     'tags.append("HEVC")', 'tags.append("H.264")', 'tags.append("AV1")'], 'actual provider-text tag origin');
   for (const target of ['VortXiOSNative', 'VortXMac', 'VortXTV', 'VortXTVLite']) {
     const start = s.project.indexOf('  ' + target + ':\n');

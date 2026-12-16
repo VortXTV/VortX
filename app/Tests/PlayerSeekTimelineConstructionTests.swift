@@ -53,7 +53,7 @@ final class ProbeThumbnails: ObservableObject {
 final class ProbeWatchedDwell { private(set) var resets = 0; func reset() { resets += 1 } }
 
 /// Signature stand-ins for the engine models the extracted controls name (CoreModels.swift is app-bound).
-struct CoreStream {}
+struct CoreStream { var needsMovieFile = false }
 struct CoreStreamSourceGroup { var streams: [CoreStream] = [] }
 struct PlayerLoadToken: Hashable, Sendable {}
 

@@ -128,7 +128,16 @@ import Foundation
         precondition(store.contains("attributes.isRegularFile == true"))
         precondition(store.contains("attributes.isSymbolicLink == false"))
         precondition(store.contains("resolved.deletingLastPathComponent().path == managedDirectory.path"))
-        precondition(store.contains("resolved.path.hasPrefix(home.path +"))
+        // HLS packages use the same checked relative path for completion and resume.
+        let models = try String(contentsOfFile: "app/SourcesShared/DownloadModels.swift", encoding: .utf8)
+        let relativePath = models.components(separatedBy: "static func relativePath(for package: URL,")[1]
+            .components(separatedBy: "static func measure(")[0]
+        precondition(store.contains("DownloadPackageSize.relativePath(for: candidate) == relative"))
+        precondition(relativePath.contains("let prefix = home.standardizedFileURL.resolvingSymlinksInPath().path + \"/\""))
+        precondition(relativePath.contains("let path = package.standardizedFileURL.resolvingSymlinksInPath().path"))
+        precondition(relativePath.contains("guard path.hasPrefix(prefix)"))
+        precondition(relativePath.contains("kind.isDirectory == true, kind.isSymbolicLink == false"))
+        precondition(relativePath.contains("DownloadRecord.isSafeHLSPackageRelativePath(relative)"))
         precondition(root.contains("meta: playback.record.playbackMeta"))
         precondition(root.contains("isTorrent: false, wasExplicitPick: true"))
         precondition(presenter.contains("downloadLaunchTask?.cancel()"))

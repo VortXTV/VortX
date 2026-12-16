@@ -541,11 +541,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func advanceContributionItemGeneration() {
+        retireSubtitleContributionLoad()
         #if os(iOS)
         setPictureZoom(1)
         zoomLegibleGeneration = nil
         #endif
-        retireSubtitleContributionLoad()
         itemGeneration &+= 1
     }
 
@@ -1303,11 +1303,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // MARK: Loading + transport
 
     func invalidateLoadToken() {
+        retireSubtitleContributionLoad()
+        retireSubtitleAlignment(cause: .successor)
         #if os(iOS)
         setPictureZoom(1)
         #endif
-        retireSubtitleContributionLoad()
-        retireSubtitleAlignment(cause: .successor)
         nextVideoRemuxInput = nil
         if coldLocalRemuxPreparation != nil, remuxHLSServer == nil {
             mountedNextVideo?.retire()
@@ -1517,16 +1517,15 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     @discardableResult
     func loadFile(_ url: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
+        // Even a declined multipart request retires work for the previous load.
+        retireSubtitleContributionLoad()
+        retireSubtitleAlignment(cause: .successor)
         let editionOrigin = nextEditionOrigin
         nextEditionOrigin = 0
         if url.scheme == "vortx-plex" {
             resumeConfiguration.reset()
             return PlexMultipartPlayback.load(url, on: self, origin: editionOrigin, live: live, headers: headers, sidecar: audioSidecar)
         }
-        // Optional donation is retired on intent, including a refused or same-token remount.
-        retireSubtitleContributionLoad()
-        // A same-logical-token remount still retires preparation made against the previous mount.
-        retireSubtitleAlignment(cause: .successor)
         let buffered = nextVideoRemuxInput
         nextVideoRemuxInput = nil
         guard admitNativeLoad(url) else {

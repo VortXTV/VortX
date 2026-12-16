@@ -32,9 +32,12 @@ nice -n 15 xcrun swiftc "${swift_flags[@]}" -D VORTX_NATIVE_DATA_ENGINE \
 [[ $(tail -n 1 app/SourcesShared/VortxNativeServer.swift) == '#endif' ]]
 [[ $(rg -c '^import VortxEngine$' app/SourcesShared/VortxNativeServer.swift) == 1 ]]
 [[ $(rg -c '^    +#if VORTX_ENGINE_SERVER$' app/SourcesShared/VortxNativeServer.swift) == 2 ]]
-[[ $(rg -Fc 'NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first' app/SourcesShared/VortxNativeServer.swift) == 1 ]]
+[[ $(rg -Fc 'NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first' app/SourcesShared/VortxNativeServer.swift) == 2 ]]
 sed '1d;$d;/^import VortxEngine$/d;s/#if VORTX_ENGINE_SERVER/#if VORTX_NATIVE_SERVER_LIFECYCLE_TEST/g;s/NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first/ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]/g' \
   app/SourcesShared/VortxNativeServer.swift > "$transport_test_dir/MobileNativeServer.swift"
+# Redirect both the control marker and the server home before running any lifecycle code.
+[[ $(rg -Fc 'ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]' "$transport_test_dir/MobileNativeServer.swift") == 2 ]]
+! rg -Fq 'NSSearchPathForDirectoriesInDomains(' "$transport_test_dir/MobileNativeServer.swift" || exit 1
 for marker in 'vortx_server_start' 'vortx_server_stop' 'static var isSupported' 'queue.async'; do
   rg -Fq "$marker" "$transport_test_dir/MobileNativeServer.swift"
 done

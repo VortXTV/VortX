@@ -16,6 +16,7 @@ function slice(start, end) {
 }
 const leaves = slice('private final class TimePosClock:', '/// One provider refresh');
 const factories = slice('    private var skipEditorTimelineValues:', '    #if !os(tvOS)\n    // MARK: - Skip segment edit bar');
+const sourcePicker = slice('    private func canPickSource(', '    private func pickSource(');
 const draft = slice('    private func skipSubmission(', '    private func skipDBCurrent(');
 const editor = slice('    private func skipDBEditBar(', '    #endif\n\n    /// The Live position indicator');
 const controls = slice('    private var liveIndicator:', '    private func iconButton(');
@@ -24,7 +25,7 @@ const tooltip = slice('extension View {\n    func skipDBTooltip(', '\n#endif');
 const submit = fs.readFileSync('app/SourcesShared/SkipDBSubmitView.swift', 'utf8');
 const segmentType = submit.slice(submit.indexOf('    enum SegmentType:'), submit.indexOf('    enum SubmitResult'));
 if (!segmentType) throw new Error('Missing production segment types');
-const output = valueChange + '\n' + leaves + '\nstruct SkipDBSubmitView {\n' + segmentType + '\n}\nextension PlayerScreen {\n' + factories + '\n' + draft + '\n' + editor + '\n' + controls + '\n' + touchActions + '\n}\n' + tooltip + '\n';
+const output = valueChange + '\n' + leaves + '\nstruct SkipDBSubmitView {\n' + segmentType + '\n}\nextension PlayerScreen {\n' + factories + '\n' + sourcePicker + '\n' + draft + '\n' + editor + '\n' + controls + '\n' + touchActions + '\n}\n' + tooltip + '\n';
 fs.writeFileSync(process.argv[2] + '/timeline.swift', output.replace(/\b(?:fileprivate|private) (?=(?:final )?(?:class|struct|enum|func|var|let))/g, ''));
 NODE
 if [[ "${1:-}" == "--prepare-only" ]]; then

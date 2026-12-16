@@ -138,6 +138,10 @@ private enum SourceListUsenetChangeTests {
         check(model.rebuildsOffMain == 0, "every rebuild ran on the main thread")
 
         // Suspending lets the main queue run what the saves posted, so they finish before the suite goes.
+        settled = model.rebuilds
+        NotificationCenter.default.post(name: UsenetIndexerRefusals.didChange, object: nil)
+        check(await rebuilt(model, after: settled), "an indexer refusal refreshes the current source rows")
+
         await memory.savesWritten()
         defaults.removePersistentDomain(forName: suite)
         withExtendedLifetime((core, torbox, singularity, mediaServers, debridCache, jsProvider)) {}
