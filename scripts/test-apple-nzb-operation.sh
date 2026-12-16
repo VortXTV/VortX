@@ -192,6 +192,21 @@ if [[ $protected_test == 1 ]]; then
     printf '%s\n' '}' 'enum StremioServer {' 'static var nativeTransportBase: String? { VortxNativeServer.publishedBaseURL }'
     sed -n '/    static var usenetEndpoint:/,/^    }/p' app/SourcesShared/StremioServer.swift
     printf '%s\n' '}'
+    # Keep the exact source-list owner capture and the Settings receipt path
+    # under strict concurrency checks. Only style tokens and surrounding UI
+    # actions are inert in this harness.
+    printf '%s\n' 'import SwiftUI' '@MainActor final class HistorySourceFixture {'
+    sed -n '/^    private lazy var releaseLookups: UsenetReleaseLookups = {$/,/^    }()$/p' app/SourcesShared/SourceListModel.swift
+    printf '%s\n' 'func source() -> UsenetReleaseLookups { releaseLookups }' '}' \
+      '@MainActor struct HistorySettingsFixture: View {' 'var body: some View { rememberedReleasesSection }'
+    sed -En '/^    @State private var (ownerCapture|statusMessage|isError|rememberedReleases|forgetOrigin|forgetRequest)/p' \
+      app/SourcesShared/UsenetProvider.swift
+    printf '%s\n' 'func boundaryReset() {}' 'func fail(_ message: String) {}' 'func loadHistoryOrigin() {'
+    sed -n '/^        forgetOrigin = nil$/,/^        }$/p' app/SourcesShared/UsenetProvider.swift
+    printf '%s\n' '}'
+    sed -n '/^    private static var rememberedReleasesNote: String {$/,/^    }$/p; /^    private var rememberedReleasesSection:/,/^    }$/p; /^    private static var engineMayRemember:/,/^    }$/p; /^    private static func forgetEngineReleases()/,/^    }$/p' \
+      app/SourcesShared/UsenetProvider.swift | sed 's/Theme.Space.md/10/g;s/Theme.Typography.label/Font.body/g;s/Theme.Palette.textTertiary/Color.secondary/g;s/ChipButtonStyle(selected: false)/PlainButtonStyle()/g'
+    printf '%s\n' '}'
     # Read through the common AV/Aether/MPV coordinator, then exercise the
     # delayed MPV load after the first-mount read has already returned.
     printf '%s\n' '@MainActor final class SurfaceFixture {' 'weak var nativePlaybackLease: UsenetNodeClient.OperationLease?' \
@@ -203,6 +218,8 @@ if [[ $protected_test == 1 ]]; then
     printf '%s\n' '}' 'typealias PlayerLoadToken = Int' 'enum PlayerLoadProvenanceState {'
     sed -n '/^    static func accepts(callbackToken:/,/^    }/p' app/SourcesShared/CoreModels.swift
     printf '%s\n' '}' '@MainActor protocol PlayerEngine { var activeLoadToken: PlayerLoadToken? { get } }' \
+      '@MainActor protocol PlexMultipartDecoder { var multipartPlayback: NoMultipart? { get } }' \
+      'struct NoMultipart { func event(_ name: String, data: Any?, token: Int, on: any PlexMultipartDecoder) -> (String, Any?)? { fatalError("unexpected Plex event") } }' \
       '@MainActor class TestEngine: PlayerEngine { let activeLoadToken: Int? = 1; var nativeMediaAdmission: (@Sendable () -> Bool)? }' \
       'final class AVPlayerEngineController: TestEngine {}' 'final class MPVMetalViewController: TestEngine {}'
     printf '%s\n' '@MainActor final class DelayedMountFixture {' \
@@ -228,7 +245,7 @@ if [[ $protected_test == 1 ]]; then
     app/SourcesShared/OwnerHistoryExactJSON.swift app/SourcesShared/ProtectedNzbControl.swift app/SourcesShared/ProtectedNzbSession.swift \
     "$nzb_operation_dir/ProtectedFixture.swift" "$nzb_operation_dir/MobileServer.swift" \
     app/SourcesShared/ProfileAddonPreferences.swift app/SourcesShared/UsenetViewerFence.swift \
-    app/SourcesShared/UsenetDownloadRepair.swift app/SourcesiOS/UsenetRepairView.swift \
+    app/SourcesShared/UsenetDownloadRepair.swift app/SourcesShared/ValueChangeObservation.swift app/SourcesiOS/UsenetRepairView.swift \
     app/Tests/AppleDownloadRepairTests.swift app/Tests/AppleProtectedNzbIntegrationTests.swift -o "$nzb_operation_dir/embedded"
   export VORTX_TEST_NATIVE_CACHES="$PWD/$nzb_operation_dir"
   "$nzb_operation_dir/embedded"
@@ -240,6 +257,7 @@ if [[ $protected_test == 1 ]]; then
   "$nzb_operation_dir/embedded" --fixture-limits-consume
   "$nzb_operation_dir/embedded" --fixture-limits-spent
   "$nzb_operation_dir/embedded" --vortx-protected-usenet-control -stremiox-no-server
+  "$nzb_operation_dir/embedded" --vortx-protected-usenet-control --fixture-history
   "$nzb_operation_dir/embedded" --vortx-protected-usenet-control
   exit 0
 fi

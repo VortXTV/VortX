@@ -164,6 +164,7 @@ enum UsenetNodeClient {
     struct CreatedStream: Sendable {
         let url: URL
         let lease: OperationLease?
+        let postHash: String?
     }
 
     /// An optional warning about the selected media. Missing evidence says nothing about
@@ -380,6 +381,35 @@ enum UsenetNodeClient {
         default: return .known(postHash: hash)
         }
     }
+
+    #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+    /// Protected answers are all-or-nothing. Only direct, unambiguous entries
+    /// with bounded Unix seconds may supply a ranking verdict.
+    static func ownerOutcomes(_ reply: ProtectedNzbControl.Reply, for request: OutcomeLookup) -> ReleaseOutcomes? {
+        guard request.postHashes.isEmpty, !request.servers.isEmpty,
+              let result = releaseOutcomes(statusCode: reply.status, body: reply.body, for: request),
+              let body = try? OwnerHistoryExactJSON.Object(reply.body),
+              Set(body.fields.keys) == ["links", "posts"],
+              let entries = try? OwnerHistoryExactJSON.array(body.required("links")) else { return nil }
+        for (raw, answer) in zip(entries, result.links) {
+            if raw == Data("null".utf8) { continue }
+            guard let answer, let entry = try? OwnerHistoryExactJSON.Object(raw) else { return nil }
+            let keys = Set(entry.fields.keys)
+            switch answer {
+            case .known: guard keys == ["postHash"] else { return nil }
+            case .deadHint: guard keys == ["postHash", "deadHint"] else { return nil }
+            case .dead(_, let at, let expires), .played(_, let at, let expires):
+                let limit: TimeInterval
+                if case .dead = answer { limit = UsenetReleaseMemory.deadLifetime }
+                else { limit = UsenetReleaseMemory.playedLifetime }
+                guard keys == ["postHash", "outcome", "at", "expires"],
+                      at > 0, at <= Date().timeIntervalSince1970, expires > at, expires - at <= limit,
+                      at.rounded() == at, expires.rounded() == expires else { return nil }
+            }
+        }
+        return result
+    }
+    #endif
 
     /// The engine's answer to `lookup`, or nil for a refusal or an answer that does not match the request.
     static func releaseOutcomes(statusCode: Int, body: Data, for lookup: OutcomeLookup) -> ReleaseOutcomes? {
@@ -955,7 +985,7 @@ enum UsenetNodeClient {
             }
         }
         guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
-        return CreatedStream(url: streamURL, lease: lease)
+        return CreatedStream(url: streamURL, lease: lease, postHash: postHash(object["postHash"]))
     }
 }
 

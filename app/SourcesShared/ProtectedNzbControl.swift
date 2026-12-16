@@ -16,7 +16,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
     typealias Current = @Sendable () -> Bool
     private typealias Object = OwnerHistoryExactJSON.Object
     private static let controlLimit = 16 * 1024
-    private static let bodyLimit = 2 * 1024 * 1024
+    static let bodyLimit = 2 * 1024 * 1024
 
     enum Failure: Error { case unavailable, invalid, expired, retired }
     enum Route: String, Sendable { case saved, addon }
@@ -621,14 +621,15 @@ final class ProtectedNzbControl: @unchecked Sendable {
         try await run(cleanup: true) { [self] in try end(bound, operation: operation, key: key) }
     }
 
-    func lookup(_ bound: Owner, route: Route, request: Data) async throws -> Reply {
-        let reply = try await run { [self] in
+    func lookup(_ bound: Owner, route: Route, request: Data, isCurrent: @escaping Current = { true }) async throws -> Reply {
+        let reply = try await runChecked { [self] cancelled in
             let fields = try Self.object(request)
             guard Set(fields.fields.keys).isSubset(of: ["nzbUrls", "postHashes", "servers"]) else {
                 throw Failure.invalid
             }
             var command = try envelope("lookup", bound)
             command["route"] = route.rawValue
+            guard !cancelled(), isCurrent() else { throw Failure.retired }
             let reply = try Self.decode(send(command, body: request))
             if reply.status == 200 {
                 let body = try Object(reply.body)
@@ -641,7 +642,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
             }
             return reply
         }
-        guard bound.isCurrent() else { throw Failure.retired }
+        guard bound.isCurrent(), isCurrent() else { throw Failure.retired }
         try Task.checkCancellation()
         return reply
     }
@@ -654,7 +655,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
             guard Set(result.fields.keys) == ["kind", "scope"], try result.text("kind") == "forgotten",
                   try result.text("scope") == "ownerMemory" else { throw Failure.invalid }
         }
-        guard bound.isCurrent() else { throw Failure.retired }
+        guard bound.isCurrent(), isCurrent() else { throw Failure.retired }
         try Task.checkCancellation()
     }
 }

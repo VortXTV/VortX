@@ -108,6 +108,46 @@ enum UsenetReleaseOutcomes {
         return result
     }
 
+    #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+    /// This book has no HTTP fallback, no credentials and no association with
+    /// legacy posts or outstanding disk erases. Publish all batches together.
+    static func askOwner(_ proof: ProtectedNzbSession.History, links: [String], keys: [String],
+                         servers: @Sendable () -> [String], memory: UsenetReleaseMemory,
+                         generation: Int, id: UUID) async -> UsenetNodeClient.OutcomeLookupResult {
+        defer { memory.finishLookup(keys: keys, id: id) }
+        let current: ProtectedNzbControl.Current = {
+            memory.acceptsOwnerLookup(keys: keys, generation: generation, id: id)
+        }
+        guard proof.isCurrent(), current() else { return .failed }
+        let providers = UsenetNodeClient.outcomeLookup(nzbURLs: [], postHashes: [], servers: servers())
+        guard providers.complete, !providers.servers.isEmpty else { return .failed }
+        var answers: [UsenetReleaseMemory.EngineAnswer] = []
+        var offset = 0
+        while offset < links.count {
+            guard proof.isCurrent(), current(), !Task.isCancelled else { return .failed }
+            var count = min(UsenetNodeClient.outcomeLookupLimit, links.count - offset)
+            var request: UsenetNodeClient.OutcomeLookup
+            var payload: Data
+            while true {
+                let batch = Array(links[offset..<(offset + count)])
+                request = UsenetNodeClient.outcomeLookup(nzbURLs: batch, postHashes: [], servers: providers.servers)
+                guard request.nzbURLs == batch, let body = UsenetNodeClient.outcomeLookupBody(request) else { return .failed }
+                if body.count <= ProtectedNzbControl.bodyLimit { payload = body; break }
+                guard count > 1 else { return .failed }
+                count /= 2
+            }
+            guard let reply = try? await proof.lookup(payload, current: current),
+                  let result = UsenetNodeClient.ownerOutcomes(reply, for: request) else { return .failed }
+            answers += engineAnswers(nzbURLs: request.nzbURLs, knownPostHashes: [],
+                                     outcomes: result, postHashes: [], releaseOutcomes: true)
+            offset += count
+        }
+        guard !Task.isCancelled, memory.applyOwnerAnswers(answers, proof: proof, generation: generation, lookup: id)
+        else { return .failed }
+        return .answered(.init(links: [], posts: []))
+    }
+    #endif
+
     /// Asks the engine at `base` to forget every release it remembers (the viewer's "Forget remembered releases").
     static func forget(base: String, session: URLSession = UsenetReleaseLookups.sharedSession) async -> Bool {
         await UsenetNodeClient.forgetReleaseOutcomes(base: base, session: session)
@@ -149,7 +189,8 @@ final class UsenetReleaseLookups {
 
     private let memory: UsenetReleaseMemory
     private let endpoint: @MainActor () -> String?
-    private let servers: @Sendable () -> [String]
+    private let captureServers: @MainActor () -> @Sendable () -> [String]
+    private var historyID: UUID?
     private let session: URLSession
     private var list: AnyHashable?
     private var generation = 0
@@ -160,11 +201,17 @@ final class UsenetReleaseLookups {
     private var notAdvertised = false
     private var running: Task<Void, Never>?
 
+    convenience init(memory: UsenetReleaseMemory = .shared, endpoint: @escaping @MainActor () -> String?,
+                     servers: @escaping @Sendable () -> [String], session: URLSession = UsenetReleaseLookups.sharedSession) {
+        self.init(memory: memory, endpoint: endpoint, captureServers: { servers }, session: session)
+    }
+
     init(memory: UsenetReleaseMemory = .shared, endpoint: @escaping @MainActor () -> String?,
-         servers: @escaping @Sendable () -> [String], session: URLSession = UsenetReleaseLookups.sharedSession) {
+         captureServers: @escaping @MainActor () -> @Sendable () -> [String],
+         session: URLSession = UsenetReleaseLookups.sharedSession) {
         self.memory = memory
         self.endpoint = endpoint
-        self.servers = servers
+        self.captureServers = captureServers
         self.session = session
     }
 
@@ -174,33 +221,54 @@ final class UsenetReleaseLookups {
         return
         #else
         let generation = memory.engineGeneration
-        if list != self.list || generation != self.generation {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        let protected = VortxNativeServer.protectedSession
+        let history = protected?.readableHistory
+        if protected != nil && (history == nil || !memory.releaseOutcomes) { return }
+        let owner = history?.id
+        #else
+        let owner: UUID? = nil
+        #endif
+        if list != self.list || generation != self.generation || historyID != owner {
+            historyID = owner
             self.list = list
             self.generation = generation
             asked = []
             pending.removeAll()
             notAdvertised = false
         }
-        guard !notAdvertised, let base = endpoint() else { return }
+        let base = owner == nil ? endpoint() : nil
+        guard !notAdvertised, owner != nil || base != nil else { return }
         let stale = memory.staleEngineLinks()
         var wanted: [String] = []
         var keys: [String] = []
+        var seen = Set<String>()
         for url in UsenetReleaseOutcomes.lookupLinks(nzbURLs) {
+            if owner != nil && url.utf8.count > UsenetNodeClient.outcomeLinkByteLimit { continue }
             let key = UsenetReleaseMemory.linkKey(url)
+            guard seen.insert(key).inserted else { continue }
+            // Limit only optional history work. Never remove source rows.
+            if owner != nil && seen.count > UsenetReleaseMemory.engineCapacity { break }
             if let id = pending[key], memory.isPending(key: key, id: id) { continue }
-            guard !keys.contains(key), !asked.contains(key) || stale.contains(key) else { continue }
+            guard !asked.contains(key) || stale.contains(key) else { continue }
             wanted.append(url)
             keys.append(key)
         }
         guard !wanted.isEmpty, let id = memory.beginLookup(keys: keys, generation: generation) else { return }
         asked.formUnion(keys)
         for key in keys { pending[key] = id }
-        let memory = self.memory, servers = self.servers, session = self.session, previous = running
+        let memory = self.memory, servers = captureServers(), session = self.session, previous = running
         let token = list, links = wanted, asking = keys
         let lookup: @Sendable () async -> UsenetNodeClient.OutcomeLookupResult = {
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+            if let history {
+                return await UsenetReleaseOutcomes.askOwner(history, links: links, keys: asking, servers: servers,
+                                                            memory: memory, generation: generation, id: id)
+            }
+            #endif
             // Waiting behind the previous request can outlive the provider list.
             // Check before reading credentials as well as when taking the reply.
-            guard generation == memory.engineGeneration,
+            guard let base, generation == memory.engineGeneration,
                   asking.contains(where: { memory.isPending(key: $0, id: id) }) else { return .failed }
             return await UsenetReleaseOutcomes.ask(nzbURLs: links, base: base, servers: servers(), memory: memory,
                                                    session: session, generation: generation, lookupID: id)

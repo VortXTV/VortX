@@ -437,6 +437,15 @@ enum UsenetLocalResolver {
         // which can be saved-only. Subsequent attempts reuse the channel.
         let firstStart = ContinuousClock.now
         let channel = try await channel(for: owner, wait: waitForNode, deadline: firstStart.advanced(by: allowance))
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        let history: ProtectedNzbSession.History? = {
+            guard case .native(let binding) = channel, releaseMemory.releaseOutcomes, complete,
+                  servers.isEmpty, !enabled.isEmpty, validNZBs.count == nzbURLs.count,
+                  let proof = VortxNativeServer.protectedSession?.readableHistory, proof.belongs(to: binding)
+            else { return nil }
+            return proof
+        }()
+        #endif
         let playbackOwner = owner?.isCurrent ?? ownerIsCurrent
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = requestTimeout
@@ -515,6 +524,11 @@ enum UsenetLocalResolver {
                 let reason = UsenetNodeClient.failureReason(error)
                 onAttempt(attempt.route, reason, elapsed())
                 releases.finish(failure: reason)
+                #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+                if let history, attempt.route == .savedNNTP {
+                    releaseMemory.ownerAttempt(history, generation: generation, nzbURLs: validNZBs)
+                }
+                #endif
                 throw error
             }
         }) else {
@@ -540,7 +554,13 @@ enum UsenetLocalResolver {
         try requireTimely(created, deadline)
         rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: true, memory: releaseMemory, generation: generation)
         try requireTimely(created, deadline)
-        if let index {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        if let history, route == .savedNNTP {
+            releaseMemory.ownerAttempt(history, generation: generation, nzbURLs: validNZBs,
+                                       playbackURL: created.url.absoluteString, fileIdx: index, postHash: created.postHash)
+        }
+        #endif
+        if !usesProtectedControl, let index {
             releaseMemory.admitFirstFrame(playbackURL: created.url.absoluteString, nzbURLs: validNZBs,
                                           fileIdx: index, generation: generation)
         }
@@ -648,7 +668,8 @@ struct UsenetProviderView: View {
     @State private var limitsViewer: String?
     #endif
     @State private var rememberedReleases = 0
-    @State private var forgetOrigin: (@Sendable () -> Bool)?
+    @State private var forgetOrigin: (@Sendable (@escaping @MainActor @Sendable (Bool) -> Void) -> Bool)?
+    @State private var forgetRequest: UUID?
 
     var body: some View {
         ScrollView {
@@ -695,7 +716,7 @@ struct UsenetProviderView: View {
                 if !CredentialScopeRegistry.shared.isCurrent(ownerCapture) { boundaryReset() }
             }
         }
-        .onDisappear { password = ""; pendingUndo = nil; forgetOrigin = nil }
+        .onDisappear { password = ""; pendingUndo = nil; forgetOrigin = nil; forgetRequest = nil }
     }
 
     // MARK: Remembered releases
@@ -707,7 +728,10 @@ struct UsenetProviderView: View {
     private static var rememberedReleasesNote: String { UsenetReleaseMemory.rememberedReleasesNote(marksMissing: false) }
     #else
     private static var rememberedReleasesNote: String {
-        UsenetReleaseMemory.rememberedReleasesNote(marksMissing: UsenetReleaseMemory.shared.engineMarksMissing)
+        if UsenetLocalResolver.usesProtectedControl {
+            return "These marks last only for this session. Opened means the player found the release. Playback started requires a first frame for the selected file. Unavailable means every listed link was missing on all saved providers."
+        }
+        return UsenetReleaseMemory.rememberedReleasesNote(marksMissing: UsenetReleaseMemory.shared.engineMarksMissing)
     }
     #endif
 
@@ -720,12 +744,21 @@ struct UsenetProviderView: View {
             Button("Forget remembered releases") {
                 guard CredentialScopeRegistry.shared.isCurrent(origin) else { boundaryReset(); return }
                 if UsenetLocalResolver.usesProtectedControl {
-                    guard authorise?() == true else {
+                    let request = UUID()
+                    guard authorise?({ confirmed in
+                        guard forgetRequest == request, CredentialScopeRegistry.shared.isCurrent(origin) else { return }
+                        forgetRequest = nil
+                        statusMessage = confirmed
+                            ? "Device and active session marks cleared. Stored server history still needs confirmation."
+                            : "Device marks cleared. Active session and stored server history still need confirmation."
+                        isError = !confirmed
+                    }) == true else {
                         fail("Playback settings changed. Reopen this screen to forget remembered releases.")
                         return
                     }
+                    forgetRequest = request
                     UsenetReleaseMemory.shared.forgetPendingDiskConfirmation()
-                    statusMessage = "Device marks cleared. Stored server history still needs confirmation."
+                    statusMessage = "Device marks cleared. Checking active session history…"
                 } else {
                     UsenetReleaseMemory.shared.forgetAll()
                     Self.forgetEngineReleases()
@@ -1003,10 +1036,12 @@ struct UsenetProviderView: View {
         let stored = UsenetProviderStore.loadServerList(ownerCapture: ownerCapture)?.servers ?? []
         #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
         forgetOrigin = nil
-        if let session = VortxNativeServer.protectedSession, let epoch = LegacyWatchOwnership.captureApplicationEpoch() {
+        forgetRequest = nil
+        if let session = VortxNativeServer.protectedSession, let epoch = LegacyWatchOwnership.captureApplicationEpoch(),
+           let viewer = UsenetViewerFence.capture() {
             let origin = ownerCapture
             forgetOrigin = session.captureForget {
-                CredentialScopeRegistry.shared.isCurrent(origin) && LegacyWatchOwnership.applicationEpochIsCurrent(epoch)
+                viewer() && CredentialScopeRegistry.shared.isCurrent(origin) && LegacyWatchOwnership.applicationEpochIsCurrent(epoch)
             }
         }
         #endif

@@ -335,15 +335,16 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let inputsHash: Int
     }
 
-    /// Asks the local engine what it remembers about this list's usenet rows (`POST /nzb/outcomes`), once per
-    /// list, so a known-dead row is listed last before anything plays. Saved providers are read off the main
-    /// thread, and only their endpoints are sent.
+    /// Capture the viewer before the worker hop. Read the complete saved
+    /// configuration off main and send only its endpoint projection.
     private lazy var releaseLookups: UsenetReleaseLookups = {
-        let endpoint: @MainActor () -> String? = { StremioServer.usenetEndpoint?.base }
-        let servers: @Sendable () -> [String] = {
-            UsenetProviderServerList.lookupURLs(UsenetProviderStore.loadEnabledServers())
-        }
-        return UsenetReleaseLookups(endpoint: endpoint, servers: servers)
+        UsenetReleaseLookups(endpoint: { StremioServer.usenetEndpoint?.base }, captureServers: {
+            let viewer = CredentialScopeRegistry.shared.capture()
+            return {
+                guard let saved = UsenetProviderStore.loadEnabledServers(ownerCapture: viewer) else { return [] }
+                return UsenetProviderServerList.lookupURLs(saved)
+            }
+        })
     }()
 
     // The deadline and one-shot recovery belong to the page. Starting or changing a
