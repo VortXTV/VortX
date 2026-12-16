@@ -141,21 +141,26 @@ enum TraktArtworkPolicy {
     /// so without the type check the same TMDB number would cross-match a movie library row onto a
     /// series card (and vice versa); the typed forms carry the type but local rows are often keyed
     /// untyped, which is exactly the gap this join closes. There is no name-only matching, ever.
-    static func matchedCandidate(
-        seedID: String,
-        seedAliases: [String],
-        seedType: String,
-        candidates: [Candidate]
-    ) -> Candidate? {
-        for key in [seedID] + seedAliases {
-            // Keep searching when the first local row with this identity has no artwork. This
-            // matters when the Continue Watching rail is first in the pool and a library row
-            // for the same title (later in the pool) already has a cached poster.
-            if let hit = candidates.first(where: {
-                $0.id == key && $0.type == seedType &&
-                $0.poster.map { !$0.isEmpty } == true
-            }) { return hit }
+    struct CandidateIndex {
+        private struct Identity: Hashable {
+            let id: String
+            let type: String
         }
-        return nil
+        private var artwork: [Identity: Candidate] = [:]
+
+        init(_ candidates: [Candidate]) {
+            for candidate in candidates where candidate.poster?.isEmpty == false {
+                let key = Identity(id: candidate.id, type: candidate.type)
+                if artwork[key] == nil { artwork[key] = candidate }
+            }
+        }
+
+        func match(seedID: String, seedAliases: [String], seedType: String) -> Candidate? {
+            if let first = artwork[Identity(id: seedID, type: seedType)] { return first }
+            for id in seedAliases {
+                if let hit = artwork[Identity(id: id, type: seedType)] { return hit }
+            }
+            return nil
+        }
     }
 }

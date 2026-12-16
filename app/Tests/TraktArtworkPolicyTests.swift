@@ -1,11 +1,7 @@
 // Standalone contract tests for the Trakt Continue Watching artwork repair:
 // alias identity join, source-supplied artwork validation, and old-cache decode.
 //
-// Run with:
-//   swiftc -o /tmp/trakt-artwork-policy \
-//     app/SourcesShared/TraktArtworkPolicy.swift \
-//     app/SourcesShared/TraktContinueWatchingFold.swift \
-//     app/Tests/TraktArtworkPolicyTests.swift && /tmp/trakt-artwork-policy
+// Run with bash scripts/test-apple-parity-contracts.sh
 
 import Foundation
 
@@ -73,21 +69,19 @@ private func testAliasJoinIMDbPlusTMDB() {
                 "series carries typed tv and untyped tmdb forms as aliases")
 
     // The join itself: a local row keyed by the TYPED form lends artwork to an imdb-primary seed.
-    let typedJoin = TraktArtworkPolicy.matchedCandidate(
+    let typedJoin = TraktArtworkPolicy.CandidateIndex([TraktArtworkPolicy.Candidate(id: "tmdb:tv:22", type: "series", poster: "https://img/p.jpg")]).match(
         seedID: "tt2222222",
         seedAliases: series?.aliases ?? [],
-        seedType: "series",
-        candidates: [TraktArtworkPolicy.Candidate(id: "tmdb:tv:22", type: "series", poster: "https://img/p.jpg")]
+        seedType: "series"
     )
     expectEqual(typedJoin?.poster, "https://img/p.jpg",
                 "imdb-primary seed joins a local row keyed by tmdb:tv:<n>")
 
     // And a local row keyed by the UNTYPED form.
-    let untypedJoin = TraktArtworkPolicy.matchedCandidate(
+    let untypedJoin = TraktArtworkPolicy.CandidateIndex([TraktArtworkPolicy.Candidate(id: "tmdb:11", type: "movie", poster: "https://img/m.jpg")]).match(
         seedID: "tt1111111",
         seedAliases: movie?.aliases ?? [],
-        seedType: "movie",
-        candidates: [TraktArtworkPolicy.Candidate(id: "tmdb:11", type: "movie", poster: "https://img/m.jpg")]
+        seedType: "movie"
     )
     expectEqual(untypedJoin?.poster, "https://img/m.jpg",
                 "imdb-primary seed joins a local row keyed by untyped tmdb:<n>")
@@ -98,15 +92,13 @@ private func testUntypedTmdbAmbiguityNeverCrossMatches() {
     // The untyped tmdb:<n> form is shared by movies and series. It must only join same-type rows.
     let seriesSeedAliases = ["tmdb:tv:77", "tmdb:77"]
     let movieCandidate = TraktArtworkPolicy.Candidate(id: "tmdb:77", type: "movie", poster: "https://img/x.jpg")
-    expect(TraktArtworkPolicy.matchedCandidate(
-        seedID: "tt7777777", seedAliases: seriesSeedAliases, seedType: "series",
-        candidates: [movieCandidate]
+    expect(TraktArtworkPolicy.CandidateIndex([movieCandidate]).match(
+        seedID: "tt7777777", seedAliases: seriesSeedAliases, seedType: "series"
     ) == nil, "a series seed never joins an untyped tmdb row belonging to a movie")
 
     let seriesCandidate = TraktArtworkPolicy.Candidate(id: "tmdb:77", type: "series", poster: "https://img/s.jpg")
-    expect(TraktArtworkPolicy.matchedCandidate(
-        seedID: "tt7777777", seedAliases: seriesSeedAliases, seedType: "series",
-        candidates: [seriesCandidate]
+    expect(TraktArtworkPolicy.CandidateIndex([seriesCandidate]).match(
+        seedID: "tt7777777", seedAliases: seriesSeedAliases, seedType: "series"
     ) != nil, "an untyped tmdb row of the SAME type is a valid join")
 }
 
@@ -119,23 +111,20 @@ private func testMovieAndSeriesSharingOneTMDBNumberNeverJoin() {
 
     let seriesRowKeyedUntyped = TraktArtworkPolicy.Candidate(id: "tmdb:88", type: "series", poster: "https://img/s.jpg")
     let seriesRowKeyedTyped = TraktArtworkPolicy.Candidate(id: "tmdb:tv:88", type: "series", poster: "https://img/s.jpg")
-    expect(TraktArtworkPolicy.matchedCandidate(
-        seedID: movieSeed?.id ?? "", seedAliases: movieSeed?.aliases ?? [], seedType: "movie",
-        candidates: [seriesRowKeyedUntyped, seriesRowKeyedTyped]
+    expect(TraktArtworkPolicy.CandidateIndex([seriesRowKeyedUntyped, seriesRowKeyedTyped]).match(
+        seedID: movieSeed?.id ?? "", seedAliases: movieSeed?.aliases ?? [], seedType: "movie"
     ) == nil, "a movie seed borrows artwork from neither form of a same-numbered series")
 
     let seriesSeed = TraktContinueWatchingFold.fold(jsonRows("[\(episodeRow(ids: "\"tmdb\": 88"))]")).first
     let movieRowKeyedUntyped = TraktArtworkPolicy.Candidate(id: "tmdb:88", type: "movie", poster: "https://img/m.jpg")
-    expect(TraktArtworkPolicy.matchedCandidate(
-        seedID: seriesSeed?.id ?? "", seedAliases: seriesSeed?.aliases ?? [], seedType: "series",
-        candidates: [movieRowKeyedUntyped]
+    expect(TraktArtworkPolicy.CandidateIndex([movieRowKeyedUntyped]).match(
+        seedID: seriesSeed?.id ?? "", seedAliases: seriesSeed?.aliases ?? [], seedType: "series"
     ) == nil, "a series seed never borrows a same-numbered movie's artwork")
 
     // Same-numbered, same-type: the join works.
     let goodMovie = TraktArtworkPolicy.Candidate(id: "tmdb:88", type: "movie", poster: "https://img/m.jpg")
-    expect(TraktArtworkPolicy.matchedCandidate(
-        seedID: movieSeed?.id ?? "", seedAliases: movieSeed?.aliases ?? [], seedType: "movie",
-        candidates: [goodMovie]
+    expect(TraktArtworkPolicy.CandidateIndex([goodMovie]).match(
+        seedID: movieSeed?.id ?? "", seedAliases: movieSeed?.aliases ?? [], seedType: "movie"
     ) != nil, "same-type same-number rows do join")
 }
 
@@ -240,6 +229,17 @@ struct TraktArtworkPolicyTestRunner {
     @MainActor
     static func main() {
         testAliasJoinIMDbPlusTMDB()
+        let index = TraktArtworkPolicy.CandidateIndex([
+            .init(id: "tmdb:40", type: "series", poster: "alias"),
+            .init(id: "tt1234567", type: "movie", poster: "other type"),
+            .init(id: "tt1234567", type: "series", poster: ""),
+            .init(id: "tt1234567", type: "series", poster: "first"),
+            .init(id: "tt1234567", type: "series", poster: "later")
+        ])
+        expectEqual(index.match(seedID: "tt1234567", seedAliases: ["tmdb:40"], seedType: "series")?.poster,
+                    "first", "primary and first usable artwork take priority")
+        expectEqual(index.match(seedID: "other", seedAliases: ["tmdb:40", "tt1234567"], seedType: "series")?.poster,
+                    "alias", "alias order does not depend on the artwork pool")
         testUntypedTmdbAmbiguityNeverCrossMatches()
         testMovieAndSeriesSharingOneTMDBNumberNeverJoin()
         testSourceSuppliedArtworkIsHTTPSOnly()

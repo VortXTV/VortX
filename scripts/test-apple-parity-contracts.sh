@@ -21,10 +21,12 @@ swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/Tests/AutoSkipCountdownWiringContractTests.swift -o "$build_dir/auto-skip-wiring"
 "$build_dir/auto-skip-wiring"
 swiftc -strict-concurrency=complete -warnings-as-errors \
+  app/SourcesShared/ContinueWatchingPreferences.swift \
   app/SourcesShared/TraktArtworkPolicy.swift app/SourcesShared/TraktContinueWatchingFold.swift \
   app/Tests/TraktArtworkPolicyTests.swift -o "$build_dir/trakt-artwork"
 "$build_dir/trakt-artwork"
 swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  app/SourcesShared/ContinueWatchingPreferences.swift \
   app/SourcesShared/TraktArtworkPolicy.swift app/SourcesShared/TraktContinueWatchingFold.swift \
   app/Tests/TraktContinueWatchingFoldTests.swift -o "$build_dir/trakt-history-fold"
 "$build_dir/trakt-history-fold"

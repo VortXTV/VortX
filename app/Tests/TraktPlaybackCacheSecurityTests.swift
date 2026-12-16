@@ -1,12 +1,15 @@
 // Standalone adversarial tests for the session-bound Trakt playback cache.
 //
-// Run with:
-//   swiftc -strict-concurrency=complete -warnings-as-errors -o /tmp/trakt-cache-security \
+// Run from the repository root:
+//   mkdir -p app/build
+//   swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
 //     app/SourcesShared/TraktScrobbleProgressPolicy.swift \
+//     app/SourcesShared/ContinueWatchingPreferences.swift \
 //     app/SourcesShared/TraktArtworkPolicy.swift \
 //     app/SourcesShared/TraktContinueWatchingFold.swift \
 //     app/SourcesShared/TraktPlaybackCacheStorage.swift \
-//     app/Tests/TraktPlaybackCacheSecurityTests.swift && /tmp/trakt-cache-security
+//     app/Tests/TraktPlaybackCacheSecurityTests.swift \
+//     -o app/build/trakt-cache-security && app/build/trakt-cache-security
 
 import Foundation
 

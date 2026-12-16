@@ -213,7 +213,12 @@ struct SIMKLAuth {
 }
 struct TraktArtworkPolicy {
     struct Candidate { let id: String; let type: String; let poster: String? }
-    static func matchedCandidate(seedID: String, seedAliases: [String], seedType: String, candidates: [Candidate]) -> Candidate? { fatalError("provider artwork was entered") }
+    struct CandidateIndex {
+        init(_ candidates: [Candidate]) {}
+        func match(seedID: String, seedAliases: [String], seedType: String) -> Candidate? {
+            fatalError("provider artwork was entered")
+        }
+    }
 }
 final class TraktPlaybackShadow: @unchecked Sendable {
     static let shared = TraktPlaybackShadow()
