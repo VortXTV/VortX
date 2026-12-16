@@ -76,6 +76,10 @@ struct CoreStream: Codable, Equatable {
     var mediaServerSelectionID: UUID?
     var mediaServerLinkedFile: Bool?
     var communityPlaybackGrant: UUID?
+    var installedServiceID: UUID?
+    var mediaServerEditionDigest: String?
+    var mediaServerGrantRevision: UUID?
+    var mediaServerResumeID: UUID?
     var ytId: String?
     var sources: [String]?
     var behaviorHints: CoreStreamBehaviorHints?
@@ -115,15 +119,6 @@ enum StreamRanking {
     static func seedersForSort(_ stream: CoreStream) -> Int { -1 }
 }
 
-// The source lifecycle also exposes a subtitle-only task admission gate. This offline
-// source-index fixture never owns such a task or a real credential.
-enum LegacyWatchOwnership { enum TaskAdmission { case stale } }
-struct CredentialScopeRegistry {
-    static let shared = Self()
-    struct Capture {}
-    func resumeContributionTask(_ task: URLSessionTask, ifCurrent: Capture,
-                                applicationEpoch: UUID) -> LegacyWatchOwnership.TaskAdmission { .stale }
-}
 enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
 enum VXProbe { static func log(_ channel: String, _ message: String) {} }
 enum VXProbeRedaction {
@@ -858,7 +853,10 @@ struct SourceIndexTorrentContractTests {
             { $0.behaviorHints = .init(bingeGroup: "different") }, { $0.vortxProvider = "other" },
             { $0.mediaServerPlaybackURL = URL(string: "https://media.example/other") },
             { $0.mediaServerSelectionID = UUID() }, { $0.mediaServerLinkedFile = true },
-            { $0.communityPlaybackGrant = UUID() }
+            { $0.mediaServerEditionDigest = "other" }, { $0.mediaServerGrantRevision = UUID() },
+            { $0.mediaServerResumeID = UUID() }, { $0.waitingObservedAt = Date() },
+            { $0.waitingSeeders = 0 }, { $0.waitingAgeSeconds = 1 },
+            { $0.communityPlaybackGrant = UUID() }, { $0.installedServiceID = UUID() }
         ]
         for change in changes {
             var detached = pooled

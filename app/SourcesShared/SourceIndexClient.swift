@@ -2536,6 +2536,9 @@ final class SourceIndexServeSource: ObservableObject, SourceIndexLifecyclePartic
                   s.nzbUrl == nil, s.nzbUrls == nil, s.servers == nil, s.fileMustInclude == nil,
                   s.behaviorHints == nil, s.vortxProvider == nil, s.communityPlaybackGrant == nil,
                   s.mediaServerPlaybackURL == nil, s.mediaServerSelectionID == nil, s.mediaServerLinkedFile == nil,
+                  s.mediaServerEditionDigest == nil, s.mediaServerGrantRevision == nil, s.mediaServerResumeID == nil,
+                  s.waitingObservedAt == nil, s.waitingSeeders == nil, s.waitingAgeSeconds == nil,
+                  s.installedServiceID == nil,
                   let hash = SourceIndexContract.canonicalStoredInfoHash(s.infoHash) else { continue }
             if addonHashes.contains(hash) { continue }
             let key = "t:" + hash
