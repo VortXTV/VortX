@@ -10297,8 +10297,10 @@ struct TVPlayerView: View {
             },
             policyLanguages: prefs.subtitleLanguages)
         let installedOnly = external == nil
+        let episodeAudio = incomingEpisodeChoice?.audioLanguage
         guard let languages = external ?? SeriesSubtitleContinuity.installedDialogueLanguages(
-            decision.external, audio: audioTracks, subtitles: subtitleTracks, preferences: prefs) else {
+            decision.external, audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
+            episodeAudioLanguage: episodeAudio) else {
             autoAddonSubTried = true
             return
         }
@@ -10315,6 +10317,7 @@ struct TVPlayerView: View {
                 let apply: @MainActor (AddonSubtitle) -> Void = { chosen in
                     guard automaticCaptionRequest == request, !isTrailer, !isCurrentLiveStream, downloadedPlayback == nil,
                           !installedOnly || (PlayerAutomaticCaptionChoice.enabled && pendingSubtitleReapply == nil &&
+                              incomingEpisodeChoice?.audioLanguage == episodeAudio &&
                               PlayerAutomaticCaptionChoice.currentViewer(owner.target, core: core)),
                           !leftPlayback, appliedAutoTracks,
                           owner.target == playbackMutationTarget, addonSubsOwner == owner,

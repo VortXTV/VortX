@@ -12,7 +12,7 @@ struct TrackPreferences {
         case always
     }
 
-    let audioLanguages: [String]
+    var audioLanguages: [String]
     let subtitleLanguages: [String]
     let forcedPolicy: ForcedPolicy
     let rejectTerms: [String]
@@ -102,6 +102,11 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
             check("a remembered Off stays off even with foreign audio",
                   SeriesSubtitleContinuity.installedDialogueLanguages(.none, audio: englishAudio,
                       subtitles: signs, preferences: foreign) == nil)
+            check("retained episode audio takes precedence over the profile for dialogue eligibility",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
+                      subtitles: signs, preferences: foreign, episodeAudioLanguage: "en") == nil &&
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
+                      subtitles: signsOnly, preferences: prefs(policy), episodeAudioLanguage: "tr") == ["en"])
         }
 
         let offers = [sub(1, "zh-Hans", "First"), sub(2, "zh-Hant", "Part.Forced"),

@@ -102,10 +102,13 @@ enum SeriesSubtitleContinuity {
 
     /// Only a previously listed add-on may fill this gap. This is never a request for a community lookup.
     static func installedDialogueLanguages(_ fallback: SubtitleLoadDecision.ExternalFallback, audio: [MPVTrack],
-                                           subtitles: [MPVTrack], preferences: TrackPreferences) -> [String]? {
+                                           subtitles: [MPVTrack], preferences: TrackPreferences,
+                                           episodeAudioLanguage: String? = nil) -> [String]? {
         // Evaluate the existing audio policy without treating a signs-only track as dialogue.
+        var policy = preferences
+        if let episodeAudioLanguage { policy.audioLanguages = [episodeAudioLanguage] }
         guard fallback == .policy,
-              TrackSelector.wantsExternalSubtitle(audio: audio, subtitles: [], preferences: preferences) else { return nil }
+              TrackSelector.wantsExternalSubtitle(audio: audio, subtitles: [], preferences: policy) else { return nil }
         let matches = subtitles.filter { track in
             track.isSelectable && !TrackSelector.isRejected(track, preferences.rejectTerms) &&
                 preferences.subtitleLanguages.contains { TrackSelector.matches(track.lang, $0) }
