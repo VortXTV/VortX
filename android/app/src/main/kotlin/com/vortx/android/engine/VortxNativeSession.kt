@@ -1,5 +1,7 @@
 package com.vortx.android.engine
 
+import com.vortx.android.sources.SHARED_PATTERN_FIELD
+import com.vortx.android.sources.SourcePatternList
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.io.File
@@ -1650,6 +1652,23 @@ internal class VortxNativeSession private constructor(
             genericCheckpoint = genericCheckpoint, prospectiveGlobalChanges = prospectiveGlobalChanges)
     }
 
+    /** Only canonical, explicitly reviewed terms or a deletion, with the complete account budget. */
+    @Synchronized internal fun dispatchBudgetedSourcePatterns(
+        owner: VortxNativeOwner,
+        wire: String?,
+        beforeCommit: () -> Unit,
+        prospectiveGlobalChanges: JSONObject?,
+        genericAdmission: ((ByteArray, ByteArray, () -> Unit) -> Unit)?,
+        genericCheckpoint: NativeCheckpointRead?,
+    ) {
+        require(SourcePatternList.shared(wire) != null)
+        val fields = JSONObject().put(SHARED_PATTERN_FIELD, wire ?: JSONObject.NULL)
+        dispatchInternal(emptyList(), owner, null, true, null, null, null, null, null, null,
+            beforeCommit, fields, emptyMap(), false, requireCompleteAccountExportBudget = true,
+            genericAdmission = genericAdmission, genericCheckpoint = genericCheckpoint,
+            prospectiveGlobalChanges = prospectiveGlobalChanges)
+    }
+
     private fun dispatchInternal(
         actions: List<JSONObject>,
         owner: VortxNativeOwner,
@@ -1675,6 +1694,11 @@ internal class VortxNativeSession private constructor(
         xperienceAdmission: ((ByteArray, XperienceHostPreview, () -> Unit) -> Unit)? = null,
         checkpointCASOnly: NativeCheckpointRead? = null,
     ): List<String> = owned(owner) {
+        if (profileFieldChanges != null && profileFieldChanges.has(SHARED_PATTERN_FIELD)) {
+            check(requireCompleteAccountExportBudget && profileFieldChanges.length() == 1) {
+                "Shared Avoid changes require complete account admission"
+            }
+        }
         // This check precedes fork, host Lamport minting and every durable side effect. The later
         // commit flag prevents a future refactor from falling back to the generic local store.
         check(!requireCompleteAccountExportBudget || runtime.isTyped ||

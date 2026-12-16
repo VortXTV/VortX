@@ -398,6 +398,20 @@ struct SettingsBackupSecretsTests {
                 && mergedRaw["vortx.addons.userPolicy"] as? String == "preserved")
 
         print("\n=== T4: device-local download keys (manager item A) ===")
+        let patternKeys = ["vortx.streams.sourceLimits.patternSync.viewer",
+                           "vortx.streams.sourceLimits.patternSync.viewer.except",
+                           "vortx.streams.sourceLimits.viewer.patternSync",
+                           "vortx.streams.sourceLimits.viewer.patternSync.except",
+                           "vortx.streams.sourceLimits.viewer.patterns"]
+        let privateTerms = Dictionary(uniqueKeysWithValues: patternKeys.map { ($0, "remux" as Any) })
+        var forged = privateTerms
+        forged["stremiox.accentColor"] = "green"
+        let patternBlob = try? SettingsBackup.encode(domain: forged, bundleID: bundleID, app: "VortX")
+        let restored = patternBlob.flatMap { try? SettingsBackup.decodeDomain(from: $0) }
+        check("Pattern imports cannot enable sync or set exceptions",
+              patternKeys.allSatisfy { restored?[$0] == nil } && restored?["stremiox.accentColor"] as? String == "green")
+        check("Pattern exceptions and consent never travel in backup files",
+              SettingsBackup.fileDomain(privateTerms, badgeOwnerPrefix: nil).isEmpty)
         check("T4.1 queueOrder excluded", !SettingsBackup.isSyncable("vortx.downloads.queueOrder"))
         check("T4.2 maxConcurrent excluded", !SettingsBackup.isSyncable("vortx.downloads.maxConcurrent"))
         check("T4.3 autoDeleteWatched STILL SYNCS (guards against over-filtering)",

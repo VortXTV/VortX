@@ -193,6 +193,8 @@ enum SettingsBackup {
         // Per-profile source list chips Remember filters keeps (SourceQuickFilterMemory), `<prefix><profile id>`. They
         // name this device's profiles, and the account boundary forgets them with this device's playback memory.
         "vortx.streams.savedQuickFilters.",
+        // Pattern consent and exceptions belong to this device and viewer, even on file restore.
+        "vortx.streams.sourceLimits.",
         // Explicitly saved sound preset for a profile on this device only.
         "vortx.audio.savedPreset.",
         // Per-profile Live TV favourites, recent channels and reminders (LiveTVPreferences), `<list>.<profile id>`.

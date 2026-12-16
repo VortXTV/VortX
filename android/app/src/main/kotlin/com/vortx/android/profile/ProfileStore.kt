@@ -867,6 +867,7 @@ class ProfileStore private constructor(context: Context) {
         }
         try {
             com.vortx.android.sources.SourceQuickFilterMemory.forget(prefs, profile.id)
+            com.vortx.android.sources.forgetSourcePatterns(prefs, priorityOwner, profile.id)
             com.vortx.android.ui.badges.forgetSourceBadges(prefs, profile.id)
         } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
         }

@@ -423,7 +423,7 @@ struct iOSSettingsView: View {
             // body's type-check budget (b176 gate; mirrored here to keep this body cheap too). The
             // equality guard inside capturePlayback keeps a switch's own reload() echo from
             // becoming a roster edit unless it genuinely materializes new values.
-            .onValueChange(of: sourcePrefs.rankingSignature) { _ in ProfileStore.shared.capturePlayback() }
+            .onValueChange(of: sourcePrefs.playbackSignature) { _ in ProfileStore.shared.capturePlayback() }
             // Appearance is per-profile (accent + OLED chrome + text size, all mirrored into
             // ThemeManager); fold each change back into the active profile so it survives a
             // switch/relaunch, same as tvOS RootTabView. Without the accent/oled captures, the

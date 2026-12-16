@@ -322,12 +322,25 @@ struct DevicePlaybackMemoryTests {
         let classPrefixes = [
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
+            "vortx.streams.sourceLimits.patternSync.",
         ] + Fixture.livePrefixes
+        Fixture.removeEverything()
+
+        let patternKey = "vortx.streams.sourceLimits.patternSync." + owner.uuidString + ".viewer"
+        let otherPatternKey = "vortx.streams.sourceLimits.patternSync." + second.uuidString + ".viewer"
+        defaults.set(true, forKey: patternKey)
+        defaults.set("v1\nremux", forKey: patternKey + ".except")
+        defaults.set(true, forKey: otherPatternKey)
+        DevicePlaybackMemory.purge(profileID: owner, defaults: defaults)
+        expect(defaults.object(forKey: patternKey) == nil && defaults.object(forKey: patternKey + ".except") == nil
+               && defaults.bool(forKey: otherPatternKey), "deleting a profile forgets only its own consent and source exceptions")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.object(forKey: otherPatternKey) == nil, "sign-out forgets all local source pattern choices")
         Fixture.removeEverything()
 
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
-               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset and the Live TV favourites, recent channels and reminders")
+               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, source pattern choices and the Live TV favourites, recent channels and reminders")
         expect(DevicePlaybackMemory.deviceKeys
                 == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey],
                "the device-wide family is the pending external player handoffs, the remembered usenet releases and the verified track facts")

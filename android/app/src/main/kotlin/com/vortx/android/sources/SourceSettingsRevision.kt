@@ -22,6 +22,8 @@ object SourceSettingsRevision {
 
     val revision: StateFlow<Long> = _revision.asStateFlow()
 
+    internal fun sharedPatternsChanged() = synchronized(lock) { _revision.value += 1 }
+
     fun observe(context: Context): StateFlow<Long> {
         synchronized(lock) {
             if (installedPrefs == null) {

@@ -1,5 +1,7 @@
 package com.vortx.android.engine
 
+import com.vortx.android.sources.SHARED_PATTERN_FIELD
+import com.vortx.android.sources.SourcePatternList
 import com.vortx.android.backup.SettingsBackup
 import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.profile.UserProfile
@@ -536,7 +538,10 @@ internal class NativeAccountCoordinator(
         Result.failure(error)
     }
 
-    override fun capturePlaylistProfile(): Result<NativePlaylistProfileGateway.Snapshot> = playlistResult {
+    override fun capturePlaylistProfile(): Result<NativePlaylistProfileGateway.Snapshot> =
+        playlistResult { captureBudgetedProfile(::playlistSnapshot) }
+
+    private fun <T> captureBudgetedProfile(snapshot: (CapturedPlaylistTarget, VortxNativeRead) -> T): T {
         val installation = checkNotNull(mounted.get()) { "Native account has not completed authenticated bootstrap" }
         // This exact closure freezes sync operation generation, account owner epoch and session.
         // Playlist authority is unavailable rather than falling back to accountCurrent alone.
@@ -545,12 +550,77 @@ internal class NativeAccountCoordinator(
         }
         val originalRead = installation.readIdentity()
         val producer = playlistAccountProducer
-        installation.session.withPlaylistReceiptCapture(originalRead != null && producer != null) { read, receiptEpoch ->
+        return installation.session.withPlaylistReceiptCapture(originalRead != null && producer != null) { read, receiptEpoch ->
             val receiptOwner = CapturedReceiptOwner(installation.account, installation.session, read.owner,
                 installation, admission, receiptEpoch)
             val target = CapturedPlaylistTarget(installation.account, installation.session, read.owner,
                 installation, admission, PlaylistLifetime(), receiptOwner, originalRead, producer)
-            withAdmittedPlaylistTarget(target, read) { playlistSnapshot(target, it) }
+            withAdmittedPlaylistTarget(target, read) { snapshot(target, it) }
+        }
+    }
+
+    // A missing register and a deletion have different edit authority, even with the same empty list.
+    internal data class PatternRevision(val actor: String?, val clock: Long?, val list: SourcePatternList) {
+        override fun toString() = "PatternRevision(redacted)"
+        companion object {
+            fun read(register: JSONObject?): PatternRevision {
+                if (register == null) return PatternRevision(null, null, SourcePatternList.EMPTY)
+                val value = register.get("value")
+                val wire = if (value == JSONObject.NULL) null else value as String
+                return PatternRevision(register.getString("actor"), register.getLong("clock"),
+                    requireNotNull(SourcePatternList.shared(wire)))
+            }
+        }
+    }
+
+    internal class PatternCapture(val target: NativePlaylistProfileGateway.Target, val revision: PatternRevision)
+
+    private fun patternRevision(read: VortxNativeRead): PatternRevision {
+        val profiles = read.state.getJSONObject("nativeHostPreferenceState").getJSONObject("document")
+            .getJSONObject("profiles")
+        val fields = profiles.optJSONObject(NativeHostPreferences.canonicalProfileID(read.owner.profileID))
+            ?.getJSONObject("fields")
+        return PatternRevision.read(fields?.optJSONObject(SHARED_PATTERN_FIELD))
+    }
+
+    internal fun captureSourcePatterns() = captureBudgetedProfile { target, read ->
+        PatternCapture(target, patternRevision(read))
+    }
+
+    internal suspend fun saveSourcePatterns(original: PatternCapture, next: SourcePatternList, current: () -> Boolean) {
+        val captured = original.target as CapturedPlaylistTarget
+        require(next.exceptions.isEmpty() && next != original.revision.list)
+        val job = currentCoroutineContext()[Job]
+        fun validate(read: VortxNativeRead) {
+            job?.ensureActive()
+            check(current() && mounted.get() === captured.installation && accountCurrent(captured.account))
+            val profile = read.state.getJSONObject("roster").getJSONObject("profiles").getJSONObject(captured.profileId)
+            check(profile.getString("id") == captured.profileId && !profile.getBoolean("deleted") &&
+                !profile.getJSONObject("parental").getBoolean("kids"))
+            check(patternRevision(read) == original.revision)
+        }
+        withCapturedPlaylistTarget(captured) { read ->
+            validate(read)
+            val checkpoint = captured.session.captureGenericPlaylistCheckpoint(captured.owner)
+            val accountWrite = if (captured.session.hasOwnerHistory()) null
+                else checkNotNull(captured.producer?.capture(captured.account))
+            try {
+                captured.session.dispatchBudgetedSourcePatterns(captured.owner, next.wire,
+                    prospectiveGlobalChanges = accountWrite?.pendingGlobalValues(),
+                    genericCheckpoint = checkpoint,
+                    genericAdmission = accountWrite?.let { write -> { native: ByteArray, host: ByteArray, commit: () -> Unit ->
+                        captured.installation.withRead(checkNotNull(captured.originalRead)) { raw, projection ->
+                            write.commitCandidate(raw, projection, native, host) {
+                                check(playlistAccountProducer === captured.producer)
+                                validate(captured.session.read())
+                                commit()
+                            }
+                        }
+                    } },
+                    beforeCommit = { validate(captured.session.read()) })
+                val accepted = captured.session.read()
+                check(accepted.owner == captured.owner && patternRevision(accepted).list == next)
+            } finally { accountWrite?.close() }
         }
     }
 

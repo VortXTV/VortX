@@ -159,6 +159,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                 syncManager === manager && manager.sessionOwnerSnapshot() == captured && authority.admit(action)
             } }
         } }, onAuthorityChanged = {
+            com.vortx.android.sources.SourcePatternSync.invalidate()
             if (xperienceCatalogDelegate.isInitialized()) xperienceCatalogDelegate.value.invalidateDeferred()
             com.vortx.android.singularity.SourceIndexLifecycle.invalidateDeferred()
             com.vortx.android.library.WatchlistStore.shared(this).invalidateNativeAuthority()
@@ -364,6 +365,8 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         // Playlist receipts survive same-owner native metadata/settings refreshes, but not an
         // admitted profile/account/credential boundary. This callback is local-only on ProfileStore's lane.
         ProfileStore.sharedOrNull()?.addPlaylistScopeTransitionListener { transition ->
+            if (transition == PlaylistScopeTransition.AUTHORITY_BOUNDARY)
+                com.vortx.android.sources.SourcePatternSync.invalidate()
             if (transition == PlaylistScopeTransition.AUTHORITY_BOUNDARY && xperienceCatalogDelegate.isInitialized())
                 xperienceCatalogDelegate.value.invalidateDeferred()
             if (!savedPlaylistStoreDelegate.isInitialized()) return@addPlaylistScopeTransitionListener
@@ -372,6 +375,8 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                 PlaylistScopeTransition.AUTHORITY_BOUNDARY -> savedPlaylistStore.invalidateAuthority()
             }
         }
+        com.vortx.android.sources.SourcePatternSync.install(applicationScope, nativeAccounts,
+            com.vortx.android.sources.SourcePreferencesStore(this).patterns)
         com.vortx.android.library.WatchlistStore.shared(this).installNativeGateway(nativeWatchlist) { true }
         com.vortx.android.foryou.ForYouStore.shared(this).installNativeGateway(nativeForYou)
         // Bootstrap the RemoteConfig snapshot (baked defaults, signed config.vortx.tv fetch with ETag/304).

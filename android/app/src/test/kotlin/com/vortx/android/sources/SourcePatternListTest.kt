@@ -112,6 +112,9 @@ class SourcePatternListTest {
         var now: SourceLimitViewer? = original
         val store = SourcePatternStore(prefs) { now }
         assertTrue(store.save(original, empty, local))
+        var reads = 0
+        val retired = SourcePatternStore(prefs) { if (reads++ == 0) original else null }
+        assertEquals(empty, retired.rankingPatterns(false))
         assertFalse(store.save(original, empty, first))
         assertNull(store.export(original, first))
         assertEquals(local.export, store.export(original, local))
@@ -128,9 +131,59 @@ class SourcePatternListTest {
             if (changed != null && changed.key != original.key) assertEquals(empty, store.read(changed))
         }
         now = original
+        assertFalse(store.enabled(original))
+        assertTrue(store.setEnabled(original, true))
+        assertTrue(store.toggleException(original, empty, "remux"))
+        val ignored = requireNotNull(store.exceptions(original))
+        assertFalse(store.toggleException(original, empty, "av1"))
+        assertEquals(local, store.read(original))
+        assertEquals(listOf("remux"), ignored.terms)
+        for (setting in values.keys.filter { it.contains(".patternSync") }) {
+            assertFalse(SettingsBackup.isSyncable(setting))
+            assertTrue(SourceSettingsRevision.affectsSourceResults(setting))
+        }
+        now = viewer("other", "owner")
+        assertFalse(store.enabled(requireNotNull(now)))
+        assertFalse(store.toggleException(original, ignored, "remux"))
+        assertFalse(store.setEnabled(original, false))
+        now = original
+        assertTrue(store.setEnabled(original, false))
+        assertNull(store.exceptions(original))
+        assertEquals(local, store.rankingPatterns(false))
+        assertTrue(store.setEnabled(original, true))
+        assertEquals(ignored, store.exceptions(original))
+        assertTrue(store.toggleException(original, ignored, "remux"))
+        assertTrue(store.setEnabled(original, false))
         assertEquals(local, store.read(original))
         assertTrue(store.save(original, local, empty))
+        assertTrue(store.save(original, empty, first))
+        assertTrue(store.setEnabled(original, true))
+        assertTrue(store.toggleException(original, empty, "remux"))
+        forgetSourcePatterns(prefs, "other", "owner")
+        assertEquals(first, store.read(original))
+        assertTrue(store.enabled(original))
+        forgetSourcePatterns(prefs, "account", "owner")
+        assertFalse(store.enabled(original))
+        assertEquals(empty, store.read(original))
         assertEquals(mapOf(SourcePreferencesStore.EXCLUDE_KEY to "unchanged"), values)
+    }
+
+    @Test fun sharedListIsCanonicalAndExceptionsOnlyAffectThatList() {
+        val shared = requireNotNull(SourcePatternList.shared("v1\nremux\ncam"))
+        assertEquals("v1\nremux\ncam", shared.wire)
+        assertEquals(empty, SourcePatternList.shared(null))
+        assertNull(SourcePatternList.shared("v1\nremux\nremux"))
+        assertNull(SourcePatternList.shared("v1\nremux\n\ncam"))
+        assertNull(SourcePatternList.shared("v1\n.*"))
+        assertNull(SourcePatternList.shared("v1\nhttps://example.invalid"))
+        val ignored = requireNotNull(empty.preview("remux\nh.265"))
+        val merged = local.withShared(shared, ignored, kids = false)
+        assertTrue(merged.matches("h.265"))
+        assertTrue(merged.matches("cam"))
+        assertFalse(merged.matches("remux"))
+        assertTrue(local.withShared(shared, ignored, kids = true).matches("remux"))
+        assertEquals(local, local.withShared(empty, ignored, false))
+        assertEquals(2, first.withShared(first, empty, false).count)
     }
 
     @Test fun sharedSettingsAndRankingAreWiredForBothDevices() {
@@ -138,7 +191,7 @@ class SourcePatternListTest {
         assertTrue(code("ui/VortXApp").contains("SourcesSettingsScreen(onBack ="))
         assertTrue(code("ui/tv/TvSettingsScreen").contains("SourcesSettingsScreen(onBack ="))
         assertTrue(code("ui/screens/SourcesSettingsScreen").contains("SourcePatternSettings(store.patterns)"))
-        assertTrue(code("sources/SourcePreferences").contains("patterns = patterns.read() ?: SourcePatternList.EMPTY"))
+        assertTrue(code("sources/SourcePreferences").contains("patterns = patterns.rankingPatterns(isKids)"))
         assertTrue(code("ui/viewmodel/DetailViewModel").contains("sourcePrefs.snapshot("))
         assertTrue(code("engine/SourceListModel").contains("StreamRanking.applyUserFilters(direct, ctx.prefs)"))
     }

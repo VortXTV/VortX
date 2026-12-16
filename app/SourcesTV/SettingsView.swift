@@ -209,7 +209,7 @@ struct SettingsView: View {
         // and 13 chained onChange modifiers blew this body's type-check budget (b176 gate). The
         // equality guard inside capturePlayback keeps a switch's own reload() echo from becoming a
         // roster edit unless it genuinely materializes new values.
-        .onChange(of: sourcePrefs.rankingSignature) { ProfileStore.shared.capturePlayback() }
+        .onChange(of: sourcePrefs.playbackSignature) { ProfileStore.shared.capturePlayback() }
         .onAppear {
             refreshExternalPlayerChoices()   // six canOpenURL IPC probes, once per appearance
         }

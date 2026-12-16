@@ -141,6 +141,7 @@ enum StreamRanking {
             let avoidBehavior: String
             let keywordsAreRegex: Bool
             let excludeTerms: [String]
+            let patternTerms: [String]
             let excludePattern: String?
             let excludeOptions: UInt?
         }
@@ -154,7 +155,7 @@ enum StreamRanking {
             identity = Identity(tierWeights: SourceType.allCases.map { prefs.tierWeight(for: $0) },
                                 preferTerms: prefs.preferTerms, avoidBehavior: prefs.avoidBehavior,
                                 keywordsAreRegex: prefs.keywordsAreRegex, excludeTerms: prefs.excludeTerms,
-                                excludePattern: regex?.pattern, excludeOptions: regex?.options.rawValue)
+                                patternTerms: prefs.patternTerms, excludePattern: regex?.pattern, excludeOptions: regex?.options.rawValue)
         }
 
         func tierWeight(for type: SourceType) -> Int {
@@ -911,7 +912,7 @@ enum StreamRanking {
             } else {
                 avoided = prefs.excludeTerms.contains(where: { text.contains($0) })
             }
-            if avoided { offset -= 20_000 }
+            if avoided || prefs.patternTerms.contains(where: { text.contains($0) }) { offset -= 20_000 }
         }
         return offset
     }
@@ -1342,6 +1343,7 @@ enum StreamRanking {
         // profile (or a synced setting) has Avoid behavior on "rank". Defense in depth over the per-profile
         // fold: the guard holds even if a "rank" value ever reaches a Kids profile's flat keys.
         let avoidRanks = prefs.avoidBehavior == "rank" && !kids
+        if !avoidRanks, prefs.patternTerms.contains(where: { text.contains($0) }) { return false }
         if prefs.keywordsAreRegex {
             // Power-user regex mode: Hide = drop on match, Require = drop on no-match. An invalid pattern
             // compiled to nil, so it imposes no constraint (fail-open).
@@ -2125,8 +2127,10 @@ enum StreamRanking {
         // "ranked down" whenever the Avoid demotion actually applied (avoidBehavior == "rank"), derived the
         // SAME way computeScore's -20000 demotion decides it: substring terms in plain mode, the compiled
         // excludeRegex in regex mode. The regex badge is generic (a regex match has no single "term").
-        if prefs.avoidBehavior == "rank" {
-            if prefs.keywordsAreRegex {
+        if prefs.avoidBehavior == "rank", !prefs.useAddonOrder {
+            if prefs.patternTerms.contains(where: { t.contains($0) }) {
+                why.append("ranked down")
+            } else if prefs.keywordsAreRegex {
                 if let rx = prefs.excludeRegex, prefs.matches(rx, t) { why.append("ranked down") }
             } else if let term = prefs.excludeTerms.first(where: { t.contains($0) }) {
                 why.append("ranked down: \(term)")

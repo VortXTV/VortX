@@ -631,6 +631,8 @@ final class CoreBridge: ObservableObject {
             return retirement
         }
         if let subtitleRetirement { nativePlaybackReadLifetime.completeRetirement(subtitleRetirement) }
+        // A profile read is admissible only after its native account generation is published.
+        SourcePatternStore.shared.refresh()
         if shouldReloadCredentials {
             VortxNativeCredentialSelectionRelay.shared.publish {
                 projection.stillOwnsCurrentContext(core: self)
@@ -8623,6 +8625,54 @@ extension CoreBridge {
                                      : "Subtitle choice queued for profile sync."
         } catch {
             return current() ? retry : nil
+        }
+    }
+}
+
+extension CoreBridge {
+    /// The device choice and every draft belong to one authenticated installation and profile.
+    struct SourcePatternOwner {
+        fileprivate let target: NativeWatchlistTarget
+        var profile: UUID { target.owner.profileID }
+        var namespace: String { target.owner.credential.namespace }
+    }
+
+    @MainActor func sourcePatternOwner() -> SourcePatternOwner? {
+        guard let target = captureNativeWatchlistTarget(), case .account = target.owner.credential.scope,
+              target.binding.scope.account == target.owner.credential.namespace,
+              !ProfileStore.shared.needsPicker, ProfileStore.shared.active?.id == target.owner.profileID else { return nil }
+        return .init(target: target)
+    }
+
+    @MainActor func sourcePatternOwnerIsCurrent(_ owner: SourcePatternOwner) -> Bool {
+        nativeWatchlistTargetIsCurrent(owner.target) && !ProfileStore.shared.needsPicker &&
+            ProfileStore.shared.active?.id == owner.profile
+    }
+
+    @MainActor func sourcePatternRegister(_ owner: SourcePatternOwner) throws -> VortxJSON? {
+        guard sourcePatternOwnerIsCurrent(owner), let registry = owner.target.facade.registryBinding,
+              let snapshot = owner.target.facade.capturedHostProfileSnapshot(
+                expected: owner.target.binding, registry: registry),
+              sourcePatternOwnerIsCurrent(owner) else { throw SourcePatternTerms.Failure.changed }
+        return snapshot.registers[SourcePatternTerms.field]
+    }
+
+    @MainActor func saveSourcePatterns(_ terms: SourcePatternTerms, owner: SourcePatternOwner,
+                                       baseline: VortxJSON?, target: NativeXperienceTarget) async throws {
+        try Task.checkCancellation()
+        guard sourcePatternOwnerIsCurrent(owner), nativeXperienceTargetIsCurrent(target),
+              ProfileStore.shared.active?.isKids == false,
+              try SourcePatternTerms.decode(terms.wire) == terms else { throw SourcePatternTerms.Failure.changed }
+        let edit = VortxNativeHostFieldEdit(field: SourcePatternTerms.field, expectedRegister: baseline,
+                                            value: terms.wire.map(VortxJSON.string) ?? .null)
+        let validator = try await prepareNativeXperienceExportBudget(target: target)
+        try Task.checkCancellation()
+        guard sourcePatternOwnerIsCurrent(owner), nativeXperienceTargetIsCurrent(target),
+              ProfileStore.shared.active?.isKids == false else { throw SourcePatternTerms.Failure.changed }
+        _ = try await target.owner.facade.setCapturedHostProfileField(edit, expected: owner.target.binding,
+            registry: target.registry, sourceAuthority: target.authority, checkpointValidator: validator)
+        guard sourcePatternOwnerIsCurrent(owner), nativeXperienceTargetIsCurrent(target) else {
+            throw SourcePatternTerms.Failure.changed
         }
     }
 }
