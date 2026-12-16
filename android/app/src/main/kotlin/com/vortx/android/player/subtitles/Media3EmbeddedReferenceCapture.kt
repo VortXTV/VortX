@@ -115,20 +115,21 @@ internal class Media3EmbeddedReferenceCapture(
     }
 
     /** Pass the ACTUAL Format.id and original source MIME (Media3-cues Format.codecs). */
-    fun format(track: Track, formatId: String?, language: String?, sourceMimeType: String?) = synchronized(lock) {
-        val stored = owned(track) ?: return@synchronized
+    fun format(track: Track, formatId: String?, language: String?, sourceMimeType: String?): Boolean = synchronized(lock) {
+        val stored = owned(track) ?: return@synchronized false
         if (!admitted() || reachedEnd || formatId.isNullOrEmpty() || formatId.length > MAX_FORMAT_ID_CHARS ||
             sourceMimeType !in TEXT_SOURCE_MIME_TYPES || (language?.length ?: 0) > MAX_LANGUAGE_CHARS) {
             reject(stored)
-            return@synchronized
+            return@synchronized false
         }
         val previous = stored.format
         if (previous != null && (previous.formatId != formatId || previous.language != language ||
                 previous.sourceMimeType != sourceMimeType)) {
             reject(stored)
-            return@synchronized
+            return@synchronized false
         }
         stored.format = TrackInfo(track, formatId, language, requireNotNull(sourceMimeType))
+        !stored.rejected
     }
 
     fun acceptsSamples(track: Track): Boolean = synchronized(lock) {
