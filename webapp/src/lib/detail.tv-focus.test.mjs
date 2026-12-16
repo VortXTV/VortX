@@ -720,3 +720,113 @@ test("112 matches can be read and collapsed from top three without leaving the s
     assert.equal(host.querySelector('.stream[data-group="1"]'), null);
   } finally { cleanUp(host); }
 });
+
+async function desktopStartup(t) {
+  const location = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:48223" } };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
+  const desktop = await import("./desktop.ts");
+  const { refreshDesktopSources } = await import("../views/detail.ts");
+  return { desktop, refreshDesktopSources };
+}
+
+test("desktop startup reuses the open episode and restores the source search and caret", async t => {
+  const { desktop, refreshDesktopSources } = await desktopStartup(t);
+  const requests = [];
+  const host = await overlay({ tv: false, streams: async id => {
+    requests.push(id);
+    return [...SOURCES, { transportUrl: "c", addonName: "C",
+      streams: [{ infoHash: "a".repeat(40), fileIdx: 2, name: "Episode 1080p" }] }];
+  } });
+  globalThis.tvFocusFixture.meta = async id => ({ id, type: "series", name: "Show", videos: [1, 2].map(episode =>
+    ({ id: id + ":1:" + episode, season: 1, episode, title: "Episode " + episode })) });
+  dom.FakeElement.prototype.setSelectionRange = function (start, end) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  };
+  try {
+    await openDetail(host, [], "series", "tt1"); await flush();
+    await press(host, '[data-action="open-episode"][data-video-id="tt1:1:2"]');
+    await press(host, '[data-action="toggle-sources"]');
+    const input = search(host, "1080p");
+    input.selectionStart = 1;
+    input.selectionEnd = 3;
+    assert.equal(host.querySelector(".source-count").textContent, "2 of 4 sources");
+    assert.equal(await desktop.primeTorrentServer(), true);
+    refreshDesktopSources();
+    const field = host.querySelector(".source-query");
+    assert.equal(document.activeElement, field);
+    assert.deepEqual([field.value, field.selectionStart, field.selectionEnd], ["1080p", 1, 3]);
+    assert.equal(host.querySelector(".source-count").textContent, "3 of 5 sources");
+    assert.match(host.textContent, /Episode 2/);
+    assert.deepEqual(requests, ["tt1:1:2"]);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally {
+    delete dom.FakeElement.prototype.setSelectionRange;
+    cleanUp(host);
+  }
+});
+
+test("desktop startup cannot republish a listing after its viewer was retired", async t => {
+  const host = await overlay({ streams: async () => [{ transportUrl: "c", addonName: "C",
+    streams: [{ infoHash: "b".repeat(40), name: "Film 1080p" }] }] });
+  const { desktop, refreshDesktopSources } = await desktopStartup(t);
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    assert.equal(host.querySelector('[data-action="play-best"]'), null);
+    globalThis.tvFocusFixture.account = "replacement";
+    assert.equal(await desktop.primeTorrentServer(), true);
+    refreshDesktopSources();
+    assert.equal(host.querySelector('[data-action="play-best"]'), null);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally {
+    cleanUp(host);
+  }
+});
+
+test("desktop readiness keeps the focused direct file when a torrent is inserted before it", async t => {
+  const host = await overlay({ tv: false, streams: async () => [{ transportUrl: "a", addonName: "A", streams: [
+    { infoHash: "c".repeat(40), name: "Film 2160p" }, { url: "https://media.invalid/direct", name: "Film 1080p" },
+  ] }] });
+  const { desktop, refreshDesktopSources } = await desktopStartup(t);
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    const direct = host.querySelector('[data-action="play-stream"]');
+    direct.focus();
+    assert.match(direct.textContent, /1080p/);
+    assert.equal(await desktop.primeTorrentServer(), true);
+    refreshDesktopSources();
+    const active = document.activeElement;
+    assert.ok(host.contains(active), "keyboard focus stays within the listing");
+    assert.match(active.textContent, /1080p/);
+    assert.equal(active.dataset.index, "1");
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+    await handleDetailClick(active);
+    assert.deepEqual(globalThis.tvFocusFixture.played, ["https://media.invalid/direct"]);
+  } finally {
+    cleanUp(host);
+  }
+});
+
+test("a late desktop result leaves a trailer playing, then offers the retained files when closed", async t => {
+  const host = await overlay({ streams: async () => [{ transportUrl: "c", addonName: "C",
+    streams: [{ infoHash: "d".repeat(40), name: "Film 1080p" }] }] });
+  const { desktop, refreshDesktopSources } = await desktopStartup(t);
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    const overlay = dom.document.createElement("div");
+    overlay.classList.add("trailer-overlay");
+    overlay.innerHTML = '<button data-action="close-trailer">Close</button>';
+    host.appendChild(overlay);
+    assert.equal(await desktop.primeTorrentServer(), true);
+    refreshDesktopSources();
+    assert.ok(host.contains(overlay), "do not replace the trailer");
+    await press(host, '[data-action="close-trailer"]');
+    assert.ok(host.querySelector('[data-action="play-best"]'));
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally {
+    cleanUp(host);
+  }
+});

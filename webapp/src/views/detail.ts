@@ -99,6 +99,7 @@ interface DetailState {
   meta: MetaItem | null;
   groups: StreamGroup[]; // streams for the current movie / open episode
   listingCurrent?: () => boolean;
+  desktopRefreshAfterTrailer?: boolean;
   backups?: BackupSearch;
   streamsLoading: boolean;
   // A list opened for a held episode stays free of the chooser through the redraw that starts playback.
@@ -676,6 +677,33 @@ function retireChangedMarks(): void {
   });
 }
 onMarkChange(retireChangedMarks);
+
+/** Re-rank the current listing when the desktop server becomes available. Keep the
+ *  episode, filters and search selection, without a route change or another lookup. */
+export function refreshDesktopSources(): void {
+  if (!hostEl || !state?.sourcesCurrent?.() || !state.listingCurrent?.() || state.streamsLoading ||
+      (state.episodeChoice && !state.episodeChoice.current()) ||
+      !state.groups.some(group => group.streams.some(isTorrent))) return;
+  if (hostEl.querySelector(".trailer-overlay")) {
+    state.desktopRefreshAfterTrailer = true;
+    return;
+  }
+  const before = focusedControl(hostEl);
+  const action = before?.data.action;
+  // The old index can now be a torrent. Follow the exact previously visible file.
+  const fileAt = (data: DOMStringMap) => action === "play-variant"
+    ? state?.renderedVariants?.[Number(data.index)]
+    : state?.renderedSources?.visible[Number(data.group)]?.streams[Number(data.index)];
+  const file = before && (action === "play-stream" || action === "play-variant") ? fileAt(before.data) : undefined;
+  render();
+  if (!before || dismissBadges || isPlayerOpen()) return;
+  if (file) {
+    const same = Array.from(hostEl.querySelectorAll<HTMLElement>("[data-action]")).find(button =>
+      button.dataset.action === action && !button.hasAttribute("disabled") && fileAt(button.dataset) === file);
+    if (same) same.focus({ preventScroll: true });
+    else restoreControlFocus(hostEl, null, [{ action: "toggle-sources" }]);
+  } else if (!tvFocusOn()) restoreControlFocus(hostEl, before);
+}
 
 /** Handle a click inside the Detail surface. Returns true if it consumed the event. */
 export async function handleDetailClick(target: EventTarget | null): Promise<boolean> {
@@ -1922,6 +1950,10 @@ function openTrailer(youtubeId: string): void {
 
 function closeTrailer(): void {
   hostEl?.querySelector(".trailer-overlay")?.remove();
+  if (state?.desktopRefreshAfterTrailer) {
+    state.desktopRefreshAfterTrailer = false;
+    refreshDesktopSources();
+  }
 }
 
 // ---- Playback wiring ---------------------------------------------------------------------------

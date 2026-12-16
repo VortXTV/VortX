@@ -74,9 +74,11 @@ function negotiatedBase(result: unknown): string | undefined {
   if (port && Number(port) <= 65535) return base;
 }
 
-/** Only a reply from this shell, for this discovery, can unlock playback. Previously
- *  shipped shells ignore the optional request field and return the exact base string. */
-export async function primeTorrentServer(): Promise<boolean> {
+/** Explicit probes keep their three-second deadline. At startup only, allow two more
+ *  attempts for a busy bridge or a server still binding its port. A malformed reply
+ *  or unavailable native player is final. Never accept an expired attempt's result. */
+export async function primeTorrentServer(startup?: AbortSignal): Promise<boolean> {
+  if (startup?.aborted) return false;
   // Rechecking during a live/pending session must not revoke the same bridge.
   if (currentServer() && nativePlaybackOwned()) return true;
   const mine = ++discovery;
@@ -84,18 +86,39 @@ export async function primeTorrentServer(): Promise<boolean> {
   preparing?.abort();
   const invoke = tauriInvoke();
   if (!invoke) return false;
+  const current = () => !startup?.aborted && mine === discovery && invoke === tauriInvoke();
+  const retry = Symbol();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const delay = (ms: number) => new Promise<typeof retry>(resolve => {
+    timer = setTimeout(() => resolve(retry), ms);
+  });
+  let cancel!: () => void;
+  const cancelled = new Promise<undefined>(resolve => { cancel = () => resolve(undefined); });
+  startup?.addEventListener("abort", cancel, { once: true });
   try {
-    const reply = await Promise.race([
-      invoke<unknown>("server_base_url", { contract: 1 }),
-      new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 3000); }),
-    ]);
-    const base = negotiatedBase(reply);
-    if (!base || mine !== discovery || invoke !== tauriInvoke()) return false;
-    server = { base, invoke, versioned: typeof reply !== "string" };
-    return true;
+    for (const backoff of startup ? [0, 1000, 3000] : [0]) {
+      if (backoff) await Promise.race([delay(backoff), cancelled]);
+      if (!current()) return false;
+      const reply = await Promise.race([
+        invoke<unknown>("server_base_url", { contract: 1 }).catch(error =>
+          error === "the streaming server is not running" ? retry : undefined),
+        delay(backoff ? 6000 : 3000),
+        cancelled,
+      ]);
+      clearTimeout(timer);
+      if (!current()) return false;
+      if (reply === retry) continue;
+      const base = negotiatedBase(reply);
+      if (!base) return false;
+      server = { base, invoke, versioned: typeof reply !== "string" };
+      return true;
+    }
+    return false;
   } catch { return false; }
-  finally { clearTimeout(timer); }
+  finally {
+    clearTimeout(timer);
+    startup?.removeEventListener("abort", cancel);
+  }
 }
 
 // Public TCP/TLS trackers that work without UDP, the same list the Apple app injects, so a swarm can

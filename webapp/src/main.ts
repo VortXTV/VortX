@@ -9,7 +9,7 @@ import { clearProgress, removeFromLibrary, hideRail, clearHiddenRails, hiddenRai
 import { adoptWatchPath, navigate, onRouteChange, parseRoute, type Route } from "./lib/router";
 import { editingKey } from "./lib/playerSeek";
 import { close as closePlayer, isPlayerOpen } from "./lib/player";
-import { isDesktop, primeTorrentServer } from "./lib/desktop";
+import { isDesktop, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
 import { icon } from "./lib/icons";
 import { initCardMenu } from "./lib/cardmenu";
 import { disposeFeatured, initSavedPosters, loadBoard, renderBoardShell } from "./views/board";
@@ -24,13 +24,13 @@ import { loadMoreSearch, loadSearch, renderSearchShell, updateSearchSuggestions,
 import { renderAddons, wireAddons } from "./views/addons";
 import { renderLibrary } from "./views/library";
 import { liveChannelLookup, loadLive, renderLive } from "./views/live";
-import { closeDetail, handleDetailClick, openDetail } from "./views/detail";
+import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources } from "./views/detail";
 import { handleSettingsClick, renderSettings } from "./views/settings";
 import { handleLoginClick, renderLogin, disposeLogin } from "./views/login";
 import { renderApprove, handleApproveClick, disposeApprove } from "./views/approve";
 import { initLocalTheme } from "./lib/localTheme";
 import { ensureValidSession, startAccountSync, subscribe } from "./lib/account";
-import { sessionOwner, startSessionAuthority, type Session } from "./lib/vault";
+import { onSessionAuthority, sessionOwner, startSessionAuthority, type Session } from "./lib/vault";
 import { initTvPlatform } from "./lib/tvnav";
 import { initControllerInput } from "./lib/controllerInput";
 import { activeScope } from "./lib/profiles";
@@ -429,12 +429,31 @@ async function start(): Promise<void> {
   // user's add-ons, library, and Continue Watching refresh on load - not only on a fresh sign-in. Never
   // blocks first paint; applySyncDoc fires vortx:addons-changed to re-render when something merges.
   void ensureValidSession().then(() => startAccountSync(), () => startAccountSync());
-  // Desktop shell: learn the embedded streaming server's address while add-ons load, so torrent sources
-  // are playable on the first render. A browser skips this entirely.
-  const torrentServer = isDesktop() ? primeTorrentServer() : Promise.resolve(false);
+  // A slow desktop shell must never hold the first route. A resolved capability belongs
+  // to this bridge, while a pending discovery can repaint only the viewer who started it.
+  if (isDesktop()) {
+    let pending: AbortController | undefined;
+    let suspended = false;
+    const discover = () => {
+      pending?.abort();
+      if (suspended || torrentsAvailable()) return;
+      const request = pending = new AbortController();
+      void primeTorrentServer(request.signal).then(ready => {
+        if (ready && !request.signal.aborted && torrentsAvailable()) refreshDesktopSources();
+      });
+    };
+    window.addEventListener("pagehide", () => { suspended = true; pending?.abort(); });
+    window.addEventListener("pageshow", event => {
+      if (!suspended || !event.persisted) return;
+      suspended = false;
+      discover();
+    });
+    window.addEventListener("vortx:profile-changed", discover);
+    onSessionAuthority(discover);
+    discover();
+  }
   const generation = ++addonReloadGeneration;
   const initialAddons = await loadInstalledAddons();
-  await torrentServer;
   if (generation === addonReloadGeneration) addons = initialAddons;
   // Registering routing immediately emits the current route. A newer sync reload may already
   // have rendered it and started playback while the original boot load was pending.
