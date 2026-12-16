@@ -793,7 +793,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
                     // Carry the container's forced disposition so TrackSelector's forced-subtitle policy
                     // can key off the flag (not the title text), matching the mpv engine.
                     forced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0,
-                    disposition = media3TrackDisposition(group.type, format.roleFlags, format.selectionFlags),
+                    disposition = media3TrackDisposition(group.type, format.roleFlags, format.selectionFlags)
+                        .withHearingLabel(group.type, group.getTrackSupport(trackIndex), format.label, format.labels),
                     // Audio channel count for the fidelity tie-break (0 for non-audio; NO_VALUE there).
                     channels = if (group.type == C.TRACK_TYPE_AUDIO && format.channelCount != Format.NO_VALUE) {
                         format.channelCount
