@@ -806,6 +806,8 @@ targets:
       base:
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) CONFIG_VERSION=\\\"2025-09-13\\\""
         PRODUCT_BUNDLE_IDENTIFIER: com.stremiox.tv.lite
+        # Lite shares the Full archive. Keep optional server calls out of dynamic lookup.
+        OTHER_LDFLAGS: "$(inherited) -Wl,-unexported_symbol,_vortx_server_*"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Player/VortX-Bridging.h
         SWIFT_INCLUDE_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)/include/vortx"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VORTX_NO_EMBEDDED_SERVER VORTX_AETHER_ENGINE"
