@@ -3862,6 +3862,18 @@ fun PlayerScreen(
         PlayerChrome(
             playable = currentPlayable,
             scrubOwner = remember(playbackSessionKey, engine) { Any() },
+            beginExternalHandoff = handoff@{
+                val source = sourceSwitchState
+                val seekRevision = skipSeekRevision
+                fun ownsReturn(): Boolean = sourceSwitchState === source && source.playable === currentPlayable &&
+                    sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && evidenceActive() &&
+                    !partyFollower() && !castManager.state.value.let { it.isConnected && it.owner == castOwner } &&
+                    skipSeekRevision == seekRevision && withCurrentSubtitleOwnerState { true }
+                if (!ownsReturn()) return@handoff null
+                // A temporarily blocked player can look paused while still intending to play.
+                if (playbackIntent.snapshot().userWantsPlay) userSetPlaying(false)
+                return@handoff { ownsReturn() && !playbackIntent.snapshot().userWantsPlay }
+            },
             trackChoices = trackSelectionPhases,
             inheritedAudio = admission.intent ?: admission.preferred,
             queueCount = queueCount,

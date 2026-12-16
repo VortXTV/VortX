@@ -36,6 +36,72 @@ class PlayerHandoffResultTest {
         assertNull(returned(extras = mapOf("end_by" to "playback_completion")))
     }
 
+    @Test fun `an external return cannot seek the current episode through the latest callback`() {
+        val source = File("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt").readText()
+        assertTrue("Each external result must have a new unsaved registration",
+            "rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult())" !in source)
+    }
+
+    @Test fun `a late or repeated return never updates another episode with the same URL`() {
+        val route = ExternalPlayerResults()
+        var episode = Any()
+        val results = mutableListOf<(Boolean, (String) -> Any?) -> Unit>()
+        val keys = mutableSetOf<String>()
+        val seeks = mutableListOf<Long>()
+        var released = 0
+        fun start(duration: Long = 70_000L) {
+            val original = episode
+            route.launch(duration, { original === episode }, { seeks += it }) { key, callback ->
+                assertTrue(keys.add(key))
+                results += callback
+                val close: () -> Unit = { released++ }
+                close
+            }
+        }
+        start()
+        episode = Any()
+        results[0](true) { error("Stale result extras were read") }
+        start()
+        start(65_000L)
+        results[1](true) { error("Old request acquired a new result") }
+        results[2](true) { if (it == "end_by") "playback_completion" else null }
+        results[2](true) { error("Replayed result") }
+        assertEquals(listOf(65_000L), seeks)
+        start()
+        results[3](true) { episode = Any(); 12_000L }
+        start()
+        results[4](false) { error("Cancelled result") }
+        start()
+        results[5](true) { throw IllegalStateException("Invalid result") }
+        start()
+        route.retire()
+        results[6](true) { error("Retired owner") }
+        start()
+        assertEquals(7, released)
+        assertEquals(7, keys.size)
+        assertEquals(listOf(65_000L), seeks)
+    }
+
+    @Test fun `synchronous return does not leave an old registration attached`() {
+        val route = ExternalPlayerResults()
+        var released = false
+        var seek = 0L
+        route.launch(60_000, { true }, { seek = it }) { _, result ->
+            result(true) { if (it == "position") 26_000 else null }
+            val close: () -> Unit = { released = true }
+            close
+        }
+        assertTrue(released)
+        assertEquals(26_000L, seek)
+    }
+
+    @Test fun `external time fields are integer milliseconds only`() {
+        for (invalid in listOf(Double.POSITIVE_INFINITY, Float.MAX_VALUE, 10_000.5, Long.MAX_VALUE)) {
+            assertNull(returned(extras = mapOf("position" to invalid)))
+        }
+        assertNull(returned(extras = mapOf("position" to 40_000, "duration" to 200)))
+    }
+
     @Test fun `the start is whole milliseconds only once it matters`() {
         assertNull(PlayerHandoff.startPositionMs(0L))
         assertNull(PlayerHandoff.startPositionMs(4_999L))

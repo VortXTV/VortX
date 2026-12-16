@@ -7,7 +7,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.view.Display
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -130,6 +130,7 @@ import com.vortx.android.player.extras.AutoLandscapeSetting
 import com.vortx.android.player.extras.HdrToneMapSetting
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
 import com.vortx.android.player.extras.HandoffSubtitle
+import com.vortx.android.player.extras.ExternalPlayerResults
 import com.vortx.android.player.extras.PlayerHandoff
 import com.vortx.android.player.extras.SeekBarStyle
 import com.vortx.android.player.extras.SkipBand
@@ -177,6 +178,7 @@ internal class ServerSkipAction(val label: Int, val onPick: () -> Unit)
 internal fun PlayerChrome(
     playable: Playable,
     scrubOwner: Any,
+    beginExternalHandoff: () -> (() -> Boolean)?,
     state: PlayerState,
     torrentStatus: String? = null,
     /// The relative-seek step (ms + whole seconds) for the transport +/- buttons, from the viewer's Skip
@@ -432,13 +434,10 @@ internal fun PlayerChrome(
     // chrome untouched. [trackPrefs] mirrors the persisted value so the sheets show the current pick and a
     // change round-trips to disk immediately.
     val context = LocalContext.current
-    // The other player reports where the viewer stopped; seek there so this session saves it (on the next
-    // progress tick or when the player closes) and resume picks up from it.
-    val externalPlayer = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        @Suppress("DEPRECATION")
-        PlayerHandoff.returnedPositionMs(result.resultCode == Activity.RESULT_OK, { key -> result.data?.extras?.get(key) },
-            state.durationMs)?.let(onSeek)
-    }
+    // Bind the callback to the engine, source and seek action that launched it.
+    val registry = LocalActivityResultRegistryOwner.current?.activityResultRegistry
+    val externalResults = remember(scrubOwner, registry) { ExternalPlayerResults() }
+    DisposableEffect(externalResults) { onDispose { externalResults.retire() } }
     val trackStore = remember(context) {
         TrackPreferencesStore(context.applicationContext, PerformanceMode.isConstrainedDevice(context))
     }
@@ -1551,15 +1550,32 @@ internal fun PlayerChrome(
                         label = "Open in another player",
                         selected = false,
                         detail = "Hand off to an installed video app",
-                        onPick = {
-                            if (!state.isPaused) onTogglePause()
+                        onPick = handoff@{
+                            val current = beginExternalHandoff() ?: return@handoff
                             // The add-on subtitle on screen goes along, named as its row here; the player only
                             // receives it in the extras its own documentation names.
                             val chosen = addonSubtitles
                                 .firstOrNull { subtitleTiming.isActive(SubtitleTimingMemory.addonSubtitleKey(it.url)) }
                                 ?.let { HandoffSubtitle(it.url, "${it.lang} · ${it.displayTitle}") }
-                            PlayerHandoff.openInExternalPlayerForResult(context, playable, state.positionMs, subtitle = chosen) {
-                                externalPlayer.launch(it)
+                            PlayerHandoff.openInExternalPlayerForResult(context, playable, state.positionMs, subtitle = chosen) { request ->
+                                externalResults.launch(state.durationMs, current, onSeek) { key, deliver ->
+                                    val launcher = checkNotNull(registry).register(key, ActivityResultContracts.StartActivityForResult()) { result ->
+                                        @Suppress("DEPRECATION")
+                                        deliver(result.resultCode == Activity.RESULT_OK) { field -> result.data?.extras?.get(field) }
+                                    }
+                                    try {
+                                        launcher.launch(request)
+                                    } catch (failure: RuntimeException) {
+                                        launcher.unregister()
+                                        throw failure
+                                    }
+                                    // ActivityResultRegistry removes its in-flight key after dispatch.
+                                    // Defer unregister until then so the mapping is also released.
+                                    val close: () -> Unit = {
+                                        android.os.Handler(android.os.Looper.getMainLooper()).post { launcher.unregister() }
+                                    }
+                                    close
+                                }
                             }
                         },
                     ),
