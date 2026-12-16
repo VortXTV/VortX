@@ -58,6 +58,19 @@ internal fun skipSubmissionSeason(playable: Playable): Int? {
     return 0
 }
 
+/** Do not let one mounted identifier hide a conflict with the saved or active playback context. */
+internal fun skipSubmissionVideoId(playable: Playable): String? {
+    val ref = playable.mediaRef ?: return null
+    val context = playable.playbackContext
+    val video = playable.watchPartyVideoId ?: context?.videoId ?: return null
+    if (context != null && (context.contentId != ref.imdb || context.videoId != video ||
+            context.type != (if (ref.isSeries) "series" else "movie") ||
+            (context.season != null && context.season != skipSubmissionSeason(playable)) ||
+            (context.episode != null && context.episode != ref.episode))
+    ) return null
+    return video
+}
+
 /** A cached length is only an offer to change the end. The same checks run again on explicit use. */
 internal suspend fun checkedIntroEnd(
     edit: SkipEditPolicy.Submission,
@@ -86,6 +99,7 @@ internal suspend fun checkedIntroEnd(
 fun SkipSubmitEditor(
     isSeries: Boolean,
     imdbId: String,
+    videoId: String?,
     season: Int?,
     episode: Int?,
     currentPositionMs: Long,
@@ -113,7 +127,8 @@ fun SkipSubmitEditor(
         else endMs = (endMs + deltaMs).coerceIn(0L, upper)
     }
 
-    val edit = SkipEditPolicy.Submission(isSeries, imdbId, season, episode, kind.wire, startMs, endMs, durationMs.takeIf { it > 0 })
+    val edit = SkipEditPolicy.Submission(isSeries, imdbId, season, episode, kind.wire, startMs, endMs,
+        durationMs.takeIf { it > 0 }, videoId)
     val issue = edit.issue
     val latestOwner by rememberUpdatedState(current)
     val latestDraft by rememberUpdatedState(edit)

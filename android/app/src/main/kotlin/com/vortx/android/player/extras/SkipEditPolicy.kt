@@ -50,14 +50,24 @@ object SkipEditPolicy {
         val startMs: Long,
         val endMs: Long,
         val durationMs: Long?,
+        val videoId: String?,
     ) {
+        // The mounted ID is evidence for this edit only. It never goes into the request body.
+        private fun matchesVideo(): Boolean {
+            if (videoId.isNullOrBlank()) return false
+            if (!isSeries) return videoId == imdbId
+            if (videoId == "$imdbId:$season:$episode") return true
+            // Ordinary add-on episodes may have opaque IDs. A special always needs an exact key.
+            return season != null && season > 0 && ':' !in videoId && !videoId.startsWith("tt", ignoreCase = true)
+        }
+
         val issue: String?
             get() = when {
                 !isSubmittableContentId(imdbId) || kind !in listOf("intro", "recap", "outro", "preview") ->
                     "Unavailable for this title."
                 isSeries && (season == null || season !in 0..1000 || episode == null || episode !in 1..100000) ->
                     "Check the season and episode."
-                !isSeries && (season != null || episode != null) -> "Check the title and episode."
+                (!isSeries && (season != null || episode != null)) || !matchesVideo() -> "Check the title and episode."
                 !isSeries && kind == "recap" -> "Recaps require an episode."
                 startMs < 0 || endMs <= startMs || endMs > Int.MAX_VALUE -> "Check the start and end times."
                 durationMs != null && (endMs > durationMs || durationMs > Int.MAX_VALUE) -> "Check the stream duration."

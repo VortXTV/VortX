@@ -7,6 +7,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.PlaybackContext
 import com.vortx.android.player.extras.SkipEditPolicy.Submission
 import com.vortx.android.player.extras.skipSubmissionSeason
+import com.vortx.android.player.extras.skipSubmissionVideoId
 import com.vortx.android.skip.SkipDBClient.Destinations
 import com.vortx.android.skip.SkipDBClient.Outcome
 import kotlinx.coroutines.runBlocking
@@ -23,8 +24,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
 class SkipDBSubmissionTest {
     private val all = Destinations("community-test", "https://mirror.invalid", "mirror-test")
     private val none = Destinations(null, null, null)
-    private val film = Submission(false, "tt1234567", null, null, "intro", 1000, 21000, null)
-    private val episode = Submission(true, "tt1234567", 0, 1, "recap", 0, 20000, 20000)
+    private val film = Submission(false, "tt1234567", null, null, "intro", 1000, 21000, null, "tt1234567")
+    private val episode = Submission(true, "tt1234567", 0, 1, "recap", 0, 20000, 20000, "tt1234567:0:1")
 
     @Test fun realMediaRefOnlyRecoversSeasonZeroFromExactMountedVideo() = runBlocking {
         val special = Episode("tt1234567:0:3", "Special", 0, 3)
@@ -36,7 +37,7 @@ class SkipDBSubmissionTest {
         fun draft(playable: Playable): Submission {
             val ref = requireNotNull(playable.mediaRef)
             return Submission(ref.isSeries, requireNotNull(ref.imdb), skipSubmissionSeason(playable), ref.episode,
-                "recap", 0, 20000, null)
+                "recap", 0, 20000, null, skipSubmissionVideoId(playable))
         }
         val good = listOf(bound, bound.copy(playbackContext = context),
             bound.copy(watchPartyVideoId = null, playbackContext = context, mediaRef = context.toMediaRef()))
@@ -52,13 +53,29 @@ class SkipDBSubmissionTest {
             assertTrue(result.stored)
             assertEquals(3, result.receipts.size)
         }
-        assertEquals(1, draft(bound.copy(watchPartyVideoId = "opaque", mediaRef = media.copy(season = 1))).season)
+        val ordinary = bound.copy(watchPartyVideoId = "tt1234567:1:3", mediaRef = media.copy(season = 1))
+        val ordinaryContext = context.copy(videoId = "tt1234567:1:3", season = 1)
+        val explicit = bound.copy(mediaRef = media.copy(season = 0))
+        val opaque = ordinary.copy(watchPartyVideoId = "opaque")
+        assertEquals(1, draft(opaque).season)
+        listOf(opaque, ordinary, ordinary.copy(playbackContext = ordinaryContext), explicit,
+            explicit.copy(playbackContext = context)).forEach { assertNull(draft(it).issue) }
         val invalid = listOf(bound.copy(watchPartyVideoId = null), bound.copy(watchPartyVideoId = "opaque"),
             bound.copy(watchPartyVideoId = "tt1234567:1:3"), bound.copy(watchPartyVideoId = "tt1234567:0:4"),
             bound.copy(watchPartyVideoId = "tt7654321:0:3"), bound.copy(playbackContext = context.copy(season = 1)),
             bound.copy(playbackContext = context.copy(episode = 4)), bound.copy(playbackContext = context.copy(type = "movie")),
             bound.copy(playbackContext = context.copy(contentId = "tt7654321")),
-            bound.copy(playbackContext = context.copy(videoId = "tt1234567:0:4")))
+            bound.copy(playbackContext = context.copy(videoId = "tt1234567:0:4")),
+            explicit.copy(watchPartyVideoId = "tt1234567:1:3"), explicit.copy(watchPartyVideoId = "opaque"),
+            explicit.copy(watchPartyVideoId = null), explicit.copy(playbackContext = ordinaryContext),
+            ordinary.copy(watchPartyVideoId = special.id), ordinary.copy(watchPartyVideoId = "tt7654321:1:3"),
+            ordinary.copy(watchPartyVideoId = "tt1234567:1:4"), ordinary.copy(watchPartyVideoId = film.imdbId),
+            ordinary.copy(watchPartyVideoId = "tt1234567:1:3:4"), ordinary.copy(watchPartyVideoId = " "),
+            ordinary.copy(playbackContext = ordinaryContext.copy(season = 2)),
+            ordinary.copy(playbackContext = ordinaryContext.copy(episode = 4)),
+            ordinary.copy(playbackContext = ordinaryContext.copy(type = "movie")),
+            ordinary.copy(playbackContext = ordinaryContext.copy(contentId = "tt7654321")),
+            ordinary.copy(playbackContext = ordinaryContext.copy(videoId = special.id)))
         invalid.forEach { playable ->
             val edit = draft(playable)
             assertNotNull(edit.issue)
@@ -70,6 +87,7 @@ class SkipDBSubmissionTest {
         assertNull(film.issue)
         assertNull(episode.issue)
         listOf(film.copy(kind = "recap"), film.copy(kind = "unknown"), film.copy(season = 0, episode = 1),
+            film.copy(videoId = "tt1234567:1:2"), film.copy(videoId = "tt7654321"), film.copy(videoId = null),
             episode.copy(season = null), episode.copy(episode = null), episode.copy(episode = 0),
             episode.copy(season = -1), episode.copy(episode = 100001), episode.copy(season = 1001),
             film.copy(startMs = -1), film.copy(startMs = 21000), film.copy(endMs = Long.MAX_VALUE),

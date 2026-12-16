@@ -4546,6 +4546,7 @@ fun PlayerScreen(
                 com.vortx.android.player.extras.SkipSubmitEditor(
                     isSeries = skipMedia.isSeries,
                     imdbId = skipImdb,
+                    videoId = com.vortx.android.player.extras.skipSubmissionVideoId(currentPlayable),
                     season = com.vortx.android.player.extras.skipSubmissionSeason(currentPlayable),
                     episode = skipMedia.episode,
                     currentPositionMs = latestState.positionMs,

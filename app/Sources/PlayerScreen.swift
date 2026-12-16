@@ -12255,7 +12255,8 @@ struct PlayerScreen: View {
     }
 
     private func skipSubmission(_ meta: PlaybackMeta) -> SkipEditPolicy.Submission {
-        .init(mediaType: meta.type, imdbId: meta.libraryId, season: meta.season, episode: meta.episode,
+        .init(mediaType: meta.type, imdbId: meta.libraryId, videoId: meta.videoId,
+              declaredSeason: meta.season, episode: meta.episode,
               kind: skipDBEditType.rawValue, startSeconds: skipDBEditStart,
               endSeconds: !skipDBShowEndTime && duration > 0 ? duration : skipDBEditEnd,
               durationMs: SkipEditPolicy.submissionDurationMs(playerDurationSeconds: duration,

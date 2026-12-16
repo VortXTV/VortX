@@ -47,10 +47,32 @@ actor SkipTimestampStore {
         precondition(!editor.owns(load: .init(id: 1), session: "first", sourceGeneration: 0, episodeGeneration: 0))
         let all = Client.Destinations(communityKey: "community-test", customBase: "https://mirror.invalid", customKey: "mirror-test")
         let none = Client.Destinations.configured()
-        let film = SkipEditPolicy.Submission(mediaType: "movie", imdbId: "tt1234567", season: nil, episode: nil,
+        let film = SkipEditPolicy.Submission(mediaType: "movie", imdbId: "tt1234567", videoId: "tt1234567", declaredSeason: nil, episode: nil,
                                              kind: "intro", startSeconds: 1, endSeconds: 21, durationMs: nil)
-        let episode = SkipEditPolicy.Submission(mediaType: "series", imdbId: film.imdbId, season: 0, episode: 1,
+        let episode = SkipEditPolicy.Submission(mediaType: "series", imdbId: film.imdbId, videoId: "tt1234567:0:1", declaredSeason: 0, episode: 1,
                                                 kind: "recap", startSeconds: 0, endSeconds: 20, durationMs: 20_000)
+        func mounted(_ video: String, season: Int?, episode: Int? = 1, type: String = "series") -> SkipEditPolicy.Submission {
+            .init(mediaType: type, imdbId: film.imdbId, videoId: video, declaredSeason: season, episode: episode,
+                  kind: "intro", startSeconds: 1, endSeconds: 21, durationMs: nil)
+        }
+        let inferred = mounted("tt1234567:0:1", season: nil)
+        precondition(inferred.season == 0 && inferred.issue == nil)
+        precondition(mounted("tt1234567:2:1", season: 2).issue == nil)
+        precondition(mounted("opaque", season: 2).issue == nil)
+        for draft in [
+            mounted("tt1234567:1:1", season: nil), mounted("tt1234567:0:2", season: nil),
+            mounted("tt7654321:0:1", season: nil), mounted("opaque", season: nil),
+            mounted("tt1234567:1:1", season: 0), mounted("opaque", season: 0),
+            mounted("tt1234567:0:1", season: 1), mounted("tt1234567:1:2", season: 1),
+            mounted("tt7654321:1:1", season: 1), mounted("tt1234567", season: 1),
+            mounted("tt1234567:1:1:2", season: 1), mounted(" ", season: 1),
+            mounted("tt1234567:1:1", season: nil, episode: nil, type: "movie")
+        ] {
+            let refused = await Client.submit(draft, to: all, current: { true }, configured: { all }) { _ in
+                fatalError("An unverified title reached the transport")
+            }
+            precondition(refused.receipts.map(\.outcome) == [.invalid, .invalid, .invalid])
+        }
         precondition(all.summary(for: film) == "Send to VortX · Community · Custom")
         precondition(none.summary(for: film) == "Send to VortX")
         let duplicate = Client.Destinations(communityKey: "community-test", customBase: "https://API.SKIPDB.TV:443/", customKey: nil)
@@ -145,11 +167,11 @@ actor SkipTimestampStore {
             editor.owns(load: .init(id: 1), session: "first", sourceGeneration: 0, episodeGeneration: 0)
         }, configured: { all }) { _ in fatalError("retired editor sent a request") }
         precondition(retired.receipts.map(\.outcome) == [.cancelled, .cancelled, .cancelled])
-        let invalid = SkipEditPolicy.Submission(mediaType: "movie", imdbId: film.imdbId, season: nil, episode: nil,
+        let invalid = SkipEditPolicy.Submission(mediaType: "movie", imdbId: film.imdbId, videoId: film.imdbId, declaredSeason: nil, episode: nil,
                                                 kind: "recap", startSeconds: 1, endSeconds: 21, durationMs: nil)
         let rejected = await Client.submit(invalid, to: all, current: { true }, configured: { all }) { _ in fatalError("invalid editor sent a request") }
         precondition(rejected.receipts.map(\.outcome) == [.invalid, .invalid, .invalid])
-        let short = SkipEditPolicy.Submission(mediaType: "movie", imdbId: film.imdbId, season: nil, episode: nil,
+        let short = SkipEditPolicy.Submission(mediaType: "movie", imdbId: film.imdbId, videoId: film.imdbId, declaredSeason: nil, episode: nil,
                                               kind: "intro", startSeconds: 1, endSeconds: 3, durationMs: nil)
         let partial = await Client.submit(short, to: all, current: { true }, configured: { all }) { request in
             precondition(request.url!.host == "skip.vortx.tv")

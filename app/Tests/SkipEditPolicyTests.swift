@@ -91,7 +91,8 @@ check("dur: no duration and a non-finite fallback yields nil",
 
 func edit(_ type: String = "movie", _ season: Int? = nil, _ episode: Int? = nil, _ kind: String = "intro",
           _ start: Double = 0, _ end: Double = 15, _ duration: Int? = nil) -> SkipEditPolicy.Submission {
-    .init(mediaType: type, imdbId: "tt1234567", season: season, episode: episode, kind: kind,
+    let video = season.flatMap { s in episode.map { "tt1234567:\(s):\($0)" } } ?? "tt1234567"
+    return .init(mediaType: type, imdbId: "tt1234567", videoId: video, declaredSeason: season, episode: episode, kind: kind,
           startSeconds: start, endSeconds: end, durationMs: duration)
 }
 let intro = edit("series", 0, 2, "intro", 1.2, 90, 400_000)

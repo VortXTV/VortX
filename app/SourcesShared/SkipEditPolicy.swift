@@ -63,12 +63,20 @@ enum SkipEditPolicy {
     struct Submission: Sendable, Equatable {
         let mediaType: String
         let imdbId: String
-        let season: Int?
+        let videoId: String
+        let declaredSeason: Int?
         let episode: Int?
         let kind: String
         let startSeconds: Double
         let endSeconds: Double
         let durationMs: Int?
+
+        // A missing season may represent a special, but only the mounted episode can prove it.
+        var season: Int? {
+            if declaredSeason == nil, mediaType.lowercased() == "series", let episode,
+               videoId == "\(imdbId):0:\(episode)" { return 0 }
+            return declaredSeason
+        }
 
         var startMs: Int? { milliseconds(startSeconds) }
         var endMs: Int? { milliseconds(endSeconds) }
@@ -78,11 +86,17 @@ enum SkipEditPolicy {
                 return "Unavailable for this title."
             }
             switch mediaType.lowercased() {
-            case "movie" where season == nil && episode == nil:
+            case "movie" where season == nil && episode == nil && videoId == imdbId:
                 if kind == "recap" { return "Recaps require an episode." }
             case "series":
                 guard let season, (0...1000).contains(season), let episode, (1...100000).contains(episode)
                 else { return "Check the season and episode." }
+                // Add-ons can give ordinary episodes opaque IDs. Never treat a conflicting key as opaque.
+                let opaque = season > 0 && !videoId.contains(":") && !videoId.lowercased().hasPrefix("tt") &&
+                    !videoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                guard opaque || videoId == "\(imdbId):\(season):\(episode)" else {
+                    return "Check the title and episode."
+                }
             default: return "Check the title and episode."
             }
             guard let startMs, let endMs, endMs > startMs else { return "Check the start and end times." }

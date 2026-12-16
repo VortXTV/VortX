@@ -11,7 +11,7 @@ import java.io.File
 
 class SkipIntroHintTest {
     @get:Rule val directory = TemporaryFolder()
-    private val special = Submission(true, "tt1234567", 0, 2, "intro", 1_000, 91_000, 3600999)
+    private val special = Submission(true, "tt1234567", 0, 2, "intro", 1_000, 91_000, 3600999, "tt1234567:0:2")
 
     @Test fun onlyValidIntroChangesGreaterThanThreeSecondsCanBeOffered() = runBlocking {
         suspend fun hint(edit: Submission, ms: Int?) = checkedIntroEnd(edit, { true }) { _, _, _, _ -> ms }
@@ -19,7 +19,7 @@ class SkipIntroHintTest {
         assertEquals(6_000L, hint(special, 5_000))
         assertEquals(301_000L, hint(special, 300_000))
         assertEquals(88_000L - 1L, hint(special, 86_999))
-        assertEquals(13_450L, hint(special.copy(isSeries = false, season = null, episode = null), 12_450))
+        assertEquals(13_450L, hint(special.copy(isSeries = false, season = null, episode = null, videoId = special.imdbId), 12_450))
         for (value in listOf(null, 0, -1, 4999, 87000, 89000, 93000, 300001, Int.MAX_VALUE)) {
             assertNull(hint(special, value))
         }
