@@ -1346,3 +1346,56 @@ for (const removed of [true, false]) {
     assert.equal(v.muted, removed);
   });
 }
+
+for (const change of ["viewer", "selection", "video", "host"]) {
+  test("idle Continue cannot restart the old video after a change of " + change, async () => {
+    let selected = true;
+    const v = await playEpisode("Idle", { continuity: { current: () => selected, automatic: () => true, measured() {} } });
+    now += 4 * HOUR;
+    fire(still.STILL_WATCHING_POLL_MS);
+    assert.equal(dialog().hidden, false);
+    assert.equal(v.paused, true);
+    const before = v.plays;
+    if (change === "viewer") state.viewer = "B";
+    if (change === "selection") selected = false;
+    if (change === "video") v.remove();
+    if (change === "host") state.host = null;
+    try {
+      $("pl-still-go").click();
+      assert.equal(v.plays, before);
+    } finally {
+      state.host = host;
+      player.close();
+    }
+  });
+}
+
+test("stale player buttons cannot restart, unmute or seek a removed video", async () => {
+  state.blockAutoplay = true;
+  const v = await intoIntro();
+  v.pause();
+  v.remove();
+  for (const id of ["pl-unmute", "pl-play", "pl-skipseg", "pl-ff"]) $(id).click();
+  assert.deepEqual([v.paused, v.muted, v.currentTime], [true, true, 40]);
+});
+
+for (const change of ["video", "viewer"]) {
+  test("time updates cannot finish the automatic skip countdown after changing " + change, async () => {
+    const v = await intoIntro();
+    if (change === "video") v.remove();
+    else state.viewer = "B";
+    playFor(5, v);
+    assert.equal(v.currentTime, 45);
+  });
+}
+
+test("idle Continue can resume the same video over its subtitle menu", async () => {
+  const v = await playEpisode("Idle");
+  assert.equal(player.handlePlayerGamepad({ action: "tracks" }), true);
+  now += 4 * HOUR;
+  fire(still.STILL_WATCHING_POLL_MS);
+  assert.equal(v.paused, true);
+  $("pl-still-go").click();
+  assert.equal(v.paused, false);
+  assert.equal($("pl-menu-subs").hidden, false);
+});

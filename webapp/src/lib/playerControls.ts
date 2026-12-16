@@ -382,7 +382,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   }
 
   // ---- play/pause ----
+  const mounted = () => !disposed && stage.isConnected && video.isConnected !== false;
+  const ownsVideo = () => mounted() && (ctx.canSeek?.() ?? true);
   const togglePlay = () => {
+    if (!ownsVideo()) return;
     if (video.paused || video.ended) void video.play().catch(() => undefined);
     else video.pause();
   };
@@ -399,13 +402,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   $("pl-play")!.addEventListener("click", togglePlay);
   $("pl-bigplay")!.addEventListener("click", togglePlay);
-  $("pl-rew")!.addEventListener("click", () => (video.currentTime = Math.max(0, video.currentTime - ctx.skipStep)));
-  $("pl-ff")!.addEventListener("click", () => (video.currentTime = Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep)));
+  $("pl-rew")!.addEventListener("click", () => {
+    if (ownsVideo()) video.currentTime = Math.max(0, video.currentTime - ctx.skipStep);
+  });
+  $("pl-ff")!.addEventListener("click", () => {
+    if (ownsVideo()) video.currentTime = Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep);
+  });
 
   // ---- seek (preview locally, commit only on release) ----
-  const canSeek = () => !disposed && stage.isConnected && video.isConnected !== false && !document.hidden && !openMenu &&
+  const canSeek = () => !document.hidden && !openMenu &&
     (previewTime === null || previewSource === video.src) &&
-    earBar.hidden && $("pl-still")?.hidden !== false && (ctx.canSeek?.() ?? true);
+    earBar.hidden && $("pl-still")?.hidden !== false && ownsVideo();
   const pointerTime = (clientX: number) => {
     const { width, left } = seek.getBoundingClientRect();
     const fraction = (clientX - left) / width;
@@ -522,8 +529,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       /* best-effort */
     }
   };
-  $("pl-mute")!.addEventListener("click", () => (video.muted = !video.muted));
+  $("pl-mute")!.addEventListener("click", () => {
+    if (ownsVideo()) video.muted = !video.muted;
+  });
   volSlider.addEventListener("input", () => {
+    if (!ownsVideo()) return;
     video.volume = Number(volSlider.value);
     video.muted = video.volume === 0;
   });
@@ -693,7 +703,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const playbackActive = () => !video.paused && !video.seeking && !video.ended && video.readyState >= 3;
   const renderSkip = () => {
     renderStay();
-    if (!skipBtn) return;
+    if (!skipBtn || !mounted()) return;
     const t = video.currentTime;
     activeSeg = skipSegments.find((s) => t >= s.start && t < s.end - 0.5) ?? null;
     const step = advanceAutoSkip(autoSkip, {
@@ -706,6 +716,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       delaySeconds: previewTime !== null || (activeSeg?.kind === "credits" && ctx.autoAdvance?.status() === "stay")
         ? 0 : getSettings().autoSkipDelaySeconds,
     });
+    // Check the viewer at the point of a seek, without reading the profile on every time update.
+    if (step.decision.kind === "skip" && !ownsVideo()) return;
     keepAutoSkip(step.state);
     if (step.decision.kind === "skip") {
       video.currentTime = step.decision.targetSeconds;
@@ -736,7 +748,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   /** Cancel a running countdown for the segment playback is in. False when none is running. */
   const cancelCountdown = (): boolean => {
-    if (!activeSeg || !skipCancel || skipCancel.hidden) return false;
+    if (!activeSeg || !skipCancel || skipCancel.hidden || !ownsVideo()) return false;
     const hadFocus = document.activeElement === skipCancel;
     keepAutoSkip(cancelAutoSkip(autoSkip, activeSeg));
     renderSkip();
@@ -744,6 +756,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return true;
   };
   skipBtn?.addEventListener("click", () => {
+    if (!ownsVideo()) return;
     if (activeSeg) {
       keepAutoSkip(completeAutoSkip(autoSkip, activeSeg));
       video.currentTime = activeSeg.end;
@@ -756,7 +769,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   });
   // A seek the viewer makes starts any countdown again from where playback lands.
   onMedia("seeking", () => {
-    keepAutoSkip(invalidatePendingAutoSkip(autoSkip, video.currentTime));
+    if (ownsVideo()) keepAutoSkip(invalidatePendingAutoSkip(autoSkip, video.currentTime));
   });
 
   // ---- still watching? ----
@@ -766,9 +779,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const stillWatching = createStillWatchingGuard({
     settings: () => ({ enabled: getSettings().stillWatchingPrompt, afterEpisodes: getSettings().stillWatchingAfterEpisodes }),
     now: () => Date.now(),
-    isPlaying: playbackActive,
+    isPlaying: () => playbackActive() && ownsVideo(),
     pause: () => video.pause(),
-    resume: () => void video.play().catch(() => undefined),
+    resume: () => { if (ownsVideo()) void video.play().catch(() => undefined); },
     show: (reason) => {
       endHold();
       cancelSeek();
@@ -823,6 +836,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   unmuteBtn?.addEventListener("click", (e) => {
     e.stopPropagation();
+    if (!ownsVideo()) return;
     video.muted = false;
     if (video.volume === 0) video.volume = 1;
     hideUnmute();
