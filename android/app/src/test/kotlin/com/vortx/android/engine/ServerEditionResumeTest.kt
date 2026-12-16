@@ -237,6 +237,30 @@ class ServerEditionResumeTest {
         assertFalse(session.change(session.state.value) { false })
     }
 
+    @Test fun terminalReportKeepsTheMountedCheckWhenTheListingIsCollected() {
+        gate.selected(owner, context, selected) { error("No prior selection") }
+        gate.begin(context)
+        // Release the source listing deterministically, as happens after the old
+        // player closes while its final position is still queued.
+        fun releaseListing() {
+            val active = gate.javaClass.getDeclaredField("selected").apply { isAccessible = true }.get(gate)
+            val listing = active.javaClass.getDeclaredField("selection").apply { isAccessible = true }.get(active)
+            (listing as java.lang.ref.WeakReference<*>).clear()
+        }
+        releaseListing()
+        assertEquals(9L, gate.beforeReport(context) { point })
+        gate.afterReport(context, 8L, listOf("""{"ok":true}"""), 20001L, 100000L) { point }
+        gate.end(context)
+        val reselected = context.copy()
+        assertEquals(20001L, gate.selected(owner, reselected, fixture.selection()) { reply() })
+        gate.begin(reselected)
+        releaseListing()
+        fixture.current = false
+        assertNull(gate.beforeReport(reselected) { error("Revoked server cannot write") })
+        fixture.current = true
+        assertNull(gate.beforeReport(reselected) { error("An expired session cannot return") })
+    }
+
     @Test fun onlyAStartedReplacementCanTakeProgressFromTheMountedEdition() {
         val incoming = context.copy()
         val different = fixture.selection(hit = fixture.hit.copy(editionId = "two", partId = "two", mediaSourceId = "two"))

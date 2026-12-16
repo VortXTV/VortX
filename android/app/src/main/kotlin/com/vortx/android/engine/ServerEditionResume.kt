@@ -75,9 +75,14 @@ internal class ServerEditionResume(
     ) {
         val context = WeakReference(context)
         private val selection = WeakReference(server)
+        // The player can release its lease before the final progress report runs.
+        // Retain only the mounted file's live check, never the pending row or the reader.
+        private var mountedCheck: (() -> Boolean)? = null
+        fun mount() { mountedCheck = selection.get()?.current }
+
         fun current(currentAccess: Any?) = access === currentAccess && PlaybackOwnerEpoch.isCurrent(viewer) &&
             generation == MediaServerRepository.configurationBoundary.value &&
-            runCatching { selection.get()?.current?.invoke() == true }.getOrDefault(false)
+            runCatching { (mountedCheck ?: selection.get()?.current)?.invoke() == true }.getOrDefault(false)
     }
 
     private class Receipt(val point: ServerEditionHistory.Point, val viewer: PlaybackOwnerToken, val access: Any)
@@ -174,6 +179,7 @@ internal class ServerEditionResume(
         }
         next.automatic?.begin()
         pending.remove(next)
+        next.mount()
         selected = next
     }
 
