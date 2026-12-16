@@ -6366,10 +6366,11 @@ struct TVPlayerView: View {
                 if let picker = timingLinePicker {
                     // "Match a line I heard" in place of the Timing page's rows (design S3).
                     let pause: @MainActor () -> Void = { toggleForLineTool() }
-                    let pick: @MainActor (Int) -> Void = { pickTimingLine($0) }
+                    let pick: @MainActor (Int) -> Void = { subtitleTiming.compareLine($0, from: picker.presentation) }
                     let reveal: @MainActor (Bool) -> Void = { subtitleTiming.revealLines(earlier: $0) }
                     let hint = SubtitleLinePickerRemote.searchHint(picker)
-                    SubtitleLinePickerView(picker: picker, onPause: pause, onPick: pick, onReveal: reveal)
+                    SubtitleLinePickerView(picker: picker, onPause: pause, onPick: pick, onReveal: reveal,
+                                           onResolve: finishTimingComparison)
                         .padding(.horizontal, Theme.Space.xl).padding(.top, Theme.Space.xl)
                         .padding(.bottom, hint == nil ? Theme.Space.xl : Theme.Space.sm)
                     if let hint {
@@ -10396,7 +10397,13 @@ struct TVPlayerView: View {
     }
 
     private func pickTimingLine(_ index: Int) {
-        if subtitleTiming.pickLine(index) { viewerToggle() }
+        guard let picker = timingLinePicker else { return }
+        subtitleTiming.compareLine(index, from: picker.presentation)
+    }
+
+    private func finishTimingComparison(_ id: UUID, _ apply: Bool) {
+        let allowed = apply && acceptsPlayerCommand(withPanel: true) && playbackDeadlineClock.isPaused
+        if subtitleTiming.finishComparison(id, apply: allowed) { viewerToggle() }
     }
 
     /// Up and Down move through the lines, Select picks the one in focus (or pauses while the picker waits for
@@ -10427,6 +10434,8 @@ struct TVPlayerView: View {
         case .moveFocus(let step): subtitleTiming.moveLineFocus(step)
         case .playPause: toggleForLineTool()
         case .pick(let index): pickTimingLine(index)
+        case .focusComparison(let id, let apply): subtitleTiming.focusComparison(id, apply: apply)
+        case .finishComparison(let id, let apply): finishTimingComparison(id, apply)
         case .openSearch(let words):
             lineSearchEntry = RemoteCatcher.TextEntry(id: UUID(), text: words,
                                                       prompt: SubtitleLinePickerRemote.searchPrompt)

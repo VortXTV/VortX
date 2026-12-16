@@ -53,7 +53,7 @@ REQUIRED_CALLS = {
 HANDLER = "private func subtitleTimingPort("
 # The remote moves the line picker's focus and types its search into the picker, so the line in focus is kept;
 # touch and pointer pick a line directly and keep their search in the view.
-TV_REMOTE_ONLY = {"moveLineFocus", "searchLines"}
+TV_REMOTE_ONLY = {"moveLineFocus", "searchLines", "focusComparison"}
 # Own-file notices (design S6): tvOS has no file picker, so only iPhone, iPad and Mac show them.
 IOS_ONLY = {"viewerFileNotice"}
 IOS_LIST = ('            var rs: [Row] = [Row(label: String(localized: "Subtitle Settings")',
@@ -225,9 +225,16 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         for name, text in (("PlayerScreen.swift", self.ios), ("TVPlayerView.swift", self.tv)):
             self.assertEqual(text.count("SubtitleLinePickerView("), 1, f"{name}: hosts the line picker once")
             self.assertEqual(text.count("SubtitleEarTimingBar("), 1, f"{name}: hosts the ear bar once")
-            for call in ["openLineTool(", "openEarTool(", "pickLine(", "earPress(", "earAnswer(", "closeTool(",
+            for call in ["openLineTool(", "openEarTool(", "compareLine(", "finishComparison(",
+                         "earPress(", "earAnswer(", "closeTool(",
                          "playbackPaused(", "playbackResumed(", "playbackSeeked(", "revealLines("]:
                 self.assertTrue_in(f"subtitleTiming.{call}", text, f"{name}: {call}")
+            self.assertFalse_in("subtitleTiming.pickLine(", text, f"{name}: a line cannot bypass the comparison")
+            self.assertTrue_in("subtitleTiming.compareLine($0, from: picker.presentation)", text)
+            self.assertTrue_in("onResolve: finishTimingComparison", text)
+            finish = declaration(text, "    private func finishTimingComparison(")
+            self.assertTrue_in("apply && acceptsPlayerCommand(withPanel: true)", finish)
+            self.assertTrue_in("subtitleTiming.finishComparison(id, apply: allowed)", finish)
         self.assertTrue_in("openEarTool(form: .remote)", self.tv, "Apple TV opens the remote form")
         self.assertFalse_in("openEarTool(form: .touch)", self.tv)
         self.assertTrue_in("openEarTool(form: .touch)", self.ios, "iPhone, iPad and Mac open the touch form")

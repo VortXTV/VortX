@@ -13617,8 +13617,10 @@ struct PlayerScreen: View {
         viewerToggleFromWatchPartyInput()
     }
 
-    private func pickTimingLine(_ index: Int) {
-        if subtitleTiming.pickLine(index) { viewerToggleFromWatchPartyInput() }
+    private func finishTimingComparison(_ id: UUID, _ apply: Bool) {
+        let allowed = apply && acceptsPlayerCommand(withPanel: true) && !castOwnsPlayback &&
+            (engineSurfaceTransfer != nil ? playbackDeadlineClock.isPaused : isPaused)
+        if subtitleTiming.finishComparison(id, apply: allowed) { viewerToggleFromWatchPartyInput() }
     }
 
     /// A keyboard with the ear bar open: Escape closes only the bar, Left and Right choose the answer once
@@ -14450,9 +14452,10 @@ struct PlayerScreen: View {
                 if p == .subtitleSettings, let picker = subtitleTiming.linePicker {
                     // "Match a line I heard" in place of the Timing page's rows (design S3).
                     let pause: @MainActor () -> Void = { toggleForLineTool() }
-                    let pick: @MainActor (Int) -> Void = { pickTimingLine($0) }
+                    let pick: @MainActor (Int) -> Void = { subtitleTiming.compareLine($0, from: picker.presentation) }
                     let reveal: @MainActor (Bool) -> Void = { subtitleTiming.revealLines(earlier: $0) }
-                    SubtitleLinePickerView(picker: picker, onPause: pause, onPick: pick, onReveal: reveal)
+                    SubtitleLinePickerView(picker: picker, onPause: pause, onPick: pick, onReveal: reveal,
+                                           onResolve: finishTimingComparison)
                         .padding()
                         .frame(maxHeight: 360)
                 } else {
