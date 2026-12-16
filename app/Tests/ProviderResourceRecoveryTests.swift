@@ -112,6 +112,11 @@ private struct CustomFailingPayload: Decodable {
         let decoded = try decode(CoreBoardState.self, projected)
         expect(decoded.catalogs.count == 2 && errored(decoded.catalogs.last?.first?.content),
                "nonempty catalog without usable identities settles only that provider as error")
+        let rejected = projected["catalogs"]?.array?.last?.array?.first
+        expect(rejected?["content"]?["type"] == .string("Err")
+               && rejected?["content"]?["content"]?["code"] == .string("invalid_response")
+               && rejected?["pageGeneration"] == .string(pages[0].requestID),
+               "invalid provider page preserves the raw retry error and original generation")
         let visible = decoded.catalogs.first?.compactMap { $0.content?.ready?.map(\.id) }
         expect(visible == [["tt-first", "tt-second"], [], [], []],
                "mixed catalog keeps valid peers and repeated or empty pages remain Ready")
