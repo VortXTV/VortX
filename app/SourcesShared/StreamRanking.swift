@@ -761,6 +761,35 @@ enum StreamRanking {
             + releaseSink(s)
     }
 
+    /// The TV player's two manual pickers share the score memo but only Sources
+    /// honours the session language override. Never read a live profile on the worker.
+    struct PanelScoring: Equatable, Sendable {
+        private let preferences: ScorePreferences
+        private let sourceAudio: [String]
+        private let qualityAudio: [String]
+        private let releases: UsenetReleaseMemory.Snapshot
+
+        init(source: SourcePrefsReading, sourceAudio: [String], qualityAudio: [String],
+             releases: UsenetReleaseMemory.Snapshot) {
+            preferences = ScorePreferences(source)
+            self.sourceAudio = canonicalAudioLanguagePreference(sourceAudio)
+            self.qualityAudio = canonicalAudioLanguagePreference(qualityAudio)
+            self.releases = releases
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.preferences.identity == rhs.preferences.identity && lhs.sourceAudio == rhs.sourceAudio
+                && lhs.qualityAudio == rhs.qualityAudio && lhs.releases.revision == rhs.releases.revision
+        }
+
+        var sameAudio: Bool { sourceAudio == qualityAudio }
+
+        func rank(_ stream: CoreStream, quality: Bool) -> Int {
+            score(stream, debridCachedHashes: [], preferredAudioLanguages: quality ? qualityAudio : sourceAudio,
+                  preferences: preferences) + releaseSink(stream, in: releases)
+        }
+    }
+
     /// Pure shared memo path. Both UI-live and explicit worker captures use the
     /// same semantic key/computation; this helper never reads mutable preferences.
     private static func score(_ s: CoreStream, debridCachedHashes: Set<String>,

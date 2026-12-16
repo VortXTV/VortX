@@ -680,7 +680,8 @@ struct TVPlayerView: View {
     // expensive thing in the player's body: two full walks of every loaded stream (URL parse per stream,
     // 3315 of them in the field log) and a synchronous mpv chapter fetch, all re-run on every pass.
     @State private var altSourceCount = 0        // playable streams loaded for this title / episode
-    @State private var qualityOptionCount = 0    // distinct resolutions across those streams
+    @State private var sourceRanking = TVPlayerSourceRanking()
+    @State private var rankingFocus = TVPlayerSourceRanking.Focus()
     @State private var chapterCount = 0          // embedded chapters, refreshed with the skip segments
     @State private var skipPillDismissedSegment: SkipSegment?   // dismissed span; re-armed on actual exit or a different full countdown key
     @State private var autoSkipCountdown = AutoSkipCountdownState()
@@ -2410,6 +2411,7 @@ struct TVPlayerView: View {
     /// Player teardown on disappear. Kept out of the view's modifier chain so the type checker
     /// checks it on its own instead of as part of one very large expression.
     private func handlePlayerDisappear() {
+        sourceRanking.retire()
         stopGameController()
         invalidateWatchParty()
         embeddedContributionLoad?.retire(); embeddedContributionLoad = nil
@@ -4636,13 +4638,17 @@ struct TVPlayerView: View {
             // Best playable stream per distinct resolution (4K / 1080p / …), best-first, mirroring the
             // iOS in-player quality picker. Picking one switches the stream in place at the same spot.
             let groups = sourcePanelGroups
-            let opts = StreamRanking.resolutionOptions(groups)
+            let revision = DebridKeys.shared.revision
+            let prepared = sourceRanking.prepared(for: groups, target: sourcePanelTarget, revision: revision)
+            if prepared == nil, sourceRanking.isPreparing {
+                return [preparingSourcesRow, OptionRow(accessibilityID: "quality.close", label: "Close") { closePanel() }]
+            }
+            let opts = prepared?.quality ?? []
             guard let target = sourcePanelTarget, opts.count > 1 else {
                 return [OptionRow(label: opts.isEmpty ? "No quality available" : "Only one quality available", isHeader: true),
                         OptionRow(accessibilityID: "quality.close", label: "Close") { closePanel() }]
             }
             let owner = EpisodeSourceOwner(core: core, account: account)
-            let revision = DebridKeys.shared.revision
             return opts.compactMap { opt in
                 // Ranking keeps the first equal winner. Capture that exact origin before displaying it.
                 guard let group = groups.first(where: { $0.streams.contains(opt.stream) }) else { return nil }
@@ -4974,10 +4980,10 @@ struct TVPlayerView: View {
         return core.streamGroups(forStreamId: target.videoID)
     }
 
-    private func playableURL(for stream: CoreStream) -> URL? {
+    private func playableURL(for stream: CoreStream, episode: Bool? = nil) -> URL? {
         EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: stream.isUsenet, resolvedURL: nil,
-            fallbackURL: stream.playableURL(isEpisode: isEpisodePlaybackContext)
+            fallbackURL: stream.playableURL(isEpisode: episode ?? isEpisodePlaybackContext)
         )
     }
 
@@ -5066,16 +5072,36 @@ struct TVPlayerView: View {
         hydrateEpisodeSourcesForPlayerUI(current)
     }
 
-    /// Read the cached resolution count. Computing it walks every loaded stream.
-    private var hasQualityOptions: Bool { qualityOptionCount > 1 }
+    @State private var hasQualityOptions: Bool = false
 
-    /// Recompute the two source-derived button gates. Called only where the answer can actually change: play
-    /// start, a stream-set change published by the engine, opening a panel, activating a row, and the panel's
-    /// existing revision-gated 1 Hz loop. Mirrors this file's metadataPills / currentSkip caching.
+    private var preparingSourcesRow: OptionRow {
+        OptionRow(accessibilityID: "sources.preparing", label: "Finding sources…", isHeader: true, isStatus: true)
+    }
+
+    /// Keep URL admission and the visible button gates on the player actor. Prepare both
+    /// ranked lists once, off the input path, as soon as the first sources arrive.
     private func refreshSourceOptionCounts() {
+        guard !Task.isCancelled else { return }
         let groups = sourcePanelGroups
-        altSourceCount = groups.reduce(0) { $0 + $1.streams.filter { playableURL(for: $0) != nil }.count }
-        qualityOptionCount = StreamRanking.resolutionOptions(groups).count
+        guard !leftPlayback, let target = sourcePanelTarget, !groups.isEmpty,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else {
+            sourceRanking.retire()
+            altSourceCount = 0
+            hasQualityOptions = false
+            return
+        }
+        let revision = DebridKeys.shared.revision
+        let episode = isEpisodePlaybackContext
+        let request = TVPlayerSourceRanking.Request(
+            target: target, revision: revision, groups: groups, scoring: sourcePanelScoring()
+        ) { playableURL(for: $0, episode: episode) != nil }
+        let accepted = sourceRanking.update(request, owner: EpisodeSourceOwner(core: core, account: account)) {
+            guard !self.leftPlayback, self.sourcePanelTarget == target else { return }
+            self.refreshSourceOptionCounts()
+            self.refreshOpenSourcePanel()
+        }
+        altSourceCount = accepted ? request.playableCount : 0
+        hasQualityOptions = sourceRanking.offersQuality
     }
 
     /// The file carries embedded chapter markers (beyond the implicit whole-file chapter), so the Chapters
@@ -5084,14 +5110,9 @@ struct TVPlayerView: View {
     /// `mpv_get_property` calls on the main thread on every body pass.
     private var hasChapters: Bool { chapterCount > 1 }
 
-    /// Up to `maxInPlayerSources` loaded sources, grouped by add-on in their existing priority order, so
-    /// switching is quick. The full (sometimes thousands-long) source list stays on the detail page;
-    /// capping here keeps the panel light, since the options panel renders its rows eagerly.
+    /// The full list stays on the detail page. The prepared rows retain provider order
+    /// and contain at most five per provider, sixty total.
     private func sourceRows() -> [OptionRow] {
-        // Every add-on contributes its ranked best few, so a single add-on with
-        // hundreds of results can no longer flood the panel and bury the rest.
-        let perAddon = 5
-        let maxInPlayerSources = 60
         var count = 0
         let target = sourcePanelTarget
         let groups = sourcePanelGroups
@@ -5113,8 +5134,7 @@ struct TVPlayerView: View {
         let revision = DebridKeys.shared.revision
         let badgeStyle = PlayerSourceBadges.Style()
         var groupCount = 0
-        let qualityOptions = StreamRanking.resolutionOptions(groups)
-        if qualityOptions.count > 1 {
+        if hasQualityOptions {
             rows.append(OptionRow(accessibilityID: "sources.quality", label: "Quality", detail: "›") {
                 openPanel(.quality)
             })
@@ -5123,53 +5143,46 @@ struct TVPlayerView: View {
             openPanel(.sourceAudio)
         })
         rows.append(OptionRow(accessibilityID: "sources.heading", label: "Sources", isHeader: true))
-        // Install the session audio-language filter as a task-local for the ranking reads only (iOS parity,
-        // #204): `StreamRanking.score` -> `languageScore` reads `TrackPreferences.current.audioLanguages` live
-        // at score time, so this floats the chosen-audio release above a same-resolution foreign-audio one.
-        // Nil (Auto) installs nothing and falls back to the persisted profile preference.
-        TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages) {
-            for group in groups {
-                // T22: at the source cap, BREAK (stop scanning further groups) instead of continuing, so we do not
-                // pointlessly re-score every remaining group's streams. The empty-group case below still continues.
-                guard count < maxInPlayerSources else { break }
-                // Score each stream ONCE; the old sort recomputed the (string-heavy)
-                // score inside the comparator, which is what melted the main thread
-                // on thousand-source titles.
-                let best = group.streams.filter { playableURL(for: $0) != nil }
-                    .map { (stream: $0, rank: StreamRanking.score($0)) }
-                    .sorted { $0.rank > $1.rank }
-                    .prefix(perAddon)
-                    .map(\.stream)
-                guard !best.isEmpty else { continue }
-                let groupIdentity = VXProbeRedaction.identityToken(group.id)
-                groupCount += 1
+        guard let prepared = sourceRanking.prepared(for: groups, target: target, revision: revision) else {
+            rows.append(preparingSourcesRow)
+            return rows
+        }
+        for group in prepared.sources {
+            let groupIdentity = VXProbeRedaction.identityToken(group.id)
+            groupCount += 1
+            rows.append(OptionRow(
+                accessibilityID: "sources.group.\(groupIdentity)",
+                label: SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)"),
+                isHeader: true
+            ))
+            for stream in group.streams {
+                count += 1
+                let info = StreamRanking.sourceRowDetail(stream)
+                let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")
+                let facts = StreamRanking.displayedRowFacts(stream, debridCached: nil)
+                let badges = PlayerSourceBadges(style: badgeStyle, name: name, facts: facts)
+                let row = TVSourcePanelPolicy.Row(target: target, owner: owner, revision: revision,
+                    origin: SourceOrigin(id: group.id, addon: group.addon), stream: stream)
                 rows.append(OptionRow(
-                    accessibilityID: "sources.group.\(groupIdentity)",
-                    label: SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)"),
-                    isHeader: true
-                ))
-                for stream in best {
-                    guard count < maxInPlayerSources else { break }
-                    count += 1
-                    let info = StreamRanking.sourceRowDetail(stream)
-                    let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")
-                    let facts = StreamRanking.displayedRowFacts(stream, debridCached: nil)
-                    let badges = PlayerSourceBadges(style: badgeStyle, name: name, facts: facts)
-                    let row = TVSourcePanelPolicy.Row(target: target, owner: owner, revision: revision,
-                        origin: SourceOrigin(id: group.id, addon: group.addon), stream: stream)
-                    rows.append(OptionRow(
-                        accessibilityID: "sources.stream.\(groupIdentity).\(VXProbeRedaction.identityToken(stream.id))",
-                        label: "\(info.tags)   \(name)",
-                        detail: info.size ?? "",
-                        isSelected: playableURL(for: stream) == curURL,
-                        sourceBadges: badges
-                    ) {
-                        resolveAndSwitchStream(row)
-                    })
-                }
+                    accessibilityID: "sources.stream.\(groupIdentity).\(VXProbeRedaction.identityToken(stream.id))",
+                    label: "\(info.tags)   \(name)",
+                    detail: info.size ?? "",
+                    isSelected: playableURL(for: stream) == curURL,
+                    sourceBadges: badges
+                ) {
+                    resolveAndSwitchStream(row)
+                })
             }
         }
         return rows
+    }
+
+    private func sourcePanelScoring() -> StreamRanking.PanelScoring {
+        let audio = TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages) {
+            TrackPreferences.current.audioLanguages
+        }
+        return .init(source: SourcePreferences.reading, sourceAudio: audio,
+                     qualityAudio: TrackPreferences.current.audioLanguages, releases: UsenetReleaseMemory.shared.snapshot())
     }
 
     /// The in-player source panel's session audio-language filter (iOS parity, #204): an "Audio" header with
@@ -6666,18 +6679,18 @@ struct TVPlayerView: View {
             // that cannot, so a missed or wrongly-guarded refresh can never strand a row (the tvOS twin
             // of iOS PlayerScreen's refreshSoon, which already rebuilds the open panel on its tick).
             //
-            // Preserves the f874120 perf property (no per-frame recompute): the ranking-heavy
-            // Sources/Episodes panels still rebuild ONLY when the engine emitted something since the
-            // last tick (core.revision), so an idle source list does zero re-ranking; every other panel
-            // rebuilds from cheap in-memory track/subtitle state, which does no ranking work.
+            // Sources and Episodes still wait for an engine revision. Quality follows its existing
+            // refresh cadence, but identical inputs reuse the same prepared winners.
             var seenRevision = -1
             while showOptions, !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                guard showOptions else { continue }
+                guard showOptions, !Task.isCancelled else { return }
                 if panelKind == .sources || panelKind == .episodes {
                     guard core.revision != seenRevision else { continue }
                     seenRevision = core.revision
                     refreshSourceOptionCounts()   // same gate, same tick: late sources move the button gates too
+                } else if panelKind == .quality {
+                    refreshSourceOptionCounts()
                 }
                 refreshPanelRowsPreservingAccessibilityFocus()
             }
@@ -6712,8 +6725,12 @@ struct TVPlayerView: View {
         let fallback = refreshed.indices.first(where: {
             !refreshed[$0].isHeader && refreshed[$0].isEnabled
         }) ?? 0
+        let focus = rankingFocus.refresh(previousID: previousID,
+            preparing: refreshed.contains { $0.accessibilityID == "sources.preparing" },
+            wasPreparing: panelRows.contains { $0.accessibilityID == "sources.preparing" },
+            selectedID: refreshed.first { $0.isSelected && $0.isEnabled }?.accessibilityID)
         let restored = TVPlayerAccessibilityRowIdentityPolicy.restoredFocusIndex(
-            previousID: previousID,
+            previousID: focus,
             identities: refreshed.map(\.accessibilityID),
             fallback: fallback
         )
@@ -6728,6 +6745,7 @@ struct TVPlayerView: View {
         }
         guard !selectable.isEmpty else { return }
         let cur = selectable.firstIndex(of: optionRow) ?? 0
+        rankingFocus.clear()
         optionRow = selectable[max(0, min(selectable.count - 1, cur + d))]
     }
     private func activateOption() {
@@ -6736,10 +6754,11 @@ struct TVPlayerView: View {
               optionRow < rows.count,
               !rows[optionRow].isHeader,
               rows[optionRow].isEnabled else { return }
+        let activatedPanel = panelKind
         rows[optionRow].action()
         // Selection state may have changed (speed, tracks, aspect, stats); one
         // recompute per press keeps the checkmarks honest.
-        refreshSourceOptionCounts()   // a row can switch source / episode, changing the button gates
+        if activatedPanel == panelKind, panelKind == .sources || panelKind == .quality { refreshSourceOptionCounts() }
         if showOptions { refreshPanelRowsPreservingAccessibilityFocus() }
     }
 
@@ -6755,7 +6774,7 @@ struct TVPlayerView: View {
     private func openPanel(_ kind: PanelKind, preferredAccessibilityID: String? = nil) {
         panelKind = kind
         refreshTracks()
-        refreshSourceOptionCounts()
+        if kind == .sources || kind == .quality { refreshSourceOptionCounts() }
         scheduleHide()   // loop won't hide while showOptions; this just keeps the deadline fresh
         // Explicit opening retries only failed installed sources; successful (including empty) and
         // in-flight source/key receipts remain latched. Newly installed sources join independently.
@@ -6764,6 +6783,8 @@ struct TVPlayerView: View {
         }
         if kind == .sources { requestMissingEpisodeSources() }
         panelRows = stabilizedOptionRows(optionRows, for: kind)
+        rankingFocus.open(preparing: panelRows.contains { $0.accessibilityID == "sources.preparing" },
+                          preferredID: preferredAccessibilityID)
         // Single-choice panels open on the current selection; the mixed settings panel opens
         // at the top (its decoder radio would otherwise swallow the seed and skip "Play in").
         let seedOnSelection = kind != .playerSettings
@@ -14427,6 +14448,7 @@ struct TVPlayerView: View {
         exitAcceptedLoadToken = assetSanityAccepted ? exitLoadToken : nil
         exitAcceptedHistoryDuration = assetSanityAccepted ? exitHistoryDuration : nil
         leftPlayback = true   // FIRST: a pending EOF last-chance backfill must never resurrect a player the user left
+        sourceRanking.retire()
         firstFrameCover.retire()
         cancelEmptySourceRecovery()
         refreshPlaybackIdleTimer()
@@ -15844,6 +15866,7 @@ struct TVPlayerView: View {
         if identity.hasPrefix("option."),
            let index = panelRows.firstIndex(where: { "option.\($0.accessibilityID)" == identity }),
            !panelRows[index].isHeader, panelRows[index].isEnabled {
+            rankingFocus.clear()
             optionRow = index
             return
         }
