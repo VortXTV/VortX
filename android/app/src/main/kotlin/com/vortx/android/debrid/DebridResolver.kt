@@ -1058,7 +1058,9 @@ internal class DebridResolver(
 
     private fun premiumizeLink(item: JSONObject, seen: MutableSet<String>): String? {
         val handles = listOf("stream_link", "link").filterNot(item::isNull).map { item.opt(it) }.distinct()
-        return handles.map { distinctLink(it, seen) ?: return null }.firstOrNull()
+        // A malformed field cannot erase a valid link shared with another file.
+        val links = handles.map { distinctLink(it, seen) }
+        return if (null in links) null else links.firstOrNull()
     }
 
     // fileIdx is accepted for a uniform dispatch signature but ignored by the picker: PM's directdl content
@@ -1767,8 +1769,9 @@ internal class DebridResolver(
             if (e.optString("type") != "file") continue   // skip subfolders (root browse only)
             // Both delivery fields identify the file. A shared fallback can be another row's preferred link.
             val handles = mutableSetOf<String>()
-            val direct = premiumizeLink(e, handles) ?: continue
+            val direct = premiumizeLink(e, handles)
             for (handle in handles) if (!seen.add(handle)) duplicates.add(handle)
+            if (direct == null) continue
             val name = e.optStringOrNull("name") ?: "Untitled"
             // Video files only: reuse DebridFile.isVideo (extension / mimetype heuristic).
             val file = DebridFile(0, name, name.mediaLeaf(), 0L)

@@ -1494,13 +1494,20 @@ class DebridPlaybackProvenanceTest {
         val account = TorrentFixture()
         check(account.keys.setKey(DebridService.PREMIUMIZE, "fixture"))
         val rows = JSONArray()
-        fun file(id: String, stream: String, direct: String) {
+        val base = "https://media.invalid"
+        fun file(id: String, stream: Any, direct: Any) {
             rows.put(JSONObject().put("id", id).put("type", "file").put("name", "$id.mkv")
-                .put("stream_link", "https://media.invalid/$stream").put("link", "https://media.invalid/$direct"))
+                .put("stream_link", stream).put("link", direct))
         }
-        file("one", "A", "X")
-        file("two", "X", "B")
-        file("independent", "C", "C")
+        file("one", "$base/A", "$base/X")
+        file("two", "$base/X", "$base/B")
+        file("bad-second", "$base/D#first", 42)
+        file("shares-first", "$base/E", "$base/D#second")
+        file("shares-last", "$base/F?part=1", "$base/G")
+        file("bad-first", " ", "$base/F?part=1")
+        file("independent", "$base/C", "$base/C")
+        val signed = "$base/F?part=2&signature=value%2Bvalue#chapter"
+        file("signed", signed, "$base/H")
         val resolver = DebridResolver(account.keys, connection = { address ->
             object : HttpURLConnection(java.net.URI(address).toURL()) {
                 override fun connect() = Unit
@@ -1512,8 +1519,9 @@ class DebridPlaybackProvenanceTest {
             }
         })
         val listed = resolver.listCloudLibrary(DebridService.PREMIUMIZE)
-        assertEquals(listOf("independent"), listed.map { it.providerId })
-        assertEquals("https://media.invalid/C", resolver.resolveLibraryItem(listed.single()))
+        assertEquals(listOf("independent", "signed"), listed.map { it.providerId })
+        assertEquals("$base/C", resolver.resolveLibraryItem(listed.first()))
+        assertEquals(signed, resolver.resolveLibraryItem(listed.last()))
     }
 
     @Test fun cloudCoordinatorRechecksTheSameCredentialAfterTheIoReturnHop() = runBlocking {
