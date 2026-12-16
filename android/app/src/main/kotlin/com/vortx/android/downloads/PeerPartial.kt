@@ -8,6 +8,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
 import okhttp3.Response
 
 /** Evidence about bytes already accepted, never a grant to contact peers. Nothing here goes in the index. */
@@ -37,31 +38,35 @@ internal class PeerPartial(
             LinkOption.NOFOLLOW_LINKS)
         private val before = attributes().also { check(it.isRegularFile && it.size() == expected) }
 
-        fun unchanged() = attributes().let {
-            it.isRegularFile && it.fileKey() == before.fileKey() && it.size() == before.size() &&
-                it.lastModifiedTime() == before.lastModifiedTime()
+        fun matches(size: Long? = null) = attributes().let {
+            it.isRegularFile && it.fileKey() == before.fileKey() && it.size() == (size ?: before.size()) &&
+                (size != null || it.lastModifiedTime() == before.lastModifiedTime())
         }
     }
 
     /** Rebuild the running hash off the manager lock. Android digest providers need not support clone(). */
     fun verify(part: File, running: MessageDigest, current: () -> Boolean): VerifiedFile {
+        fun requireCurrent() {
+            if (!current()) throw CancellationException("Peer selection expired")
+        }
         val verified = VerifiedFile(part, done)
-        check(current())
+        requireCurrent()
         val original = MessageDigest.getInstance("SHA-256")
         part.inputStream().use { input ->
             val block = ByteArray(128 * 1024)
             var remaining = done
             while (remaining > 0) {
-                check(current())
+                requireCurrent()
                 val n = input.read(block, 0, minOf(block.size.toLong(), remaining).toInt())
                 check(n > 0)
                 original.update(block, 0, n)
                 running.update(block, 0, n)
                 remaining -= n
             }
-            check(input.read() == -1 && original.digest().contentEquals(digest) && current())
+            check(input.read() == -1 && original.digest().contentEquals(digest))
         }
-        check(verified.unchanged())
+        check(verified.matches())
+        requireCurrent()
         return verified
     }
 

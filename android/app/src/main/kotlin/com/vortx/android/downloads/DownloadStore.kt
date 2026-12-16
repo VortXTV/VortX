@@ -98,9 +98,9 @@ object DownloadStore {
     fun partFileFor(record: DownloadRecord): File = File(downloadsDirectory(), "${record.localFilename}.part")
 
     /** Recheck before opening for append. A peer never replaces a complete file or a pending reclaim. */
-    internal fun checkedPeerPart(record: DownloadRecord): File {
-        val files = checkNotNull(managedFilesFor(record))
-        val part = partFileFor(record)
+    internal fun checkedPeerPart(record: DownloadRecord, directory: File): File {
+        val files = checkNotNull(managedFilesFor(record, directory))
+        val part = File(directory, record.localFilename + ".part")
         check(files.part.name == part.name && files.tombstone.name == record.localFilename + RECLAIM_TOMBSTONE_SUFFIX)
         fun absent(file: File) = java.nio.file.Files.notExists(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
         check(absent(files.media) && absent(files.tombstone))
@@ -473,10 +473,10 @@ object DownloadStore {
      * Validate every filename before deletion/rename. A corrupted or hostile index can still render a row, but it
      * can never make this store touch a path outside its private Downloads directory.
      */
-    private fun managedFilesFor(record: DownloadRecord): ManagedFiles? = runCatching {
+    private fun managedFilesFor(record: DownloadRecord, folder: File? = null): ManagedFiles? = runCatching {
         val filename = record.localFilename
         if (!managedMediaFilename.matches(filename) || !filename.startsWith("${record.id}.")) return@runCatching null
-        val directory = downloadsDirectory().canonicalFile
+        val directory = (folder ?: downloadsDirectory()).canonicalFile
         val media = File(directory, filename).canonicalFile
         if (media.parentFile != directory || media.name != filename) return@runCatching null
         ManagedFiles(

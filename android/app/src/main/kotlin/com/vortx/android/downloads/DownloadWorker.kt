@@ -175,6 +175,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 return@withContext Result.success()
             }
             DownloadManager.handleTransferComplete(id, generation, prepared.completedBytes) {
+                peer?.checkCompleteFile()
                 finalize(prepared.partFile, prepared.destination)
             }.requireAccess()
             Result.success()
@@ -506,7 +507,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 DownloadManager.ownsTransfer(record.id, generation)
             ensureTransferAccess(record.id, generation)
             DownloadStore.ensureDownloadsDirectoryExists()
-            val part = DownloadStore.checkedPeerPart(record)
+            val part = permit.checkedPart(DownloadStore.downloadsDirectory())
             val destination = DownloadStore.fileFor(record)
             check(current())
             activity?.connecting()
@@ -586,7 +587,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         DownloadManager.performTransferFileMutation(record.id, generation) {
             try {
                 peer?.let { permit ->
-                    check(DownloadStore.checkedPeerPart(record) == partFile)
+                    check(permit.checkedPart(DownloadStore.downloadsDirectory()) == partFile)
                     permit.checkBeforeAppend()
                 }
                 opened = RandomAccessFile(partFile, "rw")
@@ -627,8 +628,9 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                             )
                         }
                         DownloadManager.performTransferFileMutation(record.id, generation) {
-                            out.write(buffer, 0, read)
-                            if (read > 0) peer?.written(buffer, read)
+                            val permit = peer
+                            if (permit == null) out.write(buffer, 0, read)
+                            else if (read > 0) permit.append(buffer, read) { out.write(buffer, 0, read) }
                         }.requireAccess()
                         written += read
                         responseBytes += read

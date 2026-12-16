@@ -238,8 +238,7 @@ class PeerDownloadTest {
         check(first.claim(row, owner))
         first.transfer(cache.root, { true }, Runtime(), { guard -> client(guard) {} }) { response ->
             val buffer = response.body.bytes()
-            part.writeBytes(buffer.copyOf(2))
-            first.written(buffer, 2)
+            first.append(buffer, 2) { part.writeBytes(buffer.copyOf(2)) }
         }
         first.retire()
         return checkNotNull(first.checkpoint())
@@ -277,8 +276,7 @@ class PeerDownloadTest {
         val calls = mutableListOf<String?>()
         resumed.transfer(cache.root, { true }, Runtime(), { suffix(it) { header -> calls.add(header) } }, part) {
             val bytes = it.body.bytes()
-            part.appendBytes(bytes)
-            resumed.written(bytes, bytes.size)
+            resumed.append(bytes, bytes.size) { part.appendBytes(bytes) }
         }
         resumed.retire()
         assertNull(resumed.checkpoint())
@@ -335,6 +333,8 @@ class PeerDownloadTest {
             }
             assertTrue(mode, error.isFailure)
             assertTrue(mode, runtime.starts.isEmpty())
+            peer.retire()
+            if (mode == "expiry") assertSame(proof, peer.checkpoint()) else assertNull(mode, peer.checkpoint())
         }
     }
 
@@ -362,6 +362,8 @@ class PeerDownloadTest {
             assertFalse(consumed)
             assertTrue(answer.isFailure)
             assertEquals("me", part.readText())
+            peer.retire()
+            assertNull(peer.checkpoint())
         }
     }
 
@@ -392,8 +394,7 @@ class PeerDownloadTest {
         check(second.claim(next, owner))
         second.transfer(cache.root, { true }, Runtime(), { suffix(it) }, part) {
             val added = it.body.bytes().copyOf(1)
-            part.appendBytes(added)
-            second.written(added, 1)
+            second.append(added, 1) { part.appendBytes(added) }
         }
         second.retire()
         val saved = checkNotNull(second.checkpoint())
@@ -407,8 +408,7 @@ class PeerDownloadTest {
             suffix(guard, range = "bytes 3-4/5", payload = "ia") { requested = it }
         }, part) {
             val added = it.body.bytes()
-            part.appendBytes(added)
-            newPeer.written(added, added.size)
+            newPeer.append(added, added.size) { part.appendBytes(added) }
         }
         assertEquals("bytes=3-", requested)
         assertEquals("media", part.readText())
@@ -434,7 +434,7 @@ class PeerDownloadTest {
                     peer.transfer(cache.root, { true }, Runtime(), { guard -> client(guard) {} }) { response ->
                         val bytes = response.body.bytes()
                         assertEquals(DownloadTransferAdmission.AUTHORIZED,
-                            DownloadManager.performTransferFileMutation(row.id, "g") { peer.written(bytes, 2) })
+                            DownloadManager.performTransferFileMutation(row.id, "g") { peer.append(bytes, 2) {} })
                     }
                 }
                 assertEquals(0L, DownloadStore.record(row.id)?.bytesDone)
@@ -455,6 +455,78 @@ class PeerDownloadTest {
                 permits.remove("g")?.retire()
                 records.remember(row, null)
             }
+        }
+    }
+
+    @Test fun invalidStoredPartDropsTheProofForTheNextConfirmedAttempt() = runBlocking {
+        val id = "7bf9e819-7c1b-492e-b37f-8b09ddc8815a"
+        val active = next.copy(id = id, localFilename = "$id.mp4")
+        val savedRow = stopped.copy(id = id, localFilename = "$id.mp4")
+        val bytes = java.security.MessageDigest.getInstance("SHA-256").digest("me".toByteArray())
+        val proof = PeerPartial(active, confirmed(), 2L, 5L, bytes)
+        val part = File(cache.root, "$id.mp4.part")
+        for (mode in listOf("short", "long", "missing", "media", "pending reclaim", "symlink")) {
+            part.delete()
+            val final = File(cache.root, "$id.mp4").also { it.delete() }
+            val tombstone = File(cache.root, "$id.mp4.reclaiming").also { it.delete() }
+            when (mode) {
+                "short" -> part.writeText("m")
+                "long" -> part.writeText("med")
+                "media" -> { part.writeText("me"); final.writeText("media") }
+                "pending reclaim" -> { part.writeText("me"); tombstone.writeText("media") }
+                "symlink" -> java.nio.file.Files.createSymbolicLink(part.toPath(),
+                    cache.newFile("redirect").also { it.writeText("me") }.toPath())
+            }
+            val permits = PeerPartials()
+            permits.remember(savedRow, proof)
+            val resume = checkNotNull(permits.match(savedRow, row, confirmed()))
+            val retry = checkNotNull(PeerDownload.bind(active, confirmed(), resume) { now })
+            assertTrue(retry.claim(active, owner))
+            assertTrue(mode, runCatching { retry.checkedPart(cache.root) }.isFailure)
+            retry.retire()
+            val failed = PeerDownload.interrupted(active)
+            permits.remember(failed, retry.checkpoint())
+            assertNull(mode, permits.match(failed, row, confirmed()))
+        }
+        check(part.delete())
+        part.writeText("me")
+        val peer = checkNotNull(PeerDownload.bind(active, confirmed(), proof) { now })
+        check(peer.claim(active, owner))
+        assertEquals(part, peer.checkedPart(cache.root))
+    }
+
+    @Test fun changingThePrefixWhileWaitingForTheFirstBytePreventsTheFirstSuffixWrite() = runBlocking {
+        val part = cache.newFile("peer.mp4.part")
+        val proof = interrupted(part)
+        val peer = checkNotNull(PeerDownload.bind(next, confirmed(), proof) { now })
+        check(peer.claim(next, owner))
+        peer.transfer(cache.root, { true }, Runtime(), { suffix(it) }, part) { response ->
+            peer.checkBeforeAppend()
+            val bytes = response.body.bytes()
+            // The response headers have been accepted and the output is open when the first read completes.
+            part.writeText("XX")
+            check(part.setLastModified(1_700_000_000_000))
+            var wrote = false
+            val result = runCatching { peer.append(bytes, bytes.size) { wrote = true } }
+            assertTrue(result.isFailure)
+            assertFalse(wrote)
+        }
+        peer.retire()
+        assertNull(peer.checkpoint())
+    }
+
+    @Test fun aChangedPathDuringTheSuffixCannotBeCommitted() = runBlocking {
+        val part = cache.newFile("peer.mp4.part")
+        val proof = interrupted(part)
+        val peer = checkNotNull(PeerDownload.bind(next, confirmed(), proof) { now })
+        check(peer.claim(next, owner))
+        peer.transfer(cache.root, { true }, Runtime(), { suffix(it) }, part) { response ->
+            val bytes = response.body.bytes()
+            peer.append(bytes, bytes.size) { part.appendBytes(bytes) }
+            peer.checkCompleteFile()
+            check(part.renameTo(File(cache.root, "old")))
+            part.writeText("other")
+            assertTrue(runCatching { peer.checkCompleteFile() }.isFailure)
         }
     }
 

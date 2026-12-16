@@ -13,6 +13,7 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import okhttp3.Call
 import okhttp3.Interceptor
@@ -35,18 +36,35 @@ internal class PeerDownload private constructor(
     var range: DownloadTransferPolicy.ContentRange? = null
         private set
 
-    // The manager serialises successful disk writes with retirement, even between progress ticks.
-    fun written(buffer: ByteArray, count: Int) {
-        check(count > 0 && count <= total - done)
-        digest.update(buffer, 0, count)
-        done += count
+    // A missing file or an unusable range must not be offered again after the worker stops.
+    // An expired selection alone says nothing about the integrity of the stored bytes.
+    private inline fun <T> validatePartial(check: () -> T): T = try {
+        check()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        damaged = true
+        throw error
     }
 
+    fun checkedPart(folder: File) = validatePartial { DownloadStore.checkedPeerPart(initial, folder) }
+
     fun checkBeforeAppend() {
-        if (prefix != null && verifiedFile?.unchanged() != true) {
-            damaged = true
-            error(RESELECT)
-        }
+        if (prefix != null) validatePartial { check(verifiedFile?.matches() == true) }
+    }
+
+    fun checkCompleteFile() {
+        check(done == total)
+        if (prefix != null) validatePartial { check(verifiedFile?.matches(total) == true) }
+    }
+
+    // The manager serialises writes with retirement. The first read can block after opening the output.
+    internal inline fun append(buffer: ByteArray, count: Int, write: () -> Unit) {
+        check(count > 0 && count <= total - done)
+        if (done == initial.bytesDone) checkBeforeAppend()
+        write()
+        digest.update(buffer, 0, count)
+        done += count
     }
 
     fun checkpoint(): PeerPartial? {
@@ -97,11 +115,8 @@ internal class PeerDownload private constructor(
         fun authorized() = live() && current() && file.mayStart()
         if (prefix != null) {
             check(authorized())
-            try {
-                verifiedFile = prefix.verify(checkNotNull(part), digest) { live() && current() }
-            } catch (failure: Exception) {
-                damaged = true
-                throw failure
+            verifiedFile = validatePartial {
+                prefix.verify(checkNotNull(part), digest) { live() && current() }
             }
             check(authorized())
         }
@@ -123,17 +138,19 @@ internal class PeerDownload private constructor(
                 val call = client.newCall(media.build())
                 check(request.compareAndSet(null, call) && authorized())
                 call.execute().use { response ->
+                    check(sent.get() && live() && current())
                     val encoding = response.headers("Content-Encoding")
-                    check(sent.get() && live() && current() &&
-                        response.request.url.toString() == url && response.body.contentType()?.type == "video" &&
-                        (encoding.isEmpty() || encoding.singleOrNull().equals("identity", ignoreCase = true)))
+                    validatePartial {
+                        check(response.request.url.toString() == url && response.body.contentType()?.type == "video" &&
+                            (encoding.isEmpty() || encoding.singleOrNull().equals("identity", ignoreCase = true)))
+                    }
                     if (prefix == null) {
                         check(response.code == 200 && response.headers("Content-Range").isEmpty())
                         total = response.body.contentLength()
                         check(total > 0)
                     } else {
                         checkBeforeAppend()
-                        range = prefix.range(response)
+                        range = validatePartial { prefix.range(response) }
                     }
                     consume(response)
                 }
