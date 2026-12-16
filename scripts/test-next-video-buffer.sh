@@ -10,6 +10,7 @@ struct CoreStream {
     let isCommunityJavaScriptProvider = false
     let requestHeaders: [String: String]? = nil
     let vortxProvider: String? = nil
+    let communityPlaybackGrant: UUID? = nil
 }
 enum DiagnosticsLog { static func log(_ category: String, _ text: String) {} }
 enum DebridPublicURLPolicy { static func permits(_ url: URL) -> Bool { false } }

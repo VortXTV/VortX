@@ -90,9 +90,14 @@ function contract(s) {
     ['quickFilterWork?.cancel()', 'quickFilterSession.beginRefresh()'], 'same-title refresh retires displayed results');
   const retired = s.model.slice(s.model.indexOf('func sourceIndexLifecycleDidClose('));
   has(retired, ['retireQuickFilters()'], 'index closure retires the filter scan');
-  has(between(s.model, 'if identityChanged {', 'resetSettlementDeadline(for: outputIdentity(for: next))'),
+  const deadlineOwner = s.model.includes('private func pageIdentity(') ? 'pageIdentity' : 'outputIdentity';
+  has(between(s.model, 'if identityChanged {', 'resetSettlementDeadline(for: ' + deadlineOwner + '(for: next))'),
     ['retireQuickFilters()'], 'title change retires the filter scan');
-  has(display, ['deinit { quickFilterWork?.cancel() }', 'quickFilterSession.invalidate()', 'quickFilterIdentity = nil', 'quickFilterProfileID = nil',
+  const cleanup = between(display, 'deinit {', '}');
+  has(cleanup, ['quickFilterWork?.cancel()'], 'dismissal cancels the filter scan');
+  if (display.includes('private var waitingExpiryTask:'))
+    has(cleanup, ['waitingExpiryTask?.cancel()'], 'dismissal cancels the pending expiry');
+  has(display, ['quickFilterSession.invalidate()', 'quickFilterIdentity = nil', 'quickFilterProfileID = nil',
     'quickFilterCacheCapture = nil'], 'retired source projection cannot be repopulated by a late cache event');
   const cache = between(s.model, 'Publishers.CombineLatest(debridCache.$cachedHashes', '        var events:');
   has(cache, ['debridCache.$cachedUsenetURLs', '.removeDuplicates', '.receive(on: DispatchQueue.main)',
@@ -174,6 +179,8 @@ contract(sources);
 const mutations = [
   ['model', 'reportedTags: StreamRanking.flavorTags', 'reportedTags: { _ in [] }'],
   ['model', 'quickFilterSession.beginRefresh()', ''],
+  ['model', 'deinit {', 'func deferredCleanup() {'],
+  ['model', 'resetSettlementDeadline(for:', 'ignoreDeadline(for:'],
   ['model', 'includeReportedTags: includeReportedTags,', 'includeReportedTags: true,'],
   ['model', 'retainsQuickFilters && quickFilterSession.selection.requiresReportedTags', 'true'],
   ['model', 'guard !Task.isCancelled, input.matches(quickFilterSession.index)', 'guard true'],

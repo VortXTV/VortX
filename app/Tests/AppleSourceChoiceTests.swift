@@ -47,6 +47,7 @@ import Combine
     var context = 1
     var publishedIdentity: OutputIdentity? = 1
     func outputIdentity(for context: Int) -> OutputIdentity { context }
+    func pageIdentity(for context: Int) -> Int { context }
     enum Settlement { case waiting }
     var publishedSettlement = Settlement.waiting
     var pendingSignature: Int?

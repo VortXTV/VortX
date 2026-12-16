@@ -130,6 +130,7 @@ protocol SourcePrefsReading {
     var excludeRegex: NSRegularExpression? { get }
     var includeRegex: NSRegularExpression? { get }
     var excludeTerms: [String] { get }
+    var patternTerms: [String] { get }
     var includeTerms: [String] { get }
     var preferTerms: [String] { get }
     var avoidBehavior: String { get }
@@ -160,6 +161,7 @@ struct StubPrefs: SourcePrefsReading, Sendable {
     var excludeRegex: NSRegularExpression? = nil
     var includeRegex: NSRegularExpression? = nil
     var excludeTerms: [String] = []
+    var patternTerms: [String] = []
     var includeTerms: [String] = []
     var preferTerms: [String] = []
     var avoidBehavior = "hide"
@@ -496,8 +498,11 @@ enum BingeSourceMemoryRaceContractTests {
         let callerSource = callerPaths.compactMap { try? String(contentsOfFile: $0, encoding: .utf8) }
             .joined(separator: "\n")
         let collector = (try? String(contentsOfFile: "app/SourcesShared/EpisodeSourceCollection.swift", encoding: .utf8)) ?? ""
+        let expiry = "ProcessInfo.processInfo.systemUptime >= auxiliaryDeadline"
+        let usesExpiry = collector.contains("deadlineExpired: \(expiry))")
+            || (collector.contains("let expired = \(expiry)\n") && collector.contains("deadlineExpired: expired)"))
         expect(callerSource.components(separatedBy: "EpisodeSourceCollection.collect(").count - 1 == 7
-               && collector.contains("deadlineExpired: ProcessInfo.processInfo.systemUptime >= auxiliaryDeadline")
+               && usesExpiry
                && collector.contains("let auxiliaryDeadline = min(deadline,"),
                "caller clock: episode/CW/refind collection uses an owned absolute settlement deadline")
         expect(!callerSource.contains("secondsSinceFirstPlayable"),
