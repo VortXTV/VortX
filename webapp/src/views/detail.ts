@@ -1372,12 +1372,12 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   const owner = state;
   const language = rowViewerLanguage(settings.audioLang ?? "");
   snapshot.preview = undefined;
-  const draw = ({ group, stream, index: at }: SourceRow, alternative = 0) => {
+  const draw = ({ group, stream, index: at }: SourceRow, choices: string[] | null, alternative = 0) => {
     const filtered = kept !== null && !kept.has(stream);
     const facts = presentation(owner, stream, language);
     if (!filtered) snapshot.preview ??= facts.row;
     return streamRow(group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint,
-      marks ? personalBadges(marks, facts.row) : "", alternative);
+      choices ? personalBadges(choices, facts.row) : "", alternative);
   };
   const episode = owner.openEpisode;
   const oneVideo = owner.meta && !isSchedule(owner.meta) && (torrentMovie(owner) ||
@@ -1417,7 +1417,7 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
     const position = page.first - 1 + i;
     const heading = split && (i === 0 || i === expanded.boundary)
       ? `<h3 class="quality-eyebrow">${i < expanded.boundary ? "Links matching the Instant filter" : "Torrents and other sources"}</h3>` : "";
-    const primary = heading + draw(first);
+    const primary = heading + draw(first, marks);
     const footer = footers.get(i) ?? "";
     const count = alternatives.length + otherPages.length;
     if (!count) return primary + footer;
@@ -1425,19 +1425,21 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
     // Keep distant options out of the initial DOM and page them separately from the source list.
     const routePage = (requested: number) => {
       const routes = paginateSourceRows(otherPages, requested);
+      // The viewer can revoke personal marks while this disclosure stays mounted.
+      const currentMarks = owner.marks?.choices() ?? null;
       const move = (page: number, label: string) => page < 0 || page >= routes.pageCount ? "" :
         `<button class="chip" data-action="source-route-page" aria-controls="${id}" data-page="${page}">${label}</button>`;
       return `<div class="source-filter">${move(routes.page - 1, "Previous routes")}
         <span class="muted small">From other pages · ${routes.first}–${routes.last} of ${routes.total}</span>
         ${move(routes.page + 1, "Next routes")}</div>` +
-        routes.rows.map((row, n) => draw(row, alternatives.length + routes.first + n)).join("");
+        routes.rows.map((row, n) => draw(row, currentMarks, alternatives.length + routes.first + n)).join("");
     };
     const overflow = otherPages.length
       ? `<div class="streams route-page" data-index="${snapshot.routePages.push(routePage) - 1}"></div>` : "";
     return primary + `<div class="source-filter"><button class="chip" data-action="source-alternatives" data-count="${count}"
       aria-expanded="false" aria-controls="${id}">${alternativesLabel(count, false)}</button></div>
       <div class="streams" id="${id}" role="group" aria-label="Alternatives for this file" hidden>
-        ${alternatives.map((row, n) => draw(row, n + 1)).join("")}${overflow}
+        ${alternatives.map((row, n) => draw(row, marks, n + 1)).join("")}${overflow}
       </div>` + footer;
   }).join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;

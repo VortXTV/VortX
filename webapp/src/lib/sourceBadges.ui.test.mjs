@@ -500,6 +500,33 @@ test("personal source badges preview real facts without changing order, warning 
   } finally { globalThis.groups = previous; closeDetail(); updateSettings({ compactLabels:false }); }
 });
 
+test("deferred file alternatives cannot restore another tab's retired personal marks", async () => {
+  const previous = globalThis.groups;
+  const { useAddonOrder } = getSettings();
+  updateSettings({ useAddonOrder: true });
+  globalThis.groups = [{ ...previous[0], streams: Array.from({ length: 85 }, (_, i) => ({
+    name: "[RD+] 4K WEB-DL", url: "https://media.invalid/" + i + ".mp4", fileIdx: 0, infoHash: "cd".repeat(20),
+  })) }];
+  renderSettings(host);
+  chooseMark(markField(0),"4K");
+  const key = [...store.keys()].find(k => k.startsWith("vortx.web.source-marks."));
+  try {
+    await open(); await toggle();
+    assert.ok(host.querySelector("[data-row-marks]"));
+    store.delete(key);
+    window.dispatchEvent(Object.assign(new Event("storage"),{key}));
+    assert.equal(host.querySelector("[data-row-marks]"),null);
+    for (const [selector,index] of [['[data-action="source-alternatives"]',40],
+      ['[data-action="source-route-page"][data-page="1"]',80]]) {
+      await handleDetailClick(host.querySelector(selector));
+      const row = host.querySelector('.stream[data-index="' + index + '"]');
+      assert.ok(row);
+      assert.equal(row.getAttribute("aria-describedby"),null);
+      assert.equal(host.querySelector("[data-row-marks]"),null);
+    }
+  } finally { closeDetail(); store.delete(key); globalThis.groups = previous; updateSettings({ useAddonOrder }); }
+});
+
 test("a mounted preview, stale select and rendered personal descriptions retire on viewer changes", async () => {
   const key = "vortx.web.activeProfile.v1", owner = activeProfile().id;
   const swap = id => {
