@@ -82,9 +82,12 @@ internal fun interface NativePlaybackResolver {
 internal fun nativeDirectPlayable(source: StreamSource): Playable? {
     if (source.isTorrent || source.isUsenet) return null
     val url = source.directPlaybackUrl(source.id.substringBefore('#')) ?: return null
+    val proof = source.communityJsAdmission
+    if (source.communityJsTransport != (proof != null) || proof?.invoke(source) == false) return null
     return Playable(url, source.title, headers = source.requestHeaders,
         externalSubtitles = source.externalSubtitles, externalSubtitleTracks = source.externalSubtitleTracks,
-        communityJsTransport = source.communityJsTransport)
+        communityJsTransport = source.communityJsTransport,
+        providerAdmission = proof?.let { grant -> { grant(source) } })
 }
 
 /** Full polling stays on the resolver worker. A UI handoff rechecks only the original mount and
@@ -130,7 +133,7 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
         val selectedServer = if (source.isTorrent) StreamingServerSelectionStore.instance(context).capture() else null
         val direct = nativeDirectPlayable(source)
         val retry = currentCoroutineContext()[ProviderRenewal]
-        var localAdmission: (() -> Boolean)? = null
+        var localAdmission: (() -> Boolean)? = direct?.takeIf { it.communityJsTransport }?.let { it::providerIsCurrent }
         val playable = when {
             retry != null -> {
                 val renewed = if (source.isUsenet) {

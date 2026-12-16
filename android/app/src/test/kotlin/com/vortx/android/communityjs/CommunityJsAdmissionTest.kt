@@ -1,11 +1,14 @@
 package com.vortx.android.communityjs
 
+import android.content.SharedPreferences
+import com.vortx.android.engine.nativeDirectPlayable
 import com.vortx.android.profile.LayoutMemoryPreferences
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
@@ -121,6 +124,82 @@ class CommunityJsAdmissionTest {
         assertEquals(listOf("other"), store.providers().map { it.id })
     }
 
+    @Test fun `verified removals and restrictions survive failures of every replacement script`() = runBlocking {
+        val store = store()
+        store.userEnabled = true
+        for (withdrawal in listOf(
+            manifest(),
+            manifest(entry("new")),
+            manifest(entry().put("enabled", false), entry("new")),
+            manifest(entry().put("supportedTypes", JSONArray("[\"movie\"]"))),
+            manifest(entry().put("sha256", "a".repeat(64))),
+        )) {
+            respond(entry())
+            assertEquals(1, store.install(root).installed)
+            download = { if (it == root) withdrawal else null }
+            store.refresh()
+            assertTrue(store().providers().isEmpty())
+        }
+        respond(entry())
+        assertEquals(1, store.install(root).installed)
+        download = { if (it == root) manifest(entry()) else null }
+        assertTrue(store.refresh().failed)
+        assertEquals("sample", store.providers().single().id)
+    }
+
+    @Test fun `manifest denial retires playback before a replacement peer can stall`() = runBlocking {
+        val store = store()
+        store.userEnabled = true
+        assertEquals(1, store.install(root).installed)
+        val original = requireNotNull(store.admission())
+        var withdrawn = false
+        download = {
+            if (it == root) manifest(entry().put("enabled", false), entry("peer"))
+            else {
+                withdrawn = !store.current(original) && store().providers().isEmpty()
+                null
+            }
+        }
+        assertTrue(store.refresh().failed)
+        assertTrue(withdrawn)
+        assertTrue(store.providers().isEmpty())
+    }
+
+    @Test fun `ambiguous JSON permissions cannot be used by the registry or cache`() = runBlocking {
+        val store = store()
+        val duplicate = """{"scrapers":[{"id":"a","filename":"a.js","sha256":"$digest","enabled":true,"enabled":false}]}"""
+        download = { if (it == root) duplicate else code }
+        assertTrue(store.install(root).failed)
+        assertEquals(listOf(root), requests)
+        respond(entry())
+        assertEquals(1, store.install(root).installed)
+        val key = prefs.all.keys.single { (prefs.all[it] as? String)?.startsWith("[") == true }
+        val original = requireNotNull(prefs.getString(key, null))
+        prefs.edit().putString(key, original.replace("\"enabled\":true", "\"enabled\":true,\"enabled\":false")).apply()
+        assertTrue(store().installedProviders().isEmpty())
+    }
+
+    @Test fun `a grant read inside a permission edit cannot survive its commit`() = runBlocking {
+        val reader = store()
+        var captured: CommunityJsProviderStore.Admission? = null
+        val intercept = object : SharedPreferences by prefs {
+            override fun edit(): SharedPreferences.Editor {
+                captured = reader.admission()?.takeIf { reader.providers(it).isNotEmpty() }
+                return prefs.edit()
+            }
+        }
+        val writer = CommunityJsProviderStore({ intercept }, { null }, { rollout }, { viewer })
+        for (edit in listOf<() -> Unit>({ writer.userEnabled = false },
+            { writer.setProviderEnabled("sample", false) }, { writer.clear() })) {
+            reader.clear()
+            reader.userEnabled = true
+            assertEquals(1, reader.install(root).installed)
+            edit()
+            assertFalse(captured?.let(reader::current) == true)
+            assertTrue(reader.providers().isEmpty())
+        }
+    }
+
     @Test fun `an interrupted body cannot take out good peers or replace the registry after cancellation`() = runBlocking {
         val store = store()
         download = { when {
@@ -132,7 +211,7 @@ class CommunityJsAdmissionTest {
         val entered = CompletableDeferred<Unit>()
         val release = CountDownLatch(1)
         download = {
-            if (it == root) manifest(entry("late"), entry("never"))
+            if (it == root) manifest(entry("late"), entry("never"), entry("accepted"))
             else {
                 entered.complete(Unit)
                 check(release.await(3, TimeUnit.SECONDS))
@@ -234,10 +313,11 @@ class CommunityJsAdmissionTest {
         val first = stream(mapOf("Referer" to "one", "Origin" to "origin"))
         val second = stream(mapOf("Referer" to "two", "Origin" to "origin"))
         val duplicate = stream(mapOf("origin" to "origin", "referer" to "two"))
+        val both = stream(linkedMapOf("Origin" to "origin", "Referer" to "one", "referer" to "two"))
         val base = CommunityJsProviderSource.mapGroup(provider, listOf(first))!!
-        val extra = CommunityJsProviderSource.mapGroup(provider, listOf(first, second, duplicate))!!
+        val extra = CommunityJsProviderSource.mapGroup(provider, listOf(first, second, duplicate, both))!!
         val merged = CommunityJsProviderSource.merge(listOf(base), listOf(extra))
-        assertEquals(listOf(first.headers, second.headers), merged.flatMap { it.streams }.map { it.requestHeaders })
+        assertEquals(listOf(first.headers, second.headers, both.headers), merged.flatMap { it.streams }.map { it.requestHeaders })
     }
 
     @Test fun `an old lookup with a reused generation cannot execute or clear the next result`() = runBlocking {
@@ -291,6 +371,53 @@ class CommunityJsAdmissionTest {
         assertEquals(listOf("sample"), calls)
         assertTrue(source.groups.value.isEmpty())
         source.close()
+    }
+
+    @Test fun `a retired account cannot tap a retained row or reuse existing playback`() = runBlocking {
+        val store = store()
+        store.userEnabled = true
+        assertEquals(1, store.install(root).installed)
+        val changes = MutableStateFlow(0)
+        val source = CommunityJsProviderSource(store, { _, _ -> "1" }, {
+            CommunityJsRuntime.Result.Success(listOf(stream(mapOf("Origin" to "one"))))
+        }, changes)
+        try {
+            source.refresh(this, "tt1234567", "movie", null, null, 1)
+            withTimeout(3_000) { source.settled.first { it } }
+            val row = source.groups.value.single().streams.single()
+            val playback = requireNotNull(nativeDirectPlayable(row))
+            assertTrue(playback.providerIsCurrent())
+            viewer = adult.copy(lifetime = Any())
+            changes.value += 1
+            withTimeout(3_000) { source.groups.first { it.isEmpty() } }
+            assertEquals(null, nativeDirectPlayable(row))
+            assertFalse(playback.providerIsCurrent())
+        } finally { source.close() }
+    }
+
+    @Test fun `a changed transport or rollout cannot inherit a reviewed playback grant`() = runBlocking {
+        val store = store()
+        store.userEnabled = true
+        assertEquals(1, store.install(root).installed)
+        val source = CommunityJsProviderSource(store, { _, _ -> "1" }, {
+            CommunityJsRuntime.Result.Success(listOf(stream(mapOf("Origin" to "one"))))
+        })
+        try {
+            source.refresh(this, "tt1234567", "movie", null, null, 1)
+            withTimeout(3_000) { source.settled.first { it } }
+            val row = source.groups.value.single().streams.single()
+            val playback = requireNotNull(nativeDirectPlayable(row))
+            assertEquals(null, nativeDirectPlayable(row.copy(requestHeaders = mapOf("Origin" to "two"))))
+            assertEquals(null, nativeDirectPlayable(row.copy(url = "https://media.example/different")))
+            assertEquals(null, nativeDirectPlayable(row.copy(communityJsTransport = false)))
+            rollout = false
+            assertEquals(null, nativeDirectPlayable(row))
+            assertFalse(playback.providerIsCurrent())
+            CommunityJsProviderStore.rolloutChanged()
+            withTimeout(3_000) { source.groups.first { it.isEmpty() } }
+            rollout = true
+            assertFalse(playback.providerIsCurrent())
+        } finally { source.close() }
     }
 
     @Test fun `no title lookup while off or unsupported and no stale publication after revocation`() = runBlocking {

@@ -6,6 +6,7 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.config.RemoteConfigDefaults
+import com.vortx.android.engine.OHJson
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
@@ -78,8 +79,9 @@ class CommunityJsProviderStore internal constructor(
         get() = currentOwner()?.let { optedIn(it) } == true
         set(value) = synchronized(lock) {
             val owner = currentOwner() ?: return
-            revoke()
             runCatching { prefs.edit().putBoolean(owner.key(KEY_ENABLED), value).apply() }.getOrDefault(Unit)
+            // Fence after the preference swap, including grants read while the editor was open.
+            revoke()
         }
 
     private fun disabledIds(owner: Owner) = runCatching {
@@ -118,7 +120,7 @@ class CommunityJsProviderStore internal constructor(
     suspend fun refresh(): InstallResult = update(null)
 
     // Settings and the detail screen have different store objects sharing one encrypted file. Reserve
-    // before dispatch, then recheck immediately before every fetch and the one atomic preference swap.
+    // before dispatch, then recheck immediately before every fetch and each atomic preference swap.
     private suspend fun update(rawUrl: String?): InstallResult {
         currentCoroutineContext().ensureActive()
         val request = synchronized(lock) {
@@ -144,7 +146,10 @@ class CommunityJsProviderStore internal constructor(
         if (!current()) return superseded
         val text = read(request.manifest) ?: return InstallResult(0, "Could not fetch the manifest.", true)
         if (!current()) return superseded
-        val entries = runCatching { JSONObject(text).getJSONArray("scrapers") }.getOrNull()
+        val entries = runCatching {
+            OHJson.Obj(text.toByteArray()) // Reject repeated permission fields before org.json projects them.
+            JSONObject(text).getJSONArray("scrapers")
+        }.getOrNull()
             ?: return InstallResult(0, "The manifest is not valid JSON.", true)
         val invalid = InstallResult(0, "No usable providers were found.", true)
         val rows = uniqueEntries(entries) ?: return invalid
@@ -152,14 +157,35 @@ class CommunityJsProviderStore internal constructor(
         val prior = if (sameManifest) decodeProviders(request.owner).associateBy { it.id } else emptyMap()
         // Keep explicit denials even if a refresh temporarily omits a script or changes its digest.
         val denied = if (sameManifest) disabledIds(request.owner) ?: return invalid else emptySet()
+        data class Grant(val id: String, val name: String, val types: Set<String>, val url: String, val digest: String)
+        val grants = rows.mapNotNull { (id, entry) ->
+            if (entry.has("enabled") && entry.opt("enabled") != true) return@mapNotNull null
+            val types = mediaTypes(entry, "supportedTypes") ?: return@mapNotNull null
+            val file = entry.opt("filename") as? String ?: return@mapNotNull null
+            val url = CommunityJsUrlPolicy.providerUrl(request.manifest, file) ?: return@mapNotNull null
+            val digest = (entry.opt("sha256") as? String)?.takeIf(VALID_DIGEST::matches) ?: return@mapNotNull null
+            val name = (entry.opt("name") as? String)?.trim().orEmpty().ifEmpty { id }
+            Grant(id, name, types, url, digest)
+        }
+        // A validated registry can withdraw code independently of the replacement downloads. The
+        // revision changes after the swap, but this same install retains its reservation to fetch peers.
+        val retained = prior.values.filter { old ->
+            val grant = grants.firstOrNull { it.id == old.id } ?: return@filter false
+            grant.types.containsAll(old.supportedTypes) && sha256(old.code.toByteArray()).equals(grant.digest, ignoreCase = true)
+        }
+        if (retained.size < prior.size) {
+            val reduced = encodeProviders(retained)
+            synchronized(lock) {
+                if (!current()) return superseded
+                runCatching {
+                    prefs.edit().putString(request.owner.key(KEY_PROVIDERS), reduced).apply()
+                    revisions.value += 1
+                }.getOrElse { return InstallResult(0, "Secure storage is unavailable.", true) }
+            }
+        }
         val installed = ArrayList<Provider>()
         var totalSourceBytes = 0
-        for ((id, entry) in rows) {
-            if (entry.has("enabled") && entry.opt("enabled") != true) continue
-            val types = mediaTypes(entry, "supportedTypes") ?: continue
-            val file = entry.opt("filename") as? String ?: continue
-            val url = CommunityJsUrlPolicy.providerUrl(request.manifest, file) ?: continue
-            val digest = (entry.opt("sha256") as? String)?.takeIf(VALID_DIGEST::matches) ?: continue
+        for ((id, name, types, url, digest) in grants) {
             if (!current()) return superseded
             val disabled = id in denied || prior[id]?.enabled == false
             val code = (if (disabled) prior[id]?.code else read(url)) ?: continue
@@ -167,10 +193,9 @@ class CommunityJsProviderStore internal constructor(
             if (!validCode(code, bytes, digest)) continue
             totalSourceBytes += bytes.size
             if (totalSourceBytes > MAX_TOTAL_SOURCE_BYTES) break
-            val name = (entry.opt("name") as? String)?.trim().orEmpty().ifEmpty { id }
             installed += Provider(id, name, types, code, enabled = !disabled)
         }
-        if (installed.isEmpty() && !(sameManifest && rows.values.all { it.opt("enabled") == false })) return invalid
+        if (installed.isEmpty() && (!sameManifest || rows.values.any { it.opt("enabled") != false })) return invalid
         val encoded = encodeProviders(installed)
         return synchronized(lock) {
             if (!current()) return superseded
@@ -186,28 +211,33 @@ class CommunityJsProviderStore internal constructor(
 
     fun setProviderEnabled(id: String, enabled: Boolean): Unit = synchronized(lock) {
         val owner = currentOwner() ?: return
-        revoke()
         val providers = decodeProviders(owner)
-        if (providers.none { it.id == id } || currentOwner() != owner) return
+        // A settings tap may race a refresh that just retired this row. Preserve an explicit denial
+        // even if the script is temporarily absent, but never enable an absent script.
+        if (!VALID_ID.matches(id) || manifest(owner).isEmpty() || currentOwner() != owner ||
+            (enabled && providers.none { it.id == id })) return
         val updated = providers.map { if (it.id == id) it.copy(enabled = enabled) else it }
         val denied = disabledIds(owner) ?: return
         runCatching {
             prefs.edit().putString(owner.key(KEY_PROVIDERS), encodeProviders(updated))
                 .putStringSet(owner.key(KEY_DISABLED), if (enabled) denied - id else denied + id).apply()
         }.getOrDefault(Unit)
+        revoke()
     }
 
     fun clear(): Unit = synchronized(lock) {
         val owner = currentOwner() ?: return
-        revoke()
         runCatching {
             prefs.edit().remove(owner.key(KEY_MANIFEST)).remove(owner.key(KEY_PROVIDERS))
                 .remove(owner.key(KEY_DISABLED)).apply()
         }.getOrDefault(Unit)
+        revoke()
     }
 
     private fun decodeProviders(owner: Owner): List<Provider> = runCatching {
-        val rows = uniqueEntries(JSONArray(prefs.getString(owner.key(KEY_PROVIDERS), "[]"))) ?: return emptyList()
+        val raw = prefs.getString(owner.key(KEY_PROVIDERS), null) ?: return emptyList()
+        OHJson.array(raw.toByteArray())
+        val rows = uniqueEntries(JSONArray(raw)) ?: return emptyList()
         val denied = disabledIds(owner) ?: return emptyList()
         var total = 0
         buildList {
@@ -244,13 +274,15 @@ class CommunityJsProviderStore internal constructor(
         @Volatile private var pending: Install? = null
         private val superseded = InstallResult(0, "This provider update is no longer active.", true)
 
+        internal fun rolloutChanged() = synchronized(lock) { revoke() }
+
         private fun revoke() {
             pending = null
             revisions.value += 1
         }
 
         private fun uniqueEntries(array: JSONArray): Map<String, JSONObject>? {
-            if (array.length() !in 1..MAX_PROVIDER_COUNT) return null
+            if (array.length() > MAX_PROVIDER_COUNT) return null
             val rows = linkedMapOf<String, JSONObject>()
             for (index in 0 until array.length()) {
                 val item = array.optJSONObject(index) ?: return null

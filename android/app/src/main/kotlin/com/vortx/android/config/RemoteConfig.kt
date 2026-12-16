@@ -1,6 +1,7 @@
 package com.vortx.android.config
 
 import android.content.Context
+import com.vortx.android.communityjs.CommunityJsProviderStore
 import com.vortx.android.net.VortXEdgeAuth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -71,7 +72,10 @@ object RemoteConfig {
         val changed = snapshot.isFeatureOn("sourceIndex", true) != next.isFeatureOn("sourceIndex", true)
         val revokeLocal = snapshot.isFeatureOn("protectedUsenetControl", false) &&
             !next.isFeatureOn("protectedUsenetControl", false)
+        val communityChanged = snapshot.isFeatureOn(CommunityJsProviderStore.FEATURE_KEY, RemoteConfigDefaults.FEATURE_COMMUNITY_JS_PLUGINS) !=
+            next.isFeatureOn(CommunityJsProviderStore.FEATURE_KEY, RemoteConfigDefaults.FEATURE_COMMUNITY_JS_PLUGINS)
         snapshot = next
+        if (communityChanged) CommunityJsProviderStore.rolloutChanged()
         com.vortx.android.engine.ServerEditionTrial.local.policy(
             next.isFeatureOn(com.vortx.android.engine.ServerEditionTrial.FLAG, true)
         )

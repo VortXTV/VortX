@@ -5,11 +5,15 @@ import com.vortx.android.catalog.CatalogTmdbEdge
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.ExternalSubtitle
+import com.vortx.android.profile.ProfileStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
@@ -52,9 +56,11 @@ class CommunityJsProviderSource internal constructor(
     private val store: CommunityJsProviderStore,
     private val resolveTmdbId: suspend (String?, String) -> String?,
     private val execute: suspend (CommunityJsRuntime.Invocation) -> CommunityJsRuntime.Result,
+    private val viewerChanges: Flow<*> = emptyFlow<Unit>(),
 ) {
     constructor(context: Context) : this(
         CommunityJsProviderStore(context), ::lookupTmdbId, CommunityJsRuntime(context)::execute,
+        ProfileStore.sharedOrNull()?.pickerRoster ?: emptyFlow<Unit>(),
     )
     private val _groups = MutableStateFlow<List<StreamGroup>>(emptyList())
     val groups: StateFlow<List<StreamGroup>> = _groups
@@ -86,7 +92,7 @@ class CommunityJsProviderSource internal constructor(
         }
         _settled.value = false
         revocation = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            store.changes.first { it != admission.revision }
+            merge(store.changes, viewerChanges).first { !store.current(admission) }
             generationFence.publishIfCurrent(requestGeneration, ticket) {
                 refreshJobs.cancel()
                 _groups.value = emptyList()
@@ -104,7 +110,9 @@ class CommunityJsProviderSource internal constructor(
                     val invocation = CommunityJsRuntime.Invocation(provider, tmdbId, mediaType, season, episode, admitted = ::allowed)
                     val outcome = execute(invocation)
                     if (outcome is CommunityJsRuntime.Result.Success && allowed()) {
-                        mapGroup(provider, outcome.streams)?.let(::add)
+                        // Playback can outlive this refresh coroutine. Keep only its viewer and grant proof.
+                        val authorizer = store
+                        mapGroup(provider, outcome.streams) { authorizer.current(admission) }?.let(::add)
                     }
                 }
             }
@@ -139,34 +147,42 @@ class CommunityJsProviderSource internal constructor(
             return result.optJSONArray(arrayKey)?.optJSONObject(0)?.optInt("id", 0)?.takeIf { it > 0 }?.toString()
         }
 
-        internal fun mapGroup(provider: CommunityJsProviderStore.Provider, streams: List<CommunityJsRuntime.ProviderStream>): StreamGroup? {
-        val mapped = streams.mapIndexed { index, stream ->
-            val providerLabel = stream.name ?: provider.name
-            val title = listOfNotNull(providerLabel, stream.quality).joinToString(" · ").ifBlank { provider.name }
-            val description = listOfNotNull(stream.title, stream.quality, stream.size).joinToString(" · ").ifBlank { null }
-            StreamSource(
-                id = "community-js:${provider.id}:$index:${stream.url.hashCode()}",
-                addon = provider.name,
-                title = title,
-                description = description,
-                quality = stream.quality,
-                url = stream.url,
-                vortxProvider = "community-js:${provider.id}",
-                communityJsTransport = true,
-                requestHeaders = stream.headers,
-                externalSubtitles = stream.subtitles.map(CommunityJsRuntime.Subtitle::url),
-                externalSubtitleTracks = stream.subtitles.map { ExternalSubtitle(it.url, it.headers, it.language, it.name) },
-            )
+        internal fun mapGroup(provider: CommunityJsProviderStore.Provider, streams: List<CommunityJsRuntime.ProviderStream>,
+                              granted: (() -> Boolean)? = null): StreamGroup? {
+            val mapped = streams.mapIndexed { index, stream ->
+                val providerLabel = stream.name ?: provider.name
+                val title = listOfNotNull(providerLabel, stream.quality).joinToString(" · ").ifBlank { provider.name }
+                val description = listOfNotNull(stream.title, stream.quality, stream.size).joinToString(" · ").ifBlank { null }
+                val row = StreamSource(
+                    id = "community-js:${provider.id}:$index:${stream.url.hashCode()}",
+                    addon = provider.name,
+                    title = title,
+                    description = description,
+                    quality = stream.quality,
+                    url = stream.url,
+                    vortxProvider = "community-js:${provider.id}",
+                    communityJsTransport = true,
+                    requestHeaders = stream.headers.toMap(),
+                    externalSubtitles = stream.subtitles.map(CommunityJsRuntime.Subtitle::url),
+                    externalSubtitleTracks = stream.subtitles.map { ExternalSubtitle(it.url, it.headers, it.language, it.name) },
+                )
+                if (granted == null) row else row.copy(communityJsAdmission = { candidate ->
+                    candidate.communityJsTransport && candidate.vortxProvider == row.vortxProvider &&
+                        candidate.id == row.id && candidate.url == row.url && candidate.requestHeaders == row.requestHeaders &&
+                        candidate.externalSubtitles == row.externalSubtitles && candidate.externalSubtitleTracks == row.externalSubtitleTracks &&
+                        granted()
+                })
+            }
+            return mapped.takeIf { it.isNotEmpty() }?.let { StreamGroup(addon = provider.name, streams = it, base = "community-js:${provider.id}") }
         }
-        return mapped.takeIf { it.isNotEmpty() }?.let { StreamGroup(addon = provider.name, streams = it, base = "community-js:${provider.id}") }
-    }
 
         /** Appends provider groups after built-in source lanes, then the existing ranker chooses final order. */
         fun merge(groups: List<StreamGroup>, providers: List<StreamGroup>): List<StreamGroup> {
             if (providers.isEmpty()) return groups
             // Header names are case-insensitive. Values and the configured URL stay exact, in memory only.
             fun request(stream: StreamSource) = stream.url?.let { url ->
-                url to stream.requestHeaders.mapKeys { it.key.lowercase() }
+                url to stream.requestHeaders.map { it.key.lowercase() to it.value }
+                    .sortedWith(compareBy({ it.first }, { it.second }))
             }
             val seen = groups.flatMap { it.streams }.mapNotNull(::request).toHashSet()
             val fresh = providers.mapNotNull { group ->

@@ -545,6 +545,8 @@ data class StreamSource(
     @Transient val sourceInstallation: SourceInstallation? = null,
     @Transient val measurement: SourceMeasurement? = null,
     @Transient internal val serverDecoderRow: String? = null,
+    // Issued only after a community script was admitted for this viewer and exact request.
+    @Transient internal val communityJsAdmission: ((StreamSource) -> Boolean)? = null,
 ) {
     internal val hasServerDecoders: Boolean get() = isMediaServer && !nativePlaybackToken.isNullOrBlank() &&
         !vortxProvider.isNullOrBlank() && serverDecoderRow == id
