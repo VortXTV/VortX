@@ -347,7 +347,7 @@ actor JellyfinProvider: MediaServerProviding {
         let providerIds: [String: String]?
         let mediaSources: [MediaServerEntry<MediaSource>]?
         let year: Int?
-        let partCount: Int?
+        let partCount, additionalPartCount, hasAdditionalParts, additionalParts: PartField?
         let videoType: String?
         let isPlaceHolder: Bool?
         let playAccess: String?
@@ -357,6 +357,7 @@ actor JellyfinProvider: MediaServerProviding {
         enum CodingKeys: String, CodingKey {
             case sourceCount = "MediaSourceCount"
             case id = "Id", name = "Name", type = "Type"
+            case additionalPartCount = "AdditionalPartCount", hasAdditionalParts = "HasAdditionalParts", additionalParts = "AdditionalParts"
             case parentIndexNumber = "ParentIndexNumber", indexNumber = "IndexNumber", seriesID = "SeriesId"
             case canDownload = "CanDownload"
             case providerIds = "ProviderIds", mediaSources = "MediaSources", year = "ProductionYear"
@@ -386,16 +387,36 @@ actor JellyfinProvider: MediaServerProviding {
         return nil
     }
 
+    /// A malformed part declaration disqualifies only its own item or source.
+    /// Never decode the contents of a non-empty list just to reject a split file.
+    private enum PartField: Decodable, Equatable {
+        case count(Int), flag(Bool), emptyList, invalid
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            if let count = try? value.decode(Int.self) { self = .count(count) }
+            else if let flag = try? value.decode(Bool.self) { self = .flag(flag) }
+            else if let parts = try? decoder.unkeyedContainer(), parts.isAtEnd { self = .emptyList }
+            else { self = .invalid }
+        }
+
+        static func single(_ count: Self?, _ additionalCount: Self?, _ hasAdditional: Self?, _ additional: Self?) -> Bool {
+            (count ?? .count(1)) == .count(1) && (additionalCount ?? .count(0)) == .count(0) &&
+            (hasAdditional ?? .flag(false)) == .flag(false) && (additional ?? .emptyList) == .emptyList
+        }
+    }
+
     private struct MediaSource: Decodable {
         let id, name, container, path, videoType, isoType: String?
         let size, bitrate, ticks: Int64?
-        let partCount: Int?
+        let partCount, additionalPartCount, hasAdditionalParts, additionalParts: PartField?
         let direct, opening, closing: Bool?
         let canDownload: ServerDownloadPermission?
         let requiredHeaders: [String: String]?
         let mediaStreams: [MediaStream]?
         enum CodingKeys: String, CodingKey {
             case id = "Id", name = "Name", container = "Container", path = "Path", size = "Size"
+            case additionalPartCount = "AdditionalPartCount", hasAdditionalParts = "HasAdditionalParts", additionalParts = "AdditionalParts"
             case mediaStreams = "MediaStreams", bitrate = "Bitrate", ticks = "RunTimeTicks"
             case videoType = "VideoType", partCount = "PartCount", isoType = "IsoType"
             case canDownload = "CanDownload"
@@ -513,7 +534,8 @@ actor JellyfinProvider: MediaServerProviding {
         for item in items {
             matches.record(item.mediaSources, itemID: item.id)
             guard item.isPlaceHolder != true, item.playAccess == nil || item.playAccess == "Full",
-                  item.videoType == nil || item.videoType == "VideoFile", (item.partCount ?? 1) == 1,
+                  item.videoType == nil || item.videoType == "VideoFile",
+                  PartField.single(item.partCount, item.additionalPartCount, item.hasAdditionalParts, item.additionalParts),
                   let sources = item.mediaSources, !sources.isEmpty else { matches.omitted = true; continue }
             for candidate in sources {
                 guard let source = candidate.value else { matches.omitted = true; continue }
@@ -541,7 +563,8 @@ actor JellyfinProvider: MediaServerProviding {
               source.direct != false, source.opening != true, source.closing != true,
               source.requiredHeaders?.isEmpty != false,
               source.isoType == nil, source.videoType == nil || source.videoType == "VideoFile",
-              (source.partCount ?? 1) == 1, (source.size ?? 1) > 0, (source.bitrate ?? 0) >= 0,
+              PartField.single(source.partCount, source.additionalPartCount, source.hasAdditionalParts, source.additionalParts),
+              (source.size ?? 1) > 0, (source.bitrate ?? 0) >= 0,
               (source.ticks ?? 0) >= 0, MediaServerResolve.usableContainer(source.container),
               MediaServerResolve.usableContainer(source.path.map { ($0 as NSString).pathExtension })
         else { return nil }

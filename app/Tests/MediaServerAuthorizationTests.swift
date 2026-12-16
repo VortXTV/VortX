@@ -595,6 +595,36 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
               "verified series missing a child cannot fall through to a second title search")
         let single = #"{"Id":"movie1","Size":9876543,"RunTimeTicks":72000000000,"Container":"mp4"}"#
         let evidence = #","PlayAccess":"Full","Etag":"verified""#
+        func checkParts() async {
+            let whole = #","PartCount":1,"AdditionalPartCount":0,"HasAdditionalParts":false,"AdditionalParts":[]"#
+            let valid = #"{"Id":"movie1"\#(whole)}"#
+            let (complete, skipped) = await load(item([valid], extra: evidence + whole))
+            check(!skipped && complete.map(\.editionID) == ["movie1"], "explicitly complete file remains playable")
+            let partial = #"{"Id":"movie1","PartCount":1,"HasAdditionalParts":false,"AdditionalParts":[{}]}"#
+            let (lone, denied) = await load(item([partial], extra: evidence))
+            check(lone.isEmpty && denied, "contradictory source cannot play or obtain a watched grant")
+            let (duplicate, _) = await load(item([valid, partial, b]))
+            check(duplicate.map(\.editionID) == ["v2"], "a split duplicate cannot authorise its matching edition")
+            let broken = #"{"Id":"movie1","Type":"Movie","ProviderIds":{"Imdb":"tt1234567"},"PartCount":{},"MediaSources":[\#(valid)]}"#
+            let sibling = #"{"Id":"movie2","Type":"Movie","ProviderIds":{"Imdb":"tt1234567"},"MediaSources":[\#(b)]}"#
+            let (items, dropped) = await load(#"{"TotalRecordCount":2,"Items":[\#(broken),\#(sibling)]}"#)
+            check(dropped && items.map(\.itemId) == ["movie2"], "a malformed item keeps its independent sibling playable")
+            for fields in [
+                #","AdditionalPartCount":1"#, #","HasAdditionalParts":true"#, #","AdditionalParts":[{"Id":"part2"}]"#,
+                #","PartCount":1,"AdditionalPartCount":1"#, #","PartCount":1,"HasAdditionalParts":true"#,
+                #","PartCount":1,"AdditionalParts":["part2"]"#, #","PartCount":0"#, #","PartCount":"bad""#,
+                #","AdditionalPartCount":false"#, #","AdditionalPartCount":-1"#, #","HasAdditionalParts":0"#,
+                #","HasAdditionalParts":"false""#, #","AdditionalParts":{}"#
+            ] {
+                let bad = #"{"Id":"movie1"\#(fields)}"#
+                let (blocked, refused) = await load(item([valid], extra: evidence + fields))
+                check(blocked.isEmpty && refused, "reject incomplete item \(fields)")
+                let (cuts, omitted) = await load(item([bad, b], extra: evidence + whole))
+                check(omitted && cuts.map(\.editionID) == ["v2"] && cuts.first?.watchTitle == nil,
+                      "reject incomplete source but retain independent edition \(fields)")
+            }
+        }
+        await checkParts()
         let (unique, _) = await load(item([single], extra: evidence))
         guard let picked = unique.first?.playbackRoute, let owner = MediaServerOwner.current else { throw URLError(.badURL) }
         check(MediaServerCoordinator.shared.watchSelection(route: picked, owner: owner)?.watchTitle == "tt1234567",
@@ -681,6 +711,7 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         var other = record
         other.kind = .emby
         store.add(other, token: token)
+        await checkParts()
         let (emby, _) = await load(item([b, a]))
         check(emby.count == 2 && emby[1].streamURL.query?.contains("mediaSourceId=v2") == true &&
               emby[1].streamURL.query?.contains("api_key=") == true, "Emby retains its selected legacy transport")
