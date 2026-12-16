@@ -151,6 +151,7 @@ internal object HomeRailPolicy {
 }
 
 class HomeRailPreferences private constructor(context: Context) {
+    internal val taste = HomeTaste.local(context)
     private val prefs = context.applicationContext.getSharedPreferences(
         com.vortx.android.profile.ProfileStore.PREFS_FILE,
         Context.MODE_PRIVATE,
@@ -193,6 +194,8 @@ class HomeRailPreferences private constructor(context: Context) {
         }
         prefs.edit().putStringSet(HIDDEN_KEY, next.mapTo(mutableSetOf(), HomeRail::key)).apply()
         _state.value = current.copy(hidden = next)
+        if (hidden && rail !in current.hidden &&
+            (rail == HomeRail.TOP_PICKS || rail == HomeRail.BECAUSE_YOU_WATCHED)) taste.visibilityChanged()
     }
 
     fun setOrder(rails: List<HomeRail>) = synchronized(lock) {

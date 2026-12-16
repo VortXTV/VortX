@@ -69,6 +69,8 @@ fun CustomizeHomeScreen(
 ) {
     BackHandler(onBack = onBack)
     val layout by preferences.state.collectAsStateWithLifecycle()
+    val tasteRevision by preferences.taste.revision.collectAsStateWithLifecycle()
+    val taste = preferences.taste.choice(tasteRevision)
     val rails = remember(layout) { preferences.ordered(HomeRailSurface.PHONE) }
     val order = remember(rails) { rails.toMutableStateList() }
     var draggingKey by remember { mutableStateOf<String?>(null) }
@@ -121,6 +123,24 @@ fun CustomizeHomeScreen(
                 modifier = Modifier.padding(bottom = VortXTheme.spacing.sm),
             )
             PinnedContinueWatchingRow()
+            if (taste != null) {
+                SurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("History recommendations", style = VortXTheme.type.cardTitle)
+                            Text(
+                                "Use this profile’s history and Library with TMDB and Cinemeta for Top Picks and Because You Watched.",
+                                style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
+                            )
+                        }
+                        Switch(
+                            checked = taste.enabled,
+                            onCheckedChange = { preferences.taste.set(taste, it) },
+                            modifier = Modifier.semantics { contentDescription = "History recommendations on this device" },
+                        )
+                    }
+                }
+            }
             order.forEach { rail ->
                 key(rail.key) {
                     val dragging = draggingKey == rail.key

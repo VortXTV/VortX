@@ -7,7 +7,7 @@ import org.json.JSONObject
 internal object SourcePolicy {
     private const val LIMIT = 256 * 1024
 
-    private val actions = setOf("order", "warm", "create", "renew", "settle", "scrobble")
+    private val actions = setOf("order", "warm", "create", "renew", "settle", "scrobble", "homeProjection")
 
     fun resolve(action: String, input: JSONObject): OHJson.Obj? = try {
         require(action in actions)

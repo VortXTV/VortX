@@ -28,6 +28,8 @@ import com.vortx.android.home.HomeCatalogLayout
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
+import com.vortx.android.home.HomeSuggestionSelection
+import com.vortx.android.home.HomeTaste
 import com.vortx.android.home.ImportedCatalogs
 import com.vortx.android.home.ReleaseCalendarModel
 import com.vortx.android.home.ReleaseCalendarOwner
@@ -108,6 +110,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -276,6 +279,9 @@ class HomeViewModel internal constructor(
     private var importedRails: List<Catalog> = importedCatalogs?.catalogs?.value
         ?.let(::importedCatalogRails).orEmpty()
     private val topPicks = TopPicksModel()
+    private val homeSelection = HomeSuggestionSelection()
+    private var suggestionPermit: HomeTaste.Permit? = null
+    private var suggestionJob: Job? = null
     private val releaseCalendar = ReleaseCalendarModel()
     private val releaseOwnerTracker = ReleaseCalendarOwnerTracker(currentReleaseBoundary())
     private val pendingContinueWatchingDismissals = linkedSetOf<ContinueWatchingDismissal>()
@@ -301,6 +307,18 @@ class HomeViewModel internal constructor(
     init {
         load()
         forYouStore?.let { store -> scope.launch { store.state.collectLatest { refreshForYou() } } }
+        railPreferences?.let { prefs ->
+            scope.launch {
+                prefs.taste.revision.combine(prefs.state) { revision, state ->
+                    Triple(revision, HomeRail.TOP_PICKS in state.hidden, HomeRail.BECAUSE_YOU_WATCHED in state.hidden)
+                }.distinctUntilChanged().drop(1).collectLatest {
+                    // No refresh of unrelated tracking, calendar or media services on consent changes.
+                    retireSuggestions()
+                    publishHome()
+                    refreshSuggestions()
+                }
+            }
+        }
         // Hiding For You in Customize Home also hides its invite.
         if (forYouStore != null) railPreferences?.let { prefs -> scope.launch { prefs.state.drop(1).collectLatest { refreshForYou() } } }
         continueWatchingPreferences?.let { preferences ->
@@ -410,9 +428,8 @@ class HomeViewModel internal constructor(
         collectJob?.cancel()
         personalizedJob?.cancel()
         personalizedGeneration += 1
-        becauseYouWatched.clear()
+        retireSuggestions()
         baseRows = emptyList()
-        topPicksItems = emptyList()
         sourceHasRows = false
         upcomingEpisodes = emptyList()
         upcomingMovies = emptyList()
@@ -420,7 +437,6 @@ class HomeViewModel internal constructor(
         traktContinueWatchingItems = emptyList()
         clearSelectedContinueWatching()
         simklWatchlist = emptyList()
-        becauseYouWatchedRail = null
         mediaServerRails = emptyList()
         pendingContinueWatchingDismissals.clear()
         continueWatchingRollbacks.clear()
@@ -543,24 +559,10 @@ class HomeViewModel internal constructor(
             if (!requestIsCurrent()) return@launch
             if (libraryResult.isSuccess) forYouOwned = (continueWatching + library).mapTo(hashSetOf()) { it.id }
             refreshForYou()
-            val topPicksWork = async {
-                topPicks.refresh(continueWatching, library) {
-                    topPicksItems = emptyList()
-                    publishHome()
-                }
-            }
-            val becauseWork = async {
-                becauseYouWatched.refresh(
-                    continueWatching = continueWatching,
-                    library = library,
-                    onInvalidated = {
-                        if (requestIsCurrent()) {
-                            becauseYouWatchedRail = null
-                            publishHome()
-                        }
-                    },
-                    ownerKey = personalizedOwnerKey(historyOwner),
-                )
+            if (libraryResult.isSuccess && historyOwner == renderedOwner) refreshSuggestions(library)
+            else if (suggestionPermit != null) {
+                retireSuggestions()
+                publishHome()
             }
             val traktWork = async { traktRails.refresh() }
             val simklWork = async { simklRails.refresh() }
@@ -585,19 +587,13 @@ class HomeViewModel internal constructor(
                     },
                 )
             }
-            val refreshed = topPicksWork.await()
-            val because = becauseWork.await()
             val upcoming = releaseWork.await()
             val trakt = traktWork.await()
             selectedWork.await()
             val simkl = simklWork.await()
             val media = mediaServerWork.await()
             if (!requestIsCurrent()) return@launch
-            if (refreshed.changed) {
-                topPicksItems = refreshed.items
-            }
             val upcomingChanged = upcoming?.let(::applyReleaseCalendar) == true
-            if (because.changed) becauseYouWatchedRail = because.rail
             val serverRows = if (viewer?.isActive == true) media.rails else emptyList()
             val serverChanged = serverRows != mediaServerRails || mediaServerOwner !== viewer
             mediaServerOwner = viewer
@@ -606,7 +602,7 @@ class HomeViewModel internal constructor(
             traktWatchlist = trakt.items
             simklWatchlist = simkl.items
             if (
-                refreshed.changed || because.changed || serverChanged || upcomingChanged ||
+                serverChanged || upcomingChanged ||
                 trakt.changed || simkl.changed || externalChanged
             ) {
                 publishHome()
@@ -815,15 +811,13 @@ class HomeViewModel internal constructor(
         forYouRows?.clear(notify = false)
         personalizedJob?.cancel()
         personalizedGeneration += 1
-        becauseYouWatched.clear()
-        topPicksItems = emptyList()
+        retireSuggestions()
         upcomingEpisodes = emptyList()
         upcomingMovies = emptyList()
         traktWatchlist = emptyList()
         traktContinueWatchingItems = emptyList()
         clearSelectedContinueWatching()
         simklWatchlist = emptyList()
-        becauseYouWatchedRail = null
         mediaServerRails = emptyList()
     }
 
@@ -834,6 +828,79 @@ class HomeViewModel internal constructor(
         clearSelectedContinueWatching()
         if (clearWatchlist) traktWatchlist = emptyList()
         publishHome()
+    }
+
+    private fun currentSuggestions(): HomeTaste.Permit? {
+        val prefs = railPreferences ?: return null
+        val owner = renderedOwner ?: return null
+        val permit = prefs.taste.permit(owner, prefs.state.value.hidden) ?: return null
+        return permit.takeIf { owner == repo.continueWatchingOwner() }
+    }
+
+    private fun retireSuggestions() {
+        suggestionJob?.cancel()
+        suggestionPermit = null
+        topPicks.clear()
+        becauseYouWatched.clear()
+        topPicksItems = emptyList()
+        becauseYouWatchedRail = null
+    }
+
+    private fun refreshSuggestions(loaded: List<MetaItem>? = null) {
+        val permit = currentSuggestions()
+        if (suggestionPermit != permit) {
+            retireSuggestions()
+            publishHome()
+        }
+        if (permit == null) return
+        suggestionPermit = permit
+        val history = baseRows.firstOrNull { it.id == HomeRail.CONTINUE_CATALOG_ID }?.items.orEmpty()
+        val ownerKey = personalizedOwnerKey(permit.owner)
+        suggestionJob?.cancel()
+        suggestionJob = scope.launch {
+            // The captured epoch retires synchronously at every owner change. Avoid re-reading the
+            // native session for every candidate while still checking it before and after the batch.
+            fun current() = isActive && suggestionPermit == permit && renderedOwner == permit.owner &&
+                railPreferences?.let { it.taste.permit(permit.owner, it.state.value.hidden) } == permit
+            val library = loaded ?: repo.library().getOrNull()?.items
+            if (!current()) return@launch
+            if (library == null || currentSuggestions() != permit) {
+                retireSuggestions()
+                publishHome()
+                return@launch
+            }
+            val top = async {
+                if (!permit.top) return@async emptyList()
+                topPicks.refresh(history, library, ownerKey, ::current) {
+                    if (current()) { topPicksItems = emptyList(); publishHome() }
+                }.items
+            }
+            val watched = async {
+                if (!permit.watched) return@async null
+                becauseYouWatched.refresh(history, library, ownerKey, ::current) {
+                    if (current()) { becauseYouWatchedRail = null; publishHome() }
+                }.rail
+            }
+            val items = top.await()
+            val rail = watched.await()
+            if (!current() || currentSuggestions() != permit) return@launch
+            if (topPicksItems != items || becauseYouWatchedRail != rail) {
+                topPicksItems = items
+                becauseYouWatchedRail = rail
+                publishHome()
+            }
+        }
+    }
+
+    private fun visibleSuggestions(): Pair<List<MetaItem>, Catalog?> {
+        val ticket = suggestionPermit?.takeIf { it == currentSuggestions() } ?: return emptyList<MetaItem>() to null
+        val prefs = railPreferences ?: return emptyList<MetaItem>() to null
+        val ui = _forYouUi.value
+        val allowed = ui.enabled && ui.profileId == ticket.owner.profileId && ui.openingState != null &&
+            ui.openingState == forYouStore?.state?.value && HomeRail.FOR_YOU !in prefs.state.value.hidden
+        val first = prefs.ordered(railSurface).firstOrNull { it == HomeRail.TOP_PICKS || it == HomeRail.BECAUSE_YOU_WATCHED }
+        return homeSelection.visible(ticket, topPicksItems, becauseYouWatchedRail,
+            if (allowed) forYouCatalogs else emptyList(), first == HomeRail.BECAUSE_YOU_WATCHED)
     }
 
     private fun personalizedOwnerKey(owner: ContinueWatchingOwner): String = buildString {
@@ -854,9 +921,10 @@ class HomeViewModel internal constructor(
             traktWatchlist.isNotEmpty() || traktContinueWatchingItems.isNotEmpty() || simklWatchlist.isNotEmpty() || mediaServerRails.isNotEmpty() ||
             importedRails.isNotEmpty() || upcomingEpisodes.isNotEmpty() || upcomingMovies.isNotEmpty() ||
             editorialRails.isNotEmpty() || forYouCatalogs.isNotEmpty()
-        if (!sourceHasRows && !hasClientRows) return
-        val topRows = withTopPicksRail(baseRows, topPicksItems)
-        val becauseRows = withBecauseYouWatchedRail(topRows, becauseYouWatchedRail)
+        if (!sourceHasRows && !hasClientRows && _state.value !is UiState.Success) return
+        val (picks, watched) = visibleSuggestions()
+        val topRows = withTopPicksRail(baseRows, picks)
+        val becauseRows = withBecauseYouWatchedRail(topRows, watched)
         val permit = currentContinueWatchingPermit()
         val local = permit.selection.source == ContinueWatchingSource.LOCAL
         if (local && renderedOwner == permit.owner && acceptedContinueWatchingPermit != permit) {

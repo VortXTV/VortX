@@ -1,6 +1,7 @@
 package com.vortx.android.home
 
 import com.vortx.android.model.Catalog
+import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.person.TMDBPersonClient
 import kotlinx.coroutines.CancellationException
@@ -17,11 +18,12 @@ internal data class BecauseYouWatchedRefresh(
 
 /** A profile-history recommendation rail named after the most recent eligible title. */
 internal class BecauseYouWatchedModel(
-    private val similar: suspend (MetaItem) -> List<MetaItem> = TopPicksClient::similar,
+    private val similar: (suspend (MetaItem) -> List<MetaItem>)? = null,
 ) {
-    private var signature: String? = null
+    private data class Seed(val type: MediaType, val id: String, val name: String, val watched: Boolean, val progress: Float?)
+    private data class Signature(val owner: String, val seeds: List<Seed>, val owned: Set<Pair<MediaType, String>>)
+    private var signature: Signature? = null
     private var cachedRail: Catalog? = null
-    private var inFlightSignature: String? = null
     private var requestGeneration = 0L
     /** A profile UUID alone is not an ownership boundary: account/principal/history-slot changes can reuse it. */
     private var activeOwnerKey: String? = null
@@ -30,13 +32,15 @@ internal class BecauseYouWatchedModel(
         continueWatching: List<MetaItem>,
         library: List<MetaItem>,
         ownerKey: String = LOCAL_OWNER_KEY,
+        isCurrent: () -> Boolean = { similar != null },
         onInvalidated: () -> Unit = {},
     ): BecauseYouWatchedRefresh {
+        if (!isCurrent()) return clear()
         val history = continueWatching + library
         val seeds = history.asSequence()
             .filter(::hasWatchEvidence)
-            .filter { supportsResolution(it.id) }
-            .distinctBy(MetaItem::id)
+            .filter { it.id.startsWith("tt") || normalizedTmdbID(it) != null }
+            .distinctBy { it.type to it.id }
             .take(MAX_SEEDS)
             .toList()
         val ownerChanged = activeOwnerKey != null && activeOwnerKey != ownerKey
@@ -45,32 +49,21 @@ internal class BecauseYouWatchedModel(
         // also invalidates a still-running request through requestGeneration below.
         if (seeds.isEmpty()) {
             requestGeneration += 1
-            inFlightSignature = null
             activeOwnerKey = ownerKey
             val cleared = replace(null, null)
             if (ownerChanged) onInvalidated()
             return cleared
         }
 
-        val owned = history.mapNotNullTo(linkedSetOf()) { it.id.takeIf(String::isNotBlank) }
-        val nextSignature = buildString {
-            append(ownerKey)
-            append('|')
-            append(seeds.joinToString(",") {
-                "${it.type.id}:${it.id}:${it.name}:${it.watched}:${it.progress ?: 0f}"
-            })
-            append('|')
-            append(owned.sorted().joinToString(","))
-        }
+        val owned = history.mapTo(linkedSetOf()) { it.type to it.id }
+        val nextSignature = Signature(ownerKey, seeds.map { Seed(it.type, it.id, it.name, it.watched, it.progress) }, owned)
         if (!ownerChanged && signature == nextSignature && cachedRail != null) {
-            return BecauseYouWatchedRefresh(cachedRail, changed = false)
-        }
-        if (!ownerChanged && inFlightSignature == nextSignature) {
             return BecauseYouWatchedRefresh(cachedRail, changed = false)
         }
 
         val request = ++requestGeneration
-        inFlightSignature = nextSignature
+        fun live() = requestGeneration == request && isCurrent()
+        fun retire() = if (requestGeneration == request) clear() else BecauseYouWatchedRefresh(null, false)
         val visibleBefore = cachedRail
 
         // A changed owner or history must never display the previous owner's personalized row while the
@@ -83,70 +76,50 @@ internal class BecauseYouWatchedModel(
         }
         activeOwnerKey = ownerKey
 
-        val resolvedSeeds = try {
-            coroutineScope {
-                seeds.map { seed ->
-                    async { resolveSeed(seed) }
-                }.awaitAll().filterNotNull()
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
+        val resolvedSeeds = coroutineScope {
+            seeds.map { seed -> async { if (live()) resolveSeed(seed) else null } }.awaitAll().filterNotNull()
         }
-        if (requestGeneration != request) {
-            return BecauseYouWatchedRefresh(cachedRail, changed = false)
-        }
+        if (!live()) return retire()
         if (resolvedSeeds.isEmpty()) {
-            inFlightSignature = null
             signature = null
             return BecauseYouWatchedRefresh(cachedRail, changed = visibleBefore != cachedRail)
         }
 
-        val buckets = try {
-            coroutineScope {
-                resolvedSeeds.map { seed ->
-                    async {
-                        try {
-                            similar(seed)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Throwable) {
-                            emptyList()
-                        }
+        val buckets = coroutineScope {
+            resolvedSeeds.map { seed ->
+                async {
+                    try {
+                        if (!live()) emptyList()
+                        else similar?.invoke(seed) ?: TopPicksClient.similar(seed, ::live)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        emptyList()
                     }
-                }.awaitAll()
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
+                }
+            }.awaitAll()
         }
-        if (requestGeneration != request) {
-            return BecauseYouWatchedRefresh(cachedRail, changed = false)
-        }
+        if (!live()) return retire()
 
-        val seedIds = buildSet {
-            seeds.forEach { add(it.id) }
-            resolvedSeeds.forEach { add(it.id) }
-        }
-        val added = hashSetOf<String>()
+        val seedIds = resolvedSeeds.mapTo(hashSetOf()) { it.type to it.id }
+        val added = hashSetOf<Pair<MediaType, String>>()
         val merged = ArrayList<MetaItem>(MAX_ITEMS)
         val maxDepth = buckets.maxOfOrNull(List<MetaItem>::size) ?: 0
         outer@ for (depth in 0 until maxDepth) {
             for (bucket in buckets) {
                 val item = bucket.getOrNull(depth) ?: continue
-                if (item.id in owned || item.id in seedIds || !added.add(item.id)) continue
+                val key = item.type to item.id
+                if (key in owned || key in seedIds || !added.add(key)) continue
                 merged += item
                 if (merged.size == MAX_ITEMS) break@outer
             }
         }
 
-        if (requestGeneration != request) {
-            return BecauseYouWatchedRefresh(cachedRail, changed = false)
-        }
+        if (!live()) return retire()
         if (merged.isEmpty()) {
-            inFlightSignature = null
             signature = null
             return BecauseYouWatchedRefresh(cachedRail, changed = visibleBefore != cachedRail)
         }
-        inFlightSignature = null
         return replace(
             Catalog(
                 id = BECAUSE_YOU_WATCHED_CATALOG_ID,
@@ -159,19 +132,18 @@ internal class BecauseYouWatchedModel(
 
     fun clear(): BecauseYouWatchedRefresh {
         requestGeneration += 1
-        inFlightSignature = null
         activeOwnerKey = null
         return replace(null, null)
     }
 
     private suspend fun resolveSeed(seed: MetaItem): MetaItem? {
         if (seed.id.startsWith("tt")) return seed
-        val resolverID = normalizedTmdbID(seed.id) ?: return null
-        val imdb = TMDBPersonClient.imdbId(resolverID, seed.type) ?: return null
+        val resolverID = normalizedTmdbID(seed) ?: return null
+        val imdb = TMDBPersonClient.recommendationSeed(resolverID, seed.type) ?: return null
         return seed.copy(id = imdb)
     }
 
-    private fun replace(rail: Catalog?, nextSignature: String?): BecauseYouWatchedRefresh {
+    private fun replace(rail: Catalog?, nextSignature: Signature?): BecauseYouWatchedRefresh {
         val nextRail = rail?.let(::preserveArtwork)
         val changed = nextRail != cachedRail
         cachedRail = nextRail
@@ -181,12 +153,12 @@ internal class BecauseYouWatchedModel(
 
     private fun preserveArtwork(rail: Catalog): Catalog {
         val previous = cachedRail ?: return rail
-        val oldByID = previous.items.associateBy(MetaItem::id)
+        val oldByID = previous.items.associateBy { it.type to it.id }
         return rail.copy(
             items = rail.items.map { item ->
                 if (item.poster.isNullOrBlank()) {
-                    val old = oldByID[item.id]
-                    if (!old?.poster.isNullOrBlank()) item.copy(poster = old?.poster) else item
+                    val old = oldByID[item.type to item.id]
+                    if (!old?.poster.isNullOrBlank()) item.copy(poster = old.poster) else item
                 } else {
                     item
                 }
@@ -203,16 +175,15 @@ internal class BecauseYouWatchedModel(
             item.watched || (item.progress ?: 0f) > 0f
 
         /** Only shapes with a verified Android resolver are admitted; unknown/anime-only ids fail closed. */
-        private fun supportsResolution(id: String): Boolean =
-            id.startsWith("tt") || normalizedTmdbID(id) != null
-
-        private fun normalizedTmdbID(id: String): String? {
+        private fun normalizedTmdbID(item: MetaItem): String? {
+            val id = item.id
+            if (id.length > 30) return null
             val parts = id.split(':')
             if (parts.size == 2 && parts[0].equals("tmdb", ignoreCase = true)) {
                 return parts[1].toIntOrNull()?.takeIf { it > 0 }?.let { "tmdb:$it" }
             }
             if (parts.size == 3 && parts[0].equals("tmdb", ignoreCase = true) &&
-                parts[1].lowercase() in setOf("movie", "tv", "series")
+                (parts[1].lowercase() == item.type.id || item.type == MediaType.SERIES && parts[1].lowercase() == "tv")
             ) {
                 return parts[2].toIntOrNull()?.takeIf { it > 0 }?.let { "tmdb:$it" }
             }
