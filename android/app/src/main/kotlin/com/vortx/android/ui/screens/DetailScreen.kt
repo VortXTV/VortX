@@ -2673,7 +2673,7 @@ private fun SourcesSection(
                         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                     )
                 }
-                library?.let { it.filter.Control(it.check, tv = false, onManual = onLibraryCheck) }
+                library?.let { it.filter.Control(tv = false, onManual = onLibraryCheck) }
                 failure?.let {
                     Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.danger))
                 }
@@ -2725,6 +2725,7 @@ private fun SourcesSection(
                     if (!isCollapsed && page.shown > 0) {
                         val sorted = sortedStreamsInGroup(group.streams, sort)
                             .let { animeOrder?.order(it, sort, pin.resolved != null, useAddonOrder) ?: it }
+                            .let { library?.filter?.promote(it) ?: it }
                         val take = page.shown
                         shownRows += take
                         sorted.take(take).forEach { source ->

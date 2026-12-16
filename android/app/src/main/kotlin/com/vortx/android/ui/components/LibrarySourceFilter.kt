@@ -3,6 +3,7 @@ package com.vortx.android.ui.components
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.SystemClock
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -19,6 +20,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.vortx.android.debrid.CloudLibraryComparison
 import com.vortx.android.debrid.LibrarySourceCheck
+import com.vortx.android.debrid.LibrarySourceOrder
 import com.vortx.android.debrid.TorrentCacheOrder
 import com.vortx.android.debrid.libraryMatchesOnly
 import com.vortx.android.model.StreamGroup
@@ -47,7 +49,9 @@ internal class SourceMenuTarget<K>(private val key: K, private val row: StreamSo
 }
 
 /** Only a press starts a check. Closing this menu, backgrounding or changing the viewer drops the result. */
-internal class LibrarySourceFilter {
+internal class LibrarySourceFilter(private val check: LibrarySourceCheck) {
+    private var order by mutableStateOf<LibrarySourceOrder?>(null)
+    private var started = 0L
     private var matches by mutableStateOf<List<StreamSource>?>(null)
     private var failed by mutableStateOf(false)
     private var loading by mutableStateOf(false)
@@ -56,19 +60,25 @@ internal class LibrarySourceFilter {
     @Volatile private var attempt: Any? = null
 
     val isFiltering get() = !matches.isNullOrEmpty()
-    fun displayed(groups: List<StreamGroup>) = libraryMatchesOnly(groups, matches)
+    private fun live() = mounted && attempt != null && check.valid(started, SystemClock.elapsedRealtime())
+
+    fun displayed(groups: List<StreamGroup>) =
+        if (order != null || !isFiltering || !live()) groups else libraryMatchesOnly(groups, matches)
+
+    fun promote(rows: List<StreamSource>) = order?.takeIf { live() }?.promoted(rows) ?: rows
 
     private fun clear() {
         attempt = null
         job?.cancel()
         job = null
         matches = null
+        order = null
         failed = false
         loading = false
     }
 
     @Composable
-    fun Control(check: LibrarySourceCheck, tv: Boolean, onManual: () -> Boolean) {
+    fun Control(tv: Boolean, onManual: () -> Boolean) {
         val manager = LocalContext.current.getSystemService(ConnectivityManager::class.java) ?: return
         val owner = LocalLifecycleOwner.current
         val scope = rememberCoroutineScope()
@@ -83,7 +93,7 @@ internal class LibrarySourceFilter {
             }
         }
         val active = isFiltering
-        val click: () -> Unit = click@{
+        val click: (Boolean) -> Unit = click@{ first ->
             if (!mounted || loading || active != isFiltering ||
                 !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@click
             clear()
@@ -96,6 +106,7 @@ internal class LibrarySourceFilter {
             val token = Any()
             attempt = token
             val start = SystemClock.elapsedRealtime()
+            started = start
             loading = true
             job = scope.launch {
                 val online = { attempt === token && manager.validatedNetwork() == network }
@@ -106,6 +117,7 @@ internal class LibrarySourceFilter {
                         failed = true
                         return@launch
                     }
+                    order = if (first && !found.isNullOrEmpty()) LibrarySourceOrder(found) else null
                     matches = found
                     failed = found == null
                     loading = false
@@ -123,6 +135,7 @@ internal class LibrarySourceFilter {
                     if (attempt === token) {
                         attempt = null
                         matches = null
+                        order = null
                         loading = false
                     }
                 }
@@ -130,13 +143,21 @@ internal class LibrarySourceFilter {
         }
         val label = when {
             loading -> "Checking TorBox library…"
+            order != null -> "Clear library order"
             active -> "Clear library filter"
-            else -> "Find TorBox library matches"
+            else -> "TorBox library first"
         }
-        if (tv) TvFilterChip(label, active, click, enabled = !loading)
-        else TextButton(onClick = click, enabled = !loading) { Text(label) }
+        Row {
+            if (tv) TvFilterChip(label, active, { click(true) }, enabled = !loading)
+            else TextButton(onClick = { click(true) }, enabled = !loading) { Text(label) }
+            if (!active && !loading) {
+                if (tv) TvFilterChip("Library only", false, { click(false) })
+                else TextButton(onClick = { click(false) }) { Text("Library only") }
+            }
+        }
         val detail = when {
             failed -> "Library comparison unavailable. Try again when connected."
+            order != null -> "Verified files appear first within each add-on for up to 15 seconds. Watch Now stays unchanged."
             active -> "Showing exact files found at the last check for up to 15 seconds. Playback availability is separate."
             matches != null -> "No exact matches verified in the checked sources."
             else -> "Compare up to ${CloudLibraryComparison.MAX_ROWS} rows and verify up to ${CloudLibraryComparison.MAX_ITEMS} files. Watch Now stays unchanged."
@@ -145,7 +166,7 @@ internal class LibrarySourceFilter {
     }
 }
 
-internal class LibrarySourceFilterView(val check: LibrarySourceCheck, val filter: LibrarySourceFilter)
+internal class LibrarySourceFilterView(val filter: LibrarySourceFilter)
 
 @Composable
 internal fun rememberLibrarySourceFilter(
@@ -156,6 +177,6 @@ internal fun rememberLibrarySourceFilter(
     val order = TorrentCacheOrder.changes.collectAsState().value
     val profile = ProfileStore.sharedOrNull()?.activeProfile?.collectAsState()?.value
     return remember(model, groups, event, model.torrentRouteGeneration, evidence, order, profile) {
-        model.librarySourceCheck(groups)?.let { LibrarySourceFilterView(it, LibrarySourceFilter()) }
+        model.librarySourceCheck(groups)?.let { LibrarySourceFilterView(LibrarySourceFilter(it)) }
     }
 }

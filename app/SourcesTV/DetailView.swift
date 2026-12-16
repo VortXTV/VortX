@@ -3622,6 +3622,7 @@ struct CoreStreamList: View {
     /// so the CoreBridge revision storm during source search costs it nothing (the earlier
     /// DetailRankMemo cached only the rank and still re-assembled + re-signed per body eval).
     @StateObject private var sourceList = SourceListModel()
+    @StateObject private var cloudSession = CloudSourceSession()
     /// The account owner of the device when this list's sources were requested. The listed addresses and
     /// headers were resolved for it, so Download best belongs to it and starts nothing once another owner
     /// took the device.
@@ -3696,10 +3697,17 @@ struct CoreStreamList: View {
         var rows: [SourceRow] = []
         var counts: [String: Int] = [:]
         var lastRows: [String: UUID] = [:]
+        let order = cloudSession.activeOrder
         if sourceSort == .best {
             let takes = sourceWindow.takes(visible.map { ($0.id, $0.rows.count) }, limit: Self.sourceWindowInitial)
-            for (g, take) in zip(visible, takes) {
+            for (group, take) in zip(visible, takes) {
                 let count = take ?? 0
+                let g: SourceQuickFilterPolicy.Group
+                if let order, count > 0 {
+                    g = .init(group: group.group, rows: order.promoted(group.rows, id: \.id))
+                } else {
+                    g = group
+                }
                 let start = rows.count
                 for row in g.rows {
                     if rows.count - start >= count { break }
@@ -3714,7 +3722,8 @@ struct CoreStreamList: View {
             let sorted = SourceSortPolicy.sorted(visible.flatMap(\.rows), by: sourceSort,
                 size: { (row: SourceRow) -> Double in StreamRanking.sizeForSort(row.stream) },
                 seeders: { (row: SourceRow) -> Int in StreamRanking.seedersForSort(row.stream) })
-            (rows, counts) = sourceWindow.sortedRows(sorted, limit: Self.sourceWindowInitial, id: \.groupID)
+            let ordered = order?.promoted(sorted, id: \.id) ?? sorted
+            (rows, counts) = sourceWindow.sortedRows(ordered, limit: Self.sourceWindowInitial, id: \.groupID)
         }
         display.rows = rows
         for group in visible {
@@ -5251,6 +5260,11 @@ struct CoreStreamList: View {
                         Button { randomPlayIntent?.revoke(); sourceFilter = group.id } label: { Text("\(group.addon) (\(group.streams.count))") }
                             .buttonStyle(ChipButtonStyle(selected: sourceFilter == group.id))
                     }
+                }
+                if let meta {
+                    CloudSourceOrderControl(session: cloudSession, sourceList: sourceList,
+                        meta: meta, isEpisode: isEpisodePlayback, filter: sourceFilter,
+                        onManual: { randomPlayIntent?.revoke() })
                 }
                 SourceQuickFilterControls(selection: sourceList.quickFilters, change: sourceList.setQuickFilters)
             }

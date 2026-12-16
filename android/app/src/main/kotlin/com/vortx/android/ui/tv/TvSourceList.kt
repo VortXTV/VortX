@@ -309,7 +309,8 @@ private fun TvSourceListContent(
     // A late section jump adds at most one 40-row window to the normal global render budget.
     val window = tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey) { rows ->
         val sorted = tvSortedStreamsInGroup(rows, sort)
-        animeOrder?.order(sorted, sort, pin.resolved != null, useAddonOrder) ?: sorted
+        val ordered = animeOrder?.order(sorted, sort, pin.resolved != null, useAddonOrder) ?: sorted
+        library?.filter?.promote(ordered) ?: ordered
     }
     val items = if (serverOnly) window.filterNot { it is TvSourceItem.Header && it.count == 0 } else window
     val shownRows = items.count { it is TvSourceItem.Row }
@@ -410,7 +411,7 @@ private fun TvSourceListContent(
                 "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
-        library?.let { it.filter.Control(it.check, tv = true, onManual = onLibraryCheck) }
+        library?.let { it.filter.Control(tv = true, onManual = onLibraryCheck) }
         if (facetCount == 0) Text(
             text = if (serverOnly) "No matching server copies. Choose Show all matches to return."
             else if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)

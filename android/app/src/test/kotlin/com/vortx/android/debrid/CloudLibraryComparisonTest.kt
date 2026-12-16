@@ -177,6 +177,23 @@ class CloudLibraryComparisonTest {
         assertNull(during.matches { true })
     }
 
+    @Test fun libraryFirstPreservesEveryOccurrenceAndTheOriginalOrderWithinEachTier() {
+        val cached = source.copy(id = "cached", accountConfirmedCacheRevision = 8L)
+        val sibling = source.copy()
+        val second = source.copy(id = "second", infoHash = "d".repeat(40))
+        val ranked = listOf(cached, sibling, second, source, sibling, source)
+        val order = LibrarySourceOrder(listOf(source, second))
+        val result = order.promoted(ranked)
+        val expected = listOf(second, source, source, cached, sibling, sibling)
+        assertEquals(expected.size, result.size)
+        expected.indices.forEach { assertSame(expected[it], result[it]) }
+        assertSame(cached, ranked.first())
+        assertNull(source.accountConfirmedCacheRevision)
+        assertSame(ranked, LibrarySourceOrder(emptyList()).promoted(ranked))
+        assertSame(ranked, LibrarySourceOrder(listOf(source.copy())).promoted(ranked))
+        assertSame(result, order.promoted(result))
+    }
+
     @Test fun parsedHintsDistinguishSiblingFilesWithTheSameVisibleId() {
         val rows = EngineState.parseStreamGroups("""
             {"streams":[{"request":{"base":"https://provider.invalid","path":{"id":"tt1"}},
@@ -228,6 +245,7 @@ class CloudLibraryComparisonTest {
             assertTrue(action > src.indexOf("facetIndex.matchingGroups(quickFilters, currentCacheRevision)"))
             assertTrue(src.indexOf("library?.filter?.displayed(listed) ?: listed") > action)
             assertTrue("onManual = onLibraryCheck" in src)
+            assertTrue(src.indexOf("library?.filter?.promote(") > src.indexOf("animeOrder?.order("))
             assertTrue("remember(quickFilterScope, listed, library, library?.filter?.isFiltering)" in src)
             assertTrue("menuOpen = pinMenuFor?.matches(" in src)
         }

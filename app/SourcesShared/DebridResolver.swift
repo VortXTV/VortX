@@ -3009,6 +3009,78 @@ extension TorBoxResolver {
         }
     }
 
+    private struct LibraryMatch: Equatable {
+        let transfer: Int
+        let id: Int
+        let file: CloudSourceFile
+    }
+
+    private func libraryMatch(_ item: Item, episode: DebridEpisode?) -> LibraryMatch? {
+        guard item.ready, item.id > 0, let hash = item.hash, let raw = item.files,
+              (1...512).contains(raw.count) else { return nil }
+        var ids = Set<Int>()
+        var files: [DebridFile] = []
+        for row in raw {
+            guard row.id >= 0, ids.insert(row.id).inserted, let path = row.name, path.utf8.count <= 1024,
+                  !path.contains("\\"), let leaf = path.split(separator: "/", omittingEmptySubsequences: false).last,
+                  !leaf.isEmpty, row.shortName.map({ $0.utf8.elementsEqual(leaf.utf8) }) != false,
+                  let size = row.size, size >= 0 else { return nil }
+            files.append(DebridFile(id: row.id, name: path, shortName: String(leaf), size: size, mimetype: row.mimetype))
+        }
+        guard let pick = DebridResolve.verifiedFile(files, episode: episode, deliberatePlay: true),
+              files.filter({ $0.shortName == pick.shortName }).count == 1,
+              let file = CloudSourceFile(hash: hash, filename: pick.shortName, bytes: pick.size) else { return nil }
+        return LibraryMatch(transfer: item.id, id: pick.id, file: file)
+    }
+
+    /// A comparison only reads mylist. No add-on metadata is sent and no playback link is minted.
+    private func readLibrary<T: Decodable>(_ id: Int? = nil) async throws -> T {
+        let suffix = id.map { "id=\($0)&" } ?? ""
+        guard let url = URL(string: "\(Self.base)/mylist?\(suffix)bypass_cache=true") else { throw DebridError.notReady }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        try Task.checkCancellation()
+        let (bytes, response) = try await session.bytes(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              response.expectedContentLength <= 1_048_576 else { throw DebridError.notReady }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < 1_048_576 else { throw DebridError.notReady }
+            data.append(byte)
+        }
+        try Task.checkCancellation()
+        try VortxNativeBootstrapArchive.requireUnambiguousJSON(data)
+        let envelope = try JSONDecoder().decode(Envelope<T>.self, from: data)
+        guard envelope.success, let value = envelope.data else { throw DebridError.notReady }
+        return value
+    }
+
+    func matchingLibraryFiles(_ requested: [CloudSourceFile], episode: DebridEpisode?,
+                              current: @Sendable () async -> Bool) async throws -> Set<CloudSourceFile> {
+        guard (1...CloudSourceOrder.rowLimit).contains(requested.count), await current() else {
+            throw DebridError.sessionChanged
+        }
+        let list: [Item] = try await readLibrary()
+        guard list.count <= 1000, await current() else { throw DebridError.notReady }
+        let grouped = Dictionary(grouping: list) { $0.hash?.lowercased() }
+        let counts = list.reduce(into: [Int: Int]()) { $0[$1.id, default: 0] += 1 }
+        let targets = Set(requested)
+        var checked = 0
+        var seen = Set<String>()
+        var matches = Set<CloudSourceFile>()
+        for target in requested where seen.insert(target.hash).inserted {
+            guard let rows = grouped[target.hash], rows.count == 1, let row = rows.first, counts[row.id] == 1,
+                  let match = libraryMatch(row, episode: episode), targets.contains(match.file) else { continue }
+            guard await current() else { throw DebridError.sessionChanged }
+            let fresh: Item = try await readLibrary(match.transfer)
+            guard await current() else { throw DebridError.sessionChanged }
+            if libraryMatch(fresh, episode: episode) == match { matches.insert(match.file) }
+            checked += 1
+            if checked == CloudSourceOrder.fileLimit { break }
+        }
+        return matches
+    }
+
     private static func librarySize(_ files: [DebridFile]) -> Int64 {
         var total: Int64 = 0
         for file in files {
@@ -3217,6 +3289,35 @@ extension DebridCoordinator {
     private func accepts(_ listing: DebridLibraryItem.Listing) async -> Bool {
         guard !Task.isCancelled, await listing.isCurrent else { return false }
         return !Task.isCancelled && isCurrent(listing.owner, revision: listing.revision)
+    }
+
+    /// Read-only comparison, explicitly requested from an open source list. A known attribution
+    /// takes precedence over the default route exactly as it does for a manual source selection.
+    func compareLibraryFiles(_ requested: [CloudSourceFile], attributed: Set<String>, episode: DebridEpisode?,
+                             listing: DebridLibraryItem.Listing,
+                             current: @escaping @Sendable () async -> Bool) async throws -> Set<CloudSourceFile> {
+        guard (1...CloudSourceOrder.rowLimit).contains(requested.count),
+              await current(), await listing.isCurrent else { throw DebridError.sessionChanged }
+        await warmIfNeeded()
+        if latestCredentialRevision < listing.revision, await listing.isCurrent {
+            await reload(snapshot: DebridKeys.shared.credentialSnapshot)
+        }
+        guard await accepts(listing), let resolver = resolvers[.torBox] as? TorBoxResolver else {
+            throw DebridError.sessionChanged
+        }
+        func eligible(_ file: CloudSourceFile) -> Bool {
+            attributed.contains(file.hash) || pick(confirmedProviders[file.hash])?.service == .torBox
+        }
+        let inputs = requested.filter(eligible)
+        guard !inputs.isEmpty else { return [] }
+        let matches = try await runProvider(capture: listing.owner, revision: listing.revision) {
+            try await resolver.matchingLibraryFiles(inputs, episode: episode) {
+                guard await current() else { return false }
+                return await self.accepts(listing)
+            }
+        }
+        guard await current(), await accepts(listing) else { throw DebridError.sessionChanged }
+        return matches.filter(eligible)
     }
 
     /// Every configured provider's cloud library, keyed by service, queried CONCURRENTLY (the resolvers are

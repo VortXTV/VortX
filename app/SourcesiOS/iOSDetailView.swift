@@ -3075,6 +3075,7 @@ struct iOSDetailView: View {
             groups: suspended ? [] : rankedMovie().groups,
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
             progress: core.streamLoadProgress(),
+            libraryModel: sourceList,
             playbackMeta: moviePlaybackMeta,
             states: !suspended && sourceList.isSettled ? core.streamAddonStates() : [],
             sourcesSettled: sourceList.isSettled,
@@ -6516,6 +6517,7 @@ struct iOSEpisodeStreams: View {
             groups: suspended ? [] : rankedEpisode(),
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
             progress: core.streamLoadProgress(forStreamId: shownVideo.id),
+            libraryModel: sourceList,
             playbackMeta: PlaybackMeta(
                 libraryId: meta.id, videoId: shownVideo.id, type: "series", name: meta.name,
                 poster: shownVideo.thumbnail ?? meta.poster, season: shownVideo.season,
@@ -7914,7 +7916,8 @@ struct iOSSourceList: View {
     let groups: [CoreStreamSourceGroup]
     let sourceRows: [SourceQuickFilterPolicy.Group]
     let progress: (loaded: Int, total: Int)
-    /// The resolved movie, episode, or live identity. Only Infuse consumes it as filename metadata.
+    var libraryModel: SourceListModel? = nil
+    /// The resolved movie, episode, or live identity used for library scope and Infuse filename metadata.
     var playbackMeta: PlaybackMeta? = nil
     /// Per-add-on resolution state, used ONLY to explain an empty result: an add-on that errored
     /// (fetch/timeout/TLS) is surfaced distinctly from one that returned nothing. Empty by default.
@@ -7996,6 +7999,8 @@ struct iOSSourceList: View {
     var onQuickFiltersChange: (@MainActor (SourceQuickFilterPolicy.Selection) -> Void)? = nil
 
     @FocusState private var sourceSearchFocused: Bool
+    @StateObject private var cloudSession = CloudSourceSession()
+    private var libraryOrder: CloudSourceOrder? { cloudSession.activeOrder }
     @State private var sourceFilter: String? = nil      // Exact group ID; nil = all add-ons.
     @State private var selectedSourceAddon: String? = nil
     /// The tab (All = 0) the add-on row's ‹ › buttons last scrolled to the leading edge.
@@ -8033,11 +8038,13 @@ struct iOSSourceList: View {
     /// Size and Seeders sort descending with unknown values sinking to the bottom (sizeForSort 0,
     /// seedersForSort -1), so direct/debrid links don't outrank real torrents in a Seeders sort.
     private func sortedStreams(_ group: SourceQuickFilterPolicy.Group) -> [SourceRow] {
+        let sorted: [SourceRow]
         switch sortMode {
-        case .best:    return group.rows
-        case .size:    return stableDescendingStreams(group.rows, key: { StreamRanking.sizeForSort($0.stream) })
-        case .seeders: return stableDescendingStreams(group.rows, key: { StreamRanking.seedersForSort($0.stream) })
+        case .best:    sorted = group.rows
+        case .size:    sorted = stableDescendingStreams(group.rows, key: { StreamRanking.sizeForSort($0.stream) })
+        case .seeders: sorted = stableDescendingStreams(group.rows, key: { StreamRanking.seedersForSort($0.stream) })
         }
+        return libraryOrder?.promoted(sorted, id: \.id) ?? sorted
     }
 
     /// Parse each comparison key once, keeping the ranked input order for equal keys. The group can
@@ -8276,8 +8283,14 @@ struct iOSSourceList: View {
                     if let onQuickFiltersChange {
                         sourceSearchField(change: onQuickFiltersChange)
                         ScrollView(.horizontal, showsIndicators: false) {
-                            SourceQuickFilterControls(selection: quickFilters, change: onQuickFiltersChange)
-                                .padding(.vertical, Theme.Space.xs)
+                            HStack(spacing: Theme.Space.sm) {
+                                if let libraryModel, let playbackMeta {
+                                    CloudSourceOrderControl(session: cloudSession, sourceList: libraryModel,
+                                        meta: playbackMeta, isEpisode: isEpisode, filter: sourceFilter)
+                                }
+                                SourceQuickFilterControls(selection: quickFilters, change: onQuickFiltersChange)
+                            }
+                            .padding(.vertical, Theme.Space.xs)
                         }
                         SourceQuickFilterHelp()
                     }
@@ -8943,6 +8956,7 @@ extension iOSSourceList: @MainActor Equatable {
             && lhs.launchEnginePreference == rhs.launchEnginePreference
             && lhs.groups == rhs.groups
             && lhs.sourceRows == rhs.sourceRows
+            && lhs.libraryModel === rhs.libraryModel
             && lhs.quickFilters == rhs.quickFilters
     }
 }

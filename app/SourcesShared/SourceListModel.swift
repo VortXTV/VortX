@@ -725,3 +725,63 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         trigger.send()
     }
 }
+
+extension SourceListModel {
+    var libraryGeneration: Int { generation }
+
+    /// Freeze the displayed occurrences and their exact account, episode and source generation at tap.
+    func libraryCheck(meta: PlaybackMeta, isEpisode: Bool, filter: String?) -> CloudSourceSession.Check? {
+        let listing = DebridLibraryItem.Listing.capture()
+        guard listing.isCurrent, let profile = ProfileStore.shared.active, !profile.isKids,
+              !ProfileStore.shared.needsPicker, profile.id == listing.profile, profile.id == quickFilterProfileID,
+              !context.directLinksOnly, !context.isKids, !meta.libraryId.isEmpty, meta.libraryId == context.metaId,
+              context.streamId == (isEpisode ? meta.videoId : nil),
+              let receipt = playbackReceipt(pin: context.pin),
+              DebridKeys.shared.owner == listing.owner.scope, DebridKeys.shared.isConfigured(.torBox),
+              let providers = debridCache?.providerSnapshot, providers.owner.credential == listing.owner,
+              providers.revision == listing.revision else { return nil }
+        let episode: DebridEpisode?
+        if isEpisode {
+            guard !meta.videoId.isEmpty, let season = meta.season, season >= 0,
+                  let number = meta.episode, number > 0 else { return nil }
+            episode = DebridEpisode(season: season, episode: number)
+        } else {
+            guard meta.type == "movie", meta.season == nil, meta.episode == nil else { return nil }
+            episode = nil
+        }
+        let selection = quickFilters
+        let rows = quickFilterGroups.lazy.filter { filter == nil || $0.id == filter }
+            .flatMap { $0.rows }.prefix(CloudSourceOrder.rowLimit)
+        var attributed = Set<String>()
+        let candidates: [(UUID, CloudSourceFile)] = rows.compactMap { row -> (UUID, CloudSourceFile)? in
+            guard let file = CloudSourceFile(stream: row.stream) else { return nil }
+            if let evidence = providers.evidence(for: row.stream) {
+                guard evidence.service == .torBox else { return nil }
+                attributed.insert(file.hash)
+            }
+            return (row.id, file)
+        }
+        let routes = debridCache?.cachedProviderByHash
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self, let cache = self.debridCache, listing.isCurrent, !ProfileStore.shared.needsPicker,
+                  ProfileStore.shared.active?.isKids == false, self.quickFilters == selection,
+                  self.generation == receipt.generation, self.pendingSignature == nil,
+                  self.publishedSignature == receipt.signature, self.isSettled else { return false }
+            return cache.cachedHashes == providers.hashes && cache.cachedProviderByHash == routes
+        }
+        let mayRead: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self, current(), let cache = self.debridCache,
+                  self.playbackReceiptIsCurrent(receipt, pin: self.context.pin) else { return false }
+            return cache.providerSnapshot.tags == providers.tags
+        }
+        return CloudSourceSession.Check(isCurrent: current) { [attributed] in
+            guard !candidates.isEmpty else { return CloudSourceOrder(ids: []) }
+            let matches = try await DebridCoordinator.shared.compareLibraryFiles(
+                candidates.map { $0.1 }, attributed: attributed, episode: episode, listing: listing) {
+                    guard await providers.owner.isCurrent() else { return false }
+                    return await mayRead()
+                }
+            return CloudSourceOrder(ids: Set(candidates.compactMap { matches.contains($0.1) ? $0.0 : nil }))
+        }
+    }
+}

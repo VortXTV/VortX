@@ -6,7 +6,11 @@ dir=$(mktemp -d app/build/play-authority.XXXXXX)
 source_file=app/SourcesShared/DebridResolver.swift
 # Keep transport completely in memory: even an unexpected endpoint cannot escape the fixture.
 {
-  printf '%s\n' 'import Foundation' 'import CryptoKit'
+  printf '%s\n' 'import Foundation' 'import CryptoKit' 'import Combine'
+  sed -n '/^@MainActor$/,/^}$/p' app/SourcesShared/CloudSourceOrderControl.swift
+  printf '%s\n' 'enum VortxNativeBootstrapArchive {'
+  sed -n '/^    enum Failure: Error { case malformed, ambiguousCredentialCarrier/p; /^    private static func jsonUTF8View(/,/^    }/p; /^    private static func decodeJSON(/,/^    }/p; /^    static func requireUnambiguousJSON(/,/^    }/p; /^    private struct JSONMemberScanner {/,/^    }/p' app/SourcesShared/VortxNativeBootstrapArchive.swift
+  printf '%s\n' '}'
   sed -n '/^actor DebridProviderTaskRegistry {/,/^}/p' app/SourcesShared/CredentialScope.swift
   for type in 'enum DebridQuery' 'struct DebridFile' 'struct DebridEpisode' 'enum DebridError' \
               'struct DebridLibraryItem' 'enum DebridDate' 'protocol DebridResolving' 'extension DebridResolving' \
@@ -22,6 +26,7 @@ source_file=app/SourcesShared/DebridResolver.swift
     sed -n "/^    $member[ (:]/,/^    }/p" app/SourcesShared/CoreModels.swift
   done
   printf '%s\n' '}' 'extension DebridCoordinator {'
+  sed -n '/^    private func pick(_ service:/,/^    }/p' "$source_file"
   sed -n '/^    enum WatchResolution:/,/^    }/p' "$source_file"
   printf '%s\n' '    @MainActor'
   sed -n '/^    func resolveFirstPlayable(/,/^    }/p' "$source_file"
@@ -29,7 +34,7 @@ source_file=app/SourcesShared/DebridResolver.swift
   printf '%s\n' '}' '@MainActor'
   sed -n '/^enum CWResume {/,/^}/p' app/SourcesShared/CoreModels.swift
 } > "$dir/production.swift"
-xcrun swiftc -j 2 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
-  "$dir/production.swift" app/Tests/DebridPlayAuthorityTests.swift -o "$dir/check"
+xcrun swiftc -j 2 -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  "$dir/production.swift" app/SourcesShared/CloudSourceOrder.swift app/Tests/DebridPlayAuthorityTests.swift -o "$dir/check"
 printf 'Receipts: %s\n' "$dir"
 "$dir/check" | tee "$dir/runtime.log"
