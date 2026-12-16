@@ -2234,9 +2234,9 @@ final class CoreBridge: ObservableObject {
     /// already-installed/retryability information for QR acknowledgements.
     @MainActor
     func installAddon(urlString: String, updateReview: AddonUpdateReview? = nil,
-                      replacingDescriptor: CoreDescriptor? = nil) async -> String? {
+                      replacingDescriptor: CoreDescriptor? = nil, presented: NativeAddonEditTarget? = nil) async -> String? {
         switch await installAddonConfirmed(urlString: urlString, updateReview: updateReview,
-                                           replacingDescriptor: replacingDescriptor) {
+                                           replacingDescriptor: replacingDescriptor, presented: presented) {
         case .installed, .alreadyInstalled:
             return nil
         case .failed(_, let message):
@@ -2251,6 +2251,7 @@ final class CoreBridge: ObservableObject {
     @MainActor
     func installAddonConfirmed(urlString: String, updateReview: AddonUpdateReview? = nil,
                                replacingDescriptor: CoreDescriptor? = nil,
+                               presented: NativeAddonEditTarget? = nil,
                                requireExactIdentity: Bool = false) async -> AddonInstallOutcome {
         let mutationToken = capturePublicationToken()
         let mutationCredential = CredentialScopeRegistry.shared.capture()
@@ -2259,7 +2260,10 @@ final class CoreBridge: ObservableObject {
         }
         let replacingExisting = updateReview != nil
         let editing = replacingExisting || replacingDescriptor != nil
-        let target = updateReview?.target ?? captureNativeAddonEditTarget(requirePublishedOrder: editing)
+        let target = updateReview?.target ?? presented ?? captureNativeAddonEditTarget(requirePublishedOrder: editing)
+        if let presented, !nativeAddonEditorIsCurrent(presented) {
+            return .failed(retryable: false, message: "Switch to the profile that manages these add-ons and try again.")
+        }
         if usesNativeProfileState, target == nil {
             return .failed(retryable: true, message: "Switch to the profile that manages these add-ons and try again.")
         }

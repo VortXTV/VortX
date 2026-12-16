@@ -68,7 +68,10 @@ struct VortXSyncManager {
 @MainActor final class AddonForm {
     let core = CoreBridge()
     var newAddonURL = "https://fixture.invalid/manifest.json?profile=one"
-    var installing = false, installFailed = false
+    var installOwner: CoreBridge.NativeAddonEditTarget?
+    var installWork: Task<Void, Never>?
+    var installing: Bool { installWork != nil }
+    var installFailed = false
     var installMessage: String?
     var updateReview: CoreBridge.AddonUpdateReview?
 
@@ -80,7 +83,16 @@ struct VortXSyncManager {
         core.rawAddonsByUrl[newAddonURL] = [
             "transportUrl": newAddonURL, "manifest": ["id": "fixture", "name": "Reviewed", "version": "1"],
         ]
+        field.wrappedValue = newAddonURL
     }
+    var field: Binding<String> { installField(core.captureNativeAddonEditTarget(requirePublishedOrder: false)) }
+    func installAction() -> () -> Void {
+        let editor = core.captureNativeAddonEditTarget(requirePublishedOrder: false)
+        let text = field.wrappedValue
+        return { self.install(editor, text: text) }
+    }
+    func submitDraft() { installAction()() }
+    func leave() { clearInstall() }
     func settle() async {
         while installing { await Task.yield() }
     }
@@ -107,15 +119,63 @@ struct VortXSyncManager {
 
 @main @MainActor enum AddonReviewTests {
     static func main() async {
-        func reject(_ name: String, fetches: Int = 0, _ change: (AddonForm) -> Void) async {
+        let pending = AddonForm()
+        pending.core.addonsForManagement = []
+        pending.core.rawAddonsByUrl = [:]
+        pending.submitDraft()
+        pending.core.viewer = UUID()
+        await pending.settle()
+        precondition(pending.core.actions.isEmpty && AddonURLGuard.calls == 0,
+                     "queued install submitted a prior viewer's configured address")
+        print("PASS new owner cannot inherit a queued install")
+        let rebound = AddonForm()
+        let oldField = rebound.field
+        let oldAction = rebound.installAction()
+        rebound.core.viewer = UUID()
+        precondition(oldField.wrappedValue.isEmpty && rebound.field.wrappedValue.isEmpty)
+        let freshAddress = "https://fresh.invalid/manifest.json?profile=two"
+        rebound.field.wrappedValue = freshAddress
+        oldField.wrappedValue = "https://fixture.invalid/manifest.json?profile=stale"
+        oldAction()
+        precondition(rebound.field.wrappedValue == freshAddress && oldField.wrappedValue.isEmpty)
+        precondition(!rebound.installing && rebound.updateReview == nil && AddonURLGuard.calls == 0)
+        rebound.core.registry = UUID()
+        rebound.submitDraft()
+        await rebound.settle()
+        let installed = rebound.core.actions.first?["args"] as? [String: Any]
+        precondition(installed?["transportUrl"] as? String == freshAddress && rebound.newAddonURL.isEmpty)
+        print("PASS same-profile account change hides the link and retires stale bindings and buttons")
+        let interrupted = AddonForm()
+        interrupted.field.wrappedValue = freshAddress
+        AddonURLGuard.duringFetch = { interrupted.core.viewer = UUID() }
+        interrupted.submitDraft()
+        await interrupted.settle()
+        precondition(AddonURLGuard.calls == 1 && interrupted.core.actions.isEmpty)
+        precondition(interrupted.newAddonURL.isEmpty && interrupted.installOwner == nil && interrupted.installMessage == nil)
+        print("PASS account change during download clears the draft and suppresses late success")
+        let cancelled = AddonForm()
+        cancelled.field.wrappedValue = freshAddress
+        cancelled.submitDraft()
+        let former = cancelled.installWork!
+        cancelled.leave()
+        await former.value
+        precondition(former.isCancelled && cancelled.newAddonURL.isEmpty && cancelled.installOwner == nil)
+        precondition(cancelled.core.actions.isEmpty && AddonURLGuard.calls == 0 && cancelled.installMessage == nil)
+        print("PASS leaving cancels the pending single-link install")
+        func reject(_ name: String, fetches: Int = 0, cleared: Bool = false, _ change: (AddonForm) -> Void) async {
             let form = AddonForm()
             let tap = form.prompt()
             change(form)
             tap()
             await form.settle()
             precondition(form.core.actions.isEmpty, "\(name) dispatched an unintended mutation")
-            precondition(AddonURLGuard.calls == fetches && form.installFailed && !form.newAddonURL.isEmpty, name)
-            precondition(form.installMessage?.contains("profile=") == false, "Never echo configured addresses")
+            precondition(AddonURLGuard.calls == fetches, name)
+            if cleared {
+                precondition(form.newAddonURL.isEmpty && form.installMessage == nil && form.installOwner == nil, name)
+            } else {
+                precondition(form.installFailed && !form.newAddonURL.isEmpty, name)
+                precondition(form.installMessage?.contains("profile=") == false, "Never echo configured addresses")
+            }
             print("PASS \(name)")
         }
         await reject("sync removal while confirming") { form in
@@ -124,8 +184,8 @@ struct VortXSyncManager {
             form.core.registry = UUID()
         }
         await reject("same-address reinstall") { $0.core.registry = UUID() }
-        await reject("viewer changed") { $0.core.viewer = UUID() }
-        await reject("access revoked") { $0.core.available = false }
+        await reject("viewer changed", cleared: true) { $0.core.viewer = UUID() }
+        await reject("access revoked", cleared: true) { $0.core.available = false }
         await reject("configured URL edited") { $0.newAddonURL += "changed" }
         await reject("descriptor changed") { form in
             form.core.rawAddonsByUrl[form.newAddonURL]?["manifest"] = ["id": "fixture", "name": "Other"]

@@ -230,7 +230,9 @@ struct AddonsView: View {
     #endif
     @ObservedObject private var health = AddonHealthStore.shared
     @State private var newAddonURL = ""
-    @State private var installing = false
+    @State private var installOwner: CoreBridge.NativeAddonEditTarget?
+    @State private var installWork: Task<Void, Never>?
+    private var installing: Bool { installWork != nil }
     @State private var showSignIn = false
     @State private var installMessage: String?
     @State private var installFailed = false
@@ -390,11 +392,15 @@ struct AddonsView: View {
             .onValueChange(of: profiles.activeID) { _ in
                 addonSheet = nil
                 showPairing = false
-                updateReview = nil
+                clearInstall()
                 visibilityOperation = UUID()
                 visibilityUpdate = nil
                 visibilityMessages = [:]
             }
+            .onReceive(profiles.$pickedThisLaunch.dropFirst()) { picked in if !picked { clearInstall() } }
+            .onReceive(NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)) { _ in clearInstall() }
+            .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)) { _ in clearInstall() }
+            .onDisappear { clearInstall() }
             .sheet(item: $addonSheet) { sheet in
                 switch sheet {
                 case .configure(let a): ConfigureAddonView(addon: a)
@@ -422,20 +428,24 @@ struct AddonsView: View {
     }
 
     private var installSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+        let editor = core.captureNativeAddonEditTarget(requirePublishedOrder: false)
+        let field = installField(editor)
+        let shown = field.wrappedValue
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text("Add an add-on")
                 .font(Theme.Typography.cardTitle)
                 .foregroundStyle(Theme.Palette.textPrimary)
             HStack(spacing: Theme.Space.md) {
-                TextField("https://…/manifest.json", text: $newAddonURL)
+                TextField("https://…/manifest.json", text: field)
                     .font(.system(size: 16, design: .monospaced))
                     .disableAutocorrection(true)
                     .frame(maxWidth: 560)
-                Button(installing ? "Installing…" : "Install") { install() }
+                    .disabled(installing || editor == nil)
+                Button(installing ? "Installing…" : "Install") { install(editor, text: shown) }
                     .buttonStyle(PrimaryActionStyle())
-                    .disabled(installing || newAddonURL.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(installing || shown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            if let installMessage {
+            if let installMessage, let installOwner, core.nativeAddonEditorIsCurrent(installOwner) {
                 Text(installMessage)
                     .font(Theme.Typography.label)
                     .foregroundStyle(installFailed ? Theme.Palette.danger : Theme.Palette.textSecondary)
@@ -475,7 +485,32 @@ struct AddonsView: View {
         .vortxCardButton()
     }
 
-    private func install() {
+    private func installField(_ editor: CoreBridge.NativeAddonEditTarget?) -> Binding<String> {
+        Binding(get: {
+            guard let editor, self.core.nativeAddonEditorIsCurrent(editor),
+                  let owner = self.installOwner, self.core.nativeAddonEditorIsCurrent(owner) else { return "" }
+            return self.newAddonURL
+        }, set: { text in
+            guard !self.installing, let editor, self.core.nativeAddonEditorIsCurrent(editor) else { return }
+            self.installOwner = editor
+            self.newAddonURL = text
+            self.installMessage = nil
+        })
+    }
+
+    private func clearInstall() {
+        installWork?.cancel()
+        installWork = nil
+        installOwner = nil
+        newAddonURL = ""
+        installMessage = nil
+        installFailed = false
+        updateReview = nil
+    }
+
+    private func install(_ editor: CoreBridge.NativeAddonEditTarget?, text: String) {
+        guard !installing, let editor, core.nativeAddonEditorIsCurrent(editor),
+              let owner = installOwner, core.nativeAddonEditorIsCurrent(owner), text == newAddonURL else { return }
         // A pasted /configure PAGE is not an installable manifest: the add-on mints a per-user manifest only
         // after you sign in on that page and enter your debrid key. Installing the bare /configure link used to
         // silently add a DEAD add-on that returned no sources on every title (owner-reported Lumio / AllDebrid
@@ -501,13 +536,15 @@ struct AddonsView: View {
     }
 
     private func runInstall(review: CoreBridge.AddonUpdateReview? = nil) {
-        guard !installing else { return }
-        installing = true
+        guard !installing, let owner = installOwner else { return }
         installMessage = nil
         let url = newAddonURL
-        Task { @MainActor in
-            let error = await core.installAddon(urlString: url, updateReview: review)
-            installing = false
+        installWork = Task { @MainActor in
+            guard !Task.isCancelled else { return }
+            let error = await core.installAddon(urlString: url, updateReview: review, presented: owner)
+            guard !Task.isCancelled else { return }
+            guard core.nativeAddonEditorIsCurrent(owner) else { clearInstall(); return }
+            installWork = nil
             installFailed = error != nil
             if let error {
                 installMessage = error
@@ -1235,7 +1272,7 @@ private struct EditAddonURLView: View {
                 return
             }
             if let error = await CoreBridge.shared.installAddon(urlString: newURL,
-                                                                 replacingDescriptor: addon) {
+                                                                 replacingDescriptor: addon, presented: target) {
                 message = error; working = false; return
             }
             working = false

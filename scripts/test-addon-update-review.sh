@@ -18,12 +18,13 @@ bridge=app/SourcesShared/CoreBridge.swift
     sed -n '/^    private static func hasNonEmptyIdentity(/,/^    }/p; /^    private static func looksLikeHTMLBody(/,/^    }/p' "$bridge"
     echo '}'
     echo 'extension AddonForm {'
-    sed -n '/^    private func install() {/,/^    }/p; /^    private func runInstall(/,/^    }/p' "$view"
+    sed -n '/^    private func installField(/,/^    }/p; /^    private func clearInstall()/,/^    }/p' "$view"
+    sed -n '/^    private func install(_ editor:/,/^    }/p; /^    private func runInstall(/,/^    }/p' "$view"
     echo 'func dialog() -> some View { EmptyView()'
     sed -n '/^            \.confirmationDialog("Add-on already installed"/,/^            }$/p' "$view"
     echo '}'
     echo 'func prompt() -> () -> Void {'
-    echo '    install()'
+    echo '    submitDraft()'
     echo '    let review = updateReview!'
     echo '    updateReview = nil'
     echo '    return { [self] in'
@@ -37,6 +38,9 @@ bridge=app/SourcesShared/CoreBridge.swift
     cat app/Tests/AddonUpdateReviewTests.swift
 } > "$work/Review.swift"
 grep -q 'presenting: updateReview) { review in' "$view"
+grep -q 'VortXSyncManager.credentialScopeDidChangeNote)) { _ in clearInstall() }' "$view"
+grep -q 'LegacyWatchOwnership.sessionDidChange)) { _ in clearInstall() }' "$view"
+grep -q 'Button(installing .*install(editor, text: shown)' "$view"
 xcrun swiftc -swift-version 6 -parse-as-library -warnings-as-errors "$work/Review.swift" -o "$work/review"
 "$work/review"
 check_addon_review_sdk() {
