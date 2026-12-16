@@ -58,8 +58,7 @@ export function countPlayableStreams(groups: readonly StreamGroup[]): number {
  *  copy that explains the web client needs direct/debrid links. */
 export function hasOnlyUnplayable(groups: StreamGroup[]): boolean {
   const all = groups.flatMap((g) => g.streams).filter(s => !hasArchive(s));
-  if (!all.length) return false;
-  return !all.some(isPlayable);
+  return all.length > 0 && all.every(isTorrent) && !all.some(isPlayable);
 }
 
 // ---- Quality text parsing ----------------------------------------------------------------------

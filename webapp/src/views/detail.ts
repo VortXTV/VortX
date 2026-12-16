@@ -1305,15 +1305,21 @@ function providerIssues(): string {
     names.set(manifest.name, (names.get(manifest.name) ?? 0) + 1);
   });
   // Keep archive refusals out of ranked rows, keyboard actions and automatic choices.
-  const archives = groups.flatMap(group => group.streams.flatMap((stream, ordinal) => {
-    const notice = archiveNotice(stream, ordinal);
-    if (!notice) return [];
+  const archives: string[] = [];
+  let count = 0;
+  for (const group of groups) {
     const slot = slots.get(group.transportUrl);
     const label = group.addonName + (slot !== undefined && (names.get(group.addonName) ?? 0) > 1 ? " #" + (slot + 1) : "");
-    return [`<li>${escapeHtml(label)} · ${notice.ordinal + 1} · ${notice.name} · ${notice.description}</li>`];
-  }));
+    group.streams.forEach((stream, ordinal) => {
+      if (!hasArchive(stream)) return;
+      if (++count > 20) return;
+      const notice = archiveNotice(stream, ordinal)!;
+      archives.push(`<li>${escapeHtml(label)} · ${notice.ordinal + 1} · ${notice.name} · ${notice.description}</li>`);
+    });
+  }
+  const total = count > archives.length ? `first ${archives.length} of ${count}` : count;
   const unavailable = archives.length
-    ? `<details class="stream-note"><summary>Unavailable archives (${archives.length})</summary><ul>${archives.join("")}</ul></details>` : "";
+    ? `<details class="stream-note"><summary>Unavailable archives (${total})</summary><ul>${archives.join("")}</ul></details>` : "";
   const issues = groups.map(group => {
     if (!group.issue) return "";
     const index = slots.get(group.transportUrl);

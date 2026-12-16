@@ -1060,3 +1060,22 @@ test("archive conflicts remain separate from neighbouring Watch and fallback cho
   assert.deepEqual(f.played[0].options.fallbacks,[left.url], "no automatic switch without continuity evidence");
   closeDetail();
 });
+
+test("an external placeholder alongside an archive is not reported as torrents only", async () => {
+  fixture(movie,async()=>[{transportUrl:"a",addonName:"A",streams:[{zipUrls:null},{externalUrl:"opaque"}]}]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  assert.doesNotMatch(host.innerHTML,/only sources found are torrents/i);
+  assert.match(host.innerHTML,/ZIP archive/);
+  closeDetail();
+});
+
+test("an unavailable preview is bounded and counts even undisplayed archive rows", async () => {
+  const streams = Array.from({length:500},()=>({tarUrls:null}));
+  fixture(movie,async()=>[{transportUrl:"a",addonName:"A",streams}]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  assert.equal((host.innerHTML.match(/TAR archive/g)??[]).length,20);
+  assert.match(host.innerHTML,/first 20 of 500/);
+  closeDetail();
+});
