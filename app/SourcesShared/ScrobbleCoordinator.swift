@@ -374,6 +374,7 @@ final class ScrobbleCoordinator: Sendable {
         }
         guard !connected.isEmpty else { return }
         if let viewer = TrackerViewer.origin, !(await viewer.isCurrent()) { return }
+        if let playbackViewers, !(await hasPlaybackRoute(connected, playbackViewers)) { return }
         guard let ref = await makeRef(
             libraryId: context.libraryId,
             isSeries: context.isSeries,
@@ -388,16 +389,7 @@ final class ScrobbleCoordinator: Sendable {
         var resolved = ref
         var completion = sample?.watched ?? true
         if let sample, let playbackViewers, RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true) {
-            var eligible = false
-            for (provider, session) in connected {
-                guard await playbackViewers[provider.id]?.isCurrent() == true, provider.scrobbleEnabled else { continue }
-                switch session {
-                case .trakt(let original): eligible = TraktAuth.storedSessionID == original
-                case .simkl(let original): eligible = SIMKLAuth.storedSessionID == original
-                }
-                if eligible { break }
-            }
-            guard eligible else { return }
+            guard await hasPlaybackRoute(connected, playbackViewers) else { return }
             let intent = sample.decision { input in
                 guard RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true) else { return nil }
                 return SourcePolicy.resolve(action: "scrobble", input: input)?["result"]
@@ -418,6 +410,20 @@ final class ScrobbleCoordinator: Sendable {
                           provider.scrobbleEnabled else { return }
                     await TrackerViewer.$origin.withValue(viewer) { await op(delivery, provider, session) }
                 }
+            }
+        }
+    }
+
+    /// Checking another service or resolving a title can outlive the last opted-in route.
+    @MainActor private static func hasPlaybackRoute(
+        _ connected: [(ExternalScrobbleProvider, ExternalProviderSession)],
+        _ viewers: [String: TrackerViewer]
+    ) -> Bool {
+        connected.contains { provider, session in
+            guard viewers[provider.id]?.isCurrent() == true, provider.scrobbleEnabled else { return false }
+            switch session {
+            case .trakt(let original): return TraktAuth.storedSessionID == original
+            case .simkl(let original): return SIMKLAuth.storedSessionID == original
             }
         }
     }
