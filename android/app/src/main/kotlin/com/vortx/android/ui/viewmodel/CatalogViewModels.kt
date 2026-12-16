@@ -1635,8 +1635,9 @@ class SearchViewModel(
         }
     }
 
+    // Match StateFlow's equality. A quick edit and undo can be conflated to the same request.
     private fun current(request: SearchRequest) =
-        request.viewer != null && request === _request.value && request.viewer == historyStore.viewer()
+        request.viewer != null && request == _request.value && request.viewer == historyStore.viewer()
 
     internal val screenState: StateFlow<SearchScreenState> = _request
         .flatMapLatest { request ->
@@ -1657,6 +1658,10 @@ class SearchViewModel(
                         emit(idle)
                         return@flow
                     }
+                } else {
+                    // An empty native query also revokes the previous ticket. Clear the previous
+                    // viewer’s cards and source actions before waiting for that IO operation.
+                    emit(idle.copy(query = rawQuery))
                 }
                 dispatched = request
                 emitAll(
@@ -1750,7 +1755,7 @@ class SearchViewModel(
     /** Skip only a pending delay. A second IME event must not replace an active or settled batch. */
     fun submitQuery() {
         val request = _request.value
-        if (current(request) && request.debounce && request !== dispatched && isSearchQueryEligible(request.text.trim())) {
+        if (current(request) && request.debounce && request != dispatched && isSearchQueryEligible(request.text.trim())) {
             _request.value = request.copy(debounce = false)
         }
     }

@@ -18,6 +18,7 @@ import com.vortx.android.search.SearchHistoryStore
 import com.vortx.android.sync.SessionOwnerSnapshot
 import com.vortx.android.ui.UiState
 import java.lang.reflect.Proxy
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -132,6 +133,32 @@ class SearchViewModelBehaviorTest {
             assertEquals(listOf("bird", "forest"), repo.queries)
             assertEquals(action, model.screenState.value.pageActions.single())
             assertTrue(model.history.value.isEmpty())
+        } finally {
+            scope.cancel()
+            runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `a conflated edit and undo keeps the final search live and a repeated submit does not reload it`() = runTest {
+        val main = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(SupervisorJob() + main)
+        Dispatchers.setMain(main)
+        try {
+            val repo = SearchWithControls()
+            val model = SearchViewModel(repo, SearchHistoryStore(SearchTestContext()) { "local" }, scope)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.screenState.collect() }
+            model.onQueryChange("bird")
+            advanceTimeBy(100)
+            model.onQueryChange("birds")
+            model.onQueryChange("bird")
+            advanceUntilIdle()
+            assertEquals(listOf("bird"), repo.queries)
+            assertEquals("bird", model.screenState.value.query)
+            model.submitQuery()
+            advanceUntilIdle()
+            assertEquals(listOf("bird"), repo.queries)
         } finally {
             scope.cancel()
             runCurrent()
@@ -460,6 +487,34 @@ class SearchViewModelBehaviorTest {
     }
 
     @Test
+    fun `a viewer switch withdraws the previous screen before a slow empty search can finish`() = runTest {
+        val main = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(SupervisorJob() + main)
+        Dispatchers.setMain(main)
+        try {
+            val accounts = SearchAccounts()
+            val repo = SearchWithControls()
+            val model = SearchViewModel(repo, accounts.store, scope)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.suggestions.collect() }
+            model.onQueryChange("bird")
+            advanceUntilIdle()
+            assertTrue(model.screenState.value.pageActions.single().retry)
+            assertTrue(model.suggestions.value.isNotEmpty())
+            repo.unload = CompletableDeferred()
+            accounts.select("B", accounts.first)
+            runCurrent()
+            assertEquals("", model.screenState.value.query)
+            assertTrue(model.screenState.value.pageActions.isEmpty())
+            assertEquals(UiState.Success(emptyList<MetaItem>()), model.screenState.value.content)
+            assertTrue(model.suggestions.value.isEmpty())
+        } finally {
+            scope.cancel()
+            runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
     fun `mount completion admits the current account and retirement drops its pending request`() = runTest {
         val main = StandardTestDispatcher(testScheduler)
         val scope = CoroutineScope(SupervisorJob() + main)
@@ -496,10 +551,12 @@ class SearchViewModelBehaviorTest {
 
     private class SearchWithControls : CatalogRepository by PreviewCatalogRepository(latencyMs = 0L), PagedCatalogSearch {
         val queries = mutableListOf<String>()
+        var unload: CompletableDeferred<Unit>? = null
         override fun searchSuggestionUpdates(query: String) =
             flowOf(if (query.isBlank()) emptyList() else listOf(CoreSearchSuggestion("hint", query + " suggestion", "movie")))
         override fun searchPages(query: String, requests: Flow<SearchPageAction>, admits: SearchAdmission?) = flow {
             if (query.isBlank()) {
+                unload?.await()
                 emit(SearchPageSnapshot(emptyList(), false))
                 return@flow
             }
