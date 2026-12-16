@@ -1,10 +1,10 @@
 // Static integration contract for the Apple external-source reliability path.
 //
 // Run from the repository root:
-//   xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
-//     -o /tmp/tv-source-reliability-contract \
+//   mkdir -p app/build && xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+//     -o app/build/tv-source-reliability-contract \
 //     app/Tests/TVSourceReliabilityContractTests.swift && \
-//   /tmp/tv-source-reliability-contract
+//   app/build/tv-source-reliability-contract
 //
 // This deliberately reads the production surface rather than duplicating the routing ladder. It protects the
 // privacy and fidelity contract that a community source's declared headers reach both Apple engines unchanged,
@@ -25,6 +25,22 @@ private enum TVSourceReliabilityContractTests {
         }
     }
 
+    private static func member(_ declaration: String, in source: String) -> String {
+        guard let start = source.range(of: declaration),
+              let end = source.range(of: "\n    }", range: start.upperBound..<source.endIndex)
+        else { return "" }
+        return String(source[start.lowerBound..<end.upperBound])
+    }
+
+    private static func ordered(_ fragments: [String], in source: String) -> Bool {
+        var cursor = source.startIndex
+        for fragment in fragments {
+            guard let match = source.range(of: fragment, range: cursor..<source.endIndex) else { return false }
+            cursor = match.upperBound
+        }
+        return true
+    }
+
     static func main() throws {
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         let tvPlayer = try String(
@@ -33,6 +49,10 @@ private enum TVSourceReliabilityContractTests {
         )
         let playerScreen = try String(
             contentsOf: root.appendingPathComponent("app/Sources/PlayerScreen.swift"),
+            encoding: .utf8
+        )
+        let mpv = try String(
+            contentsOf: root.appendingPathComponent("app/Sources/Player/MPVMetalViewController.swift"),
             encoding: .utf8
         )
 
@@ -44,12 +64,21 @@ private enum TVSourceReliabilityContractTests {
             "header-gated libmpv streams use the embedded proxy with the original header map",
             tvPlayer.contains("StremioServer.proxiedURL(for: url, headers: h)")
         )
+        let activeTuple = [
+            "let useActiveTuple = avEngineFailed || engineSurfaceUsesActiveTuple",
+            "let activeURL = useActiveTuple ? (curURL ?? url) : url",
+            "let activeHeaders = useActiveTuple ? curHeaders : headers"
+        ]
+        let play = ".play(mpvSurfacePlayback.url, headers: mpvSurfacePlayback.headers,"
         check(
             "direct libmpv fallback preserves the active raw URL and only proxies declared headers",
-            tvPlayer.contains("private var mpvSurfacePlayback")
-                && tvPlayer.contains("let activeURL = avEngineFailed ? (curURL ?? url) : url")
-                && tvPlayer.contains("let activeHeaders = avEngineFailed ? curHeaders : headers")
-                && tvPlayer.contains("StremioServer.proxiedURL(for: activeURL, headers: activeHeaders)")
+            ordered(activeTuple + [
+                "if let activeHeaders, !activeHeaders.isEmpty,",
+                "let proxied = StremioServer.proxiedURL(for: activeURL, headers: activeHeaders)",
+                "input = (proxied, nil)", "else {", "input = (activeURL, activeHeaders)",
+                "input.url,", "input.headers,", "activeURL == url ? audioSidecarURL : nil",
+                "useActiveTuple ? curIsLive : initialLiveMode"
+            ], in: member("private var mpvSurfacePlayback:", in: tvPlayer)) && tvPlayer.contains(play)
         )
         check(
             "diagnostics report header characteristics without interpolating header values",
@@ -80,11 +109,26 @@ private enum TVSourceReliabilityContractTests {
                 && tvPlayer.contains("recoverCurrentNativeDebridLink(reason: \"fallback MPV produced no frame\")")
                 && tvPlayer.contains("nativeDebridFreshLinkRecovery.freshLinkUsed")
         )
+        let nudge = member("private func startLibmpvResumeWatchdog(target: Double)", in: tvPlayer)
+        let resume = member("func seekForResume(to seconds: Double)", in: mpv)
+        // A multipart resume consumes the edition timeline. Other controllers use their own playback clock.
+        let clock = resume.contains("multipartPlayback?.seek(seconds, on: self, resume: true)")
+            ? "editionPositionSeconds" : "playbackPositionSeconds"
         check(
-            "cold-resume nudge is bounded and stays on the relative-seek path",
-            tvPlayer.contains("TVLibMPVStartupNudgePolicy.decision")
-                && tvPlayer.contains("coordinator.player?.seek(by: 0.1)")
-                && tvPlayer.contains("waiting 4s before source hop")
+            "cold resume nudges the armed source once without engaging manual scrub cache holds",
+            tvPlayer.contains("return nudgeAlreadyIssued ? .hop : .nudge")
+                && ordered([
+                    "guard let armedToken = coordinator.player?.activeLoadToken",
+                    "coordinator.player?.activeLoadToken == armedToken",
+                    "switch TVLibMPVStartupNudgePolicy.decision(", "case .nudge:",
+                    "libmpvStartupNudgeIssued = true", "if let position = coordinator.player?.\(clock),",
+                    "position.isFinite, position >= 0", "coordinator.player?.seekForResume(to: position + 0.1)",
+                    "guard await waitForPlaybackTime(4)", "coordinator.player?.activeLoadToken == armedToken",
+                    "directAVNoFrameRecovery?.mpvLoadToken == armedToken", ") == .hop {", "handleStartTimeout()"
+                ], in: nudge)
+                && nudge.components(separatedBy: "seekForResume(to:").count == 2 && !nudge.contains("seek(by:")
+                && ordered([#"command("seek", args: [String(seconds), "absolute"]"#, "origin: .resume"], in: resume)
+                && !resume.contains("seekLeavesPrefetchCache(")
         )
         check(
             "AV-to-mpv fallback waits for a producer acknowledgement before mounting",
@@ -113,17 +157,32 @@ private enum TVSourceReliabilityContractTests {
         )
         check(
             "iOS and macOS use the same producer receipt before constructing their MPV fallback",
-            playerScreen.contains("invalidatePreparedEpisode(reason: \"AV-to-mpv handoff\")")
-                && playerScreen.contains("stopForMPVFallback()")
-                && playerScreen.contains("await quiescence.wait(timeout: .seconds(2))")
-                && playerScreen.contains("awaitReplacementMPVMount(for: handoff)")
-                && playerScreen.contains("mpv.activeLoadToken == mounted?.token")
+            ordered([
+                #"invalidatePreparedEpisode(reason: "AV-to-mpv handoff")"#,
+                "let quiescence = retiringAVPlayer.stopForMPVFallback()",
+                "let quiescent = await quiescence.wait(timeout: .seconds(2))",
+                "guard !Task.isCancelled", "avToMPVHandoff == handoff",
+                "guard VortXRemuxHandoffPolicy.canMountMPV(", "producerQuiescent: quiescent",
+                "avEngineFailed = true", "let mounted = await awaitReplacementMPVMount(for: handoff)",
+                "guard !Task.isCancelled", "!playbackExited", "handoff.episodeGeneration == episodeSwitchGeneration",
+                "handoff.sourceGeneration == sourceSwitchGeneration", "handoff.resumeGeneration == resumeRetryGeneration",
+                "handoff.url == (curURL ?? url)", "let mounted,", "coordinator.player === mounted.controller,",
+                "mounted.controller.activeLoadToken == mounted.token else { return }",
+                "let mpv = mounted.controller", "let token = mounted.token", "adoptResumeSurfaceIfCurrent(loadToken: token)"
+            ], in: member("private func demoteAVPlayerToMPV(silent: Bool)", in: playerScreen))
         )
         check(
             "iOS and macOS mount MPV with the live source tuple rather than the immutable launch tuple",
-            playerScreen.contains("private var mpvSurfacePlayback")
-                && playerScreen.contains("let activeURL = usesFallbackSource ? (curURL ?? url) : url")
-                && playerScreen.contains(".play(mpvSurfacePlayback.url, headers: mpvSurfacePlayback.headers")
+            ordered(["#if os(iOS) || os(macOS)"] + activeTuple + [
+                "let input = playback(for: activeURL, headers: activeHeaders)",
+                "input.url,", "input.headers,", "activeURL == url ? audioSidecarURL : nil",
+                "useActiveTuple ? isLive : initialIsLive"
+            ], in: member("private var mpvSurfacePlayback:", in: playerScreen))
+                && ordered([
+                    "if let h, !h.isEmpty, let proxied = StremioServer.proxiedURL(for: u, headers: h)",
+                    "return (proxied, nil)", "return (u, h)"
+                ], in: member("private func playback(for u: URL, headers h:", in: playerScreen))
+                && playerScreen.contains(play)
         )
         check(
             "fallback MPV terminal failures bind the active MPV token and bypass ordinary same-source retry",
