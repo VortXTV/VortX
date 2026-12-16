@@ -114,7 +114,7 @@ private enum NativeServerAndTVAudioRecoveryTests {
                 desired: "eng", tracks: [commentary, main], pending: nil) == .init())
         check("admission restores an explicit commentary before any ordinary same-language mix",
               AppleTrackRecoveryPolicy.admissionAudio(
-                desired: "eng", tracks: [main, commentary], pending: special) == .init(id: commentary.id, restored: true))
+                desired: "eng", tracks: [main, commentary], pending: special) == .init(id: commentary.id, restoredID: commentary.id))
         check("admission does not install another mix while waiting for commentary",
               AppleTrackRecoveryPolicy.admissionAudio(
                 desired: "en", tracks: [british], pending: special).waitingForMix)
@@ -127,7 +127,30 @@ private enum NativeServerAndTVAudioRecoveryTests {
                 desired: "en", tracks: [selectedDub, american, british], pending: english).waitingForMix)
         check("an already restored track clears the pending intent without issuing a new select",
               AppleTrackRecoveryPolicy.admissionAudio(
-                desired: "en", tracks: [commentary, main], pending: english) == .init(restored: true))
+                desired: "en", tracks: [commentary, main], pending: english) == .init(restoredID: main.id))
+        // AVKit may still report the previous selection for several callbacks.
+        let inventory = [selectedDub, british, commentary]
+        let restored = AppleTrackRecoveryPolicy.audioAction(choice: special, tracks: inventory, automaticID: british.id)
+        let ticket = AppleTrackRecoveryPolicy.IssuedAudio(owner: 9, track: commentary)
+        check("a track-list issue survives first-frame admission while AVKit is unsettled",
+              restored == .reapply(commentary.id)
+                && AppleTrackRecoveryPolicy.admissionAudio(
+                    desired: "en", tracks: inventory, pending: nil,
+                    issuedID: ticket?.currentID(owner: 9, tracks: inventory)).id == nil)
+        let firstFrame = AppleTrackRecoveryPolicy.admissionAudio(
+            desired: "en", tracks: inventory, pending: special)
+        let earlyTicket = AppleTrackRecoveryPolicy.IssuedAudio(
+            owner: 9, track: inventory.first { $0.id == firstFrame.restoredID })
+        check("first-frame restoration prevents a later automatic pick without altering observed selection",
+              earlyTicket?.currentID(owner: 9, tracks: inventory) == commentary.id && !commentary.selected)
+        check("issued track IDs cannot cross a new load or a relabelled physical row",
+              ticket?.currentID(owner: 10, tracks: inventory) == nil
+                && ticket?.currentID(owner: 9, tracks: [
+                    MPVTrack(id: commentary.id, type: "audio", title: "Main", lang: "en", selected: false)
+                ]) == nil)
+        check("an issued track cannot bypass a different episode language",
+              AppleTrackRecoveryPolicy.admissionAudio(
+                desired: "en", tracks: inventory, pending: nil, issuedID: selectedDub.id).id == british.id)
         check("missing commentary waits even if a default exists", AppleTrackRecoveryPolicy.audioAction(
             choice: special, tracks: audioTracks, automaticID: 8) == .retain)
         check("late commentary receives the new physical id", AppleTrackRecoveryPolicy.audioAction(
@@ -142,7 +165,9 @@ private enum NativeServerAndTVAudioRecoveryTests {
                   code.contains("AppleTrackRecoveryPolicy.admissionAudio(")
                     && code.contains("desired: desired, tracks: tracks, pending: pendingAudioReapply")
                     && code.contains("languages: admission.waitingForMix ? [] : tracks.map")
-                    && code.contains("if admission.restored { pendingAudioReapply = nil }"))
+                    && code.contains("if let id = admission.restoredID {"))
+            check("a first-frame issue survives the next automatic selection pass on \(path)",
+                  code.contains("issuedAudio?.currentID(owner: coordinator.player?.activeLoadToken, tracks: audioTracks) == nil"))
             check("a newer manual choice cancels pending recovery before selecting on \(path)",
                   sourceContainsInOrder(code, ["groupedTrackRows(audioTracks) { id in",
                        "coordinator.player?.activeLoadToken == owner", "$0.lang == row.lang && $0.title == row.title",

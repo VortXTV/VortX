@@ -2731,6 +2731,7 @@ struct PlayerScreen: View {
     /// Audio track IDs are engine-local. Same-source recovery carries only semantic language/title identity and
     /// consumes it once when the replacement mount publishes selectable tracks.
     @State private var pendingAudioReapply: PlayerRecoveryAudioChoice?
+    @State private var issuedAudio: AppleTrackRecoveryPolicy.IssuedAudio<PlayerLoadToken>?
     // A DV-remux switch that starts at 0 (forward-only, the resume seek is dropped) keeps the REAL resume
     // point here, so the periodic / exit progress writes refuse to REGRESS the account resume below it. Clears
     // once the playhead passes it. iOS port of TVPlayerView.suppressedResumeFloor.
@@ -9221,7 +9222,8 @@ struct PlayerScreen: View {
             incomingAudioInventoryWaitTask?.cancel(); incomingAudioInventoryWaitTask = nil
         }
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
-            desired: desired, tracks: tracks, pending: pendingAudioReapply)
+            desired: desired, tracks: tracks, pending: pendingAudioReapply,
+            issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks))
         let decision = incomingAudioInventory.evaluate(
             owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
             now: ProcessInfo.processInfo.systemUptime
@@ -9243,7 +9245,10 @@ struct PlayerScreen: View {
         }
         incomingAudioInventoryWaitTask?.cancel(); incomingAudioInventoryWaitTask = nil
         if decision == .accepted {
-            if admission.restored { pendingAudioReapply = nil }
+            if let id = admission.restoredID {
+                issuedAudio = .init(owner: loadToken, track: tracks.first { $0.id == id })
+                pendingAudioReapply = nil
+            }
             if let id = admission.id {
                 coordinator.player?.setAudioTrack(id)
                 guard coordinator.player?.activeLoadToken == loadToken else { return false }
@@ -14924,6 +14929,7 @@ struct PlayerScreen: View {
                       let track = audioTracks.first(where: {
                           $0.isSelectable && $0.id == id && $0.lang == row.lang && $0.title == row.title
                       }) else { return }
+                issuedAudio = .init(owner: owner, track: track)
                 pendingAudioReapply = nil
                 pendingAutomaticAudioLanguage = nil
                 coordinator.player?.setAudioTrack(id)
@@ -15754,11 +15760,17 @@ struct PlayerScreen: View {
             ) {
             case .retain:
                 break
-            case let .reapply(id), let .automatic(id):
+            case let .reapply(id):
+                issuedAudio = .init(owner: coordinator.player?.activeLoadToken,
+                                    track: audioTracks.first { $0.id == id })
+                self.pendingAudioReapply = nil
+                coordinator.player?.setAudioTrack(id)
+            case let .automatic(id):
                 self.pendingAudioReapply = nil
                 coordinator.player?.setAudioTrack(id)
             }
-        } else if applyAutomaticSelections, let automaticAudio {
+        } else if applyAutomaticSelections, let automaticAudio,
+                  issuedAudio?.currentID(owner: coordinator.player?.activeLoadToken, tracks: audioTracks) == nil {
             pendingAutomaticAudioLanguage = audioTracks.first(where: { $0.id == automaticAudio })?.lang
             coordinator.player?.setAudioTrack(automaticAudio)
         }

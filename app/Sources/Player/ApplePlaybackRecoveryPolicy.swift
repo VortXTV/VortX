@@ -262,9 +262,31 @@ enum AppleTrackRecoveryPolicy {
         return choice.fallbackID(automaticID, in: candidates).map(AudioAction.automatic) ?? .retain
     }
 
+    /// The selection callback and the first-frame gate may arrive in either
+    /// order. AVKit can publish the prior selection even after accepting a new
+    /// one. Protect the exact issued row from the other automatic pass without
+    /// claiming that AVKit has confirmed it, or resending it on each callback.
+    struct IssuedAudio<Owner: Equatable> {
+        private let owner: Owner
+        private let row: MPVTrack
+
+        init?(owner: Owner?, track: MPVTrack?) {
+            guard let owner, let track, track.isSelectable else { return nil }
+            self.owner = owner
+            row = track
+        }
+
+        func currentID(owner: Owner?, tracks: [MPVTrack]) -> Int? {
+            guard owner == self.owner, tracks.contains(where: {
+                $0.isSelectable && $0.id == row.id && $0.lang == row.lang && $0.title == row.title
+            }) else { return nil }
+            return row.id
+        }
+    }
+
     struct AdmissionAudioAction: Equatable {
         var id: Int?
-        var restored = false
+        var restoredID: Int?
         var waitingForMix = false
     }
 
@@ -272,7 +294,7 @@ enum AppleTrackRecoveryPolicy {
     /// An unresolved manual choice uses the inventory's existing grace period
     /// rather than admitting a different language or guessing between dubs.
     static func admissionAudio(
-        desired: String, tracks: [MPVTrack], pending: PlayerRecoveryAudioChoice?
+        desired: String, tracks: [MPVTrack], pending: PlayerRecoveryAudioChoice?, issuedID: Int? = nil
     ) -> AdmissionAudioAction {
         let language = PlayerRecoveryAudioChoice.identity(desired)
         guard !language.isEmpty else { return .init() }
@@ -282,9 +304,9 @@ enum AppleTrackRecoveryPolicy {
             guard case let .reapply(id) = audioAction(choice: pending, tracks: matches, automaticID: nil)
             else { return .init(waitingForMix: true) }
             let selected = matches.contains { $0.id == id && $0.selected }
-            return .init(id: selected ? nil : id, restored: true)
+            return .init(id: selected ? nil : id, restoredID: id)
         }
-        guard !matches.contains(where: { $0.selected }) else { return .init() }
+        guard !matches.contains(where: { $0.selected || $0.id == issuedID }) else { return .init() }
         return .init(id: (matches.first { !PlayerRecoveryAudioChoice.requiresTitle($0.title) } ?? matches.first)?.id)
     }
 

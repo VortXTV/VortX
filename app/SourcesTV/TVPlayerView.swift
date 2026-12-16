@@ -450,7 +450,8 @@ struct TVPlayerView: View {
             incomingAudioInventoryWaitTask?.cancel(); incomingAudioInventoryWaitTask = nil
         }
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
-            desired: desired, tracks: tracks, pending: pendingAudioReapply)
+            desired: desired, tracks: tracks, pending: pendingAudioReapply,
+            issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks))
         let decision = incomingAudioInventory.evaluate(
             owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
             now: ProcessInfo.processInfo.systemUptime
@@ -472,7 +473,10 @@ struct TVPlayerView: View {
         }
         incomingAudioInventoryWaitTask?.cancel(); incomingAudioInventoryWaitTask = nil
         if decision == .accepted {
-            if admission.restored { pendingAudioReapply = nil }
+            if let id = admission.restoredID {
+                issuedAudio = .init(owner: loadToken, track: tracks.first { $0.id == id })
+                pendingAudioReapply = nil
+            }
             if let id = admission.id {
                 coordinator.player?.setAudioTrack(id)
                 guard coordinator.player?.activeLoadToken == loadToken else { return false }
@@ -765,6 +769,7 @@ struct TVPlayerView: View {
     // Automatic same-title recovery is allowed to carry the currently selected audio semantically. Unlike a
     // preference, this is one mount-to-mount intent and must never leak into a manual title or episode change.
     @State private var pendingAudioReapply: PlayerRecoveryAudioChoice?
+    @State private var issuedAudio: AppleTrackRecoveryPolicy.IssuedAudio<PlayerLoadToken>?
     /// Transport intent belongs to a replacement mount, not to a particular engine.  A surface hand-off can
     /// construct a new controller that defaults to playing before its first property callback, so bind the
     /// intent to the accepted load token and apply it only when that exact load has rendered.
@@ -4361,6 +4366,7 @@ struct TVPlayerView: View {
                       let track = audioTracks.first(where: {
                           $0.isSelectable && $0.id == id && $0.lang == row.lang && $0.title == row.title
                       }) else { return }
+                issuedAudio = .init(owner: owner, track: track)
                 pendingAudioReapply = nil
                 pendingAutomaticAudioLanguage = nil
                 suppressRapidBufferingRecovery(reason: "user audio track")
@@ -6662,6 +6668,8 @@ struct TVPlayerView: View {
             case .retain:
                 break
             case let .reapply(id):
+                issuedAudio = .init(owner: coordinator.player?.activeLoadToken,
+                                    track: audioTracks.first { $0.id == id })
                 self.pendingAudioReapply = nil
                 coordinator.player?.setAudioTrack(id)
                 DiagnosticsLog.log("audio", "re-applied recovery audio choice")
@@ -6670,7 +6678,8 @@ struct TVPlayerView: View {
                 coordinator.player?.setAudioTrack(id)
                 DiagnosticsLog.log("audio", "recovery audio unavailable; applied automatic fallback")
             }
-        } else if applyAutomaticSelections, let automaticAudio {
+        } else if applyAutomaticSelections, let automaticAudio,
+                  issuedAudio?.currentID(owner: coordinator.player?.activeLoadToken, tracks: audioTracks) == nil {
             pendingAutomaticAudioLanguage = audioTracks.first(where: { $0.id == automaticAudio })?.lang
             coordinator.player?.setAudioTrack(automaticAudio)
         }
