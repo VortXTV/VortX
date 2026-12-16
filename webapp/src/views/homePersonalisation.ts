@@ -87,20 +87,29 @@ export function personaliseBoard(
     return true;
   }
 
-  // Consult only the mounted posters of up to three pinned rows, never the automatic hero or unread pages.
-  function pinnedLinks(): Set<string> {
-    const links = new Set<string>();
-    for (const key of selection()) {
-      const body = document.getElementById("rail-body-" + catalogs.indexOf(key));
+  // Index only selected, mounted rows. Later pages append to that row without walking earlier pages.
+  const mountedPins = new Map<string, Set<string>>();
+  function pinnedLinks(): Set<string>[] {
+    const keys = selection();
+    for (const key of mountedPins.keys()) if (!keys.includes(key)) mountedPins.delete(key);
+    for (const key of keys) {
+      if (mountedPins.has(key)) continue;
+      const index = catalogs.indexOf(key);
+      // A repeated definition in one installation shares a stored choice, with no unique mounted row.
+      if (index < 0 || index !== catalogs.lastIndexOf(key)) continue;
+      const body = document.getElementById("rail-body-" + index);
+      const links = new Set<string>();
       for (const card of body?.querySelectorAll("a.poster") ?? []) links.add(card.getAttribute("href") ?? "");
+      mountedPins.set(key, links);
     }
-    return links;
+    return [...mountedPins.values()];
   }
 
   function paintPicks(clicked?: HTMLButtonElement): void {
     const profile = current();
     if (!profile || !section || !picks || !viewer) return;
     if (!viewer.allowsTaste()) {
+      mountedPins.clear();
       picks.innerHTML = "";
       section.hidden = true;
       return;
@@ -110,15 +119,17 @@ export function personaliseBoard(
     const links = Array.from(picks.querySelectorAll<HTMLElement>("a, button"));
     const index = focused ? links.findIndex(link => link === focused) : -1;
     const same = index >= 0 && !clicked ? focused?.getAttribute("href") ?? focused?.getAttribute("data-dismiss-pick") : null;
-    const pins = results.length ? pinnedLinks() : null;
+    const pins = results.length ? pinnedLinks() : [];
     const cards: string[] = [];
     for (const { item, seed } of results) {
       const source = live.get(recommendationKey(seed));
       if (!source || source.item.type !== seed.type || !libraryText(item.id)) continue;
       if (live.has(recommendationKey(item))) continue;
-      if (pins?.size && (item.type === "movie" || item.type === "series") &&
-          /^tt[0-9]{7,10}$/.test(item.id) && /[1-9]/.test(item.id) &&
-          pins.has(hashFor({ name: "detail", type: item.type, id: item.id }))) continue;
+      if (pins.length && (item.type === "movie" || item.type === "series") &&
+          /^tt[0-9]{7,10}$/.test(item.id) && /[1-9]/.test(item.id)) {
+        const href = hashFor({ name: "detail", type: item.type, id: item.id });
+        if (pins.some(links => links.has(href))) continue;
+      }
       const key = pickKey(item);
       if (viewer.choices.dismissed.includes(key)) continue;
       cards.push(`<div class="card-wrap home-pick">${poster(item)}
@@ -139,6 +150,7 @@ export function personaliseBoard(
     metadata.abort();
     metadata = new AbortController();
     results = [];
+    mountedPins.clear();
     paintPicks();
     const profile = current();
     if (!profile || !picks || !viewer?.allowsTaste()) return;
@@ -194,6 +206,7 @@ export function personaliseBoard(
     const featured = selection().includes(catalogs[i]);
     listed.delete(catalogs[i]);
     available.delete(catalogs[i]);
+    mountedPins.delete(catalogs[i]);
     controls();
     paintFeatured();
     if (featured && results.length) paintPicks();
@@ -222,8 +235,12 @@ export function personaliseBoard(
   window.addEventListener("vortx:progress-removed", check);
   return {
     omit,
-    rendered(i: number) {
-      if (results.length && selection().includes(catalogs[i])) paintPicks();
+    rendered(i: number, batch: MetaItem[]) {
+      const key = catalogs[i];
+      if (!results.length || !selection().includes(key) || !current()) return;
+      const links = mountedPins.get(key);
+      if (links) for (const { type, id } of batch) links.add(hashFor({ name: "detail", type, id }));
+      paintPicks();
     },
     offer(i: number, rows: MetaItem[]) {
       if (viewer && !current()) return;

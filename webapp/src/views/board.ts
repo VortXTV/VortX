@@ -171,7 +171,8 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         pressed?.remove();
         failure?.remove();
         failure = undefined;
-        const html = pending.splice(0, 30).map(item => posterCard(item)).join("");
+        const items = pending.splice(0, 30);
+        const html = items.map(item => posterCard(item)).join("");
         if (!painted) {
           body.innerHTML = html;
           painted = !!html;
@@ -183,7 +184,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
           cards.forEach(card => body.appendChild(card));
           if (focused) (cards[0] as HTMLElement)?.focus();
         }
-        if (html) board.rendered(i);
+        if (html) board.rendered(i, items);
         if (!painted) board.omit(i);
         if (pending.length || !pages.done) {
           const button = document.createElement("button");

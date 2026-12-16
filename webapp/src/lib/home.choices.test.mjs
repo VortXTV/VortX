@@ -155,9 +155,17 @@ test("only rendered cards in a featured row can displace an exact movie or serie
   assert.deepEqual(f.picks(), all.slice(1));
   const body = f.el("rail-body-0");
   assert.equal(body.querySelectorAll("a.poster").length, 30);
+  const find = body.querySelectorAll.bind(body);
+  let rescans = 0;
+  body.querySelectorAll = selector => {
+    if (selector === "a.poster") rescans++;
+    return find(selector);
+  };
   body.querySelector(".catalog-more").click();
   await flush();
   assert.deepEqual(f.picks(), all.slice(2));
+  assert.equal(rescans, 0, "appending cards must not reread all earlier pages");
+  body.querySelectorAll = find;
   assert.equal(body.querySelectorAll("a.poster").length, 31);
   f.el("featured-auto").click();
   assert.deepEqual(f.picks(), all);
@@ -166,6 +174,24 @@ test("only rendered cards in a featured row can displace an exact movie or serie
   f.pin(0).closest(".rail-section").querySelector(".rail-hide").click();
   assert.deepEqual(f.picks(), all);
   assert.equal(f.requests.length, before);
+});
+
+test("repeated definitions in one manifest do not prove which row was featured", async () => {
+  const f = await setup(["one"]);
+  const defs = f.addons[0].manifest.catalogs;
+  defs.push({ ...defs[0], name: "Another row" });
+  f.store.toggleLibrary(item("seed"));
+  const first = item("tt1234567"), last = item("tt1234568");
+  f.replies.set("seed", { meta: { ...item("seed"), genres: ["Comedy"] } });
+  f.replies.set("Comedy", { metas: [first, last] });
+  f.replies.set("one", { metas: [first, ...Array.from({ length: 29 }, (_, i) => item("x" + i)), last] });
+  await f.load(); f.enable(); await flush();
+  f.el("rail-body-1").querySelector(".catalog-more").click();
+  await flush();
+  assert.equal(f.el("rail-body-0").querySelectorAll("a.poster").length, 30);
+  assert.equal(f.el("rail-body-1").querySelectorAll("a.poster").length, 31);
+  f.pin(1).click();
+  assert.deepEqual(f.picks(), [first.id, last.id]);
 });
 
 test("late or empty featured rows recover the original approved results without another seed request", async () => {
