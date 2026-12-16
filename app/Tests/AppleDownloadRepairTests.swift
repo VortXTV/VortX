@@ -241,10 +241,20 @@ enum AppleDownloadRepairTests {
         static let resume = DispatchSemaphore(value: 0)
         static let beforeReply = OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
         static let failedStep = OSAllocatedUnfairLock<String?>(initialState: nil)
+        static let holdCreate = OSAllocatedUnfairLock(initialState: false)
+        static let pendingCreate = OSAllocatedUnfairLock<Child?>(initialState: nil)
+        static let cancels = OSAllocatedUnfairLock(initialState: 0)
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
         override func stopLoading() {}
         override func startLoading() {
+            if request.url?.lastPathComponent == "create", Self.holdCreate.withLock({ $0 }) {
+                Self.pendingCreate.withLock { $0 = self }
+                return
+            }
+            deliver()
+        }
+        func deliver() {
             let url = request.url!
             let status: Int, data: Data
             var headers = [String: String]()
@@ -257,6 +267,7 @@ enum AppleDownloadRepairTests {
                 status = 200
                 data = Data(#"{"key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.utf8)
             case "cancel":
+                Self.cancels.withLock { $0 += 1 }
                 let operation = url.deletingLastPathComponent().lastPathComponent
                 if request.value(forHTTPHeaderField: "VortX-Wait-For-Drain") == "1" {
                     Self.waited.withLock { $0 = true }
@@ -347,6 +358,7 @@ enum AppleDownloadRepairTests {
         gate.childStarted(replacement)
         precondition(gate.repairConflict(["nntps://missing:x@news.invalid:563/1"]) == nil)
         gate.end(late, drained: true)
+        gate.createFinished(late)
         gate.childExited(original)
         precondition(gate.repairConflict([alias]) == .awaitingExit,
                      "stale proof or exit from an earlier child cannot clear a reused port")
@@ -493,6 +505,55 @@ enum AppleDownloadRepairTests {
             await UsenetNodeClient.OperationLease.settleCancels()
             gate.childExited(replacement)
         }
+        for mode in ["replace", "between", "same"] {
+            let old = Process(), replacement = Process()
+            gate.childStarted(old)
+            let viewer = OSAllocatedUnfairLock(initialState: true)
+            let prior = Child.cancels.withLock { $0 }
+            Child.holdCreate.withLock { $0 = true }
+            let start = Task.detached {
+                try await UsenetNodeClient.createStream(
+                    endpoint: .init(base: "http://127.0.0.1:11470"), nzbURLs: ["https://index.invalid/nzb"],
+                    servers: [login], session: session, timeout: 8, ownerIsCurrent: { viewer.withLock { $0 } })
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while Child.pendingCreate.withLock({ $0 == nil }) && .now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            guard let held = Child.pendingCreate.withLock({ let held = $0; $0 = nil; return held }) else {
+                preconditionFailure("create was not held before dispatch")
+            }
+            Child.holdCreate.withLock { $0 = false }
+            if mode == "between" { gate.childExited(old) }
+            viewer.withLock { $0 = false }
+            if mode == "between" {
+                UsenetNodeClient.OperationLease.retireAll()
+            } else {
+                while Child.cancels.withLock({ $0 == prior }) && .now < deadline {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                precondition(Child.cancels.withLock { $0 } == prior + 1, "owner loss did not cancel promptly")
+            }
+            await UsenetNodeClient.OperationLease.settleCancels()
+            let pendingConflict = gate.repairConflict([alias])
+            if mode == "replace" { gate.childExited(old) }
+            if mode != "same" { gate.childStarted(replacement) }
+            let during = await attempt([login])
+            held.deliver()
+            do {
+                _ = try await start.value
+                preconditionFailure("late create crossed viewer retirement")
+            } catch is CancellationError {}
+            await UsenetNodeClient.OperationLease.settleCancels()
+            let after = await attempt([login])
+            precondition(mode == "same" ? after.contains("submit") : after.isEmpty,
+                         "old child cancellation cleared a queued create on a replacement")
+            precondition(pendingConflict == .inUse && during.isEmpty,
+                         "a queued request lost its quota before the request completed")
+            gate.childExited(mode == "same" ? old : replacement)
+            precondition(gate.repairConflict([alias]) == nil)
+        }
+        print("PASS owner cancellation stays prompt while Mac repair waits for create and cleanup across restart")
         print("PASS withdrawal cancels starts, reads and stale errors, verified exits retire bound streams")
         print("PASS Mac child replacement blocks late capabilities, creates, action and mounted reads")
         print("PASS Mac child and repair exclusion by provider login, partial overlap, both start orders and uncertain stops")

@@ -12,7 +12,15 @@ enum NativeTransportPolicy {
         private let lock = NSLock()
         private var child: (process: ObjectIdentifier, generation: UUID, published: @Sendable () -> Bool)?
         private var betweenChildren = false
-        private var active: [UUID: (runtime: Runtime, keys: Set<Int>, generation: UUID?, bound: Bool)] = [:]
+        private struct Ticket {
+            let runtime: Runtime
+            let keys: Set<Int>
+            let generation: UUID?
+            var bound = false
+            var createFinished = false
+            var earlyDrain: Bool?
+        }
+        private var active: [UUID: Ticket] = [:]
         private var unconfirmed = Set<Int>()
         private var unknownChild = false
 
@@ -89,7 +97,8 @@ enum NativeTransportPolicy {
 
         func bindStream(_ ticket: UUID) -> Bool {
             lock.withLock {
-                guard let held = active[ticket], held.runtime == .child, currentLocked(held.generation) else { return false }
+                guard let held = active[ticket], held.runtime == .child, held.earlyDrain == nil,
+                      currentLocked(held.generation) else { return false }
                 active[ticket]?.bound = true
                 return true
             }
@@ -101,23 +110,40 @@ enum NativeTransportPolicy {
                 if runtime == .child && !currentLocked(publication) { return nil }
                 guard conflictLocked(runtime, keys) == nil else { return nil }
                 let ticket = UUID()
-                active[ticket] = (runtime, keys, child?.generation, false)
+                active[ticket] = Ticket(runtime: runtime, keys: keys, generation: child?.generation)
                 return ticket
+            }
+        }
+
+        // Cancellation runs in a separate session. Its acknowledgement can
+        // precede a queued create that reaches the next owner of the same port.
+        func createFinished(_ ticket: UUID) {
+            lock.withLock {
+                active[ticket]?.createFinished = true
+                if let drained = active[ticket]?.earlyDrain { releaseLocked(ticket, drained: drained) }
             }
         }
 
         func end(_ ticket: UUID, drained: Bool = false) {
             lock.withLock {
-                guard let held = active.removeValue(forKey: ticket), held.runtime == .child else { return }
-                if let generation = held.generation {
-                    if child == nil { return } // The exact process has exited.
-                    if drained && generation == child?.generation { return }
+                if let held = active[ticket], held.runtime == .child, !held.createFinished {
+                    active[ticket]?.earlyDrain = drained
+                    return
                 }
-                // An old child, missing proof or a reused port cannot establish that
-                // all sockets drained. Keep the login blocked until verified exit.
-                if held.keys.isEmpty { unknownChild = true }
-                unconfirmed.formUnion(held.keys)
+                releaseLocked(ticket, drained: drained)
             }
+        }
+
+        private func releaseLocked(_ ticket: UUID, drained: Bool) {
+            guard let held = active.removeValue(forKey: ticket), held.runtime == .child else { return }
+            if let generation = held.generation {
+                if child == nil { return } // The exact process has exited.
+                if drained && generation == child?.generation { return }
+            }
+            // An old child, missing proof or a reused port cannot establish that
+            // all sockets drained. Keep the login blocked until verified exit.
+            if held.keys.isEmpty { unknownChild = true }
+            unconfirmed.formUnion(held.keys)
         }
     }
     #endif

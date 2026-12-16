@@ -931,6 +931,7 @@ enum UsenetNodeClient {
         guard let ticket = admission.begin(.child, servers: servers, publication: publication) else {
             throw CancellationError()
         }
+        defer { admission.createFinished(ticket) }
         let lease = OperationLease(origin: origin, session: session, ownerIsCurrent: ownerIsCurrent,
                                    transportIsCurrent: transportIsCurrent, waitForDrain: publication != nil) { drained in
             admission.end(ticket, drained: drained)
