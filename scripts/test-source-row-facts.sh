@@ -27,4 +27,5 @@ export SWIFT_MODULE_CACHE_PATH="$dir/mc"
   app/Tests/SourceRowFactsTests.swift \
   app/Tests/SourcePreferenceVectorTests.swift \
   -o "$dir/source-row-facts"
-"$dir/source-row-facts" "$PWD/test/fixtures/source-row-facts-v1.json" "$PWD/test/fixtures/source-preferences-v1.json"
+"$dir/source-row-facts" "$PWD/test/fixtures/source-row-facts-v1.json" "$PWD/test/fixtures/source-preferences-v1.json" \
+  "${1:-$PWD/test/fixtures/source-release-evidence-v1.json}"

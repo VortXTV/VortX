@@ -264,22 +264,26 @@ enum SourceOrderComparison {
         return tokens.joined(separator: " ")
     }
 
-    /// Emit literals only. A bare number may be a count, and "Web" alone may be title text.
+    /// The release parser stays on the host. Only the fixed grade vocabulary leaves it.
     private static func grade(_ stream: CoreStream, confirmed: Set<String>) -> (title: String, cached: Bool) {
         let fields = [stream.name, stream.description, stream.behaviorHints?.filename]
-        let text = StreamRanking.stripTemplateBlobs(fields.compactMap { $0 }.joined(separator: " "))
-            .lowercased().replacingOccurrences(of: "\u{FE0F}", with: "")
+        let raw = StreamRanking.stripTemplateBlobs(fields.compactMap { $0 }.joined(separator: " "))
+        let text = raw.lowercased().replacingOccurrences(of: "\u{FE0F}", with: "")
         func has(_ pattern: String) -> Bool { StreamRanking.boundedMatch(text, pattern) }
-        let height = [2160, 1440, 1080, 720, 576, 540, 480].first {
-            has(#"\#($0)p|[0-9]{3,5}\s*[x×]\s*\#($0)p?"#)
+        let quality = StreamRanking.qualityLabel(stream)
+        var tokens = [quality == "4K" ? "2160p" : quality]
+        switch StreamRanking.sourceGrade(StreamRanking.signature(stream)) {
+        case .remux: tokens.append("Remux")
+        case .bluRay: tokens.append("BluRay")
+        case .webDL:
+            // Keep title-cased "Web" by itself out of the comparison.
+            if has("web[ ._-]?(dl|hd|cap)|amzn[ ._-]web") ||
+                StreamRanking.matches(raw, #"(?<![A-Za-z0-9])WEB(?![A-Za-z0-9])"#) { tokens.append("WEB-DL") }
+        case .webRip: tokens.append("WebRip")
+        case .hdtv: tokens.append("HDTV")
+        case .dvdRip, .tvRip, nil: break
         }
-        var tokens = [height.map { "\($0)p" } ?? (has("4k|uhd") ? "2160p" : "Other")]
-        if has("remux") { tokens.append("Remux") }
-        else if has("blu[ ._-]?ray") { tokens.append("BluRay") }
-        else if has("web[ ._-]?dl") { tokens.append("WEB-DL") }
-        else if has("web[ ._-]?rip") { tokens.append("WebRip") }
-        else if has("hdtv") { tokens.append("HDTV") }
-        if has("dv|dovi|dolby[ ._-]?vision") { tokens.append("DV") }
+        if StreamRanking.isDolbyVisionDisplay(text) { tokens.append("DV") }
         if has(#"hdr10(?:\+|p|plus)"#) { tokens.append("HDR10+") }
         else if has("hdr10") { tokens.append("HDR10") }
         else if has("hdr") { tokens.append("HDR") }

@@ -82,13 +82,77 @@ private func appleFacets(_ stream: CoreStream, addon: String) -> (ranges: [Strin
     return (ranges, codecs)
 }
 
-private func plainPreferences() -> SourcePreferences.Snapshot {
+private struct ReleaseExamples: Decodable {
+    struct Row: Decodable {
+        let text, quality, source: String
+        let tier: Int
+        let dv, hevc: Bool
+    }
+    struct Pair: Decodable {
+        enum Filter: String, Decodable { case all, known, min1080, hdrOnly }
+        let id: String
+        let a, b: Row
+        let filter: Filter
+        let eligible, order, reverseOrder: [String]
+        let best, reverseBest: String?
+    }
+    let schemaVersion: Int
+    let cases: [Pair]
+}
+
+private func checkRelease(_ pair: ReleaseExamples.Pair, _ failures: inout Failures) {
+    let prefs = plainPreferences(filter: pair.filter)
+    let worker = StreamRanking.WorkerPreferences(source: prefs, audioLanguages: [], isKids: false)
+    SourcePreferences.readingOverride.withValue(prefs) {
+        let rows = [("a", pair.a), ("b", pair.b)].map { id, evidence in
+            let row = stream(["name": evidence.text, "url": "https://media.invalid/\(id).mp4"])
+            let key = "\(pair.id).\(id)"
+            let facts = StreamRanking.rowFacts(row)
+            let tags = StreamRanking.flavorTags(row)
+            let tier = StreamRanking.resolutionTierStep(StreamRanking.resolutionRank(row))
+            failures.check(key, "quality", StreamRanking.qualityLabel(row), evidence.quality)
+            failures.check(key, "quality pill", facts.quality ?? "Other", evidence.quality)
+            failures.check(key, "tier", tier, evidence.tier)
+            failures.check(key, "class", StreamRanking.releaseFlavor(row), evidence.source)
+            failures.check(key, "DV", facts.pills.contains("DV"), evidence.dv)
+            failures.check(key, "HEVC", facts.facts.contains("HEVC"), evidence.hevc)
+            let watch = StreamRanking.watchLabel(row).components(separatedBy: " · ")
+            for (label, values) in [("flavour", tags), ("facts", facts.facts), ("watch", watch)] {
+                failures.check(key, label, values.filter { ["Remux", "BluRay", "WEB"].contains($0) },
+                               evidence.source.isEmpty ? [] : [evidence.source])
+            }
+            return row
+        }
+        func id(_ row: CoreStream) -> String {
+            if row == rows[0] { return "a" }
+            if row == rows[1] { return "b" }
+            return "unexpected"
+        }
+        for reversed in [false, true] {
+            let key = pair.id + (reversed ? ".reverse" : ".forward")
+            let expected = reversed ? pair.reverseOrder : pair.order
+            let winner = reversed ? pair.reverseBest : pair.best
+            let streams = reversed ? Array(rows.reversed()) : rows
+            let groups = [CoreStreamSourceGroup(id: "fixture", addon: "fixture", streams: streams)]
+            let visible = StreamRanking.capturedPresentation(groups, preferences: worker, continuity: nil, pin: nil,
+                sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+            let eligible = streams.filter { StreamRanking.passesUserFilters($0) }.map(id)
+            failures.check(key, "eligible", eligible.sorted(), pair.eligible.sorted())
+            failures.check(key, "visible order", visible.0.flatMap(\.streams).map(id), expected)
+            failures.check(key, "Watch Now", visible.1.map(id), winner)
+            failures.check(key, "ranked groups", StreamRanking.rankedGroups(groups).flatMap(\.streams).map(id), expected)
+            failures.check(key, "best", StreamRanking.best(groups).map(id), winner)
+        }
+    }
+}
+
+private func plainPreferences(filter: ReleaseExamples.Pair.Filter = .all) -> SourcePreferences.Snapshot {
     // No preferred source type, so the pick reason holds only the cache part this runner checks.
-    SourcePreferences.Snapshot(useAddonOrder: false, typeOrder: [], noFiltersActive: true,
+    SourcePreferences.Snapshot(useAddonOrder: false, typeOrder: [], noFiltersActive: filter == .all,
         keywordsAreRegex: false, excludeRegex: nil, includeRegex: nil, excludeTerms: [], includeTerms: [],
         preferTerms: [], avoidBehavior: "hide", autoPickBest: false, safetyMode: "off", instantOnly: false,
-        hideDeadTorrents: false, excludeAV1: false, hdrOnly: false, maxResolution: 0, minResolution: 0,
-        hideUnknownResolution: false, preferredAudioOnly: false, maxFileSizeGB: 0)
+        hideDeadTorrents: false, excludeAV1: false, hdrOnly: filter == .hdrOnly, maxResolution: 0,
+        minResolution: filter == .min1080 ? 1080 : 0, hideUnknownResolution: filter == .known, preferredAudioOnly: false, maxFileSizeGB: 0)
 }
 
 private func checkCase(_ item: RowFactsFixture.Case, _ failures: inout Failures) {
@@ -198,6 +262,25 @@ private func checkResolutionMeasurements(_ failures: inout Failures) {
     failures.check("add-on", "disc label", StreamRanking.knownResolution("uhd.bluray.1080p.remux"), 1080)
     failures.check("add-on", "explicit resolution after a count", StreamRanking.knownResolution("seeders: 2160 720p"), 720)
     failures.check("add-on", "count at end", StreamRanking.knownResolution("720p 👤 1080"), 720)
+    failures.check("count", "continuity", StreamRanking.continuityBonus(pooled("720p 2160 seeders"), hint: "2160p"), 0)
+    failures.check("dimensions", "continuity", StreamRanking.continuityBonus(pooled("1920×1080"), hint: "1080p"), 800)
+    failures.check("disc label", "AV1 penalty", StreamRanking.score(pooled("UHD 1080p AV1")), StreamRanking.score(pooled("1080p AV1")))
+    failures.check("disc label", "size penalty", StreamRanking.implausibleForResolution("uhd 1080p 720 mb"), false)
+    failures.check("compact", "bare ranking", StreamRanking.knownResolution("4k 2560x1440"), 1440)
+    failures.check("compact", "leading width", StreamRanking.knownResolution("1440 x 1080"), 1080)
+    failures.check("title", "source grade", StreamRanking.episodeFile(pooled("The Web 1080p HDTV")).grade, .hdtv)
+    failures.check("title", "source bonus", StreamRanking.score(pooled("The Web 1080p HDTV")), StreamRanking.score(pooled("1080p HDTV")))
+    failures.check("compound", "remux", StreamRanking.releaseFlavor(pooled("BDRemux")), "Remux")
+    failures.check("boundaries", "compound", StreamRanking.releaseFlavor(pooled("notremux filmbluray")), "")
+    failures.check("boundaries", "HEVC", StreamRanking.flavorTags(pooled("archivehevc")).contains("HEVC"), false)
+    failures.check("plain DV", "underscores", StreamRanking.flavorTags(pooled("Film_DV_1080p")).contains("DV"), true)
+    failures.check("columns", "count then size", StreamRanking.knownResolution("720p 2160 seeders 960 mb"), 720)
+    failures.check("columns", "count then decimal size", StreamRanking.knownResolution("1080 2160 peers 1.5 gb"), 1080)
+    failures.check("columns", "count then dimensions", StreamRanking.knownResolution("720p 2160 seeders 1280 x 720"), 720)
+    let profile = stream(["name": "1080p x264 p5", "url": "https://media.invalid/profile.mp4"])
+    let choice = [CoreStreamSourceGroup(id: "picker", addon: "fixture", streams: [profile])]
+    failures.check("picker", "profile by itself", StreamRanking.qualityOptions(choice).first?.label, "1080p")
+    failures.check("picker", "profile variant", StreamRanking.variantOptions(choice, tier: "1080p").first?.label, "Standard")
     let largeCount = String(repeating: "9", count: 80) + "21607"
     failures.check("add-on", "long count", StreamRanking.implausibleForResolution("720p 200 mb 👤 " + largeCount), false)
     failures.check("add-on", "AV1 penalty", StreamRanking.score(pooled("720p AV1 👤 2160")), StreamRanking.score(pooled("720p AV1 👤 2159")))
@@ -410,8 +493,8 @@ private func checkReuse(_ failures: inout Failures) {
 
 @main enum SourceRowFactsTests {
     static func main() throws {
-        guard CommandLine.arguments.count == 3 else {
-            print("usage: source-row-facts <source-row-facts-v1.json> <source-preferences-v1.json>")
+        guard CommandLine.arguments.count == 4 else {
+            print("usage: source-row-facts <source-row-facts-v1.json> <source-preferences-v1.json> <source-release-evidence-v1.json>")
             exit(2)
         }
         let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -437,6 +520,10 @@ private func checkReuse(_ failures: inout Failures) {
             failures.check("dv \"\(item.text)\"", "display", StreamRanking.isDolbyVisionDisplay(item.text), item.display)
         }
         checkLiterals(&failures)
+        let releases = try JSONDecoder().decode(ReleaseExamples.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[3])))
+        failures.check("releases", "schema", releases.schemaVersion, 1)
+        failures.check("releases", "nonempty", releases.cases.isEmpty, false)
+        for pair in releases.cases { checkRelease(pair, &failures) }
         // The shared Hide, Require and Prefer words and audio language vectors, through the same ranker.
         let vectors = try SourcePreferenceVectors.run(URL(fileURLWithPath: CommandLine.arguments[2]))
         let lines = failures.lines + vectors.failures
@@ -445,6 +532,6 @@ private func checkReuse(_ failures: inout Failures) {
             print("FAILED \(lines.count) checks over \(cases.count) cases and \(vectors.cases) preference vectors")
             exit(1)
         }
-        print("PASS \(cases.count) cases, \(fixture.displayDolbyVision.count) Dolby Vision texts, \(vectors.cases) preference vectors")
+        print("PASS \(releases.cases.count) release pairs both ways, \(cases.count) cases, \(fixture.displayDolbyVision.count) Dolby Vision texts, \(vectors.cases) preference vectors")
     }
 }

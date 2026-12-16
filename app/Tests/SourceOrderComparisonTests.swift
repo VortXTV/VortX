@@ -217,7 +217,11 @@ struct VortxCABI: VortxRuntimeABI {
                       ("720p 2160 seeds", "720p"), ("1024×576 H264", "576p H.264"),
                       ("960 x 540 AV1", "540p AV1"), ("UHD {720p}", "2160p"),
                       ("4K HDTV Web", "2160p HDTV"), ("uhd hdr10", "2160p HDR10"),
-                      ("x1080p 540 seeds", "Other"), ("480p HDR avc", "480p HDR H.264")]
+                      ("x1080p 540 seeds", "Other"), ("480p HDR avc", "480p HDR H.264"),
+                      ("Edition.1440.AMZN.WEB", "1440p WEB-DL"), ("UHD 1080 2160 seeders", "1080p"),
+                      ("720 × 576 HDTV", "576p HDTV"), ("540p WEBHD", "540p WEB-DL"),
+                      ("BDRemux DVHDR", "Other Remux DV"), ("Film.1080p.BDRip", "1080p BluRay"),
+                      ("1080p WEB", "1080p WEB-DL"), ("2160p P7 FEL", "2160p DV")]
         for episode in [false, true] {
             for examples in [vectors, extras] {
                 let streams = try examples.enumerated().map { try row($0.element.0, file: $0.offset) }

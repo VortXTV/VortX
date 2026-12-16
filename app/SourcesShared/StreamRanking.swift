@@ -232,17 +232,35 @@ enum StreamRanking {
             case .tvRip: -300
             }
         }
+
+        var displayTag: String? {
+            switch self {
+            case .remux: "Remux"
+            case .bluRay: "BluRay"
+            case .webDL, .webRip: "WEB"
+            case .hdtv, .dvdRip, .tvRip: nil
+            }
+        }
     }
 
-    private static func sourceGrade(_ text: String) -> SourceGrade? {
-        if text.contains("remux") { return .remux }
-        if text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, #"b[dr][ .\-_]?rip"#) { return .bluRay }
-        if boundedMatch(text, #"web[ .\-_]?dl"#) { return .webDL }
-        if boundedMatch(text, #"web[ .\-_]?rip"#) { return .webRip }
-        if boundedMatch(text, "web") { return .webDL }
-        if text.contains("hdtv") { return .hdtv }
-        if boundedMatch(text, #"dvd[ .\-_]?rip"#) { return .dvdRip }
-        if text.contains("tvrip") || text.contains("satrip") || boundedMatch(text, "pdtv") { return .tvRip }
+    /// The same release class drives the score, pin, badges and quality picker.
+    /// A broadcast marker outweighs a lone "Web" in the title. Explicit WEB-DL and WEBRip still win.
+    private static let gradePatterns: [(SourceGrade, NSRegularExpression?)] = [
+        (.remux, #"(?:bd|uhd|blu[ ._-]?ray)?remux"#),
+        (.bluRay, #"blu[ ._-]?ray|b[dr][ ._-]?rip"#),
+        (.webDL, #"web[ ._-]?(?:dl|hd|cap)"#),
+        (.webRip, #"web[ ._-]?rip"#),
+        (.hdtv, "hdtv"),
+        (.dvdRip, #"dvd[ ._-]?rip"#),
+        (.tvRip, "tvrip|satrip|pdtv"),
+        (.webDL, "web")
+    ].map { ($0, regex(boundedPattern($1))) }
+
+    static func sourceGrade(_ text: String) -> SourceGrade? {
+        let range = NSRange(text.startIndex..., in: text)
+        for (grade, pattern) in gradePatterns {
+            if pattern?.firstMatch(in: text, range: range) != nil { return grade }
+        }
         return nil
     }
 
@@ -301,13 +319,12 @@ enum StreamRanking {
 
     private static func continuityBonus(text: String, hint: String) -> Int {
         var bonus = 0
-        let release = resolutionText(hint)
-        for res in ["2160", "1080", "720"] where boundedMatch(release, "\(res)p?") {
-            if boundedMatch(resolutionText(text), "\(res)p?") { bonus += 800 }
-            break
+        if let height = explicitResolution(hint), [4000, 1080, 720].contains(height),
+           explicitResolution(text) == height { bonus += 800 }
+        if let tag = sourceGrade(hint)?.displayTag, sourceGrade(text)?.displayTag == tag {
+            if tag == "Remux" { bonus += 500 }
+            else if tag == "WEB" { bonus += 300 }
         }
-        if hint.contains("remux"), text.contains("remux") { bonus += 500 }
-        else if hint.contains("web"), text.contains("web") { bonus += 300 }
         let hdrTokens = ["hdr", "dovi", "dolby vision", "dolbyvision"]
         if hdrTokens.contains(where: hint.contains), hdrTokens.contains(where: text.contains) { bonus += 300 }
         return bonus
@@ -445,11 +462,7 @@ enum StreamRanking {
 
     /// Coarse release flavor for a pin's human label only: Remux > BluRay > WEB, "" when none is tagged.
     static func releaseFlavor(_ s: CoreStream) -> String {
-        let text = qualityText(s)
-        if text.contains("remux") { return "Remux" }
-        if text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, #"b[dr][ .\-_]?rip"#) { return "BluRay" }
-        if boundedMatch(text, "web") { return "WEB" }
-        return ""
+        sourceGrade(qualityText(s))?.displayTag ?? ""
     }
 
     /// best() with the continuity and bingeGroup bonuses applied on top of the base
@@ -826,7 +839,8 @@ enum StreamRanking {
     private static func computeScore(_ s: CoreStream, debridCachedHashes: Set<String> = [],
                                      preferredAudioLanguages: Set<String>, preferences: ScorePreferences) -> Int {
         let text = qualityText(s)
-        var score = resolution(text)
+        let height = resolution(text)
+        var score = height
         // Source ladder: STRICT and the dominant WITHIN-resolution key (issue #68, a remux must beat
         // a bigger WEB-DL). The gaps (remux->bluray 80, bluray->web 75) both exceed the most a lower
         // source can earn from features + size (56 + 12 = 68), so source type strictly outranks them.
@@ -868,8 +882,7 @@ enum StreamRanking {
         // Apple TV has no AV1 hardware decode on any model, so 4K AV1 lands on software decode
         // and struggles; 1080p AV1 is fine but still worth a nudge toward HEVC/H.264 peers.
         if boundedMatch(text, "av1") {
-            let label = resolutionText(text)
-            score -= (label.contains("2160") || label.contains("4k") || label.contains("uhd")) ? 1500 : 150
+            score -= height == 4000 ? 1500 : 150
         }
         // 3D releases render as a split frame on a flat TV. Bare "sbs" is NOT matched: it is
         // also a broadcaster tag on perfectly flat TV releases; the 3D forms below suffice.
@@ -985,10 +998,8 @@ enum StreamRanking {
             return "Upscaled"
         }
         // Bare tokens: honoured only when nothing marks the release as a real source.
-        // Substring checks for remux/bluray on purpose: compounds like BDRemux must count.
-        let hasGoodSource = text.contains("remux") || text.contains("bluray") || text.contains("blu-ray")
-            || boundedMatch(text, #"b[dr][ .\-_]?rip|web[ .\-_]?(dl|rip)?|hdtv|dvd[ .\-_]?rip"#)
-        guard !hasGoodSource else { return nil }
+        guard boundedMatch(text, "cam|ts|scr") else { return nil }
+        if let grade = sourceGrade(text), grade != .tvRip { return nil }
         if boundedMatch(text, "cam") { return "CAM" }
         if boundedMatch(text, "ts") { return "TS" }
         if boundedMatch(text, "scr") { return "SCR" }
@@ -1201,13 +1212,13 @@ enum StreamRanking {
         // SxxEyy token (or "season"/"episode") is the only content-type signal in the stream text.
         let isEpisode = firstMatch(text, #"s\d{1,2}[ ._-]?e\d{1,2}"#) != nil
             || text.contains("season") || text.contains("episode")
-        let label = resolutionText(text)
-        if label.contains("2160") || boundedMatch(label, "4k") || boundedMatch(label, "uhd") {
+        let height = knownResolution(text)
+        if height == 4000 {
             // A real 4K movie is multi-GB; a 4K episode is hundreds of MB. A 720p file merely TAGGED 4K
             // (the "200 MB 4K" case) sits far below these floors and is distrusted.
             return mb < (isEpisode ? 700 : 1800)
         }
-        if boundedMatch(label, "1080p?") {
+        if height == 1080 {
             return mb < (isEpisode ? 150 : 600)   // a 1080p feature/episode below this is not real video
         }
         return false           // 720p and below: small files are legitimately common
@@ -1411,8 +1422,7 @@ enum StreamRanking {
         if prefs.hideDeadTorrents, sourceType(s, text) == .torrent,
            let seeders = seederCount(text), seeders == 0 { return false }               // explicitly-dead swarm
         if prefs.excludeAV1, boundedMatch(text, "av1") { return false }                 // no Apple AV1 hw decode
-        if prefs.hdrOnly, !(text.contains("hdr") || text.contains("dolby vision")
-            || text.contains("dolbyvision") || text.contains("dovi")) { return false }
+        if prefs.hdrOnly, !text.contains("hdr"), !isDolbyVisionDisplay(text) { return false }
         if prefs.maxResolution > 0, resolution(text) > prefs.maxResolution { return false }  // cap known resolutions
         if prefs.minResolution > 0, let res = knownResolution(text),
            res < prefs.minResolution { return false }   // floor KNOWN resolutions; unlabelled sources are kept (#117)
@@ -1735,14 +1745,12 @@ enum StreamRanking {
         for s in playable {
             let t = qualityText(s)
             var tags = [qualityLabel(s)]
-            if StreamRanking.isDolbyVision(t) {
+            if isDolbyVisionDisplay(t) {
                 tags.append("Dolby Vision")
             } else if t.contains("hdr") {
                 tags.append("HDR")
             }
-            if t.contains("remux") { tags.append("Remux") }
-            else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
-            else if t.contains("web") { tags.append("WEB") }
+            if let tag = sourceGrade(t)?.displayTag { tags.append(tag) }
             if t.contains("atmos") { tags.append("Atmos") }
             else if t.contains("truehd") { tags.append("TrueHD") }
             else if t.contains("dts-hd") || t.contains("dts hd") { tags.append("DTS-HD") }
@@ -1777,14 +1785,12 @@ enum StreamRanking {
             let s = pair.stream
             let t = qualityText(s)
             var tags: [String] = []
-            if StreamRanking.isDolbyVision(t) {
+            if isDolbyVisionDisplay(t) {
                 tags.append("Dolby Vision")
             } else if t.contains("hdr") {
                 tags.append("HDR")
             }
-            if t.contains("remux") { tags.append("Remux") }
-            else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
-            else if t.contains("web") { tags.append("WEB") }
+            if let tag = sourceGrade(t)?.displayTag { tags.append(tag) }
             if t.contains("atmos") { tags.append("Atmos") }
             else if t.contains("truehd") { tags.append("TrueHD") }
             else if t.contains("dts-hd") || t.contains("dts hd") { tags.append("DTS-HD") }
@@ -1835,9 +1841,7 @@ enum StreamRanking {
         let t = qualityText(s)
         var tags: [String] = []
         // Source / encode
-        if t.contains("remux") { tags.append("Remux") }
-        else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
-        else if boundedMatch(t, webClass) { tags.append("WEB") }
+        if let tag = sourceGrade(t)?.displayTag { tags.append(tag) }
         // HDR formats are layered (Dolby Vision often sits over an HDR10 base), so they're additive
         // rather than exclusive, mirrors Stremio's "HDR10 | DV | HDR" line.
         // The DV tag uses the display test, not the router's wide `isDolbyVision`, so a bare profile token
@@ -1861,10 +1865,10 @@ enum StreamRanking {
         if matches(t, #"(?<![0-9])7\.1(?![0-9])(?!\s*(gb|gib|mb|mib))"#) { tags.append("7.1") }
         else if matches(t, #"(?<![0-9])5\.1(?![0-9])(?!\s*(gb|gib|mb|mib))"#) { tags.append("5.1") }
         // Video codec
-        if t.contains("hevc") || t.contains("x265") || t.contains("h265") || t.contains("h.265") { tags.append("HEVC") }
+        if boundedMatch(t, #"hevc|[xh]\.?265"#) { tags.append("HEVC") }
         // A whole token, as ranking and Hide AV1 read it: "SVT-AV1" is AV1, the dav1d decoder's name is not.
         else if boundedMatch(t, "av1") { tags.append("AV1") }
-        else if t.contains("x264") || t.contains("h264") || t.contains("h.264") || boundedMatch(t, "avc") {
+        else if boundedMatch(t, #"[xh]\.?264|avc"#) {
             tags.append("H.264")
         }
         // The viewer's own media server plays directly from their server, so it reads Direct, never Cached.
@@ -1875,9 +1879,6 @@ enum StreamRanking {
         if let junk = junkClass(t) { tags.append(junk) }
         return (tags, marker == true)
     }
-
-    /// WEB, WEB-DL, WEBRip, WEBHD or WEBCap as a whole token, so a name such as Webster is not a WEB release.
-    private static let webClass = #"web[ .\-_]?(dl|rip|hd|cap)?"#
 
     /// The parsed file size ("12.4 GB" / "850 MB"), or nil when the add-on didn't advertise one.
     static func sizeText(_ s: CoreStream) -> String? {
@@ -2141,14 +2142,18 @@ enum StreamRanking {
 
     /// A bare number can label a resolution, but it can also be a file size or a seeder count.
     /// Keep the measurements in the original text for their own filters and scoring.
-    private static let resolutionMeasurements: NSRegularExpression? = {
-        let count = #"(?:👤\uFE0F?[:\h]*|(?<![a-z0-9])seed(?:er)?s?\h*:\h*)[0-9]+(?![a-z0-9])"#
-        let size = #"(?<![a-z0-9])[0-9]+(?:\.[0-9]+)?\h*[gm]i?b(?![a-z0-9])"#
-        return regex("(?i)\(count)|\(size)")
+    private static let resolutionMeasurements: [NSRegularExpression] = {
+        let column = #"(?:seed(?:er)?s?|peers?|leech(?:er)?s?)"#
+        // Remove sizes first so "2160 seeders 960 MB" cannot report 960 seeders and 4K.
+        // Read labelled counts before suffixes so "1080 Seeds 2160" preserves the bare 1080.
+        return [
+            #"(?<![a-z0-9])[0-9]+(?:\.[0-9]+)?\s*[gm]i?b(?![a-z0-9])"#,
+            #"(?:👤\uFE0F?|(?<![a-z0-9])\#(column))\s*(?:[:=]\s*)?[0-9]+(?![a-z0-9])"#,
+            #"(?<![a-z0-9])[0-9]+\s*\#(column)(?![a-z0-9])"#
+        ].compactMap { regex("(?i)" + $0) }
     }()
-
     private static let heights = [2160, 1440, 1080, 720, 576, 540, 480]
-    private static let heightPatterns = heights.map { ($0, regex(boundedPattern("\($0)p?"))) }
+    private static let heightPattern = regex(boundedPattern(#"(?:[0-9]{3,5}\s*[x×]\s*)?(2160|1440|1080|720|576|540|480)p?"#))
 
     /// Most labels have an explicit 'p' suffix and ordinary measurements. Only run
     /// the measurement regex when a number could change a resolution decision.
@@ -2156,9 +2161,7 @@ enum StreamRanking {
         var digits = 0
         for byte in text.utf8 {
             if (48...57).contains(byte) {
-                // The AV1 and small-file checks also recognise 2160 inside a longer
-                // number. Keep the last four digits even for an unbounded input.
-                if digits == 2160 { return true }
+                // Keep at most four digits even for an arbitrarily large count.
                 digits = (digits % 1000) * 10 + Int(byte - 48)
             } else if digits != 0 {
                 if byte != 112, heights.contains(digits) { return true } // ASCII p
@@ -2170,9 +2173,9 @@ enum StreamRanking {
 
     private static func resolutionText(_ text: String) -> String {
         guard mayMeasureHeight(text) else { return text }
-        return resolutionMeasurements?.stringByReplacingMatches(
-            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " "
-        ) ?? text
+        return resolutionMeasurements.reduce(text) { label, pattern in
+            pattern.stringByReplacingMatches(in: label, range: NSRange(label.startIndex..., in: label), withTemplate: " ")
+        }
     }
 
     /// Explicit numeric resolution token ("1080p", "2160p", ...) parsed boundary-checked.
@@ -2182,10 +2185,15 @@ enum StreamRanking {
     private static func explicitResolution(_ t: String) -> Int? {
         let label = resolutionText(t)
         let range = NSRange(label.startIndex..., in: label)
-        for (height, pattern) in heightPatterns {
-            if pattern?.firstMatch(in: label, range: range) != nil { return height == 2160 ? 4000 : height }
+        // Consume the whole dimension so the width in "720 × 576" is never a second height.
+        var highest = 0
+        heightPattern?.enumerateMatches(in: label, range: range) { match, _, stop in
+            guard let match, let digits = Range(match.range(at: 1), in: label),
+                  let height = Int(label[digits]) else { return }
+            highest = max(highest, height)
+            if highest == 2160 { stop.pointee = true }
         }
-        return nil
+        return highest == 0 ? nil : (highest == 2160 ? 4000 : highest)
     }
 
     /// A short resolution tag for the Watch-Now button ("4K" / "1080p" / …), or "Other" when the
@@ -2215,9 +2223,7 @@ enum StreamRanking {
         var tags = [qualityLabel(s)]
         if isDolbyVisionDisplay(t) { tags.append("DV") }
         else if t.contains("hdr") { tags.append("HDR") }
-        if t.contains("remux") { tags.append("Remux") }
-        else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
-        else if boundedMatch(t, webClass) { tags.append("WEB") }
+        if let tag = sourceGrade(t)?.displayTag { tags.append(tag) }
         if s.mediaServerSelectionID != nil, let name = s.name { tags.append(name) }
         return tags.joined(separator: " · ")
     }
@@ -2276,7 +2282,7 @@ enum StreamRanking {
     /// with its FEL / MEL layer ("p7 fel"), so "x264 p5", "| p8" or "s01e05.p7" never draw a DV pill. Routing
     /// and the ranking bonus keep `isDolbyVision`, where a false positive is harmless.
     static func isDolbyVisionDisplay(_ text: String) -> Bool {
-        matches(text.lowercased(), #"(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bdv[ ._-]?p?[578]\b|\bp(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)\b)"#)
+        boundedMatch(text.lowercased(), #"dolby[ ._-]?vision|dovi(?:hdr)?|dv(?:hdr)?|bl\+?rpu|dv[ ._-]?p?[578]|p(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)"#)
     }
 
     private static func qualityText(_ s: CoreStream) -> String {
