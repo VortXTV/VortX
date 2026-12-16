@@ -956,3 +956,41 @@ test("no frame extraction when the browser requests reduced data, and no thumbna
     else delete navigator.connection;
   }
 });
+
+test("denied receiver inspection and partial event surfaces leave ordinary web playback usable", () => {
+  Object.defineProperty(FakeVideo.prototype, "remote", { configurable: true, get() { throw new DOMException("Denied", "SecurityError"); } });
+  try {
+    withScrubFrames(({ ui, sample, scrub, draws }) => {
+      sample(600);
+      scrub("pointermove", 602);
+      assert.deepEqual(draws, []);
+      ui.host.querySelector("#pl-play").click();
+      assert.equal(ui.video.paused, true);
+    });
+  } finally { delete FakeVideo.prototype.remote; }
+  withScrubFrames(({ sample, draws }) => {
+    sample(600);
+    assert.deepEqual(draws, []);
+  }, { media: { remote: { state: "disconnected", addEventListener: "unavailable" } } });
+});
+
+test("foreign storage updates preserve a frame while a receiver replacement retires the observed output", () => {
+  const remote = new EventTarget();
+  remote.state = "disconnected";
+  const removed = [];
+  remote.removeEventListener = (name, fn) => {
+    removed.push(name);
+    EventTarget.prototype.removeEventListener.call(remote,name,fn);
+  };
+  withScrubFrames(({ ui, frame, sample, scrub }) => {
+    sample(600);
+    const storage = Object.assign(new Event("storage"), {key:"vortx.web.progress.v1"});
+    window.dispatchEvent(storage);
+    scrub("pointermove", 605);
+    assert.equal(frame.hidden, false);
+    ui.video.remote = Object.assign(new EventTarget(), { state:"disconnected" });
+    scrub("pointermove", 605);
+    assert.equal(frame.hidden, true);
+  }, { media: { remote } });
+  assert.ok(removed.filter(name => name === "connecting").length >= 2);
+});

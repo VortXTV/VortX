@@ -1745,9 +1745,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!disposed && !wasReady && !speedReady && openMenu === "settings" && !speed.current()) buildSettingsMenu();
   };
   const refreshViewer = (event: StorageEvent) => {
-    refreshOutput();
     if (viewerStorageChanged(event) || event.key?.startsWith("vortx.web.addons.v1") ||
-        event.key?.startsWith("vortx.web.addon-order.")) scaling?.retire();
+        event.key?.startsWith("vortx.web.addon-order.")) {
+      refreshOutput();
+      scaling?.retire();
+    }
     if (event.key?.startsWith("vortx.web.saved-moments.") || event.key?.startsWith("vortx.web.addons.v1")) refreshMoments();
     if (event.key?.startsWith("vortx.web.addons.v1") || event.key?.startsWith("vortx.web.addon-order.")) renderChannels();
     if (!viewerStorageChanged(event)) return;

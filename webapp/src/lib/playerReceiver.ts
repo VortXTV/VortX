@@ -43,7 +43,9 @@ export function mountReceiver(video: HTMLVideoElement, button: HTMLButtonElement
     watch = undefined;
     button.hidden = button.disabled = true;
     if (!old) return;
-    for (const event of events) old.remote.removeEventListener(event, render);
+    for (const event of events) {
+      try { old.remote.removeEventListener(event, render); } catch { /* Detached output. */ }
+    }
     if (old.id !== undefined) cancel(old.remote, old.id);
   }
   function render() {
@@ -108,4 +110,30 @@ export function mountReceiver(video: HTMLVideoElement, button: HTMLButtonElement
     for (const event of stopEvents) video.removeEventListener(event, stop);
     video.removeEventListener("encrypted", protect);
   } };
+}
+
+/** A browser may expose a denied getter or only part of Remote Playback. Keep the
+ *  exact listener target for disposal, and leave uncertain output to the browser. */
+export function observeOutput(video: HTMLVideoElement, changed: () => void) {
+  const events = ["connecting", "connect", "disconnect"];
+  let remote: RemotePlayback | undefined;
+  let blocked = false;
+  function dispose() {
+    blocked = true;
+    for (const event of events) {
+      try { remote?.removeEventListener(event, changed); } catch { /* Detached output. */ }
+    }
+  }
+  try {
+    remote = video.remote;
+    if (remote && typeof remote.removeEventListener !== "function") blocked = true;
+    else for (const event of events) remote?.addEventListener(event, changed);
+  } catch { dispose(); }
+  return {
+    local() {
+      try { return !blocked && remote === video.remote && (!remote || remote.state === "disconnected"); }
+      catch { return false; }
+    },
+    dispose,
+  };
 }

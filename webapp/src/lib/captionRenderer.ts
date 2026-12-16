@@ -1,3 +1,4 @@
+import { observeOutput } from "./playerReceiver";
 import { paint, type CaptionLook, type captionEditor } from "./captionStyle";
 import { onSessionAuthority } from "./vault";
 import { onProfilesChange } from "./profiles";
@@ -30,8 +31,8 @@ export function mountCaptions(video: HTMLVideoElement, stage: HTMLElement, edito
   let disposed = false, updating = false, style = editor.look(), status = "";
   let available = editor.current();
   let track: TextTrack | undefined;
-  const remote = video.remote;
-  const external = () => remote?.state === "connected" || document.pictureInPictureElement === video ||
+  const output = observeOutput(video, refresh);
+  const external = () => !output.local() || document.pictureInPictureElement === video ||
     (video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean }).webkitDisplayingFullscreen;
   function restore() {
     if (!borrowed) return;
@@ -99,7 +100,6 @@ export function mountCaptions(video: HTMLVideoElement, stage: HTMLElement, edito
     [video, "loadedmetadata"], [video, "resize"], [video, "enterpictureinpicture"], [video, "leavepictureinpicture"],
     [video, "webkitbeginfullscreen"], [video, "webkitendfullscreen"],
   ];
-  if (remote) listeners.push([remote, "connect"], [remote, "disconnect"]);
   for (const [target, event] of listeners) target.addEventListener?.(event, refresh);
   const size = typeof ResizeObserver === "function" ? new ResizeObserver(positionIfCurrent) : null;
   size?.observe(video);
@@ -112,6 +112,7 @@ export function mountCaptions(video: HTMLVideoElement, stage: HTMLElement, edito
       size?.disconnect();
       offProfile();
       offAccount();
+      output.dispose();
       track?.removeEventListener?.("cuechange", positionIfCurrent);
       for (const [target, event] of listeners) target.removeEventListener?.(event, refresh);
       restore();

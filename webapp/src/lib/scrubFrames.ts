@@ -1,3 +1,4 @@
+import { observeOutput } from "./playerReceiver";
 import type { MomentSource } from "./savedMoments";
 
 // One 8 × 8 sheet of small, already presented pictures. No extra player, seeks, readback,
@@ -27,7 +28,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     const link = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
     return !link?.saveData && !blocked && video.isConnected && !document.hidden && !video.error && !video.ended &&
       video.src === address && video.currentSrc === address && !video.srcObject && !video.mediaKeys &&
-      (!video.remote || video.remote.state === "disconnected") && document.pictureInPictureElement !== video &&
+      output.local() && document.pictureInPictureElement !== video &&
       Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0 && video.videoHeight > 0;
   }
   const interval = () => Math.max(1, video.duration / (SIDE * SIDE));
@@ -74,8 +75,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   for (const event of reset) video.addEventListener(event, clear);
   video.addEventListener("encrypted", retire);
   video.addEventListener("timeupdate", capture);
-  video.remote?.addEventListener?.("connecting", clear);
-  video.remote?.addEventListener?.("connect", clear);
+  const output = observeOutput(video, clear);
   document.addEventListener("visibilitychange", clear);
   window.addEventListener?.("pagehide", clear);
   return { show, hide, clear, dispose() {
@@ -83,8 +83,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     for (const event of reset) video.removeEventListener(event, clear);
     video.removeEventListener("encrypted", retire);
     video.removeEventListener("timeupdate", capture);
-    video.remote?.removeEventListener?.("connecting", clear);
-    video.remote?.removeEventListener?.("connect", clear);
+    output.dispose();
     document.removeEventListener("visibilitychange", clear);
     window.removeEventListener?.("pagehide", clear);
   } };
