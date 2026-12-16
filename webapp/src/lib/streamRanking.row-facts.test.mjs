@@ -252,3 +252,17 @@ test("continuity rejects conflicting video heights and ignores unrelated measure
   assert.deepEqual(facts("2160\nMB"), facts(""));
   for (const claim of ["1080p", "3840x2160", "360i", "UHD"]) assert.equal(facts(claim), null, claim);
 });
+
+test("variant labels only append a size supplied in one field", () => {
+  const label = (title) => ranking.variantOptions([{ streams: [{ name: "1080", title }] }], "1080p")[0].label;
+  assert.equal(label("GB WEB"), "WEB");
+  assert.equal(label("2.50 GiB WEB"), "WEB  ·  2.50 GB");
+});
+
+test("a zero in a separate field cannot complete a dead torrent claim", () => {
+  const torrent = { infoHash: "a".repeat(40) };
+  const split = [{ ...torrent, name: "👤", title: "0" }, { ...torrent, title: "Part 0", description: "seeders" }];
+  const rows = [...split, { ...torrent, title: "👤 0" }, { ...torrent, title: "0 seeders" }];
+  const settings = { hideDeadTorrents: true, hideWords: "", requireWords: "" };
+  assert.deepEqual(ranking.applyStreamFilters([{ streams: rows }], settings)[0].streams, split);
+});

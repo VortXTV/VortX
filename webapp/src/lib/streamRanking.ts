@@ -591,7 +591,7 @@ export function variantOptions(
   }
   return Object.entries(bestByKey)
     .map(([key, v]) => {
-      const sizeMatch = qualityText(v.stream).match(/(\d+(?:\.\d+)?)\s*(gb|gib)/);
+      const sizeMatch = measurementText(v.stream).match(/(\d+(?:\.\d+)?)\s*(gb|gib)/);
       const size = sizeMatch ? sizeMatch[0].toUpperCase().replace("GIB", "GB") : null;
       return { label: size ? `${key}  ·  ${size}` : key, stream: v.stream };
     })
@@ -1113,8 +1113,9 @@ function isHDRish(t: string): boolean {
 
 /** A torrent source advertising zero seeders (so it would never start). Torrents are unplayable on web
  *  regardless, but this still prunes them from the surfaced (greyed) list when the user asks. */
-function isDeadTorrent(s: Stream, t: string): boolean {
+function isDeadTorrent(s: Stream): boolean {
   if (!isTorrent(s)) return false;
+  const t = measurementText(s);
   return /(?<![a-z0-9])0\s*(?:seed|seeds|seeders|peers)(?![a-z0-9])/.test(t) || /👤\s*0(?![0-9])/.test(t);
 }
 
@@ -1263,7 +1264,7 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
     const t = qualityText(stream);
     if (s.directLinksOnly && isTorrent(stream)) return false;
     if (s.instantOnly && !linkAvailability(stream)) return false;
-    if (s.hideDeadTorrents && isDeadTorrent(stream, t)) return false;
+    if (s.hideDeadTorrents && isDeadTorrent(stream)) return false;
     if (s.hdrOnly && !isHDRish(t)) return false;
     if (s.hideAV1 && isAV1(t)) return false;
     if (s.safetyFilter !== "off" && CAM_RE.test(t)) return false;
