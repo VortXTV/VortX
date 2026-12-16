@@ -203,10 +203,10 @@ test("source rows show quality, add-on, TORRENT, link, range and audio pills, th
   };
   inOrder(rows[0], ['<span class="qtag qtag-res">4K</span>', '<span class="badge">HARBOR &lt;B&gt;</span>',
     '<span class="badge badge-torrent">TORRENT</span>', '<span class="qtag">DV</span>', '<span class="qtag">HDR10+</span>',
-    '<span class="qtag">ATMOS 5.1</span>', '<span class="stream-facts">WEB · HEVC · 18.4 GB · 212 seeders · EN ES</span>',
+    '<span class="qtag">ATMOS 5.1</span>', '<span class="stream-facts">WEB · HEVC · 18.4 GB · EN ES</span>',
     '<div class="stream-name">Harborline</div>']);
   assert.doesNotMatch(rows[0], /qtag-cached/);
-  assert.match(rows[0], /aria-label="4K, Harbor &lt;b&gt;, Torrent, Dolby Vision, HDR10 plus, Dolby Atmos 5\.1, web, HEVC, 18\.4 gigabytes, 212 seeders, English, Spanish, Harborline, Saltwater/);
+  assert.match(rows[0], /aria-label="4K, Harbor &lt;b&gt;, Torrent, Dolby Vision, HDR10 plus, Dolby Atmos 5\.1, web, HEVC, 18\.4 gigabytes, English, Spanish, Harborline, Saltwater/);
   // An unknown quality draws no quality pill; a junk word takes the audio pill's place.
   assert.doesNotMatch(rows[1], /qtag-res/);
   inOrder(rows[1], ['<span class="badge">HARBOR &lt;B&gt;</span>', '<span class="qtag">Web link</span>',
@@ -777,7 +777,7 @@ test("the Quality picker offers and plays the preferred release for a flavour", 
   });
 });
 
-test("a source row announces a supported uncached swarm count only with unambiguous positive evidence", async t => {
+test("no web cache miss, provider claim or authored count proves a fresh uncached swarm", async t => {
   const location = globalThis.location;
   globalThis.location = { origin: "https://web.vortx.tv" };
   t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
@@ -790,6 +790,7 @@ test("a source row announces a supported uncached swarm count only with unambigu
       "Seeders: 7","Seeders: 8","Seeders: 9","unknown","Seeders: 11","NZB Usenet Seeders: 12",
       "RealDebrid Seeders: 13","Seeders: 14/12","{cached} Seeders: 15"];
     const streams = descriptions.map((description,i) => ({ description, name:"Film 720p", infoHash:i.toString(16).padStart(40,"0") }));
+    Object.assign(streams[1], { cached: false, waitingSeeders: 1402, waitingObservedAt: Date.now() });
     streams[12].infoHash = "invalid";
     streams[13].url = "https://media.invalid/direct";
     streams[14].externalUrl = "https://media.invalid/external";
@@ -800,14 +801,12 @@ test("a source row announces a supported uncached swarm count only with unambigu
     await action("toggle-sources");
     const rows = rowsOf(host.innerHTML);
     assert.equal(rows.length,streams.length);
-    for (const [i,label] of ["1 seeder","1,402 seeders","9 seeders"].entries()) {
+    for (const [i, description] of descriptions.entries()) {
       const row = rows.find(row => row.includes('data-index="'+i+'"'));
-      assert.ok(row.includes('class="stream-facts">'+label+'<'));
-      assert.ok(row.match(/aria-label="([^"]*)"/)[1].includes(label));
-    }
-    for(let i=3;i<streams.length;i++) {
-      const row = rows.find(row => row.includes('data-index="'+i+'"'));
-      assert.doesNotMatch(row,/\d+ seeders?\b/,descriptions[i]);
+      assert.doesNotMatch(row, /\d+ seeders?\b/, description);
+      const speech = row.match(/aria-label="([^"]*)"/)[1];
+      assert.match(speech, /Film 720p/);
+      assert.doesNotMatch(speech, /👤|\b(?:seeds|seeders?)\s*:?\s*[-+]?\d/i, description);
     }
   });
 });

@@ -1582,6 +1582,11 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   };
 }
 
+// Preserve the release title and other provider text, without repeating unsupported swarm claims.
+function spokenSourceText(text: string): string {
+  return text.replace(/(?:👤️?[: \t]*|\bseed(?:er)?s?[ \t]*:[ \t]*|\b(?:seeds|seeders)[ \t]+)[+-]?\d[\d,.\u202f]*(?:e[+-]?\d+|k)?|\b\d[\d,.\u202f]*[ \t]+seeders?\b/giu, " ");
+}
+
 /** The row's screen reader label: what the row shows, in reading order, with formats spelled out. */
 function spokenStreamRow(addon: string, torrent: boolean, facts: SourceRowFacts, release: string | null, hiddenByFilter: boolean,
   label: string, description: string, drawn?: ReturnType<typeof sourceBadgeRow>): string {
@@ -1593,8 +1598,8 @@ function spokenStreamRow(addon: string, torrent: boolean, facts: SourceRowFacts,
     release ?? "",
     hiddenByFilter ? "Hidden by your filters" : "",
     drawn?.speech ?? spokenRowFacts(facts),
-    label,
-    description,
+    spokenSourceText(label),
+    spokenSourceText(description),
   ];
   return parts.map((part) => part.replace(/\s+/g, " ").trim()).filter(Boolean).join(", ");
 }
@@ -1608,7 +1613,7 @@ function torrentMovie(owner: DetailState | null) {
 function presentation(owner: DetailState, stream: Stream, language: string) {
   const prior = owner.presentations.get(stream);
   if (prior?.language === language) return prior;
-  const row = rowFacts(stream, language, { movie: torrentMovie(owner) });
+  const row = rowFacts(stream, language, "live");
   const value = { language, row };
   owner.presentations.set(stream, value);
   return value;

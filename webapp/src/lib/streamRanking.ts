@@ -2,7 +2,7 @@ import type { Stream } from "./types";
 import type { SourcePreferences } from "./sourcePreferences";
 import type { StreamGroup } from "./addon";
 import type { Settings, SourceSort, SourceType } from "./settings";
-import { torrentFile, torrentsAvailable } from "./desktop";
+import { torrentsAvailable } from "./desktop";
 import { EMPTY_RELEASES, type ReleaseSnapshot } from "./usenetReleaseMemory";
 
 // Ranks loaded streams so the strongest source surfaces first and "Watch" can auto-pick one, and
@@ -761,30 +761,6 @@ function displaySeedersIn(t: string): number | null {
   return match ? Math.min(Number(match[1]), SEEDER_CAP) : null;
 }
 
-// Sorting keeps its historical cap and permissive parser. A badge is a claim about an actual swarm:
-// admit raw torrent transport only, and never print a capped, truncated or contradictory number.
-function reportedSeeders(s: Stream, t: string, movie?: Parameters<typeof torrentFile>[1]): number | null {
-  if (s.externalUrl || s.ytId || sourceTypeOf(s) !== "torrent" || !torrentFile(s, movie) ||
-      cacheMarker(t.replace(/\buncached\b/g, ""))) return null;
-  // A marker and count must come from a single field. Only a whole number terminated by a
-  // known separator or another fact is evidence. Grouped digits and ranges are ambiguous.
-  const markers = /(?:👤[: \t]*|(?<![a-z0-9])seed(?:er)?s?[ \t]*:[ \t]*)([^\s|]*)|(?<![a-z0-9])seed(?:s|ers)[ \t]+([^\s|,/]+)(?=\s*[|,/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))/g;
-  const boundary = /^(?:$|[|·👥]|[,/]?\s*(?:peers?|leech(?:ers|es)?|audio|size|languages?)(?![a-z]))/u;
-  let count: number | null = null;
-  for (const raw of [s.name, s.title, s.description, s.behaviorHints?.filename]) {
-    if (typeof raw !== "string" || /[{}]/.test(raw)) continue;
-    const field = lowerText([raw]);
-    for (const match of field.matchAll(markers)) {
-      const token = match[1] ?? match[2];
-      if (!/^[0-9]{1,7}$/.test(token) || !boundary.test(field.slice(match.index + match[0].length).trimStart())) return null;
-      const value = Number(token);
-      if (!value || value > SEEDER_CAP || (count !== null && count !== value)) return null;
-      count = value;
-    }
-  }
-  return count;
-}
-
 /** The seeder count a row shows: the colon or emoji count first, else "Seeds 212 Peers 19". Display only. */
 export function displaySeeders(s: Stream): number | null {
   return displaySeedersIn(rowText(s));
@@ -1018,7 +994,7 @@ function languageSubtag(tag: string): string {
 /** One parse of a stream into its row pills and facts. `viewerLang` (see rowViewerLanguage, "" when none), or
  *  a list of the viewer's languages in their order, leads the advertised language codes. */
 export function rowFacts(s: Stream, viewerLang: string | readonly string[] = "",
-  display?: { movie?: Parameters<typeof torrentFile>[1] }): SourceRowFacts {
+  display?: "live"): SourceRowFacts {
   const t = rowText(s);
   const tags = flavorTagsIn(s, t);
   const label = qualityLabel(s);
@@ -1031,8 +1007,9 @@ export function rowFacts(s: Stream, viewerLang: string | readonly string[] = "",
   const pills = [...tags.filter((tag) => RANGE_TAGS.has(tag)).slice(0, MAX_RANGE_PILLS), ...(lastPill ? [lastPill] : [])];
 
   const size = sizeText(t);
-  const seeders = !isTorrent(s) ? null : !display ? displaySeedersIn(t)
-    : tags.includes("Cached") ? null : reportedSeeders(s, t, display.movie);
+  // Retain the shared v1 parser for ordering and fixtures. Web only receives cache hits.
+  // An absent hit or an add-on's text cannot establish an uncached swarm for this viewer.
+  const seeders = !display && isTorrent(s) ? displaySeedersIn(t) : null;
   const languages = viewerLanguageFirst(audioLanguageCodes(streamTechnicalTags(s, withoutRowNoise)), viewerLang);
   const facts = [
     ...tags.filter((tag) => CLASS_TAGS.has(tag)),
