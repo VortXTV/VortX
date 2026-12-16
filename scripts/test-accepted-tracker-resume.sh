@@ -12,7 +12,13 @@ tv = Path("app/SourcesTV/DetailView.swift").read_text()
 touch = Path("app/SourcesiOS/iOSDetailView.swift").read_text()
 assert "AcceptedTrackerResume.offer(for: meta" in tv
 assert "AcceptedTrackerResume.offer(for: moviePlaybackMeta" in touch
-assert tv.count("startAtSeconds: admittedStart.seconds, trackerResume: trackerResume") == 4
+assert tv.count("startAtSeconds: admittedStart.seconds, trackerResume: trackerResume") == 3
+assert tv.count("startAtSeconds: serverStart ?? admittedStart.seconds, trackerResume: trackerResume") == 1
+server = tv[tv.index("var serverStart: Double?"):tv.index("startAtSeconds: serverStart ??")]
+assert "if stream.mediaServerPlaybackURL != nil, !fromStart, trackerResume == nil," in server
+assert server.count("serverStart =") == 1
+assert "serverStart = await ServerEditionPlayback.shared.offset(stream, meta: meta)" in server
+assert "guard !Task.isCancelled, editionIsCurrent()" in server
 assert touch.count("resume: admittedResume.seconds ?? 0, meta: pm, trackerResume: resumeSuggestion") == 3
 assert "trackerResume: req.trackerResume" in Path("app/SourcesTV/RootTabView.swift").read_text()
 assert "trackerResume: launch.trackerResume" in touch
