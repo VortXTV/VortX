@@ -588,3 +588,17 @@ test("native source checks require the account scope and a unique permitted bind
     profiles.setNativeProfiles("", null);
   }
 });
+
+test("Offline downloads explains playback and backup limits without a save control", () => {
+  apply("offline downloads");
+  assert.deepEqual(visible(), ["Offline downloads"]);
+  const panel = get("[data-offline-status]").closest(".settings-section");
+  assert.equal(panel.querySelector(".settings-card").querySelector("button,input,a,select"), null);
+  assert.match(panel.textContent, /Streaming only/);
+  assert.match(panel.textContent, /background/i);
+  assert.match(panel.textContent, /backups/i);
+  document.documentElement.classList.add("tv");
+  renderSettings(host);
+  assert.match(get("[data-offline-status]").textContent, /TV/);
+  document.documentElement.classList.remove("tv");
+});

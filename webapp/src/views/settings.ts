@@ -1,4 +1,5 @@
 import { actionOf, escapeHtml } from "../lib/dom";
+import { currentOfflineHost, offlineStatus, refreshOfflineStatus } from "../lib/offlineStorage";
 import { TINTS, chooseBadgeStyle, readTints } from "../lib/sourceBadgeSettings";
 import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
 import { badgeStyleControls, badgeColours, markControls, wireMarkControls } from "./sourceBadgeControls";
@@ -198,6 +199,7 @@ export function renderSettings(target: HTMLElement): void {
       ${subtitleStyleSection(style.subtitleScale, style.subtitleFont, style.subtitleColor, style.subtitleEdge, style.subBrightness,
         sample(style), captionRows(captions, row))}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
+      ${offlineSection()}
       ${backupSection()}
       ${aboutSection()}
     </div>`;
@@ -212,6 +214,8 @@ export function renderSettings(target: HTMLElement): void {
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
   wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
   diagnostic = playbackSample(target, active);
+  const status = target.querySelector<HTMLElement>("[data-offline-status]");
+  if (status && !unavailable && !active.kids) void refreshOfflineStatus(status);
 }
 
 // Playback can keep the page mounted after a rejected account update. Retire those controls
@@ -692,6 +696,17 @@ function subtitleStyleSection(
 function controllerSection(on: boolean, family: GlyphFamily | null): string {
   const label = "Use a game controller";
   return group("Game controller", row(label, toggle("toggle-controller", on, false, label), controllerSettingDescription(family)));
+}
+
+function offlineSection(): string {
+  return group("Offline downloads", `
+    <div class="settings-row">
+      <div class="settings-row-label" data-setting-label="Video storage">
+        <span>Streaming only</span>
+        <span class="settings-row-sub" data-offline-status role="status">${escapeHtml(offlineStatus(currentOfflineHost()))}</span>
+      </div>
+    </div>`,
+    "Videos don’t download in the background. Local backups include settings and library data, without video files.");
 }
 
 function backupSection(): string {
