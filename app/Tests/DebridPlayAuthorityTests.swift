@@ -1180,7 +1180,7 @@ enum DebridPlayAuthorityTests {
         let admit = "guard !Task.isCancelled, admitsSourcePanelRow(row, claimedGeneration: generation) else"
         let resolve = "let ref = await resolvedEpisodeRef(for: stream, userInitiated: true, meta: target)"
         check(lines.contains("\(admit) { return } \(resolve) \(admit) { ref?.nativeUsenetLease?.close() return }") &&
-              lines.contains("sourceGenerationAlreadyClaimed: true, addon: row.origin.addon, selectedBase: row.origin.id ) { ref?.nativeUsenetLease?.close() }"),
+              lines.contains("sourceGenerationAlreadyClaimed: true, preparedMovie: prepared, addon: row.origin.addon, selectedBase: row.origin.id ) { ref?.nativeUsenetLease?.close() }"),
               "late source changes cancel earlier tasks and release rejected leases")
         check(player.contains("permitsProviderCreate: resolutionBudget.origin == .manual && index == 0") &&
               player.contains("play(episode: target, origin: .retry)") &&
