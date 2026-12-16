@@ -795,11 +795,18 @@ test("desktop readiness keeps the focused direct file when a torrent is inserted
     await press(host, '[data-action="toggle-sources"]');
     const direct = host.querySelector('[data-action="play-stream"]');
     direct.focus();
+    const scroll = dom.FakeElement.prototype.scrollIntoView;
+    let revealed;
+    dom.FakeElement.prototype.scrollIntoView = function (options) {
+      if (options?.block === "nearest" && options.inline === "nearest") revealed = this;
+    };
+    t.after(() => { dom.FakeElement.prototype.scrollIntoView = scroll; });
     assert.match(direct.textContent, /1080p/);
     assert.equal(await desktop.primeTorrentServer(), true);
     refreshDesktopSources();
     const active = document.activeElement;
     assert.ok(host.contains(active), "keyboard focus stays within the listing");
+    assert.ok(revealed === active, "the same file must remain visible when earlier rows arrive");
     assert.match(active.textContent, /1080p/);
     assert.equal(active.dataset.index, "1");
     assert.deepEqual(globalThis.tvFocusFixture.played, []);

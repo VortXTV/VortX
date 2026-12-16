@@ -761,21 +761,7 @@ export function refreshDesktopSources(): void {
     state.desktopRefreshAfterTrailer = true;
     return;
   }
-  const before = focusedControl(hostEl);
-  const action = before?.data.action;
-  // The old index can now be a torrent. Follow the exact previously visible file.
-  const fileAt = (data: DOMStringMap) => action === "play-variant"
-    ? state?.renderedVariants?.[Number(data.index)]
-    : state?.renderedSources?.visible[Number(data.group)]?.streams[Number(data.index)];
-  const file = before && (action === "play-stream" || action === "play-variant") ? fileAt(before.data) : undefined;
-  render();
-  if (!before || dismissBadges || isPlayerOpen()) return;
-  if (file) {
-    const same = Array.from(hostEl.querySelectorAll<HTMLElement>("[data-action]")).find(button =>
-      button.dataset.action === action && !button.hasAttribute("disabled") && fileAt(button.dataset) === file);
-    if (same) same.focus({ preventScroll: true });
-    else restoreControlFocus(hostEl, null, [{ action: "toggle-sources" }]);
-  } else if (!tvFocusOn()) restoreControlFocus(hostEl, before);
+  renderProviderUpdate();
 }
 
 /** Handle a click inside the Detail surface. Returns true if it consumed the event. */
