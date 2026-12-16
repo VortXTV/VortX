@@ -1153,6 +1153,37 @@ class NativeNzbSourcesTest {
         assertNull(detail.copy(videos = listOf(ep, ep.copy(episode = 3))).serverEpisode(ep.id))
     }
 
+    @Test fun onlyAnExplicitUnambiguousSeasonZeroCanReachTheServerResolver() = runBlocking {
+        val special = Episode("tt123456:0:2", "Special", 0, 2)
+        val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(special))
+        val tmdb = special.copy(id = "tmdb:9876:0:2")
+        assertEquals(tmdb, detail.copy(id = "tmdb:9876", videos = listOf(tmdb)).serverEpisode(tmdb.id))
+        for (invalid in listOf(special.copy(id = "opaque"), special.copy(id = "tt123456:00:2"),
+            special.copy(id = "tt123456:0:02"), special.copy(id = "tt123456:1:2"),
+            special.copy(id = "tt999999:0:2"), special.copy(hasExplicitSeason = false),
+            special.copy(hasExplicitEpisode = false), special.copy(id = "tt123456:0:0", episode = 0))) {
+            assertNull(detail.copy(videos = listOf(invalid)).serverEpisode(invalid.id))
+        }
+        assertNull(detail.copy(videos = listOf(special, special.copy(id = "other"))).serverEpisode(special.id))
+        open().use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            var requested = 0
+            repo.mediaServerStreams(detail, special.id) { id, season, episode, _, _ ->
+                assertEquals("tt123456", id)
+                assertEquals(0, season)
+                assertEquals(2, episode)
+                requested++
+                emptyList()
+            }.collect {}
+            assertEquals(1, requested)
+            val absent = detail.copy(videos = listOf(special.copy(hasExplicitSeason = false)))
+            var groups = emptyList<StreamGroup>()
+            repo.mediaServerStreams(absent, special.id) { _, _, _, _, _ -> error("Missing season") }
+                .collect { groups = it.groups }
+            assertTrue(groups.flatMap { it.streams }.any { !it.isMediaServer })
+        }
+    }
+
     @Test fun contradictoryEpisodeSkipsPrivateLookupButKeepsOrdinarySources() = runBlocking {
         val ep = Episode("tt123456:1:2", "Third", 1, 3)
         val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(ep))

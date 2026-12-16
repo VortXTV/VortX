@@ -77,7 +77,10 @@ internal fun MetaDetail.serverEpisode(target: String?): Episode? {
     if (type != MediaType.SERIES || hasEpisodeChoices || id.isBlank() || target.isNullOrBlank() ||
         target == id || target.trim() != target) return null
     val row = videos.singleOrNull { it.id == target } ?: return null
-    if (row.season <= 0 || row.episode <= 0 ||
+    // The display model also uses zero for an absent season. Only an explicit
+    // special with a matching canonical video identity can leave this device.
+    if (!row.hasExplicitSeason || !row.hasExplicitEpisode || row.season < 0 || row.episode <= 0 ||
+        (row.season == 0 && target != "$id:0:${row.episode}") ||
         videos.singleOrNull { it.season == row.season && it.episode == row.episode } !== row) return null
     val head = target.substringBeforeLast(':', "")
     val parent = head.substringBeforeLast(':', "")
