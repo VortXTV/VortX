@@ -37,6 +37,7 @@ enum UsenetProviderStore {
     static var isConfigured: Bool { UsenetAdmissionEnvironment.shared.readSavedProvider() }
 }
 enum PlaybackSettings { static let torrentsDisabled = false }
+enum AdmissionService { case torBox }
 // Environment values for the actual extracted iOSEpisodeStreams admission methods. These supply no
 // provider request/response or fake admission policy; the methods and CoreModels policies stay production.
 struct CoreVideo { let season: Int?; let episode: Int? }
@@ -103,6 +104,10 @@ extension StreamRanking {
             stream: addon, nzb: nzb, confirmedUsenetURLs: [], usenetSavedServers: []))
         check("\(label) a tapped row marked TorBox-cached bypasses local NNTP", !coordinatorWouldAttemptLocal(
             stream: addon, nzb: nzb, confirmedUsenetURLs: nil, torBoxCachedUsenetURLs: [nzb], usenetSavedServers: []))
+        check("\(label) confirmed TorBox evidence cannot displace local NNTP when disabled", coordinatorWouldAttemptLocal(
+            stream: addon, nzb: nzb, confirmedUsenetURLs: [nzb], usenetSavedServers: [], services: []))
+        check("\(label) marked TorBox evidence cannot displace local NNTP when disabled", coordinatorWouldAttemptLocal(
+            stream: addon, nzb: nzb, confirmedUsenetURLs: nil, torBoxCachedUsenetURLs: [nzb], usenetSavedServers: [], services: []))
         check("\(label) an unmarked tapped row keeps local priority", coordinatorWouldAttemptLocal(
             stream: addon, nzb: nzb, confirmedUsenetURLs: nil, torBoxCachedUsenetURLs: [], usenetSavedServers: []))
         var environment = UsenetAdmissionEnvironment.State()

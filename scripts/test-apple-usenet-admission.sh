@@ -61,8 +61,8 @@ sed 's/#if os(macOS)/#if USENET_ADMISSION_MAC/g' "$usenet_test_dir/availability-
     '    return fixture.disabled(loading: loading, preparing: preparing, best: best)' '}'
   # The untouched coordinator's actual cached-TorBox-before-local admission expression.
   sed -n '/^enum TorBoxUsenetCacheGate {/,/^}/p' app/SourcesShared/DebridResolver.swift
-  printf '%s\n' 'func coordinatorWouldAttemptLocal(stream: CoreStream, nzb: String, confirmedUsenetURLs: Set<String>?, torBoxCachedUsenetURLs: Set<String>? = nil, usenetSavedServers: [UsenetProviderServer]) -> Bool {'
-  sed -n '/let torBoxHasItCached = TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)/p' app/SourcesShared/DebridResolver.swift
+  printf '%s\n' 'func coordinatorWouldAttemptLocal(stream: CoreStream, nzb: String, confirmedUsenetURLs: Set<String>?, torBoxCachedUsenetURLs: Set<String>? = nil, usenetSavedServers: [UsenetProviderServer], services: Set<AdmissionService> = [.torBox]) -> Bool {'
+  sed -n '/let torBoxHasItCached = services.contains(.torBox) && TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)/p' app/SourcesShared/DebridResolver.swift
   printf '%s\n' 'let resumingCloudJob = false'
   sed -n 's/^[[:space:]]*if !torBoxHasItCached, !resumingCloudJob, \((.*)\) {/    return !torBoxHasItCached \&\& !resumingCloudJob \&\& \1/p' app/SourcesShared/DebridResolver.swift
   printf '%s\n' '}'
@@ -78,7 +78,7 @@ for marker in 'struct CoreStream:' 'static func playableTorrentFileIndex(' 'stat
 done
 rg -Fq 'return loading || preparing || best.map { !canAttemptEpisodePlayback($0) } != false' "$usenet_test_dir/production-methods.swift"
 rg -Fq 'return !torBoxHasItCached && !resumingCloudJob &&' "$usenet_test_dir/production-methods.swift"
-rg -Fq 'let torBoxHasItCached = TorBoxUsenetCacheGate.isCached(' "$usenet_test_dir/production-methods.swift"
+rg -Fq 'let torBoxHasItCached = services.contains(.torBox) && TorBoxUsenetCacheGate.isCached(' "$usenet_test_dir/production-methods.swift"
 runtime_failed=0
 for variant in mobile mac lite; do
   case "$variant" in
