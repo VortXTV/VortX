@@ -319,20 +319,25 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
   // A trackpad emits a burst, often with a long momentum tail. Let vertical scroll and zoom pass.
   const distance = 48;
   const sideways = (x: number, y: number) => Math.abs(x) > 1.5 * Math.abs(y);
-  let lastWheel = -Infinity, pixels = 0, consumed = false;
+  let lastWheel = -Infinity, pixels = 0;
+  let burst: "start" | "scroll" | "tracking" | "moved" = "start";
   const wheel = (e: WheelEvent) => {
-    if (e.timeStamp - lastWheel > 250) { pixels = 0; consumed = false; }
+    if (e.timeStamp - lastWheel > 250) { pixels = 0; burst = "start"; }
     lastWheel = e.timeStamp;
+    if (burst === "scroll") return;
     if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || interactive(e) ||
-        !available() || !sideways(e.deltaX, e.deltaY)) {
-      consumed = true;
+        !available() || !sideways(e.deltaX, e.deltaY) || (burst === "start" && (!e.cancelable || !current()))) {
+      burst = "scroll";
       return;
     }
-    if (consumed) return;
+    // Some browsers allow only the first event to cancel horizontal history navigation.
+    if (e.cancelable) e.preventDefault();
+    if (burst === "moved") return;
+    burst = "tracking";
     pixels += e.deltaX * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? distance : 1);
     if (Math.abs(pixels) < distance) return;
-    consumed = true;
-    if (manual(Math.sign(pixels))) e.preventDefault();
+    burst = "moved";
+    manual(Math.sign(pixels));
   };
 
   const cancel = () => {

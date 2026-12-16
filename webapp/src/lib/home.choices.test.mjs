@@ -749,16 +749,24 @@ test("Featured wheel intent advances one local title per gesture and leaves scro
     assert.equal(f.wheel(100, at, options), true);
   }
   assert.equal(f.hero(), "A");
-  f.wheel(16, 2501);
+  assert.equal(f.wheel(16, 2501), false, "claim the first cancellable horizontal event");
   assert.equal(f.hero(), "A");
   assert.equal(f.wheel(40, 2521), false);
   assert.equal(f.hero(), "B");
-  for (let t = 2541; t <= 3001; t += 20) f.wheel(75, t);
+  for (let t = 2541; t <= 3001; t += 20) assert.equal(f.wheel(75, t), false, "also consume horizontal momentum");
   assert.equal(f.hero(), "B", "momentum does not skip more titles");
   f.wheel(4, 3501, { deltaMode: 1 });
   assert.equal(f.hero(), "C");
   f.wheel(-1, 4001, { deltaMode: 2 });
   assert.equal(f.hero(), "B");
+  assert.equal(f.wheel(60, 4501, { cancelable: false }), true, "another surface owns the first event");
+  assert.equal(f.hero(), "B");
+  assert.equal(f.wheel(60, 5001, {}, f.host.querySelector("a")), true);
+  assert.equal(f.wheel(60, 5021), true, "inertia from the Play button stays unclaimed");
+  assert.equal(f.hero(), "B");
+  assert.equal(f.wheel(-16, 5501), false);
+  assert.equal(f.wheel(-40, 5521, { cancelable: false }), true);
+  assert.equal(f.hero(), "A", "an already claimed sequence can finish on an uncancellable event");
   assert.equal(f.requests.length, 1);
 });
 
