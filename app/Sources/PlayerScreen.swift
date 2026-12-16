@@ -14454,6 +14454,7 @@ struct PlayerScreen: View {
                 guard !googleCast.state.connecting, !googleCast.state.owned, !googleCast.state.suspended else { return }
                 #endif
                 guard !playbackExited, !switchingEpisode, playbackSessionID == session, playbackMutationTarget == viewer,
+                      viewer.stillOwnsCurrentContext(core: core),
                       let current = coordinator.player as? MPVMetalViewController, current === engine,
                       current.activeLoadToken == load else { return }
                 current.setSessionAudioPreset(preset)

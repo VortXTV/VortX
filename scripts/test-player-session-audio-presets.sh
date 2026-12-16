@@ -129,7 +129,8 @@ for (const path of paths.slice(2, 4)) {
     rows.includes('isEnabled: unavailable == nil'), 'same shared three presets, the note names the player in use');
   for (const marker of ['coordinator.player as? MPVMetalViewController', 'current === engine',
       'current.activeLoadToken == load', 'playbackSessionID == session', 'playbackMutationTarget == viewer',
-      'current.setSessionAudioPreset(preset)', 'sessionAudioPresetDetail(for: preset)']) {
+      'viewer.stillOwnsCurrentContext(core: core)', 'current.setSessionAudioPreset(preset)',
+      'sessionAudioPresetDetail(for: preset)']) {
     assert(rows.includes(marker), 'session preset activation must recheck ' + marker);
   }
   assert(rows.includes('rows.append(contentsOf: savedAudioPresetRows)'), 'explicit saved choices in both live sound menus');

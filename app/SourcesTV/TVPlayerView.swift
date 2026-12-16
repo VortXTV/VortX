@@ -4199,6 +4199,7 @@ struct TVPlayerView: View {
                 isEnabled: unavailable == nil
             ) { [weak engine] in
                 guard !leftPlayback, !switchingEpisode, playbackSessionID == session, playbackMutationTarget == viewer,
+                      viewer.stillOwnsCurrentContext(core: core),
                       let current = coordinator.player as? MPVMetalViewController, current === engine,
                       current.activeLoadToken == load else { return }
                 current.setSessionAudioPreset(preset)
