@@ -2,7 +2,7 @@
 //
 // Extract the dependency-free production state machine, then compile this harness:
 //
-//   sed -n '/^enum AVPlayerPictureInPictureCommand:/,/^\/\/ MARK: - AVPlayer engine/p' \
+//   sed -n '/^enum AVPlayerPictureInPictureCommand:/,/^\/\/ MARK: - Stall telemetry episode/p' \
 //     app/Sources/Player/AVPlayerEngine.swift | sed '$d' \
 //     > /tmp/avplayer-pip-state.swift && \
 //   swiftc -warnings-as-errors /tmp/avplayer-pip-state.swift \
@@ -314,10 +314,10 @@ private func testSourceContracts() {
     check("engine source: stale callbacks compare generation",
           engine.contains("generation: generation"))
     check("engine source: Objective-C PiP delegate has a checked nonisolated bridge",
-          engine.contains("private final class AVPlayerPiPDelegateBridge: NSObject, AVPictureInPictureControllerDelegate, Sendable")
+          engine.contains("final class AVPlayerPiPDelegateBridge: NSObject, AVPictureInPictureControllerDelegate, Sendable")
             && !engine.contains("extension AVPlayerEngineController: AVPictureInPictureControllerDelegate"))
     let delegateBridge = section(in: engine,
-        from: "private final class AVPlayerPiPDelegateBridge:",
+        from: "final class AVPlayerPiPDelegateBridge:",
         to: "// A main-actor owner for the existing non-Sendable PlayerEngine completion API.") ?? ""
     check("engine source: one checked attachment mailbox owns reservation-order delivery",
           containsInOrder(delegateBridge, ["$0.ready[reservation.ordinal] = event", "$0.ready[$0.nextDelivery] != nil", "$0.drainScheduled = true", "if schedule { DispatchQueue.main.async"])
@@ -367,9 +367,12 @@ private func testSourceContracts() {
     check("engine source: active PiP replacement avoids the nil-currentItem gap",
           containsInOrder(loadFile, [
             "if pictureInPictureReplacement.clearsCurrentItemBeforeAttach {",
-            "player.replaceCurrentItem(with: nil)",
+            "replaceContributionPlayerItem(with: nil)",
             "}"
-          ]))
+          ]) && containsInOrder(engine, [
+            "private func replaceContributionPlayerItem(with replacement: AVPlayerItem?)",
+            "player.replaceCurrentItem(with: replacement)"
+          ]) && !loadFile.contains("player.replaceCurrentItem(with: nil)"))
     let stop = section(in: engine, from: "func stop()", to: "func setOrientation") ?? ""
     check("engine source: engine stop still resets the PiP controller",
           stop.contains("resetPictureInPictureController(for: .engineStop)"))

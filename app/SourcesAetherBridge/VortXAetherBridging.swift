@@ -71,6 +71,12 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     var onBufferedPosition: ((Double) -> Void)? { get set }
     var onTracksChanged: (() -> Void)? { get set }
     var onFirstFrame: (() -> Void)? { get set }
+    #if os(iOS)
+    /// An opaque system AVKit controller for an actual display layer. Older
+    /// kits without these selectors simply expose no Picture in Picture.
+    @objc optional func observePictureInPicture(_ update: @escaping (NSObject?) -> Void)
+    @objc optional func setPictureInPictureActive(_ active: Bool, controller: NSObject) -> Bool
+    #endif
     /// The text of the active subtitle cue at the displayed frame, or nil when none is showing.
     var onSubtitleText: ((String?) -> Void)? { get set }
 

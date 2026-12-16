@@ -282,7 +282,7 @@ struct AVPlayerStallEpisodeState: Equatable {
 // Objective-C does not promise a callback executor for this protocol. Only
 // immutable event values cross to the owner; the SDK controller and its restore
 // completion remain in the original callback's synchronous stack.
-private final class AVPlayerPiPDelegateBridge: NSObject, AVPictureInPictureControllerDelegate, Sendable {
+final class AVPlayerPiPDelegateBridge: NSObject, AVPictureInPictureControllerDelegate, Sendable {
     enum Kind: Sendable {
         case willStart
         case didStart(possible: Bool, active: Bool)

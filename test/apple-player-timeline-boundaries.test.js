@@ -232,7 +232,7 @@ test("player controls retain clear glass and a profile rim, white glyphs and sha
         ["legacy center", section("private var legacyCenterTransport:", "/// The seek-step setting")],
         ["legacy seek", section("private func seekButton(", "private var skipEditorTimelineValues:")],
         ["legacy top icon", section("private func iconButton(", "#if os(iOS) || os(macOS)")],
-        ["PiP", section("private struct AVPlayerPictureInPictureButton:", "// MARK: - Skip intro / outro")]
+        ["PiP", section("private struct AVPlayerPictureInPictureButton<", "// MARK: - Skip intro / outro")]
     ];
     for (const [name, body] of controls) {
         assert(body.includes(".buttonStyle(.plain)"), `${name} must explicitly use plain button style`);
@@ -254,8 +254,10 @@ test("player controls retain clear glass and a profile rim, white glyphs and sha
     assert(source.includes("struct AirPlayRoutePickerButton: View"), "native AirPlay wrapper remains present");
     assert(source.includes(".playerControlSurface(in: Circle())\n            .accessibilityLabel(\"AirPlay\")"),
         "AirPlay wrapper keeps the player glass surface without replacing AVRoutePickerView");
-    assert(source.includes("private struct AVPlayerPictureInPictureButton: View"),
-        "native PiP wrapper remains present");
+    assert(source.includes("private struct AVPlayerPictureInPictureButton<Controller: PlayerPictureInPictureControlling>: View")
+        && source.includes("extension AVPlayerEngineController: PlayerPictureInPictureControlling")
+        && source.includes("extension AetherPictureInPicture: PlayerPictureInPictureControlling"),
+        "native and Aether PiP use the same AVKit-capability wrapper");
 });
 
 

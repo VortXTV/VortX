@@ -48,7 +48,26 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
         super.init()
     }
 
+    #if os(iOS)
+    private var pictureChanged: ((NSObject?) -> Void)?
+
+    public func observePictureInPicture(_ update: @escaping (NSObject?) -> Void) {
+        pictureChanged = update
+    }
+
+    public func setPictureInPictureActive(_ active: Bool, controller: NSObject) -> Bool {
+        guard !active || acceptsCallbacks else { return false }
+        return player.setPictureInPictureActive(active, controller: controller)
+    }
+    #endif
+
     private func wire(generation: Int) {
+        #if os(iOS)
+        player.onPictureInPicture = { [weak self, pictureChanged] controller in
+            guard let self, generation == self.loadGeneration, acceptsCallbacks else { return }
+            pictureChanged?(controller)
+        }
+        #endif
         player.onState = { [weak self] state in
             guard let self, generation == loadGeneration, acceptsCallbacks else { return }
             switch state {
@@ -152,6 +171,10 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
         loadAdmission = nil
         loadTask?.cancel()
         loadTask = nil
+        #if os(iOS)
+        player.onPictureInPicture = nil
+        if hadEnteredSession { pictureChanged?(nil) }
+        #endif
         if hadEnteredSession { player.stop() }
     }
 

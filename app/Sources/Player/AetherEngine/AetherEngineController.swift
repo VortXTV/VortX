@@ -2,6 +2,7 @@
 import Foundation
 #if os(iOS)
 import UIKit
+import AVKit
 #endif
 
 /// The AetherEngine lane behind the shared `PlayerEngine` contract. Property changes reach the chrome with
@@ -13,6 +14,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
     /// chrome answers by handing the source to libmpv.
     let player: (any VortXAetherBridging)?
     private let startError: String?
+    #if os(iOS)
+    let pictureInPicture = AetherPictureInPicture()
+    #endif
     weak var playDelegate: MPVPlayerDelegate?
     /// Styled primary text cues. AetherKit owns authored bitmap and independent secondary presentation.
     let subtitleOverlay = SubtitleOverlayView()
@@ -86,6 +90,19 @@ final class AetherEngineController: NSObject, PlayerEngine {
 
     private func wire(generation: UInt64) {
         guard let player else { return }
+        #if os(iOS)
+        player.observePictureInPicture? { [weak self] opaque in
+            guard let self, generation == mount else { return }
+            guard ownsMount(generation), let controller = opaque as? AVPictureInPictureController else {
+                pictureInPicture.invalidate()
+                return
+            }
+            pictureInPicture.attach(controller) { [weak self] controller, active in
+                guard let self, !active || ownsMount(generation) else { return false }
+                return self.player?.setPictureInPictureActive?(active, controller: controller) == true
+            }
+        }
+        #endif
         player.onState = { [weak self] (state: VortXAetherBridgeState, message: String?) in
             guard let self, ownsMount(generation) else { return }
             switch state {
@@ -180,6 +197,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
         let autoplay = !holdsNextLoadPaused
         holdsNextLoadPaused = false
         mount &+= 1
+        #if os(iOS)
+        pictureInPicture.invalidate()
+        #endif
         trace?.retire("retired"); trace = nil; pendingInput = nil
         let generation = mount
         // A retry may retain its logical token, but never an older subtitle request.
@@ -255,6 +275,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
 
     func invalidateLoadToken() {
         mount &+= 1
+        #if os(iOS)
+        pictureInPicture.invalidate()
+        #endif
         trace?.retire("retired"); trace = nil; pendingInput = nil
         retireAllSubtitlePublications()
         contributionLoad?.retire(); contributionLoad = nil
@@ -343,6 +366,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
     }
     func stop() {
         mount &+= 1
+        #if os(iOS)
+        pictureInPicture.invalidate()
+        #endif
         trace?.retire("retired"); trace = nil; pendingInput = nil
         retireAllSubtitlePublications()
         contributionLoad?.retire(); contributionLoad = nil

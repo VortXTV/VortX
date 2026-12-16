@@ -7,6 +7,22 @@ import AVKit   // AVRoutePickerView (in-player AirPlay button)
 import UIKit
 #endif
 
+#if os(iOS) || os(macOS)
+@MainActor private protocol PlayerPictureInPictureControlling: ObservableObject {
+    var isPictureInPicturePossible: Bool { get }
+    var isPictureInPictureActive: Bool { get }
+    var isPictureInPictureTransitioning: Bool { get }
+    var pictureInPictureTransition: AVPlayerPictureInPictureState.Transition? { get }
+    func startPictureInPicture() -> Bool
+    func stopPictureInPicture() -> Bool
+}
+
+extension AVPlayerEngineController: PlayerPictureInPictureControlling {}
+#if os(iOS) && VORTX_AETHER_ENGINE
+extension AetherPictureInPicture: PlayerPictureInPictureControlling {}
+#endif
+#endif
+
 #if os(iOS)
 /// `UIApplication.isIdleTimerDisabled` is process-wide. A late SwiftUI disappearance from an older
 /// presentation may release only its own owner, never a newer player's keep-awake lease.
@@ -7162,6 +7178,14 @@ struct PlayerScreen: View {
                                           stream: curSourceStream)
         }, performControl: { [self] in applyWatchPartyControl($0) },
            performPhoneControl: { [self] in applyWatchPartyPhoneCommand($0) })
+        #if os(iOS) && VORTX_AETHER_ENGINE
+        if let aether = coordinator.player as? AetherEngineController {
+            model.observeChatPictureInPicture(
+                aether.pictureInPicture.$state.map { $0.isActive || $0.isTransitioning }
+            )
+            return
+        }
+        #endif
         if let controller = coordinator.player as? AVPlayerEngineController {
             model.observeChatPictureInPicture(
                 controller.$isPictureInPictureActive.combineLatest(controller.$pictureInPictureTransition)
@@ -11476,6 +11500,11 @@ struct PlayerScreen: View {
                     if let controller = coordinator.player as? AVPlayerEngineController {
                         AVPlayerPictureInPictureButton(controller: controller) { scheduleHide() }
                     }
+                    #if os(iOS) && VORTX_AETHER_ENGINE
+                    if let aether = coordinator.player as? AetherEngineController {
+                        AVPlayerPictureInPictureButton(controller: aether.pictureInPicture) { scheduleHide() }
+                    }
+                    #endif
                 })
             },
             aspect: PlayerTouchAspectButton(mode: coordinator.player?.videoSizeMode ?? videoSize,
@@ -11826,11 +11855,15 @@ struct PlayerScreen: View {
                 }
             }
             #if os(iOS) || os(macOS)
-            // The AVPlayer engine owns the real AVPictureInPictureController. Observe that controller directly
-            // so this button is absent on unsupported devices and its glyph/label follows AVKit's settled state.
+            // Observe the mounted engine. The button stays absent until AVKit exposes its actual layer.
             if let controller = coordinator.player as? AVPlayerEngineController {
                 AVPlayerPictureInPictureButton(controller: controller) { scheduleHide() }
             }
+            #if os(iOS) && VORTX_AETHER_ENGINE
+            if let aether = coordinator.player as? AetherEngineController {
+                AVPlayerPictureInPictureButton(controller: aether.pictureInPicture) { scheduleHide() }
+            }
+            #endif
             #endif
             #if os(iOS)
             // Manual landscape lock is an iOS-only affordance (macOS windows don't rotate).
@@ -12603,8 +12636,8 @@ struct PlayerScreen: View {
     /// PiP is a real AVPlayer capability, not a routing intent. Keep the control out of the accessibility tree
     /// until AVKit reports support or an active/transitioning controller, and keep its disabled state truthful
     /// while AVKit owns a start or stop transition.
-    private struct AVPlayerPictureInPictureButton: View {
-        @ObservedObject var controller: AVPlayerEngineController
+    private struct AVPlayerPictureInPictureButton<Controller: PlayerPictureInPictureControlling>: View {
+        @ObservedObject var controller: Controller
         let onInteraction: () -> Void
 
         var body: some View {

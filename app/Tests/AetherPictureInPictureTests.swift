@@ -1,0 +1,157 @@
+// Simulation of display-layer identity and AVKit callback order. The driver,
+// SDK source binding, KVO and callback mailbox are actual production methods.
+import Foundation
+
+final class AVPlayer {}
+final class AVPlayerItem {}
+final class AVPlayerLayer { var player: AVPlayer? }
+protocol AVPictureInPictureControllerDelegate {}
+final class AVPictureInPictureController: NSObject {
+    @MainActor static var supported = true
+    @MainActor static func isPictureInPictureSupported() -> Bool { supported }
+    weak var delegate: AVPlayerPiPDelegateBridge?
+    @objc dynamic var isPictureInPicturePossible = false
+    @objc dynamic var isPictureInPictureActive = false
+    var canStartPictureInPictureAutomaticallyFromInline = true
+    var starts = 0, stops = 0
+    init(playerLayer: AVPlayerLayer? = nil) {}
+    func startPictureInPicture() { starts += 1 }
+    func stopPictureInPicture() { stops += 1 }
+}
+final class SoftwarePiPSource {
+    var creations = 0
+    func makePictureInPictureController() -> AVPictureInPictureController? {
+        creations += 1
+        return AVPictureInPictureController()
+    }
+}
+
+@main enum AetherPictureInPictureTests {
+    @MainActor static func drain() async {
+        // Allow both deferred source reads and a subsequent delegate mailbox drain.
+        for _ in 0..<3 { await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } } }
+    }
+
+    @MainActor static func main() async {
+        let kit = FixtureKit(), driver = AetherPictureInPicture()
+        let engine = kit.engine
+        var mounted: AVPictureInPictureController?
+        var admitted = true
+        var failures = 0
+        func check(_ name: String, _ result: Bool) {
+            print(result ? "PASS" : "FAIL", name)
+            if !result { failures += 1 }
+        }
+        kit.install()
+        kit.onPictureInPicture = { [weak kit] value in
+            mounted = value as? AVPictureInPictureController
+            guard let mounted else { driver.invalidate(); return }
+            driver.attach(mounted) { controller, active in
+                guard !active || admitted else { return false }
+                return kit?.setPictureInPictureActive(active, controller: controller) == true
+            }
+        }
+        let player = AVPlayer(), layer = AVPlayerLayer()
+        engine.currentAVPlayer = player
+        engine.nativePlayerLayer = layer
+        engine.videoRoute = .audio
+        await drain()
+        check("audio-only never offers PiP", mounted == nil)
+        engine.videoRoute = .loopback
+        await drain()
+        check("unrelated native layer cannot be claimed", mounted == nil)
+        layer.player = player
+        engine.hasFirstFrameReadyForDisplay = false
+        kit.refresh()
+        await drain()
+        check("first frame must exist", mounted == nil)
+        AVPictureInPictureController.supported = false
+        engine.hasFirstFrameReadyForDisplay = true
+        kit.refresh()
+        await drain()
+        check("unsupported device has no button", mounted == nil)
+        AVPictureInPictureController.supported = true
+        engine.videoRoute = .remoteBypass
+        await drain()
+        guard let native = mounted, let callbacks = native.delegate else { fatalError("native attachment") }
+        check("a controller alone is insufficient", !driver.isPictureInPicturePossible && !driver.startPictureInPicture())
+        native.isPictureInPicturePossible = true
+        await drain()
+        check("ready on the current native layer with explicit start only",
+              driver.isPictureInPicturePossible && !native.canStartPictureInPictureAutomaticallyFromInline)
+        check("start arms Aether synchronously and latches", driver.startPictureInPicture()
+              && engine.pictureInPictureActive && !driver.startPictureInPicture() && native.starts == 1)
+        callbacks.pictureInPictureController(native, failedToStartPictureInPictureWithError: CocoaError(.featureUnsupported))
+        await drain()
+        check("failure rolls back PiP and the transition", !engine.pictureInPictureActive && !driver.isPictureInPictureTransitioning)
+        check("retry is possible", driver.startPictureInPicture())
+        callbacks.pictureInPictureControllerWillStartPictureInPicture(native)
+        native.isPictureInPictureActive = true
+        callbacks.pictureInPictureControllerDidStartPictureInPicture(native)
+        await drain()
+        engine.state = .paused
+        kit.refresh()
+        await drain()
+        check("pause and foreground reevaluation retain the layer", mounted === native
+              && driver.isPictureInPictureActive && engine.pictureInPictureActive)
+        check("stop is not issued twice", driver.stopPictureInPicture() && !driver.stopPictureInPicture() && native.stops == 1)
+        callbacks.pictureInPictureControllerWillStopPictureInPicture(native)
+        native.isPictureInPictureActive = false
+        callbacks.pictureInPictureControllerDidStopPictureInPicture(native)
+        await drain()
+        check("stop returns control to inline", !engine.pictureInPictureActive && !driver.isPictureInPictureActive)
+        let software = SoftwarePiPSource()
+        engine.softwarePiPSource = software
+        engine.videoRoute = .software
+        check("a changed source refuses stale taps before deferred reconciliation", !driver.startPictureInPicture()
+              && !engine.pictureInPictureActive && native.starts == 2)
+        await drain()
+        check("overlapping playback owners fail closed", mounted == nil && software.creations == 0)
+        engine.currentAVPlayer = nil
+        await drain()
+        guard let sw = mounted else { fatalError("software attachment") }
+        sw.isPictureInPicturePossible = true
+        kit.refresh()
+        await drain()
+        check("software controller attaches exactly once", mounted === sw && software.creations == 1 && driver.startPictureInPicture())
+        let late = sw.delegate
+        let replacement = SoftwarePiPSource()
+        engine.softwarePiPSource = replacement
+        await drain()
+        check("replacement during startup retires the previous controller",
+              sw.stops == 1 && sw.delegate == nil && !engine.pictureInPictureActive && replacement.creations == 1)
+        late?.pictureInPictureControllerDidStartPictureInPicture(sw)
+        callbacks.pictureInPictureControllerDidStartPictureInPicture(native)
+        await drain()
+        check("late callbacks cannot arm the new mount", !driver.isPictureInPictureActive && !engine.pictureInPictureActive)
+        guard let interrupted = mounted else { fatalError("new attachment") }
+        interrupted.isPictureInPicturePossible = true
+        await drain()
+        check("replacement source owns its own start", driver.startPictureInPicture())
+        interrupted.isPictureInPictureActive = true
+        interrupted.delegate?.pictureInPictureControllerDidStartPictureInPicture(interrupted)
+        await drain()
+        check("active software PiP uses the current controller",
+              driver.isPictureInPictureActive && engine.pictureInPictureActive)
+        engine.state = .loading
+        kit.refresh()
+        await drain()
+        check("an interrupted session tears down active PiP", interrupted.stops == 1
+              && !engine.pictureInPictureActive && !driver.isPictureInPictureActive && mounted == nil)
+        engine.state = .playing
+        kit.refresh()
+        await drain()
+        guard let last = mounted else { fatalError("recovery attachment") }
+        check("resuming creates a fresh session and does not auto-start", last !== interrupted && last.starts == 0)
+        last.isPictureInPicturePossible = true
+        await drain()
+        admitted = false
+        check("retired playback authority refuses start", !driver.startPictureInPicture() && last.starts == 0)
+        kit.refresh()
+        kit.stop()
+        await drain()
+        check("queued source work cannot revive a stopped mount",
+              mounted == nil && !driver.isPictureInPicturePossible && !engine.pictureInPictureActive)
+        if failures != 0 { exit(1) }
+    }
+}
