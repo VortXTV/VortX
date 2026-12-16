@@ -386,7 +386,11 @@ final class BatchDownloadCoordinator: ObservableObject {
         let downloadCandidates = candidates.filter { job.downloadOwner.allows($0) }
         let requiresNativeOwner = downloadCandidates.contains { $0.isUsenet }
         guard let selected = await iOSResolveRankedEpisodeCandidate(
-            downloadCandidates, episode: ep, providers: job.providers, deadline: slotPolicy.startedAt + slotPolicy.maximumDuration,
+            downloadCandidates, episode: ep, providers: job.providers,
+            allowsRawTorrentFallback: {
+                StremioServer.isCustom && !NativeDownloadOwner.isLocalPeer($0.absoluteString, isTorrent: true)
+            },
+            deadline: slotPolicy.startedAt + slotPolicy.maximumDuration,
             stillCurrent: {
                 self.currentSeriesId == job.seriesId && self.currentVideoId == job.video.id
                     && (!requiresNativeOwner || job.downloadOwner.isCurrent)

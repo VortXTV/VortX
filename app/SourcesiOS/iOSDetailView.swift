@@ -252,6 +252,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
 @MainActor func iOSResolveRankedEpisodeCandidate(
     _ candidates: [CoreStream], episode: DebridEpisode?, providers: DebridProviderSnapshot? = nil,
     requireInstant: Bool = false, waitForLocalUsenetNode: Bool = false,
+    allowsRawTorrentFallback: (URL) -> Bool = { _ in true },
     deadline: TimeInterval? = nil, stillCurrent: () -> Bool = { true }
 ) async -> (stream: CoreStream, url: URL, ref: DebridPlaybackRef?, index: Int)? {
     let permitsNewJob = EpisodeResolutionBudget.current?.origin == .manual
@@ -287,6 +288,8 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: stream.isUsenet, resolvedURL: ref?.url,
             fallbackURL: stream.playableURL(isEpisode: true)) else { continue }
+        // An offline batch may continue past a miss to a resolved link, never a new local swarm.
+        if index > 0, stream.isTorrent, ref == nil, !allowsRawTorrentFallback(url) { continue }
         return (stream, url, ref, index)
     }
     return nil

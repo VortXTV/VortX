@@ -45,7 +45,9 @@ enum StreamingServerConnectionPolicy {
 
     /// Both the settings and transfer samplers must observe the requested listener itself.
     /// Bound bytes as they arrive, including responses with no length or a compressed body.
-    static func read(_ request: URLRequest, limit: Int, session: URLSession = session) async -> Data? {
+    /// Retain a download owner's isolation from its final admission check to the URLSession call.
+    static func read(_ request: URLRequest, limit: Int, session: URLSession = session,
+                     isolation: isolated (any Actor)? = nil) async -> Data? {
         guard !Task.isCancelled else { return nil }
         do {
             let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirect())

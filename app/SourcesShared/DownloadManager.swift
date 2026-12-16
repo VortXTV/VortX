@@ -301,7 +301,8 @@ final class DownloadManager: NSObject, ObservableObject {
             for attempt in 0..<5 {
                 guard !Task.isCancelled, let self, let row = self.store.record(id: id),
                       row.state == .downloading, self.mayTransfer(row), !self.sourceExpired(for: row) else { return }
-                if await StreamingServerConnectionPolicy.read(request, limit: 64 * 1024) != nil { return }
+                if await StreamingServerConnectionPolicy.read(request, limit: 64 * 1024,
+                                                              isolation: MainActor.shared) != nil { return }
                 guard attempt < 4, !self.sourceExpired(for: row) else { return }
                 try? await Task.sleep(for: .seconds(attempt + 1))
             }

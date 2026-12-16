@@ -211,7 +211,7 @@ enum EpisodePlaybackIdentity {
 @MainActor enum StreamingServerConnectionPolicy {
     static var requests: [URLRequest] = []
     static var changedDuringCreate = false
-    static func read(_ request: URLRequest, limit: Int) async -> Data? {
+    static func read(_ request: URLRequest, limit: Int, isolation: MainActor) async -> Data? {
         requests.append(request)
         if changedDuringCreate { NodeServer.nativeDownloadPublication = UUID(); return nil }
         return Data()
