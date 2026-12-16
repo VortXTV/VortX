@@ -8,19 +8,38 @@ struct NextcloudTVViewer: Identifiable {
     let id = UUID()
     let viewer: NetworkShareViewer
     let capability: CoreBridge.NativePlaybackReadCapability
+    private let openedAsOwner: Bool
 
     static func capture() -> Self? {
         let viewer = NetworkShareViewer.current()
         guard let capability = CoreBridge.shared.captureNativePlaybackReadCapability(viewer.target) else { return nil }
-        let owner = Self(viewer: viewer, capability: capability)
+        let owner = Self(viewer: viewer, capability: capability,
+                         openedAsOwner: ProfileStore.shared.active?.isOwner == true)
         return owner.isCurrent ? owner : nil
     }
 
     func matches(_ roster: [UserProfile]) -> Bool {
         let active = roster.filter { $0.id == viewer.profile?.profileID }
-        guard active.count == 1, let user = active.first, !user.isKids,
+        let owners = roster.filter(\.isOwner)
+        let profileID = capability.binding.profileID
+        guard active.count == 1, let user = active.first, !user.isKids, user.isOwner == openedAsOwner,
+              openedAsOwner == (capability.facadeBinding.scope.ownerProfileID == profileID.uuidString),
+              !openedAsOwner || (owners.count == 1 && owners.first?.id == profileID),
               roster.count <= 1 || ProfileStore.shared.pickedThisLaunch else { return false }
         return PreparedEpisodePickPolicy.ProfileLock(profileID: user.id, pin: user.pin, isKids: user.isKids) == viewer.profile
+    }
+
+    private var isLinkedOwner: Bool { openedAsOwner && isCurrent }
+
+    func makeSession() -> NextcloudTVSession {
+        // Keep the temporary adult browser separate. Only an explicitly linked owner can
+        // inspect an existing grant or ask the TV to retain a new one.
+        guard isLinkedOwner, case .account(let account) = capability.binding.credential.scope else {
+            return NextcloudTVSession(admitted: { isCurrent })
+        }
+        let access = NextcloudTVAccess(account: account, profile: capability.binding.profileID,
+                                       owns: { isLinkedOwner })
+        return NextcloudTVSession(admitted: { isLinkedOwner }, access: access)
     }
 
     var isCurrent: Bool {
@@ -40,24 +59,55 @@ struct NextcloudTVView: View {
     let viewer: NextcloudTVViewer
     @StateObject private var session: NextcloudTVSession
     @State private var address = ""
+    @State private var confirmingRevocation = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scene
 
     init(viewer: NextcloudTVViewer) {
         self.viewer = viewer
-        _session = StateObject(wrappedValue: NextcloudTVSession(admitted: { viewer.isCurrent }))
+        _session = StateObject(wrappedValue: viewer.makeSession())
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.md) {
                 Text("Nextcloud").screenTitleStyle()
-                Text("Browse only. No playback or saved connection. Closing this screen forgets access on this TV.")
+                Text(session.remembered
+                     ? "Saved for your owner profile on this Apple TV. Each browsing session lasts 15 minutes."
+                     : "Browse only. Closing this screen ends the session. Nothing is saved unless you choose to remember it.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 if viewer.isCurrent && scene == .active {
+                    if let notice = session.notice {
+                        switch notice {
+                        case .storage:
+                            Text("Can’t verify the saved connection. Reopen this screen and try again.").foregroundStyle(Theme.Palette.danger)
+                        case .saved:
+                            Text("Connection saved on this Apple TV.")
+                        case .forgotten:
+                            Text("Connection removed from this Apple TV.")
+                        case .revoked:
+                            Text("Nextcloud confirmed that this app password was revoked.")
+                        case .unconfirmed:
+                            Text("Access removed locally. If Nextcloud does not confirm revocation, remove the app password in its security settings.")
+                        }
+                    }
                     content
+                    if session.canRemember {
+                        Text("Save the app password for this owner profile on this Apple TV only. Other devices won’t receive it.")
+                            .font(Theme.Typography.label)
+                        Button("Remember on this Apple TV") { session.remember() }
+                            .buttonStyle(ChipButtonStyle(selected: false))
+                    }
+                    if session.remembered {
+                        Button("Forget on this Apple TV") { session.forget() }
+                            .buttonStyle(ChipButtonStyle(selected: false))
+                    }
+                    if session.canRevoke {
+                        Button("Revoke app password…") { confirmingRevocation = true }
+                            .buttonStyle(ChipButtonStyle(selected: false))
+                    }
                 }
-                Button("Disconnect and close") { close() }
+                Button("Close") { close() }
                     .buttonStyle(ChipButtonStyle(selected: false))
                 Text("To revoke the app password on the server, remove VortX for Apple TV in Nextcloud’s security settings.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary)
@@ -66,6 +116,13 @@ struct NextcloudTVView: View {
             .padding(Theme.Space.xl)
         }
         .vortxDialogSurface()
+        .confirmationDialog("Revoke this Nextcloud app password?", isPresented: $confirmingRevocation,
+                            titleVisibility: .visible) {
+            Button("Revoke app password", role: .destructive) { session.revoke() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes access from this TV and asks Nextcloud to revoke this app password. Sign in again with your phone to reconnect.")
+        }
         .task {
             while !Task.isCancelled {
                 session.checkLifetime()
@@ -101,19 +158,24 @@ struct NextcloudTVView: View {
         switch session.phase {
         case .entry, .failed, .expired:
             if case .failed = session.phase {
-                Text("Access denied or unavailable. Check the server address and approve a new connection.")
+                Text("Access denied or unavailable. Check the server and try again.")
                     .foregroundStyle(Theme.Palette.danger)
             } else if case .expired = session.phase {
-                Text("This session expired. Approve again to reconnect.")
+                Text("This browsing session has expired.")
             }
-            Text("Enter the HTTPS address of a server you trust, including its installation folder. Sign in only on your phone.")
-            TextField("https://cloud.example.org/nextcloud", text: $address)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .padding(Theme.Space.sm)
-                .vortxGlassField(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-            Button("Get approval code") { session.connect(address) }
-                .buttonStyle(PrimaryActionStyle())
-                .disabled(NextcloudTVSession.instance(address) == nil)
+            if session.remembered {
+                Button("Reconnect to Nextcloud") { session.reconnect() }
+                    .buttonStyle(PrimaryActionStyle())
+            } else {
+                Text("Enter the HTTPS address of a server you trust, including its installation folder. Sign in only on your phone.")
+                TextField("https://cloud.example.org/nextcloud", text: $address)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .padding(Theme.Space.sm)
+                    .vortxGlassField(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                Button("Get approval code") { session.connect(address) }
+                    .buttonStyle(PrimaryActionStyle())
+                    .disabled(NextcloudTVSession.instance(address) == nil)
+            }
         case .working:
             ProgressView()
         case .scan(let login):

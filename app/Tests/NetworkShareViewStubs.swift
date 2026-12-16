@@ -18,10 +18,12 @@ enum CredentialMutationResult: Equatable, Sendable { case success, failure }
 
 enum CredentialDurableReadResult: Equatable, Sendable { case value(String), missing, failure }
 
+#if !NEXTCLOUD_TV_SHARE_VIEWS
 enum Keychain {
     static func confirmedString(_ account: String) -> CredentialDurableReadResult { .missing }
     @discardableResult static func set(_ value: String?, for account: String) -> CredentialMutationResult { .success }
 }
+#endif
 
 #if os(tvOS)
 struct PlaybackRequest: Identifiable {
@@ -46,7 +48,17 @@ struct iOSPlayerLaunch: Identifiable {
 }
 #endif
 
+#if NEXTCLOUD_TV_SHARE_VIEWS
+extension CoreBridge.NativePlaybackReadCapability {
+    struct Facade {
+        struct Scope { let ownerProfileID: String = "" }
+        let scope = Scope()
+    }
+    var facadeBinding: Facade { Facade() }
+}
+#endif
 extension UserProfile {
+    var isOwner: Bool { false }
     var id: UUID { UUID() }
     var pin: String? { nil }
 }
