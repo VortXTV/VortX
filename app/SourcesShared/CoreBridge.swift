@@ -1863,6 +1863,7 @@ final class CoreBridge: ObservableObject {
         let id: String
         let streamType: String?
         let streamID: String?
+        let liveProvider: String?
         var awaitingInvalidation: Bool
     }
     @MainActor private var refindGeneration = 0
@@ -3734,7 +3735,8 @@ final class CoreBridge: ObservableObject {
     /// never bleed into a subsequent title or auto-next episode.
 
     @MainActor private func indexerGroups(for details: CoreMetaDetails, streamID: String?) -> [CoreStreamSourceGroup] {
-        guard let key = activeNZBIndexerKey, key.owner == NZBIndexerStore.captureScope().identity,
+        guard details.selected?.liveProvider == nil,
+              let key = activeNZBIndexerKey, key.owner == NZBIndexerStore.captureScope().identity,
               key.titleID == details.meta?.id,
               key.streamID == (streamID ?? details.selected?.streamPath?.id),
               key.profileID == (ProfileStore.shared.activeID ?? UserProfile.ownerID) else { return [] }
@@ -3863,7 +3865,12 @@ final class CoreBridge: ObservableObject {
               case .string(let streamType)? = args["streamPath"]?["type"],
               args["streamPath"]?["id"] == .string(streamId) else { return }
         VXProbe.log("engine", "reissue Load MetaDetails -> meta_details cause=undispatched")
-        loadMeta(type: type, id: metaId, streamType: streamType, streamId: streamId)
+        if let choice = args["liveProvider"] {
+            guard case .string(let provider) = choice else { return }
+            loadMeta(type: type, id: metaId, streamType: streamType, streamId: streamId, liveProvider: provider)
+        } else {
+            loadMeta(type: type, id: metaId, streamType: streamType, streamId: streamId)
+        }
     }
 
     /// Per-add-on stream-resolution state for the loaded title, read from the RAW engine JSON so it
@@ -7968,17 +7975,19 @@ extension CoreBridge {
     /// The small wire action is constructed without decoding resident metadata.
     /// Invalid/incomplete stream arguments preserve the current null-stream-path policy.
     private static func nativeDirectMetadataLoadAction(type: String, id: String,
-        streamType: String?, streamID: String?) -> VortxJSON {
+        streamType: String?, streamID: String?, liveProvider: String? = nil) -> VortxJSON {
         let stream: VortxJSON
         if let streamType, let streamID {
             stream = .object(["resource": .string("stream"), "type": .string(streamType),
                 "id": .string(streamID), "extra": .array([])])
         } else { stream = .null }
+        var args: [String: VortxJSON] = [
+            "metaPath": .object(["resource": .string("meta"), "type": .string(type),
+                "id": .string(id), "extra": .array([])]),
+            "guessStream": .bool(true), "streamPath": stream]
+        if let liveProvider { args["liveProvider"] = .string(liveProvider) }
         return .object(["action": .string("Load"), "args": .object([
-            "model": .string("MetaDetails"), "args": .object([
-                "metaPath": .object(["resource": .string("meta"), "type": .string(type),
-                    "id": .string(id), "extra": .array([])]),
-                "guessStream": .bool(true), "streamPath": stream])])])
+            "model": .string("MetaDetails"), "args": .object(args)])])
     }
 
     /// Route bookkeeping must already describe the new intent before this calls old
@@ -8040,9 +8049,10 @@ extension CoreBridge {
     /// Replace actual loadMeta. The primitive dispatches using the original host M/W
     /// request and owner F selection, then schedules its immutable explicit host seed.
     @MainActor
-    func loadMeta(type: String, id: String, streamType: String? = nil, streamId: String? = nil) {
+    func loadMeta(type: String, id: String, streamType: String? = nil, streamId: String? = nil,
+                  liveProvider: String? = nil) {
         let action = Self.nativeDirectMetadataLoadAction(type: type, id: id,
-            streamType: streamType, streamID: streamId)
+            streamType: streamType, streamID: streamId, liveProvider: liveProvider)
         guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return }
         // Plain replacement state is established BEFORE cancelling either old task.
         appleCWMetaRefreshRequest = nil
@@ -8052,7 +8062,7 @@ extension CoreBridge {
         guard startNativeMetadataDirectEntry(entry, refind: refindGeneration,
             invalidateIndexer: true) else { return }
         let selected = metaDetails?.selected
-        let sameMeta = selected?.metaPath.resource == "meta"
+        let sameMeta = selected?.liveProvider == liveProvider && selected?.metaPath.resource == "meta"
             && selected?.metaPath.type == type && selected?.metaPath.id == id
         let sameStream: Bool
         if let streamType, let streamId {
@@ -8109,7 +8119,8 @@ extension CoreBridge {
 
     /// Replace actual refindSources. Optional movie stream paths are preserved.
     @MainActor
-    func refindSources(type: String, id: String, streamType: String? = nil, streamId: String? = nil) {
+    func refindSources(type: String, id: String, streamType: String? = nil, streamId: String? = nil,
+                       liveProvider: String? = nil) {
         let action: VortxJSON = .object(["action": .string("Unload")])
         guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return }
         appleCWMetaRefreshRequest = nil
@@ -8118,7 +8129,7 @@ extension CoreBridge {
         refindGeneration &+= 1
         let generation = refindGeneration
         refindRequest = .init(generation: generation, type: type, id: id,
-            streamType: streamType, streamID: streamId, awaitingInvalidation: true)
+            streamType: streamType, streamID: streamId, liveProvider: liveProvider, awaitingInvalidation: true)
         guard startNativeMetadataDirectEntry(entry, refind: generation,
             invalidateIndexer: true) else { return }
         _ = clearNativeMetadataForDirectEntry(entry)
@@ -8570,7 +8581,7 @@ extension CoreBridge {
             hasStreamRequests: !(details?.allStreamGroups.isEmpty ?? true))
         if let request = refindRequest, request.awaitingInvalidation, invalidated {
             guard let action = ownedMetadataLoadAction(type: request.type, id: request.id,
-                    streamType: request.streamType, streamId: request.streamID),
+                    streamType: request.streamType, streamId: request.streamID, liveProvider: request.liveProvider),
                   let next = continueOwnedMetadataIntent(operation.intent, action: action),
                   nativeMetadataIntentIsCurrent(next), refindRequest?.generation == request.generation else { return }
             refindRequest = nil
@@ -8603,7 +8614,11 @@ extension CoreBridge {
     }
 
     @MainActor private func ownedMetadataLoadAction(type: String, id: String,
-        streamType: String?, streamId: String?) -> VortxJSON? {
+        streamType: String?, streamId: String?, liveProvider: String? = nil) -> VortxJSON? {
+        if let liveProvider {
+            return Self.nativeDirectMetadataLoadAction(type: type, id: id, streamType: streamType,
+                streamID: streamId, liveProvider: liveProvider)
+        }
         guard let data = try? JSONSerialization.data(withJSONObject:
             metaLoadAction(type: type, id: id, streamType: streamType, streamId: streamId)) else { return nil }
         return try? JSONDecoder().decode(VortxJSON.self, from: data)
@@ -8681,7 +8696,7 @@ extension CoreBridge {
         isCurrent: @escaping @MainActor @Sendable () -> Bool,
         lifecycleIsCurrent: @escaping @MainActor @Sendable () -> Bool,
         finalAdmission: NativeMetadataFrameAdmission) {
-        guard isCurrent(), lifecycleIsCurrent() else { return }
+        guard details.selected?.liveProvider == nil, isCurrent(), lifecycleIsCurrent() else { return }
         let scope = NZBIndexerStore.captureScope()
         let document = NZBIndexerStore.load(scope: scope)
         guard !document.enabled.isEmpty, let meta = details.meta else { return }

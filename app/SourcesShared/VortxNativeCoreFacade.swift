@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Darwin
 import os
 
@@ -1965,7 +1966,19 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             let streamValue = action["args"]?["args"]?["streamPath"]
             let stream = streamValue == nil || streamValue == .null ? nil : try? path(streamValue)
             if streamValue != nil && streamValue != .null && stream == nil { return fail("invalid_stream_path") }
-            let addons = registrySnapshot
+            let liveProvider = action["args"]?["args"]?["liveProvider"]
+            let addons: [VortxResourceAddon]
+            if let liveProvider {
+                // A Live selection only narrows this acknowledged registry. It cannot supply a URL
+                // or silently turn a removed, malformed or ambiguous station into an open search.
+                guard case .string(let token) = liveProvider, token.utf8.count == 64,
+                      ["tv", "channel", "channels", "linear", "iptv", "live"].contains(request.type.lowercased()),
+                      stream?.type == request.type, stream?.id == request.id else { return fail("invalid_live_station") }
+                addons = registrySnapshot.filter { addon in
+                    SHA256.hash(data: Data(addon.transportUrl.utf8)).map { String(format: "%02x", $0) }.joined() == token
+                }
+                guard addons.count == 1 else { return fail("invalid_live_station") }
+            } else { addons = registrySnapshot }
             let loading: VortxJSON = .object([
                 "selected": .object(["metaPath": (try? VortxResourceProjection.path(request)) ?? .null, "streamPath": (try? stream.map(VortxResourceProjection.path)) ?? .null]),
                 "metaItems": .array(addons.compactMap { try? loadingEntry($0, request) }),
@@ -1983,8 +1996,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         && self.accountEpoch == account && self.watchlistProfileGeneration == profileGeneration
                         && self.registryGeneration == capturedRegistry
                         && self.values["native_state"]?["activeProfileId"] == .string(profile)
-                    return VortxMetaLoadingProjection.retainingReadyMetadata(previous: previous,
-                        incoming: incoming, ownerIsCurrent: current)
+                    let sameProvider = previous?["selected"]?["liveProvider"] == liveProvider
+                    let projected = VortxMetaLoadingProjection.retainingReadyMetadata(previous: previous,
+                        incoming: incoming, ownerIsCurrent: current && sameProvider)
+                    guard let liveProvider, case .object(var frame) = projected,
+                          case .object(var selected) = frame["selected"] else { return projected }
+                    selected["liveProvider"] = liveProvider
+                    frame["selected"] = .object(selected)
+                    return .object(frame)
                 }
             }
             return enqueue(field, initial: project(loading)) { [self] publish in

@@ -103,12 +103,27 @@ for (const file of ['app/SourcesiOS/iOSDetailView.swift', 'app/SourcesTV/DetailV
         file + ' passes the Live page and selected guide schedule on explicit playback');
 }
 for (const file of ['app/SourcesiOS/iOSLiveView.swift', 'app/SourcesTV/LiveView.swift', 'app/SourcesTV/TVLiveGuideView.swift']) {
-  check(/LiveChannelPage\(id: [^\n]*stationKey: /.test(read(file)),
-        file + ' keeps the selected station on its own navigation stack');
+  check(read(file).includes('LiveChannelPage(choice: ') && read(file).includes('LiveStationChoice('),
+        file + ' carries the exact station and access captured at selection');
 }
 
 const grid = read('app/SourcesShared/LiveGuideGrid.swift');
 const controls = read('app/SourcesShared/LiveTVControls.swift');
+const bridge = read('app/SourcesShared/CoreBridge.swift');
+check(grid.includes('access.accepts(channel)') && grid.includes('selection.wrappedValue == original') &&
+      grid.includes('channel.legacyKey == nil') && grid.includes('origin == channel.addonBase'),
+      'only an overlapping station narrows source lookup, with fresh owner and board checks');
+for (const file of ['app/SourcesiOS/iOSDetailView.swift', 'app/SourcesTV/DetailView.swift']) {
+  const source = read(file);
+  check(source.includes('liveChannelPage?.isCurrent != false') &&
+        source.includes('core.metaDetails?.selected?.liveProvider == liveChannelPage?.provider') &&
+        source.includes('liveProvider: liveChannelPage?.provider') &&
+        source.includes('liveChannelPage?.admitsPlayback('),
+        file + ' validates the chosen station on lookup, retry and playback');
+}
+check(bridge.includes('selected?.liveProvider == liveProvider') && bridge.includes('liveProvider: request.liveProvider') &&
+      bridge.includes('args["liveProvider"]') && bridge.includes('details.selected?.liveProvider == nil'),
+      'metadata refresh, retries, source recovery and auxiliary contributors respect the same provider');
 const navigation = slice(grid, 'struct LiveChannelNavigation {', '\n}\n');
 check(grid.includes('let registry = core.nativeRegistryBinding') && grid.includes('let owner = PlaybackMutationTarget.capture(core: core)') &&
       navigation.includes('core.nativeRegistryBinding == registry') && navigation.includes('owner.stillOwnsCurrentContext(core: core)'),

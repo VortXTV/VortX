@@ -27,6 +27,11 @@ struct LiveGuideChannel: Identifiable, Hashable, Sendable {
         legacyKey = "\(type)|\(id)"
     }
 
+    /// Mixed Live rails also carry sports, events and on-demand titles.
+    var isLinearStation: Bool {
+        ["tv", "channel", "channels", "linear", "iptv", "live"].contains(type.lowercased())
+    }
+
     static func digest(_ value: String) -> String {
         let hex = Array("0123456789abcdef".utf8)
         var result: [UInt8] = []
@@ -247,12 +252,8 @@ enum LiveGuidePolicy {
         // The live board may also include events, sports and mixed catalogues. Only
         // explicitly linear stations can be the start or destination of a channel change.
         func station(_ item: LiveGuideChannel) -> Bool {
-            switch item.type.lowercased() {
-            case "tv", "channel", "channels", "linear", "iptv", "live":
-                return !item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                    !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            default: return false
-            }
+            item.isLinearStation && !item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         // Detail and source selection can reuse metadata by ID alone. Suppress
         // ambiguous neighbours after selection so we never skip over a station.

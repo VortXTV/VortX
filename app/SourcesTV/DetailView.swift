@@ -25,6 +25,7 @@ private struct DetailMoveCommandHandler: ViewModifier {
 /// streams (movie) or a season selector with episode thumbnails (series). Streams come from the
 /// engine's `meta_details`, the same complete, per-addon list the official app shows.
 struct DetailView: View {
+    @Environment(\.liveChannelPage) private var liveChannelPage
     let type: String
     let id: String
     var autoPlayOnAppear = false
@@ -152,7 +153,8 @@ struct DetailView: View {
     /// Every resident-meta read below goes through this property. `IdentityCallerGateTests` fails if the raw
     /// `core.metaDetails?.meta` token reappears anywhere else in this file.
     private var fencedMeta: CoreMetaItem? {
-        ResidentMeta.fenced(core.metaDetails?.meta, pageID: metaRequestID) { $0.id }
+        guard core.metaDetails?.selected?.liveProvider == liveChannelPage?.provider else { return nil }
+        return ResidentMeta.fenced(core.metaDetails?.meta, pageID: metaRequestID) { $0.id }
     }
 
     /// Navigation-carried Trakt state is private to the credential session that created it. Revalidate at
@@ -333,7 +335,10 @@ struct DetailView: View {
             // add-ons answer). The imdb id is in the meta's behaviorHints.defaultVideoId, known only after
             // the meta loads, so load meta FIRST then dispatch streams on meta-ready (loadMovieStreamsIfNeeded).
             // Series load streams per-episode (CoreEpisodeStreams), so a series detail loads meta only.
-            if effectiveType == "series" {
+            guard liveChannelPage?.isCurrent != false else { return }
+            if let provider = liveChannelPage?.provider {
+                core.loadMeta(type: type, id: id, streamType: type, streamId: id, liveProvider: provider)
+            } else if effectiveType == "series" {
                 detailDownloads.refreshSeasonBoundaries(libraryID: fencedMeta?.id ?? id, type: effectiveType,
                                                     owner: PlaybackMutationTarget.capture(core: core))
                 core.loadMeta(type: effectiveType, id: metaRequestID)
@@ -537,6 +542,11 @@ struct DetailView: View {
         metaRecoveryInFlight = false
         metaWatchdogExpired = false
         metaAttempt &+= 1
+        guard liveChannelPage?.isCurrent != false else { return }
+        if let provider = liveChannelPage?.provider {
+            core.loadMeta(type: type, id: id, streamType: type, streamId: id, liveProvider: provider)
+            return
+        }
         core.loadMeta(type: type, id: id)
         if type != "series" { loadMovieStreamsIfNeeded() }
     }
@@ -800,6 +810,7 @@ struct DetailView: View {
     /// carry the add-on's OWN video id verbatim, coordinates included, or imdb-keyed add-ons stop matching.
     /// Same title, different required shape: do not "unify" these two by canonicalizing this one.
     private var movieStreamId: String {
+        if liveChannelPage?.provider != nil { return id }
         if let dv = fencedMeta?.behaviorHints?.defaultVideoId, !dv.isEmpty, dv != metaRequestID { return dv }
         return metaRequestID
     }
@@ -807,8 +818,9 @@ struct DetailView: View {
     /// The engine Unload -> Load for a movie/live "Re-find sources", wired into `CoreStreamList`. Uses the SAME
     /// stream args `loadMovieStreamsIfNeeded` dispatches, so imdb-keyed add-ons still match on the re-query.
     private func performMovieRefindLoad() {
+        guard liveChannelPage?.isCurrent != false else { return }
         core.refindSources(type: effectiveType, id: metaRequestID,
-                           streamType: effectiveType, streamId: movieStreamId)
+                           streamType: effectiveType, streamId: movieStreamId, liveProvider: liveChannelPage?.provider)
     }
 
     /// The AUTHORITATIVE type for the stream request + series/movie render: the loaded meta's type once
@@ -818,6 +830,7 @@ struct DetailView: View {
     /// title worked from an add-on catalog carrying the engine's authoritative type). Keying off meta.type
     /// fixes both directions; falling back to `type` keeps behavior unchanged until meta loads.
     private var effectiveType: String {
+        if liveChannelPage?.provider != nil { return type }
         if let t = fencedMeta?.type, !t.isEmpty { return t }
         return type
     }
@@ -826,7 +839,8 @@ struct DetailView: View {
     /// resident. No-op for series and until this title's meta loaded. The hasStreams guard keys on the
     /// EFFECTIVE id so no re-dispatch loop forms once the imdb-keyed streams arrive.
     private func loadMovieStreamsIfNeeded() {
-        guard effectiveType != "series" else { return }
+        guard effectiveType != "series", liveChannelPage?.provider == nil,
+              liveChannelPage?.isCurrent != false else { return }
         // Relaxed guard (build 137): the old `meta?.id == id` gate blocked streams whenever Cinemeta meta
         // was nil (a new/unreleased tt not yet in Cinemeta -> "No sources found"). Fire either when this
         // title's meta is resident (the imdb-defaultVideoId path) OR, with meta still absent, directly on
@@ -3817,10 +3831,13 @@ struct CoreStreamList: View {
             mediaServerTarget: mediaServerTarget,
             titleMatch: titleMatchTarget
         )
-        let groups = sourceList.groups                               // best source first within each add-on
+        let requiredBase = liveChannelPage.flatMap { $0.provider == nil ? nil : $0.channel.addonBase }
+        let groups = sourceList.groups
         let best = sourceList.best
         let streamCount = groups.reduce(0) { $0 + $1.streams.count }
-        let visible = sourceList.quickFilterGroups.filter { sourceFilter == nil || $0.group.id == sourceFilter }
+        let visible = sourceList.quickFilterGroups.filter {
+            (sourceFilter == nil || $0.group.id == sourceFilter) && (requiredBase == nil || $0.group.id == requiredBase)
+        }
         // The display window never limits the ranked candidates for Watch or auto-pick.
         let display = sourceDisplay(visible)
         let shownRows = display.rows
@@ -4516,6 +4533,12 @@ struct CoreStreamList: View {
         !isEpisodePlayback || stream.url != nil || episodeHint != nil
     }
 
+    private func liveChoiceIsCurrent(_ stream: CoreStream, origin: SourceOrigin?) -> Bool {
+        liveChannelPage?.admitsPlayback(type: meta?.type, id: meta?.libraryId,
+            origin: admittedSourceOrigin(for: stream, clicked: origin)?.engineBase,
+            selected: core.metaDetails?.selected?.liveProvider) != false
+    }
+
     private func admittedSourceOrigin(for stream: CoreStream, clicked: SourceOrigin?,
                                       in groups: [CoreStreamSourceGroup]? = nil) -> SourceOrigin? {
         SourceOrigin.current(for: stream, clicked: clicked, groups: groups ?? sourceList.groups)
@@ -4803,7 +4826,8 @@ struct CoreStreamList: View {
         enginePreference: PlayerEngineRouter.Override? = nil,
         sourceOrigin: SourceOrigin? = nil
     ) {
-        guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
+        guard liveChoiceIsCurrent(stream, origin: sourceOrigin),
+              sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
         WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         trackerPlaybackTask?.cancel()
         randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.
@@ -5102,7 +5126,8 @@ struct CoreStreamList: View {
             guard let partyLaunch else { return true }
             return presenter.request == nil && partyLaunch.isCurrent
         }
-        guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
+        guard liveChoiceIsCurrent(stream, origin: sourceOrigin),
+              partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
         let targetHint = episodeHint
@@ -5185,7 +5210,7 @@ struct CoreStreamList: View {
                 currentSessionID: TraktAuth.storedSessionID
             ) else { return }
             // Clear the row only once the play has been admitted.
-            guard partyLaunchIsCurrent else { return }
+            guard partyLaunchIsCurrent, liveChoiceIsCurrent(stream, origin: sourceOrigin) else { return }
             guard consumeRandomPlay(randomAttempt, ref: ref) else { return }
             randomHandedOff = true
             torBoxWait?.played()
@@ -5261,7 +5286,7 @@ struct CoreStreamList: View {
             startProposal,
             currentSessionID: TraktAuth.storedSessionID
         ) else { return }
-        guard partyLaunchIsCurrent else { return }
+        guard partyLaunchIsCurrent, liveChoiceIsCurrent(stream, origin: sourceOrigin) else { return }
         guard consumeRandomPlay(randomAttempt) else { return }
         presenter.request = PlaybackRequest(url: url, title: title, meta: meta, episodes: episodes,
                                             seriesInventoryAuthority: seriesInventoryAuthority,

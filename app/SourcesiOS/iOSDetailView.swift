@@ -440,6 +440,7 @@ struct iOSDetailView: View {
     /// type). Keying off meta.type fixes both directions; the fallback to `type` keeps behavior unchanged until
     /// meta loads.
     private var effectiveType: String {
+        if liveChannelPage?.provider != nil { return type }
         if let t = meta?.type, !t.isEmpty { return t }
         return type
     }
@@ -600,6 +601,11 @@ struct iOSDetailView: View {
         metaRecoveryInFlight = false
         metaWatchdogExpired = false
         metaAttempt &+= 1
+        guard liveChannelPage?.isCurrent != false else { return }
+        if let provider = liveChannelPage?.provider {
+            core.loadMeta(type: type, id: id, streamType: type, streamId: id, liveProvider: provider)
+            return
+        }
         core.loadMeta(type: type, id: id)
         if type != "series" { loadMovieStreamsIfNeeded() }
     }
@@ -1153,7 +1159,10 @@ struct iOSDetailView: View {
             // re-appear). The model owns assembly + ranking off-main from here on.
             sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,
                             mediaServers: mediaServers, debridCache: debridCache)
-            if effectiveType == "series" {
+            guard liveChannelPage?.isCurrent != false else { return }
+            if let provider = liveChannelPage?.provider {
+                core.loadMeta(type: type, id: id, streamType: type, streamId: id, liveProvider: provider)
+            } else if effectiveType == "series" {
                 downloads.refreshSeasonBoundaries(libraryID: meta?.id ?? id, type: effectiveType,
                                                     owner: PlaybackMutationTarget.capture(core: core))
                 torboxSearch.clearResults(); sourceIndex.clearResults(); mediaServers.clearResults()
@@ -3125,6 +3134,7 @@ struct iOSDetailView: View {
     /// carry the add-on's OWN video id verbatim, coordinates included, or imdb-keyed add-ons stop matching.
     /// Same title, different required shape: do not "unify" these two by canonicalizing this one.
     private var movieStreamId: String {
+        if liveChannelPage?.provider != nil { return id }
         if let dv = meta?.behaviorHints?.defaultVideoId, !dv.isEmpty, dv != metaRequestID { return dv }
         return metaRequestID
     }
@@ -3134,7 +3144,8 @@ struct iOSDetailView: View {
     /// the imdb defaultVideoId). The hasStreams guard keys on the EFFECTIVE id, so a re-dispatch loop can't
     /// form once the imdb-keyed streams arrive.
     private func loadMovieStreamsIfNeeded() {
-        guard effectiveType != "series" else { return }
+        guard effectiveType != "series", liveChannelPage?.provider == nil,
+              liveChannelPage?.isCurrent != false else { return }
         // Relaxed guard (build 137): the old `meta?.id == id` gate blocked streams whenever Cinemeta meta
         // was nil (a brand-new/unreleased title: tt at TMDB, not yet in Cinemeta -> "No sources found"
         // even though imdb-keyed add-ons would answer the tt). Fire streams either when this title's meta
@@ -3173,14 +3184,14 @@ struct iOSDetailView: View {
     /// its loading state. The engine re-load's onChange re-drives the auxiliary contributors. Uses the SAME
     /// stream args `loadMovieStreamsIfNeeded` dispatches, so imdb-keyed add-ons still match.
     private func refindMovieSources() {
-        guard refindEnabled else { return }
+        guard refindEnabled, liveChannelPage?.isCurrent != false else { return }
         torboxSearch.invalidateCachedResult(for: auxiliaryTarget)
         mediaServers.invalidateCache()
         sourceIndex.clearResults()
         sourceList.beginRefresh()
         sourcesOwner = NativeDownloadOwner()
         core.refindSources(type: effectiveType, id: metaRequestID,
-                           streamType: effectiveType, streamId: movieStreamId)
+                           streamType: effectiveType, streamId: movieStreamId, liveProvider: liveChannelPage?.provider)
     }
 
     /// The IMDb id to fetch MDBList ratings for: prefer the meta's imdb `defaultVideoId` (tt...) when the
@@ -3560,7 +3571,8 @@ struct iOSDetailView: View {
             auxiliaryTarget: auxiliaryTarget,
             mediaServerTarget: mediaServerTarget
         )
-        return sourceList.groups
+        guard let page = liveChannelPage, page.provider != nil else { return sourceList.groups }
+        return sourceList.groups.filter { $0.id == page.channel.addonBase }
     }
 
     private func canResolveMovieWithoutURL(_ stream: CoreStream) -> Bool {
@@ -4466,9 +4478,10 @@ struct iOSDetailView: View {
         // Suspend the list rebuild while the player cover is up (see sourceSection): skip rankedGroups and
         // pass an empty list, so the hidden live detail stops re-rendering behind the video.
         let suspended = presentation != nil
+        let requiredBase = liveChannelPage.flatMap { $0.provider == nil ? nil : $0.channel.addonBase }
         iOSSourceList(
             groups: suspended ? [] : rankedLive(),
-            sourceRows: suspended ? [] : sourceList.quickFilterGroups,
+            sourceRows: suspended ? [] : sourceList.quickFilterGroups.filter { requiredBase == nil || $0.group.id == requiredBase },
             progress: core.streamLoadProgress(),
             playbackMeta: livePlaybackMeta,
             states: !suspended && sourceList.isSettled ? core.streamAddonStates() : [],
@@ -4507,6 +4520,9 @@ struct iOSDetailView: View {
         enginePreference: PlayerEngineRouter.Override? = nil
     ) async {
         guard !preparing, let m = meta else { return }
+        let origin = SourceOrigin.current(for: stream, clicked: nil, groups: sourceList.groups)
+        guard liveChannelPage?.admitsPlayback(type: type, id: m.id, origin: origin?.engineBase,
+            selected: core.metaDetails?.selected?.liveProvider) != false else { return }
         let preparingAttempt = preparation.begin()
         defer { preparation.finish(preparingAttempt) }
         primePlayback(stream)
@@ -4520,8 +4536,7 @@ struct iOSDetailView: View {
                                             enginePreference: enginePreference ?? launchEnginePreference,
                                             liveNavigation: stream.isTorrent ? nil : liveChannelPage?.navigation(
                                                 type: type, id: m.id, schedule: LiveProgrammeSchedule.capture(
-                                                    type: type, id: m.id, origin: SourceOrigin.current(
-                                                        for: stream, clicked: nil, groups: sourceList.groups)))))
+                                                    type: type, id: m.id, origin: origin))))
     }
 
     // MARK: Series season selector + episode cards
@@ -5747,7 +5762,8 @@ struct iOSDetailView: View {
     // metaDetails is a single shared @Published on the CoreBridge singleton. Guard on the id so a
     // previous page's still-resident meta (A -> back -> B) can't render A's hero/title under B.
     private var meta: CoreMetaItem? {
-        ResidentMeta.fenced(core.metaDetails?.meta, pageID: metaRequestID) { $0.id }
+        guard core.metaDetails?.selected?.liveProvider == liveChannelPage?.provider else { return nil }
+        return ResidentMeta.fenced(core.metaDetails?.meta, pageID: metaRequestID) { $0.id }
     }
 }
 

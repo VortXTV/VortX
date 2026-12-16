@@ -34,11 +34,11 @@ private struct LiveTVProfileBinding: ViewModifier {
     var isCurrent: Bool {
         let live = LiveTVPreferences.shared
         return live.binding == binding && live.profileID == (ProfileStore.shared.activeID?.uuidString ?? "default") &&
-            CoreBridge.shared.nativeRegistryBinding == registry && owner.stillOwnsCurrentContext(core: CoreBridge.shared)
+            registry != nil && CoreBridge.shared.nativeRegistryBinding == registry && owner.stillOwnsCurrentContext(core: CoreBridge.shared)
     }
 
     func accepts(_ channel: LiveGuideChannel) -> Bool {
-        isCurrent && LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows).contains(channel)
+        isCurrent && LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: channel).contains(channel)
     }
 }
 

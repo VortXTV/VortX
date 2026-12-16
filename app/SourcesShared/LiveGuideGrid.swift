@@ -4,10 +4,12 @@ import Combine
 extension LiveGuideChannel {
     /// The guide's channels: every live catalog row's items, unique, in row order. A row id is
     /// `<add-on manifest URL>|<type>|<catalog>`, which names the add-on that serves each channel's schedule.
-    static func channels(from rows: [CoreBoardRow]) -> [LiveGuideChannel] {
+    static func channels(from rows: [CoreBoardRow], matching channel: LiveGuideChannel? = nil) -> [LiveGuideChannel] {
         LiveGuidePolicy.channels(from: rows.map { row in
-            (base: base(of: row),
-             items: row.items.map { (id: $0.id, type: $0.type, name: $0.name, logo: $0.logo ?? $0.poster) })
+            // During launch only matching IDs can alter this station's provider or unique alias.
+            let items = channel.map { choice in row.items.filter { $0.type == choice.type && $0.id == choice.id } } ?? row.items
+            return (base: base(of: row),
+                    items: items.map { (id: $0.id, type: $0.type, name: $0.name, logo: $0.logo ?? $0.poster) })
         })
     }
     static func base(of row: CoreBoardRow) -> String {
@@ -62,32 +64,40 @@ struct LiveStationBoard {
     }
 }
 
+/// Keep the exact listing and viewer from the tap. Only an opaque visit ID enters navigation identity.
+struct LiveStationChoice: Hashable {
+    private let visit = UUID()
+    let channel: LiveGuideChannel
+    let access: LiveStationAccess
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.visit == rhs.visit }
+    func hash(into hasher: inout Hasher) { hasher.combine(visit) }
+}
+
 /// Changes stay on the Live tab's original navigation stack, including when the
 /// player itself is presented by a separate window. Each station gets fresh detail state.
 struct LiveChannelPage: View {
-    let id: String
-    let type: String
-    let stationKey: String
+    let choice: LiveStationChoice
     var title: String = ""
     var backdrop: String? = nil
     var logo: String? = nil
     @State private var replacement: LiveGuideChannel?
 
     var body: some View {
-        let currentID = replacement?.id ?? id
-        let currentType = replacement?.type ?? type
+        let channel = replacement ?? choice.channel
+        let destination = LiveChannelDestination(channel: channel, access: choice.access,
+            original: replacement, selection: $replacement)
         Group {
             #if os(tvOS)
-            DetailView(type: currentType, id: currentID)
+            DetailView(type: channel.type, id: channel.id)
             #else
-            iOSDetailView(id: currentID, type: currentType, title: replacement?.name ?? title,
+            iOSDetailView(id: channel.id, type: channel.type, title: replacement?.name ?? title,
                           seedBackdrop: replacement == nil ? backdrop : nil,
                           seedLogo: replacement == nil ? logo : replacement?.logo)
             #endif
         }
-        .id(replacement?.stationKey ?? stationKey)
-        .environment(\.liveChannelPage, LiveChannelDestination(type: currentType, id: currentID,
-            stationKey: replacement?.stationKey ?? stationKey, selection: $replacement))
+        .id(channel.stationKey)
+        .environment(\.liveChannelPage, channel.isLinearStation ? destination : nil)
     }
 }
 
@@ -103,13 +113,24 @@ extension EnvironmentValues {
 }
 
 struct LiveChannelDestination {
-    let type: String
-    let id: String
-    let stationKey: String
+    let channel: LiveGuideChannel
+    let access: LiveStationAccess
+    let original: LiveGuideChannel?
     let selection: Binding<LiveGuideChannel?>
 
+    /// Catalogue-only stations still use independent source add-ons when the listing is unambiguous.
+    var provider: String? { channel.legacyKey == nil ? LiveGuideChannel.digest(channel.addonBase) : nil }
+    @MainActor var isCurrent: Bool {
+        selection.wrappedValue == original && access.accepts(channel)
+    }
+
+    @MainActor func admitsPlayback(type: String?, id: String?, origin: String?, selected: String?) -> Bool {
+        guard isCurrent, channel.type == type, channel.id == id, provider == selected else { return false }
+        return provider == nil || origin == channel.addonBase
+    }
+
     @MainActor func navigation(type: String, id: String, schedule: LiveProgrammeSchedule? = nil) -> LiveChannelNavigation? {
-        guard type == self.type, id == self.id else { return nil }
+        guard isCurrent, type == channel.type, id == channel.id else { return nil }
         let core = CoreBridge.shared
         let owner = PlaybackMutationTarget.capture(core: core)
         guard let registry = core.nativeRegistryBinding,
@@ -117,7 +138,7 @@ struct LiveChannelDestination {
               ProfileStore.shared.active?.isKids == false, !ProfileStore.shared.needsPicker,
               owner.stillOwnsCurrentContext(core: core),
               let steps = LiveGuidePolicy.channelSteps(in: LiveGuideChannel.channels(from: core.liveBoardRows),
-                                                      type: type, id: id, stationKey: stationKey,
+                                                      type: type, id: id, stationKey: channel.stationKey,
                                                       includingSingle: schedule != nil) else { return nil }
         let navigation = LiveChannelNavigation(steps: steps, registry: registry, owner: owner,
                                                original: selection.wrappedValue, selection: selection,

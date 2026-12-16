@@ -796,6 +796,47 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         func state(_ target: VortxNativeCoreFacade) -> VortxJSON? {
             target.stateData("meta_details").flatMap { try? JSONDecoder().decode(VortxJSON.self, from: $0) }
         }
+        do {
+            let stationTransport = DetailFanoutTransport(held: [])
+            let scoped = try VortxNativeSession(scope: .init(account: "station-choice", ownerProfileID: "owner"),
+                ownerName: "Owner", abi: SessionABI(), store: SessionStore(), transport: stationTransport, allowNewAccount: true)
+            let station = try await VortxNativeCoreFacade.create(session: scoped, registry: Array(registry.prefix(2)), changed: { _ in })
+            func provider(_ n: Int) -> VortxJSON {
+                .string(SHA256.hash(data: Data(registry[n].transportUrl.utf8)).map { String(format: "%02x", $0) }.joined())
+            }
+            func open(_ provider: VortxJSON?, type: String = "tv", streamID: String = "station") throws -> Bool {
+                var paths: [String: VortxJSON] = [
+                    "metaPath": try VortxResourceProjection.path(.init(resource: .meta, type: type, id: "station")),
+                    "streamPath": try VortxResourceProjection.path(.init(resource: .stream, type: type, id: streamID))
+                ]
+                paths["liveProvider"] = provider
+                let action: VortxJSON = .object(["action": .string("Load"), "args": .object(["model": .string("MetaDetails"),
+                    "args": .object(paths)])])
+                return try station.dispatch(data: JSONEncoder().encode(action), field: "meta_details")
+            }
+            check(try open(provider(1)))
+            await station.settled()
+            check(Set(stationTransport.started) == ["station/meta/source1", "station/stream/source1"],
+                "a Live choice must bind both request legs to the selected provider")
+            check(state(station)?["selected"]?["liveProvider"] == provider(1))
+            check(state(station)?["metaItems"]?.array?.count == 1 && state(station)?["streams"]?.array?.count == 1)
+            check(try !open(provider(2)) && !open(.bool(true)) && !open(provider(0), type: "movie")
+                && !open(provider(0), streamID: "another"), "an unknown or mismatched choice cannot become an open search")
+            await station.settled()
+            check(stationTransport.started.count == 2)
+            check(try open(provider(0)))
+            await station.settled()
+            check(state(station)?["selected"]?["liveProvider"] == provider(0))
+            check(state(station)?["metaItems"]?.array?.first?["request"]?["base"] == .string(registry[0].transportUrl))
+            check(try open(provider(0), type: "Linear"), "linear station aliases keep their original resource type")
+            await station.settled()
+            check(state(station)?["selected"]?["metaPath"]?["type"] == .string("Linear"))
+            check(try open(nil))
+            await station.settled()
+            check(state(station)?["selected"]?["liveProvider"] == nil && state(station)?["streams"]?.array?.count == 2)
+            await station.shutdown()
+            print("Live detail choice: exact metadata and stream legs, invalid choices denied, unqualified search preserved")
+        }
         try load(facade, "title")
         try await eventually { transport.started.count == 10 && transport.started.filter { $0.contains("/stream/") }.count == 8 }
         check(transport.maximumActive == 10 && transport.started.count == 10)
@@ -1658,6 +1699,9 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         }
         if CommandLine.arguments.contains("--metadata-merge-admission") {
             try await metadataLoadDuringSyncMergeIsNotDropped(); return
+        }
+        if CommandLine.arguments.contains("--detail-fanout") {
+            try await detailFanoutTests(); return
         }
         if CommandLine.arguments.contains("--provider-leg-scheduling") {
             try await providerLegSchedulingTests(); return

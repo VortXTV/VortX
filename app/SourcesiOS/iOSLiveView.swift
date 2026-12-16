@@ -19,7 +19,7 @@ struct iOSLiveView: View {
     @ObservedObject private var live = LiveTVPreferences.shared
     private struct Destination: Hashable {
         let item: FeaturedHeroItem
-        let stationKey: String
+        let choice: LiveStationChoice
     }
     @State private var path: [Destination] = []
 
@@ -65,7 +65,7 @@ struct iOSLiveView: View {
             #endif
             .navigationDestination(for: Destination.self) { destination in
                 let item = destination.item
-                LiveChannelPage(id: item.id, type: item.type, stationKey: destination.stationKey, title: item.name,
+                LiveChannelPage(choice: destination.choice, title: item.name,
                                 backdrop: item.backdrop, logo: item.logo)
             }
             // Live catalogs are usually ordered after an add-on's movie/series catalogs, so they fall
@@ -116,7 +116,8 @@ struct iOSLiveView: View {
         return { item in
             guard access.accepts(item.channel) else { return }
             live.recordOpened(item.channel)
-            path.append(Destination(item: .from(meta: item.meta), stationKey: item.id))
+            path.append(Destination(item: .from(meta: item.meta),
+                choice: LiveStationChoice(channel: item.channel, access: access)))
         }
     }
 
@@ -128,7 +129,7 @@ struct iOSLiveView: View {
 
     /// A guide programme opens its channel's live page, found in the same live rows the guide was built from.
     private func openChannel(_ channel: LiveGuideChannel) {
-        guard let item = channelsByKey[channel.key] else { return }
+        guard let item = channelsByKey[channel.key], item.channel == channel else { return }
         handleTap(item)
     }
 

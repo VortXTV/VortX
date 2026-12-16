@@ -22,7 +22,7 @@ struct LiveView: View {
     @EnvironmentObject private var vortxSync: VortXSyncManager   // VortX-primary front door: a VortX sign-in unlocks the tabs even with no Stremio account connected
     @StateObject private var focusOwner = FocusedItemOwner()   // owned, not observed: focus re-renders only the hero
     @ObservedObject private var live = LiveTVPreferences.shared
-    @State private var opened: LiveGuideChannel?   // the Previous chip and a reminder's Watch open their channel
+    @State private var opened: LiveStationChoice?   // the Previous chip and a reminder's Watch open their channel
     private var focusModel: FocusedItemModel { focusOwner.model }
 
     var body: some View {
@@ -63,7 +63,7 @@ struct LiveView: View {
                     .ignoresSafeArea()   // absolute top-left, clear of the hero title below
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .navigationDestination(item: $opened) { channel in LiveChannelPage(id: channel.id, type: channel.type, stationKey: channel.key) }
+            .navigationDestination(item: $opened) { choice in LiveChannelPage(choice: choice) }
         }
         .liveTVProfileBinding()
         // Widen the Home board so live catalogs (ordered after an add-on's movie/series catalogs, hence
@@ -124,7 +124,7 @@ struct LiveView: View {
         return { item in
             guard access.accepts(item.channel) else { return }
             live.recordOpened(item.channel)
-            opened = item.channel
+            opened = LiveStationChoice(channel: item.channel, access: access)
         }
     }
 

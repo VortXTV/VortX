@@ -579,6 +579,8 @@ enum LiveTypes {
 /// title B's fallback while the shared bridge slot is changing pages.
 struct CoreMetaSelection: Decodable, Sendable {
     let metaPath: CoreResourcePath
+    /// Opaque only for a station with more than one catalogue provider.
+    var liveProvider: String? = nil
     /// The exact episode stream request selected by the engine. Optional for movie/meta-only loads.
     let streamPath: CoreResourcePath?
 }
