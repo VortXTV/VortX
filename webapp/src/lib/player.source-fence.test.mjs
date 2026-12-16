@@ -1143,3 +1143,109 @@ test("unexpected encrypted tracks cannot start key acquisition or a fallback", a
   assert.equal(f.notices().length, 1);
   assert.deepEqual([f.audit.calls.length, f.audit.bound.length, state.recorded.length], [0, 0, 0]);
 });
+
+test("a silent viewer change retires the session on the next ownership check", async t => {
+  const f = temporaryKeys(t);
+  let current = true;
+  await f.play(f.permit, { continuity: { current: () => current, minimumHeight: null, minimumFloor: null } });
+  const old = f.video();
+  current = false;
+  old.dispatchEvent(new Event("timeupdate"));
+  assert.equal(f.audit.sessions[0].closedCount, 1);
+  assert.ok(!old.src && !old.mediaKeys && old.paused);
+  assert.deepEqual(state.recorded, []);
+});
+
+test("protected output and permission source are rechecked before the first handoff", async t => {
+  const f = temporaryKeys(t);
+  for (const change of [
+    () => { f.audit.permission = "output-restricted"; },
+    () => { f.permit.signal = new AbortController().signal; },
+  ]) {
+    const gate = deferred();
+    f.audit.access = gate.promise;
+    f.audit.permission = "approved";
+    const pending = f.play();
+    change();
+    gate.resolve();
+    await pending;
+    assert.equal(f.audit.bound.length, 0);
+    assert.ok(!f.video().src && !f.video().mediaKeys);
+  }
+});
+
+test("a denied or rejected browser capability never gets to the host or starts playback", async t => {
+  const f = temporaryKeys(t);
+  for (const access of [undefined, async () => { throw new Error("provider detail"); }]) {
+    navigator.requestMediaKeySystemAccess = access;
+    await f.play();
+    assert.deepEqual([f.audit.sessions.length, f.audit.bound.length, f.video().plays], [0, 0, 0]);
+    assert.match(f.notices()[0], /unavailable/i);
+    assert.doesNotMatch(f.notices()[0], /provider detail/);
+  }
+});
+
+test("protected playback closes immediately when the host withdraws a usable result", async t => {
+  const f = temporaryKeys(t);
+  f.permit.bind = async () => false;
+  await f.play();
+  assert.equal(f.audit.sessions[0].closedCount, 1);
+  assert.ok(!f.video().mediaKeys && !f.video().src && !f.video().plays);
+  assert.match(f.notices()[0], /not authorised/i);
+});
+
+test("a protected direct file cannot activate the playlist loader through its query", async t => {
+  const f = temporaryKeys(t);
+  state.gate.resolve();
+  const before = state.instances.length;
+  const url = f.url + "?name=clip.m3u8";
+  await player.play(url, "Film", { protection: { ...f.permit, decision: source => source === url ? "approved" : "denied" } });
+  assert.equal(state.instances.length, before);
+  assert.equal(f.video().src, url);
+  assert.equal(f.video().plays, 1);
+});
+
+test("a permitted direct file never installs an automatic quality or source switch", async t => {
+  const f = temporaryKeys(t);
+  const set = window.setInterval, clear = window.clearInterval;
+  let watchers = 0;
+  window.setInterval = () => ++watchers;
+  window.clearInterval = () => {};
+  try {
+    await f.play(f.permit, { fallbacks: [f.url, "https://media.invalid/no.mp4"],
+      continuity: { current: () => true, minimumHeight: null, minimumFloor: null, reviewLower: () => null },
+      sourceFacts: new Map([[f.url, { resolution: 1080, p2p: false }]]) });
+    assert.equal(watchers, 0);
+    assert.equal(state.controls.at(-1).ctx.onTryNextSource, undefined);
+  } finally { player.close(); window.setInterval = set; window.clearInterval = clear; }
+});
+
+for (const pending of [false, true]) {
+  test("a terminal protected-media error retires " + (pending ? "the pending approval" : "the attached session"), async t => {
+    const f = temporaryKeys(t), gate = deferred(), outcomes = [];
+    if (pending) f.audit.bind = gate.promise;
+    const start = f.play(f.permit, { onSourceOutcome: (...args) => outcomes.push(args) });
+    await waitFor(() => f.audit.bound.length === 1);
+    if (!pending) await start;
+    const video = f.video();
+    video.dispatchEvent(new Event("error"));
+    gate.resolve();
+    await start;
+    for (const type of ["playing", "timeupdate", "ended", "error"]) video.dispatchEvent(new Event(type));
+    assert.equal(f.audit.sessions[0].closedCount, 1);
+    assert.ok(f.audit.bound[0].signal.aborted);
+    assert.ok(!video.src && !video.mediaKeys && video.paused);
+    assert.equal(f.notices().length, 1);
+    assert.deepEqual(outcomes, []);
+    assert.deepEqual(state.recorded, []);
+  });
+}
+
+test("a protected source cannot post progress after losing its usable key while the event is queued", async t => {
+  const f = temporaryKeys(t);
+  await f.play();
+  f.audit.sessions[0].keyStatuses.set(0, "output-restricted");
+  f.video().dispatchEvent(new Event("ended"));
+  assert.deepEqual(state.recorded, []);
+  assert.equal(f.audit.sessions[0].closedCount, 1);
+});

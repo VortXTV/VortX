@@ -2479,8 +2479,14 @@ function declaresProtection(row: Stream): boolean {
     if (!entry) continue;
     for (const [name, value] of Object.entries(entry)) {
       const key = name.replace(/[_-]/g, "").toLowerCase();
-      if (value === false && /^(?:is)?(?:drm|protected|encrypted)$/.test(key)) continue;
-      if (/^(?:isdrm|drm.*|(?:is)?(?:protected|encrypted)|(?:content)?protection|keysystems?|widevine|fairplay|playready|clearkey|pssh|licen[cs]e(?:server)?(?:url|uri|key|headers?)?)$/.test(key)) return true;
+      if (/^(?:is)?(?:drm(?:protected)?|protected|encrypted)$/.test(key)) {
+        if (value !== false) return true;
+      } else if (key === "drmfree") {
+        if (value !== true) return true;
+      } else if (key.startsWith("drm") || /^(?:contentprotection|protection|keysystems?|widevine|fairplay|playready|clearkey|pssh)$/.test(key) ||
+                 /^(?:encryption|protection)scheme$/.test(key) || /^licen[cs]e(?:type|server|(?:server)?(?:url|uri|key|headers?))$/.test(key)) {
+        return true;
+      }
     }
   }
   return false;

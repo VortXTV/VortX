@@ -344,7 +344,7 @@ async function mountAndLoad(
   const protectedPlay = opts.protection !== undefined;
   let keys: ReturnType<typeof browserPlaybackKeys> | undefined;
   let withdrawn = false;
-  const ownsPlay = () => !withdrawn && source.ownsPlay() && (!protectedPlay || keys?.current() === true);
+  const ownsPlay = () => !withdrawn && (protectedPlay ? keys?.current() === true : source.ownsPlay());
   const refuse = (reason: "unsupported" | "denied" | "timeout") => {
     if (withdrawn) return;
     withdrawn = true;
@@ -625,7 +625,7 @@ async function mountAndLoad(
         if (ownsPlay() && episodeAdvance === "ready") episodeAdvance = "stay";
       },
     } : undefined,
-    onTryNextSource: hasNext || guard ? () => { if (ownsPlay()) advanceSource(host, "manual"); } : undefined,
+    onTryNextSource: !protectedPlay && (hasNext || guard) ? () => { if (ownsPlay()) advanceSource(host, "manual"); } : undefined,
     autoSkipMemory: sessionAutoSkipMemory,
     speedMemory: sessionSpeed,
     live: opts.live || isLiveType(opts.item?.type),
@@ -712,7 +712,7 @@ async function mountAndLoad(
   wireMobileAudio(vid, ownsPlay);
   wireAudioFailure(host, vid, ownsPlay);
   wireNextEpisodePreparation(vid, opts, () => credited() && ownsPlay());
-  wireStallHop(host, vid, opts, ownsPlay);
+  if (!protectedPlay) wireStallHop(host, vid, opts, ownsPlay);
   // Surface a clear message when the element fails to load or decode (an expired debrid link, a 404, an
   // unsupported codec). Prefer auto-advancing to the next source; only show the terminal message when the
   // chain is exhausted. The hls.js path has its own fatal-error handler.
@@ -736,6 +736,13 @@ async function mountAndLoad(
     else firstFrame();
   }, { once: true });
   vid.addEventListener("error", () => {
+    if (protectedPlay) {
+      if (isCurrentSource()) {
+        keys?.dispose();
+        refuse("unsupported");
+      }
+      return;
+    }
     reportOutcome({ kind: "failed", code: vid.error?.code ?? 0 });
     if (!ownsPlay()) return; // the outcome observer can start another play synchronously
     if (!advanceSource(host, "decode"))
@@ -923,7 +930,7 @@ async function mountAndLoad(
   }
 
   // Direct sources (mp4 / mkv / debrid links): hand the url straight to the element.
-  if (!isHls(url)) {
+  if (protectedPlay || !isHls(url)) {
     controller.setHls(null);
     vid.src = url;
     startPlayback(vid, ownsPlay);

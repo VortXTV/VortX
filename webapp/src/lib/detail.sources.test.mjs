@@ -943,6 +943,7 @@ test("declared or conflicting protection stays in Sources without opening the fi
   const url = "https://media.invalid/film.mp4?signature=example";
   for (const fields of [{ drm: {} }, { behaviorHints: { drm: { type: "unknown" } } },
     { licenseUrl: "private marker" }, { keySystem: "unknown" }, { encrypted: true },
+    { isDrmProtected: true }, { behaviorHints: { licenseType: "widevine" } },
     { protected: false, behaviorHints: { contentProtection: "unknown" } }]) {
     const f = fixture(movie, async () => [{ ...group("a"), streams: [{ url, name: "1080p", ...fields }] }]);
     const host = new Element();
@@ -983,5 +984,26 @@ test("an otherwise matching mirror cannot inherit playback rights", async () => 
   await action("toggle-sources");
   await playRow(host, "a", 0);
   assert.deepEqual(f.played[0].options.fallbacks, [primary.url, allowed.url]);
+  closeDetail();
+});
+
+test("an explicit encryption scheme also requires permission", async () => {
+  const f = fixture(movie, async () => [{ ...group("a"), streams: [identified(0, { encryptionScheme: "cenc" })] }]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("play-best");
+  assert.equal(f.played.length, 0);
+  assert.match(host.innerHTML, /protected.*another source/i);
+  closeDetail();
+});
+
+test("ordinary attribution and explicit clear declarations never become protection evidence", async () => {
+  const row = identified(0, { license: "CC-BY", drmFree: true, isProtected: false, drmProtected: false,
+    behaviorHints: { isDrmProtected: false } });
+  const f = fixture(movie, async () => [{ ...group("a"), streams: [row] }]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("play-best");
+  assert.equal(f.played[0]?.url, row.url);
   closeDetail();
 });

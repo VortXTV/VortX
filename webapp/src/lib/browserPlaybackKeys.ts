@@ -47,25 +47,29 @@ export function browserPlaybackKeys(video: HTMLVideoElement, url: string, approv
     if (reason) refused(reason);
   }
 
-  const { keySystem, contentType, encryptionScheme } = approval ?? {};
+  const { keySystem, contentType, encryptionScheme, signal: owner, bind, decision } = approval ?? {};
   function approved() {
     if (signal.aborted) return false;
     try {
       if (current() && approval?.version === 1 && approval.route === "browser" && approval.transport === "direct-file" &&
           approval.keySystem === keySystem && approval.contentType === contentType && approval.encryptionScheme === encryptionScheme &&
-          approval.signal.aborted === false && approval.decision(url) === "approved" &&
-          !video.srcObject && (!video.src || video.src === url) && (!video.currentSrc || video.currentSrc === url)) return true;
+          approval.signal === owner && owner.aborted === false && approval.bind === bind && approval.decision === decision &&
+          approval.decision(url) === "approved" && !signal.aborted && !video.srcObject &&
+          (!video.src || video.src === url) && (!video.currentSrc || video.currentSrc === url)) return true;
     } catch { /* An unreadable permission cannot authorise playback. */ }
     stop("denied");
     return false;
   }
   function usable() {
     const statuses = session?.keyStatuses;
-    return !!statuses?.size && Array.from(statuses.values()).every(value => value === "usable");
+    if (!statuses?.size) return false;
+    for (const status of statuses.values()) if (status !== "usable") return false;
+    return true;
   }
   const deny = () => stop("denied");
   function recheck() {
-    if (approved() && ready && (!attached() || !usable())) deny();
+    if (!approved() || !ready) return;
+    try { if (!attached() || !usable()) deny(); } catch { deny(); }
   }
 
   async function prepare() {
@@ -81,6 +85,8 @@ export function browserPlaybackKeys(video: HTMLVideoElement, url: string, approv
     approval.signal.addEventListener("abort", deny, { once: true, signal });
     window.addEventListener("vortx:profile-changed", deny, { signal });
     window.addEventListener("pagehide", deny, { signal });
+    window.addEventListener("vortx:account-sync-changed", recheck, { signal });
+    video.addEventListener("timeupdate", recheck, { signal });
     const initType = keySystem === "com.apple.fps" ? "sinf" : "cenc";
     const access = await navigator.requestMediaKeySystemAccess(keySystem, [{
       sessionTypes: ["temporary"], distinctiveIdentifier: "not-allowed", persistentState: "not-allowed",
