@@ -37,21 +37,33 @@ enum TopShelfPlan {
         return "Both rows are set to Hide. Choose Show for a row to include it on Apple TV Home."
     }
 
-    static func settingsPublication(_ status: TopShelfSnapshot.ReadStatus,
-                                    last: TopShelfSnapshot.ProviderOutput?) -> String {
+    static func settingsPublication(_ status: TopShelfSnapshot.ReadStatus, last: TopShelfSnapshot.ProviderReceipt?,
+                                    written: TopShelfSnapshot.PublicationID? = nil,
+                                    read: TopShelfSnapshot.PublicationID? = nil) -> String {
         switch status {
         case .noContainer:
             return "Shared storage is unavailable. Sign the app and extension with the same App Group."
         case .empty:
+            if let last, last.output == .empty, last.matches(written: written, read: read) {
+                return "No eligible titles. The extension read this empty update."
+            }
             return "No eligible titles yet. Refresh after watching a title or updating your recommendations."
         case .ready:
-            switch last {
+            guard let written, let read else {
+                return "Earlier shelf format. The extension’s response can’t be matched until the titles change."
+            }
+            guard let last else { return "VortX saved titles. No recent response from the extension." }
+            guard last.publicationID != nil else {
+                return "VortX saved titles. The extension’s last response didn’t identify an update."
+            }
+            guard last.matches(written: written, read: read) else {
+                return "VortX saved titles. The last response was for a different update."
+            }
+            switch last.output {
             case .rows, .spotlight:
-                return "VortX saved titles. The extension last prepared titles within the past day."
+                return "The extension read this update and prepared titles. Check Apple TV Home to see the result."
             case .empty, .unavailable:
-                return "VortX saved titles. The extension last found no usable titles."
-            case nil:
-                return "VortX saved titles. No recent response from the extension."
+                return "The extension read this update but found no usable titles."
             }
         default:
             return "Couldn’t read the saved titles. Refresh and check shared storage."

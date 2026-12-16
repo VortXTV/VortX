@@ -72,15 +72,27 @@ check(settingsIssue(kids: true) == nil && settingsIssue(cw: false, kids: true)?.
       "Kids can show their permitted Continue Watching row but no recommendations")
 check(settingsIssue(pin: true)?.contains("PIN") == true && settingsIssue(pin: true, optedIn: true) == nil,
       "the current PIN opt-in gates status as well as publication")
-for receipt in [TopShelfSnapshot.ProviderOutput.rows, .spotlight, .empty, .unavailable] {
-    let status = TopShelfPlan.settingsPublication(.ready, last: receipt)
-    check(status.contains("last") && !status.contains("displayed"), "past extension output remains a historical signal")
+let currentID = TopShelfSnapshot.PublicationID()
+let priorID = TopShelfSnapshot.PublicationID()
+for output in [TopShelfSnapshot.ProviderOutput.rows, .spotlight, .empty, .unavailable] {
+    let receipt = TopShelfSnapshot.ProviderReceipt(output: output, publicationID: currentID)
+    let match = TopShelfPlan.settingsPublication(.ready, last: receipt, written: currentID, read: currentID)
+    check(match.contains("read this update") && !match.contains("displayed"),
+          "only the current response confirms a read, never display")
+    let previous = TopShelfPlan.settingsPublication(.ready, last: receipt, written: priorID, read: priorID)
+    check(previous.contains("different") && !previous.contains("read this update"),
+          "past extension output cannot confirm a current read")
     check(TopShelfPlan.settingsPublication(.empty, last: receipt) == TopShelfPlan.settingsPublication(.empty, last: nil),
           "an empty snapshot cannot inherit an earlier extension receipt")
 }
-check(TopShelfPlan.settingsPublication(.ready, last: nil).contains("No recent"),
+let oldReader = TopShelfSnapshot.ProviderReceipt(output: .rows, publicationID: nil)
+check(TopShelfPlan.settingsPublication(.ready, last: oldReader).contains("Earlier shelf format"),
+      "a retained legacy snapshot never invents a matching response")
+check(TopShelfPlan.settingsPublication(.ready, last: oldReader, written: currentID, read: currentID).contains("didn’t identify"),
+      "an older extension response remains unattributed")
+check(TopShelfPlan.settingsPublication(.ready, last: nil, written: currentID, read: currentID).contains("No recent"),
       "writing a snapshot cannot prove an extension response")
-check(TopShelfPlan.settingsPublication(.invalidPayload, last: .rows).contains("read"),
+check(TopShelfPlan.settingsPublication(.invalidPayload, last: oldReader).contains("read"),
       "a past response cannot cover a current read failure")
 
 /// The gate for one profile state. The defaults describe an ordinary profile with both settings on, so each

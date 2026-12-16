@@ -480,6 +480,46 @@ do {
     }
     check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback, now: Date().addingTimeInterval(90_000)) == nil,
           "a day-old provider response is not current")
+    let legacy = TopShelfSnapshot.lastProviderReceipt(inContainer: feedback)
+    check(legacy?.output == .unavailable && legacy?.matches(written: nil, read: nil) == false,
+          "an old extension signal has no exact-publication authority")
+    let page = TopShelfSnapshot.Content(items: items, recommended: [], layout: .rows, labels: nil)
+    let firstWrite = TopShelfSnapshot.writeOutcome(page, inContainer: feedback)
+    let firstRead = TopShelfSnapshot.readResult(inContainer: feedback)
+    check(firstRead.publicationID != nil && firstRead.publicationID == firstWrite.publicationID,
+          "the decoder retains the opaque identifier of the bytes actually read")
+    let retained = TopShelfSnapshot.writeOutcome(page, inContainer: feedback)
+    check(retained.result == .unchanged && retained.publicationID == firstWrite.publicationID,
+          "identical publications reuse the stored identifier")
+    for output in [TopShelfSnapshot.ProviderOutput.rows, .spotlight, .empty, .unavailable] {
+        TopShelfSnapshot.noteProviderOutput(output, publicationID: firstRead.publicationID, inContainer: feedback)
+        let echo = TopShelfSnapshot.lastProviderReceipt(inContainer: feedback)
+        check((try? Data(contentsOf: receipt))?.count == 16 && echo?.output == output &&
+              echo?.matches(written: retained.publicationID, read: firstRead.publicationID) == true,
+              "current extension feedback fits the existing response limit")
+    }
+    let replacement = TopShelfSnapshot.writeOutcome(.init(items: [], recommended: [], layout: .rows, labels: nil), inContainer: feedback)
+    let replacementRead = TopShelfSnapshot.readResult(inContainer: feedback)
+    TopShelfSnapshot.noteProviderOutput(.rows, publicationID: firstRead.publicationID, inContainer: feedback)
+    let late = TopShelfSnapshot.lastProviderReceipt(inContainer: feedback)
+    check(replacementRead.status == .empty && replacementRead.publicationID == replacement.publicationID
+            && replacement.publicationID != firstWrite.publicationID,
+          "clearing a shelf issues a different identifier")
+    check(late?.matches(written: replacement.publicationID, read: replacementRead.publicationID) == false
+            && late?.matches(written: firstWrite.publicationID, read: replacementRead.publicationID) == false
+            && late?.matches(written: replacement.publicationID, read: firstRead.publicationID) == false,
+          "delayed extension work cannot confirm a different write or a replaced file")
+    let returned = TopShelfSnapshot.writeOutcome(page, inContainer: feedback)
+    check(returned.publicationID != firstWrite.publicationID &&
+          late?.matches(written: returned.publicationID, read: returned.publicationID) == false,
+          "restoring the same titles after a clear never reuses an earlier confirmation")
+    check(TopShelfSnapshot.lastProviderReceipt(inContainer: feedback, now: Date().addingTimeInterval(90_000)) == nil &&
+          TopShelfSnapshot.lastProviderReceipt(inContainer: feedback, now: Date().addingTimeInterval(-60)) == nil,
+          "future and expired publication receipts are ignored")
+    for bad in ["x:12345678901234", "r:1234567890123", "r:1234567890123/", "r:123456789012345"] {
+        try Data(bad.utf8).write(to: receipt)
+        check(TopShelfSnapshot.lastProviderReceipt(inContainer: feedback) == nil, "malformed receipt ignored")
+    }
     try! Data(repeating: 0x41, count: 128).write(to: receipt)
     check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback) == nil, "oversized provider response ignored")
     try! fm.removeItem(at: receipt)
@@ -1292,9 +1332,18 @@ do {
     let plain = continuing.map { TopShelfSnapshot.Item(id: $0.id, type: $0.type, title: $0.title, poster: $0.poster, progress: $0.progress) }
     check(TopShelfSnapshot.writeResult(plain, to: file) == .written, "a Continue Watching only publication replaces the earlier rows")
     let plainObject = try rawObject()
-    check(Set(plainObject.keys) == ["version", "writtenAt", "items"]
+    check((plainObject["publicationID"] as? String)?.utf8.count == 14,
+          "changed snapshots carry one opaque identifier for a bounded extension response")
+    check(Set(plainObject.keys) == ["version", "writtenAt", "items", "publicationID"]
             && (plainObject["items"] as? [[String: Any]])?.allSatisfy { Set($0.keys) == ["id", "type", "title", "poster", "progress"] } == true,
-          "a publication with only Continue Watching rows has exactly the keys an earlier reader decodes")
+          "Continue Watching preserves every earlier key and adds only the optional publication identifier")
+    var broken = plainObject
+    broken["publicationID"] = "not valid"
+    try JSONSerialization.data(withJSONObject: broken).write(to: file)
+    let damagedReceipt = TopShelfSnapshot.readResult(from: file)
+    check(damagedReceipt.publicationID == nil && damagedReceipt.items == plain,
+          "an invalid optional identifier never hides playable titles or confirms an update")
+    try JSONSerialization.data(withJSONObject: plainObject).write(to: file)
     let plainRead = TopShelfSnapshot.readResult(from: file)
     check(plainRead.status == .ready && plainRead.items == plain && plainRead.recommended.isEmpty && plainRead.layout == .rows
             && plainRead.labels == nil,
@@ -1308,7 +1357,7 @@ do {
     let bothPartsObject = try rawObject()
     check(bothPartsObject["version"] as? Int == 1 && TopShelfSnapshot.currentVersion == 1
             && ((bothPartsObject["items"] as? [Any])?.count ?? 99) <= TopShelfSnapshot.maxItems
-            && Set(bothPartsObject.keys) == ["version", "writtenAt", "items", "recommended", "layout", "labels"]
+            && Set(bothPartsObject.keys) == ["version", "writtenAt", "items", "recommended", "layout", "labels", "publicationID"]
             && bothPartsObject["layout"] as? String == "spotlight",
           "the encoded payload still has version 1 and at most eight items, with the additions under their own keys")
     let downgraded = try decoder.decode(EarlierReaderPayload.self, from: Data(contentsOf: file))
@@ -1351,7 +1400,7 @@ do {
           "the same Continue Watching rows through the item-array overload are a change while recommended titles are published")
     let forwarded = TopShelfSnapshot.readResult(from: file)
     check(try forwarded.items == continuing && forwarded.recommended.isEmpty && forwarded.layout == .rows && forwarded.labels == nil
-            && Set(rawObject().keys) == ["version", "writtenAt", "items"],
+            && Set(rawObject().keys) == ["version", "writtenAt", "items", "publicationID"],
           "the item-array overload forwards with an empty recommended part, the rows layout and no labels")
     check(TopShelfSnapshot.writeResult(.init(items: continuing, recommended: [], layout: .rows, labels: nil), to: file) == .unchanged,
           "the item-array overload and a rows content with no recommended part are one publication")
@@ -1562,7 +1611,7 @@ do {
                 && $0.context == "Up Next" && $0.poster == nil && $0.wide == nil && $0.summary == nil && $0.genre == nil },
           "last the Continue Watching rows are compacted: identity, progress, a bounded title and the context label stay")
     check(try compactedPayload.recommended == nil && compactedPayload.layout == nil && compactedPayload.labels == nil
-            && Set(rawObject().keys) == ["version", "writtenAt", "items"],
+            && Set(rawObject().keys) == ["version", "writtenAt", "items", "publicationID"],
           "a compacted publication carries no recommended part, no spotlight layout and no labels")
     let compactedRead = TopShelfSnapshot.readResult(from: file)
     check(compactedRead.status == .ready && compactedRead.items.map(\.id) == bulkyItems.map(\.id) && compactedRead.layout == .rows,

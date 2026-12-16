@@ -81,6 +81,8 @@ enum TopShelfSnapshotWriter {
     /// write them again with the wide files on disk now, without selecting anything.
     @MainActor private static var lastComposition: ShelfParts?
     @MainActor private static var selectedIntent: HomeContinueWatchingSelection.Intent?
+    @MainActor private static var lastEmptyIntent: HomeContinueWatchingSelection.Intent?
+    @MainActor private static var lastPublicationID: TopShelfSnapshot.PublicationID?
     @MainActor private static var verifiedLocalSettings: ShelfSettings?
     static let statusDidChange = Notification.Name("TopShelfSnapshotWriter.statusDidChange")
     @MainActor private static var syncRefresh: UUID? {
@@ -423,16 +425,27 @@ enum TopShelfSnapshotWriter {
         if syncRefresh != nil || CoreBridge.shared.hasUnappliedTopShelfProfile {
             return "Waiting for this profile to finish syncing."
         }
-        guard lastAttemptResult != nil, let parts = lastComposition,
-              currentSettings() == lastSettings, ownsComposition(parts) else {
+        if lastAttemptResult == .noContainer {
+            return TopShelfPlan.settingsPublication(.noContainer, last: nil)
+        }
+        let currentEmpty = lastEmptyIntent?.isCurrent() == true
+        guard lastAttemptResult != nil, currentSettings() == lastSettings,
+              currentEmpty || lastComposition.map(ownsComposition) == true else {
             return "No current update for this profile. Choose Refresh to try again."
         }
-        let status = TopShelfSnapshot.readResult().status
-        let last = status == .ready ? TopShelfSnapshot.lastProviderOutput() : nil
-        if publish {
-            DiagnosticsLog.log("topshelf", "manual refresh snapshot=\(status.rawValue) lastProvider=\(last?.rawValue ?? "unknown")")
+        let result = TopShelfSnapshot.readResult()
+        guard result.status == .ready || result.status == .empty else {
+            return TopShelfPlan.settingsPublication(result.status, last: nil)
         }
-        return TopShelfPlan.settingsPublication(status, last: last)
+        guard result.publicationID == lastPublicationID, !currentEmpty || result.status == .empty else {
+            return "This shelf has changed. Choose Refresh to update it for this profile."
+        }
+        let status: TopShelfSnapshot.ReadStatus = result.items.isEmpty && result.recommended.isEmpty ? .empty : .ready
+        let last = TopShelfSnapshot.lastProviderReceipt()
+        if publish {
+            DiagnosticsLog.log("topshelf", "manual refresh snapshot=\(status.rawValue) lastProvider=\(last?.output.rawValue ?? "unknown")")
+        }
+        return TopShelfPlan.settingsPublication(status, last: last, written: lastPublicationID, read: result.publicationID)
     }
 
     /// Rebuild and publish the shelf from the CURRENT engine + profile state.
@@ -470,6 +483,7 @@ enum TopShelfSnapshotWriter {
         }
         guard !CoreBridge.shared.hasUnappliedTopShelfProfile else { publishEmpty(.staleIntent); return }
         syncRefresh = nil
+        lastEmptyIntent = nil
         selectedIntent = snapshot.intent
         verifiedLocalSettings = nil
         // Continue Watching hidden: no rows and no poster pass. Recommended titles follow their own gate.
@@ -1778,6 +1792,8 @@ enum TopShelfSnapshotWriter {
     private static func publishEmpty(_ reason: TopShelfPlan.EmptyReason) {
         syncRefresh = nil
         if reason == .staleIntent && retainDuringLocalSync() { return }
+        // A valid empty selection is distinct from clearing on lock, sign-out or stale data.
+        lastEmptyIntent = reason == .nothingToShow ? selectedIntent : nil
         selectedIntent = nil
         verifiedLocalSettings = nil
         cancelWarm(clearArtwork: true)
@@ -1816,6 +1832,7 @@ enum TopShelfSnapshotWriter {
         let outcome = TopShelfSnapshot.writeOutcome(content)
         let result = outcome.result
         recordTrailerLedger(outcome.content?.recommended ?? content.recommended, after: result)
+        lastPublicationID = outcome.publicationID
         lastAttemptResult = result
         if result != .written, reportedWriteResults.insert(result).inserted {
             // Fixed first-seen status, not an error string or a claim about the signer.

@@ -538,6 +538,24 @@ enum TopShelfSnapshot {
         Content(items: items, recommended: [], layout: .rows, labels: nil)
     }
 
+    /// Fourteen random base-64 digits (84 bits) leave two bytes for the output in the
+    /// existing sixteen-byte receipt. Independent of the viewer, content and wall clock.
+    struct PublicationID: RawRepresentable, Codable, Equatable, Sendable {
+        private static let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
+        let rawValue: String
+
+        init() {
+            rawValue = String(decoding: (0..<14).map { _ in
+                Self.alphabet[Int.random(in: Self.alphabet.indices)]
+            }, as: UTF8.self)
+        }
+
+        init?(rawValue: String) {
+            guard rawValue.utf8.count == 14, rawValue.utf8.allSatisfy(Self.alphabet.contains) else { return nil }
+            self.rawValue = rawValue
+        }
+    }
+
     struct Payload: Codable, Equatable, Sendable {
         let version: Int
         /// Wall-clock write time. Diagnostics only; the extension does not expire on it, because a
@@ -552,10 +570,13 @@ enum TopShelfSnapshot {
         /// Added at version 1 and optional.
         let labels: Labels?
 
-        private enum CodingKeys: String, CodingKey { case version, writtenAt, items, recommended, layout, labels }
+        let publicationID: PublicationID?
+
+        private enum CodingKeys: String, CodingKey { case version, writtenAt, items, recommended, layout, labels, publicationID }
 
         init(version: Int, writtenAt: Date, items: [Item], recommended: [Item]? = nil, layout: String? = nil,
-             labels: Labels? = nil) {
+             labels: Labels? = nil, publicationID: PublicationID? = nil) {
+            self.publicationID = publicationID
             self.version = version
             self.writtenAt = writtenAt
             self.items = items
@@ -564,14 +585,13 @@ enum TopShelfSnapshot {
             self.labels = labels
         }
 
-        /// The wire form of one content at the current version. An empty recommended part, the rows layout and
-        /// missing labels are left out, so a publication with only Continue Watching rows has exactly the three
-        /// keys an earlier reader decodes.
-        init(content: Content, writtenAt: Date) {
+        /// The optional identifier is ignored by earlier readers. The same identifier follows
+        /// every overflow candidate for this write and is never part of content equality.
+        init(content: Content, writtenAt: Date, publicationID: PublicationID) {
             self.init(version: TopShelfSnapshot.currentVersion, writtenAt: writtenAt, items: content.items,
                       recommended: content.recommended.isEmpty ? nil : content.recommended,
                       layout: content.layout == .rows ? nil : content.layout.rawValue,
-                      labels: content.labels)
+                      labels: content.labels, publicationID: publicationID)
         }
 
         /// What the payload shows, with every absent or unreadable addition at its default.
@@ -613,6 +633,7 @@ enum TopShelfSnapshot {
             recommended = suggestions.isEmpty ? nil : suggestions
             layout = try? container.decode(String.self, forKey: .layout)
             labels = try? container.decode(Labels.self, forKey: .labels)
+            publicationID = try? container.decode(PublicationID.self, forKey: .publicationID)
         }
     }
 
@@ -956,7 +977,18 @@ enum TopShelfSnapshot {
     // The extension runs in another process. Leave one bounded, best-effort
     // diagnostic for the next visit to Settings. It is advisory only and
     // carries no owner, URL, item, count, invitation or credential.
-    enum ProviderOutput: String, Sendable { case rows, spotlight, empty, unavailable }
+    enum ProviderOutput: String, CaseIterable, Sendable { case rows, spotlight, empty, unavailable }
+
+    struct ProviderReceipt: Equatable, Sendable {
+        let output: ProviderOutput
+        let publicationID: PublicationID?
+
+        /// This identifies a read of the current publication, never what tvOS actually showed.
+        func matches(written: PublicationID?, read: PublicationID?) -> Bool {
+            guard let publicationID else { return false }
+            return publicationID == written && publicationID == read
+        }
+    }
 
     private static func providerReceipt(in container: URL) -> URL? {
         let directory = storageDirectoryURL(inContainer: container)
@@ -965,13 +997,19 @@ enum TopShelfSnapshot {
         return directory.appendingPathComponent("vortx-top-shelf-output-v1")
     }
 
-    static func noteProviderOutput(_ output: ProviderOutput, inContainer container: URL? = containerURL) {
+    static func noteProviderOutput(_ output: ProviderOutput, publicationID: PublicationID? = nil,
+                                   inContainer container: URL? = containerURL) {
         guard let container, let url = providerReceipt(in: container) else { return }
         if let type = entryType(of: url), type != .typeRegular { return }
-        try? Data(output.rawValue.utf8).write(to: url, options: .atomic)
+        let text = publicationID.map { output.rawValue.prefix(1) + ":" + $0.rawValue } ?? output.rawValue
+        try? Data(text.utf8).write(to: url, options: .atomic)
     }
 
     static func lastProviderOutput(inContainer container: URL? = containerURL, now: Date = Date()) -> ProviderOutput? {
+        lastProviderReceipt(inContainer: container, now: now)?.output
+    }
+
+    static func lastProviderReceipt(inContainer container: URL? = containerURL, now: Date = Date()) -> ProviderReceipt? {
         guard let container, let url = providerReceipt(in: container),
               let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
               attributes[.type] as? FileAttributeType == .typeRegular,
@@ -981,7 +1019,11 @@ enum TopShelfSnapshot {
         defer { try? file.close() }
         guard let data = try? file.read(upToCount: 17), data.count <= 16,
               let text = String(data: data, encoding: .utf8) else { return nil }
-        return ProviderOutput(rawValue: text)
+        if let output = ProviderOutput(rawValue: text) { return .init(output: output, publicationID: nil) }
+        guard data.count == 16, text.dropFirst().first == ":",
+              let output = ProviderOutput.allCases.first(where: { $0.rawValue.first == text.first }),
+              let id = PublicationID(rawValue: String(text.dropFirst(2))) else { return nil }
+        return .init(output: output, publicationID: id)
     }
 
     /// Fixed diagnostic vocabulary only: no paths, payload values or underlying error text.
@@ -992,6 +1034,7 @@ enum TopShelfSnapshot {
 
     struct ReadResult: Sendable {
         let status: ReadStatus
+        let publicationID: PublicationID?
         /// The Continue Watching rows.
         let items: [Item]
         let recommended: [Item]
@@ -999,7 +1042,9 @@ enum TopShelfSnapshot {
         let labels: Labels?
 
         /// A result with no readable file has no recommended titles, the rows layout and no labels.
-        init(status: ReadStatus, items: [Item], recommended: [Item] = [], layout: Layout = .rows, labels: Labels? = nil) {
+        init(status: ReadStatus, items: [Item], recommended: [Item] = [], layout: Layout = .rows,
+             labels: Labels? = nil, publicationID: PublicationID? = nil) {
+            self.publicationID = publicationID
             self.status = status
             self.items = items
             self.recommended = recommended
@@ -1032,7 +1077,8 @@ enum TopShelfSnapshot {
             continueWatching: content.items.compactMap { displayable($0, artworkDirectory: artwork, wideDirectory: wide) },
             recommended: content.recommended.compactMap { displayable($0, artworkDirectory: artwork, wideDirectory: wide) })
         return .init(status: result.status, items: rows.continueWatching, recommended: rows.recommended,
-                     layout: content.layout, labels: content.labels.map { displayLabels($0) })
+                     layout: content.layout, labels: content.labels.map { displayLabels($0) },
+                     publicationID: result.payload?.publicationID)
     }
 
     /// An explicit file seam keeps fixtures out of the real App Group. Invalid input is read-only:
@@ -1256,6 +1302,13 @@ enum TopShelfSnapshot {
     struct WriteOutcome: Equatable, Sendable {
         let result: WriteResult
         let content: Content?
+        let publicationID: PublicationID?
+
+        init(result: WriteResult, content: Content?, publicationID: PublicationID? = nil) {
+            self.result = result
+            self.content = content
+            self.publicationID = publicationID
+        }
     }
 
     struct ContentNotification {
@@ -1345,22 +1398,27 @@ enum TopShelfSnapshot {
         // compared: both parts, the layout and the labels.
         // A failed read is not evidence of an already-empty file: an explicit [] must still clear
         // a malformed/oversized prior publication on sign-out, profile change or feature-off.
-        let previous = readPayload(from: url)?.content
-        if let previous, bounded == previous { return WriteOutcome(result: .unchanged, content: bounded) }
+        let previous = readPayload(from: url)
+        if let previous, bounded == previous.content {
+            return WriteOutcome(result: .unchanged, content: bounded, publicationID: previous.publicationID)
+        }
         let writtenAt = Date()
-        guard var data = try? encoder.encode(Payload(content: bounded, writtenAt: writtenAt)) else {
+        let publicationID = PublicationID()
+        guard var data = try? encoder.encode(Payload(content: bounded, writtenAt: writtenAt, publicationID: publicationID)) else {
             return failed(.encodingFailed)
         }
         if data.count > maxSnapshotBytes {
-            guard let fitted = fittingByteCeiling(bounded, writtenAt: writtenAt) else { return failed(.encodingFailed) }
+            guard let fitted = fittingByteCeiling(bounded, writtenAt: writtenAt, publicationID: publicationID) else { return failed(.encodingFailed) }
             bounded = fitted.content
-            if let previous, bounded == previous { return WriteOutcome(result: .unchanged, content: bounded) }
+            if let previous, bounded == previous.content {
+                return WriteOutcome(result: .unchanged, content: bounded, publicationID: previous.publicationID)
+            }
             data = fitted.data
         }
         // Atomic: the extension can be reading this file in another process at any moment, and a
         // torn read would decode to nothing (harmless, but it would blank the shelf for a cycle).
         do { try data.write(to: url, options: .atomic) } catch { return failed(.writeFailed) }
-        return WriteOutcome(result: .written, content: bounded)
+        return WriteOutcome(result: .written, content: bounded, publicationID: publicationID)
     }
 
     /// The projection of an oversized content that fits `maxSnapshotBytes`, with its encoded bytes.
@@ -1374,9 +1432,10 @@ enum TopShelfSnapshot {
     ///    is left out. This last form carries no layout and no labels, so it is always representable: at
     ///    worst it is a valid empty shelf, never a reason to keep a previous owner's rows on screen.
     /// Nil only when the encoder itself fails.
-    private static func fittingByteCeiling(_ content: Content, writtenAt: Date) -> (content: Content, data: Data)? {
+    private static func fittingByteCeiling(_ content: Content, writtenAt: Date,
+                                           publicationID: PublicationID) -> (content: Content, data: Data)? {
         func encoded(_ candidate: Content) -> Data? {
-            try? encoder.encode(Payload(content: candidate, writtenAt: writtenAt))
+            try? encoder.encode(Payload(content: candidate, writtenAt: writtenAt, publicationID: publicationID))
         }
         let withoutSummaries = Content(items: content.items.map { $0.replacingSummary(nil) },
                                        recommended: content.recommended.map { $0.replacingSummary(nil) },
