@@ -52,18 +52,46 @@ actor SkipTimestampStore {
         let episode = SkipEditPolicy.Submission(mediaType: "series", imdbId: film.imdbId, videoId: "tt1234567:0:1", saved: false, declaredSeason: 0, episode: 1,
                                                 kind: "recap", startSeconds: 0, endSeconds: 20, durationMs: 20_000)
         func mounted(_ video: String, season: Int?, episode: Int? = 1, type: String = "series",
-                     saved: Bool = false) -> SkipEditPolicy.Submission {
+                     saved: Bool = false, witness: SkipEditPolicy.CatalogueEpisode? = nil) -> SkipEditPolicy.Submission {
             .init(mediaType: type, imdbId: film.imdbId, videoId: video, saved: saved, declaredSeason: season, episode: episode,
-                  kind: "intro", startSeconds: 1, endSeconds: 21, durationMs: nil)
+                  kind: "intro", startSeconds: 1, endSeconds: 21, durationMs: nil, catalogueEpisode: witness)
         }
         let inferred = mounted("tt1234567:0:1", season: nil)
         precondition(inferred.season == 0 && inferred.issue == nil)
         precondition(mounted("tt1234567:2:1", season: 2).issue == nil)
-        precondition(mounted("opaque", season: 2).issue == nil)
+        typealias Row = (id: String, season: Int?, episode: Int?)
+        let row: Row = ("opaque", 2, 1)
+        let other: Row = ("other", 1, 3)
+        func catalogue(_ rows: [Row], seriesId: String? = "tt1234567") -> SkipEditPolicy.CatalogueEpisode? {
+            SkipEditPolicy.CatalogueEpisode(seriesId: seriesId, videoId: row.id, rows: rows) { $0 }
+        }
+        let unique = catalogue([other, row])
+        let online = mounted(row.id, season: 2, witness: unique)
+        precondition(online.issue == nil && online.retainsCatalogueEpisode(online))
+        precondition(catalogue([row, row]) == nil && catalogue([row, ("opaque", 3, 1)]) == nil)
+        precondition(catalogue([("opaque", nil, 1), row]) == nil && catalogue([row, ("opaque", 2, nil)]) == nil)
+        precondition(catalogue([other]) == nil && catalogue([row], seriesId: nil) == nil)
+        let duplicateRows = mounted(row.id, season: 2, witness: catalogue([row, row]))
+        var checks = 0
+        let expired = await Client.submit(online, to: none, current: {
+            checks += 1
+            return online.retainsCatalogueEpisode(checks == 1 ? online : duplicateRows)
+        }, configured: { none }) { _ in fatalError("Changed catalogue reached the transport") }
+        precondition(expired.receipts.map(\.outcome) == [.cancelled])
+        let sent = await Client.submit(online, to: none, current: { true }, configured: { none }) { request in
+            let json = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            precondition(json["imdb_id"] as? String == "tt1234567" && json["season"] as? Int == 2)
+            precondition(json["episode"] as? Int == 1 && !String(decoding: request.httpBody!, as: UTF8.self).contains("opaque"))
+            return (201, Data(#"{"status":"approved"}"#.utf8))
+        }
+        precondition(sent.receipts.map(\.outcome) == [.approved])
         precondition(mounted("tt1234567:2:1", season: 2, saved: true).issue == nil)
         precondition(mounted("tt1234567:0:1", season: nil, saved: true).issue == nil)
         for draft in [
-            mounted("opaque", season: 2, saved: true), mounted("tt1234567:2:2", season: 2, saved: true),
+            mounted("opaque", season: 2), duplicateRows, mounted("opaque", season: 2, saved: true, witness: unique),
+            mounted("opaque", season: 2, witness: catalogue([row], seriesId: "tt7654321")),
+            mounted("opaque", season: 3, witness: unique), mounted("opaque", season: 2, episode: 2, witness: unique),
+            mounted("other", season: 2, witness: unique), mounted("tt1234567:2:2", season: 2, saved: true),
             mounted("tt1234567:1:1", season: nil), mounted("tt1234567:0:2", season: nil),
             mounted("tt7654321:0:1", season: nil), mounted("opaque", season: nil),
             mounted("tt1234567:1:1", season: 0), mounted("opaque", season: 0),

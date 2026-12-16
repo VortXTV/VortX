@@ -4845,11 +4845,16 @@ struct TVPlayerView: View {
     }
 
     private func skipSubmission(_ meta: PlaybackMeta) -> SkipEditPolicy.Submission {
-        .init(mediaType: meta.type, imdbId: meta.libraryId, videoId: meta.videoId,
+        let launch = downloadedPlayback == nil ? self.meta : nil
+        let row = SkipEditPolicy.CatalogueEpisode(
+            seriesId: launch?.type.lowercased() == "series" ? launch?.libraryId : nil,
+            videoId: meta.videoId, rows: terminalEpisodeSource
+        ) { ($0.id, $0.season, $0.episode) }
+        return .init(mediaType: meta.type, imdbId: meta.libraryId, videoId: meta.videoId,
               saved: downloadedPlayback != nil, declaredSeason: meta.season, episode: meta.episode,
               kind: skipEditType.rawValue, startSeconds: skipEditStart, endSeconds: skipEditEnd,
               durationMs: SkipEditPolicy.submissionDurationMs(playerDurationSeconds: duration,
-                  fallbackRuntimeSeconds: skipSubmissionFallbackRuntimeSeconds))
+                  fallbackRuntimeSeconds: skipSubmissionFallbackRuntimeSeconds), catalogueEpisode: row)
     }
 
     private func submitSkipEditor(meta: PlaybackMeta, editor: SkipDBClient.Editor) {
@@ -4863,7 +4868,9 @@ struct TVPlayerView: View {
         skipEditSubmitting = true
         refreshPanelRowsPreservingAccessibilityFocus()
         Task { @MainActor in
-            let report = await SkipDBClient.submit(edit, to: editor.destinations, current: current, lookupDuration: cut)
+            let report = await SkipDBClient.submit(edit, to: editor.destinations, current: {
+                current() && edit.retainsCatalogueEpisode(skipSubmission(editor.meta))
+            }, lookupDuration: cut)
             guard current() else { return }
             if report.stored {
                 skipEditSubmittedKeys.insert(key)

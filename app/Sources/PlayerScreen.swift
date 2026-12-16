@@ -12255,12 +12255,17 @@ struct PlayerScreen: View {
     }
 
     private func skipSubmission(_ meta: PlaybackMeta) -> SkipEditPolicy.Submission {
-        .init(mediaType: meta.type, imdbId: meta.libraryId, videoId: meta.videoId,
+        let launch = downloadedPlayback == nil ? recordMeta : nil
+        let row = SkipEditPolicy.CatalogueEpisode(
+            seriesId: launch?.type.lowercased() == "series" ? launch?.libraryId : nil,
+            videoId: meta.videoId, rows: terminalEpisodeSource
+        ) { ($0.id, $0.season, $0.episode) }
+        return .init(mediaType: meta.type, imdbId: meta.libraryId, videoId: meta.videoId,
               saved: downloadedPlayback != nil, declaredSeason: meta.season, episode: meta.episode,
               kind: skipDBEditType.rawValue, startSeconds: skipDBEditStart,
               endSeconds: !skipDBShowEndTime && duration > 0 ? duration : skipDBEditEnd,
               durationMs: SkipEditPolicy.submissionDurationMs(playerDurationSeconds: duration,
-                  fallbackRuntimeSeconds: skipSubmissionFallbackRuntimeSeconds))
+                  fallbackRuntimeSeconds: skipSubmissionFallbackRuntimeSeconds), catalogueEpisode: row)
     }
 
     private func skipDBCurrent(_ editor: SkipDBClient.Editor) -> Bool {
@@ -12622,7 +12627,9 @@ struct PlayerScreen: View {
         skipDBIntroEndMs = nil
         skipDBSubmitting = true
         Task { @MainActor in
-            let report = await SkipDBClient.submit(request, to: editor.destinations, current: { skipDBCurrent(editor) }, lookupDuration: cut)
+            let report = await SkipDBClient.submit(request, to: editor.destinations, current: {
+                skipDBCurrent(editor) && request.retainsCatalogueEpisode(skipSubmission(editor.meta))
+            }, lookupDuration: cut)
             guard skipDBCurrent(editor) else { return }
             if report.stored {
                 skipDBSubmittedKeys.insert("\(meta.libraryId):\(meta.season ?? 0):\(meta.episode ?? 0):\(request.kind)")

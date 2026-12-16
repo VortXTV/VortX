@@ -59,6 +59,33 @@ enum SkipEditPolicy {
         return Int32(exactly: (seconds * 1000).rounded()).map(Int.init)
     }
 
+    /// Only the player's own catalogue can disambiguate an add-on's ordinary opaque episode ID.
+    struct CatalogueEpisode: Sendable, Equatable {
+        let seriesId: String
+        let videoId: String
+        let season: Int
+        let episode: Int
+
+        init?<Row>(seriesId: String?, videoId: String, rows: [Row],
+                   identity: (Row) -> (id: String, season: Int?, episode: Int?)) {
+            guard let seriesId, isSubmittableContentId(seriesId), !videoId.contains(":"),
+                  !videoId.lowercased().hasPrefix("tt"),
+                  !videoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            var match: (Int, Int)?
+            for row in rows {
+                let item = identity(row)
+                guard item.id == videoId else { continue }
+                guard match == nil, let season = item.season, season > 0, let episode = item.episode else { return nil }
+                match = (season, episode)
+            }
+            guard let match else { return nil }
+            self.seriesId = seriesId
+            self.videoId = videoId
+            self.season = match.0
+            self.episode = match.1
+        }
+    }
+
     /// Keep media type separate from the optional coordinates. An unidentified episode is never a film.
     struct Submission: Sendable, Equatable {
         let mediaType: String
@@ -71,6 +98,13 @@ enum SkipEditPolicy {
         let startSeconds: Double
         let endSeconds: Double
         let durationMs: Int?
+        var catalogueEpisode: CatalogueEpisode? = nil
+
+        /// Refresh the evidence before each send without changing the frozen draft or its timing.
+        func retainsCatalogueEpisode(_ current: @autoclosure () -> Self) -> Bool {
+            guard let catalogueEpisode else { return true }
+            return current().catalogueEpisode == catalogueEpisode
+        }
 
         // A missing season may represent a special, but only the mounted episode can prove it.
         var season: Int? {
@@ -92,9 +126,8 @@ enum SkipEditPolicy {
             case "series":
                 guard let season, (0...1000).contains(season), let episode, (1...100000).contains(episode)
                 else { return "Check the season and episode." }
-                // Only a live catalogue row can corroborate an ordinary opaque episode ID.
-                let opaque = !saved && season > 0 && !videoId.contains(":") && !videoId.lowercased().hasPrefix("tt") &&
-                    !videoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let opaque = !saved && catalogueEpisode?.seriesId == imdbId && catalogueEpisode?.videoId == videoId &&
+                    catalogueEpisode?.season == season && catalogueEpisode?.episode == episode
                 guard opaque || videoId == "\(imdbId):\(season):\(episode)" else {
                     return "Check the title and episode."
                 }
