@@ -279,6 +279,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         hasher.combine(sticky?.bingeGroup)
         // A remembered usenet release (dead or played) re-orders and re-labels rows without moving any epoch.
         hasher.combine(UsenetReleaseMemory.shared.revision)
+        // A failure or expiry for another title must not invalidate an in-flight playback receipt.
+        let refusals = UsenetIndexerRefusals.shared.snapshot(for: core.indexerRefusalScope(for: ctx.metaId))
         let signature = Signature(streamsEpoch: core.streamsEpoch,
                                   torboxEpoch: torbox.epoch,
                                   searchOwner: torbox.currentOwnerToken,
@@ -290,6 +292,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                                   jsProviderEpoch: jsProvider?.epoch ?? 0,
                                   jsProviderSettlementEpoch: jsProvider?.settlementEpoch ?? 0,
                                   settlementDeadlineExpired: settlementDeadlineExpired,
+                                  refusals: refusals,
                                   inputsHash: hasher.finalize())
         return signature
     }
@@ -332,6 +335,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let jsProviderEpoch: Int
         let jsProviderSettlementEpoch: Int
         let settlementDeadlineExpired: Bool
+        let refusals: UsenetIndexerRefusals.Snapshot
         let inputsHash: Int
     }
 
@@ -456,6 +460,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             // isolated and traps when called off main (the 0.5.8 build 303 crash), so hop BEFORE the map; the
             // throttle below sitting downstream does not protect it.
             NotificationCenter.default.publisher(for: UsenetReleaseMemory.didChange)
+                .receive(on: DispatchQueue.main)
+                .map { (_: Notification) -> Void in () }.eraseToAnyPublisher(),
+            NotificationCenter.default.publisher(for: UsenetIndexerRefusals.didChange)
                 .receive(on: DispatchQueue.main)
                 .map { (_: Notification) -> Void in () }.eraseToAnyPublisher(),
         ]
@@ -649,16 +656,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                                group.streams.map { (nzbURLs: $0.usenetURLs, addonServers: $0.servers ?? []) }
                            }),
                            list: "\(ctx.metaId)\u{1F}\(ctx.streamId ?? "")")
-        // An own indexer that refused an NZB for this title today ranks below the other indexers' rows, through
-        // the same demotion as a just-failed provider. Snapshotted here; empty (and free) when nothing refused.
-        let refusedHosts: Set<String> = ctx.metaId.isEmpty ? [] : UsenetIndexerRefusals.shared.refusedHosts(titleID: ctx.metaId)
-        let refusedIndexers: Set<String> = refusedHosts.isEmpty ? [] : UsenetIndexerRefusals.refusedIndexerNames(
-            in: raw.filter { $0.id.hasPrefix(UsenetIndexerRefusals.indexerGroupPrefix) }
-                .map { (id: $0.id, addon: $0.addon, nzbURLs: $0.streams.flatMap(\.usenetURLs)) },
-            refusedHosts: refusedHosts)
+        let refusals = signature.refusals
         // Capture-free and lock-guarded inside, so it is safe to call from the detached rank.
         let providerPenalty: @Sendable (String) -> Bool = {
-            ProviderHealth.penaltyActive(addonName: $0) || refusedIndexers.contains($0.lowercased())
+            ProviderHealth.penaltyActive(addonName: $0)
         }
         let target = ctx.auxiliaryTarget
         let torboxAuthorization = SourceIndexIdentity.mergeAuthorization(
@@ -730,7 +731,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 TrackPreferences.current.audioLanguages
             },
             isKids: ctx.isKids,
-            releases: UsenetReleaseMemory.shared.snapshot())
+            releases: UsenetReleaseMemory.shared.snapshot(),
+            indexerRefused: { refusals.penalizes($0) })
         // SourceListModel is a real MainActor reference (implicitly Sendable).
         // Carry only the original Bridge identity across the detached hop.
         let owner = self
@@ -818,6 +820,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 // complete receipt to a rank built from a different contributor generation.
                 guard core.streamsEpoch == signature.streamsEpoch,
                       workerPreferences.releases.revision == UsenetReleaseMemory.shared.revision,
+                      UsenetIndexerRefusals.shared.accepts(refusals, scope: core.indexerRefusalScope(for: ctx.metaId)),
                       torbox.epoch == signature.torboxEpoch,
                       torbox.currentOwnerToken == signature.searchOwner,
                       singularity.epoch == signature.singularityEpoch,

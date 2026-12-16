@@ -180,7 +180,7 @@ enum MobileProbe {
                 }
                 let first = snapshot.routes.count
                 let ordinaryLaunch = ProcessInfo.processInfo.arguments.contains("--fixture-limits-consume")
-                if ordinaryLaunch {
+                if ordinaryLaunch || ProcessInfo.processInfo.arguments.contains("--fixture-refusal") {
                     precondition(payload["fileIdx"] == nil && payload["episode"] == nil && payload["fileMustInclude"] == nil)
                 } else if first < 2 {
                     precondition((payload["fileIdx"] != nil) == (first == 0))
@@ -216,6 +216,10 @@ enum MobileProbe {
                 }
                 if status == 0 { return nil }
                 if status == 202 { return json(["kind": "pending", "ticket": Fixture.ticket]) }
+                if status == 502 {
+                    return json(["kind": "reply", "status": status,
+                                 "body": ["error": "nzb_indexer_error", "indexerCode": 501]])
+                }
                 if status == 200 {
                     if let hash = snapshot.postOnCreate {
                         return json(["kind": "reply", "status": 200, "body": ["key": Fixture.key, "postHash": hash]])
@@ -969,6 +973,41 @@ enum EmbeddedNzbIntegration {
         let disabled = await attempt()
         precondition(disabled == nil && MobileProbe.snapshot.routes.isEmpty)
         MobileProbe.setEnabled(true)
+        if ProcessInfo.processInfo.arguments.contains("--fixture-refusal") {
+            let title = "tt-fixture"
+            let scope = CoreBridge.shared.indexerRefusalScope(for: title)!
+            let addon = FixtureStream(usenetURLs: stream.usenetURLs, usenetServers: stream.usenetServers,
+                                      fileIdx: nil, fileMustInclude: nil)
+            var native = addon
+            native.indexerEvidence = UsenetIndexerRefusals.evidence(scope: scope,
+                provider: UsenetIndexerRefusals.provider(scope: scope, id: "local"), link: stream.usenetURLs[0])
+            let issued = native, history = UsenetIndexerRefusals.shared
+            MobileProbe.state.withLock { $0.replies = [502, 502, 502] }
+            let message = UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error_code_501")!
+            let first = await coordinator.resolveExplicitUsenetPlayback(for: addon, titleID: title)
+            guard first == .failed(message), history.revision == 0 else {
+                print("FAIL unverified add-on refusal"); exit(1)
+            }
+            print("PASS an unverified add-on keeps the refusal message without recording a penalty")
+            let second = await coordinator.resolveExplicitUsenetPlayback(for: issued, titleID: title)
+            guard second == .failed(message), history.snapshot(for: scope).penalizes(issued) else {
+                print("FAIL protected indexer refusal"); exit(1)
+            }
+            print("PASS explicit protected refusal reaches only the issued indexer")
+            let gate = FixtureWarmGate(), held = CoordinatorFixture(warmGate: gate)
+            let pending = Task { await held.resolveExplicitUsenetPlayback(for: issued, titleID: title) }
+            while !(await gate.entered) { await Task.yield() }
+            CoreBridge.shared.indexerRevision += 1
+            await gate.release()
+            let late = await pending.value
+            guard late == .failed(message), history.revision == 1, MobileProbe.snapshot.routes.count == 3,
+                  RejectingHTTP.requests.withLock({ $0 }) == 0 else {
+                print("FAIL late or repeated indexer refusal"); exit(1)
+            }
+            print("PASS indexer revision changed while a tap was pending, no extra attempts or inherited refusal")
+            VortxNativeServer.stop()
+            return
+        }
         MobileProbe.state.withLock { $0.replies = [422, 200] }
         let ref = await attempt()
         guard let ref, let lease = ref.nativeUsenetLease else { fatalError("no protected stream") }

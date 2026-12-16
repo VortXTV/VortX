@@ -41,7 +41,7 @@ else
   if [[ -n $warm_baseline ]]; then baseline_flag+=(-D NZB_WARM_CAPTURE_BASELINE); fi
   {
     printf '%s\n' 'import Foundation'
-    printf '%s\n' '#if !VORTX_PROTECTED_CONTROL_TEST' 'enum UsenetViewerFence { static func capture() -> (@Sendable () -> Bool)? { nil } }' '#endif'
+    printf '%s\n' '#if !VORTX_PROTECTED_CONTROL_TEST' 'enum UsenetViewerFence { static func capture() -> (@Sendable () -> Bool)? { { true } } }' '#endif'
     sed -n '/^enum UsenetLocalResolver {/,/^\/\/ MARK: - Settings screen/p' app/SourcesShared/UsenetProvider.swift | sed '$d'
     sed -n '/^struct DebridPlaybackRef: /,/^}/p' app/SourcesShared/DebridResolver.swift
     # Exercise the actual receipt code, backed only by the in-memory fixture.
@@ -49,7 +49,9 @@ else
     sed -n '/^    @TaskLocal static var submissionOwner:/p' app/SourcesShared/DebridResolver.swift
     printf '%s\n' '}'
     sed -n '/^enum Keychain {/,/^}/p' app/Tests/DebridPlayAuthorityTests.swift
-  printf '%s\n' 'extension FixtureStream { var infoHash: String? { nil }; var isTorrent: Bool { false } }'
+    printf '%s\n' 'extension FixtureStream { var infoHash: String? { nil }; var isTorrent: Bool { false }'
+    sed -n '/^    struct IndexerEvidence: /,/^    }/p' app/SourcesShared/CoreModels.swift
+    printf '%s\n' '}'
     sed -n '/^struct DebridProviderEvidence:/,/^}/p' app/SourcesShared/DebridResolver.swift
     sed -n '/^enum DebridSubmissionReceipt {/,/^}/p' app/SourcesShared/DebridResolver.swift
     printf '%s\n' 'actor CoordinatorFixture {' \
@@ -63,9 +65,9 @@ else
       'func recordBreakerFailure(_ error: Error, provider: String, sourceID: String, phase: ProviderCircuitBreaker.Phase) async {}' \
       'func currentAuthorityCapture() -> CredentialScopeRegistry.Capture? { CredentialScopeRegistry.shared.capture() }' \
       'var latestCredentialRevision: UInt64 { 0 }' \
-      'var lastLocalUsenetFailure: [String: String] = [:]' 'var usenetCloudCreateWithheld: Set<String> = []' \
       'func isCurrent(_ capture: CredentialScopeRegistry.Capture, revision: UInt64) -> Bool { CredentialScopeRegistry.shared.isCurrent(capture) }' \
       'func runProvider<T: Sendable>(capture: CredentialScopeRegistry.Capture, revision: UInt64, operation: @Sendable () async throws -> T) async throws -> T { do { return try await operation() } catch { await failureGate?.wait(); throw error } }'
+    sed -n '/^    private final class UsenetAttempt {$/,/^    }/p' app/SourcesShared/DebridResolver.swift
     sed -n '/^    private func claimSubmission(/,/^    }/p' app/SourcesShared/DebridResolver.swift
     sed -n '/^    private func continuingOwner(/,/^    }/p' app/SourcesShared/DebridResolver.swift
     if [[ -n $warm_baseline ]]; then
@@ -171,7 +173,7 @@ if [[ $# -eq 0 && -z $warm_baseline && -z $fallback_baseline ]]; then
   rg -Fq 'let ownsNativeAttempt = !services.contains(.torBox) || !TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)' "$nzb_operation_dir/resolver.swift"
   [[ $(rg -Fc 'let torBoxHasItCached = services.contains(.torBox) && TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)' "$nzb_operation_dir/resolver.swift") == 1 ]]
   rg -Fq 'claimFallbackCreate(nzbURL: nzb' "$nzb_operation_dir/resolver.swift"
-  rg -Fq 'usenetCloudCreateWithheld.insert(nzb)' "$nzb_operation_dir/resolver.swift"
+  rg -Fq 'if !allowCloudCreate, !resumingCloudJob { attempt?.cloudWithheld = true }' "$nzb_operation_dir/resolver.swift"
   [[ $(rg -Fc 'let resolverAtCapture = services.contains(.torBox) ? torboxUsenet : nil' "$nzb_operation_dir/resolver.swift") == 1 ]]
   rg -Fq 'return { oldLease, newLease in' "$nzb_operation_dir/hooks.swift"
   rg -Fq 'oldLease?.close()' "$nzb_operation_dir/hooks.swift"
@@ -266,6 +268,7 @@ if [[ $protected_test == 1 ]]; then
   "$nzb_operation_dir/embedded" --fixture-limits-consume
   "$nzb_operation_dir/embedded" --fixture-limits-spent
   "$nzb_operation_dir/embedded" --vortx-protected-usenet-control -stremiox-no-server
+  "$nzb_operation_dir/embedded" --vortx-protected-usenet-control --fixture-refusal
   "$nzb_operation_dir/embedded" --vortx-protected-usenet-control --fixture-history
   "$nzb_operation_dir/embedded" --vortx-protected-usenet-control
   exit 0

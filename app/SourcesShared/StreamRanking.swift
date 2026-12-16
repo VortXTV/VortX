@@ -1552,6 +1552,7 @@ enum StreamRanking {
         let isKids: Bool
         /// The remembered usenet releases, captured with the rest; empty ranks exactly as before.
         var releases: UsenetReleaseMemory.Snapshot = .empty
+        var indexerRefused: @Sendable (CoreStream) -> Bool = { _ in false }
     }
 
     /// Exact SourceList presentation policy: ordinary (non-preserveChosenRelease)
@@ -1637,6 +1638,9 @@ enum StreamRanking {
         } else {
             let eligible = playablePairs(automatic)
             if manualOnlyGroups.isEmpty { observeOrder?(groups, eligible) }
+            func penalty(_ stream: CoreStream, _ addon: String) -> Int {
+                healthPenalty(addon: addon) { preferences.indexerRefused(stream) || providerPenalty?($0) == true }
+            }
             best = eligible.max { lhs, rhs in
                 (score(lhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)
@@ -1644,14 +1648,14 @@ enum StreamRanking {
                     + callerBonuses(lhs.stream, addon: lhs.addon, hint: hint, binge: nil,
                         sticky: sticky, stickyAuthoritative: false)
                     + pinBonus(lhs.stream, addon: lhs.addon, groupID: lhs.groupID, pin: pin)
-                    + healthPenalty(addon: lhs.addon, isUnhealthy: providerPenalty))
+                    + penalty(lhs.stream, lhs.addon))
                 < (score(rhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)
                     + releaseSink(rhs.stream, in: releases)
                     + callerBonuses(rhs.stream, addon: rhs.addon, hint: hint, binge: nil,
                         sticky: sticky, stickyAuthoritative: false)
                     + pinBonus(rhs.stream, addon: rhs.addon, groupID: rhs.groupID, pin: pin)
-                    + healthPenalty(addon: rhs.addon, isUnhealthy: providerPenalty))
+                    + penalty(rhs.stream, rhs.addon))
             }?.stream
         }
         // Preserve the old resolutionOptions(groups) behavior: its score() call

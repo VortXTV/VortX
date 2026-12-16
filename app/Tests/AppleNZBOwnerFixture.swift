@@ -85,6 +85,14 @@ typealias UserProfile = ProfileStore.Profile
     static let shared = CoreBridge()
     var generation = UUID()
     var resolveJob = UUID()
+    #if NZB_OPERATION_FIXTURE
+    var indexerRevision = 1
+    func indexerRefusalScope(for titleID: String) -> Data? {
+        guard let profile = ProfileStore.shared.activeID else { return nil }
+        return UsenetIndexerRefusals.scope(owner: CredentialScopeRegistry.shared.capture().generation.uuidString,
+                                           profile: profile, revision: indexerRevision, title: titleID)
+    }
+    #endif
 }
 struct PlaybackMutationTarget: Sendable {
     let generation: UUID
@@ -186,6 +194,7 @@ actor ProviderCircuitBreaker {
 }
 struct FixtureStream: Sendable, Equatable {
     var installedServiceID: UUID? = nil
+    var indexerEvidence: IndexerEvidence?
     let usenetURLs: [String]
     let servers: [String]?
     var usenetServers: [String] { UsenetStreamValidation.nntpServers(servers) }

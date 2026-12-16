@@ -1891,6 +1891,9 @@ final class CoreBridge: ObservableObject {
     // enclosure links and must never be serialized into an add-on, diagnostic, or sync payload.
     private struct NZBIndexerResultKey: Hashable, Sendable {
         let owner: String; let profileID: UUID; let revision: Int; let titleID: String; let streamID: String?
+        var refusalScope: Data {
+            UsenetIndexerRefusals.scope(owner: owner, profile: profileID, revision: revision, title: titleID)
+        }
     }
     @MainActor private var nzbIndexerResults: [NZBIndexerResultKey: [CoreStreamSourceGroup]] = [:]
     @MainActor private var nzbIndexerTasks: [NZBIndexerResultKey: Task<Void, Never>] = [:]
@@ -3762,6 +3765,15 @@ final class CoreBridge: ObservableObject {
         return nzbIndexerResults[key] ?? []
     }
 
+    /// The published, revisioned configuration already owns these rows. No Keychain read on rank.
+    @MainActor func indexerRefusalScope(for titleID: String) -> Data? {
+        guard !titleID.isEmpty, let key = activeNZBIndexerKey, key.titleID == titleID,
+              nzbIndexerResults[key] != nil, key.owner == NZBIndexerStore.captureScope().identity,
+              !ProfileStore.shared.needsPicker, ProfileStore.shared.activeID == key.profileID,
+              let viewer = ProfileStore.shared.active, viewer.id == key.profileID, !viewer.isKids else { return nil }
+        return key.refusalScope
+    }
+
     /// Snapshot-only contribution to the ordinary settlement contract. This keeps an indexer-only
     /// episode pending until its configured searches have become terminal, rather than treating the
     /// absence of engine add-ons as a completed zero-source result.
@@ -3779,12 +3791,16 @@ final class CoreBridge: ObservableObject {
     /// Settings writes are synchronous and revisioned. Re-run the normal lifecycle for the resident
     /// title immediately, so an enabled/disabled indexer cannot leave old rows on screen.
 
-    private static func nzbIndexerStream(_ release: NZBIndexerClient.Release, indexerName: String) -> CoreStream? {
+    private static func nzbIndexerStream(_ release: NZBIndexerClient.Release, indexerName: String,
+                                         scope: Data, provider: Data) -> CoreStream? {
         let object: [String: Any] = ["name": "📰 " + indexerName, "description": release.title,
                                      "nzbUrl": release.enclosureURL.absoluteString,
                                      "behaviorHints": ["filename": release.title]]
         guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
-        return try? JSONDecoder().decode(CoreStream.self, from: data)
+        guard var stream = try? JSONDecoder().decode(CoreStream.self, from: data) else { return nil }
+        stream.indexerEvidence = UsenetIndexerRefusals.evidence(scope: scope, provider: provider,
+                                                               link: release.enclosureURL.absoluteString)
+        return stream
     }
 
     /// True when a stream group's source add-on (keyed by its transport base URL, which is the
@@ -8773,7 +8789,11 @@ extension CoreBridge {
                                   apiKey: apiKey, search: query, scope: activityScope, revision: document.revision, isCurrent: {
                                       ownsIndexer() && NZBIndexerStore.isCurrent(scope, revision: document.revision)
                                   }) else { return nil }
-                        let streams = releases.compactMap { Self.nzbIndexerStream($0, indexerName: config.name) }
+                        let scopeStamp = key.refusalScope
+                        let provider = UsenetIndexerRefusals.provider(scope: scopeStamp, id: config.id)
+                        let streams = releases.compactMap {
+                            Self.nzbIndexerStream($0, indexerName: config.name, scope: scopeStamp, provider: provider)
+                        }
                         return streams.isEmpty ? nil : (index, CoreStreamSourceGroup(
                             id: "nzbindexer:" + config.id, addon: config.name, streams: streams))
                     }

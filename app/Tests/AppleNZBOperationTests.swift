@@ -589,9 +589,10 @@ extension UsenetNodeClient {
                 check(known == [nil], "a partial add-on failure cannot link a missing post to a restricted set")
             }
             if outcome.contains("all-missing"), id != "all-missing" {
-                let reason = await tested.lastLocalUsenetFailure[row.usenetURLs[0]]
-                check(reason?.contains("missing_on_every_provider") != true,
-                      "partial evidence cannot remember every provider as missing: " + id)
+                guard case .failed(let message) = answer,
+                      let missing = UsenetFailureMessage.forLocalReason("http_502_" + UsenetNodeClient.missingOnEveryProviderCode)
+                else { check(false, "incomplete evidence must report a failure: " + id); continue }
+                check(!message.hasPrefix(missing), "partial evidence cannot report every provider as missing: " + id)
             }
         }
         let cachedRestricted = CoordinatorFixture(savedServers: [metered])
@@ -754,10 +755,14 @@ extension UsenetNodeClient {
         // message names the indexer, not TorBox.
         let refusedStream = FixtureStream(usenetURLs: ["https://fixture.invalid/indexer-refused"],
                                           usenetServers: [], fileIdx: nil, fileMustInclude: nil)
-        let partlyBlocked = await mixed.resolveExplicitUsenetPlayback(for: refusedStream, titleID: "tt-mixed")
+        let mixedScope = CoreBridge.shared.indexerRefusalScope(for: "tt-mixed")!
+        var issued = refusedStream
+        issued.indexerEvidence = UsenetIndexerRefusals.evidence(scope: mixedScope,
+            provider: UsenetIndexerRefusals.provider(scope: mixedScope, id: "first"), link: issued.usenetURLs[0])
+        let partlyBlocked = await mixed.resolveExplicitUsenetPlayback(for: issued, titleID: "tt-mixed")
         if case .failed(let message) = partlyBlocked {
             check(message == UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error_code_501")
-                  && UsenetIndexerRefusals.shared.refusedHosts(titleID: "tt-mixed") == ["fixture.invalid"],
+                  && UsenetIndexerRefusals.shared.snapshot(for: mixedScope).penalizes(issued),
                   "the encrypted backup's indexer refusal stays actionable with a paused login")
         } else { check(false, "a mixed list must report the indexer refusal") }
         let refused = await ownProviders.resolveExplicitUsenetPlayback(for: refusedStream)
@@ -768,29 +773,16 @@ extension UsenetNodeClient {
                   "an indexer refusal never starts a TorBox download and says the indexer refused")
         } else { check(false, "an indexer refusal never starts a TorBox download and says the indexer refused") }
 
-        // After an indexer refusal, that indexer's rows for the title rank below other indexers' rows for the
-        // rest of the day. Only the host is kept, never the link (it carries the API key).
-        _ = await ownProviders.resolveExplicitUsenetPlayback(for: refusedStream, titleID: "tt-fixture-refused")
+        let refusalRevision = UsenetIndexerRefusals.shared.revision
+        _ = await ownProviders.resolveExplicitUsenetPlayback(for: refusedStream, titleID: "tt-mixed")
+        _ = await ownProviders.resolveExplicitUsenetPlayback(for: issued, titleID: "tt-other")
         _ = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream, titleID: "tt-fixture-resource")
-        check(UsenetIndexerRefusals.shared.refusedHosts(titleID: "tt-fixture-refused") == ["fixture.invalid"]
-              && UsenetIndexerRefusals.shared.refusedHosts(titleID: "tt-fixture-other").isEmpty
-              && UsenetIndexerRefusals.shared.refusedHosts(titleID: "tt-fixture-resource").isEmpty,
-              "an indexer refusal is remembered for that title by host, and only a refusal is")
-        let indexerGroups: [(id: String, addon: String, nzbURLs: [String])] = [
-            ("nzbindexer:geek", "NZBgeek", ["https://fixture.invalid/api?t=get&id=1&apikey=fixture-secret"]),
-            ("nzbindexer:slug", "DrunkenSlug", ["https://other.invalid/getnzb/2"]),
-            ("https://addon.invalid/manifest.json", "Usenet add-on", ["https://fixture.invalid/api?t=get&id=3"]),
-        ]
-        check(UsenetIndexerRefusals.refusedIndexerNames(in: indexerGroups, refusedHosts: ["fixture.invalid"]) == ["nzbgeek"],
-              "only the refusing indexer's own rows are demoted, never another indexer or an add-on")
-        var utc = Calendar(identifier: .gregorian)
-        utc.timeZone = TimeZone(identifier: "UTC")!
-        let dayStore = UsenetIndexerRefusals(calendar: utc)
-        let refusedAt = Date(timeIntervalSince1970: 1_765_350_000)
-        dayStore.noteRefusal(nzbURL: "https://fixture.invalid/api?t=get&apikey=fixture-secret", titleID: "tt1", now: refusedAt)
-        check(dayStore.refusedHosts(titleID: "tt1", now: refusedAt.addingTimeInterval(3_600)) == ["fixture.invalid"]
-              && dayStore.refusedHosts(titleID: "tt1", now: refusedAt.addingTimeInterval(129_600)).isEmpty,
-              "an indexer refusal preference lasts for the rest of the day")
+        check(UsenetIndexerRefusals.shared.revision == refusalRevision,
+              "an unsigned row, another title and an unrelated failure cannot demote an indexer")
+        CoreBridge.shared.indexerRevision += 1
+        _ = await ownProviders.resolveExplicitUsenetPlayback(for: issued, titleID: "tt-mixed")
+        check(UsenetIndexerRefusals.shared.revision == refusalRevision,
+              "a replaced indexer cannot inherit a refusal from a held tap")
 
         // Play-begin and outcome lines name the indexer host only.
         let diagnosticStream = FixtureStream(usenetURLs: ["https://fixture.invalid/api?t=get&id=9&apikey=fixture-secret"],

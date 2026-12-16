@@ -1758,12 +1758,12 @@ actor DebridCoordinator {
     /// backend among the four services). Separate from `resolvers` because usenet resolves off an nzb link,
     /// not the infohash/magnet the `DebridResolving` protocol takes. nil = no TorBox key = usenet inert.
     private var torboxUsenet: TorBoxUsenetResolver?
-    /// The last on-device NNTP failure reason per NZB, so an explicit play can say what actually went
-    /// wrong (provider timeout, episode not found in the release, NZB unavailable) instead of a generic error.
-    private var lastLocalUsenetFailure: [String: String] = [:]
-    /// NZBs whose latest attempt did not ask TorBox to download them because the viewer's own providers are
-    /// configured, so the explicit failure can say TorBox wasn't tried.
-    private var usenetCloudCreateWithheld: Set<String> = []
+    /// Owned by one explicit tap. Another tap for the same enclosure cannot overwrite its
+    /// outcome, and the coordinator never needs to keep a credential-bearing URL as a key.
+    private final class UsenetAttempt {
+        var reason: String?
+        var cloudWithheld = false
+    }
 
     /// Whether the resolvers have been built at least once (from `reload(snapshot:)` or the lazy warm). A no-key
     /// user leaves `resolvers` empty, so `resolvers.isEmpty` alone cannot tell "never warmed" from "warmed,
@@ -2314,6 +2314,7 @@ extension DebridCoordinator {
         }
         // One owner for the whole tap, so the own-provider retry below never runs under a later owner.
         let nativeOwner = await UsenetLocalResolver.captureNativeOwner()
+        let attempt = UsenetAttempt()
         // The tapped row's TorBox cached marker sends it straight to TorBox. It is not a cache gate
         // (`confirmedUsenetURLs` stays nil), so an uncached row keeps every route, and a failure TorBox can
         // fix may start one TorBox download for this NZB.
@@ -2325,7 +2326,7 @@ extension DebridCoordinator {
                                               usenetResolveTimeout: .seconds(35),
                                               nativeOwner: nativeOwner,
                                               permitsUsenetFallbackCreate: true,
-                                              usenetWait: wait) {
+                                              usenetWait: wait, attempt: attempt) {
             return .ready(ref)
         }
         guard !Task.isCancelled else { return .failed("NZB playback was cancelled.") }
@@ -2337,11 +2338,7 @@ extension DebridCoordinator {
             else { held = false }
             return .failed(held ? TorBoxUsenetWait.stoppedMessage : TorBoxUsenetWait.stoppedBeforeJobMessage)
         }
-        // The NZB the own providers last tried, which keys their failure reason.
-        let localNZB: String?
-        #if VORTX_NO_EMBEDDED_SERVER
-        localNZB = nzb
-        #else
+        #if !VORTX_NO_EMBEDDED_SERVER
         // TorBox could not play a row it marked cached (an error, a stale marker still preparing, the deadline).
         // The viewer's own providers still get one try, with TorBox excluded so it is never asked twice.
         if localAvailable, let nzb, TorBoxUsenetCacheGate.isCached(nzb, confirmed: nil, marked: torBoxCachedUsenetURLs) {
@@ -2352,13 +2349,10 @@ extension DebridCoordinator {
                                                   waitForLocalUsenetNode: true,
                                                   usenetResolveTimeout: .seconds(35),
                                                   excludingUsenetRoutes: [.torBoxCloud],
-                                                  nativeOwner: nativeOwner) {
+                                                  nativeOwner: nativeOwner, attempt: attempt) {
                 return .ready(ref)
             }
             guard !Task.isCancelled else { return .failed("NZB playback was cancelled.") }
-            localNZB = TorBoxUsenetCacheGate.preferredNZB(stream.usenetURLs, confirmed: nil, marked: nil)
-        } else {
-            localNZB = nzb
         }
         #endif
         if let capture = currentAuthorityCapture(), let nzb {
@@ -2369,13 +2363,19 @@ extension DebridCoordinator {
                 return .failed("TorBox is still preparing this NZB. Select this source again to check the same download without starting it over.")
             }
         }
-        let reason = localNZB.flatMap { lastLocalUsenetFailure[$0] }
+        let reason = attempt.reason
         // TorBox would fetch the same refused link, so an indexer refusal never mentions TorBox.
-        let withheld = nzb.map { usenetCloudCreateWithheld.contains($0) } ?? false
         let refused = reason.map(UsenetLocalFailure.isIndexerRefusal) ?? false
-        let torBoxNote = withheld && !refused ? " " + UsenetFailureMessage.torBoxNotTried : ""
-        // Other indexers' rows for this title rank first for the rest of the day.
-        if refused, let localNZB, let titleID { UsenetIndexerRefusals.shared.noteRefusal(nzbURL: localNZB, titleID: titleID) }
+        let torBoxNote = attempt.cloudWithheld && !refused ? " " + UsenetFailureMessage.torBoxNotTried : ""
+        if refused, let reason, let evidence = stream.indexerEvidence, let titleID {
+            let viewer = nativeOwner.forUsenet()
+            await MainActor.run {
+                guard !Task.isCancelled, viewer.displayCurrent?() == true else { return }
+                UsenetIndexerRefusals.shared.record(evidence,
+                    currentScope: CoreBridge.shared.indexerRefusalScope(for: titleID),
+                    failure: UsenetLocalFailure(reason: reason))
+            }
+        }
         if let message = reason.flatMap(UsenetFailureMessage.forLocalReason) {
             return .failed(message + torBoxNote)
         }
@@ -2502,7 +2502,8 @@ extension DebridCoordinator {
                              confirmedService: DebridService? = nil, confirmedRevision: UInt64? = nil,
                              permitsProviderCreate: Bool = false,
                              permitsUsenetFallbackCreate: Bool = false,
-                             usenetWait: TorBoxUsenetWait? = nil) async -> DebridPlaybackRef? {
+                             usenetWait: TorBoxUsenetWait? = nil,
+                             attempt: UsenetAttempt? = nil) async -> DebridPlaybackRef? {
         let origin = stream.installedServiceID
         let permission = await MainActor.run { origin.flatMap { InstalledDebridAccess.shared.selection($0) } }
         guard origin == nil || permission != nil else { return nil }
@@ -2515,7 +2516,7 @@ extension DebridCoordinator {
                 excludingUsenetRoutes: excludingUsenetRoutes, nativeOwner: nativeOwner,
                 confirmedService: confirmedService, confirmedRevision: confirmedRevision,
                 permitsProviderCreate: permitsProviderCreate, permitsUsenetFallbackCreate: permitsUsenetFallbackCreate,
-                usenetWait: usenetWait)
+                usenetWait: usenetWait, attempt: attempt)
             do { try await InstalledServiceRequest.check() }
             catch {
                 await MainActor.run { [result] in result?.nativeUsenetLease?.close() }
@@ -2537,7 +2538,8 @@ extension DebridCoordinator {
                              confirmedService: DebridService? = nil, confirmedRevision: UInt64? = nil,
                              permitsProviderCreate: Bool = false,
                              permitsUsenetFallbackCreate: Bool = false,
-                             usenetWait: TorBoxUsenetWait? = nil) async -> DebridPlaybackRef? {
+                             usenetWait: TorBoxUsenetWait? = nil,
+                             attempt: UsenetAttempt? = nil) async -> DebridPlaybackRef? {
         let selectionEpisode = episode.map {
             DebridEpisode(
                 season: $0.season, episode: $0.episode,
@@ -2590,9 +2592,8 @@ extension DebridCoordinator {
             // "no resolver" nil. Compiled out on Lite (no embedded server), which stays TorBox-only.
             #if !VORTX_NO_EMBEDDED_SERVER
             let torBoxHasItCached = services.contains(.torBox) && TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)
-            // A new attempt never reports an earlier attempt's failure.
-            lastLocalUsenetFailure[nzb] = nil
-            usenetCloudCreateWithheld.remove(nzb)
+            attempt?.reason = nil
+            attempt?.cloudWithheld = false
             var localFailureReason: String?
             // ONE synchronous owner-scoped snapshot of EVERY enabled server (priority order), taken before
             // any await: the resolver routes through all of them and never reads the account/Keychain again
@@ -2605,7 +2606,7 @@ extension DebridCoordinator {
             // evidence that any local provider was tried.
             allowCloudCreate = allowCloudCreate && providerSnapshot != nil && usenetSavedServers.isEmpty
             if loginBlocked {
-                lastLocalUsenetFailure[nzb] = providerSnapshot == nil ? "provider_store_unavailable" : "secure_login_required"
+                attempt?.reason = providerSnapshot == nil ? "provider_store_unavailable" : "secure_login_required"
             }
             if !torBoxHasItCached, !resumingCloudJob, (!stream.usenetServers.isEmpty || !usenetSavedServers.isEmpty) {
                 nativeFallbackOwner = nativeOwner
@@ -2664,7 +2665,7 @@ extension DebridCoordinator {
                     // as an indexer refusal so the viewer can act on the actual failure.
                     let failure = UsenetLocalFailure(reason: reason)
                     if !loginBlocked || (failure != .missingOnEveryProvider && failure != .other) {
-                        lastLocalUsenetFailure[nzb] = reason
+                        attempt?.reason = reason
                     }
                     DebridProbe.log("usenet-local", "unavailable reason=\(reason)")
                 }
@@ -2713,7 +2714,7 @@ extension DebridCoordinator {
                 }
                 return nil
             }
-            if !allowCloudCreate, !resumingCloudJob { usenetCloudCreateWithheld.insert(nzb) }
+            if !allowCloudCreate, !resumingCloudJob { attempt?.cloudWithheld = true }
             #endif
             // A cache badge or a job that vanished during recovery cannot authorise a new submission.
             let allowCreate = allowCloudCreate && !resumingCloudJob && (permitsProviderCreate || permitsUsenetFallbackCreate)

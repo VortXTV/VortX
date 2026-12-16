@@ -1777,6 +1777,13 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     var communityPlaybackGrant: UUID?
     /// Process-local proof of the exact installed source. Add-on JSON cannot set this.
     var installedServiceID: UUID?
+    /// Issued only for a native Newznab search result. Deliberately absent from CodingKeys.
+    struct IndexerEvidence: Equatable, Sendable, Decodable {
+        let scope: Data
+        let provider: Data
+        let link: Data
+    }
+    var indexerEvidence: IndexerEvidence?
 
     /// Community JavaScript results must use the guarded routing contract before any direct URL reaches a
     /// player, download, subtitle, or warm path. Other stream classes preserve their established routing.
