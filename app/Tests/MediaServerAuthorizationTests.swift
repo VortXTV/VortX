@@ -679,6 +679,14 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
                         && result.rows[0].editionName?.contains("3–5") == true,
                       "\(kind) inclusive multi-episode special requires a proven parent and no single-episode grant \(number)")
             }
+            let numberField = plex ? "indexEnd" : "IndexNumberEnd"
+            let invalid = leaf(12, 3, 5).replacingOccurrences(of: "\"\(numberField)\":5", with: "\"\(numberField)\":\"invalid\"")
+            let decimal = leaf(15, 3, 5).replacingOccurrences(of: "\"\(numberField)\":5", with: "\"\(numberField)\":\"5\"")
+            let sparse = await load([
+                page(0, 1, [item(41, "Series")]), page(0, 3, [invalid, leaf(14, 4, 4), decimal])
+            ], number: 4)
+            check(Set(sparse.rows.map(\.itemId)) == ["14", "15"],
+                  "\(kind) invalid end fields cannot suppress complete neighbouring files")
             let duplicate = await load([
                 page(0, 1, [item(41, "Series")]),
                 page(0, 3, [leaf(12, 3, 3), leaf(12, 3, 3, season: 1), leaf(15, 3, 3)])

@@ -262,6 +262,19 @@ struct MediaServerPages<Row> {
 
 struct MediaServerPageLimit: Error {}
 
+/// Missing ends describe one episode. A declared but invalid end rules out
+/// only that file, without hiding independent episodes in the same response.
+struct MediaServerEpisodeEnd: Decodable {
+    let value: Int
+    init(from decoder: Decoder) throws {
+        let field = try decoder.singleValueContainer()
+        if let number = try? field.decode(Int32.self) { value = Int(number) }
+        else if let text = try? field.decode(String.self), let number = Int32(text), String(number) == text {
+            value = Int(number)
+        } else { value = -1 }
+    }
+}
+
 // MARK: - Shared helpers
 
 enum MediaServerResolve {
@@ -402,7 +415,7 @@ actor JellyfinProvider: MediaServerProviding {
         let type: String?               // "Movie", "Episode", "Series", ...
         let parentIndexNumber: Int?     // season number for an Episode
         let indexNumber: Int?           // episode number for an Episode
-        let indexNumberEnd: Int?
+        let indexNumberEnd: MediaServerEpisodeEnd?
         let seriesID: String?
         let providerIds: [String: String]?
         let mediaSources: [MediaServerEntry<MediaSource>]?
@@ -572,7 +585,7 @@ actor JellyfinProvider: MediaServerProviding {
         let matches = page.rows.filter { item in
             guard item.type == "Episode", item.parentIndexNumber == season,
                   item.seriesID == nil || item.seriesID == seriesId, let first = item.indexNumber, first > 0 else { return false }
-            return first <= episode && episode <= (item.indexNumberEnd ?? first)
+            return first <= episode && episode <= (item.indexNumberEnd?.value ?? first)
         }
         var result = hits(for: matches, watchTitle: watchTitle, series: seriesId)
         result.matchedSeries = true
@@ -590,7 +603,7 @@ actor JellyfinProvider: MediaServerProviding {
                   let sources = item.mediaSources, !sources.isEmpty else { matches.omitted = true; continue }
             for candidate in sources {
                 guard let source = candidate.value else { matches.omitted = true; continue }
-                matches.include(hit(item, source)?.withSpan(item.indexNumber, item.indexNumberEnd))
+                matches.include(hit(item, source)?.withSpan(item.indexNumber, item.indexNumberEnd?.value))
             }
         }
         matches.rejectAmbiguous()
@@ -599,7 +612,7 @@ actor JellyfinProvider: MediaServerProviding {
            series != nil || item.confirms(watchTitle), let version = item.etag, !version.isEmpty,
            item.mediaSources?.count == 1, item.sourceCount ?? 1 == 1,
            item.id == matches.hits[0].editionID, item.playAccess == "Full",
-           series == nil || (item.seriesID == series && (item.indexNumberEnd == nil || item.indexNumberEnd == item.indexNumber)) {
+           series == nil || (item.seriesID == series && (item.indexNumberEnd == nil || item.indexNumberEnd?.value == item.indexNumber)) {
             matches.hits[0].watchTitle = watchTitle
             matches.hits[0].watchVersion = version
             matches.hits[0].watchSeries = series

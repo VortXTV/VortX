@@ -310,7 +310,7 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
         val wb = workingBase
         val ordered = if (wb != null) listOf(wb) + urls.filter { it != wb } else urls
         val params = (query + ("X-Plex-Token" to token)).joinToString("&") { "${enc(it.first)}=${enc(it.second)}" }
-        return search.read(limit, { row: Metadatum -> row.ratingKey?.toLongOrNull()?.toString() ?: row.ratingKey }) { start ->
+        return search.read(limit, { row: Metadatum -> itemKey(row.ratingKey) }) { start ->
             for ((attempt, base) in (search.plexBase?.let { listOf(it) } ?: ordered).withIndex()) {
                 if (attempt > 0 && !search.allowAlternative()) break
                 search.checkOwner()
@@ -376,13 +376,16 @@ class PlexProvider internal constructor(private val config: MediaServerConfig, p
         }
     }
 
+    private fun itemKey(id: String?) = id?.toLongOrNull()?.toString() ?: id
+
     private fun parseMetadata(body: String, base: String, limit: Int): ServerSearch.Page<Metadatum> {
         val mc = JSONObject(body).getJSONObject("MediaContainer")
         val arr = if (!mc.has("Metadata")) JSONArray() else mc.getJSONArray("Metadata")
         if (mc.has("size") && mc.serverCoordinate("size") != arr.length()) throw MediaServerProviderException.Malformed
         val items = (0 until minOf(limit, arr.length())).mapNotNull { i -> arr.optJSONObject(i)?.let { parseMetadatum(it, base) } }
         if (items.isEmpty() && arr.length() > 0) throw MediaServerProviderException.Malformed
-        return ServerSearch.Page(items, arr.length(), mc.serverCoordinate("offset"), mc.serverCoordinate("totalSize"), body)
+        return ServerSearch.Page(items, arr.length(), mc.serverCoordinate("offset"), mc.serverCoordinate("totalSize"), body,
+            (limit until arr.length()).asSequence().mapNotNull { itemKey(arr.optJSONObject(it)?.serverId("ratingKey")) })
     }
 
     private fun parseMetadatum(o: JSONObject, base: String): Metadatum {

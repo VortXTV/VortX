@@ -310,6 +310,21 @@ class MediaServerPagingTest {
         }
     }
 
+    @Test fun serverIgnoredLimitCannotConcealAConflictingIdentityAfterThePrefix() = runBlocking {
+        for (kind in MediaServerKind.entries) {
+            val lib = Library(kind)
+            lib.response = { _, _ ->
+                val rows = listOf(lib.item(12, "Movie")) + (20..68).map { lib.item(it, "Movie", "tt999") } +
+                    lib.item(12, "Series", "tt999")
+                lib.page(0, rows.size, *rows.toTypedArray())
+            }
+            val batch = lib.collect()
+            assertTrue("$kind", batch.rows.isEmpty())
+            assertEquals("INCOMPLETE", batch.notices.single().stage.name)
+            assertEquals(listOf(0), lib.offsets)
+        }
+    }
+
     @Test fun aChangedCountOrAReusedIdCannotReplaceAnAdmittedTitle() = runBlocking {
         for (kind in MediaServerKind.entries) for (changed in listOf(true, false)) {
             val lib = Library(kind)

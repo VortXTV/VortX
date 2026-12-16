@@ -61,7 +61,8 @@ internal class ServerSearch(private val now: () -> Long = System::nanoTime,
         return if (status == null) withContext(this) { next() } else emptyList()
     }
 
-    class Page<T>(val rows: List<T>, val count: Int, val offset: Int?, val total: Int?, val payload: String)
+    class Page<T>(val rows: List<T>, val count: Int, val offset: Int?, val total: Int?, val payload: String,
+                  val extraIds: Sequence<String>)
 
     /** Advance by the raw number returned, even when some rows are unrelated.
      * Unpaged legacy responses are usable but never prove uniqueness for history. */
@@ -91,6 +92,9 @@ internal class ServerSearch(private val now: () -> Long = System::nanoTime,
             if (page.payload == previous) break
             val conflicts = mutableSetOf<String>()
             for (row in page.rows) id(row)?.let { if (!seen.add(it)) conflicts += it }
+            // Some older servers ignore the limit. Only inspect identities
+            // outside the prefix, without preparing additional versions.
+            for (key in page.extraIds) if (key in seen) conflicts += key
             if (conflicts.isNotEmpty()) retained.removeAll { id(it) in conflicts }
             if (start > 0 && ((page.offset != null && page.offset != start) || page.total != total)) break
             retained.addAll(page.rows.take(limit).filterNot { id(it) in conflicts })

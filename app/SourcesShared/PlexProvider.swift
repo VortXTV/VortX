@@ -68,7 +68,7 @@ actor PlexProvider: MediaServerProviding {
         let title: String?
         let type: String?           // "movie", "episode", "show", "season"
         let year: Int?
-        let indexEnd: Int?
+        let indexEnd: MediaServerEpisodeEnd?
         let index: Int?             // episode number for an episode
         let parentIndex: Int?       // season number for an episode
         let grandparentRatingKey: String?
@@ -229,7 +229,7 @@ actor PlexProvider: MediaServerProviding {
             guard item.type == "episode", item.parentIndex == season,
                   item.grandparentRatingKey == nil || item.grandparentRatingKey == id,
                   let first = item.index, first > 0 else { return false }
-            return first <= episode && episode <= (item.indexEnd ?? first)
+            return first <= episode && episode <= (item.indexEnd?.value ?? first)
         })
         result.matchedSeries = true
         result.partial = !leaves.complete
@@ -264,7 +264,7 @@ actor PlexProvider: MediaServerProviding {
                       media.partCount == nil || media.partCount == parts.count,
                       version.parts.count == parts.count, version.parts.allSatisfy({ claims[$0] == 1 })
                 else { matches.omitted = true; continue }
-                matches.include(hit(item, id: id, media: media)?.withSpan(item.index, item.indexEnd))
+                matches.include(hit(item, id: id, media: media)?.withSpan(item.index, item.indexEnd?.value))
             }
         }
         matches.rejectAmbiguous()

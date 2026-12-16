@@ -388,7 +388,8 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             if (verified) verified = rows.all { it.type == type && (type != "Episode" ||
                 (it.parentIndex != null && it.index != null && it.seriesId == parent)) }
             ServerSearch.Page(rows, arr.length(), page.serverCoordinate("StartIndex"),
-                page.serverCoordinate("TotalRecordCount"), resp.body)
+                page.serverCoordinate("TotalRecordCount"), resp.body,
+                (limit until arr.length()).asSequence().mapNotNull { arr.optJSONObject(it)?.serverId("Id") })
         }
         return if (verified && !search.incomplete) items else items.map { it.copy(progressIds = null, verified = false) }
     }
