@@ -5,6 +5,7 @@ import SwiftUI
 /// authoritative even when the user has explicitly enabled this device.
 struct CommunityJSProvidersSettingsView: View {
     @ObservedObject private var store = JSProviderStore.shared
+    @State private var editingOwner: JSProviderStore.Owner?
     @State private var manifestText = ""
     @State private var statusMessage: String?
     @State private var statusIsError = false
@@ -14,12 +15,15 @@ struct CommunityJSProvidersSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Community JavaScript add-ons").screenTitleStyle()
-                Text("Paste your own manifest URL to add compatible community JavaScript providers. Provider code runs on this device only, and it remains off until both this device and the service rollout are enabled.")
+                Text("Paste your own manifest URL to add compatible community JavaScript providers. Providers stay off until you enable them for this profile on this device and the service rollout is active.")
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
 
                 card {
-                    Toggle("Enable community JavaScript add-ons on this device", isOn: $store.userEnabled)
+                    Toggle("Enable for this profile on this device", isOn: Binding(
+                        get: { store.userEnabled },
+                        set: { if editingOwner == store.admissionOwner { store.userEnabled = $0 } }
+                    ))
                         .tint(Theme.Palette.accent)
                     Text(featureStatus)
                         .font(Theme.Typography.label)
@@ -29,7 +33,7 @@ struct CommunityJSProvidersSettingsView: View {
                 card {
                     Text("Paste a manifest URL").font(Theme.Typography.cardTitle)
                         .foregroundStyle(Theme.Palette.textPrimary)
-                    Text("The manifest and provider files must use a public HTTP or HTTPS URL. Private-network addresses and oversized files are refused.")
+                    Text("Use a public HTTPS manifest with a SHA-256 digest for each provider. Scripts must come from the same site.")
                         .font(Theme.Typography.label)
                         .foregroundStyle(Theme.Palette.textTertiary)
                     TextField("https://example.com/manifest.json", text: $manifestText, axis: .vertical)
@@ -98,10 +102,17 @@ struct CommunityJSProvidersSettingsView: View {
             .frame(maxWidth: 720, alignment: .leading)
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
-        .onAppear { manifestText = store.manifestURLString }
+        .disabled(store.admissionOwner == nil)
+        .onChange(of: store.admissionOwner, initial: true) { _, owner in
+            editingOwner = owner
+            manifestText = store.manifestURLString
+            statusMessage = nil
+            confirmRemoval = false
+        }
         .confirmationDialog("Remove community JavaScript add-ons?", isPresented: $confirmRemoval,
                             titleVisibility: .visible) {
             Button("Remove", role: .destructive) {
+                guard let editingOwner, editingOwner == store.admissionOwner else { return }
                 store.removeAll()
                 manifestText = ""
                 statusMessage = "Removed the manifest and its cached providers."
@@ -125,6 +136,7 @@ struct CommunityJSProvidersSettingsView: View {
     }
 
     private var featureStatus: String {
+        if store.admissionOwner == nil { return "Select an adult profile to manage community providers." }
         if store.isFeatureEnabled { return "Enabled. Installed providers can contribute sources." }
         if store.userEnabled { return "Enabled locally. Waiting for the service rollout to enable execution." }
         return "Disabled. Installing a manifest does not run provider code."
@@ -139,9 +151,11 @@ struct CommunityJSProvidersSettingsView: View {
 
     private func install() {
         let raw = trimmedManifest
-        guard !raw.isEmpty else { return }
+        guard !raw.isEmpty, let editingOwner else { return }
         Task { @MainActor in
+            guard editingOwner == store.admissionOwner else { return }
             let result = await store.install(from: raw)
+            guard editingOwner == store.admissionOwner else { return }
             statusMessage = result.message
             statusIsError = result.failed
             if !result.failed { manifestText = store.manifestURLString }
@@ -149,12 +163,15 @@ struct CommunityJSProvidersSettingsView: View {
     }
 
     private func refresh() {
+        guard let editingOwner else { return }
         Task { @MainActor in
+            guard editingOwner == store.admissionOwner else { return }
             guard let result = await store.refreshFromStoredManifest() else {
                 statusMessage = "No manifest is installed."
                 statusIsError = true
                 return
             }
+            guard editingOwner == store.admissionOwner else { return }
             statusMessage = result.message
             statusIsError = result.failed
         }

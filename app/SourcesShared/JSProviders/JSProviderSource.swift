@@ -23,7 +23,11 @@ final class JSProviderSource: ObservableObject {
     @Published private(set) var groups: [CoreStreamSourceGroup] = [] { didSet { epoch &+= 1 } }
     private(set) var epoch = 0
     /// Sealed page identity for the currently published groups.
-    private(set) var publishedTarget: SourceIndexIdentity.PublicationTarget?
+    private var targetForOwner: SourceIndexIdentity.PublicationTarget?
+    var publishedTarget: SourceIndexIdentity.PublicationTarget? {
+        guard let cacheOwner, cacheOwner == JSProviderStore.shared.admissionOwner, gate() else { return nil }
+        return targetForOwner
+    }
     /// A legitimate empty/terminal result changes settlement without changing `groups`, so settlement has its
     /// own observable generation, exactly like the other auxiliary sources.
     @Published private(set) var settlementEpoch = 0
@@ -37,6 +41,7 @@ final class JSProviderSource: ObservableObject {
     private var cache: [String: [CoreStreamSourceGroup]] = [:]
     private var task: Task<Void, Never>?
     private var gateSubscription: AnyCancellable?
+    private var cacheOwner: JSProviderStore.Owner?
 
     // Injection seams (defaults read the real store / runtime / TMDB path; tests can substitute).
     typealias Gate = @MainActor () -> Bool
@@ -74,14 +79,17 @@ final class JSProviderSource: ObservableObject {
         self.settingsFor = settingsFor
         self.resolveTMDB = resolveTMDB
         self.runProvider = runProvider
-        // A local OFF is an immediate revocation, not merely a condition checked on the next detail refresh.
-        // Cancel the native interpreter, discard its identity cache, and publish an empty contribution at once.
-        gateSubscription = JSProviderStore.shared.$userEnabled.dropFirst().sink { [weak self] enabled in
-            guard !enabled else { return }
-            CommunityStreamGateway.shared.invalidateCommunity()
-            self?.cache.removeAll()
-            self?.clearResults()
+        // Removal, a settings edit, a new manifest or a viewer change retires all previously issued rows.
+        gateSubscription = JSProviderStore.shared.$epoch.dropFirst().sink { [weak self] _ in
+            self?.revokeAccess()
         }
+    }
+
+    private func revokeAccess() {
+        CommunityStreamGateway.shared.invalidateCommunity()
+        cacheOwner = nil
+        cache.removeAll()
+        clearResults()
     }
 
     // MARK: Settlement (mirrors TorBoxSearchSource)
@@ -90,6 +98,7 @@ final class JSProviderSource: ObservableObject {
         guard let target = SourceIndexIdentity.validatedTarget(resolution), gate() else { return .inactive }
         let mediaType = Self.mediaType(for: target)
         guard !providersFor(mediaType).isEmpty else { return .inactive }
+        if settlementTerminal && cacheOwner == nil { return .inactive }
         guard settlementContentID == target.contentID else { return .pending }
         return settlementTerminal ? .terminal : .pending
     }
@@ -111,13 +120,20 @@ final class JSProviderSource: ObservableObject {
     /// Run the installed providers for one resolver-built target. A mismatch/absent target, gate off, or no
     /// applicable providers clears publication synchronously and launches no work.
     func refresh(call: AuxiliarySourcePipeline.Call) {
-        guard let target = SourceIndexIdentity.validatedTarget(call.resolution), gate() else {
-            CommunityStreamGateway.shared.invalidateCommunity()
-            clearResults(); return
+        guard let target = SourceIndexIdentity.validatedTarget(call.resolution), gate(),
+              let owner = JSProviderStore.shared.admissionOwner else {
+            revokeAccess()
+            return
         }
+        if let prior = cacheOwner, prior != owner { revokeAccess() }
         let mediaType = Self.mediaType(for: target)
         let providers = providersFor(mediaType)
-        guard !providers.isEmpty else { clearResults(); return }
+        guard !providers.isEmpty, Set(providers.map(\.id)).count == providers.count else {
+            revokeAccess()
+            return
+        }
+        cacheOwner = owner
+        let revision = JSProviderStore.shared.epoch
 
         let fetchKey = target.contentID
         if fetchKey != shownKey {
@@ -125,7 +141,7 @@ final class JSProviderSource: ObservableObject {
             task = nil
             inFlightKey = nil
             shownKey = fetchKey
-            publishedTarget = target
+            targetForOwner = target
             groups = cache[fetchKey] ?? []
             publishSettlement(contentID: fetchKey, terminal: cache[fetchKey] != nil)
         }
@@ -146,12 +162,24 @@ final class JSProviderSource: ObservableObject {
 
         task = Task { [weak self] in
             guard let self else { return }
+            @MainActor func admitted() -> Bool {
+                // Cancellation can mean a newer request already owns the same title. Never clear its rows.
+                guard !Task.isCancelled else { return false }
+                guard self.gate(), owner == JSProviderStore.shared.admissionOwner,
+                      revision == JSProviderStore.shared.epoch else {
+                    self.revokeAccess()
+                    return false
+                }
+                return true
+            }
+            guard admitted() else { return }
             // imdb -> tmdb (community providers require the numeric TMDB id).
             let tmdbId = await self.resolveTMDB(imdbID, mediaType)
             guard SourceContributorCompletionOwnership.accepts(
                 completedKey: fetchKey, shownKey: self.shownKey, inFlightKey: self.inFlightKey,
                 canceled: Task.isCancelled
             ) else { return }
+            guard admitted() else { return }
             guard let tmdbId else {
                 self.inFlightKey = nil
                 self.task = nil
@@ -165,9 +193,10 @@ final class JSProviderSource: ObservableObject {
             // Sequential keeps at most one provider VM alive at a time on the device.
             var built: [CoreStreamSourceGroup] = []
             for provider in providers where provider.supports(mediaType: mediaType) {
-                if Task.isCancelled { break }
+                guard admitted() else { return }
                 let settings = settingsByID[provider.id] ?? "{}"
                 let raw = await self.runProvider(provider, tmdbId, mediaType, season, episode, settings)
+                guard admitted() else { return }
                 if let group = JSProviderStreamMapping.group(from: raw, provider: provider) {
                     built.append(group)
                 }
@@ -179,7 +208,7 @@ final class JSProviderSource: ObservableObject {
             ) else { return }
             // The rollout can be withdrawn while a bounded interpreter is running. Recheck immediately before
             // publication and discard both result and session cache when it is no longer effective.
-            guard self.gate() else { self.clearResults(); return }
+            guard admitted() else { return }
             self.inFlightKey = nil
             self.task = nil
             self.cache[fetchKey] = built
@@ -196,7 +225,7 @@ final class JSProviderSource: ObservableObject {
         task = nil
         inFlightKey = nil
         shownKey = nil
-        publishedTarget = nil
+        targetForOwner = nil
         publishSettlement(contentID: nil, terminal: true)
         if !groups.isEmpty { groups = [] }
     }
@@ -217,13 +246,14 @@ final class JSProviderSource: ObservableObject {
         into groups: [CoreStreamSourceGroup],
         call: AuxiliarySourcePipeline.Call
     ) -> [CoreStreamSourceGroup] {
+        guard gate(), let cacheOwner, cacheOwner == JSProviderStore.shared.admissionOwner else { return groups }
         let authorization = SourceIndexIdentity.mergeAuthorization(published: publishedTarget, page: call.resolution)
         return Self.merge(authorizedBy: authorization, self.groups, into: groups)
     }
 
     /// The pure merge. `nonisolated static` so `SourceListModel`'s off-main assembly can run it over a
     /// snapshotted groups array without hopping to the main actor. A nil capability is a pure pass-through, and
-    /// streams whose url already appears in the list are dropped (dedup), exactly like the media-server merge.
+    /// an identical URL and set of request headers are kept only once.
     nonisolated static func merge(
         authorizedBy authorization: SourceIndexIdentity.MergeAuthorization?,
         _ extra: [CoreStreamSourceGroup],
@@ -232,11 +262,15 @@ final class JSProviderSource: ObservableObject {
         guard authorization != nil, !extra.isEmpty else { return groups }
         // Identical URLs with different authorized request headers are distinct playback contracts. Collapsing
         // them loses signed-session semantics and can turn a usable source into a 403.
-        func key(_ stream: CoreStream) -> String? {
+        struct RequestKey: Hashable {
+            let url: String
+            let headers: [[String]]
+        }
+        func key(_ stream: CoreStream) -> RequestKey? {
             guard let url = stream.url else { return nil }
-            let headers = (stream.requestHeaders ?? [:]).sorted { $0.key < $1.key }
-                .map { "\($0.key):\($0.value)" }.joined(separator: "\u{1F}")
-            return "\(url)\u{1E}\(headers)"
+            let headers = (stream.requestHeaders ?? [:]).map { [$0.key.lowercased(), $0.value] }
+                .sorted { $0.lexicographicallyPrecedes($1) }
+            return RequestKey(url: url, headers: headers)
         }
         var seenURLs = Set(groups.flatMap(\.streams).compactMap(key))
         let fresh = extra.compactMap { g -> CoreStreamSourceGroup? in

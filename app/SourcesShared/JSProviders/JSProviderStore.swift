@@ -1,11 +1,12 @@
 import Foundation
+import Combine
 import CryptoKit
 
 /// The install + enablement state for community JS providers, and the master gate.
 ///
 /// GATED OFF BY DEFAULT, TWO WAYS (this feature ships dark in M1): the RemoteConfig fleet flag
-/// `communityJSPlugins` (baked default FALSE, so an unreachable config keeps it off) AND a per-device
-/// UserDefaults toggle (default FALSE). Both must be ON for any provider to run, mirroring how other new
+/// `communityJSPlugins` (baked default FALSE, so an unreachable config keeps it off) AND a
+/// viewer opt-in on this device (default FALSE). Both must be ON for any provider to run, mirroring how other new
 /// features gate (see `RemoteConfig.isFeatureOn` + the TorBox-search pattern). With the gate off, `providers`
 /// is treated as empty by every consumer and no provider code ever executes.
 ///
@@ -20,7 +21,7 @@ final class JSProviderStore: ObservableObject {
     // MARK: Persisted keys
 
     private enum Keys {
-        static let userEnabled = "jsProviders.enabled"       // per-device master toggle (default OFF)
+        static let userEnabled = "jsProviders.enabled"       // viewer opt-in on this device (default OFF)
         static let manifestURL = "jsProviders.manifestURL"   // the pasted manifest URL
         static let repoName = "jsProviders.repoName"
     }
@@ -30,37 +31,91 @@ final class JSProviderStore: ObservableObject {
 
     // MARK: Published state
 
-    /// The installed providers with their fetched code. Never surfaced to consumers while the gate is off
-    /// (`enabledProviders` returns []); a monotonic epoch bump lets an auxiliary source fold changes into its
-    /// rebuild signature cheaply.
-    @Published private(set) var providers: [JSInstalledProvider] = [] { didSet { epoch &+= 1 } }
-    private(set) var epoch = 0
-
-    /// The per-device master toggle. Persisted; default OFF.
-    @Published var userEnabled: Bool {
-        didSet { defaults.set(userEnabled, forKey: Keys.userEnabled) }
-    }
-
-    @Published private(set) var manifestURLString: String
-    @Published private(set) var repoName: String?
+    // Persist each approval under the confirmed account and adult profile. A record predating owner
+    // binding has no proven approver and cannot be inherited by the next viewer of the device.
+    @Published private(set) var epoch = 0
     @Published private(set) var isInstalling = false
+    private var installID: UUID?
+    private var ownerSubscription: AnyCancellable?
+    private var cached: (namespace: String, providers: [JSInstalledProvider])?
 
-    private let defaults: UserDefaults
-
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        self.userEnabled = defaults.bool(forKey: Keys.userEnabled)
-        self.manifestURLString = defaults.string(forKey: Keys.manifestURL) ?? ""
-        self.repoName = defaults.string(forKey: Keys.repoName)
-        self.providers = Self.loadCachedProviders()
+    var providers: [JSInstalledProvider] {
+        guard let owner = currentOwner(), !manifestURLString.isEmpty else { return [] }
+        if let cached, cached.namespace == owner.namespace { return cached.providers }
+        let providers = loadCachedProviders(for: owner)
+        cached = (owner.namespace, providers)
+        return providers
     }
+
+    var userEnabled: Bool {
+        get { currentOwner().map { defaults.bool(forKey: $0.key(Keys.userEnabled)) } ?? false }
+        set {
+            guard let owner = currentOwner() else { return }
+            defaults.set(newValue, forKey: owner.key(Keys.userEnabled))
+            revokePendingWork()
+        }
+    }
+
+    var manifestURLString: String {
+        currentOwner().flatMap { defaults.string(forKey: $0.key(Keys.manifestURL)) } ?? ""
+    }
+    var repoName: String? {
+        currentOwner().flatMap { defaults.string(forKey: $0.key(Keys.repoName)) }
+    }
+
+    struct Owner: Equatable, Sendable {
+        let namespace: String
+        let session: UUID
+        let generation: UInt64
+        func key(_ name: String) -> String { "\(name).\(namespace)" }
+    }
+
+    typealias Loader = @MainActor (String, @escaping @MainActor @Sendable () -> Bool) async ->
+        Result<(manifestName: String?, providers: [JSInstalledProvider]), JSProviderManifestLoader.LoadError>
+    private let defaults: UserDefaults
+    private let currentOwner: @MainActor () -> Owner?
+    private let load: Loader
+    private let cacheRoot: URL?
+
+    init(defaults: UserDefaults = .standard,
+         cacheRoot: URL? = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
+         currentOwner: @escaping @MainActor () -> Owner? = {
+             guard let session = LegacyWatchOwnership.captureApplicationEpoch(),
+                   let profile = ProfileStore.shared.active, !profile.isKids, !ProfileStore.shared.needsPicker else { return nil }
+             let account = CredentialScopeRegistry.shared.capture()
+             let key = "\(account.namespace).\(profile.id.uuidString)"
+             let namespace = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+             return Owner(namespace: namespace, session: session, generation: account.generation)
+         },
+         load: @escaping Loader = { raw, current in await JSProviderManifestLoader.install(from: raw, current: current) }) {
+        self.defaults = defaults
+        self.currentOwner = currentOwner
+        self.cacheRoot = cacheRoot
+        self.load = load
+        ownerSubscription = NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)
+            .sink { @Sendable [weak self] _ in
+                Task { @MainActor in self?.revokePendingWork() }
+            }
+    }
+
+    private func revokePendingWork() {
+        installID = nil
+        isInstalling = false
+        epoch &+= 1
+    }
+
+    var admissionOwner: Owner? { currentOwner() }
 
     // MARK: Gate
 
     /// The master gate: the RemoteConfig fleet flag AND the per-device toggle. Both default OFF, so an
     /// untouched install (and an unreachable RemoteConfig) never runs a provider.
     var isFeatureEnabled: Bool {
-        userEnabled && RemoteConfig.snapshot.isFeatureOn(
+        userEnabled && rolloutEnabled
+    }
+
+    private var rolloutEnabled: Bool {
+        RemoteConfig.snapshot.isFeatureOn(
             Self.remoteFlagKey, default: RemoteConfigDefaults.featureCommunityJSPlugins
         )
     }
@@ -83,24 +138,47 @@ final class JSProviderStore: ObservableObject {
     /// Fetch the manifest at `raw` and install every enabled provider, caching code to disk. Returns a summary
     /// for the settings UI. Does NOT flip the master toggle; the user enables the feature separately.
     func install(from raw: String) async -> InstallSummary {
+        let superseded = InstallSummary(repoName: nil, installed: 0, failed: true,
+                                        message: "This provider update is no longer active.")
+        guard let owner = currentOwner(), !Task.isCancelled else { return superseded }
+        let id = UUID()
+        let rollout = rolloutEnabled
+        installID = id
         isInstalling = true
-        defer { isInstalling = false }
-        let result = await JSProviderManifestLoader.install(from: raw)
+        defer {
+            if installID == id {
+                installID = nil
+                isInstalling = false
+            }
+        }
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return !Task.isCancelled && self.installID == id && self.currentOwner() == owner && self.rolloutEnabled == rollout
+        }
+        let result = await load(raw, current)
+        guard current() else { return superseded }
         switch result {
         case let .success((name, installed)):
             guard !installed.isEmpty else {
+                // The loader reserves a successful empty response for a manifest disabling every script.
+                if !manifestURLString.isEmpty,
+                   JSProviderManifestLoader.manifestURL(from: manifestURLString) == JSProviderManifestLoader.manifestURL(from: raw) {
+                    removeAll()
+                }
                 return InstallSummary(repoName: name, installed: 0, failed: true,
-                                      message: "No providers found in that manifest.")
+                                      message: "No enabled providers found in that manifest.")
             }
-            guard Self.persist(installed) else {
+            let oldSettings = Set(providers.map { settingsKey($0, owner: owner) })
+            guard persist(installed, for: owner) else {
                 return InstallSummary(repoName: name, installed: 0, failed: true,
                                       message: "Could not save the installed providers.")
             }
-            self.manifestURLString = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            self.repoName = name
-            defaults.set(self.manifestURLString, forKey: Keys.manifestURL)
-            defaults.set(name, forKey: Keys.repoName)
-            self.providers = installed
+            defaults.set(raw.trimmingCharacters(in: .whitespacesAndNewlines), forKey: owner.key(Keys.manifestURL))
+            defaults.set(name, forKey: owner.key(Keys.repoName))
+            cached = (owner.namespace, installed)
+            let keptSettings = installed.filter(\.hasSettings).map { settingsKey($0, owner: owner) }
+            for key in oldSettings.subtracting(keptSettings) { defaults.removeObject(forKey: key) }
+            epoch &+= 1
             return InstallSummary(repoName: name, installed: installed.count, failed: false,
                                   message: "Installed \(installed.count) community provider\(installed.count == 1 ? "" : "s").")
         case let .failure(error):
@@ -117,19 +195,23 @@ final class JSProviderStore: ObservableObject {
 
     /// Remove all installed providers and forget the manifest URL. Leaves the master toggle where it is.
     func removeAll() {
-        providers = []
-        repoName = nil
-        manifestURLString = ""
-        defaults.removeObject(forKey: Keys.manifestURL)
-        defaults.removeObject(forKey: Keys.repoName)
-        Self.clearCache()
+        guard let owner = currentOwner() else { return }
+        for provider in providers {
+            defaults.removeObject(forKey: settingsKey(provider, owner: owner))
+        }
+        defaults.removeObject(forKey: owner.key(Keys.manifestURL))
+        defaults.removeObject(forKey: owner.key(Keys.repoName))
+        cached = nil
+        clearCache(for: owner)
+        revokePendingWork()
     }
 
     // MARK: Disk cache (Caches/jsproviders)
 
-    private static func cacheDirectory() -> URL? {
-        guard let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+    private func cacheDirectory(for owner: Owner) -> URL? {
+        guard let base = cacheRoot else { return nil }
         let dir = base.appendingPathComponent("jsproviders", isDirectory: true)
+            .appendingPathComponent(owner.namespace, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -140,8 +222,8 @@ final class JSProviderStore: ObservableObject {
     }
 
     @discardableResult
-    private static func persist(_ providers: [JSInstalledProvider]) -> Bool {
-        guard let dir = cacheDirectory() else { return false }
+    private func persist(_ providers: [JSInstalledProvider], for owner: Owner) -> Bool {
+        guard let dir = cacheDirectory(for: owner) else { return false }
         var index: [CachedIndexEntry] = []
         for p in providers {
             // A new immutable filename keeps a failed refresh from overwriting the provider code referenced by
@@ -164,18 +246,22 @@ final class JSProviderStore: ObservableObject {
         return true
     }
 
-    private static func loadCachedProviders() -> [JSInstalledProvider] {
-        guard let dir = cacheDirectory(),
+    private func loadCachedProviders(for owner: Owner) -> [JSInstalledProvider] {
+        guard let dir = cacheDirectory(for: owner),
               let data = try? Data(contentsOf: dir.appendingPathComponent("index.json")),
               let index = try? JSONDecoder().decode([CachedIndexEntry].self, from: data),
-              index.count <= JSProviderManifest.maximumEntries else { return [] }
+              index.count <= JSProviderManifest.maximumEntries,
+              Set(index.map(\.id)).count == index.count else { return [] }
         return index.compactMap { entry in
             let fileURL = dir.appendingPathComponent(entry.file).standardizedFileURL
-            guard entry.id.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", options: .regularExpression) != nil,
+            guard !entry.supportedTypes.isEmpty,
+                  entry.supportedTypes.allSatisfy({ ["movie", "tv"].contains($0.lowercased()) }),
+                  entry.id.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", options: .regularExpression) != nil,
                   entry.file.range(of: "^[A-Za-z0-9._-]+\\.js$", options: .regularExpression) != nil,
                   fileURL.deletingLastPathComponent() == dir.standardizedFileURL,
-                  let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
                   values.isRegularFile == true, values.isSymbolicLink != true,
+                  let size = values.fileSize, size <= 2 * 1024 * 1024,
                   let code = try? String(contentsOf: fileURL, encoding: .utf8), code.utf8.count <= 2 * 1024 * 1024,
                   !code.isEmpty,
                   SHA256.hash(data: Data(code.utf8)).map({ String(format: "%02x", $0) }).joined().caseInsensitiveCompare(entry.codeDigest) == .orderedSame else { return nil }
@@ -184,21 +270,29 @@ final class JSProviderStore: ObservableObject {
         }
     }
 
-    private static func clearCache() {
-        guard let dir = cacheDirectory() else { return }
+    private func clearCache(for owner: Owner) {
+        guard let dir = cacheDirectory(for: owner) else { return }
         try? FileManager.default.removeItem(at: dir)
     }
 
     // MARK: Per-provider settings (onSettings blueprints), persisted as JSON
 
-    /// The saved settings for one provider, surfaced to the provider as `globalThis.SCRAPER_SETTINGS`. Stored
-    /// as an opaque JSON string per provider id. M1 persists/returns them; the settings UI to author them is M3.
+    // A different manifest or a replacement script must not inherit settings from an unrelated provider
+    // using the same short id. Never put the configured URL into a preference key.
+    private func settingsKey(_ provider: JSInstalledProvider, owner: Owner) -> String {
+        let manifest = SHA256.hash(data: Data(manifestURLString.utf8)).map { String(format: "%02x", $0) }.joined()
+        return owner.key("jsProviders.settings.\(manifest).\(provider.id).\(provider.codeDigest)")
+    }
+
     func settingsJSON(for providerID: String) -> String {
-        defaults.string(forKey: "jsProviders.settings.\(providerID)") ?? "{}"
+        guard let owner = currentOwner(), let provider = providers.first(where: { $0.id == providerID && $0.hasSettings }) else { return "{}" }
+        return defaults.string(forKey: settingsKey(provider, owner: owner)) ?? "{}"
     }
 
     func setSettingsJSON(_ json: String, for providerID: String) {
-        defaults.set(json, forKey: "jsProviders.settings.\(providerID)")
+        guard let owner = currentOwner(), let provider = providers.first(where: { $0.id == providerID && $0.hasSettings }) else { return }
+        defaults.set(json, forKey: settingsKey(provider, owner: owner))
+        epoch &+= 1
     }
 
     private static func describe(_ error: JSProviderManifestLoader.LoadError) -> String {
