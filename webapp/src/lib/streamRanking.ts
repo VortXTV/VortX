@@ -70,10 +70,10 @@ function qualityText(s: Stream): string {
 }
 
 /** The given fields joined and lower-cased, the way qualityText reads a whole stream. */
-function lowerText(fields: readonly (string | undefined)[]): string {
+function lowerText(fields: readonly (string | undefined)[], separator = " "): string {
   return fields
     .filter(Boolean)
-    .join(" ")
+    .join(separator)
     .toLowerCase()
     .replace(/\uFE0F/g, ""); // strip the variation selector so an emoji + selector matches the bare glyph
 }
@@ -89,42 +89,55 @@ function bounded(text: string, pattern: string): boolean {
   return new RegExp(`(?<![a-z0-9])(?:${pattern})(?![a-z0-9])`).test(text);
 }
 
-/** Explicit numeric resolution token; wins over marketing tokens (a "UHD.1080p" is a 1080p encode). */
-function explicitResolution(t: string): number | null {
-  const table: ReadonlyArray<readonly [string, number]> = [
-    ["2160", 4000],
-    ["1440", 1440],
-    ["1080", 1080],
-    ["720", 720],
-    ["576", 576],
-    ["540", 540],
-    ["480", 480],
-  ];
-  for (const [token, value] of table) {
-    if (bounded(t, `${token}p?`)) return value;
-  }
-  return null;
+// A line break can wrap one field's measurement. A different field starts a new claim.
+function measurementText(s: Stream): string {
+  return lowerText([s.name, s.title, s.description, s.behaviorHints?.filename], "\0");
 }
 
-function resolution(t: string): number {
-  const r = explicitResolution(t);
-  if (r !== null) return r;
-  if (bounded(t, "4k") || bounded(t, "uhd")) return 4000;
-  return 100; // unknown: below any labelled stream
+const LABELLED_SEEDERS = /(?<![a-z0-9])seed(er)?s?\s*:\s*([0-9]+)/;
+const SEEDER_COUNT_RES: readonly RegExp[] = [/👤[:\s]*([0-9]+)/, LABELLED_SEEDERS];
+// Seeds without a colon only before a peers or leechers count, so "The Bad Seed 2018" is never 2018 seeders.
+const DISPLAY_SEEDERS_RE = /(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,\/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))/;
+
+const HEIGHT = /(?<![a-z0-9])(2160|1440|1080|720|576|540|480)p?(?![a-z0-9])/g;
+const MEASURE_SUFFIX = /(?:\.\d+)?\s*[gm]i?b(?![a-z0-9])|\s+seed(?:er)?s\s+\d+\s+(?:peers?|leechers?)(?![a-z0-9]|\s*[:0-9])|\s+(?:seed(?:er)?s|peers?|leechers?)(?![a-z0-9]|\s*[:0-9])/y;
+const COUNT_PREFIX = new RegExp([
+  LABELLED_SEEDERS.source, /(?<![a-z0-9])(?:peers?|leechers?)[:\s]+\d+/.source, DISPLAY_SEEDERS_RE.source,
+].join("|"), "y");
+
+// Check bare heights only. Keep "1080 Seeds 2160 | Peers 7" distinct from "2160 seeders 7 peers".
+function measuredNumber(t: string, start: number, end: number): boolean {
+  MEASURE_SUFFIX.lastIndex = end;
+  if (MEASURE_SUFFIX.test(t)) return true;
+  let before = start;
+  while (before > 0 && /[:\s]/.test(t[before - 1])) before--;
+  if (before >= 2 && t.startsWith("👤", before - 2)) return true;
+  let word = before;
+  while (word > 0 && before - word < 8 && /[a-z]/.test(t[word - 1])) word--;
+  if (before - word < 4) return false;
+  COUNT_PREFIX.lastIndex = word;
+  return COUNT_PREFIX.test(t);
+}
+
+/** Explicit numeric resolution wins over marketing tokens (a "UHD.1080p" is a 1080p encode). */
+function resolution(t: string): number | null {
+  let highest = 0;
+  for (const match of t.matchAll(HEIGHT)) {
+    if (match[0] === match[1] && measuredNumber(t, match.index, match.index + match[0].length)) continue;
+    if (match[1] === "2160") return 2160;
+    highest = Math.max(highest, Number(match[1]));
+  }
+  return highest || (bounded(t, "4k|uhd") ? 2160 : null);
 }
 
 /** A short resolution tag ("4K" / "1080p" / ...), or "Other" when the release names none: an untagged
  *  source is of unknown quality, not the best one, so its row draws no quality pill. A 4K tag, numeric or
  *  not, is only believed when the file is not far too small for 4K (implausibleFor4K), as on the apps. */
 export function qualityLabel(s: Stream): string {
-  const t = qualityText(s);
-  const r = explicitResolution(t);
-  if (r !== null) {
-    if (r >= 4000) return implausibleFor4K(t) ? "Other" : "4K";
-    return `${r}p`;
-  }
-  if ((bounded(t, "4k") || bounded(t, "uhd")) && !implausibleFor4K(t)) return "4K";
-  return "Other";
+  const t = measurementText(s);
+  const r = resolution(t);
+  if (r === 2160) return implausibleFor4K(t) ? "Other" : "4K";
+  return r === null ? "Other" : `${r}p`;
 }
 
 const EPISODE_RE = /s\d{1,2}[ ._-]?e\d{1,2}/;
@@ -137,9 +150,9 @@ function implausibleFor4K(t: string): boolean {
 
 /** The apps' implausibleForResolution: a 4K tag on a file too small for 4K, or a 1080p tag on a file under
  *  150 MB for an episode or 600 MB for a film. 720p and below are never doubted: small files are normal there. */
-function implausibleForResolution(t: string): boolean {
-  if (t.includes("2160") || bounded(t, "4k") || bounded(t, "uhd")) return implausibleFor4K(t);
-  if (bounded(t, "1080p?")) return smallerThan(t, 150, 600);
+function implausibleForResolution(t: string, height: number | null): boolean {
+  if (height === 2160 || /(?<![a-z0-9])(?:\d{3,5}[x×]2160[pi]?|2160i)(?![a-z0-9])/.test(t)) return implausibleFor4K(t);
+  if (height === 1080) return smallerThan(t, 150, 600);
   return false;
 }
 
@@ -197,7 +210,9 @@ export function score(s: Stream): number {
   const cached = scoreCache.get(s);
   if (cached !== undefined) return cached;
   const t = qualityText(s);
-  let value = resolution(t);
+  const measures = measurementText(s);
+  const height = resolution(measures);
+  let value = height === 2160 ? 4000 : height ?? 100;
   // Source ladder: remux > bluray > web-dl > webrip > hdtv > dvdrip > tv captures.
   if (t.includes("remux")) value += 250;
   else if (t.includes("bluray") || t.includes("blu-ray") || bounded(t, "b[dr][ .\\-_]?rip")) value += 120;
@@ -211,7 +226,7 @@ export function score(s: Stream): number {
   }
   // File size is the strongest objective signal WITHIN a resolution tier (capped so it never lifts a
   // 1080p over a 4K).
-  value += Math.min(Math.round(sizeGB(t) * 6), 600);
+  value += Math.min(Math.round(sizeGB(measures) * 6), 600);
   if (t.includes("atmos") || t.includes("truehd") || t.includes("true-hd")) value += 70;
   else if (t.includes("dts-hd") || t.includes("dts hd") || t.includes("dts-ma")) value += 50;
   else if (t.includes("dts")) value += 20;
@@ -219,7 +234,7 @@ export function score(s: Stream): number {
   if (isCached(s, t)) value += 8000;
   // A file far too small for the resolution it states sinks below every real source, whatever its type, as on
   // the apps, so Watch never picks a doubted 4K file over a real 1080p one.
-  if (implausibleForResolution(t)) value -= IMPLAUSIBLE_SIZE_SINK;
+  if (implausibleForResolution(measures, height)) value -= IMPLAUSIBLE_SIZE_SINK;
   scoreCache.set(s, value);
   return value;
 }
@@ -480,10 +495,7 @@ function highest(pool: Stream[], sourceOrder?: readonly unknown[], prefer: reado
  *  one. It reads the tag as given, even on a file too small for it, so the quality cap, the resolution floor
  *  and Hide unknown resolution judge what the add-on claims, as on the apps; only the row's pill doubts it. */
 export function resolutionOf(s: Stream): number | null {
-  const t = qualityText(s);
-  const r = explicitResolution(t);
-  if (r !== null) return r >= 4000 ? 2160 : r;
-  return bounded(t, "4k") || bounded(t, "uhd") ? 2160 : null;
+  return resolution(measurementText(s));
 }
 
 /** Auto-pick honoring a preferred max resolution: the highest-SCORED playable stream at or under `maxRes`
@@ -736,9 +748,6 @@ function sizeText(t: string): string | null {
 
 const SEEDER_CAP = 1_000_000;
 const INT64_MAX_DIGITS = "9223372036854775807";
-const SEEDER_COUNT_RES: readonly RegExp[] = [/👤[:\s]*([0-9]+)/, /(?<![a-z0-9])seed(er)?s?\s*:\s*([0-9]+)/];
-// Seeds without a colon only before a peers or leechers count, so "The Bad Seed 2018" is never 2018 seeders.
-const DISPLAY_SEEDERS_RE = /(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,\/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))/;
 
 /** The colon or emoji seeder count ("Seeders: 47", "👤 47"), read the way the app rankers read it: a count
  *  past the largest whole number they hold is no count, any other is capped at a million. */
@@ -763,7 +772,7 @@ function displaySeedersIn(t: string): number | null {
 
 /** The seeder count a row shows: the colon or emoji count first, else "Seeds 212 Peers 19". Display only. */
 export function displaySeeders(s: Stream): number | null {
-  return displaySeedersIn(rowText(s));
+  return displaySeedersIn(withoutRowNoise(measurementText(s)));
 }
 
 // ---- Source list sort (Best / Size / Seeders) -----------------------------------------------------
@@ -774,7 +783,7 @@ const SIZE_SORT_CEILING_GB = 10_000;
 /** The file size a Size sort orders by, in GB: the stated GB, else MB, else 0 so an unknown size sorts last. A
  *  number no file could be is read as unknown too, so junk never jumps to the top. */
 export function sizeForSort(s: Stream): number {
-  const t = qualityText(s);
+  const t = measurementText(s);
   const gb = sizeGB(t);
   const size = gb > 0 ? gb : sizeMB(t) / 1024;
   return size > SIZE_SORT_CEILING_GB ? 0 : size;
@@ -922,7 +931,12 @@ export function continuityFacts(stream: Stream): { language: string; tier: "dire
   if (!tier) return null;
   if (stream.infoHash !== undefined && (typeof stream.infoHash !== "string" ||
     !/^[a-f0-9]{40}$/i.test(stream.infoHash) || !Number.isSafeInteger(stream.fileIdx) || stream.fileIdx! < 0)) return null;
-  const sizes = new Set(Array.from(text.matchAll(/(?<![a-z0-9])(?:\d{3,5}[x×])?(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])/g), match => match[1]));
+  const measures = measurementText(stream);
+  const sizes = new Set<string>();
+  for (const match of measures.matchAll(/(?<![a-z0-9])(?:\d{3,5}[x×])?(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])/g)) {
+    if (match[0] === match[1] && measuredNumber(measures, match.index, match.index + match[0].length)) continue;
+    sizes.add(match[1]);
+  }
   if (bounded(text, "4k") || bounded(text, "uhd")) sizes.add("2160");
   if (sizes.size > 1) return null;
   const tags = streamTechnicalTags(stream, withoutRowNoise);
@@ -1006,10 +1020,11 @@ export function rowFacts(s: Stream, viewerLang: string | readonly string[] = "",
   const lastPill = junkWord ?? audioPill;
   const pills = [...tags.filter((tag) => RANGE_TAGS.has(tag)).slice(0, MAX_RANGE_PILLS), ...(lastPill ? [lastPill] : [])];
 
-  const size = sizeText(t);
+  const measures = withoutRowNoise(measurementText(s));
+  const size = sizeText(measures);
   // Retain the shared v1 parser for ordering and fixtures. Web only receives cache hits.
   // An absent hit or an add-on's text cannot establish an uncached swarm for this viewer.
-  const seeders = !display && isTorrent(s) ? displaySeedersIn(t) : null;
+  const seeders = !display && isTorrent(s) ? displaySeedersIn(measures) : null;
   const languages = viewerLanguageFirst(audioLanguageCodes(streamTechnicalTags(s, withoutRowNoise)), viewerLang);
   const facts = [
     ...tags.filter((tag) => CLASS_TAGS.has(tag)),
@@ -1258,7 +1273,7 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
       if (r !== null && r > s.maxQuality) return false;
     }
     if (s.maxFileSizeGB) {
-      const gb = local?.hideUnknownSize ? statedSizeGB(stream) ?? 0 : sizeGB(t);
+      const gb = local?.hideUnknownSize ? statedSizeGB(stream) ?? 0 : sizeGB(measurementText(stream));
       if (gb > 0 && gb > s.maxFileSizeGB) return false;
     }
     if (s.minResolution) {
