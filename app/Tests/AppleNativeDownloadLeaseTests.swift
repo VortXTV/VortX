@@ -80,7 +80,7 @@ enum AppleNativeDownloadLeaseTests {
         source += try section(manager, "enum DownloadStartDisposition:", "/// The file-writing core")
         source += "\n@MainActor final class DebridCoordinator { static let shared = DebridCoordinator()\n"
         source += "weak var lastLease: UsenetNodeClient.OperationLease?; var lastOperationID: String?; var permitsSubmission = false\n"
-        source += "func resolvedPlaybackRef(for stream: CoreStream, episode: DebridEpisode? = nil, confirmedCachedHashes: Set<String>? = nil, confirmedUsenetURLs: Set<String>? = nil, providerEvidence: DebridProviderEvidence? = nil, permitsProviderCreate: Bool = false) async -> DebridPlaybackRef? { permitsSubmission = permitsProviderCreate; let lease = makeLease(); lastLease = lease; lastOperationID = lease.id; return DebridPlaybackRef(url: mediaURL, service: .torBox, infoHash: \"\", torrentId: nil, fileId: nil, fileIdx: nil, nativeUsenetLease: lease) }\n"
+        source += "func resolvedPlaybackRef(for stream: CoreStream, episode: DebridEpisode? = nil, confirmedCachedHashes: Set<String>? = nil, confirmedUsenetURLs: Set<String>? = nil, providerEvidence: DebridProviderEvidence? = nil, permitsProviderCreate: Bool = false) async -> DebridPlaybackRef? { permitsSubmission = permitsProviderCreate; if stream.isTorrent { return nil }; let lease = makeLease(); lastLease = lease; lastOperationID = lease.id; return DebridPlaybackRef(url: mediaURL, service: .torBox, infoHash: \"\", torrentId: nil, fileId: nil, fileIdx: nil, nativeUsenetLease: lease) }\n"
         source += try function(resolver, "func resolvedPlaybackURL(") + "\n}\n"
         source += "\n@MainActor final class DownloadManager: ObservableObject {\n" + managerFields + "\n"
         if baseline.isEmpty {
@@ -187,6 +187,7 @@ struct CoreStream {
     var isTorrent = false
     var infoHash: String?
     var fileIdx: Int?
+    var sources: [String]?
     var mediaServerPlaybackURL: URL?
     var isUsenet = true
     var name: String? = "Synthetic"
@@ -207,7 +208,22 @@ enum EpisodePlaybackIdentity {
     }
     static func resolvedEpisodeMediaURL(isUsenet: Bool, resolvedURL: URL?, fallbackURL: URL?) -> URL? { resolvedURL ?? (isUsenet ? nil : fallbackURL) }
 }
-func prepareTorrentStream(_ stream: CoreStream) -> Task<Void, Never>? { nil }
+@MainActor enum StreamingServerConnectionPolicy {
+    static var requests: [URLRequest] = []
+    static var changedDuringCreate = false
+    static func read(_ request: URLRequest, limit: Int) async -> Data? {
+        requests.append(request)
+        if changedDuringCreate { NodeServer.nativeDownloadPublication = UUID(); return nil }
+        return Data()
+    }
+}
+enum TorrentTrackers {
+    static func sources(forHash: String, streamSources: [String]?) -> [String] { streamSources ?? [] }
+}
+@MainActor func prepareTorrentStream(_ stream: CoreStream) -> Task<Void, Never>? {
+    StreamingServerConnectionPolicy.requests.append(URLRequest(url: URL(string: "https://unguarded.invalid")!))
+    return nil
+}
 @MainActor final class CoreBridge { static let shared = CoreBridge(); var generation: Int? = 1 }
 enum CredentialScope: Equatable, Sendable { case signedOutDevice; case account(UUID) }
 final class CredentialScopeRegistry: @unchecked Sendable {
@@ -444,6 +460,26 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         stream.infoHash = hash.uppercased()
         stream.fileIdx = 2
         stream.requestHeaders = ["Authorization": "synthetic", "Cookie": "synthetic"]
+        let callers = reset()
+        let replaced = NativeDownloadOwner()
+        NodeServer.nativeDownloadPublication = UUID()
+        await MovieCaller().downloadStream(stream, url: peer, owner: replaced)
+        await flush()
+        check("a movie caller cannot prime a successor listener", StreamingServerConnectionPolicy.requests.isEmpty)
+        StreamingServerConnectionPolicy.requests.removeAll()
+        callers.maxConcurrentDownloads = 0
+        await MovieCaller().downloadStream(stream, url: peer, owner: NativeDownloadOwner())
+        await flush()
+        check("pending peer sources perform no detached create", StreamingServerConnectionPolicy.requests.isEmpty)
+        callers.maxConcurrentDownloads = 2
+        callers.fillAvailableSlots()
+        await flush()
+        let prepared = StreamingServerConnectionPolicy.requests
+        check("the accepted download prepares exactly its own listener and hash", prepared.count == 1 &&
+              prepared.first?.url?.absoluteString == "\(StremioServer.embedded)/\(hash)/create" &&
+              prepared.first?.httpMethod == "POST" && prepared.first?.value(forHTTPHeaderField: "Authorization") == nil)
+        for accepted in callers.store.records { callers.cancel(id: accepted.id) }
+        StreamingServerConnectionPolicy.requests.removeAll()
         let manager = reset()
         let otherURL = URL(string: "https://cdn.invalid/download")!
         for original in [peer, otherURL] {
@@ -461,6 +497,14 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
             await manager.download(stream: stream, meta: title ?? meta(), resolvedURL: url, sourceName: nil,
                                    qualityText: nil, nativeOwner: owner ?? NativeDownloadOwner())
         }
+        StreamingServerConnectionPolicy.changedDuringCreate = true
+        let interrupted = await admit(peer)
+        await manager.nativeSources[interrupted.id]?.prime?.value
+        StreamingServerConnectionPolicy.changedDuringCreate = false
+        check("a listener change during preparation stops every retry",
+              StreamingServerConnectionPolicy.requests.count == 1)
+        manager.cancel(id: interrupted.id)
+        StreamingServerConnectionPolicy.requests.removeAll()
         let row = await admit(peer)
         let request = manager.taskForRecord[row.id]?.request
         check("a live selected peer downloads exact bytes with no add-on credentials",
@@ -484,6 +528,13 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         check("a stale button cannot restart a peer", manager.taskForRecord[row.id] == nil &&
               manager.store.record(id: row.id)?.state == .failed)
         manager.cancel(id: row.id)
+        StreamingServerConnectionPolicy.requests.removeAll()
+        let declined = await manager.download(stream: stream, meta: meta(), resolvedURL: peer, sourceName: nil,
+                                              qualityText: nil, nativeOwner: NativeDownloadOwner(), replacingDownloadID: UUID())
+        await flush()
+        check("an automatic replacement cannot silently start local peers", declined.state == .failed &&
+              manager.taskForRecord[declined.id] == nil && StreamingServerConnectionPolicy.requests.isEmpty)
+        manager.cancel(id: declined.id)
 
         for incoming in [otherURL, URL(string: "\(StremioServer.embedded)/\(hash)/3")!] {
             let title = meta()

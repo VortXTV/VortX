@@ -323,17 +323,24 @@ final class DownloadPickCoordinator: ObservableObject {
                 isUsenet: head.isUsenet, resolvedURL: resolved,
                 fallbackURL: head.playableURL(isEpisode: isEpisode)
             ) else { continue }
-            if resolved == nil, head.isTorrent { _ = prepareTorrentStream(head) }
+            if resolved == nil, head.isTorrent {
+                if NativeDownloadOwner.isLocalPeer(url.absoluteString, isTorrent: true) {
+                    guard failedID == nil, queue.count == candidates.count - 1 else { continue }
+                } else if StremioServer.isCustom { _ = prepareTorrentStream(head) }
+            }
             let record = await DownloadManager.shared.download(stream: head, meta: meta, resolvedURL: url,
                                                          sourceName: head.name,
                                                          qualityText: StreamRanking.signature(head),
                                                          nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner,
                                                          requiresNativeOwner: nativeOrigin, replacingDownloadID: failedID)
             guard !nativeOrigin || owner.isCurrent else { return }
+            // A local selection cannot silently become an unrelated download after listener loss.
+            let selectedPeer = record.remoteURL == DownloadManager.peerSourceMarker
             // download() can refuse synchronously (an HLS source on a device that can't save HLS, or a storage
             // shortfall): that record is born `.failed`. Discard it and try the next candidate. A request whose
             // account no longer owns the device gets a failed row that was never saved, and stops here.
             if record.state == .failed || DownloadStore.shared.record(id: record.id)?.state == .failed {
+                guard !selectedPeer else { return }
                 guard owner.allows(head) else { return }
                 DownloadManager.shared.cancel(id: record.id)
                 continue
@@ -346,7 +353,7 @@ final class DownloadPickCoordinator: ObservableObject {
                 }
             }
             // Arm whatever ranked candidates remain as this download's automatic next-best swaps.
-            if !queue.isEmpty {
+            if !selectedPeer && !queue.isEmpty {
                 chains[record.id] = Chain(remaining: queue, providers: providers, meta: meta, episode: episode, owner: owner,
                                          requiresNativeOwner: nativeOrigin)
             }

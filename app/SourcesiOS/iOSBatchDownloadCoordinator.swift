@@ -399,9 +399,8 @@ final class BatchDownloadCoordinator: ObservableObject {
             return .cancelled
         }
         let (best, url, resolved) = (selected.stream, selected.url, selected.ref?.url)
-        // Raw torrent: the loopback server must be told to /create it first (#21). Fire-and-forget:
-        // the prime's retry loop is self-terminating (~15s max), same as the CW-resume prime.
-        if resolved == nil, best.isTorrent { _ = prepareTorrentStream(best) }
+        if resolved == nil, best.isTorrent, StremioServer.isCustom,
+           !NativeDownloadOwner.isLocalPeer(url.absoluteString, isTorrent: true) { _ = prepareTorrentStream(best) }
         let pm = PlaybackMeta(libraryId: job.seriesId, videoId: job.video.id, type: "series",
                               name: job.seriesName, poster: job.video.thumbnail ?? job.fallbackPoster,
                               season: job.video.season, episode: job.video.episode)
@@ -416,7 +415,8 @@ final class BatchDownloadCoordinator: ObservableObject {
         // #119 remainder: arm ONE auto-swap to the next-best DISTINCT source if this download later fails its
         // byte transfer. Same ranking the batch just used (rankedCandidates mirrors best()); a nil alternate
         // (nothing else playable) arms no plan, so that episode simply fails honestly as before.
-        if let alternate = downloadCandidates.dropFirst(selected.index + 1).first(where: { !sameSource($0, best) }) {
+        if record.remoteURL != DownloadManager.peerSourceMarker,
+           let alternate = downloadCandidates.dropFirst(selected.index + 1).first(where: { !sameSource($0, best) }) {
             retryPlans[record.id] = RetryPlan(alternate: alternate, pm: pm, episode: ep, owner: job.downloadOwner,
                                               evidence: job.providers.evidence(for: alternate))
         }
@@ -472,11 +472,14 @@ final class BatchDownloadCoordinator: ObservableObject {
             guard (!replacingNative || plan.owner.isCurrent), plan.owner.allows(plan.alternate) else { ref?.nativeUsenetLease?.close(); return }
             guard ref != nil || plan.evidence == nil else { return }
             let resolved = ref?.url
-            if resolved == nil, plan.alternate.isTorrent { _ = prepareTorrentStream(plan.alternate) }
             guard let fallback = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
                 isUsenet: plan.alternate.isUsenet, resolvedURL: resolved,
                 fallbackURL: plan.alternate.playableURL(isEpisode: true)
             ) else { return }   // no URL: keep the failed row, do not orphan the episode
+            if resolved == nil, plan.alternate.isTorrent {
+                guard StremioServer.isCustom, !NativeDownloadOwner.isLocalPeer(fallback.absoluteString, isTorrent: true) else { return }
+                _ = prepareTorrentStream(plan.alternate)
+            }
             let record = await DownloadManager.shared.download(stream: plan.alternate, meta: plan.pm,
                                                          resolvedURL: fallback,
                                                          sourceName: plan.alternate.name,

@@ -4259,10 +4259,9 @@ struct iOSDetailView: View {
         guard ref != nil || evidence == nil else { return }
         guard owner.allows(stream) else { ref?.nativeUsenetLease?.close(); return }
         let resolved = ref?.url
-        // A raw torrent downloads through the loopback server, which must be told to /create the torrent
-        // first. The play path primes it (primePlayback) but the download path never did, so a torrent
-        // row's download hit a server with no such torrent and failed instantly (#21).
-        if resolved == nil, stream.isTorrent {
+        // Only the admitted download may prepare a local listener. LAN servers keep their own prime.
+        if resolved == nil, stream.isTorrent, StremioServer.isCustom,
+           !NativeDownloadOwner.isLocalPeer(url.absoluteString, isTorrent: true) {
             torrentPrime?.cancel()
             torrentPrime = prepareTorrentStream(stream)
         }
@@ -7040,12 +7039,6 @@ struct iOSEpisodeStreams: View {
             ref?.nativeUsenetLease?.close()
             return
         }
-        // A raw torrent downloads through the loopback server, which must be told to /create the torrent
-        // first; the play path primes it, the download path didn't, so the row's download died (#21).
-        if isTorrent {
-            torrentPrime?.cancel()
-            torrentPrime = prepareTorrentStream(stream)
-        }
         let pm = PlaybackMeta(libraryId: meta.id, videoId: target.id, type: "series",
                               name: meta.name, poster: target.thumbnail ?? meta.poster,
                               season: target.season, episode: target.episode)
@@ -7054,6 +7047,10 @@ struct iOSEpisodeStreams: View {
             fallbackURL: stream.playableURL(isEpisode: true)
         ) else { return }
         guard episodeTargetIsCurrent(target, generation: targetGeneration) else { return }
+        if isTorrent, StremioServer.isCustom, !NativeDownloadOwner.isLocalPeer(resolvedURL.absoluteString, isTorrent: true) {
+            torrentPrime?.cancel()
+            torrentPrime = prepareTorrentStream(stream)
+        }
         let priorIDs = Set(DownloadStore.shared.records.map(\.id))
         let record = await DownloadManager.shared.download(stream: stream, meta: pm, resolvedURL: resolvedURL,
                                                     sourceName: stream.name, qualityText: StreamRanking.signature(stream),

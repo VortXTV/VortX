@@ -251,6 +251,27 @@ final class DownloadManager: NSObject, ObservableObject {
         let url: URL
         let lease: UsenetNodeClient.OperationLease?
         let owner: NativeDownloadOwner
+        var createRequest: URLRequest?
+        var prime: Task<Void, Never>?
+
+        static func createRequest(for stream: CoreStream, selected url: URL) -> URLRequest? {
+            #if os(tvOS)
+            // Keep tvOS on its existing path, without a second create for downloads.
+            return nil
+            #else
+            guard let hash = stream.infoHash?.lowercased() else { return nil }
+            let sources = TorrentTrackers.sources(forHash: hash, streamSources: stream.sources)
+            let body: [String: Any] = ["torrent": ["infoHash": hash],
+                                       "peerSearch": ["sources": sources, "min": 40, "max": 150]]
+            var request = URLRequest(url: url.deletingLastPathComponent().appendingPathComponent("create"),
+                                     cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+            request.httpMethod = "POST"
+            request.httpShouldHandleCookies = false
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            return request.httpBody == nil ? nil : request
+            #endif
+        }
 
         /// URLSession reports HTTP errors through the ordinary download completion callback too.
         /// For a resumed task the on-disk object must include both the prefix and the full suffix.
@@ -271,6 +292,21 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
     private var nativeSources: [UUID: NativeSource] = [:]
+
+    /// Only an admitted task can start peer discovery. No independent retry loop may outlive it.
+    private func primePeer(id: UUID) {
+        guard let request = nativeSources[id]?.createRequest else { return }
+        nativeSources[id]?.prime?.cancel()
+        nativeSources[id]?.prime = Task { @MainActor [weak self] in
+            for attempt in 0..<5 {
+                guard !Task.isCancelled, let self, let row = self.store.record(id: id),
+                      row.state == .downloading, self.mayTransfer(row), !self.sourceExpired(for: row) else { return }
+                if await StreamingServerConnectionPolicy.read(request, limit: 64 * 1024) != nil { return }
+                guard attempt < 4, !self.sourceExpired(for: row) else { return }
+                try? await Task.sleep(for: .seconds(attempt + 1))
+            }
+        }
+    }
     /// Whether the owner the saved session named at launch is applied, or replaced by a later boundary.
     /// Nothing in this process starts, resumes or reconnects a transfer before it is.
     private var launchBoundarySettled = false
@@ -524,7 +560,9 @@ final class DownloadManager: NSObject, ObservableObject {
         settleLaunchBoundary()
         let localPeer = nativeUsenetLease == nil &&
             NativeDownloadOwner.isLocalPeer(resolvedURL.absoluteString, isTorrent: stream.isTorrent)
-        if localPeer && !nativeOwner.allowsPeer(stream, url: resolvedURL) { nativeAdmissionFailed = true }
+        if localPeer && (replacingDownloadID != nil || !nativeOwner.allowsPeer(stream, url: resolvedURL)) {
+            nativeAdmissionFailed = true
+        }
         if let existing = store.records.first(where: { row in
             guard row.videoId == meta.videoId, row.state != .failed else { return false }
             // Choosing a fresh file or CDN must never silently resume another peer (or vice versa).
@@ -570,7 +608,8 @@ final class DownloadManager: NSObject, ObservableObject {
             macDownloadLocationID: location)
         if let account = nativeOwner.accountID { record.ownerAccountID = account } else { record.queuedSignedOut = true }
         if localPeer, !nativeAdmissionFailed {
-            nativeSources[id] = NativeSource(url: resolvedURL, lease: nil, owner: nativeOwner)
+            nativeSources[id] = NativeSource(url: resolvedURL, lease: nil, owner: nativeOwner,
+                                             createRequest: NativeSource.createRequest(for: stream, selected: resolvedURL))
         } else if let nativeUsenetLease, !nativeAdmissionFailed {
             nativeSources[id] = NativeSource(url: resolvedURL, lease: nativeUsenetLease, owner: nativeOwner)
             nativeUsenetLease.onClose { [weak self] in
@@ -804,6 +843,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func pause(id: UUID) {
+        nativeSources[id]?.prime?.cancel()
         #if os(macOS)
         if let task = macExternalTasks[id] {
             guard !task.removeWhenClosed else { return }
@@ -1107,6 +1147,7 @@ final class DownloadManager: NSObject, ObservableObject {
             }
         }
         logDownload("START id=\(record.id.uuidString) host=\(url.host ?? "?") torrent=\(record.isTorrent) session=\(foreground ? "fg" : "bg")")
+        primePeer(id: record.id)
         task.resume()
         return .started
     }
@@ -1243,6 +1284,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func releaseNativeSource(id: UUID) {
         let source = nativeSources.removeValue(forKey: id)
+        source?.prime?.cancel()
         if source != nil { resumeData[id] = nil }
         source?.lease?.close()
     }
@@ -1416,6 +1458,7 @@ final class DownloadManager: NSObject, ObservableObject {
             }
             do {
                 try self.store.updateMacTransfer(id: id) { $0.macDownloadStagedFileID = fileID }
+                self.primePeer(id: id)
                 return true
             } catch {
                 self.parkMacDownload(id, message: String(localized: "VortX couldn’t save the download queue. Free up a little space on this Mac and try again."))
