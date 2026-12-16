@@ -75,13 +75,22 @@ Object.defineProperty(globalThis, "navigator", { configurable: true, value: { us
 const player = await import("./player.ts");
 const waitFor = async (ready) => { for (let attempt = 0; attempt < 100 && !ready(); attempt++) await new Promise((resolve) => setImmediate(resolve)); assert.ok(ready()); };
 
-test("a fallback during the lazy HLS import cannot attach the old source or overwrite current controls", async () => {
-  const pending = player.play("https://media.test/old.m3u8", "Old", { fallbacks: ["https://media.test/old.m3u8", "https://media.test/new.mp4"] });
+test("close and fallback during the lazy HLS import cannot attach an old source or overwrite current controls", async () => {
+  const closing = player.play("https://media.test/closing.m3u8", "Closing");
   await waitFor(() => state.importStarted);
-  const first = state.controls[0], oldVideo = first.video;
+  const closed = state.controls.at(-1);
+  let unloaded = false;
+  closed.video.load = () => { unloaded = true; };
+  player.close();
+  assert.equal(closed.disposed, true);
+  assert.equal(closed.video.paused, true);
+  assert.equal(unloaded, true);
+  const pending = player.play("https://media.test/old.m3u8", "Old", { fallbacks: ["https://media.test/old.m3u8", "https://media.test/new.mp4"] });
+  const first = state.controls.at(-1), oldVideo = first.video;
   first.ctx.onTryNextSource();
   const current = state.controls.at(-1); assert.equal(current.video.src, "https://media.test/new.mp4"); assert.equal(first.disposed, true);
-  state.gate.resolve(); await pending;
+  state.gate.resolve(); await Promise.all([closing, pending]);
+  assert.equal(closed.video.plays, 0);
   assert.equal(state.instances.length, 0, "a superseded import must never allocate a worker-backed HLS instance");
   assert.equal(current.hls, null); assert.equal(oldVideo.plays, 0);
   player.close();
@@ -103,6 +112,32 @@ test("late callbacks from a destroyed HLS instance cannot recover, play, or adva
   player.close(); assert.equal(current.destroyed, true);
   current.handlers.get("attached")(); current.handlers.get("error")(null, { fatal: true, type: "network" });
   assert.equal(current.video.plays, 0); assert.equal(current.starts, 1);
+});
+
+test("a removed host cannot keep an HLS worker or write progress after close", async () => {
+  const host = state.host;
+  let advances = 0;
+  state.recorded = [];
+  try {
+    await player.play("https://media.test/closing.m3u8", "Removed", {
+      item: { type: "series", id: "fixture", name: "Show", resumeId: "ep1" },
+      onNextEpisode: () => { advances++; },
+    });
+    const control = state.controls.at(-1), stream = state.instances.at(-1);
+    state.host = null;
+    player.close();
+    assert.ok(stream.destroyed && control.disposed);
+    stream.handlers.get("attached")();
+    stream.handlers.get("error")(null, { type: "network", fatal: true });
+    for (const kind of ["playing", "timeupdate", "ended"]) control.video.dispatchEvent(new Event(kind));
+    assert.equal(stream.starts, 0);
+    assert.equal(control.video.plays, 0);
+    assert.deepEqual(state.recorded, []);
+    assert.equal(advances, 0);
+  } finally {
+    state.host = host;
+    player.close();
+  }
 });
 
 function pressC(options = {}) {

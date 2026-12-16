@@ -610,7 +610,7 @@ async function mountAndLoad(
     wireProgress(vid, opts.item, () => isCurrentSource() && admitted(),
       () => credited() && (!guard || (playedHeight === null ? requiredHeight === null && ownsPlay() : acceptPicture(true))));
   }
-  wireKeyboard(host, vid, selectSubtitle, isCurrentSource, nextEpisode);
+  wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid);
   wireAudioFailure(host, vid, myGen);
   wireNextEpisodePreparation(vid, opts, () => isCurrentSource() && credited());
@@ -1352,7 +1352,7 @@ function wireKeyboard(
   host: HTMLElement,
   video: HTMLVideoElement,
   selectSubtitle: (track: TextTrack | null) => void,
-  isCurrentSource: () => boolean,
+  canControl: () => boolean,
   nextEpisode?: () => void,
 ): void {
   if (keyHandler) document.removeEventListener("keydown", keyHandler);
@@ -1374,9 +1374,9 @@ function wireKeyboard(
     const isEscape = e.code === "Escape" || e.key === "Escape";
     // Do not steal browser/app shortcuts, text editing, or native control activation. A focused seek
     // slider is a div role=slider, so its arrows intentionally continue to use the player shortcut.
-    if (!isCurrentSource() || e.defaultPrevented || editingKey(e) || e.altKey || e.ctrlKey || e.metaKey ||
+    if (e.defaultPrevented || editingKey(e) || e.altKey || e.ctrlKey || e.metaKey ||
         e.shiftKey || (!isEscape && playerPopupOpen(host)) ||
-        (!isEscape && isPlayerControlTarget(e.target))) return;
+        (!isEscape && isPlayerControlTarget(e.target)) || !canControl()) return;
     const shortcut = keyboardShortcutKey(e);
     if (e.repeat && discreteKeys.has(shortcut)) return;
     let handled = true;

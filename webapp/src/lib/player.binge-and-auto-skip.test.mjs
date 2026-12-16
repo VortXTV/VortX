@@ -832,6 +832,12 @@ test("a stale owner or replacement source cannot receive a pending key or the ol
   current = false;
   fire(200);
   assert.deepEqual(first, []);
+  const before = [old.paused, old.muted, old.volume];
+  for (const event of [keydown("л", { code: "KeyK" }), keydown("m"), keydown("ArrowDown")]) {
+    document.body.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false, "a retired owner cannot claim playback shortcuts");
+  }
+  assert.deepEqual([old.paused, old.muted, old.volume], before);
   current = true;
   const rail = $("pl-seek");
   movePointer("pointerdown", 30);
