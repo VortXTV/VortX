@@ -46,8 +46,19 @@ typealias PlayerLoadToken = Int
     var nativePreAttachTask: Task<Void, Never>?
     var nativePreAttachDeadlineTask: Task<Void, Never>?
     var replacementReadyDeadlineTask: Task<Void, Never>?
+    final class BufferedInput {
+        var retirements = 0
+        func retire() { retirements += 1 }
+    }
+    var nextVideoRemuxInput: BufferedInput?
+    var mountedNextVideo: BufferedInput?
+    var coldLocalRemuxPreparation: Int?
+    var remuxHLSServer: Int?
     var coldRemuxCancellations = 0
-    func cancelColdLocalRemuxPreparation() { coldRemuxCancellations += 1 }
+    func cancelColdLocalRemuxPreparation() {
+        coldLocalRemuxPreparation = nil
+        coldRemuxCancellations += 1
+    }
     var nativeDisplayCriteria: AVDisplayCriteria?
     var fatalErrorEmitted = false
     var terminalLatch = Terminal()
@@ -176,6 +187,32 @@ typealias PlayerLoadToken = Int
         check("late ignored-cancel completion cannot attach again", slow.player.replacements == replacementsBeforeLate)
         check("late ignored-cancel completion cannot change criteria", slow.nativeDisplayCriteria == nil
             && HDRDisplayMode.applied.count == 1)
+
+        let waiting = PreflightFixtureEngine()
+        waiting.nextVideoRemuxInput = PreflightFixtureEngine.BufferedInput()
+        waiting.invalidateLoadToken()
+        check("a queued input cannot cross invalidation before preparation starts", waiting.nextVideoRemuxInput == nil)
+
+        let opening = PreflightFixtureEngine(), reading = PreflightFixtureEngine()
+        let preparing = PreflightFixtureEngine.BufferedInput(), active = PreflightFixtureEngine.BufferedInput()
+        opening.nextVideoRemuxInput = PreflightFixtureEngine.BufferedInput()
+        opening.mountedNextVideo = preparing
+        opening.coldLocalRemuxPreparation = 1
+        opening.invalidateLoadToken()
+        opening.invalidateLoadToken()
+        check("a cancelled remux discards pending input and retires its reader once",
+              opening.nextVideoRemuxInput == nil && opening.mountedNextVideo == nil && preparing.retirements == 1)
+
+        reading.mountedNextVideo = active
+        reading.coldLocalRemuxPreparation = 1
+        reading.remuxHLSServer = 1
+        reading.invalidateLoadToken()
+        check("an attached remux keeps its reader until the server is stopped",
+              reading.mountedNextVideo === active && active.retirements == 0)
+
+        reading.invalidateLoadToken()
+        check("the running server still owns its reader after preparation completes",
+              reading.coldLocalRemuxPreparation == nil && reading.mountedNextVideo === active && active.retirements == 0)
 
         for engine in [slow, loaded, replaced, stopped, failed] { engine.invalidateLoadToken() }
         print(failures == 0 ? "ALL PASS" : "\(failures) FAILURE(S)")

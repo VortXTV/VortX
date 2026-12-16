@@ -1241,13 +1241,13 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // MARK: Loading + transport
 
     func invalidateLoadToken() {
+        retireSubtitleContributionLoad()
+        retireSubtitleAlignment(cause: .successor)
         nextVideoRemuxInput = nil
         if coldLocalRemuxPreparation != nil, remuxHLSServer == nil {
             mountedNextVideo?.retire()
             mountedNextVideo = nil
         }
-        retireSubtitleContributionLoad()
-        retireSubtitleAlignment(cause: .successor)
         replacementReadyDeadlineTask?.cancel()
         replacementReadyDeadlineTask = nil
         cancelColdLocalRemuxPreparation()
