@@ -7,10 +7,15 @@ import com.vortx.android.mediaserver.MediaServerKind
 import com.vortx.android.mediaserver.MediaServerRepository
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.profile.ProfileStore
+import com.vortx.android.profile.UserProfile
+import com.vortx.android.sync.RevisionContext
 import com.vortx.android.torbox.TorBoxSearch
 import com.vortx.android.torbox.TorBoxSearchSource
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
@@ -262,6 +267,60 @@ class SourceLimitsTest {
                 assertNull(StreamRanking.badgeFacts(source.streamsFor(target).single()).seeders)
                 assertEquals(1, calls)
             } finally {
+                source.close()
+            }
+        }
+    }
+
+    @Test fun mountedListRetiresTheSpokenCountAcrossCoalescedSelectionTransitions() = runBlocking {
+        val type = ProfileStore::class.java
+        val profiles = type.getDeclaredConstructor(android.content.Context::class.java)
+            .apply { isAccessible = true }.newInstance(RevisionContext())
+        val roster = type.getDeclaredMethod("setProfiles", List::class.java).apply { isAccessible = true }
+        val user = UserProfile(id = "fixture", name = "Viewer", avatar = "A")
+        val other = user.copy(id = "second")
+        fun publish(profile: UserProfile) { roster.invoke(profiles, listOf(profile, other)) }
+        publish(user)
+        type.getDeclaredMethod("setActiveID", String::class.java).apply { isAccessible = true }.invoke(profiles, user.id)
+        val pick = type.getDeclaredMethod("setPickedThisLaunch", Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+        pick.invoke(profiles, true)
+        val target = "tt5698124"
+        val row = torrent(""" "last_known_seeders":7""")
+        for (change in listOf("pending", "picker", "kids", "pin")) {
+            var calls = 0
+            val source = TorBoxSearchSource(
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+                viewerAccess = { profiles.preparedPlaybackAccess },
+                fetchStreams = { _, _, _, _ ->
+                    calls++
+                    TorBoxSearch.Result(listOf(row), false, false)
+                },
+            )
+            source.refresh(target, requestGeneration = 2)
+            withTimeout(5000L) { while (source.streamsFor(target).isEmpty()) yield() }
+            val held = source.streamsFor(target).single()
+            var displayed: Int? = null
+            val listener = launch(start = CoroutineStart.UNDISPATCHED) {
+                profiles.preparedPlaybackChanges.collect { displayed = StreamRanking.badgeFacts(held).seeders }
+            }
+            try {
+                assertEquals(7, displayed)
+                publish(user.copy(name = "Renamed"))
+                yield()
+                assertEquals(7, displayed)
+                // Both changes occur before the collector can run again. The effective user ends unchanged.
+                when (change) {
+                    "pending" -> { profiles.selectionPending = true; profiles.selectionPending = false }
+                    "picker" -> { pick.invoke(profiles, false); pick.invoke(profiles, true) }
+                    "kids" -> { publish(user.copy(isKids = true)); publish(user) }
+                    "pin" -> { publish(user.copy(pin = "fixture")); publish(user) }
+                }
+                yield()
+                assertNull(change, StreamRanking.badgeFacts(held).seeders)
+                assertNull(change, displayed)
+                assertEquals(1, calls)
+            } finally {
+                listener.cancel()
                 source.close()
             }
         }

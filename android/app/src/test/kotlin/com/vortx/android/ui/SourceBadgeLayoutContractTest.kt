@@ -53,7 +53,7 @@ class SourceBadgeLayoutContractTest {
         val helper = read(ui + "components/SourceRow.kt").substringAfter("fun rememberSourceCountRevision(").substringBefore("\n}")
         assertTrue(helper.contains("LifecycleEventEffect(Lifecycle.Event.ON_RESUME)"))
         assertTrue(helper.contains("remember(cacheRevision"))
-        assertTrue(helper.contains("preparedPlaybackAccess"))
+        assertTrue(helper.contains("preparedPlaybackChanges?.collectAsStateWithLifecycle()"))
     }
 
     @Test

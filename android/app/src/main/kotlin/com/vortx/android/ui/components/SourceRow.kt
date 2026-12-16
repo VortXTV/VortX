@@ -39,8 +39,9 @@ import com.vortx.android.ui.theme.vortxGlassRow
 @Composable
 internal fun rememberSourceCountRevision(cacheRevision: Long): Any {
     val profiles = ProfileStore.sharedOrNull()
-    val viewer = profiles?.activeProfile?.collectAsStateWithLifecycle()?.value?.let { profiles.preparedPlaybackAccess }
-    var revision by remember(cacheRevision, viewer) { mutableStateOf(Any()) }
+    val selection = profiles?.preparedPlaybackChanges?.collectAsStateWithLifecycle()?.value
+    val viewer = profiles?.activeProfile?.collectAsStateWithLifecycle()?.value?.id
+    var revision by remember(cacheRevision, selection, viewer) { mutableStateOf(Any()) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { revision = Any() }
     return revision
 }
