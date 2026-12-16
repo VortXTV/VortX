@@ -294,6 +294,10 @@ test("native keyboard uses local letters and commits one seek on release, never 
     document.body.appendChild(editor);
     editor.focus();
     try {
+      let received = 0;
+      editor.addEventListener("keydown", () => { received++; });
+      editor.dispatchEvent(keydown("Escape"));
+      assert.equal(received, 1, "Escape reaches the native overlay's focused editor");
       up("j", "KeyJ");
       down("k", "KeyK");
       assert.deepEqual(bridge.paused, [true]);

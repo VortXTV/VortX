@@ -510,12 +510,27 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
   /** A TV app (tvnav marks the page): there OK on a text box raises the TV's own keyboard, so it stays the TV's. */
   const onTv = () => document.documentElement?.classList.contains("tv") === true;
 
+  function escape(): boolean {
+    if (ear) {
+      closeEar();
+      options.restoreFocus();
+      return true;
+    }
+    if (view === "main") return false;
+    if (clearSearch()) return true;
+    focusRequest = rowFocus(view === "line" ? "R_LINE" : "R_RATIO");
+    view = "main";
+    line = null;
+    options.renderMenu();
+    return true;
+  }
+
   /** The keys of the box and the lines, so a keyboard or remote is never far from the search:
    *  - Left on any line goes to the box (one press, wherever the line is).
    *  - Down in the box goes to the viewer's line; so does Enter after a search, except on a TV.
    *  - Up in the box adds earlier lines and moves on to the line before the first; never under a search. */
   const onMenuKeydown = (event: KeyboardEvent) => {
-    if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const session = listedLines();
     if (!session) return;
     const target = event.target;
@@ -527,6 +542,10 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
       return;
     }
     if (!isSearchBox(target)) return;
+    if (event.key === "Escape") {
+      if (event.repeat || escape()) event.preventDefault();
+      return;
+    }
     const searching = lineSearches(session.query);
     if (event.key === "ArrowDown" || (event.key === "Enter" && searching && !onTv())) {
       const goal = viewerLine(session);
@@ -823,20 +842,7 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
           return false;
       }
     },
-    escape(): boolean {
-      if (ear) {
-        closeEar();
-        options.restoreFocus();
-        return true;
-      }
-      if (view === "main") return false;
-      if (clearSearch()) return true;
-      focusRequest = rowFocus(view === "line" ? "R_LINE" : "R_RATIO");
-      view = "main";
-      line = null;
-      options.renderMenu();
-      return true;
-    },
+    escape,
     extendLines(direction: 1 | -1): boolean {
       const session = listedLines();
       if (!session) return false;

@@ -321,12 +321,8 @@ function wireControls(host: HTMLElement, mine: number, current: () => boolean, o
     globalThis.removeEventListener?.("pagehide", cancel);
   };
   keyHandler = (event: KeyboardEvent) => {
-    if (mine !== session || event.defaultPrevented) return;
+    if (mine !== session || event.defaultPrevented || editingKey(event)) return;
     const isEscape = event.key === "Escape" || event.code === "Escape";
-    if (editingKey(event)) {
-      if (isEscape) event.stopImmediatePropagation();
-      return;
-    }
     revealChrome(host);
     if (modified(event) || (!isEscape && !allowed(event))) return;
     const shortcut = keyboardShortcutKey(event);

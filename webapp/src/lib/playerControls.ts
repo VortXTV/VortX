@@ -1149,7 +1149,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // listener; stopPropagation() alone does not prevent another listener on the same target from closing the
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
-    if (e.defaultPrevented || e.isComposing) return;
+    if (e.defaultPrevented || editingKey(e)) return;
     // A key sent to a hidden button may reveal the bar, but must not also navigate.
     if ((e.key === "Enter" || e.key === " " || e.key === "Select") && stage.classList.contains("pl-hidden") &&
         channelButtons.some(({ button }) => button === e.target)) {
@@ -1167,9 +1167,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       e.stopImmediatePropagation();
       return;
     }
-    const typingTarget = editingKey(e);
     if (e.key !== "Escape") {
-      if (!typingTarget && navigateSurface(e)) {
+      if (navigateSurface(e)) {
         e.preventDefault();
         e.stopImmediatePropagation();
       }
@@ -1177,9 +1176,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     if (e.repeat || dismissSurface()) {
       e.preventDefault();
-      e.stopImmediatePropagation();
-    } else if (typingTarget) {
-      // A text field may consume Escape locally; do not let main.ts close the whole player behind it.
       e.stopImmediatePropagation();
     }
   };

@@ -87,6 +87,7 @@ state.host = host;
 
 const player = await import("./player.ts");
 const still = await import("./stillWatching.ts");
+const { editingKey } = await import("./playerSeek.ts");
 const { updateSettings } = await import("./settings.ts");
 
 // The app's own exits, wired as main.ts wires them at start up (so before any controls mount): the Back button
@@ -95,7 +96,7 @@ dom.document.body.addEventListener("click", (e) => {
   if (e.target instanceof HTMLElement && e.target.closest('[data-action="close-player"]')) player.close();
 });
 dom.document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && player.isPlayerOpen()) player.close();
+  if (e.key === "Escape" && !e.defaultPrevented && !editingKey(e) && player.isPlayerOpen()) player.close();
 });
 
 const $ = (id) => host.querySelector(`#${id}`);
@@ -1118,4 +1119,28 @@ test("player shortcuts work on non-Latin layouts without taking keys from an edi
   }
   assert.equal(pause("k", { code: "" }), true);
   assert.equal(video.paused, false);
+});
+
+test("Escape reaches an editor without dismissing the open player menu or closing playback", async () => {
+  await playEpisode("editor");
+  $("pl-settings-btn").click();
+  const menu = host.querySelector(".pl-menu:not([hidden])");
+  assert.ok(menu);
+  const editor = document.createElement("textarea");
+  document.body.appendChild(editor);
+  let received = 0;
+  editor.addEventListener("keydown", () => { received++; });
+  editor.focus();
+  try {
+    editor.dispatchEvent(keydown("Escape"));
+    assert.equal(received, 1);
+    assert.equal(menu.hidden, false);
+    assert.equal(player.isPlayerOpen(), true);
+  } finally {
+    editor.blur();
+    editor.remove();
+  }
+  document.body.dispatchEvent(keydown("Escape", { keyCode: 229 }));
+  assert.equal(menu.hidden, false);
+  assert.equal(player.isPlayerOpen(), true);
 });
