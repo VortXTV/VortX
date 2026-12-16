@@ -948,7 +948,7 @@ internal fun PosterGrid(
                         description = item.description.takeIf { cinemaSearch },
                         art = {
                             if (cinemaSearch) CinemaLandscapeArt(item)
-                            else PosterArt(item.poster, item.name, id = item.id, type = item.type.id)
+                            else PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
                         },
                     )
                     if (onRemove != null) {

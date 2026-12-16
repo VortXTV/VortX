@@ -138,7 +138,9 @@ import com.vortx.android.player.PlayerLaunchChoice
 import com.vortx.android.player.PlayerLaunchPolicy
 import com.vortx.android.metadata.PosterArtwork
 import com.vortx.android.metadata.rememberBackdropTint
+import com.vortx.android.metadata.MetadataProviderKeys
 import com.vortx.android.ratings.MdbListClient
+import com.vortx.android.ratings.RatingPresentation
 import com.vortx.android.ratings.EpisodeScores
 import com.vortx.android.ratings.MdbListRatings
 import com.vortx.android.ratings.RatingsFormat
@@ -482,26 +484,23 @@ fun DetailScreen(
         }
     }
 
-    // DET ratings: the keyless VortX ratings service (IMDb + RT / MC / TMDB), FILLED from the user's own
-    // MDBList key for any RT / MC the service did not return (most users need no key). Keyed off the meta's
-    // imdb id, rendered as the hero rating token strip ([RatingsFormat]). Fail-soft: null leaves only the
-    // instant engine IMDb in the strip. Held here (not in DetailViewModel), as on iOS.
-    var ratings by remember { mutableStateOf<MdbListRatings?>(null) }
+    // Show each available score immediately. The optional fill belongs only to this credential generation.
+    val ratingsRevision by MetadataProviderKeys.credentialRevision.collectAsStateWithLifecycle()
+    var primaryRatings by remember(castImdbId, castType) { mutableStateOf<MdbListRatings?>(null) }
+    var personalRatings by remember(castImdbId, castType, ratingsRevision) { mutableStateOf<MdbListRatings?>(null) }
     LaunchedEffect(castImdbId, castType) {
-        ratings = null
         if (castImdbId != null && castImdbId.startsWith("tt") && castType != null) {
-            val vx = VortXRatingsClient.ratings(castImdbId, castType.id)
-            val needsMore = vx == null || vx.rottenTomatoes == null || vx.metacritic == null
-            val mdb = if (needsMore) MdbListClient.ratings(context, castImdbId, castType.id) else null
-            val merged = MdbListRatings(
-                imdb = vx?.imdb ?: mdb?.imdb,
-                rottenTomatoes = vx?.rottenTomatoes ?: mdb?.rottenTomatoes,
-                metacritic = vx?.metacritic ?: mdb?.metacritic,
-                tmdb = vx?.tmdb ?: mdb?.tmdb,
-            )
-            ratings = if (merged.hasAny) merged else null
+            val revision = ratingsRevision
+            val primary = VortXRatingsClient.ratings(castImdbId, castType.id)
+            primaryRatings = primary
+            if (RatingPresentation.needsFill(primary) && revision == MetadataProviderKeys.credentialRevision.value) {
+                val fill = MdbListClient.ratings(context, castImdbId, castType.id)
+                if (revision == MetadataProviderKeys.credentialRevision.value) personalRatings = fill
+            }
         }
     }
+    val heroRatings = RatingPresentation.merged(primaryRatings, personalRatings, loadedMeta?.data?.imdbRating)
+    val ratings = RatingPresentation.belowHero(heroRatings)
 
     // DET-3 "More Like This": the TMDB-recommendations leg keyed off the ROUTE id so the rail populates
     // BEFORE the engine meta resolves (Apple's `loadSimilarFallback`). Once meta lands with genres, the
@@ -760,7 +759,7 @@ fun DetailScreen(
                 state = detailListState,
                 verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
             ) {
-                item { Backdrop(m.data) }
+                item { Backdrop(m.data, heroRatings?.imdb) }
                 item {
                     Column {
                     ActionsCluster(
@@ -854,9 +853,7 @@ fun DetailScreen(
                         )
                     }
                 }
-                // DET ratings token strip (RatingsFormat): the cross-provider set led by the accent star
-                // (IMDb) then RT / MC / TMDB, shown once the keyless VortX service (+ any MDBList fill)
-                // resolves. Per-score fail-soft; the caller already dropped a fully-empty result.
+                // IMDb is in the hero. Only add a row when another score is available.
                 ratings?.let { r ->
                     item {
                         RatingsTokenStrip(
@@ -1303,7 +1300,7 @@ private fun DetailSkeleton(title: String) {
 /// (readability against the content column below) plus a leading horizontal fade (readability behind
 /// the bottom-left title block) -- with the title/logo + single-line meta row anchored bottom-left.
 @Composable
-private fun Backdrop(m: MetaDetail) {
+private fun Backdrop(m: MetaDetail, imdb: Double?) {
     val colors = VortXTheme.colors
     // BoxWithConstraints + an explicitly computed height, NOT `.heightIn(max = 260.dp).aspectRatio(...)`
     // -- that combination is the actual bug behind the tablet "synopsis painted over the hero"
@@ -1390,7 +1387,7 @@ private fun Backdrop(m: MetaDetail) {
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 DetailTitle(m)
-                MetaRow(m)
+                MetaRow(m, imdb)
             }
         }
     }
@@ -1439,9 +1436,9 @@ private fun heroHeight(width: Dp): Dp = minOf(width * 9f / 16f, 260.dp)
 
 /// rating · year · runtime · genres, the same one-line metadata strip as tvOS `metaRow`.
 @Composable
-private fun MetaRow(m: MetaDetail) {
+private fun MetaRow(m: MetaDetail, imdb: Double?) {
     Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-        m.imdbRating?.let { rating ->
+        imdb?.let { rating ->
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1452,7 +1449,7 @@ private fun MetaRow(m: MetaDetail) {
                     tint = VortXTheme.colors.accentBright,
                     modifier = Modifier.size(14.dp),
                 )
-                MetaText(rating)
+                MetaText(RatingsFormat.imdb(rating))
             }
         }
         m.releaseInfo?.let { MetaText(it) }
@@ -1468,10 +1465,7 @@ private fun MetaText(text: String) {
     Text(text = text, style = VortXTheme.type.label.copy(color = Color.White.copy(alpha = 0.82f)))
 }
 
-/// DET ratings token strip ([RatingsFormat]): the cross-provider set led by the accent star (IMDb, whose
-/// label is dropped in favour of the star), then RT / MC / TMDB / Popcorn / Letterboxd / Trakt / MAL, each
-/// `label value`. ONE formatting shared with the rest of VortX so the number and order never drift. The
-/// caller already dropped a fully-empty result; a title carrying only IMDb renders exactly one token.
+/// Secondary scores use the same token order and scales as the card badges.
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RatingsTokenStrip(ratings: MdbListRatings, modifier: Modifier = Modifier) {
@@ -1913,7 +1907,7 @@ private fun SimilarRail(type: MediaType, titles: List<MetaItem>, onOpen: (MetaIt
                     onClick = { onOpen(item) },
                     modifier = Modifier.width(120.dp),
                     cinema = true,
-                    art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id) },
+                    art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
                 )
             }
         }
@@ -1947,7 +1941,7 @@ private fun CollectionRail(collection: CollectionClient.MovieCollection, onOpen:
                     onClick = { onOpen(item) },
                     modifier = Modifier.width(120.dp),
                     cinema = true,
-                    art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id) },
+                    art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
                 )
             }
         }

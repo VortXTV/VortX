@@ -5,6 +5,7 @@ import com.vortx.android.imports.MdbListHttpResponse
 import com.vortx.android.imports.MdbListTransport
 import com.vortx.android.imports.MdbListUserLists
 import com.vortx.android.metadata.MetadataProviderKeys
+import com.vortx.android.profile.ProfileStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -34,7 +35,9 @@ object MdbListClient {
     /// imdb id, or on any transport / decode error. Mirrors Apple `MDBListClient.ratings`.
     suspend fun ratings(context: Context, imdbId: String, type: String): MdbListRatings? {
         if (!isImdbId(imdbId)) return null
-        val key = MetadataProviderKeys(context).value(MetadataProviderKeys.Slot.MDBLIST)
+        val prefs = context.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(ProfileStore.ACTIVE_KIDS_KEY, false)) return null
+        val key = MetadataProviderKeys.currentValue(MetadataProviderKeys.Slot.MDBLIST)
         if (key.isEmpty()) return null
         val mediaType = if (type == "series") "show" else "movie"
         val encodedKey = URLEncoder.encode(key, "UTF-8")
@@ -88,6 +91,7 @@ object MdbListClient {
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
                 useCaches = false
+                instanceFollowRedirects = false
                 setRequestProperty("accept", "application/json")
             }
             if (connection.responseCode != 200) return@withContext null

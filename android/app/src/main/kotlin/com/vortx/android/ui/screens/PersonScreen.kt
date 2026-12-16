@@ -160,7 +160,7 @@ fun PersonScreen(
                         landscape = landscape,
                         art = {
                             if (landscape) CinemaLandscapeArt(item)
-                            else PosterArt(item.poster, item.name, id = item.id, type = item.type.id)
+                            else PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
                         },
                     )
                 }

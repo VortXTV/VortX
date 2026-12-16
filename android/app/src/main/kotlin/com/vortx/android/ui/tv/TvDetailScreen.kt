@@ -67,6 +67,8 @@ import com.vortx.android.person.CastMember
 import com.vortx.android.person.PersonSeed
 import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.ratings.MdbListRatings
+import com.vortx.android.ratings.RatingPresentation
+import com.vortx.android.ratings.RatingsFormat
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
@@ -469,7 +471,8 @@ private fun TvDetailContent(
     // as the cast credits are): the VortX cross-provider ratings token strip ([VortXRatingsClient]), the
     // Where-to-Watch providers ([WatchProvidersClient]), and the More-Like-This rail ([SimilarClient]).
     // Fail-soft -- a non-`tt` id / live type / down edge leaves each null/empty and its rail is simply omitted.
-    var vortxRatings by remember(detail.id) { mutableStateOf<MdbListRatings?>(null) }
+    var vortxRatings by remember(detail.id, detail.type) { mutableStateOf<MdbListRatings?>(null) }
+    val heroRatings = RatingPresentation.merged(vortxRatings, fallbackIMDb = detail.imdbRating)
     var similarItems by remember(detail.id) { mutableStateOf<List<MetaItem>>(emptyList()) }
     var watchProviders by remember(detail.id) { mutableStateOf<List<WatchProvider>>(emptyList()) }
     LaunchedEffect(detail.id, detail.type) {
@@ -569,7 +572,7 @@ private fun TvDetailContent(
                 )
                 val metaLine = listOfNotNull(
                     detail.releaseInfo,
-                    detail.imdbRating?.let { "★ $it" },
+                    heroRatings?.imdb?.let { "★ ${RatingsFormat.imdb(it)}" },
                     detail.runtime,
                     detail.genres.firstOrNull(),
                 ).joinToString("   ·   ")
@@ -813,7 +816,7 @@ private fun TvDetailContent(
             // VortX cross-provider critic scores (Rotten Tomatoes / Metacritic / TMDB) as a token strip just
             // beneath the hero band -- additive to the IMDb score already in the hero meta line, shown only
             // when the ratings service returned at least one.
-            vortxRatings?.takeIf { it.hasAny }?.let { r ->
+            RatingPresentation.belowHero(heroRatings)?.let { r ->
                 TvRatingsStrip(
                     ratings = r,
                     modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),

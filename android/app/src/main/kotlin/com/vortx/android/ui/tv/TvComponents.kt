@@ -527,7 +527,7 @@ fun TvPosterGrid(
 @Composable
 internal fun androidx.compose.foundation.layout.BoxScope.TvPosterArt(item: MetaItem, landscape: Boolean) {
     if (!landscape) {
-        PosterArt(item.poster, item.name, id = item.id, type = item.type.id)
+        PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
         return
     }
     val backdrops = preferredArtworkCandidates(
@@ -536,13 +536,14 @@ internal fun androidx.compose.foundation.layout.BoxScope.TvPosterArt(item: MetaI
     ArtworkOverFallback(
         preferred = backdrops,
         contentDescription = item.name,
-        fallback = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id) },
+        fallback = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
         preferredOverlay = {
             SavedPosterBadge(item.type.id, item.id)
-            if (item.id.startsWith("tt")) {
+            if (item.id.startsWith("tt") || item.imdbRating != null) {
                 com.vortx.android.ui.components.CardRatingBadge(
                     id = item.id,
                     type = item.type.id,
+                    fallbackIMDb = item.imdbRating,
                     active = PosterArtwork.badgesBackdrops,
                     textSize = 15,
                     modifier = Modifier.align(Alignment.TopStart).padding(10.dp).padding(end = 48.dp),

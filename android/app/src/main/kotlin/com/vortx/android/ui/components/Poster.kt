@@ -92,6 +92,7 @@ fun BoxScope.PosterArt(
     type: String = "movie",
     showRatingBadge: Boolean = true,
     fallbackUrl: String? = null,
+    fallbackIMDb: String? = null,
 ) {
     // Observe the localized-metadata store so a poster override that resolves after first paint re-renders.
     val l10nEntries by LocalizedMetadataStore.entries.collectAsStateWithLifecycle()
@@ -109,10 +110,11 @@ fun BoxScope.PosterArt(
     // The rating badge sits over CLEAN art only: when the active provider will actually bake a rating onto
     // this id's poster, suppress it (no double badge). Placed top-start so it never collides with the
     // watched checkmark (top-end) or the Continue-Watching progress track (bottom).
-    if (showRatingBadge && id != null && id.startsWith("tt")) {
+    if (showRatingBadge && id != null && (id.startsWith("tt") || fallbackIMDb != null)) {
         CardRatingBadge(
             id = id,
             type = type,
+            fallbackIMDb = fallbackIMDb,
             active = if (landscapeCard) PosterArtwork.bakesRatings else !PosterArtwork.bakesRatings(forId = id),
             modifier = Modifier.align(Alignment.TopStart).padding(6.dp).padding(end = 28.dp),
         )
@@ -152,10 +154,11 @@ fun BoxScope.CinemaLandscapeArt(item: MetaItem) {
         Badge(label, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp))
     }
     // The wide art here is never baked, so the title's scores ride on it as the live badge.
-    if (item.id.startsWith("tt")) {
+    if (item.id.startsWith("tt") || item.imdbRating != null) {
         CardRatingBadge(
             id = item.id,
             type = item.type.id,
+            fallbackIMDb = item.imdbRating,
             active = PosterArtwork.badgesBackdrops,
             modifier = Modifier.align(Alignment.TopStart).padding(6.dp).padding(end = 28.dp),
         )
@@ -274,7 +277,7 @@ fun PosterRail(
                         art = {
                             if (continueWatching) CinemaLandscapeArt(item)
                             else PosterArt(item.poster, item.name, id = item.id, type = item.type.id,
-                                fallbackUrl = item.background)
+                                fallbackUrl = item.background, fallbackIMDb = item.imdbRating)
                         },
                         cinema = true,
                         landscape = true.takeIf { continueWatching },

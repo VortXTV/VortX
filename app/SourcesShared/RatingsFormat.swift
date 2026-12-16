@@ -43,7 +43,7 @@ enum RatingsFormat {
     /// A score on a small native scale (Letterboxd 0-5, MyAnimeList 0-10), one decimal. A value above the
     /// scale is read as the 0-100 form of the same score, so an upstream format change cannot print 88 stars.
     static func scaled(_ v: Double, max scale: Double) -> Double? {
-        guard v.isFinite, v > 0 else { return nil }
+        guard (0...100).contains(v) else { return nil }
         let native = v > scale ? v * scale / 100 : v
         return (native * 10).rounded() / 10
     }

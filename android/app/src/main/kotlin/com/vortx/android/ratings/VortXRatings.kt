@@ -43,7 +43,7 @@ object VortXRatingsClient {
     /// when disabled, the id is not an imdb id, or anything goes wrong (fail-soft). Mirrors Apple
     /// `VortXRatingsClient.ratings(imdbID:type:)`.
     suspend fun ratings(imdbId: String, type: String): MdbListRatings? {
-        if (!enabled || !imdbId.startsWith("tt")) return null
+        if (!enabled || !Regex("^tt[0-9]+$").matches(imdbId)) return null
         val mediaType = if (type == "series") "series" else "movie"
         val root = getSigned("$base/v1/ratings/$mediaType/$imdbId") ?: return null
         // IMDb and MyAnimeList on 0-10, Letterboxd on 0-5, the rest 0-100, matching the MdbListRatings model.
