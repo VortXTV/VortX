@@ -238,6 +238,18 @@ enum SubtitleFileFetcher {
                 && VXProbe.records.filter { $0.contains("stage=rendered") }.count == 2
                 && !VXProbe.records.contains(where: { $0.contains("private-format") }),
                   "invalid observations, late stalls and untrusted reasons never contaminate a skip trace")
+            trace.issue(3, input: nil, exact: true, target: 10, frontier: 6)
+            trace.observe(.began, target: 10, rendered: .nan)
+            trace.observe(.landed, target: 10, rendered: 10)
+            ms += 2
+            trace.buffering(true)
+            ms += 5
+            trace.buffering(false); trace.buffering(true); trace.buffering(false)
+            ms += 3
+            trace.advancing(10.1); trace.advancing(10.2)
+            let recovery = VXProbe.records.filter { $0.contains("seek=3 ") }
+            check(recovery.count == 6 && recovery.last?.contains("stage=advancing after_land_ms=10") == true,
+                  "buffer completion before a moving clock keeps the first advance and only one buffer pair")
             VXProbe.enabled = false; VXProbe.records.removeAll()
         }
         do {

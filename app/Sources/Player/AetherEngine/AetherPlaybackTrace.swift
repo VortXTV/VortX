@@ -17,6 +17,7 @@ final class AetherPlaybackTrace {
         var landing: (time: UInt64, position: Double)?
         var advanced = false
         var stall: UInt64?
+        var bufferEnded = false
     }
 
     private let mount = UUID().uuidString
@@ -100,12 +101,12 @@ final class AetherPlaybackTrace {
     /// Separate the first buffer interval beginning within 20 s *after* rendering.
     /// This records proximity, not causation. Loading or waiting for a seek never qualifies.
     func buffering(_ waiting: Bool) {
-        guard let landing = seek?.landing, startup == nil else { return }
+        guard let landing = seek?.landing, startup == nil, seek?.bufferEnded == false else { return }
         let stamp = now()
         if let start = seek?.stall {
             guard !waiting else { return }
             report("post-land-buffer-end", "buffer_ms=\(Self.milliseconds(stamp, start))")
-            seek = nil
+            seek?.bufferEnded = true
         } else if waiting, stamp >= landing.time, stamp - landing.time <= Self.window {
             seek?.stall = stamp
             report("post-land-buffer", "after_land_ms=\(Self.milliseconds(stamp, landing.time))")
