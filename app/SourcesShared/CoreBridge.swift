@@ -2301,7 +2301,11 @@ final class CoreBridge: ObservableObject {
             case .failure(let rejection):
                 return .failed(retryable: Self.isRetryable(rejection), message: rejection.message)
             case .success(let (data, finalURL)):
-                if let updateReview, finalURL.absoluteString != updateReview.identity {
+                // Keeping the address in the URL editor is also a refresh. Only an
+                // explicit change of configuration may replace a different address.
+                let refreshing = updateReview != nil ||
+                    replacingDescriptor.flatMap { normalizedAddonURL($0.transportUrl) } == normalized
+                if refreshing && finalURL.absoluteString != normalized {
                     return .failed(retryable: false, message: "This add-on returned a different address. Review it before installing.")
                 }
                 // Converter credentials belong to one registered playlist. A redirect must

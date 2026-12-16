@@ -1207,7 +1207,8 @@ private struct EditAddonURLView: View {
                     .buttonStyle(ChipButtonStyle(profileTinted: true))
                     .tint(Theme.Palette.textPrimary)
                     .foregroundStyle(Theme.Palette.textPrimary)
-                Button(working ? "Updating…" : (url.trimmingCharacters(in: .whitespacesAndNewlines) == addon.transportUrl ? "Refresh manifest" : "Update URL")) { update() }
+                let refreshing = canonicalAddonIdentity(url).map { $0 == canonicalAddonIdentity(addon.transportUrl) } ?? false
+                Button(working ? "Updating…" : (refreshing ? "Refresh manifest" : "Update URL")) { update() }
                     .buttonStyle(PrimaryActionStyle())
                     .disabled(working || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }

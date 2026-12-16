@@ -34,6 +34,7 @@ struct VortXSyncManager {
 }
 
 @MainActor final class CoreBridge {
+    static var shared = CoreBridge()
     typealias NativeNavigationTarget = UUID
     var viewer = UUID(), registry = UUID()
     var available = true
@@ -82,6 +83,25 @@ struct VortXSyncManager {
     }
     func settle() async {
         while installing { await Task.yield() }
+    }
+}
+
+@MainActor final class AddonEditor {
+    let addon: CoreDescriptor
+    let target: CoreBridge.NativeAddonEditTarget
+    var working = false, dismissed = false
+    var message: String?
+    var url: String
+    init(_ form: AddonForm, address: String?) {
+        CoreBridge.shared = form.core
+        addon = form.core.addonsForManagement[0]
+        target = form.core.captureNativeAddonEditTarget()!
+        url = address ?? addon.transportUrl
+    }
+    func dismiss() { dismissed = true }
+    func submit() async {
+        update()
+        while working { await Task.yield() }
     }
 }
 
@@ -150,5 +170,25 @@ struct VortXSyncManager {
                                                            replacingDescriptor: edit.core.addonsForManagement[0])
         precondition(changed == .installed && edit.core.actions.last?["action"] as? String == "ReplaceAddonLocal")
         print("PASS ordinary duplicate detection and explicit Change URL")
+        let other = "https://fixture.invalid/manifest.json?profile=two"
+        for address: String? in [nil, "  https://FIXTURE.invalid/?profile=one#preview  "] {
+            let form = AddonForm()
+            let editor = AddonEditor(form, address: address)
+            AddonURLGuard.redirect = URL(string: other)
+            await editor.submit()
+            precondition(form.core.actions.isEmpty, "editor refresh followed a redirect into an unreviewed installation")
+            precondition(!editor.dismissed && editor.message?.contains("profile=") == false && AddonURLGuard.calls == 1)
+            print("PASS editor rejects a redirected refresh")
+        }
+        for address: String? in [nil, other] {
+            let form = AddonForm()
+            let editor = AddonEditor(form, address: address)
+            await editor.submit()
+            precondition(editor.dismissed && editor.message == nil && form.core.actions.count == 1)
+            let args = form.core.actions[0]["args"] as? [String: [String: Any]]
+            precondition(args?["old"]?["transportUrl"] as? String == form.newAddonURL)
+            precondition(args?["new"]?["transportUrl"] as? String == (address ?? form.newAddonURL))
+            print("PASS editor applies only the requested address")
+        }
     }
 }

@@ -31,6 +31,9 @@ bridge=app/SourcesShared/CoreBridge.swift
     echo '    }'
     echo '}'
     echo '}'
+    echo 'extension AddonEditor {'
+    sed -n '/^    private func update() {/,/^    }/p' "$view"
+    echo '}'
     cat app/Tests/AddonUpdateReviewTests.swift
 } > "$work/Review.swift"
 grep -q 'presenting: updateReview) { review in' "$view"
