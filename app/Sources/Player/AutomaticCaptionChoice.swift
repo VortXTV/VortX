@@ -35,34 +35,44 @@ struct AutomaticCaptionChoice: Sendable {
 
     init?(preferred: String, labels: [(language: String, title: String?)], rejected: [String],
           canonical: (String) -> String) {
-        guard (1...128).contains(labels.count), rejected.count <= 64 else { return nil }
+        self.init(languages: [preferred], labels: labels, rejected: rejected, canonical: canonical)
+    }
+
+    init?(languages: [String], labels: [(language: String, title: String?)], rejected: [String],
+          canonical: (String) -> String) {
+        guard (1...128).contains(labels.count), rejected.count <= 64, (1...32).contains(languages.count) else { return nil }
         func code(_ raw: String) -> String? {
-            guard raw.utf8.count <= 16,
-                  raw.range(of: #"^[a-zA-Z]{2,3}(?:-[a-zA-Z]{4})?(?:-(?:[a-zA-Z]{2}|[0-9]{3}))?\z"#,
+            guard raw.utf8.count <= 16 else { return nil }
+            let raw = raw.replacingOccurrences(of: "_", with: "-")
+            guard raw.range(of: #"^[a-zA-Z]{2,3}(?:-[a-zA-Z]{4})?(?:-(?:[a-zA-Z]{2}|[0-9]{3}))?\z"#,
                             options: .regularExpression) != nil else { return nil }
             let base = canonical(raw)
             guard base.count == 2, base != "un", base.allSatisfy({ $0.isASCII && $0.isLetter }) else { return nil }
             return base + raw.drop(while: { $0 != "-" }).lowercased()
         }
-        guard let language = code(preferred) else { return nil }
-        var tracks = [Track](), indices = [Int]()
+        var available = [(index: Int, track: Track)]()
         for (index, label) in labels.enumerated() {
-            guard let candidate = code(label.language), candidate.split(separator: "-").first == language.split(separator: "-").first else { continue }
-            // Never move between scripts or regions when the viewer supplied one. With a base
-            // preference, preserve the first offered variant instead of inferring a different one.
-            let variant = language.contains("-") ? language : tracks.first?.lang ?? candidate
-            guard candidate == variant else { continue }
             let title = label.title ?? ""
-            guard title.utf8.count <= 512 else { return nil }
-            guard !rejected.contains(where: { !$0.isEmpty && title.localizedCaseInsensitiveContains($0) }) else { continue }
+            guard let candidate = code(label.language), title.utf8.count <= 512,
+                  !rejected.contains(where: { !$0.isEmpty && title.localizedCaseInsensitiveContains($0) })
+            else { continue }
             let forced = title.lowercased().split { !$0.isLetter && !$0.isNumber }.contains("forced")
-            tracks.append(Track(id: String(format: "%03d", index), lang: candidate, forced: forced))
-            indices.append(index)
+            available.append((index, Track(id: String(format: "%03d", index), lang: candidate, forced: forced)))
         }
-        guard tracks.contains(where: { !$0.forced }) else { return nil }
-        self.tracks = tracks
-        self.indices = indices
-        self.language = language
+        for language in languages.compactMap(code) {
+            // Only full dialogue can determine the variant. A forced-only first preference
+            // leaves the viewer's next explicitly configured language available.
+            guard let first = available.first(where: {
+                !$0.track.forced && ($0.track.lang == language ||
+                    (!language.contains("-") && $0.track.lang.hasPrefix(language + "-")))
+            }) else { continue }
+            let group = available.filter { $0.track.lang == first.track.lang }
+            self.tracks = group.map(\.track)
+            self.indices = group.map(\.index)
+            self.language = language
+            return
+        }
+        return nil
     }
 
     func selectedIndex(resolve: (String) throws -> String) -> Int? {
@@ -73,7 +83,9 @@ struct AutomaticCaptionChoice: Sendable {
               let reply = try? JSONDecoder().decode(Reply.self, from: Data(response.utf8)),
               reply.kind == "subtitles" else { return nil }
         let offset = reply.selected.track_index
-        guard tracks.indices.contains(offset), !tracks[offset].forced else { return nil }
+        // Within this group, only the dialogue role distinguishes the offers. A different
+        // tie order would replace the installed release without any supporting evidence.
+        guard offset == tracks.firstIndex(where: { !$0.forced }) else { return nil }
         return indices[offset]
     }
 
@@ -83,13 +95,15 @@ struct AutomaticCaptionChoice: Sendable {
         return index
     }
 
-    #if canImport(VortxEngine)
     func resolveIndex() -> Int? {
+        #if canImport(VortxEngine)
         selectedIndex { request in
             let runtime = try VortxNativeRuntime(abi: VortxCABI(), ownerID: "caption-choice", ownerName: "Caption choice")
             defer { runtime.close() }
             return try runtime.resolve(request)
         }
+        #else
+        return nil
+        #endif
     }
-    #endif
 }

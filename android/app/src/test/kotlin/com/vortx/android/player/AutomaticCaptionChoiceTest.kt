@@ -10,6 +10,32 @@ class AutomaticCaptionChoiceTest {
     private val offers = listOf(offer("zh-Hans", "First"), offer("zh-Hant", "Part.Forced"),
         offer("zh-Hant", "Full"), offer("zh-Hant", "Dialogue.SDH"), offer("en", "English"))
 
+    @Test fun aForcedRowCannotChooseTheRegionOrRemoveOtherFullDialogue() {
+        val list = listOf(offer("en-US", "Forced"), offer("eng_GB", "Full"), offer("en-CA", "Alternative"))
+        assertEquals(list[1], AutomaticCaptionChoice.pick(list, "en", false, emptyList()) { query ->
+            assertFalse(query.contains("en-us"))
+            assertFalse(query.contains("en-ca"))
+            """{"kind":"subtitles","selected":{"track_index":0}}"""
+        })
+        val malformed = listOf(offer("en", "x".repeat(513)), offers.last())
+        assertEquals(offers.last(), AutomaticCaptionChoice.pick(malformed, "en", false, emptyList()) {
+            """{"kind":"subtitles","selected":{"track_index":0}}"""
+        })
+    }
+
+    @Test fun explicitExclusionsAndRendererOrderSurviveConflictingAdvice() {
+        val list = listOf(offer("en", "Full"), offer("en", "CC"), offer("en", "Full 2"))
+        assertEquals(list[0], AutomaticCaptionChoice.choose(list, list[0], "en", true, listOf("cc")) {
+            """{"kind":"subtitles","selected":{"track_index":1}}"""
+        })
+        assertNull(AutomaticCaptionChoice.pick(list, "en", true, emptyList()) {
+            """{"kind":"subtitles","selected":{"track_index":0}}"""
+        })
+        assertNull(AutomaticCaptionChoice.pick(list, "en", false, emptyList()) {
+            """{"kind":"subtitles","selected":{"track_index":2}}"""
+        })
+    }
+
     @Test fun enabledFallbackCannotRestoreARejectedForcedOrMismatchedRow() {
         val wrong = offers.take(2)
         val selected = AutomaticCaptionChoice.choose(wrong, wrong.first(), "zh-Hant", false, emptyList()) {
@@ -59,5 +85,8 @@ class AutomaticCaptionChoiceTest {
         org.junit.Assume.assumeTrue(System.getenv("VORTX_JNI_SYNC") == "1")
         assertEquals(offers[3], AutomaticCaptionChoice.pick(offers, "zh-Hant", true, listOf("sdh")))
         assertEquals(offers[2], AutomaticCaptionChoice.pick(offers, "zh-Hant", false, listOf("sdh")))
+        val backup = offers.take(2) + offers.last()
+        assertSame(offers.last(), AutomaticCaptionChoice.choose(backup, backup.first(),
+            listOf("zh-Hant", "en"), false, emptyList()))
     }
 }

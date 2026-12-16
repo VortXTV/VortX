@@ -74,6 +74,25 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         let automatic = (trialIndex ?? trial?.eligibleFallback(0)).map { offers[$0] }
         check("full external dialogue follows an explicit script before provider order", automatic?.id == 3)
         check("legacy order stays available when the trial is disabled", original?.id == 1)
+        let mixedRegions = AutomaticCaptionChoice(preferred: "en",
+            labels: [("en-US", "English Forced"), ("eng_GB", "Dialogue"), ("en-CA", "Alternate")],
+            rejected: [], canonical: TrackSelector.canonical)
+        check("a forced row cannot pin an unrelated region ahead of full dialogue",
+              mixedRegions?.eligibleFallback(1) == 1 && mixedRegions?.eligibleFallback(2) == nil)
+        let releases = AutomaticCaptionChoice(preferred: "en",
+            labels: [("en", "First release"), ("en", "Second release")],
+            rejected: [], canonical: TrackSelector.canonical)
+        check("a conflicting engine order cannot substitute a different release with identical metadata",
+              releases?.selectedIndex { _ in #"{"kind":"subtitles","selected":{"track_index":1}}"# } == nil)
+        check("unsupported release metadata cannot remove another valid candidate",
+              AutomaticCaptionChoice(preferred: "en", labels: [("en", String(repeating: "a", count: 513)), ("en", "Complete")],
+                  rejected: [], canonical: TrackSelector.canonical)?.eligibleFallback(1) == 1)
+        let backup = AutomaticCaptionChoice(languages: ["zh-Hant", "en"],
+            labels: [("zh-Hans", "Full"), ("zh-Hant", "Forced"), ("en", "Dialogue")],
+            rejected: [], canonical: TrackSelector.canonical)
+        check("an explicit backup language beats a conflicting script or a forced-only release",
+              backup?.selectedIndex { _ in #"{"kind":"subtitles","selected":{"track_index":0}}"# } == 2 &&
+              backup?.eligibleFallback(0) == nil && backup?.eligibleFallback(1) == nil)
         check("an enabled trial cannot fall back across scripts or onto a forced-only row",
               trial?.eligibleFallback(0) == nil && trial?.eligibleFallback(1) == nil &&
               trial?.eligibleFallback(2) == 2 && trial?.eligibleFallback(3) == nil &&

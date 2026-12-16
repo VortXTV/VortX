@@ -10174,14 +10174,16 @@ struct TVPlayerView: View {
         // language match the embedded selector uses, so "tur"/"tr-TR" still hit a "tr" preference).
         let pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: languages, language: \.lang)
         if let sub = pick {
-            if PlayerAutomaticCaptionChoice.enabled, let owner = addonSubsOwner,
+            if PlayerAutomaticCaptionChoice.enabled, !isTrailer, !isCurrentLiveStream, downloadedPlayback == nil,
+               let owner = addonSubsOwner,
                let player = coordinator.player, let revision = player.subtitleAlignmentRevision {
                 let request = UUID(), epoch = subtitlePresentationEpoch, inventory = addonSubs
                 let decision = subtitleLoadDecision(prefs), audio = audioTracks, subtitles = subtitleTracks
                 automaticCaptionRequest = request
                 let started = PlayerAutomaticCaptionChoice.begin(offers: inventory, fallback: sub,
                     languages: languages, preferences: prefs, target: owner.target, core: core) { chosen in
-                    guard automaticCaptionRequest == request, !leftPlayback, appliedAutoTracks,
+                    guard automaticCaptionRequest == request, !isTrailer, !isCurrentLiveStream, downloadedPlayback == nil,
+                          !leftPlayback, appliedAutoTracks,
                           owner.target == playbackMutationTarget, addonSubsOwner == owner,
                           addonSubsLoadLifetime?.isCurrent != false, !userPickedSubtitle, !autoAddonSubTried,
                           ObjectIdentifier(player) == owner.player, player === coordinator.player,
