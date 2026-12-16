@@ -33,7 +33,16 @@ struct VortXSyncManager {
     func replaceInAppAddonOrder(oldTransportURL: String, newTransportURL: String) { fatalError() }
 }
 
+// These are direct editor actions. Pairing tests supply their own live sheet.
+enum AddonPairingClient {
+    static let previewPresentation: UUID? = nil
+    static func isCurrent(_ presentation: UUID, viewer: UUID) -> Bool {
+        fatalError("An ordinary edit attempted to use pairing")
+    }
+}
+
 @MainActor final class CoreBridge {
+    func captureAddonPairingViewer() -> UUID { viewer }
     static var shared = CoreBridge()
     typealias NativeNavigationTarget = UUID
     var viewer = UUID(), registry = UUID()

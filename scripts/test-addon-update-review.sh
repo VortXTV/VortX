@@ -13,6 +13,7 @@ bridge=app/SourcesShared/CoreBridge.swift
     echo 'import SwiftUI'
     sed -n '/^func canonicalAddonIdentity(/,/^}$/p; /^func isAddonConfigurationPageURL(/,/^}$/p; /^enum AddonInstallOutcome:/,/^}$/p' app/SourcesShared/AddonPairingReducer.swift
     echo 'extension CoreBridge {'
+    sed -n '/^    private func addonPairingIsCurrent(/,/^    }/p' "$bridge"
     sed -n '/^    struct NativeAddonEditTarget {/,/^    }/p; /^    @MainActor func nativeAddonEditTargetIsCurrent(/,/^    }/p' "$bridge"
     sed -n '/^    struct AddonUpdateReview {/,/^    \/\/\/ Legacy facade:/{ /^    \/\/\/ Legacy facade:/!p; }' "$bridge"
     sed -n '/^    func normalizedAddonURL(/,/^    }/p; /^    func installAddon(/,/^    }/p; /^    func installAddonConfirmed(/,/^    }/p' "$bridge"

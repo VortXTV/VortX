@@ -20,7 +20,7 @@ const mocks = {
     export const stopTorrent = async () => {};
     export const seekNative = async value => { s.seeks.push(value); };
     export const setNativePaused = async (value) => { s.paused.push(value); };
-    export const nativeStatus = async () => ({ state: s.state ?? "playing" });
+    export const nativeStatus = async () => s.terminal ?? { state: s.state ?? "playing" };
     export const onNativeProgress = async (callback) => { s.progress = callback; return () => { s.progress = null; }; };`,
   "./dom": `export const el = () => globalThis.__nativeTime.host;
     export const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);`,
@@ -328,8 +328,8 @@ test("native keyboard uses local letters and commits one seek on release, never 
   });
 });
 
-test("desktop progress at 95% clears just the played episode", async () => {
-  await withTimers(async () => {
+test("a confirmed desktop end clears just the played episode", async () => {
+  await withTimers(async ({ fire }) => {
     const host = dom.document.createElement("div");
     bridge.host = host;
     dom.document.body.appendChild(host);
@@ -339,8 +339,21 @@ test("desktop progress at 95% clears just the played episode", async () => {
       const file = { infoHash: "a".repeat(40), fileIdx: episode };
       await playNative(file, "Synthetic", { item: { ...item, resumeId },
         checkedEpisode: { permits: (row, id) => row === file && id === resumeId } });
-      bridge.progress({ positionMs, durationMs: 100_000 });
-      await closeNative();
+      bridge.progress({ positionMs: 50_000, durationMs: 100_000 }, true);
+      if (episode === 5) {
+        await closeNative();
+        continue;
+      }
+      bridge.progress({ positionMs, durationMs: 100_000 }, true);
+      assert.equal(cwPosition(resumeId), 50, "a late sample alone cannot finish an episode");
+      bridge.terminal = { state: "idle", reason: "eof", sessionId: "2" };
+      try {
+        fire(2000);
+        await Promise.resolve();
+        await Promise.resolve();
+      } finally {
+        delete bridge.terminal;
+      }
     }
     host.remove();
     assert.equal(cwPosition("tt44444:1:2"), 0);

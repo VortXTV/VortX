@@ -960,7 +960,11 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         await facade.settled()
         check(rows()[4].array?.count == 2 && rows()[4].array?.last?["content"]?["type"] == .string("Err"))
         check(rows().count == ids.count && rows()[2].array?.count == 2 && status(0) == .string("Ready"))
-        check(facade.dispatchCatalogPage(field: "board", index: 4) == .exhausted)
+        // A failed second page is retryable at the same offset, even if that provider fails again.
+        check(facade.dispatchCatalogPage(field: "board", index: 4) == .started(itemCount: 1, pageCount: 1))
+        await facade.settled()
+        check(transport.started.filter { $0 == "first/fifth/skip1" }.count == 2)
+        check(rows()[4].array?.count == 2 && rows()[4].array?.last?["content"]?["type"] == .string("Err"))
         check(facade.dispatchCatalogPage(field: "board", index: 5) == .started(itemCount: 1, pageCount: 1))
         await facade.settled()
         check(rows()[5].array?.last?["content"]?["type"] == .string("Ready"))
