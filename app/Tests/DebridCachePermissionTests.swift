@@ -34,7 +34,7 @@ struct DebridProviderSnapshot {
 @MainActor struct DebridKeys { static let shared = Self(); let revision: UInt64 = 1 }
 @MainActor final class DebridCoordinator {
     static let shared = DebridCoordinator()
-    struct Hit { let service = DebridService.torBox }
+    typealias Hit = (service: DebridService, files: [DebridFile])
     enum Result<T> { case success(T), failure }
     var fails = false
     var torrent: [Set<String>] = []
@@ -42,7 +42,10 @@ struct DebridProviderSnapshot {
     func cacheCheck(permissions: InstalledServiceBatch) async -> Result<[String: Hit]> {
         let requested = permissions.hashes(for: .torBox)
         torrent.append(requested)
-        return fails ? .failure : .success(Dictionary(uniqueKeysWithValues: requested.map { ($0, Hit()) }))
+        let movie = DebridFile(id: 1, name: "file.mkv", shortName: "file.mkv", size: 10, mimetype: nil)
+        return fails ? .failure : .success(Dictionary(uniqueKeysWithValues: requested.map {
+            ($0, (service: .torBox, files: [movie]))
+        }))
     }
     func usenetCacheCheck(permissions: InstalledServiceBatch) async -> Result<Set<String>> {
         let requested = permissions.hashes(for: .torBox)
@@ -78,7 +81,14 @@ struct DebridProviderSnapshot {
             for _ in 0..<15 { await Task.yield() }
         }
         func refresh(_ streams: [CoreStream]) { cache.refresh(from: [.init(streams: streams)]) }
+        var observations = [Set<String>]()
+        cache.observeFileHits = { hits in
+            observations.append(Set(hits.keys))
+            check(hits.values.allSatisfy { $0.service == .torBox && $0.files.count == 1 && $0.files.first?.isVideo == true },
+                  "only confirmed video files reach the file observer")
+        }
         refresh(base); await settle()
+        check(observations == [[x, kept]], "only the two admitted hashes reach the file observer")
         check(cache.cachedHashes == [x, kept] && cache.cachedUsenetURLs == [url, stable], "initial owner-bound hits")
         check(cache.confirmedService(for: CoreStream(installedServiceID: originB, infoHash: x)) == nil
               && cache.confirmedService(for: CoreStream(installedServiceID: originB, usenetURLs: [url])) == nil,
@@ -94,6 +104,7 @@ struct DebridProviderSnapshot {
               "a conflicting link cannot use its provider digest as an alternate permission")
         check(cache.confirmedService(for: base[0]) == nil && cache.confirmedService(for: base[3]) == nil
               && cache.providerSnapshot.tags[x] == nil, "failed retry leaves both restricted rows unpublished")
+        check(observations == [[x, kept]], "a failed retry cannot publish file evidence")
         refresh(base)
         check(cache.cachedHashes == [kept] && cache.cachedUsenetURLs == [stable],
               "reverting a page cannot resurrect old hits without new confirmation")

@@ -56,7 +56,9 @@ printf 'Receipts: %s\n' "$dir"
 {
   printf '%s\n' 'import Foundation' 'import Combine' 'import CryptoKit' 'enum TorBoxUsenetResolver {'
   sed -n '/^    static func identifier(forNzbURL /,/^    }/p' "$source_file"
-  printf '%s\n' '}' '@MainActor'
+  printf '%s\n' '}'
+  sed -n '/^struct DebridFile:/,/^}/p' "$source_file"
+  printf '%s\n' '@MainActor'
   sed -n '/^final class DebridCacheAwareness:/,/^}/p' "$source_file"
 } > "$dir/cache.swift"
 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
