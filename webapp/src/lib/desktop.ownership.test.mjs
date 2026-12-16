@@ -85,6 +85,8 @@ function httpSourcePlayer(played) {
   let linkPosition = 37;
   return productionFunction("../views/detail.ts", "async function playStream(", "/** The episode that follows", {
     state: null,
+    isPlayerOpen: () => false,
+    playNative: (...args) => played.push(args),
     detailActionToken: 0,
     captureProgressAdmission: () => () => true,
     activeProfile: () => ({ id: "fixture" }),
@@ -264,4 +266,11 @@ test("a failed current native command releases pending ownership without grantin
   await assert.rejects(request(), /synthetic native command failure/);
   assert.equal(desktop.nativePlaybackOwned(), false);
   assert.equal(desktop.nativePlaybackActive(), false);
+});
+
+test("declared protection is held before the desktop or browser file handoff", async () => {
+  const played = [], select = httpSourcePlayer(played);
+  await select({ infoHash: HASH, fileIdx: 0, behaviorHints: { drm: {} } });
+  await select({ url: "https://media.invalid/one.mp4", licenseUrl: "opaque" });
+  assert.deepEqual([calls.length, creates.length, played.length], [0, 0, 0]);
 });

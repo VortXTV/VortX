@@ -938,3 +938,50 @@ test("only the exact active direct source offers its attached caption choices", 
   closeDetail();
   assert.deepEqual(choose(row.url, []), []);
 });
+
+test("declared or conflicting protection stays in Sources without opening the file or leaking the declaration", async () => {
+  const url = "https://media.invalid/film.mp4?signature=example";
+  for (const fields of [{ drm: {} }, { behaviorHints: { drm: { type: "unknown" } } },
+    { licenseUrl: "private marker" }, { keySystem: "unknown" }, { encrypted: true },
+    { protected: false, behaviorHints: { contentProtection: "unknown" } }]) {
+    const f = fixture(movie, async () => [{ ...group("a"), streams: [{ url, name: "1080p", ...fields }] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("play-best");
+    assert.equal(f.played.length, 0);
+    assert.match(host.innerHTML, /protected.*another source/i);
+    assert.doesNotMatch(host.innerHTML, /private marker|signature=example/i);
+    await action("toggle-sources");
+    await playRow(host, "a", 0);
+    assert.equal(f.played.length, 0);
+    closeDetail();
+  }
+});
+
+test("the player retains signed clear and ordinary playlist choices and omits protected automatic mirrors", async () => {
+  for (const ext of ["mp4", "m3u8", "mpd"]) {
+    const url = "https://media.invalid/film." + ext + "?signature=drm";
+    const row = { url, name: "Widevine Road 1080p", encrypted: false, behaviorHints: { filename: "drm.mp4" } };
+    const blocked = { ...row, url: "https://media.invalid/second.mp4", drm: true };
+    const f = fixture(movie, async () => [{ ...group("a"), streams: [row, blocked] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    await playRow(host, "a", 0);
+    assert.equal(f.played.length, 1);
+    assert.equal(f.played[0].url, url);
+    assert.deepEqual(f.played[0].options.fallbacks, [url]);
+    closeDetail();
+  }
+});
+
+test("an otherwise matching mirror cannot inherit playback rights", async () => {
+  const primary = identified(0), blocked = identified(1, { drm: { type: "test" } }), allowed = identified(2);
+  const f = fixture(movie, async () => [{ ...group("a"), streams: [primary, blocked, allowed] }]);
+  const host = new Element();
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("toggle-sources");
+  await playRow(host, "a", 0);
+  assert.deepEqual(f.played[0].options.fallbacks, [primary.url, allowed.url]);
+  closeDetail();
+});

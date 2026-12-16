@@ -65,7 +65,7 @@ async function fixture(t, account, existing) {
     button.click();
   };
   let requests = 0;
-  async function play({ episode = 2, type = "series", duration = 1800, file = "a", base = "one",
+  async function play({ episode = 2, type = "series", held = false, duration = 1800, file = "a", base = "one",
                         duplicate = false, playing = true, scheduled = false, height = 720, hints = {}, fields = {}, alias = false, title } = {}) {
     player.close();
     const url = "https://media.invalid/" + file + ".mp4?signature=private";
@@ -92,6 +92,11 @@ async function fixture(t, account, existing) {
     await handleDetailClick(best);
     await tick();
     const v = find("video");
+    if (held) {
+      assert.equal(v, null);
+      assert.match(detailHost.textContent, /protected.*another source/i);
+      return;
+    }
     assert.equal(v?.src, url);
     v.currentSrc = v.src;
     v.videoHeight = height;
@@ -348,8 +353,13 @@ test("a current bookmark cannot give a protected or managed Detail row permissio
     if (tag === "canvas") el.getContext = () => ({ drawImage() { draws++; } });
     return el;
   };
-  for (const row of [{ fields: { drm: {} } }, { fields: { proxyHeaders: {} } },
-    { hints: { proxyHints: {} } }, { hints: { drm: {} } }, { hints: { requestHeaders: {} } }]) {
+  for (const row of [{ fields: { drm: {} } }, { hints: { drm: {} } }]) {
+    await f.play({ type: "movie", held: true, ...row });
+    assert.equal(draws, 0);
+    assert.equal(f.find("#pl-snap"), null);
+  }
+  for (const row of [{ fields: { proxyHeaders: {} } },
+    { hints: { proxyHints: {} } }, { hints: { requestHeaders: {} } }]) {
     const video = await f.play({ type: "movie", ...row });
     const before = f.requests();
     video.currentTime = 23;

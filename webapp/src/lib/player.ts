@@ -1,4 +1,5 @@
 import type Hls from "hls.js";
+import { browserPlaybackKeys, type BrowserPlaybackApproval } from "./browserPlaybackKeys";
 import { clearAnimationManifest, clearFrameRendition } from "./animationScale";
 import type { ErrorData } from "hls.js";
 import { el } from "./dom";
@@ -67,6 +68,8 @@ export type SourceOutcome = { kind: "played"; width?: number; height?: number } 
  *  failure), the intro/outro skip segments, and a next-episode hook. All optional so `play(url, title)`
  *  still works for simple callers. */
 export interface PlayOptions {
+  /** Omitted for ordinary playback. Only an explicit protected selection can carry a host permit. */
+  protection?: BrowserPlaybackApproval | null;
   item?: CWItem;
   /** Live or scheduled metadata can describe a finite window on a series or movie. */
   live?: boolean;
@@ -167,6 +170,7 @@ let playToken = 0;
 // Aborts in-flight subtitle fetches when the session ends, so a slow fetch can't push a blob URL into a
 // session that has already been closed.
 let subAbort: AbortController | null = null;
+let releaseKeys: (() => void) | null = null;
 
 /** Whether a url looks like an HLS playlist. */
 function isHls(url: string): boolean {
@@ -178,6 +182,8 @@ function isHls(url: string): boolean {
  *  <video> itself. Shared by play() (so re-opening or switching source never leaks the previous session)
  *  and close(). Does NOT change the overlay's visibility; the caller owns that. */
 function teardownMedia(host: HTMLElement | null): void {
+  releaseKeys?.();
+  releaseKeys = null;
   dismissLower?.();
   if (keyHandler) {
     document.removeEventListener("keydown", keyHandler);
@@ -334,7 +340,24 @@ async function mountAndLoad(
   opts: PlayOptions,
   automaticRetry = false,
 ): Promise<void> {
-  const { host, vid, isCurrentSource, ownsPlay } = source;
+  const { host, vid, isCurrentSource } = source;
+  const protectedPlay = opts.protection !== undefined;
+  let keys: ReturnType<typeof browserPlaybackKeys> | undefined;
+  let withdrawn = false;
+  const ownsPlay = () => !withdrawn && source.ownsPlay() && (!protectedPlay || keys?.current() === true);
+  const refuse = (reason: "unsupported" | "denied" | "timeout") => {
+    if (withdrawn) return;
+    withdrawn = true;
+    vid.pause();
+    vid.removeAttribute("src");
+    vid.load();
+    if (!isCurrentSource()) return;
+    hls?.destroy();
+    hls = null;
+    const note = reason === "timeout" ? "The protected playback check timed out." :
+      reason === "denied" ? "This protected source is not authorised here." : "Protected playback is unavailable here.";
+    showError(host, note + " Choose another source.");
+  };
   const guard = opts.continuity;
   playedHeight = null;
   playedFloor = 0;
@@ -556,7 +579,7 @@ async function mountAndLoad(
   const item = opts.item;
   // Only a clear, browser-loaded MediaSource rendition can opt in. Leave every direct URL,
   // native playlist, trailer, protected player and live channel on its normal presentation path.
-  const animationRoute = item && (item.type === "movie" || item.type === "series") &&
+  const animationRoute = !protectedPlay && item && (item.type === "movie" || item.type === "series") &&
     !opts.live && opts.sourcePresentation && guard && isHls(url) && /^https:\/\//i.test(url) && opts.animationEligible?.(url);
   let clearStream: Hls | null = null;
   let attachedPicture = "";
@@ -566,7 +589,7 @@ async function mountAndLoad(
   // as a receiver on every use, plus the exact file when the source is on demand.
   const playlist = isHls(url);
   const channel = opts.live || (item && isLiveType(item.type));
-  const capture = guard && opts.receiverEligible && (file || channel || playlist);
+  const capture = !protectedPlay && guard && opts.receiverEligible && (file || channel || playlist);
   const clearPicture = () => ownsPlay() && credited() && playedHeight !== null &&
     !!opts.receiverEligible?.(url) && (!file || file.current());
   controller = mountControls(host, vid, {
@@ -585,7 +608,7 @@ async function mountAndLoad(
       current: () => ownsPlay() && credited() && playedHeight !== null && file.current(),
     } : undefined,
     canSeek: ownsPlay,
-    receiverSource: opts.receiverEligible && guard ? {
+    receiverSource: !protectedPlay && opts.receiverEligible && guard ? {
       url, current: () => ownsPlay() && credited() && playedHeight !== null && !!opts.receiverEligible?.(url),
     } : undefined,
     animationSource: animationRoute ? () => clearStream && clearStream === hls && !dismissLower &&
@@ -886,6 +909,19 @@ async function mountAndLoad(
       });
   }
 
+  // Never hand an unapproved stream to a key system or a fallback route.
+  if (protectedPlay) {
+    if (automaticRetry || sessionIndex !== 0) return refuse("denied");
+    keys = browserPlaybackKeys(vid, url, opts.protection ?? null, source.ownsPlay, refuse);
+    releaseKeys = keys.dispose;
+    if (!await keys.result || !ownsPlay()) return;
+  } else {
+    const unexpected = () => { if (isCurrentSource()) refuse("unsupported"); };
+    const signals = ["encrypted", "waitingforkey", "webkitneedkey"];
+    for (const event of signals) vid.addEventListener(event, unexpected);
+    releaseKeys = () => { for (const event of signals) vid.removeEventListener(event, unexpected); };
+  }
+
   // Direct sources (mp4 / mkv / debrid links): hand the url straight to the element.
   if (!isHls(url)) {
     controller.setHls(null);
@@ -1065,6 +1101,7 @@ function showAudioUndecodable(): void {
  *  false (and does nothing) when the chain is exhausted, so the caller can show its terminal error. `reason`
  *  drives an honest toast so the user understands WHY the source changed. */
 function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual" | "stall"): boolean {
+  if (sessionOptions.protection !== undefined) return false;
   const guard = sessionOptions.continuity;
   const choose = () => {
     if (!guard) return false;

@@ -144,6 +144,7 @@ interface DetailState {
   // listed with a note until the viewer acts.
   bingeHeld: boolean;
   torrentRejected: boolean;
+  protectionHeld?: boolean;
   torrentCheck?: { controller: AbortController; path?: string; movies?: desktop.CheckedTorrentFile[];
     confirm?: (index?: string) => Promise<void> };
 }
@@ -522,6 +523,7 @@ function resetListSession(s: DetailState): void {
   cancelTorrentCheck(s);
   s.retrying = undefined;
   s.torrentRejected = false;
+  s.protectionHeld = false;
   s.backups = undefined;
   s.separate = null;
   s.limitPerAddon = false;
@@ -682,6 +684,7 @@ async function refreshStreams(): Promise<boolean> {
   if (!state || state.streamsLoading) return true;
   cancelTorrentCheck(state);
   state.torrentRejected = false;
+  state.protectionHeld = false;
   const targetId = state.openEpisode?.id ?? state.id;
   await loadStreams(state.type, targetId);
   return true;
@@ -1329,6 +1332,7 @@ function streamStatusNote(groups: RankedGroup[]): string {
       <button type="button" class="btn-secondary" data-action="cancel-torrent-file">Cancel</button>
     </div>`;
   }
+  if (state.protectionHeld) return `<p class="stream-note" role="status">${PROTECTED_SOURCE_NOTE}</p>`;
   if (state.torrentRejected) return `<p class="stream-note">${TORRENT_FILE_NOTE}</p>`;
   if (state.bingeHeld && !state.streamsLoading && !qualityHeld(groups)) {
     return `<p class="stream-note">${BINGE_HELD_NOTE}</p>`;
@@ -1357,6 +1361,7 @@ function qualityHeld(groups: RankedGroup[]): boolean {
   return streamCount(groups) > 0 && streamCount(automaticGroups(groups)) === 0;
 }
 
+const PROTECTED_SOURCE_NOTE = "This protected source is unavailable here. Choose another source.";
 const TORRENT_FILE_NOTE = "This torrent does not identify a playable file. Try again or choose another source.";
 
 /** Why the next episode is waiting on the viewer (see playNextPick). */
@@ -2126,6 +2131,17 @@ async function checkDesktopFile(owner: DetailState, stream: Stream,
 async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
   checkedFile?: desktop.CheckedTorrentFile): Promise<void> {
   const owner = state;
+  // Add-on declarations can veto playback, never grant it. Check before resolving
+  // a desktop file, spending a link position or disturbing an existing selection.
+  if (declaresProtection(stream)) {
+    if (!owner) return;
+    if (how === "binge") return holdSources(owner, "protected");
+    cancelTorrentCheck(owner);
+    owner.protectionHeld = true;
+    render();
+    return;
+  }
+  if (owner) owner.protectionHeld = false;
   const movie = torrentMovie(owner);
   const torrent = desktop.isDesktop() && isTorrent(stream);
   const file = torrent ? desktop.torrentFile(checkedFile ? { ...stream, fileIdx: checkedFile.index } : stream) : null;
@@ -2221,7 +2237,8 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   // for that URL supplies its facts and identity, and it is tried only once.
   const byUrl = new Map<string, Stream>([[stream.url, stream]]);
   for (const candidate of playbackFallbacks(chainGroups, getSettings().sourceOrder, releases(), getSettings().preferKeywords)) {
-    if (candidate.url && /^https?:\/\//i.test(candidate.url) && !byUrl.has(candidate.url)) byUrl.set(candidate.url, candidate);
+    if (candidate.url && /^https?:\/\//i.test(candidate.url) && !byUrl.has(candidate.url) &&
+        !declaresProtection(candidate)) byUrl.set(candidate.url, candidate);
   }
   const fallbacks = [...byUrl.keys()];
   const retry = owner && !kids ? badSourceAutoRetrySetting(profileID, nativeBinding) : null;
@@ -2455,6 +2472,20 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   await playing;
 }
 
+// Only explicit protection fields matter. Names, signed links and container
+// extensions do not describe the rights of a particular source.
+function declaresProtection(row: Stream): boolean {
+  for (const entry of [row, row.behaviorHints]) {
+    if (!entry) continue;
+    for (const [name, value] of Object.entries(entry)) {
+      const key = name.replace(/[_-]/g, "").toLowerCase();
+      if (value === false && /^(?:is)?(?:drm|protected|encrypted)$/.test(key)) continue;
+      if (/^(?:isdrm|drm.*|(?:is)?(?:protected|encrypted)|(?:content)?protection|keysystems?|widevine|fairplay|playready|clearkey|pssh|licen[cs]e(?:server)?(?:url|uri|key|headers?)?)$/.test(key)) return true;
+    }
+  }
+  return false;
+}
+
 /** The episode that follows `current` in play order (next episode this season, else first of the next
  *  season), or null when it's the last one. Drives the player's Next Episode button + binge auto-advance. */
 function nextEpisode(current: Video): Video | "choose" | null {
@@ -2597,9 +2628,10 @@ async function playNextPick(owner: DetailState, watched: WatchedSource | null): 
   holdSources(owner, unresolved);
 }
 
-function holdSources(owner: DetailState, unresolved = false): void {
+function holdSources(owner: DetailState, unresolved: boolean | "protected" = false): void {
   if (state !== owner) return;
-  owner.torrentRejected = unresolved;
+  owner.torrentRejected = unresolved === true;
+  owner.protectionHeld = unresolved === "protected";
   owner.limitPerAddon = false;
   owner.separate = null;
   const player = unresolved && isPlayerOpen() ? document.getElementById("player") : null;
@@ -2620,7 +2652,7 @@ function holdSources(owner: DetailState, unresolved = false): void {
     const note = document.createElement("p");
     note.setAttribute("role", "status");
     note.className = "pl-source-note";
-    note.textContent = "This torrent does not identify a playable file. Go back and choose another source.";
+    note.textContent = owner.protectionHeld ? PROTECTED_SOURCE_NOTE : "This torrent does not identify a playable file. Go back and choose another source.";
     player.appendChild(note);
     setTimeout(() => note.remove(), 5000);
     render();
@@ -2629,7 +2661,7 @@ function holdSources(owner: DetailState, unresolved = false): void {
   renderFocusing({ action: "play-stream" });
   // The player's controls went with it, so off the TV too focus lands on the first source rather than nowhere.
   if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
-  announceOnPage(owner.torrentRejected ? TORRENT_FILE_NOTE :
+  if (!owner.protectionHeld) announceOnPage(owner.torrentRejected ? TORRENT_FILE_NOTE :
     qualityHeld(rankedFiltered(shownReleases())) ? QUALITY_HELD_NOTE : BINGE_HELD_NOTE);
 }
 
