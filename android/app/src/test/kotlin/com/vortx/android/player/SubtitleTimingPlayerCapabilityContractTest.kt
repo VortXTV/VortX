@@ -37,13 +37,15 @@ class SubtitleTimingPlayerCapabilityContractTest {
     // reset, never straight from the list. Turning subtitles off has no delay to protect and stays direct.
     @Test fun aPickedTrackIsSelectedInsideTheTimingMountAfterTheReset() {
         val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
-        val pick = screen.substringAfter("fun selectPrimarySubtitle(id: Int?) {").substringBefore("\n    }\n")
+        val pick = screen.substringAfter("fun selectPrimarySubtitle(id: Int?, admit: () -> Boolean = { true }) {").substringBefore("\n    }\n")
         assertFalse(pick, pick.contains("        engine.selectSubtitleTrack(id)\n        mountShownSubtitleTiming(track)"))
-        assertTrue(pick, pick.contains("mountShownSubtitleTiming(track) { engine.selectSubtitleTrack(id) }"))
+        assertTrue(pick, pick.contains("mountShownSubtitleTiming(track, admit) { engine.selectSubtitleTrack(id) }"))
         assertTrue(pick, pick.contains("if (track == null) {\n            engine.selectSubtitleTrack(id)"))
-        val mount = screen.substringAfter("fun mountShownSubtitleTiming(track: PlayerTrack?, select: () -> Unit = {}) {")
+        val mount = screen.substringAfter("fun mountShownSubtitleTiming(track: PlayerTrack?, admit: () -> Boolean = { true }, select: () -> Unit = {}) {")
             .substringBefore("\n    }\n")
-        assertTrue(mount, mount.contains("request = null) { select() }"))
+        assertTrue(mount, mount.contains("latestSubtitleEngine === engine && admit()"))
+        assertTrue(mount, mount.contains("request = null, admit = admit) { if (admit()) select() }"))
+        assertTrue(screen.contains("is WatchPartyPhone.Choice.Subtitle -> selectPrimarySubtitle(choice.id, admitted)"))
         assertFalse("the pick never runs before the host mount", mount.substringBefore("subtitleTimingHost.mount(")
             .contains("select()"))
         // The embedded delay is the engine's own answer for the video's tracks, so it does not depend on whether an

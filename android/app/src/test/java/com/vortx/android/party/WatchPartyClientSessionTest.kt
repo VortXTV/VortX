@@ -1026,10 +1026,11 @@ class WatchPartyClientSessionTest {
                     continue
                 }
                 socket.frame(frame("on").put("remote", true).put("phone", peer)); h.pump()
-                fun send(seq: Int, accepted: Boolean) {
+                assertEquals("chat.phone.tv", socket.sent.last().getString("kind"))
+                fun send(seq: Int, accepted: Boolean, action: String = "pause"): JSONObject {
                     val aad = "vortx/watch-party/phone/control/v1\n${SessionValues.generation}\n$peer\n$seq".toByteArray()
                     val encrypted = checkNotNull(com.vortx.android.sync.VortXCrypto.aesGcmSealCombined(
-                        secret, "pause".toByteArray(), aad))
+                        secret, action.toByteArray(), aad))
                     socket.frame(frame("control").put("phone", peer).put("seq", seq)
                         .put("box", WatchPartyWire.encodeUrl(encrypted)))
                     h.pump()
@@ -1037,6 +1038,7 @@ class WatchPartyClientSessionTest {
                     assertEquals(seq, ack.getInt("seq"))
                     assertEquals(accepted, ack.getBoolean("ok"))
                     assertEquals(WatchPartyPhone.Phase.LINKED, h.session.phone.value?.phase)
+                    return ack
                 }
                 val delivered = mutableListOf<String>()
                 fun player(video: String): WatchPartyPlayer {
@@ -1051,6 +1053,7 @@ class WatchPartyClientSessionTest {
                 send(1, false)
                 val first = player("A".repeat(43))
                 h.session.attach(first)
+                assertEquals(WatchPartyWire.browse, h.acknowledge(socket, 1))
                 advanceTimeBy(800); send(2, true)
                 h.session.detach(first)
                 advanceTimeBy(800); send(3, false)
@@ -1059,6 +1062,30 @@ class WatchPartyClientSessionTest {
                 h.session.detach(first)
                 advanceTimeBy(800); send(4, true)
                 assertEquals(listOf("A".repeat(43), "B".repeat(43)), delivered)
+                val picks = mutableListOf<WatchPartyPhone.Choice>()
+                next.tv = { stamp ->
+                    WatchPartyPhone.TV(stamp.generation, WatchPartyPhone.TV.State.PAUSED, 1200, 60000,
+                        listOf(WatchPartyPhone.Track(47, "fr", "", false)), emptyList(), true) { choice, admitted ->
+                        if (admitted()) { picks += choice; true } else false
+                    }
+                }
+                fun read(seq: Int): String {
+                    val ack = send(seq, true, "tvStatus")
+                    val sealed = java.util.Base64.getUrlDecoder().decode(ack.getString("box"))
+                    val aad = "vortx/watch-party/phone/status/v1\n${SessionValues.generation}\n$peer\n$seq".toByteArray()
+                    val clear = checkNotNull(com.vortx.android.sync.VortXCrypto.aesGcmOpenCombined(secret, sealed, aad))
+                    return JSONObject(clear.decodeToString()).getString("menu")
+                }
+                advanceTimeBy(800)
+                val old = read(5)
+                h.session.detach(next)
+                h.session.attach(next)
+                advanceTimeBy(800); send(6, false, "pick:$old:a00")
+                advanceTimeBy(800)
+                val menu = read(7)
+                advanceTimeBy(800); send(8, true, "pick:$menu:a00")
+                assertEquals(listOf(WatchPartyPhone.Choice.Audio(47)), picks)
+                assertEquals(2, delivered.size)
                 h.session.ownerChanged()
                 assertNull(h.session.phone.value)
             } finally { secret.fill(0) }

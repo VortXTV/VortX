@@ -102,6 +102,7 @@ import com.vortx.android.party.WatchPartyChat
 import com.vortx.android.party.WatchPartyClientSession
 import com.vortx.android.party.WatchPartyOwnerStamp
 import com.vortx.android.party.WatchPartyPanel
+import com.vortx.android.party.WatchPartyPhone
 import com.vortx.android.party.WatchPartyPlayer
 import com.vortx.android.party.WatchPartyRoom
 import com.vortx.android.party.WatchPartyWaiting
@@ -2007,7 +2008,7 @@ fun PlayerScreen(
     // A track the player already shows: one of the file's own, or a subtitle file the app mounted earlier in this
     // load (picked again from its row). Null means subtitles are off. [select] is the viewer's pick: the timing
     // host runs it after the delay of the subtitle before it is reset (H6), never ahead of the mount.
-    fun mountShownSubtitleTiming(track: PlayerTrack?, select: () -> Unit = {}) {
+    fun mountShownSubtitleTiming(track: PlayerTrack?, admit: () -> Boolean = { true }, select: () -> Unit = {}) {
         if (track == null) {
             subtitleTimingHost.subtitleOff()
             return
@@ -2021,13 +2022,13 @@ fun PlayerScreen(
             else -> SubtitleKind.ADDON
         }
         subtitlePoolScope.launch {
-            if (!withCurrentSubtitleOwner { latestSubtitleEngine === engine }) return@launch
+            if (!withCurrentSubtitleOwner { latestSubtitleEngine === engine && admit() }) return@launch
             subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
             subtitleTimingHost.mount(key, kind, eligible = mountedKey != null, record = savedSubtitleTiming(key),
-                request = null) { select() }
+                request = null, admit = admit) { if (admit()) select() }
         }
     }
-    fun selectPrimarySubtitle(id: Int?) {
+    fun selectPrimarySubtitle(id: Int?, admit: () -> Boolean = { true }) {
         cancelAutomaticPoolSelection()
         cancelAddonSubtitlePreparation()
         showControls()
@@ -2041,7 +2042,50 @@ fun PlayerScreen(
             mountShownSubtitleTiming(null)
             return
         }
-        mountShownSubtitleTiming(track) { engine.selectSubtitleTrack(id) }
+        mountShownSubtitleTiming(track, admit) { engine.selectSubtitleTrack(id) }
+    }
+    fun selectPlaybackAudio(id: Int) {
+        val track = engine.state.value.audioTracks.firstOrNull { it.id == id } ?: return
+        showControls()
+        if (sourceSwitchState.pendingSwitch?.automatic == true) {
+            sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)
+            sourceSwitchState = sourceSwitchState.copy(pendingSwitch = null, errorMessage = null)
+        }
+        cancelAutomaticPoolSelection()
+        trackSelectionPhases = trackSelectionPhases.holdAudio().copy(
+            audioChoice = TrackChoice(id, R.string.track_reason_manual))
+        val intent = PlaybackAudioIntent.fromTrack(track)
+        admission.holdAudio(intent)
+        engine.selectAudioTrack(id)
+        currentOnAudioIntentChanged(intent)
+    }
+
+    // Keep the callbacks on the current mount. A subtitle timing operation must recheck the
+    // same phone grant and track list after any suspension, before the engine sees the pick.
+    SideEffect {
+        partyPlayer.tv = read@{ original ->
+            if (!television || partyPanelOpen || controlsLocked || stillWatchingPrompt || showSkipEditor ||
+                castChooserOpen || controlSheet.value != ControlSheet.NONE || subtitleTimingUi.ear != null ||
+                currentPartyOwner() != original || currentChatAccess(original)?.device != WatchPartyChat.Device.TV ||
+                partyPublisher.get() == null || engineHolder.get() !== engine || poolLoadingId != null ||
+                addonSubtitlePreparationJob?.isActive == true || currentPlayable.serverAccessEnded()) return@read null
+            val intent = playbackIntent.snapshot()
+            val current = engine.state.value
+            if (intent.sourceTerminal || intent.blockers.isNotEmpty() || current.hasError || current.hasEnded ||
+                current.audioTracks != playerState.audioTracks || current.subtitleTracks != playerState.subtitleTracks)
+                return@read null
+            phoneTVSnapshot(original.generation, engine, current) { choice, admitted ->
+                withCurrentSubtitleOwner {
+                    if (!admitted()) return@withCurrentSubtitleOwner false
+                    when (choice) {
+                        is WatchPartyPhone.Choice.Audio -> selectPlaybackAudio(choice.id)
+                        is WatchPartyPhone.Choice.Subtitle -> selectPrimarySubtitle(choice.id, admitted)
+                        WatchPartyPhone.Choice.Off -> selectPrimarySubtitle(null, admitted)
+                    }
+                    true
+                }
+            }
+        }
     }
     DisposableEffect(playbackSessionKey, engine, currentPoolEpoch) {
         val observedEpoch = currentPoolEpoch
@@ -3952,21 +3996,7 @@ fun PlayerScreen(
                 }
             },
             onSeekBy = seekByFromChrome,
-            onSelectAudio = selectAudio@{ id ->
-                val track = engine.state.value.audioTracks.firstOrNull { it.id == id } ?: return@selectAudio
-                showControls()
-                if (sourceSwitchState.pendingSwitch?.automatic == true) {
-                    sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)
-                    sourceSwitchState = sourceSwitchState.copy(pendingSwitch = null, errorMessage = null)
-                }
-                cancelAutomaticPoolSelection()
-                trackSelectionPhases = trackSelectionPhases.holdAudio().copy(
-                    audioChoice = TrackChoice(id, R.string.track_reason_manual))
-                val intent = PlaybackAudioIntent.fromTrack(track)
-                admission.holdAudio(intent)
-                engine.selectAudioTrack(id)
-                currentOnAudioIntentChanged(intent)
-            },
+            onSelectAudio = ::selectPlaybackAudio,
             onSelectSubtitle = ::selectPrimarySubtitle,
             onSetSpeed = ::setPlayerSpeed,
             onSelectScaleMode = ::setPlayerScaleMode,
@@ -4340,6 +4370,29 @@ fun PlayerScreen(
             }
         }
     }
+}
+
+private fun phoneTVSnapshot(
+    load: String, engine: PlayerEngine, current: PlayerState,
+    select: (WatchPartyPhone.Choice, () -> Boolean) -> Boolean,
+): WatchPartyPhone.TV {
+    val state = when {
+        current.isBuffering -> WatchPartyPhone.TV.State.BUFFERING
+        current.isPaused -> WatchPartyPhone.TV.State.PAUSED
+        else -> WatchPartyPhone.TV.State.PLAYING
+    }
+    fun track(item: PlayerTrack, selected: Boolean) = WatchPartyPhone.Track(
+        item.id, item.lang, item.title, selected, item.forced, item.disposition.commentary,
+        item.disposition.described, item.disposition.sdh || item.disposition.hearingImpaired)
+    val audio = current.audioTracks.map { track(it, it.selected) }
+    val secondary = if (engine.secondarySubtitleAvailable) engine.secondarySubtitleId else -1
+    val primary = if (engine.secondarySubtitleAvailable) engine.primarySubtitleId else null
+    val external = engine.hasUnlistedPrimarySubtitle
+    val subtitles = current.subtitleTracks.filter { it.id != secondary }.map {
+        track(it, !external && (if (primary != null) it.id == primary else it.selected))
+    }
+    return WatchPartyPhone.TV(load, state, current.positionMs, current.durationMs, audio,
+        subtitles, !external && subtitles.none { it.selected }, select)
 }
 
 /** Key the publisher to its actual mount. A retired callback cannot target the next episode. */

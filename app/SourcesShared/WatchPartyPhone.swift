@@ -3,7 +3,7 @@ import Foundation
 import Security
 
 /// One optional phone on an already authenticated, chat-enabled socket. The browser
-/// receives only a wrapped chat key. It never receives the playback key or playhead.
+/// never receives the playback key. Only a host-approved TV can return a sealed status.
 @MainActor
 final class WatchPartyPhone {
     enum Command: String {
@@ -22,6 +22,82 @@ final class WatchPartyPhone {
                 let target = min(current + 10, limit, 86_400)
                 return seekable && target > current ? target : nil
             }
+        }
+    }
+
+    enum Choice: Equatable { case audio(Int), subtitle(Int), off }
+
+    struct Track: Equatable, CustomStringConvertible {
+        var description: String { "PhoneTrack(<private>)" }
+        let id: Int
+        let language: String
+        let title: String
+        let selected: Bool
+        var forced = false
+
+        // Never forward a raw label. A title can be a local file name or a signed address.
+        var row: [Any] {
+            let prefix = String(language.lowercased().prefix { $0 != "-" && $0 != "_" })
+            let code = (2...3).contains(prefix.utf8.count) && prefix.utf8.allSatisfy { (97...122).contains($0) }
+            let name = title.lowercased()
+            var flags = selected ? 1 : 0
+            if name.contains("commentary") { flags |= 2 }
+            if forced || name.contains("forced") { flags |= 4 }
+            if name.contains("audio description") { flags |= 8 }
+            if name.contains("sdh") || name.contains("hearing impaired") { flags |= 16 }
+            return [code ? prefix : "und", flags]
+        }
+    }
+
+    struct TV {
+        enum State: String { case playing, paused, buffering }
+        let load: UUID
+        let state: State
+        let position: Int64
+        let duration: Int64
+        let audio: [Track]
+        let subtitles: [Track]
+        let off: Bool
+        let select: @MainActor (Choice) -> Bool
+
+        var available: Bool {
+            (1...86_400_000).contains(duration) && position >= 0 && position < duration &&
+                audio.filter(\.selected).count <= 1 && subtitles.filter(\.selected).count <= (off ? 0 : 1)
+        }
+    }
+
+    private struct Menu {
+        let token: String
+        let load: UUID
+        let audio: [Track]
+        let subtitles: [Track]
+        let off: Bool
+        let expires: Double
+        let wall: Date
+
+        static func choices(_ tracks: [Track]) -> [Track] {
+            let groups = Dictionary(grouping: tracks, by: \.id)
+            let allowed = tracks.filter { $0.id >= 0 && groups[$0.id]?.count == 1 }
+            var result = Array(allowed.prefix(20))
+            if let selected = allowed.dropFirst(20).first(where: \.selected) { result[19] = selected }
+            return result
+        }
+
+        func current(_ tv: TV, now: Double) -> Bool {
+            now < expires && Date() < wall && tv.available && load == tv.load && off == tv.off &&
+                audio == tv.audio && subtitles == tv.subtitles
+        }
+
+        func choice(_ command: String) -> Choice? {
+            guard command.hasPrefix("pick:\(token):") else { return nil }
+            let row = command.suffix(3)
+            if row == "off" { return .off }
+            guard row.first == "a" || row.first == "s",
+                  row.suffix(2).utf8.allSatisfy({ (48...57).contains($0) }),
+                  let index = Int(row.suffix(2)) else { return nil }
+            let choices = Self.choices(row.first == "a" ? audio : subtitles)
+            guard choices.indices.contains(index) else { return nil }
+            return row.first == "a" ? .audio(choices[index].id) : .subtitle(choices[index].id)
         }
     }
 
@@ -55,6 +131,7 @@ final class WatchPartyPhone {
         let data: Data
         fileprivate let id = UUID()
         fileprivate let cancellation: Bool
+        fileprivate let status: Bool
         var description: String { "WatchPartyPhoneFrame(<private>)" }
     }
 
@@ -66,6 +143,8 @@ final class WatchPartyPhone {
     private let perform: (Command) -> Bool
     private let send: (Outbound) -> Void
     private let show: (View?) -> Void
+    private let tv: (@MainActor () -> TV?)?
+    private var menu: Menu?
     private var pair: String?
     private var pairingKey: SymmetricKey?
     private var member: String?
@@ -76,12 +155,14 @@ final class WatchPartyPhone {
     private var lastTime = 0.0
     private var sequence: Int64 = 0
     private var lastCommand: Double?
+    private var advertisement: UUID?
     private var writing: UUID?
     private var dispatched = false
 
     init?(roomID: String, roomGeneration: String, roomKey: Data, now: @escaping () -> Double,
           access: @escaping () -> Access?, perform: @escaping (Command) -> Bool,
-          send: @escaping (Outbound) -> Void, show: @escaping (View?) -> Void) {
+          send: @escaping (Outbound) -> Void, show: @escaping (View?) -> Void,
+          tv: (@MainActor () -> TV?)? = nil) {
         guard roomKey.count == 32, Self.decode(roomID, lengths: 32...32) != nil,
               Self.decode(roomGeneration, lengths: 22...128) != nil else { return nil }
         room = roomID
@@ -93,6 +174,7 @@ final class WatchPartyPhone {
         self.perform = perform
         self.send = send
         self.show = show
+        self.tv = tv
     }
 
     func start() {
@@ -128,6 +210,7 @@ final class WatchPartyPhone {
               "code": code, "remote": remote, "box": Self.encode(combined)])
     }
 
+    func forgetTV() { menu = nil }
     func dismiss() { if view?.state != .linked { cancel() } }
     func update() { if pair != nil { _ = valid() } }
     func cancel() { clear(revoke: true) }
@@ -154,7 +237,9 @@ final class WatchPartyPhone {
         deadline = 0
         wallDeadline = .distantPast
         sequence = 0
+        forgetTV()
         lastCommand = nil
+        advertisement = nil
         writing = nil
         dispatched = false
         view?.code = nil
@@ -171,10 +256,13 @@ final class WatchPartyPhone {
         show(view)
     }
 
-    private func emit(_ fields: [String: Any], cancellation: Bool = false) {
+    private func emit(_ fields: [String: Any], cancellation: Bool = false, status: Bool = false,
+                      advertise: Bool = false) {
         guard let bytes = try? JSONSerialization.data(withJSONObject: fields) else { return }
-        let frame = Outbound(data: bytes, cancellation: cancellation)
-        if !cancellation { writing = frame.id; dispatched = false }
+        let frame = Outbound(data: bytes, cancellation: cancellation, status: status)
+        // The browser can send Play as soon as approval arrives, before this optional notice is sent.
+        if advertise { advertisement = frame.id }
+        else if !cancellation { writing = frame.id; dispatched = false }
         send(frame)
     }
 
@@ -182,7 +270,14 @@ final class WatchPartyPhone {
     /// allowed even after local consent is withdrawn. Every other grant is checked again.
     func maySend(_ frame: Outbound) -> Bool {
         if frame.cancellation { return true }
+        if frame.id == advertisement {
+            advertisement = nil
+            return view?.state == .linked && view?.remote == true && valid()
+        }
         guard frame.id == writing, !dispatched, valid() else { return false }
+        if frame.status {
+            guard let menu, let fresh = tv?(), menu.current(fresh, now: lastTime), valid() else { return false }
+        }
         dispatched = true
         return true
     }
@@ -232,6 +327,9 @@ final class WatchPartyPhone {
             writing = nil
             if !remote.boolValue { pairingKey = nil }
             display(.linked, remote: remote.boolValue)
+            if remote.boolValue, tv != nil, valid() {
+                emit(["kind": "chat.phone.tv", "pair": pair, "phone": member], advertise: true)
+            }
         case "chat.phone.control":
             guard view?.state == .linked, view?.remote == true, owner?.host == true,
                   let member, fields.count == 5, fields["phone"] as? String == member,
@@ -241,23 +339,57 @@ final class WatchPartyPhone {
             sequence = next
             let timely = lastCommand.map { lastTime - $0 >= 750 } ?? true
             lastCommand = lastTime
-            let accepted = timely && perform(command)
+            let previous = menu
+            forgetTV()
+            var result: [String: Any] = ["kind": "chat.phone.result", "pair": pair, "phone": member, "seq": next]
+            if let verb = Command(rawValue: command) {
+                result["ok"] = timely && perform(verb)
+            } else if command == "tvStatus" {
+                let box = timely ? status(phone: member, sequence: next) : nil
+                result["ok"] = box != nil
+                result["box"] = box
+            } else if command.utf8.count == 31, command.hasPrefix("pick:") {
+                if timely, let previous, let choice = previous.choice(command), let fresh = tv?(),
+                   valid(), previous.current(fresh, now: lastTime) {
+                    result["ok"] = fresh.select(choice)
+                } else { result["ok"] = false }
+            } else { cancel(); return }
             guard self.pair == pair, valid() else { return }
-            emit(["kind": "chat.phone.result", "pair": pair, "phone": member, "seq": next, "ok": accepted])
+            emit(result, status: result["box"] != nil)
         case "chat.phone.off":
             if fields.count == 2 { clear(revoke: false) }
         default: return
         }
     }
 
-    private func open(_ box: String, phone: String, sequence: Int64) -> Command? {
+    private func status(phone: String, sequence: Int64) -> String? {
+        guard let pairingKey, let fresh = tv?(), fresh.available, valid() else { return nil }
+        var bytes = Data(count: 16)
+        guard bytes.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }) == errSecSuccess
+        else { return nil }
+        let offer = Menu(token: Self.encode(bytes), load: fresh.load, audio: fresh.audio, subtitles: fresh.subtitles,
+                         off: fresh.off, expires: lastTime + 15_000, wall: Date().addingTimeInterval(15))
+        let audio = Menu.choices(fresh.audio), subtitles = Menu.choices(fresh.subtitles)
+        let payload: [String: Any] = ["menu": offer.token, "state": fresh.state.rawValue,
+            "position": fresh.position, "duration": fresh.duration, "off": fresh.off,
+            "audio": audio.map(\.row), "subtitles": subtitles.map(\.row),
+            "more": audio.count < fresh.audio.count || subtitles.count < fresh.subtitles.count]
+        let aad = Data("vortx/watch-party/phone/status/v1\n\(generation)\n\(phone)\n\(sequence)".utf8)
+        guard var clear = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        defer { clear.resetBytes(in: 0..<clear.count) }
+        guard clear.count <= 740, let sealed = try? AES.GCM.seal(clear, using: pairingKey, authenticating: aad).combined
+        else { return nil }
+        menu = offer
+        return Self.encode(sealed)
+    }
+
+    private func open(_ box: String, phone: String, sequence: Int64) -> String? {
         let aad = Data("vortx/watch-party/phone/control/v1\n\(generation)\n\(phone)\n\(sequence)".utf8)
-        guard let pairingKey, let bytes = Self.decode(box, lengths: 43...50),
+        guard let pairingKey, let bytes = Self.decode(box, lengths: 43...79),
               let sealed = try? AES.GCM.SealedBox(combined: bytes),
               var clear = try? AES.GCM.open(sealed, using: pairingKey, authenticating: aad) else { return nil }
         defer { clear.resetBytes(in: 0..<clear.count) }
-        guard let text = String(data: clear, encoding: .utf8) else { return nil }
-        return Command(rawValue: text)
+        return String(data: clear, encoding: .utf8)
     }
 
     private static func integer(_ value: Any?) -> Int64? {

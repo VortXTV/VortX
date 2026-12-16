@@ -4314,13 +4314,7 @@ struct TVPlayerView: View {
                 OptionRow(label: "Remove") { PlaybackTitleQueue.shared.remove(id); openPanel(.queue) }
             ]
         case .audio:
-            var rows = groupedTrackRows(audioTracks) { id in
-                suppressRapidBufferingRecovery(reason: "user audio track")
-                optimisticSelect(type: "audio", id: id); coordinator.player?.setAudioTrack(id); refreshTracksSoon()
-                if let track = audioTracks.first(where: { $0.id == id && $0.isSelectable }) {
-                    rememberSeriesAudio(track.lang, explicit: true)
-                }
-            }
+            var rows = groupedTrackRows(audioTracks) { id in selectPlaybackAudio(id) }
             // Keep the drill-in reachable on AVPlayer so its unsupported session presets are explicit.
             // Track selection itself remains unchanged on both engines.
             rows.append(OptionRow(label: String(localized: "Audio Settings"), detail: "›") { openPanel(.audioSettings) })
@@ -9883,6 +9877,14 @@ struct TVPlayerView: View {
         }
     }
 
+    private func selectPlaybackAudio(_ id: Int) {
+        suppressRapidBufferingRecovery(reason: "user audio track")
+        optimisticSelect(type: "audio", id: id); coordinator.player?.setAudioTrack(id); refreshTracksSoon()
+        if let track = audioTracks.first(where: { $0.id == id && $0.isSelectable }) {
+            rememberSeriesAudio(track.lang, explicit: true)
+        }
+    }
+
     private func selectPrimarySubtitleTrack(_ id: Int, language: String) {
         invalidateSubtitleAlignmentPresentation()
         if let player = coordinator.player, let local = infusePreviewTracks.file(id, on: player) {
@@ -14612,7 +14614,8 @@ struct TVPlayerView: View {
                 return WatchPartyCatalog.card(meta, overview: matching?.description, artwork: matching?.poster,
                                               stream: curSourceStream)
             }, performControl: { watchPartyOwner.generation == id && applyWatchPartyControl($0) },
-               performPhoneControl: { watchPartyOwner.generation == id && applyWatchPartyPhoneCommand($0) })
+               performPhoneControl: { watchPartyOwner.generation == id && applyWatchPartyPhoneCommand($0) },
+               phoneTV: { watchPartyOwner.generation == id ? watchPartyPhoneTV() : nil })
         guard watchPartyOwner.generation == id else { return false }
         guard model.owns(id) else {
             watchPartyOwner.reset()
@@ -14683,6 +14686,51 @@ struct TVPlayerView: View {
               currentWatchPartyContext() != nil,
               position.isFinite, position >= 0, position <= 86_400 else { return }
         watchPartyModel?.send(action, positionMs: Int64((position * 1_000).rounded()))
+    }
+
+    /// Report the engine's confirmed tracks, never the local picker's optimistic checkmarks.
+    private func watchPartyPhoneTV() -> WatchPartyPhone.TV? {
+        guard watchPartyModel?.isHost == true, let context = currentWatchPartyContext(),
+              watchPartyScenePhase == .active, !showWatchParty, !showStats, acceptsPlayerCommand(),
+              downloadedPlayback == nil, !watchPartyOwner.applyingRemote, engineSurfaceTransfer == nil,
+              subtitleAlignmentPresentation == nil, subtitleLoadingURL == nil, pendingSubtitleReapply == nil,
+              currentTime.isFinite, duration.isFinite, currentTime >= 0, currentTime < duration,
+              duration <= 86_400, let player = coordinator.player else { return nil }
+        let tracks = player.audioAndSubtitleTracks()
+        let secondary = player.supportsSecondarySubtitles ? player.secondarySubtitleID : -1
+        let primary = player.supportsSecondarySubtitles ? player.primarySubtitleID : nil
+        let external = player.alignedExternalSubtitle != nil
+        let audio = tracks.audio.filter(\.isSelectable).map { track in
+            WatchPartyPhone.Track(id: track.id, language: track.lang, title: track.title, selected: track.selected)
+        }
+        let subtitles = tracks.subtitles.filter { $0.isSelectable && $0.id != secondary }.map { track in
+            WatchPartyPhone.Track(id: track.id, language: track.lang, title: track.title,
+                                  selected: !external && (primary.map { $0 == track.id } ?? track.selected),
+                                  forced: track.forced)
+        }
+        let state: WatchPartyPhone.TV.State = buffering ? .buffering : (playbackDeadlineClock.isPaused ? .paused : .playing)
+        return .init(load: context.localOwnerGeneration, state: state, position: Int64(currentTime * 1_000),
+                     duration: Int64(duration * 1_000), audio: audio, subtitles: subtitles,
+                     off: !external && !subtitles.contains(where: \.selected)) { [weak player] choice in
+            guard let player, player === coordinator.player, currentWatchPartyContext() == context,
+                  watchPartyModel?.isHost == true, acceptsPlayerCommand(), !showWatchParty,
+                  !watchPartyOwner.applyingRemote, engineSurfaceTransfer == nil else { return false }
+            refreshTracks()
+            noteInteraction()
+            switch choice {
+            case .audio(let id):
+                guard audioTracks == tracks.audio else { return false }
+                selectPlaybackAudio(id)
+            case .subtitle(let id):
+                guard subtitleTracks == tracks.subtitles,
+                      let track = subtitleTracks.first(where: { $0.id == id && $0.isSelectable }) else { return false }
+                selectPrimarySubtitleTrack(id, language: langName(track.lang))
+            case .off:
+                guard subtitleTracks == tracks.subtitles else { return false }
+                selectPrimarySubtitleTrack(-1, language: "off")
+            }
+            return true
+        }
     }
 
     /// A paired phone uses the same local host controls as the Siri Remote.

@@ -886,7 +886,10 @@ private fun PartyChatPhone(session: WatchPartyClientSession, view: WatchPartyPho
                         if (deciding) {
                             Text(checkNotNull(view.code), style = MaterialTheme.typography.headlineMedium)
                             Text("Only approve if you see these digits on your phone. The phone can read and send new chat messages.")
-                            if (view.host && session.canControlPhone()) Text("Controls let this phone play, pause or skip during this party, including future episodes. Controls wait while you browse.")
+                            if (view.host && session.canControlPhone()) {
+                                Text(if (view.television) "This phone can see playback time, play, pause, skip and change TV audio and subtitles during this party, including future episodes. Controls wait while you browse."
+                                    else "Controls let this phone play, pause or skip during this party, including future episodes. Controls wait while you browse.")
+                            }
                             Text("${view.secondsLeft} seconds left.")
                             GlassButton(onClick = { session.approvePhone(view.ticket, controls = false) },
                                 modifier = Modifier.fillMaxWidth()) { Text(if (view.host) "Chat only" else "Allow chat") }
