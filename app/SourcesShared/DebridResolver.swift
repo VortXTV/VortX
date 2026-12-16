@@ -2859,6 +2859,9 @@ final class DebridCacheAwareness: ObservableObject {
     /// Monotonic request fences: cancellation is advisory, so an older provider result must also prove that
     /// it belongs to the newest torrent/usenet refresh before it may publish cache state.
     private var cacheGeneration: UInt64 = 0
+    /// A transient sample for the current list. Never retain file names in the badge cache.
+    var observeFileHits: (([String: (service: DebridService, files: [DebridFile])]) -> Void)?
+    var fileHitGeneration: UInt64 { cacheGeneration }
     private var usenetGeneration: UInt64 = 0
     private var task: Task<Void, Never>?
     private var usenetTask: Task<Void, Never>?
@@ -2928,6 +2931,7 @@ final class DebridCacheAwareness: ObservableObject {
                   self.cacheGeneration == generation,
                   CredentialScopeRegistry.shared.isCurrent(capture) else { return }
             guard case let .success(result) = outcome else { return }
+            if revision == DebridKeys.shared.revision, !result.isEmpty { self.observeFileHits?(result) }
             // Commit the queried set ONLY after a real result, so a failed/cancelled check leaves
             // lastQueried untouched and the next refresh re-hits the provider instead of being deduped away.
             self.lastQueried = hashes

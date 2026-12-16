@@ -1,6 +1,32 @@
 import Foundation
 import Combine
 
+/// Compare only unambiguous, provider-confirmed single videos from the visible list.
+/// A pack hit or an add-on claim cannot stand in for an individual file.
+private enum SourceCacheObservation {
+    static func rows(_ groups: [CoreStreamSourceGroup], hits: [String: (service: DebridService, files: [DebridFile])],
+                     episode: DebridEpisode?) -> [(String, Int)]? {
+        var rows: [(String, Int)] = []
+        var remaining = 4096
+        for group in groups {
+            guard group.streams.count <= remaining else { return nil }
+            remaining -= group.streams.count
+            for row in group.streams where row.isTorrent && row.url == nil && row.fileIdx == nil && !row.isYouTubeTrailer {
+                guard let value = row.infoHash, value.utf8.count == 40, value.utf8.allSatisfy({
+                    (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+                }) else { continue }
+                let hash = value.lowercased()
+                guard let hit = hits[hash], hit.service == .torBox, hit.files.count == 1,
+                      let file = hit.files.first, file.name.utf8.count <= 1024, file.shortName.utf8.count <= 1024,
+                      DebridResolve.verifiedFile(hit.files, episode: episode) != nil else { continue }
+                let height = StreamRanking.knownResolution(file.shortName.isEmpty ? file.name : file.shortName) ?? 0
+                rows.append((hash, height == 4000 ? 2160 : height))
+            }
+        }
+        return rows
+    }
+}
+
 /// Owns a detail screen's ENTIRE source-list pipeline off the SwiftUI render path:
 /// snapshot -> merge (TorBox search + Singularity) -> tombstone subtraction -> direct-links filter ->
 /// StreamRanking, all coalesced and run OFF the main thread, publishing ONE immutable ranked result
@@ -333,6 +359,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         self.singularity = singularity
         self.mediaServers = mediaServers
         self.debridCache = debridCache
+        debridCache.observeFileHits = { [weak self] in self?.observeFileHits($0) }
         self.jsProvider = jsProvider
         // Deliver after @Published's willSet, then read the current-credential snapshot. Queued
         // emissions cannot restore another account's retained cache facts. No new provider requests.
@@ -468,6 +495,40 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             auxiliaryContentToken: SourceIndexIdentity.validatedTarget(context.auxiliaryTarget)?.contentID,
             mediaServerTargetToken: context.mediaServerTarget?.token
         )
+    }
+
+    /// Sample before the cache publication schedules another rank. Never wait for a sample.
+    private func observeFileHits(_ hits: [String: (service: DebridService, files: [DebridFile])]) {
+        guard VXProbe.enabled, SourceDecisions.settlementEnabled, hits.count <= 4096,
+              let core, let debridCache, let title = context.titleMatch, !context.isKids,
+              let signature = publishedSignature, pendingSignature == nil,
+              signature == currentPlaybackSignature(context: livePlaybackContext(pin: context.pin)),
+              publishedIdentity == outputIdentity(for: context) else { return }
+        let episode: DebridEpisode?
+        if context.streamId != nil {
+            guard let season = title.season, season >= 0, let number = title.episode, number > 0 else { return }
+            episode = DebridEpisode(season: season, episode: number)
+        } else {
+            guard title.season == nil, title.episode == nil else { return }
+            episode = nil
+        }
+        let target = PlaybackMutationTarget.capture(core: core)
+        let revision = DebridKeys.shared.revision
+        let generation = self.generation, cacheGeneration = debridCache.fileHitGeneration
+        let rows = publishedGroups, pending = publishedSettlement != .settledAll
+        let deadline = publishedSettlement == .settledDeadline
+        Task { [weak self, weak core, weak debridCache] in
+            let message = await Task.detached(priority: .utility) {
+                guard let facts = SourceCacheObservation.rows(rows, hits: hits, episode: episode) else { return nil as String? }
+                return SourceDecisions.observe(facts, pending: pending, deadline: deadline)
+            }.value
+            guard let message, let self, let core, let debridCache, VXProbe.enabled, SourceDecisions.settlementEnabled,
+                  self.generation == generation, self.core === core, self.debridCache === debridCache,
+                  self.publishedIdentity == self.outputIdentity(for: self.context),
+                  core.streamsEpoch == signature.streamsEpoch, debridCache.fileHitGeneration == cacheGeneration,
+                  DebridKeys.shared.revision == revision, target.stillOwnsCurrentContext(core: core) else { return }
+            VXProbe.log("sources", message)
+        }
     }
 
     // MARK: Rebuild (coalesced entry; snapshot on main, assemble off-main, publish once)

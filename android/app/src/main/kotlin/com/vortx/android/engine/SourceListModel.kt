@@ -231,6 +231,16 @@ class SourceListModel(
     /// Stop the coalescer. The TorBox / Singularity sources own their own scopes (close them separately).
     fun close() { job?.cancel() }
 
+    /** Read existing contributor receipts without waiting or starting any work. */
+    internal fun observationSettled(sample: SourceListState): Boolean {
+        val tb = torbox ?: return false
+        val sing = singularity ?: return false
+        val js = communityJs
+        return state.value === sample && sourceAssemblySettledForTarget(sample, sample.requestGeneration, sample.streamId,
+            tb.settlement.value, sing.settlement.value, tb.epoch, sing.epoch, js?.epoch?.value ?: 0,
+            js?.settled?.value ?: true, rawGroups.value.hashCode(), mediaServerGroups.value.hashCode())
+    }
+
     /**
      * Wait until the target's unified list has been assembled after both asynchronous contributor lanes settle.
      * The outer deadline is unconditional; on timeout the freshest target-scoped snapshot is returned, never a

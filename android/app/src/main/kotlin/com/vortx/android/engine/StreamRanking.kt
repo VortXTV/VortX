@@ -1534,7 +1534,7 @@ object StreamRanking {
 
     /// The parsed resolution when the text carries a recognizable token, null when none. Mirrors Apple
     /// `knownResolution`.
-    private fun knownResolution(t: String): Int? {
+    internal fun knownResolution(t: String): Int? {
         explicitResolution(t)?.let { return it }
         if (boundedMatch(t, "4k") || boundedMatch(t, "uhd")) return 4000
         return null

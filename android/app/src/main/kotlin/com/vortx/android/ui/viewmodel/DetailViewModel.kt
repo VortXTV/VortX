@@ -12,6 +12,7 @@ import com.vortx.android.debrid.CloudLibraryComparison
 import com.vortx.android.debrid.LibrarySourceCheck
 import com.vortx.android.debrid.cloudLibraryFile
 import com.vortx.android.debrid.DebridCoordinator
+import com.vortx.android.debrid.DebridFileSelection
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.debrid.DebridResolver
@@ -44,6 +45,7 @@ import com.vortx.android.engine.serverEpisode
 import com.vortx.android.engine.TvSeriesPlan
 import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.automaticSuccessor
+import com.vortx.android.engine.SourceDecisions
 import com.vortx.android.engine.SourceListModel
 import com.vortx.android.engine.VortxRankingShadow
 import com.vortx.android.engine.PlayerSourceOrder
@@ -333,6 +335,32 @@ internal data class DebridCacheEvidence(
 ) {
     override fun toString(): String = "DebridCacheEvidence(<transient>)"
     val hashes: Set<String> get() = torrentServices.keys
+}
+
+/** Use only a verified, single video in a confirmed transfer. A pack hit alone proves no file. */
+private object SourceCacheObservation {
+    private val hashPattern = Regex("[0-9A-Fa-f]{40}")
+
+    fun rows(groups: List<StreamGroup>, hits: Map<String, DebridCoordinator.CacheHit>,
+             episode: DebridResolver.Episode?): List<Pair<String, Int>>? {
+        var remaining = 4096
+        val rows = ArrayList<Pair<String, Int>>()
+        for (group in groups) {
+            if (group.streams.size > remaining) return null
+            remaining -= group.streams.size
+            for (row in group.streams) {
+                if (!row.isTorrent || row.url != null || row.fileIdx != null || row.isYouTubeTrailer) continue
+                val hash = row.infoHash?.takeIf { it.length == 40 && hashPattern.matches(it) }?.lowercase() ?: continue
+                val hit = hits[hash]?.takeIf { it.service == DebridService.TOR_BOX } ?: continue
+                val file = hit.files.singleOrNull() ?: continue
+                if (file.id < 0 || file.size <= 0 || file.name.length > 1024 || file.shortName.length > 1024 ||
+                    !file.isVideo || DebridFileSelection.pick(hit.files, episode, null, requireEpisodeMatch = true) == null) continue
+                val height = StreamRanking.knownResolution(file.shortName.ifEmpty { file.name }) ?: 0
+                rows.add(hash to if (height == 4000) 2160 else height)
+            }
+        }
+        return rows
+    }
 }
 
 internal fun torrentServicesFromCacheHits(
@@ -2304,6 +2332,34 @@ class DetailViewModel(
                     sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, decorated))
                 }
                 torbox.retireWaitingEvidence(contentId, request.generation, credentialRevision, torrentServices.keys)
+                // Consume this already-completed round only. The result never gates a source or a retry.
+                if (!DiagnosticsLog.probeEnabled || !SourceDecisions.settlementEnabled || playbackOwner == null ||
+                    hits.size !in 1..4096 || ProfileStore.sharedOrNull()?.activeIsKids != false) return@launch
+                val sample = sourceModel.state.value
+                if (sample.requestGeneration != request.generation || sample.streamId != episodeId) return@launch
+                val target = when ((_meta.value as? UiState.Success)?.data?.type) {
+                    MediaType.MOVIE -> if (episodeId == null) null else return@launch
+                    MediaType.SERIES -> if (episodeId != null && season != null && season >= 0 &&
+                        episodeNum != null && episodeNum > 0) DebridResolver.Episode(season, episodeNum) else return@launch
+                    else -> return@launch
+                }
+                fun current() = sourceModel.state.value === sample && sourcesReady && isRouteAdmissionCurrent() &&
+                    episodeId == _selectedEpisodeId.value && cacheCheckGate.isCurrent(cacheGeneration) &&
+                    sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+                    PlaybackOwnerEpoch.isCurrent(playbackOwner) && debridKeys.isCurrent(owner) &&
+                    debridKeys.currentCredentialRevision() == credentialRevision &&
+                    DebridKeys.credentialRevision.value == cacheDisplayRevision &&
+                    sourcePublicationBridge.visibleGroups(request, sample.groups) === sample.groups
+                if (!current()) return@launch
+                val rawComplete = partySettlement.value === request
+                val message = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    val rows = SourceCacheObservation.rows(sample.groups, hits, target) ?: return@withContext null
+                    SourceDecisions.observe(rows, pending = !rawComplete || !sourceModel.observationSettled(sample),
+                        deadline = false)
+                }
+                if (message != null && current() && SourceDecisions.settlementEnabled) {
+                    DiagnosticsLog.probe("sources") { message }
+                }
             }
         }
     }
