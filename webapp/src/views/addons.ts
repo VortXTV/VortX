@@ -2,7 +2,7 @@ import type { Addon } from "../lib/types";
 import { mountAddonOrder } from "./addonOrderControls";
 import { CINEMETA_URL, communityListings, type CommunityListing } from "../lib/addon";
 import {
-  AddonEditUnavailable, addAddon, addonEditNotice, addonEditorKey, communityExclusions,
+  AddonEditUnavailable, addAddon, addonEditNotice, addonEditorKey, addonMembershipNotice, captureAddonRemoval, communityExclusions,
   installedUrls, isReviewedCommunityAddon, removeAddon, sourcePreferenceProfile,
 } from "../lib/store";
 import { actionOf, escapeHtml, httpUrl } from "../lib/dom";
@@ -12,7 +12,7 @@ import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from ".
 // The Add-ons surface: list installed add-ons, add new ones by transport URL, and HEALTH-CHECK each one
 // (the web twin of the Apple app's add-on status). Adding validates the manifest before persisting.
 
-type AddonsView = { ownerRevision: number; profileId: string; editorKey: string | null; onChanged: (checked?: Addon) => void };
+type AddonsView = { ownerRevision: number; profileId: string; editorKey: string | null; currentRemoval: (url: string) => boolean; onChanged: (checked?: Addon) => void };
 const views = new WeakMap<HTMLElement, AddonsView>();
 const delegatedHosts = new WeakSet<HTMLElement>();
 
@@ -41,15 +41,16 @@ export function renderAddons(host: HTMLElement, addons: Addon[], onChange: Addon
   const editorKey = canDisplaySavedPosters(ownerRevision) ? addonEditorKey() : null;
   const draft = editorKey && previous?.editorKey === editorKey && previous.ownerRevision === ownerRevision && previous.profileId === profileId
     ? host.querySelector<HTMLInputElement>("#addon-url")?.value : undefined;
-  views.set(host, { ownerRevision, profileId, editorKey, onChanged: onChange });
-  const notice = addonEditNotice() ?? (editorKey ? null : "Choose an available profile to manage add-ons.");
+  views.set(host, { ownerRevision, profileId, editorKey, currentRemoval: captureAddonRemoval(), onChanged: onChange });
+  const blocked = addonEditNotice() ?? (editorKey ? null : "Choose an available profile to manage add-ons.");
+  const notice = blocked ?? addonMembershipNotice();
   const allowed = new Set(installedUrls());
-  const rows = addons.filter((addon) => allowed.has(addon.transportUrl)).map(addonRow).join("");
+  const rows = addons.filter((addon) => allowed.has(addon.transportUrl)).map(addon => addonRow(addon, !notice)).join("");
   host.innerHTML = `
     <div class="addons">
       <div class="addons-head">
         <h1 class="page-title">Add-ons</h1>
-        <button class="chip" data-action="recheck-health"${notice ? " disabled" : ""}>Re-check all</button>
+        <button class="chip" data-action="recheck-health"${blocked ? " disabled" : ""}>Re-check all</button>
       </div>
       <p class="addon-intro">
         VortX web plays two kinds of source: <strong>direct HTTPS</strong> streams and
@@ -69,17 +70,17 @@ export function renderAddons(host: HTMLElement, addons: Addon[], onChange: Addon
       </form>
       <p class="addon-error" id="addon-error" role="alert"${notice ? "" : " hidden"}>${escapeHtml(notice ?? "")}</p>
       ${!notice && directoryViewer() ? directoryInvitation() : ""}
-      ${notice ? "" : '<section id="addon-order" aria-label="Add-on priority"></section>'}
+      ${blocked ? "" : '<section id="addon-order" aria-label="Add-on priority"></section>'}
       <div class="addon-list">${rows}</div>
     </div>`;
   const input = host.querySelector<HTMLInputElement>("#addon-url");
   if (input && draft !== undefined) input.value = draft;
   const order = host.querySelector<HTMLElement>("#addon-order");
   if (order) mountAddonOrder(order, addons);
-  if (!notice) void runHealthChecks(host);
+  if (!blocked) void runHealthChecks(host);
 }
 
-function addonRow(addon: Addon): string {
+function addonRow(addon: Addon, editable: boolean): string {
   const { manifest, transportUrl } = addon;
   // The reviewed manifest is already a successful health check. Its artwork may name a different host.
   const checked = isReviewedCommunityAddon(addon);
@@ -91,11 +92,11 @@ function addonRow(addon: Addon): string {
   const isCinemeta = transportUrl === CINEMETA_URL;
   const removeBtn = isCinemeta
     ? `<span class="chip chip-static">Default</span>`
-    : `<button class="chip" data-action="remove-addon" data-url="${escapeHtml(transportUrl)}">Remove</button>`;
+    : !editable ? "" : `<button class="chip" data-action="remove-addon" data-url="${escapeHtml(transportUrl)}">Remove</button>`;
   // Add-ons that expose a configuration page (debrid keys, catalog options) get a Configure link that
   // opens it in a new tab. Stremio signals this with manifest.behaviorHints.configurable.
   const configurable = (manifest as { behaviorHints?: { configurable?: boolean } }).behaviorHints?.configurable === true;
-  const configureBtn = configurable
+  const configureBtn = editable && configurable
     ? `<a class="chip" href="${escapeHtml(configureUrl(transportUrl))}" target="_blank" rel="noopener noreferrer">Configure</a>`
     : "";
   return `
@@ -169,7 +170,7 @@ export function wireAddons(host: HTMLElement): void {
   const setInstalling = (busy: boolean) => {
     installing = busy;
     const button = form?.querySelector<HTMLButtonElement>('button[type="submit"]');
-    if (button) button.disabled = busy || addonEditNotice() !== null;
+    if (button) button.disabled = busy || addonMembershipNotice() !== null;
   };
   if (view) wireDirectory(host, isCurrent, () => installing, setInstalling, view.onChanged);
   form?.addEventListener("submit", async (ev) => {
@@ -208,7 +209,7 @@ export function wireAddons(host: HTMLElement): void {
       || !canDisplaySavedPosters(live.ownerRevision) || !live.editorKey || live.editorKey !== addonEditorKey()) return;
     if (hit.action === "remove-addon") {
       const url = hit.node.dataset.url;
-      if (url && removeAddon(url, () => views.get(host) === live && sessionOwner().revision === live.ownerRevision
+      if (url && removeAddon(url, () => views.get(host) === live && live.currentRemoval(url) && sessionOwner().revision === live.ownerRevision
         && activeProfileId() === live.profileId)) {
         live.onChanged();
       }
@@ -255,7 +256,7 @@ function wireDirectory(host: HTMLElement, isCurrent: () => boolean, busy: () => 
   const { session } = sessionOwner();
   const accountCurrent = session && captureSessionOwnership(session);
   const current = () => {
-    if (!viewer || !section.isConnected || !isCurrent() || addonEditNotice() || (accountCurrent && !accountCurrent())) return false;
+    if (!viewer || !section.isConnected || !isCurrent() || addonMembershipNotice() || (accountCurrent && !accountCurrent())) return false;
     const now = directoryViewer();
     return now?.id === viewer.id && now.binding === viewer.binding;
   };

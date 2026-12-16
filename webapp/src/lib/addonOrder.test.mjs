@@ -464,6 +464,11 @@ test("native disabled providers never reach controls or search, and profile bind
     project("binding-b"); move(1);
     assert.equal(JSON.stringify(local()),original);
     show();pick("search");assert.deepEqual(names(),["Alpha","Charlie"]);
+    project("binding-c", {main:false});show();
+    assert.equal(find('[data-action="remove-addon"]'), null);
+    assert.equal(find("#addon-form button")?.disabled, true);
+    pick("search");move(1);show();pick("search");
+    assert.deepEqual(names(),["Charlie","Alpha"], "shared members retain personal order controls");
     for (const extra of [{pending:true},{locked:true},{kids:true}]) {
       project("binding-a",extra);
       show();assert.equal(panel(),null);

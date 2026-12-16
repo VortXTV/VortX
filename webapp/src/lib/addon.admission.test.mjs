@@ -13,7 +13,7 @@ registerHooks({ resolve(specifier, context, next) {
 const stored = new Map();
 globalThis.localStorage = { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, String(value)), removeItem: (key) => stored.delete(key) };
 const { loadAddon, catalogRefs, supportsResource } = await import("./addon.ts");
-const { AddonEditUnavailable, addAddon, blockNativeAccountProjection, registerAddonsSyncPusher, removeAddon, setNativeAccountProjection } = await import("./store.ts");
+const { AddonEditUnavailable, addAddon, blockNativeAccountProjection, captureAddonRemoval, registerAddonsSyncPusher, removeAddon, setNativeAccountProjection } = await import("./store.ts");
 const { activeProfileId } = await import("./profiles.ts");
 const base = { id: "synthetic", name: "Synthetic" };
 const respond = (manifest) => { globalThis.fetch = async () => new Response(JSON.stringify(manifest), { status: 200 }); };
@@ -91,6 +91,76 @@ test("unavailable, pending or protected account profiles cannot request or mutat
     assert.equal(fetches, 0);
     assert.equal(pushes, 0);
     assert.deepEqual(stored, initial);
+  } finally {
+    setNativeAccountProjection(null);
+    registerAddonsSyncPusher(null);
+  }
+});
+
+test("shared profiles can see Main's installations but cannot request, replace or remove them", async () => {
+  stored.clear();
+  const a = "https://same.test/Team/manifest.json", b = "https://same.test/team/manifest.json";
+  const profile = { id: activeProfileId(), main: false, binding: "original", settings: { disabledAddons: [] } };
+  const entries = [a, b].map(identity => ({ identity, live: true, addedAt: 1, removedAt: 0,
+    addon: { transportUrl: identity, manifest: { ...base, future: { keep: true } } } }));
+  const project = (shared) => setNativeAccountProjection({
+    scope: "account.example", profiles: [profile], ownerAddons: shared ? entries : [],
+    addonsByProfile: { [profile.id]: entries }, addonOrderByProfile: { [profile.id]: [a, b] },
+  });
+  let fetches = 0, pushes = [], finish;
+  registerAddonsSyncPusher(hint => pushes.push(hint));
+  globalThis.fetch = () => { fetches++; return new Promise(resolve => { finish = resolve; }); };
+  const original = new Map(stored);
+  try {
+    project(true);
+    assert.equal(removeAddon(a), false);
+    await assert.rejects(addAddon(b), /Main/);
+    assert.equal(fetches, 0);
+    project(false);
+    const attempt = addAddon(b);
+    assert.equal(fetches, 1);
+    project(true);
+    finish(Response.json(base));
+    await assert.rejects(attempt, AddonEditUnavailable);
+    assert.deepEqual(stored, original);
+    assert.deepEqual(pushes, []);
+    project(false);
+    assert.equal(removeAddon(b), true);
+    assert.deepEqual(pushes, [{ removed: b }]);
+    assert.equal(removeAddon(b), false, "an absent installation cannot create a new deletion");
+    assert.equal(pushes.length, 1);
+  } finally {
+    setNativeAccountProjection(null);
+    registerAddonsSyncPusher(null);
+  }
+});
+
+test("same URL replacements and account changes retire the clicked installation", () => {
+  stored.clear();
+  const profile = { id: activeProfileId(), main: true, binding: "original", settings: { disabledAddons: [] } };
+  const url = "https://same.test/manifest.json?case=One";
+  function project(scope, addedAt, protectedFlag = false) {
+    const entries = [{ identity: url, live: true, addedAt, removedAt: 0, addon:
+      { transportUrl: url, manifest: { ...base, future: { version: addedAt } }, flags: { protected: protectedFlag } } }];
+    setNativeAccountProjection({ scope, profiles: [profile], ownerAddons: entries,
+      addonsByProfile: { [profile.id]: entries }, addonOrderByProfile: { [profile.id]: [url] } });
+  }
+  const pushes = [];
+  registerAddonsSyncPusher(hint => pushes.push(hint));
+  try {
+    project("one", 1);
+    const first = captureAddonRemoval();
+    project("two", 1);
+    assert.equal(removeAddon(url, () => first(url)), false);
+    project("one", 2);
+    assert.equal(removeAddon(url, () => first(url)), false);
+    project("one", 3, true);
+    assert.equal(removeAddon(url), false);
+    assert.deepEqual(pushes, []);
+    project("one", 4);
+    const current = captureAddonRemoval();
+    assert.equal(removeAddon(url, () => current(url)), true);
+    assert.deepEqual(pushes, [{ removed: url }]);
   } finally {
     setNativeAccountProjection(null);
     registerAddonsSyncPusher(null);

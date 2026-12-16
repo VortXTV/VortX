@@ -1665,9 +1665,9 @@ registerAddonsSyncPusher((hint) => {
   const url = hint?.added ?? hint?.removed;
   if (!url) return;
   const active = appliedNativeProjection?.profiles.find((profile) => profile.id === activeProfileId());
-  const target = active && appliedNativeProjection!.addonsByProfile[active.id] === appliedNativeProjection!.ownerAddons
-    ? appliedNativeProjection!.profiles.find((profile) => profile.main) : active;
-  const intent: AddonIntent = { url, added: !!hint?.added, profileId: target?.id, binding: target?.binding,
+  if (appliedNativeProjection && (!active || (!active.main &&
+    appliedNativeProjection.addonsByProfile[active.id] === appliedNativeProjection.ownerAddons))) return;
+  const intent: AddonIntent = { url, added: !!hint?.added, profileId: active?.id, binding: active?.binding,
     at: Date.now(), revision: ++state.revision };
   const key = addonIntentKey(intent);
   state.addonIntents[key] = { ...intent,

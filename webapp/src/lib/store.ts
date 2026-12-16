@@ -232,6 +232,32 @@ export function addonEditNotice(): string | null {
   return null;
 }
 
+/** A shared viewer may still set personal priority and visibility. Only Main edits the shared list. */
+export function addonMembershipNotice(): string | null {
+  const notice = addonEditNotice();
+  if (notice || !nativeProjection) return notice;
+  const profile = nativeProfile();
+  return profile && !profile.main && nativeProjection.ownerAddons &&
+    nativeProjection.addonsByProfile?.[profile.id] === nativeProjection.ownerAddons
+    ? "Switch to Main to install, configure or remove shared add-ons." : null;
+}
+
+/** Retain the reviewed installation across a queued click, even if its URL is reused. */
+export function captureAddonRemoval(): (url: string) => boolean {
+  const profile = nativeProfile();
+  const scope = nativeProjection?.scope;
+  const entries = profile ? nativeProjection?.addonsByProfile[profile.id] : undefined;
+  return (url) => {
+    if (scope !== nativeProjection?.scope || !installedUrls().includes(url)) return false;
+    if (!profile) return !nativeProjection;
+    const current = nativeProfile();
+    if (!current || current.id !== profile.id || current.binding !== profile.binding) return false;
+    const previous = entries?.find(row => row.addon?.transportUrl === url);
+    const live = nativeProjection?.addonsByProfile[profile.id]?.find(row => row.addon?.transportUrl === url);
+    return JSON.stringify(previous) === JSON.stringify(live);
+  };
+}
+
 function captureAddonEdit(isCurrent: () => boolean): () => void {
   const changed = "Account changed while loading this add-on. Please try again.";
   if (!isCurrent()) throw new AddonEditUnavailable(changed);
@@ -240,7 +266,7 @@ function captureAddonEdit(isCurrent: () => boolean): () => void {
   const profile = nativeProfile();
   return () => {
     if (!isCurrent() || (admitted && !admitted())) throw new AddonEditUnavailable(changed);
-    const notice = addonEditNotice();
+    const notice = addonMembershipNotice();
     if (notice) throw new AddonEditUnavailable(notice);
     const current = nativeProfile();
     if (scope !== nativeProjection?.scope || profile?.id !== current?.id || profile?.binding !== current?.binding) {
@@ -291,7 +317,13 @@ export async function addAddon(transportUrl: string, isCurrent: () => boolean = 
 export function removeAddon(transportUrl: string, isCurrent: () => boolean = () => true): boolean {
   if (transportUrl === CINEMETA_URL || !isCurrent()) return false;
   const admitted = addonAdmission?.();
-  if (addonEditNotice() || (admitted && !admitted()) || !isCurrent()) return false;
+  if (addonMembershipNotice() || (admitted && !admitted()) || !isCurrent()) return false;
+  if (nativeProjection) {
+    const profile = nativeProfile();
+    if (!profile || !installedUrls().includes(transportUrl)) return false;
+    const selected = nativeProjection.addonsByProfile[profile.id]?.find(row => row.addon?.transportUrl === transportUrl);
+    if (selected?.addon?.flags?.protected === true) return false;
+  }
   rememberNativeAddonEdit(transportUrl, false);
   persist(installedUrls().filter((u) => u !== transportUrl));
   addonsSyncPusher?.({ removed: transportUrl }); // push + write the removal tombstone so apps uninstall it
