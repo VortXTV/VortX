@@ -412,10 +412,6 @@ actor JellyfinProvider: MediaServerProviding {
         }
     }
 
-    private var fileFields: String {
-        kind == .jellyfin ? "ProviderIds,Path,MediaSources,Etag,PlayAccess" : "ProviderIds,Path,MediaSources"
-    }
-
     // MARK: Lookup
 
     /// Find by a VortX provider id (imdb `tt...` or tmdb `tmdb:123`). The name is kept for the protocol; both
