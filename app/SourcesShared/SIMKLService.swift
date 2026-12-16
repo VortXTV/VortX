@@ -384,7 +384,8 @@ struct SIMKLProvider: ExternalScrobbleProvider {
         let status = try? await SIMKLService.shared.addToHistory(items, expectedSession: sessionID)
         guard VXProbe.enabled, RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true),
               let viewer = TrackerViewer.origin, await viewer.isCurrent(), scrobbleEnabled,
-              SIMKLAuth.storedSessionID == sessionID else { return }
+              SIMKLAuth.storedSessionID == sessionID,
+              RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true) else { return }
         VXProbe.log("simkl", "history HTTP=\(status.map(String.init) ?? "unconfirmed")")
     }
 

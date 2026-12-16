@@ -248,7 +248,8 @@ struct TraktProvider: ExternalScrobbleProvider {
         }
         guard VXProbe.enabled, RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true),
               let viewer = TrackerViewer.origin, await viewer.isCurrent(), scrobbleEnabled,
-              TraktAuth.storedSessionID == sessionID else { return }
+              TraktAuth.storedSessionID == sessionID,
+              RemoteConfig.snapshot.isFeatureOn("trackerReceipts", default: true) else { return }
         VXProbe.log("trakt", "scrobble requested=watched result=\(received?.rawValue ?? "unconfirmed")")
     }
 
