@@ -27,12 +27,15 @@ final class PlexMultipartPlayback {
     private var observedDurations: [Int: Double] = [:]
     private var verified = false
     private var terminal = false
+    private var completed = false
     private var paused = false
     private var speed = 1.0
     private var lastSettled: Double?
     private var pendingStart: Double?
     private var requestedStart: Double?
     private var landing: Double?
+    private var previousPosition: Double?
+    private var landingIssuedAt = 0.0
     private var issuingLocalSeek = false
     private var opening: URL?
     private var part: PlexMultipart.Segment { grant.edition.segments[index] }
@@ -58,6 +61,7 @@ final class PlexMultipartPlayback {
 
     func close() {
         terminal = true
+        completed = false
         lease?.close()
         lease = nil
     }
@@ -85,6 +89,7 @@ final class PlexMultipartPlayback {
         lastSettled = nil
         requestedStart = target
         landing = local > 0 ? local : nil
+        previousPosition = nil
         pendingStart = local > 0 && !decoder.ownsLoadResumeOrigin(seconds: local) ? local : nil
         if continuing {
             if speed != 1 { decoder.setSpeed(speed) }
@@ -120,7 +125,16 @@ final class PlexMultipartPlayback {
     func seek(_ seconds: Double, on decoder: any PlexMultipartDecoder, relative: Bool = false,
               resume: Bool = false) -> Bool {
         guard !issuingLocalSeek else { return false }
-        guard seconds.isFinite, !terminal, let owner, owner == decoder.activeLoadToken else { return true }
+        guard seconds.isFinite, let owner, owner == decoder.activeLoadToken else { return true }
+        if completed, seconds == 0, !relative, !resume, grant.current {
+            paused = false
+            if mount(0, on: decoder, continuing: true) != nil {
+                completed = false
+                terminal = false
+            }
+            return true
+        }
+        guard !terminal else { return true }
         func interrupted() {
             decoder.pause()
             decoder.playDelegate?.propertyChange(propertyName: MPVProperty.endFileError, data: nil, loadToken: owner)
@@ -139,8 +153,10 @@ final class PlexMultipartPlayback {
     }
 
     private func seekLocal(_ seconds: Double, resume: Bool, on decoder: any PlexMultipartDecoder) {
+        previousPosition = lastSettled
         lastSettled = nil
         landing = seconds
+        landingIssuedAt = ProcessInfo.processInfo.systemUptime
         issuingLocalSeek = true
         defer { issuingLocalSeek = false }
         if resume { decoder.seekForResume(to: seconds) } else { decoder.seek(to: seconds) }
@@ -190,9 +206,14 @@ final class PlexMultipartPlayback {
             guard sample.seconds <= length + 1 else { return failure() }
             if let landing {
                 // The old position can still be queued before an initial or user seek lands.
-                guard sample.transportSettled, sample.seconds >= landing - min(1, landing / 4),
-                      sample.seconds <= landing + 2 else { return nil }
+                guard sample.transportSettled, sample.seconds >= landing - min(1, landing / 4) else { return nil }
+                // A new file token cannot carry the previous file's position. Within one file,
+                // ignore queued samples on the old side of a backwards seek for a bounded interval.
+                if let previousPosition, previousPosition > landing + 0.25,
+                   sample.seconds >= previousPosition - 0.1,
+                   ProcessInfo.processInfo.systemUptime - landingIssuedAt < 2 { return nil }
                 self.landing = nil
+                previousPosition = nil
             }
             lastSettled = sample.transportSettled ? sample.seconds : nil
             return (name, PlayerTimePositionEvent(seconds: position(sample.seconds), loadToken: token,
@@ -218,6 +239,7 @@ final class PlexMultipartPlayback {
                 return nil
             }
             close()
+            completed = true
         default: break
         }
         return (name, data)

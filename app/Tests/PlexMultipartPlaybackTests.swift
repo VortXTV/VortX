@@ -106,6 +106,9 @@ enum PlexMultipartPlaybackTests {
             emit(MPVProperty.endFileEof)
             emit(MPVProperty.endFileEof)
             precondition(ends == 1 && failures == 0 && durations == [12,12,12] && times.last == 11.98)
+            let endedOwner = decoder.activeLoadToken
+            decoder.seek(to: 0)
+            let canReplay = decoder.activeLoadToken != endedOwner && decoder.origins.last == 0
             _ = load(6.125)
             emit(MPVProperty.duration, 5.0)
             let beforeLanding = times
@@ -146,6 +149,17 @@ enum PlexMultipartPlaybackTests {
             emit(MPVProperty.endFileEof)
             precondition(failures == 4 && ends == 1)
             decoder.accepts = true
+            _ = load(9)
+            emit(MPVProperty.duration, 4.0)
+            clock(3.25)
+            precondition(times.last == 11.25, "a settled first position delivered late must still advance the clock")
+            precondition(canReplay, "a retained completed surface must accept explicit restart")
+            decoder.seek(to: 8.5)
+            let previousCount = times.count
+            clock(3.25)
+            precondition(previousCount == times.count, "a queued stale pre-seek position must not become progress")
+            clock(0.7)
+            precondition(times.last == 8.7)
             let untouched = load(3)
             for (live, headers, sidecar) in [(true, nil, nil), (false, ["X": "test"], nil), (false, nil, route)] as [(Bool, [String:String]?, URL?)] {
                 let declined = PlexMultipartPlayback.load(route, on: decoder, origin: 0, live: live,
