@@ -22,7 +22,18 @@ import os
 
     static let protectedNote = "Download repair is unavailable while protected playback is active. "
         + "Reopen the app without saved server limits to use repair with unmetered servers."
-    static let serverNote = "Repair needs a saved server. Enable only unmetered servers with secure logins."
+    static let serverNote = "Enable 1 to \(UsenetNodeClient.providerLimit) saved unmetered servers with secure logins. "
+        + "Repair needs a public hostname or public IPv4 address for each server."
+
+    /// The settings screen keeps only the result of this check. Each action
+    /// repeats it with a fresh read of the current viewer's saved servers.
+    static func eligibleServers(_ stored: [UsenetProviderServer]) -> [String]? {
+        let saved = stored.filter(\.enabled)
+        guard (1...UsenetNodeClient.providerLimit).contains(saved.count),
+              saved.allSatisfy({ $0.canConnect && $0.usage == .unmetered }) else { return nil }
+        let servers = saved.map(\.nntpServerURL)
+        return servers.allSatisfy({ UsenetNodeClient.outcomeServer($0) != nil }) ? servers : nil
+    }
 
     func mayExplain(_ capture: CredentialScopeRegistry.Capture) -> Bool {
         guard case .account = capture.scope else { return false }
@@ -231,13 +242,7 @@ struct UsenetRepairView: View {
 
     private func checkedServers() -> [String]? {
         guard active, let saved = UsenetProviderStore.loadEnabledServers(ownerCapture: grant.credential),
-              (1...UsenetNodeClient.providerLimit).contains(saved.count),
-              saved.allSatisfy({ $0.canConnect && $0.usage == .unmetered }) else {
-            status = UsenetRepairAccess.serverNote
-            return nil
-        }
-        let servers = saved.map(\.nntpServerURL)
-        guard servers.allSatisfy({ UsenetNodeClient.outcomeServer($0) != nil }) else {
+              let servers = UsenetRepairAccess.eligibleServers(saved) else {
             status = UsenetRepairAccess.serverNote
             return nil
         }

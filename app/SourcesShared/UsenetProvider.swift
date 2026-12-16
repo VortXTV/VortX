@@ -675,6 +675,9 @@ struct UsenetProviderView: View {
     @State private var servers: [UsenetProviderServer] = []
     /// Ids of servers that currently have a stored password (drives the "leave blank to keep" hint).
     @State private var storedPasswordIDs: Set<String> = []
+    #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+    @State private var repairReady = false
+    #endif
     /// A server pending undoable deletion, with its original index, kept only until the next action.
     @State private var pendingUndo: (server: UsenetProviderServer, index: Int)?
 
@@ -854,10 +857,7 @@ struct UsenetProviderView: View {
     private var serverList: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
-            let saved = servers.filter(\.enabled)
-            let ready = (1...UsenetNodeClient.providerLimit).contains(saved.count)
-                && saved.allSatisfy { $0.usage == .unmetered && $0.useSSL && storedPasswordIDs.contains($0.id) }
-            UsenetRepairToggle(capture: ownerCapture, ready: ready)
+            UsenetRepairToggle(capture: ownerCapture, ready: repairReady)
             #endif
             #if (os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER
             if let viewer = limitsViewer, viewer == VortxNativeServer.limitsViewer(ownerCapture),
@@ -1083,6 +1083,9 @@ struct UsenetProviderView: View {
         #endif
         rememberedReleases = UsenetReleaseMemory.shared.recordCount
         storedPasswordIDs = Set(stored.filter { !$0.password.isEmpty }.map(\.id))
+        #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+        repairReady = UsenetRepairAccess.eligibleServers(stored) != nil
+        #endif
         servers = stored.map { var redacted = $0; redacted.password = ""; return redacted }
         if servers.isEmpty, !isAdding, editingID == nil { closeEditor() }
     }
@@ -1265,6 +1268,9 @@ struct UsenetProviderView: View {
         #endif
         servers = []
         storedPasswordIDs = []
+        #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+        repairReady = false
+        #endif
         pendingUndo = nil
         password = ""
         usage = .unmetered

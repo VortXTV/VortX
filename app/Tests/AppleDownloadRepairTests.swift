@@ -108,6 +108,28 @@ enum AppleDownloadRepairTests {
             precondition(UsenetDownloadRepair.requirements.contains(term), "missing recovery limit " + term)
         }
         precondition(UsenetRepairAccess.protectedNote.contains("unavailable while protected playback is active"))
+        let primary = UsenetProviderServer(name: "Test", host: "news.example", port: 563, username: "user",
+                                          password: "fixture", maxConnections: 1, useSSL: true)
+        let eligible = UsenetRepairAccess.eligibleServers
+        precondition(eligible([primary]) == [primary.nntpServerURL] && eligible([]) == nil)
+        for host in ["localprovider", "local.invalid.local", "192.168.1.25", "127.0.0.1"] {
+            var local = primary
+            local.host = host
+            precondition(local.canConnect && eligible([local]) == nil && eligible([primary, local]) == nil)
+            local.enabled = false
+            precondition(eligible([primary, local]) == [primary.nntpServerURL])
+        }
+        var invalid = primary
+        invalid.usage = .backup
+        precondition(eligible([primary, invalid]) == nil)
+        invalid = primary
+        invalid.password = String(repeating: "a", count: 1025)
+        precondition(invalid.canConnect && eligible([invalid]) == nil)
+        invalid = primary
+        invalid.useSSL = false
+        precondition(eligible([invalid]) == nil)
+        precondition(eligible(Array(repeating: primary, count: UsenetNodeClient.providerLimit + 1)) == nil)
+        print("PASS shared repair eligibility rejects unsupported addresses, invalid roles and unusable logins")
         profiles.pickedThisLaunch = false
         guard let stale = access.begin(credentials) else { preconditionFailure("missing candidate") }
         profiles.needsPicker = true

@@ -96,6 +96,11 @@ private enum UsenetProviderCopyTests {
                 "the file limits precede the picker and the current protected launch is explained")
         require(list.contains("UsenetRepairToggle(capture: ownerCapture,") && repair.contains("access.mayExplain(capture)"),
                 "incompatible launches have a reason even when the saved list has a backup")
+        require(list.contains("UsenetRepairToggle(capture: ownerCapture, ready: repairReady)") &&
+                screen.contains("repairReady = UsenetRepairAccess.eligibleServers(stored) != nil") &&
+                repair.contains("let servers = UsenetRepairAccess.eligibleServers(saved)") &&
+                repair.contains("public hostname") && repair.contains("public IPv4"),
+                "both screens share the complete eligibility check and explain unsupported local addresses")
         require(repair.contains("choose(parity: false)") && repair.contains("choose(parity: true)") &&
                 repair.contains("guard active, work == nil,") && repair.contains("guard active, let saved ="),
                 "both local file pickers must revalidate the permission and the complete saved set")
