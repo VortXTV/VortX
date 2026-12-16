@@ -786,6 +786,7 @@ internal class DebridResolver(
 
         // 2. Wait for RD to parse the magnet into its file list.
         var fileList = emptyList<DebridFile>()
+        var sawActive = false
         for (attempt in 0 until RD_ATTEMPTS) {
             coroutineContext.ensureActive()
             if (attempt > 0) delayForOwner(owner, RD_INTERVAL_MS)
@@ -794,6 +795,15 @@ internal class DebridResolver(
             }
             if (info.opt("id") != id || !hash.equals(info.optString("hash"), true)) throw DebridException.NotReady
             rdGuardStatus(info)
+            // Conversion can expose plausible names and provisional sizes. Only select settled files.
+            val status = info.optString("status")
+            if (status != "waiting_files_selection" && status != "downloaded") {
+                ProviderInventory().files(info.optJSONArray("files"), "path")
+                if (status == "magnet_conversion") continue
+                if (status !in RD_ACTIVE_STATUSES || sawActive) throw DebridException.NotReady
+                sawActive = true
+                continue
+            }
             val files = rdFiles(info)
             if (files.isNotEmpty()) { fileList = files; break }
         }
@@ -849,9 +859,9 @@ internal class DebridResolver(
     private fun distinctLink(raw: Any?, seen: MutableSet<String>): String? =
         (raw as? String)?.takeIf { it.isNotBlank() && it == it.trim() && seen.add(it.substringBefore('#')) }
 
-    private fun rdSelectedLinks(info: JSONObject): List<Pair<DebridFile, String>> {
+    private fun rdSelectedLinks(info: JSONObject, historical: Boolean = false): List<Pair<DebridFile, String>> {
         val rows = info.optJSONArray("files") ?: throw DebridException.NoMatchingFile
-        val selected = rdFiles(info).filterIndexed { index, _ ->
+        val selected = rdFiles(info, historical).filterIndexed { index, _ ->
             when (rows.getJSONObject(index).opt("selected")) {
                 0 -> false
                 1 -> true
@@ -866,7 +876,7 @@ internal class DebridResolver(
         }
     }
 
-    private fun rdFiles(info: JSONObject): List<DebridFile> {
+    private fun rdFiles(info: JSONObject, historical: Boolean = false): List<DebridFile> {
         val arr = info.optJSONArray("files") ?: return emptyList()
         ProviderInventory().files(arr, "path")
         val out = ArrayList<DebridFile>(arr.length())
@@ -883,6 +893,8 @@ internal class DebridResolver(
                 size = when (val bytes = f.opt("bytes")) {
                     is Long -> bytes
                     is Int -> bytes.toLong()
+                    // Older library listings can represent integral byte counts as decimal text.
+                    is String -> if (historical && bytes.all { it in '0'..'9' }) bytes.toLongOrNull() ?: 0L else 0L
                     else -> 0L
                 },
             )
@@ -1626,8 +1638,9 @@ internal class DebridResolver(
         if (apiKey.isEmpty()) throw DebridException.OwnerChanged
         val info = requestForOwner(owner) { getJson("$RD_BASE/torrents/info/${item.providerId}", apiKey) }
         if (info.opt("id") != item.providerId || info.opt("status") != "downloaded") throw DebridException.NotReady
-        val restricted = rdSelectedLinks(info).filter { it.first.isVideo }
-            .maxByOrNull { it.first.size }?.second ?: throw DebridException.NoMatchingFile
+        val videos = rdSelectedLinks(info, historical = true).filter { it.first.isVideo }
+        if (videos.size > 1 && videos.any { it.first.size <= 0 }) throw DebridException.NoMatchingFile
+        val restricted = videos.maxByOrNull { it.first.size }?.second ?: throw DebridException.NoMatchingFile
         val un = requestForOwner(owner) {
             postForm("$RD_BASE/unrestrict/link", apiKey, mapOf("link" to restricted))
         }
