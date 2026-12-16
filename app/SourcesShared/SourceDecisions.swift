@@ -9,26 +9,54 @@ enum SourceDecisions {
     static var settlementEnabled: Bool { enabled("sourceSettlement") }
 
     private static func enabled(_ key: String) -> Bool {
-        RemoteConfig.snapshot.isFeatureOn(key, default: false)
+        RemoteConfig.snapshot.isFeatureOn(key, default: true)
+    }
+
+    // Check each wire shape lazily. Older engines can implement just a subset of these
+    // decisions. Only capability is retained, never a row, viewer or playback grant.
+    private enum Support {
+        static let order = SourcePolicy.resolve(action: "order", input: [
+            "scores": [1, 2, 2, 4], "groupLengths": [3, 1]
+        ])?["result"] == Data("[1,2,0,3]".utf8)
+        static let warm = SourcePolicy.resolve(action: "warm", input: [
+            "positionMs": 1, "durationMs": 360_002, "attempt": 1, "expired": false,
+            "sameEpisode": false, "live": false, "current": true
+        ])?["result"] == Data("false".utf8)
+        static let create = SourcePolicy.resolve(action: "create", input: [
+            "current": true, "explicit": true, "pending": true, "owned": false
+        ])?["result"] == Data("false".utf8)
+        static let renew = SourcePolicy.resolve(action: "renew", input: [
+            "current": true, "transferId": 1, "fileId": 0, "sameSource": true,
+            "handle": ["service": "torBox", "transfer": true, "file": false] as [String: Any]
+        ])?["result"] == Data("false".utf8)
+        static let settlement = SourcePolicy.resolve(action: "settle", input: [
+            "current": true, "pending": true, "deadline": false
+        ])?["result"] == Data(#""wait""#.utf8)
     }
 
     /// A valid denial survives a configuration change during the query.
-    private static func permits(_ key: String, _ action: String, _ input: @autoclosure () -> [String: Any]) -> Bool {
-        guard enabled(key), let reply = SourcePolicy.resolve(action: action, input: input()) else { return true }
+    private static func permits(_ key: String, _ action: String, _ supported: @autoclosure () -> Bool,
+                                _ input: @autoclosure () -> [String: Any]) -> Bool {
+        guard enabled(key), supported(), enabled(key),
+              let reply = SourcePolicy.resolve(action: action, input: input()) else { return true }
         if reply["result"] == Data("false".utf8) { return false }
         return !enabled(key) || reply["result"] == Data("true".utf8)
     }
 
     static func warm(position: Double, duration: Double, retry: Bool, current: Bool) -> Bool {
-        guard current, position > 0, position < duration, duration * 1000 < Double(Int64.max) else { return false }
-        return permits("directMediaWarm", "warm", [
-            "positionMs": Int64(position * 1000), "durationMs": Int64(duration * 1000),
+        guard current, position > 0, position < duration, duration - position <= 360,
+              duration * 1000 < Double(Int64.max) else { return false }
+        let start = Int64(position * 1000), end = Int64(duration * 1000)
+        // A finer local clock can admit a sample that millisecond rounding cannot represent.
+        guard start > 0, start < end, end - start <= 360_000 else { return true }
+        return permits("directMediaWarm", "warm", Support.warm, [
+            "positionMs": start, "durationMs": end,
             "attempt": retry ? 2 : 1, "expired": retry, "sameEpisode": false, "live": false, "current": current
         ])
     }
 
     static func create(current: Bool, explicit: Bool, pending: Bool, owned: Bool) -> Bool {
-        let allowed = permits("ownedResolution", "create", [
+        let allowed = permits("ownedResolution", "create", Support.create, [
             "current": current, "explicit": explicit, "pending": pending, "owned": owned
         ])
         return current && explicit && !pending && !owned && allowed
@@ -39,7 +67,7 @@ enum SourceDecisions {
         guard enabled("playbackRepair") else { return true }
         guard let transfer, transfer > 0, let file, file >= 0 else { return false }
         // The single local pair is represented by ordinals, never the account's identifiers.
-        return permits("playbackRepair", "renew", [
+        return permits("playbackRepair", "renew", Support.renew, [
             "current": current, "transferId": 1, "fileId": 0, "sameSource": sameSource,
             "handle": ["service": "torBox", "transfer": true, "file": true] as [String: Any]
         ])
@@ -50,7 +78,8 @@ enum SourceDecisions {
         guard enabled("sourceSettlement") else { return nil }
         // Waiting contributors are polled. Only query when an action is possible.
         if pending && !deadline { return "wait" }
-        guard let reply = SourcePolicy.resolve(action: "settle", input: [
+        guard Support.settlement, settlementEnabled,
+              let reply = SourcePolicy.resolve(action: "settle", input: [
             "current": current, "pending": pending, "deadline": deadline
         ]), let answer = try? reply.text("result") else { return nil }
         if answer == "wait" { return answer }
@@ -74,7 +103,8 @@ enum SourceDecisions {
             facts.append(["file": ordinal, "height": height, "cached": true])
         }
         let expected = !pending ? "complete" : deadline ? "deadline" : "wait"
-        guard let bytes = SourcePolicy.resolve(action: "settle", input: [
+        guard Support.settlement, settlementEnabled,
+              let bytes = SourcePolicy.resolve(action: "settle", input: [
             "current": true, "pending": pending, "deadline": deadline,
             "floor": 1080, "minimum": 3, "facts": facts
         ])?["result"], let result = try? OwnerHistoryExactJSON.Object(bytes),
@@ -93,6 +123,7 @@ enum SourceDecisions {
               groupLengths.allSatisfy({ (0...scores.count).contains($0) }) else { return nil }
         let lengths = groupLengths.filter { $0 > 0 }
         guard lengths.reduce(0, +) == scores.count, lengths.contains(where: { $0 > 1 }),
+              Support.order, orderingEnabled,
               let result = SourcePolicy.resolve(action: "order", input: [
                 "scores": scores, "groupLengths": lengths
               ])?["result"], let values = try? OwnerHistoryExactJSON.array(result),

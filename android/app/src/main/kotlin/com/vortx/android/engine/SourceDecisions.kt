@@ -6,24 +6,44 @@ import org.json.JSONObject
 
 /** Queries may veto work. The host keeps all credentials, leases and source identities. */
 internal object SourceDecisions {
-    val orderingEnabled get() = RemoteConfig.isFeatureOn("sourceOrderPolicy", false)
-    val creationEnabled get() = RemoteConfig.isFeatureOn("ownedResolution", false)
-    val repairEnabled get() = RemoteConfig.isFeatureOn("playbackRepair", false)
-    val warmingEnabled get() = RemoteConfig.isFeatureOn("directMediaWarm", false)
-    val settlementEnabled get() = RemoteConfig.isFeatureOn("sourceSettlement", false)
+    private fun enabled(key: String) = RemoteConfig.isFeatureOn(key, true)
+    val orderingEnabled get() = enabled("sourceOrderPolicy")
+    val creationEnabled get() = enabled("ownedResolution")
+    val repairEnabled get() = enabled("playbackRepair")
+    val warmingEnabled get() = enabled("directMediaWarm")
+    val settlementEnabled get() = enabled("sourceSettlement")
 
-    private inline fun permits(key: String, action: String, input: () -> JSONObject): Boolean {
-        if (!RemoteConfig.isFeatureOn(key, false)) return true
+    // Retain only a capability per shape. The viewer and every real decision are checked anew.
+    private object Support {
+        private fun matches(action: String, input: JSONObject, result: String): Boolean =
+            SourcePolicy.resolve(action, input)?.raw("result")?.contentEquals(OHJson.literal(result)) == true
+
+        val order by lazy { matches("order", JSONObject().put("scores", JSONArray(listOf(1, 2, 2, 4)))
+            .put("groupLengths", JSONArray(listOf(3, 1))), "[1,2,0,3]") }
+        val warm by lazy { matches("warm", JSONObject().put("positionMs", 1).put("durationMs", 360_002)
+            .put("attempt", 1).put("expired", false).put("sameEpisode", false).put("live", false).put("current", true), "false") }
+        val create by lazy { matches("create", JSONObject().put("current", true).put("explicit", true)
+            .put("pending", true).put("owned", false), "false") }
+        val renew by lazy { matches("renew", JSONObject().put("current", true).put("transferId", 1)
+            .put("fileId", 0).put("sameSource", true)
+            .put("handle", JSONObject().put("service", "torBox").put("transfer", true).put("file", false)), "false") }
+        val settlement by lazy { matches("settle", JSONObject().put("current", true)
+            .put("pending", true).put("deadline", false), "\"wait\"") }
+    }
+
+    private inline fun permits(key: String, action: String, supported: () -> Boolean, input: () -> JSONObject): Boolean {
+        if (!enabled(key) || !supported() || !enabled(key)) return true
         val reply = SourcePolicy.resolve(action, input()) ?: return true
         val result = reply.raw("result")
         if (result.contentEquals(OHJson.literal("false"))) return false
-        return !RemoteConfig.isFeatureOn(key, false) || result.contentEquals(OHJson.literal("true"))
+        return !enabled(key) || result.contentEquals(OHJson.literal("true"))
     }
 
     fun warm(positionMs: Long, durationMs: Long, retry: Boolean, current: Boolean,
              sameEpisode: Boolean, live: Boolean): Boolean {
-        if (!current || sameEpisode || live || positionMs <= 0 || positionMs >= durationMs) return false
-        return permits("directMediaWarm", "warm") {
+        if (!current || sameEpisode || live || positionMs <= 0 || positionMs >= durationMs ||
+            durationMs - positionMs > 360_000) return false
+        return permits("directMediaWarm", "warm", { Support.warm }) {
             JSONObject().put("positionMs", positionMs).put("durationMs", durationMs)
                 .put("attempt", if (retry) 2 else 1).put("expired", retry)
                 .put("sameEpisode", sameEpisode).put("live", live).put("current", current)
@@ -31,7 +51,7 @@ internal object SourceDecisions {
     }
 
     fun create(current: Boolean, explicit: Boolean, pending: Boolean, owned: Boolean): Boolean {
-        val allowed = permits("ownedResolution", "create") {
+        val allowed = permits("ownedResolution", "create", { Support.create }) {
             JSONObject().put("current", current).put("explicit", explicit).put("pending", pending).put("owned", owned)
         }
         return current && explicit && !pending && !owned && allowed
@@ -39,29 +59,32 @@ internal object SourceDecisions {
 
     fun renew(current: Boolean, transfer: Int?, file: Int?, sameSource: Boolean): Boolean {
         if (!current || !sameSource) return false
-        if (!RemoteConfig.isFeatureOn("playbackRepair", false)) return true
+        if (!repairEnabled) return true
         if (transfer == null || transfer <= 0 || file == null || file < 0) return false
         // Local ordinals for the single admitted pair. Do not send account identifiers.
-        return permits("playbackRepair", "renew") {
+        return permits("playbackRepair", "renew", { Support.renew }) {
             JSONObject().put("current", current).put("transferId", 1).put("fileId", 0).put("sameSource", sameSource)
                 .put("handle", JSONObject().put("service", "torBox").put("transfer", true).put("file", true))
         }
     }
 
     /** Called only for an otherwise eligible publication, outside the session lock. */
-    fun allowSelection(terminal: Boolean, timedOut: Boolean, current: () -> Boolean): Boolean {
+    fun allowSelection(selectionReady: Boolean, timedOut: Boolean, current: () -> Boolean): Boolean {
+        if (!selectionReady) return false
         if (!settlementEnabled) return true
-        val answer = settlement(current(), pending = !terminal || timedOut, deadline = timedOut)
+        val answer = settlement(current(), pending = timedOut, deadline = timedOut)
         return answer != "wait" && current()
     }
 
     fun settlement(current: Boolean, pending: Boolean, deadline: Boolean): String? {
         if (!current) return "wait"
         if (!settlementEnabled) return null
+        if (pending && !deadline) return "wait"
+        if (!Support.settlement || !settlementEnabled) return null
         val reply = SourcePolicy.resolve("settle", JSONObject().put("current", current)
             .put("pending", pending).put("deadline", deadline)) ?: return null
         val answer = runCatching { reply.text("result") }.getOrNull() ?: return null
-        if (answer == "wait" || pending && !deadline) return "wait"
+        if (answer == "wait") return "wait"
         if (!settlementEnabled) return null
         return answer.takeIf { it == "complete" && !pending || it == "deadline" && deadline && pending }
     }
@@ -77,6 +100,7 @@ internal object SourceDecisions {
             facts.put(JSONObject().put("file", ordinal).put("height", height).put("cached", true))
         }
         val expected = if (!pending) "complete" else if (deadline) "deadline" else "wait"
+        if (!Support.settlement || !settlementEnabled) return null
         val reply = SourcePolicy.resolve("settle", JSONObject().put("current", true)
             .put("pending", pending).put("deadline", deadline)
             .put("floor", 1080).put("minimum", 3).put("facts", facts)) ?: return null
@@ -97,6 +121,7 @@ internal object SourceDecisions {
         if (!orderingEnabled || scores.size !in 2..4096 || groupLengths.any { it !in 0..scores.size }) return null
         val lengths = groupLengths.filter { it > 0 }
         if (lengths.sum() != scores.size || lengths.none { it > 1 }) return null
+        if (!Support.order || !orderingEnabled) return null
         val input = JSONObject().put("scores", JSONArray(scores)).put("groupLengths", JSONArray(lengths))
         val reply = SourcePolicy.resolve("order", input) ?: return null
         val values = runCatching { OHJson.array(reply.raw("result")) }.getOrNull() ?: return null
