@@ -362,6 +362,7 @@ test("account management goes to the profile list without sending a viewer or a 
     get("[data-settings-go]").click();
     assert.equal(document.activeElement, manage.closest(".settings-row"));
     assert.match(document.activeElement.textContent, /same account/i);
+    assert.match(document.activeElement.textContent, /sign in.*scroll to Profiles/i);
   }
   for (const blocked of [{ kids: true, restricted: true }, { restricted: true }, { binding: "" }]) {
     profiles.setNativeProfiles("fixture", [

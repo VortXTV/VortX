@@ -272,7 +272,7 @@ function profilesSection(canManageAccount: boolean): string {
 
   const manage = canManageAccount ? row("Manage account profiles",
     '<a class="chip" href="https://vortx.tv/dashboard#profiles-list" target="_blank" rel="noopener noreferrer" aria-label="Open dashboard to manage account profiles in a new tab">Open dashboard</a>',
-    "Check that you’re signed in to the same account on the dashboard.") : "";
+    "If prompted, sign in to the same account and scroll to Profiles on the dashboard.") : "";
   return group(
     "Profiles",
     `<div class="profile-row">${chips}${add}</div>${hasNativeProfiles() ? "" : editor}${manage}`,
