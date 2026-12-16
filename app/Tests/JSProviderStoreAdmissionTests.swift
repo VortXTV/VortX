@@ -100,11 +100,20 @@ private enum JSProviderStoreAdmissionTests {
         expect(store.settingsJSON(for: "sample") != "{}", "settings remain available to the approving viewer")
         _ = await store.install(from: url)
         expect(store.userEnabled && store.enabledProviders == [provider], "a same-manifest refresh preserves the local choice")
+        let held = store.settingsTarget
+        let oldChoice = { @MainActor in store.editIfCurrent(held) { store.userEnabled = true } }
+        let oldConfirmation = { @MainActor in store.editIfCurrent(held) { store.removeAll() } }
         _ = await store.install(from: url + "?publisher=other")
+        oldChoice()
+        expect(!store.userEnabled, "a held choice cannot enable a replacement manifest")
+        oldConfirmation()
+        expect(store.manifestURLString == url + "?publisher=other", "an earlier confirmation cannot remove the replacement")
         expect(store.settingsJSON(for: "sample") == "{}", "a replacement manifest must not inherit same-id settings")
         expect(!store.userEnabled && store.enabledProviders.isEmpty, "a different manifest requires a new profile opt-in")
-        store.userEnabled = true
-        store.removeAll()
+        store.editIfCurrent(store.settingsTarget) { store.userEnabled = true }
+        expect(store.userEnabled, "the current settings choice works")
+        store.editIfCurrent(store.settingsTarget) { store.removeAll() }
+        expect(!store.hasSavedManifest, "a current confirmation removes the manifest")
         _ = await store.install(from: url)
         expect(store.settingsJSON(for: "sample") == "{}", "a removed manifest must not revive orphaned settings")
         expect(!store.userEnabled && store.enabledProviders.isEmpty, "a reinstall cannot inherit withdrawn consent")

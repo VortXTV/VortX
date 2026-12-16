@@ -117,7 +117,7 @@ class CommunityJsAdmissionTest {
     @Test fun `phone and TV editor cancel or remove without restoring a late manifest`() = runBlocking {
         val editor = CommunityJsManifestEditor(store().forSettings(), this)
         editor.manifest = root
-        editor.submitOrCancel()
+        editor.action(editor.store.changes.value).invoke()
         withTimeout(3_000) { while (editor.busy) yield() }
         assertEquals("Refresh", editor.label)
         editor.store.userEnabled = true
@@ -132,11 +132,11 @@ class CommunityJsAdmissionTest {
             }
             editor.manifest = "$root?replace=true"
             assertEquals("Replace", editor.label)
-            editor.submitOrCancel()
+            editor.action(editor.store.changes.value).invoke()
             try {
                 withTimeout(3_000) { entered.await() }
                 assertEquals("Cancel download", editor.label)
-                if (remove) editor.remove() else editor.submitOrCancel()
+                if (remove) editor.remove(editor.store.changes.value) else editor.action(editor.store.changes.value).invoke()
             } finally {
                 release.countDown()
             }
@@ -148,6 +148,43 @@ class CommunityJsAdmissionTest {
             assertEquals(if (remove) "" else root, editor.store.manifestUrl)
             assertEquals(!remove, editor.store.userEnabled)
         }
+    }
+
+    @Test fun `a held settings action cannot follow replacement to a different publisher`() = runBlocking {
+        val editor = CommunityJsManifestEditor(store().forSettings(), this)
+        assertEquals(1, editor.store.install(root).installed)
+        editor.store.userEnabled = true
+        val revision = editor.store.changes.value
+        val allowed = editor.store.userEnabled
+        val turnOff = { editor.setAllowed(revision, !allowed) }
+        val exclude = { editor.select(revision, "sample", false) }
+        val remove = { editor.remove(revision) }
+        editor.manifest = root
+        val refresh = editor.action(revision)
+        val replacement = "$root?publisher=other"
+        download = { if (it == replacement) manifest(entry()) else code }
+        assertEquals(1, store().install(replacement).installed)
+        turnOff()
+        assertFalse(editor.store.userEnabled)
+        exclude()
+        assertTrue(editor.store.installedProviders().single().enabled)
+        remove()
+        assertEquals(replacement, editor.store.manifestUrl)
+        requests.clear()
+        refresh()
+        assertFalse(editor.busy)
+        assertTrue(requests.isEmpty())
+        editor.setAllowed(editor.store.changes.value, true)
+        assertTrue(editor.store.userEnabled)
+        turnOff()
+        assertTrue(editor.store.userEnabled)
+        // A click can be queued before its coroutine reserves the actual download.
+        editor.action(editor.store.changes.value).invoke()
+        editor.setAllowed(editor.store.changes.value, false)
+        assertFalse(editor.store.userEnabled)
+        withTimeout(3_000) { while (editor.busy) yield() }
+        assertTrue(requests.isEmpty())
+        assertEquals(replacement, editor.store.manifestUrl)
     }
 
     @Test fun `settings distinguish saved choices from active providers without fetching`() = runBlocking {
@@ -220,6 +257,7 @@ class CommunityJsAdmissionTest {
         respond(entry("sample"), entry("other"))
         store.refresh()
         assertFalse(requests.any { it.endsWith("sample.js") })
+        assertTrue(store.hasMissingExclusions(store.installedProviders()))
         assertEquals(listOf("other"), store.providers().map { it.id })
     }
 

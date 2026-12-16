@@ -193,6 +193,20 @@ final class JSProviderStore: ObservableObject {
         enabledProviders.filter { $0.supports(mediaType: mediaType) }
     }
 
+    struct SettingsTarget: Equatable {
+        let owner: Owner
+        let revision: Int
+    }
+
+    var settingsTarget: SettingsTarget? {
+        currentOwner().map { SettingsTarget(owner: $0, revision: epoch) }
+    }
+
+    func editIfCurrent(_ target: SettingsTarget?, _ change: () -> Void) {
+        guard let target, target == settingsTarget else { return }
+        change()
+    }
+
     var managementStatus: String {
         if admissionOwner == nil { return "Select an adult profile to manage providers." }
         if hasSavedManifest && manifestURLString.isEmpty { return "Remove or replace the unreadable saved manifest." }

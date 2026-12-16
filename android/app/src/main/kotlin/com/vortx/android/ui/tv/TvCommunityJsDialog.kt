@@ -31,10 +31,15 @@ internal fun TvCommunityJsDialog(onDismiss: () -> Unit) {
         }
         return
     }
-    val revision by store.changes.collectAsState()
+    // Capture the revision as a value. A delegated read inside a delayed tap would see a newer one.
+    val revision = store.changes.collectAsState().value
     var removePending by remember(store, revision) { mutableStateOf(false) }
+    val confirming = removePending
     val providers = remember(store, revision) { store.installedProviders() }
     val blocked = remember(store, revision) { store.needsRemoval }
+    val allowed = remember(store, revision) { store.userEnabled }
+    val status = remember(store, revision) { store.managementStatus(providers) }
+    val missing = remember(store, revision) { !blocked && store.hasMissingExclusions(providers) }
 
     Dialog(onDismissRequest = onDismiss) {
         Column(
@@ -43,7 +48,10 @@ internal fun TvCommunityJsDialog(onDismiss: () -> Unit) {
         ) {
             Text("Community JavaScript providers", style = VortXTheme.type.screenTitle)
             Text("Only install providers from a publisher you trust. SHA-256 checks the files. It cannot verify the publisher. Replacing the manifest turns providers off.", style = VortXTheme.type.body)
-            Text(store.managementStatus(providers), style = VortXTheme.type.label)
+            Text(status, style = VortXTheme.type.label)
+            if (missing) {
+                Text("Some excluded providers changed or disappeared. Remove and reinstall the manifest to reset those choices.", style = VortXTheme.type.label)
+            }
             OutlinedTextField(
                 value = editor.manifest,
                 onValueChange = { editor.manifest = it },
@@ -53,24 +61,24 @@ internal fun TvCommunityJsDialog(onDismiss: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             )
             if (editor.busy || (!blocked && editor.manifest.isNotBlank())) {
-                TvAddonActionButton(label = editor.label, onClick = editor::submitOrCancel)
+                TvAddonActionButton(label = editor.label, onClick = editor.action(revision))
             }
-            if (store.userEnabled || (!blocked && !editor.busy && providers.isNotEmpty())) {
-                TvAddonActionButton(label = if (store.userEnabled) "Turn off" else "Allow for this profile", onClick = {
-                    store.userEnabled = !store.userEnabled
+            if (allowed || (!blocked && !editor.busy && providers.isNotEmpty())) {
+                TvAddonActionButton(label = if (allowed) "Turn off" else "Allow for this profile", onClick = {
+                    editor.setAllowed(revision, !allowed)
                 })
             }
             if (blocked || store.manifestUrl.isNotEmpty()) {
                 TvAddonActionButton(label = if (removePending) "Confirm removal" else "Remove manifest", onClick = {
-                    if (removePending) editor.remove()
-                    removePending = !removePending
+                    if (confirming) editor.remove(revision)
+                    removePending = !confirming
                 })
                 if (removePending) TvAddonActionButton(label = "Cancel", onClick = { removePending = false })
             }
             editor.message?.let { Text(it, style = VortXTheme.type.label) }
             if (!blocked) providers.forEach { provider ->
                 TvAddonActionButton(label = "${provider.name} · ${if (provider.enabled) "Selected" else "Excluded"}", onClick = {
-                    store.setProviderEnabled(provider.id, !provider.enabled)
+                    editor.select(revision, provider.id, !provider.enabled)
                 })
             }
             TvAddonActionButton(label = "Back", onClick = onDismiss)

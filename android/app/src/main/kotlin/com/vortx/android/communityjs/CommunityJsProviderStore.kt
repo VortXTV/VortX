@@ -153,14 +153,26 @@ class CommunityJsProviderStore internal constructor(
         }
     }
 
+    internal fun hasMissingExclusions(installed: List<Provider>): Boolean {
+        val owner = currentOwner() ?: return false
+        return disabledIds(owner)?.any { id -> installed.none { it.id == id } } == true
+    }
+
+    // A confirmation or a button tap refers to the settings the viewer actually saw.
+    internal fun editIfCurrent(revision: Long, change: () -> Unit) = synchronized(lock) {
+        if (revision == accessRevision && currentOwner() != null) change()
+    }
+
     suspend fun install(rawUrl: String): InstallResult = update(rawUrl)
+    internal suspend fun install(rawUrl: String, revision: Long): InstallResult = update(rawUrl, revision)
     suspend fun refresh(): InstallResult = update(null)
 
     // Settings and the detail screen have different store objects sharing one encrypted file. Reserve
     // before dispatch, then recheck immediately before every fetch and each atomic preference swap.
-    private suspend fun update(rawUrl: String?): InstallResult {
+    private suspend fun update(rawUrl: String?, revision: Long? = null): InstallResult {
         currentCoroutineContext().ensureActive()
         val request = synchronized(lock) {
+            if (revision != null && revision != accessRevision) return superseded
             val owner = currentOwner() ?: return superseded
             if (needsRemoval(owner)) return storageUnavailable
             val url = CommunityJsUrlPolicy.manifestUrl(rawUrl ?: manifest(owner).orEmpty())
@@ -250,7 +262,7 @@ class CommunityJsProviderStore internal constructor(
             if (!saved) return storageUnavailable
             val message = when {
                 installed.isEmpty() -> "No enabled providers remain in the manifest."
-                previousManifest.isNotEmpty() && !sameManifest -> "Manifest replaced. Providers are off for this profile."
+                previousManifest.isNotEmpty() && !sameManifest -> "Replaced the manifest and reset the previous permission."
                 installed.size == 1 -> "Installed one community provider."
                 else -> "Installed ${installed.size} community providers."
             }

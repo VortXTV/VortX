@@ -10,9 +10,12 @@ struct CommunityJSProvidersSettingsView: View {
     @State private var statusMessage: String?
     @State private var statusIsError = false
     @State private var confirmRemoval = false
+    @State private var removalTarget: JSProviderStore.SettingsTarget?
     @State private var updateTask: Task<Void, Never>?
 
     var body: some View {
+        let target = store.settingsTarget
+        let input = trimmedManifest
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Community JavaScript add-ons").screenTitleStyle()
@@ -23,7 +26,7 @@ struct CommunityJSProvidersSettingsView: View {
                 card {
                     Toggle("Allow providers for this profile", isOn: Binding(
                         get: { store.userEnabled },
-                        set: { if editingOwner == store.admissionOwner { store.userEnabled = $0 } }
+                        set: { allowed in store.editIfCurrent(target) { store.userEnabled = allowed } }
                     ))
                         .tint(Theme.Palette.accent)
                         .disabled(!store.userEnabled && (store.providers.isEmpty || store.isInstalling))
@@ -59,7 +62,7 @@ struct CommunityJSProvidersSettingsView: View {
                                 .font(Theme.Typography.label)
                                 .foregroundStyle(Theme.Palette.textSecondary)
                         }
-                        Button { update(from: trimmedManifest) } label: {
+                        Button { update(from: input, target: target) } label: {
                             Label(installLabel, systemImage: "square.and.arrow.down")
                         }
                         .buttonStyle(PrimaryActionStyle())
@@ -99,7 +102,12 @@ struct CommunityJSProvidersSettingsView: View {
                             .padding(.vertical, Theme.Space.xs)
                         }
 
-                        Button(role: .destructive) { confirmRemoval = true } label: {
+                        Button(role: .destructive) {
+                            store.editIfCurrent(target) {
+                                removalTarget = target
+                                confirmRemoval = true
+                            }
+                        } label: {
                             Label("Remove manifest and providers", systemImage: "trash")
                         }
                         .buttonStyle(ChipButtonStyle())
@@ -121,18 +129,20 @@ struct CommunityJSProvidersSettingsView: View {
             manifestText = store.manifestURLString
             statusMessage = nil
             confirmRemoval = false
+            removalTarget = nil
         }
         .confirmationDialog("Remove community JavaScript add-ons?", isPresented: $confirmRemoval,
-                            titleVisibility: .visible) {
+                            titleVisibility: .visible, presenting: removalTarget) { shown in
             Button("Remove", role: .destructive) {
-                guard let editingOwner, editingOwner == store.admissionOwner else { return }
-                cancelUpdate()
-                store.removeAll()
-                manifestText = ""
-                statusMessage = "Removed the manifest and turned off providers for this profile."
-                statusIsError = false
+                store.editIfCurrent(shown) {
+                    cancelUpdate()
+                    store.removeAll()
+                    manifestText = ""
+                    statusMessage = "Removed the manifest and turned off providers for this profile."
+                    statusIsError = false
+                }
             }
-        } message: {
+        } message: { _ in
             Text("This turns off providers and removes their downloaded files and settings for this profile.")
         }
     }
@@ -170,14 +180,14 @@ struct CommunityJSProvidersSettingsView: View {
         updateTask = nil
     }
 
-    private func update(from raw: String) {
-        guard !raw.isEmpty, let editingOwner else { return }
+    private func update(from raw: String, target: JSProviderStore.SettingsTarget?) {
+        guard !raw.isEmpty, trimmedManifest == raw, let target, target == store.settingsTarget else { return }
         cancelUpdate()
         statusMessage = nil
         updateTask = Task { @MainActor in
-            guard !Task.isCancelled, editingOwner == store.admissionOwner else { return }
+            guard !Task.isCancelled, target == store.settingsTarget else { return }
             let result = await store.install(from: raw)
-            guard !Task.isCancelled, editingOwner == store.admissionOwner else { return }
+            guard !Task.isCancelled, target.owner == store.admissionOwner else { return }
             updateTask = nil
             statusMessage = result.message
             statusIsError = result.failed

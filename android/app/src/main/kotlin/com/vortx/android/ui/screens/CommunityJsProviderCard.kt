@@ -38,13 +38,21 @@ internal class CommunityJsManifestEditor(val store: CommunityJsProviderStore, pr
     val busy get() = download != null
     val label get() = if (busy) "Cancel download" else store.installLabel(manifest)
 
-    fun submitOrCancel() {
-        if (busy) return cancel()
+    fun action(revision: Long): () -> Unit {
+        val shown = download
         val input = manifest
+        return {
+            if (shown === download && input == manifest) {
+                if (shown != null) cancel() else store.editIfCurrent(revision) { submit(input, revision) }
+            }
+        }
+    }
+
+    private fun submit(input: String, revision: Long) {
         message = null
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                val result = store.install(input)
+                val result = store.install(input, revision)
                 if (download === coroutineContext.job && store.canManage) {
                     message = result.message
                     if (!result.failed) manifest = store.manifestUrl
@@ -62,7 +70,15 @@ internal class CommunityJsManifestEditor(val store: CommunityJsProviderStore, pr
         download = null
     }
 
-    fun remove() {
+    fun setAllowed(revision: Long, allowed: Boolean) = store.editIfCurrent(revision) {
+        store.userEnabled = allowed
+    }
+
+    fun select(revision: Long, id: String, selected: Boolean) = store.editIfCurrent(revision) {
+        store.setProviderEnabled(id, selected)
+    }
+
+    fun remove(revision: Long) = store.editIfCurrent(revision) {
         cancel()
         store.clear()
         manifest = store.manifestUrl
@@ -88,10 +104,15 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
     val editor = rememberCommunityJsEditor()
     val store = editor.store
     if (!store.canManage) return
-    val revision by store.changes.collectAsState()
+    // Capture the revision as a value. A delegated read inside a delayed tap would see a newer one.
+    val revision = store.changes.collectAsState().value
     var removePending by remember(store, revision) { mutableStateOf(false) }
+    val confirming = removePending
     val providers = remember(store, revision) { store.installedProviders() }
     val blocked = remember(store, revision) { store.needsRemoval }
+    val allowed = remember(store, revision) { store.userEnabled }
+    val status = remember(store, revision) { store.managementStatus(providers) }
+    val missing = remember(store, revision) { !blocked && store.hasMissingExclusions(providers) }
     val colors = VortXTheme.colors
 
     SurfaceCard(modifier = modifier.fillMaxWidth()) {
@@ -104,7 +125,10 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
                 "Only install providers from a publisher you trust. SHA-256 checks the files. It cannot verify the publisher. Replacing the manifest turns providers off.",
                 style = VortXTheme.type.body.copy(color = colors.textSecondary),
             )
-            Text(store.managementStatus(providers), style = VortXTheme.type.label.copy(color = colors.textSecondary))
+            Text(status, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+            if (missing) {
+                Text("Some excluded providers changed or disappeared. Remove and reinstall the manifest to reset those choices.", style = VortXTheme.type.label)
+            }
             OutlinedTextField(
                 value = editor.manifest,
                 onValueChange = { editor.manifest = it },
@@ -123,22 +147,22 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
                     label = editor.label,
                     selected = true,
                     enabled = editor.busy || (!blocked && editor.manifest.isNotBlank()),
-                    onClick = editor::submitOrCancel,
+                    onClick = editor.action(revision),
                 )
                 Chip(
-                    label = if (store.userEnabled) "Turn off" else "Allow",
-                    selected = store.userEnabled,
-                    enabled = store.userEnabled || (!blocked && !editor.busy && providers.isNotEmpty()),
+                    label = if (allowed) "Turn off" else "Allow",
+                    selected = allowed,
+                    enabled = allowed || (!blocked && !editor.busy && providers.isNotEmpty()),
                     onClick = {
-                        store.userEnabled = !store.userEnabled
+                        editor.setAllowed(revision, !allowed)
                     },
                 )
             }
             if (blocked || store.manifestUrl.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     Chip(label = if (removePending) "Confirm removal" else "Remove manifest", selected = false, onClick = {
-                        if (removePending) editor.remove()
-                        removePending = !removePending
+                        if (confirming) editor.remove(revision)
+                        removePending = !confirming
                     })
                     if (removePending) Chip(label = "Cancel", selected = false, onClick = { removePending = false })
                 }
@@ -151,7 +175,7 @@ internal fun CommunityJsProviderCard(modifier: Modifier = Modifier) {
                         label = if (provider.enabled) "Selected" else "Excluded",
                         selected = provider.enabled,
                         onClick = {
-                            store.setProviderEnabled(provider.id, !provider.enabled)
+                            editor.select(revision, provider.id, !provider.enabled)
                         },
                     )
                 }
