@@ -186,9 +186,16 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
   const station = visible[index];
   lookup.allowsSharedSources = station.legacyKey !== undefined;
   lookup.accepts = (key, transport) => key === station.stationKey && transport === station.addonBase && current();
+  const linear = ["tv", "channel", "channels", "linear", "iptv", "live"].includes(type.toLowerCase());
+  if (linear) {
+    const live = memory(), viewer = live.profileId;
+    lookup.confirmPlayback = () => {
+      if (current() && viewer === live.profileId && viewer === activeProfileId() && channels.includes(station))
+        live.recordOpened(station.stationKey, station.legacyKey);
+    };
+  }
   lookup.programme = (source, now) => {
-    if (!current() || !source || station.addonBase !== source ||
-        !["tv", "channel", "channels", "linear", "iptv", "live"].includes(type.toLowerCase())) return;
+    if (!linear || !current() || !source || station.addonBase !== source) return;
     const schedule = schedules.get(station);
     if (schedule?.state !== "loaded" || schedule.failedAt !== undefined || !schedule.attributed ||
         now < schedule.at || now - schedule.at >= SCHEDULE_FRESH_MS) return null;
@@ -695,16 +702,6 @@ function handleClick(event: MouseEvent): void {
     case "live-more":
       void moreChannels(node);
       return;
-    case "live-open": {
-      // The link itself navigates. Filing the channel in the recents repaints the page, and a link taken out of
-      // the page mid-click does not navigate, so the recents wait for the next tick.
-      const channel = channels.find(c => c.stationKey === node.dataset.key);
-      const owner = guideCurrent;
-      if (channel && owner) window.setTimeout(() => {
-        if (owner === guideCurrent && owner.current()) live.recordOpened(channel.stationKey, channel.legacyKey);
-      }, 0);
-      return;
-    }
     case "live-view":
       view = node.dataset.view === "guide" ? "guide" : "channels";
       if (view === "guide") guideSpan = guideWindow(Date.now(), GUIDE_HOURS);
@@ -767,7 +764,6 @@ function refocus(node: HTMLElement): void {
 }
 
 function openChannel(channel: LiveGuideChannel): void {
-  memory().recordOpened(channel.stationKey, channel.legacyKey);
   location.hash = detailHref(channel);
 }
 

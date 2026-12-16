@@ -43,6 +43,7 @@ globalThis.localStorage = {
   setItem(k, v) { if (quota) throw Error("quota"); saved.set(k, v); },
   removeItem(k) { if (quota) throw Error("quota"); saved.delete(k); },
 };
+window.localStorage = globalThis.localStorage;
 globalThis.sessionStorage = { getItem: () => null };
 const rosterKey = "vortx.web.profiles.v1", selected = "vortx.web.activeProfile.v1";
 const roster = [{ id: "one", name: "Owner", look: {} }, { id: "two", name: "Guest", look: {} }];
@@ -2048,4 +2049,79 @@ for (const move of [true, false]) test("Live paging keeps All channels focus whe
   assert.equal(find('[aria-labelledby="live-favourites"] a').dataset.key, selected.dataset.key);
   assert.equal(document.activeElement === selected, true, "the original rail owns keyboard focus");
   click('[aria-labelledby="live-favourites"] [data-action="live-fav"]');
+});
+
+test("Live recents follow the first confirmed station output, never a tap, failure or retired player", async t => {
+  const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
+  const { parseRoute } = await import("./router.ts");
+  const { LIVE_RECENTS_KEY, LivePrefs } = await import("./liveGuide.ts");
+  const original = globalThis.fetch, oldHash = location.hash, timer = window.setTimeout;
+  const list = [make("Local", "tv")];
+  const detail = document.body.appendChild(document.createElement("section"));
+  const queued = [];
+  window.setTimeout = (fn, ms) => { if (!ms) queued.push(fn); return 1; };
+  t.after(() => {
+    closeDetail(); detail.remove(); globalThis.fetch = original; location.hash = oldHash; window.setTimeout = timer;
+    saved.delete(LIVE_RECENTS_KEY + ".one");
+  });
+  allow(list);
+  globalThis.episodePlays = [];
+  globalThis.fetch = async url => {
+    const { pathname } = new URL(url);
+    if (pathname.includes("/catalog/")) return Response.json({metas:[
+      {id:"one",type:"tv",name:"First"}, {id:"two",type:"tv",name:"Second"},
+      {id:"cup",type:"sport",name:"Cup"},
+    ]});
+    if (pathname.includes("/meta/")) {
+      const [, type, id] = /\/meta\/(\w+)\/(\w+)/.exec(pathname);
+      return Response.json({meta:{id,type,name:id}});
+    }
+    return Response.json({streams:[{name:"Station",url:"https://media.invalid/watch.m3u8"}]});
+  };
+  const read = () => new LivePrefs(localStorage, "one").recents;
+  location.hash = "#/live";
+  renderLive(host, list);
+  await loadLive(list);
+  click('[data-action="live-view"][data-view="channels"]');
+  const routes = host.querySelectorAll('[data-action="live-open"]').map(link => link.getAttribute("href"));
+  const launch = async index => {
+    closeDetail();
+    location.hash = routes[index];
+    const route = parseRoute();
+    await openDetail(detail,list,route.type,route.id,null,liveChannelLookup(route.type,route.id));
+    await tick(); await tick();
+    await handleDetailClick(detail.querySelector('[data-action="play-best"]'));
+    return episodePlays.at(-1);
+  };
+  const frame = (options, url = "https://media.invalid/watch.m3u8") =>
+    options.onSourceOutcome(url, {kind:"played", width:1280, height:720});
+  click('[data-action="live-open"]');
+  for (const fn of queued.splice(0)) fn();
+  assert.deepEqual(read(), [], "cancelling the detail page is not playback");
+  const failed = await launch(0);
+  failed.onSourceOutcome("https://media.invalid/watch.m3u8", {kind:"failed",code:4});
+  assert.deepEqual(read(), [], "a decoder failure leaves no recent");
+  const first = await launch(0);
+  frame(first, "https://media.invalid/another");
+  assert.deepEqual(read(), [], "a different source cannot claim the selection");
+  frame(first); frame(first);
+  const one = parseRoute().station;
+  assert.match(one, /^station\.[0-9a-f]{64}$/);
+  assert.deepEqual(read(), [one], "only the opaque guide identity survives reload");
+  first.liveChannel(1).open();
+  assert.deepEqual(read(), [one], "changing channel begins another unconfirmed detail visit");
+  const second = await launch(1);
+  const two = parseRoute().station;
+  frame(second); frame(first);
+  assert.deepEqual(read(), [two,one]);
+  assert.equal(new LivePrefs(localStorage,"one").previousKey, one);
+  frame(await launch(0));
+  assert.deepEqual(read(), [one,two]);
+  frame(await launch(2));
+  assert.deepEqual(read(), [one,two], "events are not linear stations");
+  const retired = await launch(1);
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  frame(retired);
+  assert.deepEqual(read(), [one,two], "even a round trip to this viewer retires the previous player");
+  assert.deepEqual(new LivePrefs(localStorage,"two").recents, []);
 });

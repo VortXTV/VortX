@@ -2316,19 +2316,17 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   // the player falls back to a muted start - the "no sound" bug. So we launch play() with no pre-play await.
   const providers = liveProgramme ? groupsAtPlay?.filter(group => group.streams.includes(stream)) : undefined;
   const provider = providers?.length === 1 ? providers[0].transportUrl : undefined;
+  const station = liveProgramme && !kids && !episode && how === "viewer" && resumeAt === undefined &&
+    startSeconds === undefined && meta && owner?.id === meta.id && owner.type === meta.type ? owner.liveChannel : undefined;
+  const currentStation = () => current() && owner && owner.meta === meta && owner.groups === groupsAtPlay &&
+    !owner.streamsLoading && owner.sourcesCurrent?.() && owner.listingCurrent?.();
+  let stationConfirmed = false;
   const playing = play(stream.url, title, {
-    liveProgramme: provider && owner?.liveChannel?.programme && meta && owner.id === meta.id && owner.type === meta.type &&
-      !kids && !episode && how === "viewer" && resumeAt === undefined && startSeconds === undefined
-      ? (url, now) => current() && url === stream.url && owner.meta === meta && owner.groups === groupsAtPlay &&
-          !owner.streamsLoading && owner.sourcesCurrent?.() && owner.listingCurrent?.()
-          ? owner.liveChannel?.programme?.(provider, now) : undefined
+    liveProgramme: provider && station?.programme
+      ? (url, now) => url === stream.url && currentStation() ? station.programme?.(provider, now) : undefined
       : undefined,
     live: liveProgramme,
-    liveChannel: owner?.liveChannel && meta && owner.id === meta.id && owner.type === meta.type &&
-      liveProgramme && !kids && !episode && how === "viewer" && resumeAt === undefined && startSeconds === undefined
-      ? step => current() && owner.meta === meta && owner.groups === groupsAtPlay && !owner.streamsLoading &&
-          owner.sourcesCurrent?.() && owner.listingCurrent?.() ? owner.liveChannel?.(step) : undefined
-      : undefined,
+    liveChannel: station ? step => currentStation() ? station(step) : undefined : undefined,
     item: meta
       ? {
           id: meta.id,
@@ -2452,6 +2450,10 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     onSourceOutcome: (url, outcome) => {
       if (!current() || token !== currentPlayToken()) return;
       const played = byUrl.get(url);
+      if (station && !stationConfirmed && outcome.kind === "played" && played && currentStation()) {
+        stationConfirmed = true;
+        station.confirmPlayback?.();
+      }
       rememberSourceOutcome(played, outcome);
       if (outcome.kind === "failed") watched = null;
       else if (played && outcome.width && outcome.height) watched = reanchor(identity, outcome.width, outcome.height, watched);

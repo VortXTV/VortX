@@ -41,6 +41,7 @@ export interface LiveChannelLookup {
   /** The route alone is never authority to query a provider. */
   accepts?: (stationKey: string, transport: string) => boolean;
   allowsSharedSources?: boolean;
+  confirmPlayback?: () => void;
   programme?: (source: string, now: number) => LiveGuideProgramme | null | undefined;
 }
 
@@ -547,7 +548,7 @@ export class LivePrefs {
     this.changed();
   }
 
-  /** Files a channel the viewer just opened in the recents. */
+  /** Remember a confirmed station visit for this viewer. */
   recordOpened(key: string, legacyKey?: string): void {
     this.current();
     const recents = LiveLibraryPolicy.opened(key, this.recents.filter(k => k !== legacyKey));
