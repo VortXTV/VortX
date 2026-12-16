@@ -465,8 +465,6 @@ final class DownloadManager: NSObject, ObservableObject {
     /// (`NSLock`-guarded) `Sendable` type, so it's safe to read from either thread.
     nonisolated let destinations = DownloadDestinationMap()
 
-    private static let hlsProgressScaleValue: Int64 = 10_000
-
     #if os(iOS)
     /// HLS callback state lives outside the main actor because AVFoundation delivers finish callbacks on its
     /// serial background delegate queue. The ledger makes cancellation, duplicate callbacks, and deferred
@@ -569,9 +567,6 @@ final class DownloadManager: NSObject, ObservableObject {
     /// `URLSessionDownloadTask`, so it cannot live in `taskForRecord`). Keyed like the byte-download maps.
     private var assetTaskForRecord: [UUID: AVAssetDownloadTask] = [:]
     private var recordForAssetTask: [Int: UUID] = [:]
-    /// Fixed denominator for HLS progress (AVFoundation reports loaded/expected TIME, not bytes): the record's
-    /// `bytesDone`/`bytesTotal` are set to `fraction * this` so the existing progress bar works unchanged.
-    private static let hlsProgressScale = hlsProgressScaleValue
     #endif
 
     // MARK: Public API
@@ -1247,7 +1242,7 @@ final class DownloadManager: NSObject, ObservableObject {
         store.update(id: record.id) {
             $0.state = .downloading
             $0.errorText = nil
-            $0.bytesTotal = Self.hlsProgressScale
+            $0.setHLSProgress(0)
         }
         task.taskDescription = record.id.uuidString
         assetTaskForRecord[record.id] = task
@@ -1299,6 +1294,9 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private nonisolated static func removeHLSAsset(at location: URL) -> Bool {
+        guard DownloadPackageSize.relativePath(for: location) != nil else {
+            return !FileManager.default.fileExists(atPath: location.path)
+        }
         guard let error = HLSAssetCleanupPolicy.remove(
             using: { try FileManager.default.removeItem(at: location) },
             isAbsent: { !FileManager.default.fileExists(atPath: location.path) }) else {
@@ -2366,6 +2364,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
         }
         let barrier = self.backgroundEventBarriers.beginWork(for: Self.hlsSessionIdentifier)
         let failureText = error.map { "\(String(localized: "Couldn't save this download:")) \(Self.downloadFailureDetail($0))" }
+        let relativePath = finishedLocation.flatMap { DownloadPackageSize.relativePath(for: $0) }
         var canonicalLocation: URL?
         Task { @MainActor [weak self] in
             defer {
@@ -2384,19 +2383,20 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 }
                 return
             }
-            let succeeded = error == nil && finishedLocation != nil
             self.store.update(id: id) {
-                if succeeded, let rel = finishedLocation?.relativePath {
+                if error == nil, let rel = relativePath {
                     $0.state = .completed
                     $0.hlsRelativePath = rel   // persist here too so completion no longer races the finish Task
-                    $0.bytesTotal = Self.hlsProgressScale
-                    $0.bytesDone = Self.hlsProgressScale
+                    $0.setHLSProgress(1)
                     $0.errorText = nil
                     canonicalLocation = finishedLocation
                 } else {
                     $0.state = .failed
                     $0.errorText = failureText ?? String(localized: "The HLS download didn't complete.")
                 }
+            }
+            if canonicalLocation != nil, let installed = self.store.record(id: id) {
+                self.store.measureInstalledPackage(installed)
             }
             if canonicalLocation == nil,
                let location = self.hlsAssetLifecycle.discard(taskIdentifier: taskId) {
@@ -2465,26 +2465,21 @@ extension DownloadManager: URLSessionDownloadDelegate {
 // MARK: - AVAssetDownloadDelegate (offline HLS)
 
 extension DownloadManager: AVAssetDownloadDelegate {
-    /// Progress: AVFoundation reports the loaded vs expected TIME range (there is no byte count), so map the
-    /// fraction onto the record's byte-scaled progress so the existing bar works. Throttled like the byte path.
+    /// AVFoundation measures media time. Keep it independent of the installed file size.
     nonisolated func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask,
                                 didLoad timeRange: CMTimeRange, totalTimeRangesLoaded loadedTimeRanges: [NSValue],
                                 timeRangeExpectedToLoad: CMTimeRange) {
         var loaded = 0.0
         for value in loadedTimeRanges { loaded += value.timeRangeValue.duration.seconds }
         let total = timeRangeExpectedToLoad.duration.seconds
-        let fraction = total > 0 ? min(1.0, max(0.0, loaded / total)) : 0
+        let fraction = total > 0 && total.isFinite ? loaded / total : 0
         let taskId = assetDownloadTask.taskIdentifier
         Task { @MainActor [weak self] in
             guard let self, let id = self.recordForAssetTask[taskId] else { return }
             let now = ProcessInfo.processInfo.systemUptime
             if let last = self.lastProgressPush[id], now - last.at < 0.5 { return }
-            let done = Int64(fraction * Double(Self.hlsProgressScale))
-            self.lastProgressPush[id] = (bytes: done, at: now)
-            self.store.update(id: id, persistIndex: false) {
-                $0.bytesTotal = Self.hlsProgressScale
-                $0.bytesDone = done
-            }
+            self.lastProgressPush[id] = (bytes: 0, at: now)
+            self.store.update(id: id, persistIndex: false) { $0.setHLSProgress(fraction) }
         }
     }
 

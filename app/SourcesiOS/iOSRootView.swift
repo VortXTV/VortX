@@ -3957,7 +3957,7 @@ struct DownloadsView: View {
                     return [String(localized: "Reconnect download drive"), record.qualityText].compactMap { $0 }
                 }
                 #endif
-                let size = ByteCountFormatter.string(fromByteCount: max(record.bytesDone, record.bytesTotal), countStyle: .file)
+                let size = store.recordedSize(of: [record])
                 return [record.qualityText, size].compactMap { $0 }
             case .downloading:
                 let pct = Int(record.fractionComplete * 100)

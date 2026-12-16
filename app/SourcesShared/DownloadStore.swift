@@ -139,7 +139,19 @@ final class DownloadStore: ObservableObject {
     private func load() {
         guard let data = try? Data(contentsOf: indexURL),
               let decoded = try? JSONDecoder.downloads.decode([DownloadRecord].self, from: data) else { return }
-        records = decoded.sorted { $0.addedAt > $1.addedAt }
+        records = decoded.map { record in
+            guard record.isHLSPackage else { return record }
+            var migrated = record
+            migrated.setHLSProgress(record.fractionComplete)
+            // Some older callbacks supplied an absolute URL without a base. Only adopt a package
+            // whose location can still be proved to be inside this app's current container.
+            if let path = record.hlsRelativePath, path.hasPrefix("/"),
+               let relative = DownloadPackageSize.relativePath(for: URL(fileURLWithPath: path)) {
+                migrated.hlsRelativePath = relative
+            }
+            return migrated
+        }.sorted { $0.addedAt > $1.addedAt }
+        for record in records where record.isHLSOffline { measureInstalledPackage(record) }
     }
 
     private func persist() {
@@ -467,38 +479,80 @@ final class DownloadStore: ObservableObject {
         DownloadSubtitleFile.removeDownload(id, in: DownloadSubtitleFile.applicationSupport)
         #endif
         pendingProgressRecords.removeValue(forKey: id)
+        packageScans[id] = nil
+        if packageSizes[id] != nil { packageSizes[id] = nil }
         records.remove(at: idx)
         persist()
     }
 
     // MARK: Storage usage
 
-    /// Total bytes of completed downloads currently on disk (sums actual file sizes, not the recorded
-    /// totals, so a partially-deleted file reports honestly).
-    func totalBytesOnDisk() -> Int64 {
-        records.reduce(0) { sum, record in
-            #if os(macOS)
-            if record.macDownloadLocationID != nil,
-               record.state != .completed || !hasInstalledMacTransfer(record) { return sum }
-            #endif
-            guard let url = storedFileURL(for: record),
-                  let attrs = try? fileManager.attributesOfItem(atPath: url.path),
-                  let size = (attrs[.size] as? NSNumber)?.int64Value else { return sum }
-            return sum + size
+    private static let packageQueue = DispatchQueue(label: "VortX.DownloadPackageSize", qos: .utility)
+    private var packageScans: [UUID: UUID] = [:]
+    @Published private var packageSizes: [UUID: (path: String, addedAt: Date, size: DownloadPackageSize)] = [:]
+
+    /// Queue one serial scan at install or index reconciliation. Published snapshots do not affect
+    /// record equality, which is also used for playback and deletion ownership.
+    func measureInstalledPackage(_ record: DownloadRecord) {
+        let id = record.id
+        packageScans[id] = nil
+        if packageSizes[id] != nil { packageSizes[id] = nil }
+        guard record.state == .completed, let path = record.hlsRelativePath,
+              let package = validatedPlaybackURL(for: record) else { return }
+        let scan = UUID()
+        let addedAt = record.addedAt
+        packageScans[id] = scan
+        Self.packageQueue.async { [weak self] in
+            let size = DownloadPackageSize.measure(package)
+            Task { @MainActor [weak self] in
+                guard let self, self.packageScans[id] == scan else { return }
+                self.packageScans[id] = nil
+                guard let size, let row = self.record(id: id), row.state == .completed,
+                      row.hlsRelativePath == path, row.addedAt == addedAt else { return }
+                self.packageSizes[id] = (path, addedAt, size)
+            }
         }
     }
 
-    /// Human-readable total storage used, e.g. "3.4 GB".
-    func formattedTotalSize() -> String {
-        ByteCountFormatter.string(fromByteCount: totalBytesOnDisk(), countStyle: .file)
+    private func packageBytes(_ record: DownloadRecord) -> Int64? {
+        guard record.state == .completed, let item = packageSizes[record.id],
+              item.addedAt == record.addedAt, item.path == record.hlsRelativePath else { return nil }
+        return item.size.logicalBytes
     }
 
-    /// Recorded byte total for a subset of records (the larger of done/total per record). Reads the INDEX,
-    /// not the filesystem, so it is cheap enough to call while rendering a grouped list (a per-group total in
-    /// a focus-driven view must not stat the disk on every re-render). Completed items dominate; an in-flight
-    /// item contributes its known-so-far bytes. Feeds the per-show folder header size.
+    private func storageBytes(of rows: [DownloadRecord], onDisk: Bool) -> Int64? {
+        var sum: Int64 = 0
+        for record in rows {
+            let bytes: Int64
+            if record.isHLSPackage {
+                guard let measured = packageBytes(record) else { return nil }
+                bytes = measured
+            } else if onDisk {
+                #if os(macOS)
+                if record.macDownloadLocationID != nil,
+                   record.state != .completed || !hasInstalledMacTransfer(record) { continue }
+                #endif
+                guard let url = storedFileURL(for: record),
+                      let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+                      let size = (attrs[.size] as? NSNumber)?.int64Value else { continue }
+                bytes = size
+            } else {
+                bytes = max(record.bytesDone, record.bytesTotal)
+            }
+            guard bytes >= 0, sum <= Int64.max - bytes else { return nil }
+            sum += bytes
+        }
+        return sum
+    }
+
+    func formattedTotalSize() -> String {
+        guard let bytes = storageBytes(of: records, onDisk: true) else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    /// Rows and groups read the in-memory index and measurements only.
     func recordedSize(of records: [DownloadRecord]) -> String {
-        let bytes = records.reduce(Int64(0)) { $0 + max($1.bytesDone, $1.bytesTotal) }
+        guard let bytes = storageBytes(of: records, onDisk: false) else { return "—" }
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 

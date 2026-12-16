@@ -170,7 +170,7 @@ struct TVDownloadsView: View {
         let parts: [String] = {
             switch record.state {
             case .completed:
-                let size = ByteCountFormatter.string(fromByteCount: max(record.bytesDone, record.bytesTotal), countStyle: .file)
+                let size = store.recordedSize(of: [record])
                 return [record.sourceName, record.qualityText, size].compactMap { $0 }
             case .downloading:
                 let pct = Int(record.fractionComplete * 100)

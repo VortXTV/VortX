@@ -343,6 +343,8 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     /// download (which is identified by its `.m3u8` `remoteURL` until it finishes). Its presence is what
     /// routes offline playback through AVPlayer instead of libmpv (libmpv can't open a `.movpkg`).
     var hlsRelativePath: String?
+    /// AVFoundation reports time coverage. A missing value also decodes indexes from earlier builds.
+    private(set) var hlsProgress: Double?
 
     var bytesTotal: Int64
     var bytesDone: Int64
@@ -595,9 +597,71 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
         }
     }
 
+    var isHLSPackage: Bool { isHLSOffline || localFilename.hasSuffix(".movpkg") }
+
+    mutating func setHLSProgress(_ fraction: Double) {
+        hlsProgress = fraction.isFinite ? min(1, max(0, fraction)) : 0
+        bytesDone = 0
+        bytesTotal = 0
+    }
+
     /// 0...1 download progress; 0 until a total is known (a torrent's total is unknown up front).
     var fractionComplete: Double {
+        if isHLSPackage {
+            if state == .completed { return 1 }
+            if let hlsProgress { return min(1, max(0, hlsProgress)) }
+            // Older indexes used 10,000 time units. Read those as coverage only.
+            guard bytesTotal == 10_000 else { return 0 }
+        }
         guard bytesTotal > 0 else { return 0 }
         return min(1, max(0, Double(bytesDone) / Double(bytesTotal)))
+    }
+}
+
+/// One snapshot per completed package. File lengths are suitable for the download list.
+/// Allocated blocks can differ for sparse or compressed segments, and may be unavailable.
+struct DownloadPackageSize: Sendable, Equatable {
+    let logicalBytes: Int64
+    let allocatedBytes: Int64?
+
+    static func relativePath(for package: URL, home: URL = URL(fileURLWithPath: NSHomeDirectory())) -> String? {
+        guard package.isFileURL, home.isFileURL else { return nil }
+        let prefix = home.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        let path = package.standardizedFileURL.resolvingSymlinksInPath().path
+        guard path.hasPrefix(prefix),
+              let kind = try? package.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]),
+              kind.isDirectory == true, kind.isSymbolicLink == false else { return nil }
+        let relative = String(path.dropFirst(prefix.count))
+        return DownloadRecord.isSafeHLSPackageRelativePath(relative) ? relative : nil
+    }
+
+    /// Only invoked off the UI thread. A partial enumeration is an unknown measurement.
+    static func measure(_ package: URL) -> Self? {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey,
+                                         .fileSizeKey, .fileAllocatedSizeKey]
+        guard package.isFileURL, package.pathExtension.lowercased() == "movpkg",
+              let root = try? package.resourceValues(forKeys: keys),
+              root.isDirectory == true, root.isSymbolicLink == false else { return nil }
+        var failed = false
+        guard let contents = FileManager.default.enumerator(
+            at: package, includingPropertiesForKeys: Array(keys), options: [],
+            errorHandler: { _, _ in failed = true; return false }
+        ) else { return nil }
+        var logical: Int64 = 0
+        var allocated: Int64? = 0
+        for case let file as URL in contents {
+            guard let values = try? file.resourceValues(forKeys: keys), values.isSymbolicLink == false else { return nil }
+            if values.isDirectory == true { continue }
+            guard values.isRegularFile == true, let bytes = values.fileSize, bytes >= 0,
+                  logical <= Int64.max - Int64(bytes) else { return nil }
+            logical += Int64(bytes)
+            if let running = allocated, let blocks = values.fileAllocatedSize, blocks >= 0,
+               running <= Int64.max - Int64(blocks) {
+                allocated = running + Int64(blocks)
+            } else {
+                allocated = nil
+            }
+        }
+        return failed ? nil : Self(logicalBytes: logical, allocatedBytes: allocated)
     }
 }
