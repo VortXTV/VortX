@@ -721,6 +721,49 @@ test("deferred file alternatives cannot restore another tab's retired personal m
   } finally { closeDetail(); store.delete(key); globalThis.groups = previous; updateSettings({ useAddonOrder }); }
 });
 
+test("a delayed storage event cannot restore revoked marks during a badge batch", async () => {
+  await withBadgeFrames(async ({jobs,frame,drain}) => {
+    globalThis.groups = [{ ...groups[0], streams:Array.from({length:12},(_,i) => ({
+      name:"Film 4K HEVC", url:"https://media.invalid/" + i + ".mp4"
+    })) }];
+    renderSettings(host);
+    chooseMark(markField(0),"4K");
+    const key = [...store.keys()].find(k => k.startsWith("vortx.web.source-marks."));
+    const get = localStorage.getItem;
+    try {
+      await open(); await toggle(); frame();
+      const existing = host.querySelectorAll("[data-row-marks]");
+      assert.equal(existing.length,12);
+      let reads = 0, batches = 0;
+      localStorage.getItem = k => { if (k === key) ++reads; return get(k); };
+      while (jobs.size && batches < 12) { ++batches; frame(); }
+      assert.equal(jobs.size,0);
+      assert.equal(reads,batches,"one mark read per batch while marks stay current");
+      assert.ok(existing.every(node => node.isConnected &&
+        node.closest(".stream").getAttribute("aria-describedby") === node.id));
+      await toggle(); await toggle(); frame();
+      const rows = host.querySelectorAll(".stream");
+      assert.equal(rows.length,12);
+      assert.ok(rows.every(row => row.querySelector("[data-personal-mark]") && row.hasAttribute("aria-describedby")));
+      rows[0].focus();
+      reads = 0;
+      store.delete(key); // Another tab committed, but its storage event has not arrived.
+      frame();
+      assert.equal(host.querySelectorAll("[data-row-marks]").length,0);
+      assert.ok(rows.every(row => !row.hasAttribute("aria-describedby")));
+      assert.equal(reads,1,"one mark read for the page, not one per source");
+      drain();
+      assert.ok(rows.every(row => row.querySelector('[data-badge="quality.4k"]')));
+      assert.equal(host.querySelectorAll("[data-personal-mark]").length,0);
+      assert.equal(document.activeElement,rows[0]);
+      assert.equal(reads,1,"retired choices require no further reads");
+    } finally {
+      localStorage.getItem = get;
+      store.delete(key);
+    }
+  });
+});
+
 test("a mounted preview, stale select and rendered personal descriptions retire on viewer changes", async () => {
   const key = "vortx.web.activeProfile.v1", owner = activeProfile().id;
   const swap = id => {

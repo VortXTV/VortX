@@ -667,13 +667,15 @@ if (typeof window !== "undefined") {
 }
 
 // Remove just the personal decoration. A refresh must not replace the focused Play button.
-onMarkChange(() => {
-  if (!state?.marks || state.marks.choices()) return;
+function retireChangedMarks(): void {
+  const owner = state;
+  if (!owner?.marks || owner.marks.choices() || owner !== state) return;
   hostEl?.querySelectorAll("[data-row-marks]").forEach(node => {
     node.closest(".stream")?.removeAttribute("aria-describedby");
     node.remove();
   });
-});
+}
+onMarkChange(retireChangedMarks);
 
 /** Handle a click inside the Detail surface. Returns true if it consumed the event. */
 export async function handleDetailClick(target: EventTarget | null): Promise<boolean> {
@@ -1380,6 +1382,15 @@ function rowBadges(owner: DetailState, snapshot: SourceListSnapshot, settings: R
   function decorate() {
     if (!current() || !host) return;
     badgeFrame = undefined;
+    try {
+      decorateBatch(host);
+    } finally {
+      // Another tab's mark change may precede its storage event. Check once per batch,
+      // including a partial pass or failed palette, before the browser can paint.
+      if (host.querySelector("[data-row-marks]") && current()) retireChangedMarks();
+    }
+  }
+  function decorateBatch(host: HTMLElement) {
     const latest = getSettings();
     if (latest[STYLE] !== settings[STYLE] || sourceRules(latest) !== snapshot.rules || !owner.listingCurrent?.()) {
       pending.clear();
@@ -1641,8 +1652,10 @@ function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, in
     const text = button.querySelector(".stream-text");
     if (!text || button.dataset.base !== group.base) return;
     const art = draw(palette);
-    // Personal marks can be revoked independently while the list remains visible.
-    text.innerHTML = details(art, text.querySelector("[data-row-marks]") ? marks : "");
+    // Move only the existing mark node. A removed description must never be recreated.
+    const markNode = text.querySelector("[data-row-marks]");
+    text.innerHTML = details(art, "");
+    if (markNode) text.querySelector(".stream-meta")?.appendChild(markNode);
     text.classList.add("sb-row");
     button.setAttribute("aria-label", spoken(art));
   });
