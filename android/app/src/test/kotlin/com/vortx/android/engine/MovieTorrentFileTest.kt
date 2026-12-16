@@ -38,7 +38,7 @@ class MovieTorrentFileTest {
             assertTrue(files(film.replace("\"length\":20", field)).isEmpty())
         }
         for (folder in listOf("Sample", "Samples", "Bonus", "Featurette", "Extras", "Trailers", "Preview1",
-            "S01E02", "1x02", "..", "", "C:", "\\u202e")) {
+            "S01E02", "1x02", "Season.2.Episode.3", "Season 02/Episode 03", "..", "", "C:", "\\u202e")) {
             assertTrue(files(film.replace("Folder", folder)).isEmpty())
         }
         assertTrue(files("""$film,null,$other""").isEmpty())
@@ -50,7 +50,9 @@ class MovieTorrentFileTest {
 
     @Test fun conflictingQualityOrDeclaredFileRequiresChoice() {
         assertNull(MovieTorrentFile.automatic(files("$film,$other")))
-        for (dir in listOf("720p", "1280x720", "1280×720", "720", "UHD", "４Ｋ")) {
+        assertEquals(1, files(film.replace("Folder", "2x3D")).size)
+        assertTrue(files(film.replace("Folder", "2x04E05")).isEmpty())
+        for (dir in listOf("720p", "1280x720", "1280×720", "720", "UHD", "４Ｋ", "2x4K.WEB", "2x720p")) {
             val rows = files(film.replace("Folder", dir))
             assertNull(MovieTorrentFile.automatic(rows))
             assertEquals("Film.mkv", rows.single().name)

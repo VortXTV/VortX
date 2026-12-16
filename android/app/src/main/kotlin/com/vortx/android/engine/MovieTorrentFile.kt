@@ -30,12 +30,13 @@ internal class MovieTorrentFile private constructor(
     companion object {
         private val media = Regex("""(?i)\.(?:mp4|m4v|mkv|avi|mov|webm|mpg|mpeg|m2ts|ts|wmv|ogv)$""")
         private val extra = Regex("""(?i)(?:^|[^\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?|extras?|bonus)\d*(?![\p{L}\p{N}])""")
-        private val episode = Regex("""(?i)(?:^|[^a-z0-9])(?:s\d{1,3}[ ._-]*e\d{1,4}|\d{1,2}x\d{1,3})(?!\d)""")
+        private val episode = Regex("""(?i)(?:^|[^a-z0-9])(?:s(?:eason)?[ ._/-]*\d{1,3}[ ._/-]*e(?:p(?:isode)?)?[ ._/-]*\d{1,4}|\d{1,2}x\d{1,3})(?!\d)""")
         private val unsafe = Regex("""[\\\p{Cc}\u202a-\u202e\u2066-\u2069]|(?:^|/)[A-Za-z]:""")
         private val height = Regex("""(?:^|[^a-z0-9])(4k|uhd|(?:\d{3,5}[x×])?(?:2160|1440|1080|720|576|540|480|360|240)[pi]?)(?![a-z0-9]|\s*(?:kb|mb|gb|tb|seeders?)\b)""")
-        private fun heights(text: String): Set<String> = height.findAll(
-            Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase()
-        ).map { match ->
+        // A count such as 2x4K indicates a presentation, not episode 2x04.
+        private val presentationCount = Regex("""(?:^|[^a-z0-9])\d{1,2}[x×](?=(?:[23]d|4k|(?:2160|1440|1080|720|576|540|480|360|240)[pi])(?![a-z0-9]))""")
+        private fun tags(text: String) = Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase().replace(presentationCount, " ")
+        private fun heights(text: String): Set<String> = height.findAll(text).map { match ->
             when (val value = match.groupValues[1]) {
                 "4k", "uhd" -> "2160"
                 else -> value.substringAfter('x').substringAfter('×').trimEnd('p', 'i')
@@ -49,7 +50,7 @@ internal class MovieTorrentFile private constructor(
             val rows = OHJson.array(root.raw("files"))
             require(rows.size <= 4096)
             val declared = source.filename?.takeIf { it.isNotEmpty() }
-            val hints = heights(listOfNotNull(declared, source.title, source.description, source.quality).joinToString("\n"))
+            val hints = heights(tags(listOfNotNull(declared, source.title, source.description, source.quality).joinToString("\n")))
             buildList {
                 rows.forEachIndexed { index, raw ->
                     val file = OHJson.Obj(raw)
@@ -60,11 +61,11 @@ internal class MovieTorrentFile private constructor(
                     val path = file["path"]?.let(OHJson::text) ?: name
                     require(path.length <= 4096 && !unsafe.containsMatchIn(path) && path.substringAfterLast('/') == name &&
                         path.split('/').none { it.isBlank() || it == "." || it == ".." })
-                    val normalized = Normalizer.normalize(path, Normalizer.Form.NFKC)
+                    val normalized = tags(path)
                     if (length == 0L || !media.containsMatchIn(name) || extra.containsMatchIn(normalized) ||
                         (!magnet && episode.containsMatchIn(normalized))) return@forEachIndexed
                     require(size < 64)
-                    val actual = heights(path)
+                    val actual = heights(normalized)
                     val different = declared != null && declared.replace('\\', '/') != path && declared != name
                     add(MovieTorrentFile(index, name, length, actual.joinToString(" / ") { "${it}p" },
                         different || (hints + actual).size > 1))

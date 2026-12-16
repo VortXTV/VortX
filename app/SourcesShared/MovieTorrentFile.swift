@@ -10,12 +10,18 @@ struct MovieTorrentFile: Identifiable, Sendable {
 
     private static let media: Set<String> = ["mp4", "m4v", "mkv", "avi", "mov", "webm", "mpg", "mpeg", "m2ts", "ts", "wmv", "ogv"]
     private static let extra = #"(?i)(?:^|[^\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?|extras?|bonus)\d*(?![\p{L}\p{N}])"#
-    private static let episode = #"(?i)(?:^|[^a-z0-9])(?:s\d{1,3}[ ._-]*e\d{1,4}|\d{1,2}x\d{1,3})(?!\d)"#
+    private static let episode = #"(?i)(?:^|[^a-z0-9])(?:s(?:eason)?[ ._/-]*\d{1,3}[ ._/-]*e(?:p(?:isode)?)?[ ._/-]*\d{1,4}|\d{1,2}x\d{1,3})(?!\d)"#
     private static let unsafe = #"[\\\p{Cc}\u202a-\u202e\u2066-\u2069]|(?:^|/)[A-Za-z]:"#
     private static let height = try! NSRegularExpression(pattern:
         #"(?:^|[^a-z0-9])(4k|uhd|(?:\d{3,5}[x×])?(?:2160|1440|1080|720|576|540|480|360|240)[pi]?)(?![a-z0-9]|\s*(?:kb|mb|gb|tb|seeders?)\b)"#)
+    // A presentation count such as 2x4K must expose its quality without looking like episode 2x04.
+    private static func tags(_ value: String) -> String {
+        value.precomposedStringWithCompatibilityMapping.lowercased()
+            .replacingOccurrences(of: #"(?:^|[^a-z0-9])\d{1,2}[x×](?=(?:[23]d|4k|(?:2160|1440|1080|720|576|540|480|360|240)[pi])(?![a-z0-9]))"#, with: " ", options: .regularExpression)
+    }
+
     private static func heights(_ value: String) -> Set<String> {
-        let normalized = value.precomposedStringWithCompatibilityMapping.lowercased() as NSString
+        let normalized = value as NSString
         return Set(height.matches(in: normalized as String, range: NSRange(location: 0, length: normalized.length)).map {
             let token = normalized.substring(with: $0.range(at: 1))
             if token == "4k" || token == "uhd" { return "2160" }
@@ -38,7 +44,7 @@ struct MovieTorrentFile: Identifiable, Sendable {
             guard try root.text("infoHash").lowercased() == hash else { return [] }
             let files = try OwnerHistoryExactJSON.array(root.required("files"))
             guard files.count <= 4096 else { return [] }
-            let expected = heights([hint, filename ?? ""].joined(separator: "\n"))
+            let expected = heights(tags([hint, filename ?? ""].joined(separator: "\n")))
             var result: [Self] = []
             for (index, raw) in files.enumerated() {
                 let row = try OwnerHistoryExactJSON.Object(raw)
@@ -56,12 +62,12 @@ struct MovieTorrentFile: Identifiable, Sendable {
                 guard let last = parts.last, last.utf8.elementsEqual(name.utf8),
                       parts.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                           $0 != "." && $0 != ".." }) else { return [] }
-                let normalized = path.precomposedStringWithCompatibilityMapping
+                let normalized = tags(path)
                 guard length > 0, media.contains((name as NSString).pathExtension.lowercased()),
                       normalized.range(of: extra, options: .regularExpression) == nil,
                       allowEpisodes || normalized.range(of: episode, options: .regularExpression) == nil else { continue }
                 guard result.count < 64 else { return [] }
-                let actual = heights(path)
+                let actual = heights(normalized)
                 let different = filename.map { !$0.isEmpty && $0 != name && $0.replacingOccurrences(of: "\\", with: "/") != path } ?? false
                 result.append(Self(id: index, name: name, length: length,
                                    quality: actual.sorted().map { "\($0)p" }.joined(separator: " / "),

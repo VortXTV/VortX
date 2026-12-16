@@ -301,11 +301,16 @@ export async function checkEpisodeFile(file: TorrentFile, video: Video, signal: 
     video.id === id && video.season === season && video.episode === episode };
 }
 
-const MOVIE_EXTRA = /(?:^|[^\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?|extras?|bonus)\d*(?![\p{L}\p{N}])|(?:^|[^a-z0-9])(?:s\d{1,3}[ ._-]*e\d{1,4}|\d{1,2}x\d{1,3})(?!\d)/iu;
+const MOVIE_EXTRA = /(?:^|[^\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?|extras?|bonus)\d*(?![\p{L}\p{N}])|(?:^|[^a-z0-9])(?:s(?:eason)?[ ._\/-]*\d{1,3}[ ._\/-]*e(?:p(?:isode)?)?[ ._\/-]*\d{1,4}|\d{1,2}x\d{1,3})(?!\d)/iu;
+
+// Expose presentation counts such as 2x4K to the quality check, not the episode matcher.
+function movieTags(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/(?:^|[^a-z0-9])\d{1,2}[x×](?=(?:[23]d|4k|(?:2160|1440|1080|720|576|540|480|360|240)[pi])(?![a-z0-9]))/g, " ");
+}
 
 function movieHeight(text: string): string[] {
   const tokens = /(?:^|[^a-z0-9])(4k|uhd|(?:\d{3,5}[x×])?(?:2160|1440|1080|720|576|540|480|360|240)[pi]?)(?![a-z0-9]|\s*(?:kb|mb|gb|tb|seeders?)\b)/g;
-  return Array.from(text.normalize("NFKC").toLowerCase().matchAll(tokens),
+  return Array.from(text.matchAll(tokens),
     ([, value]) => value === "4k" || value === "uhd" ? "2160" : value.replace(/^\d+[x×]|[pi]$/g, ""));
 }
 
@@ -321,7 +326,7 @@ export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal
       result.infoHash.toLowerCase() !== infoHash || !Array.isArray(result.files) || result.files.length > 4096) return [];
   const options: CheckedTorrentFile[] = [];
   const declared = stream.behaviorHints?.filename;
-  const heights = [...new Set(movieHeight([declared, stream.name, stream.title, stream.description].join("\n")))];
+  const heights = [...new Set(movieHeight(movieTags([declared, stream.name, stream.title, stream.description].join("\n"))))];
   for (const [index, row] of result.files.entries()) {
     if (!row || typeof row !== "object" || ("fileIdx" in row && row.fileIdx !== index) ||
         ("index" in row && row.index !== index) || !Number.isSafeInteger(row.length) || row.length < 0 ||
@@ -332,9 +337,10 @@ export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal
         /[\\\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(path) ||
         path.split("/").some(part => !part.trim() || /^[a-z]:/i.test(part) || part === "." || part === "..") ||
         path.slice(path.lastIndexOf("/") + 1) !== name) return [];
-    if (!row.length || !TORRENT_MEDIA.test(name) || MOVIE_EXTRA.test(path.normalize("NFKC"))) continue;
+    const tags = movieTags(path);
+    if (!row.length || !TORRENT_MEDIA.test(name) || MOVIE_EXTRA.test(tags)) continue;
     if (options.length === 64) return [];
-    const actual = [...new Set(movieHeight(path))];
+    const actual = [...new Set(movieHeight(tags))];
     options.push({ index, length: row.length, path: name, quality: actual.map(value => value + "p").join(" / "),
       needsChoice: (!!declared && declared.replace(/\\/g, "/") !== path && declared !== name) ||
         new Set([...heights, ...actual]).size > 1,

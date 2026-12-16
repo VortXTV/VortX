@@ -1380,3 +1380,22 @@ for (const [directory, declared] of [
     assert.equal(f.creates.length,1);
   });
 }
+
+test("movie presentation counts preserve 3D releases while excluding episodes", async () => {
+  const {f}=await filmSource("Series.2x04E05.mkv", "Film.2x3D.mkv", "Series.Season.2.Episode.3.mkv");
+  await press();
+  assert.deepEqual(f.urls.map(url=>url.split("/").pop()), ["1"]);
+  assert.equal(f.creates.length,1);
+});
+
+for (const [tag, quality] of [["2x4K.WEB", "2160p"], ["2x720p", "720p"]]) {
+  test("a competing movie presentation " + tag + " requires a choice", async () => {
+    const {f}=await filmSource("Feature."+tag+".mkv");
+    await press();
+    assert.deepEqual(f.starts, []);
+    assert.ok(f.detail.querySelector(filmChoice)?.textContent.includes(quality));
+    await press(filmChoice);
+    assert.deepEqual(f.starts, [6]);
+    assert.equal(f.creates.length, 1);
+  });
+}

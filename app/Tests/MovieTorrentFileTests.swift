@@ -25,12 +25,14 @@ enum MovieTorrentFileTests {
         expect(files(film, id: String(repeating: "b", count: 40)).isEmpty, "different hash")
         expect(files(film + ",null," + other).isEmpty, "malformed sibling")
         for folder in ["Samples", "Sample2", "Teaser/Featurettes", "Trailer", "previews", "Bonus", "Extras",
-                       "S01E02", "1x02", "..", "", "C:", #"\u202e"#] {
+                       "S01E02", "1x02", "Season.2.Episode.3", "Season 02/Episode 03", "..", "", "C:", #"\u202e"#] {
             expect(files(film.replacingOccurrences(of: "Folder", with: folder)).isEmpty, "unsafe or non-movie file")
         }
         expect(files(film.replacingOccurrences(of: "Folder", with: "S01E02"), magnet: true).count == 1,
                "a user-supplied magnet may be a season")
-        for folder in ["720p", "1280x720", "1280×720", "720", "UHD", "４Ｋ"] {
+        expect(files(film.replacingOccurrences(of: "Folder", with: "2x3D")).count == 1, "a presentation label is not an episode")
+        expect(files(film.replacingOccurrences(of: "Folder", with: "2x04E05")).isEmpty, "combined episodes remain excluded")
+        for folder in ["720p", "1280x720", "1280×720", "720", "UHD", "４Ｋ", "2x4K.WEB", "2x720p"] {
             let rows = files(film.replacingOccurrences(of: "Folder", with: folder))
             expect(MovieTorrentFile.automatic(rows) == nil && rows.first?.name == "Film.mkv" &&
                 rows.first?.quality.isEmpty == false, "quality mismatch requires a tap without disclosing a path")
