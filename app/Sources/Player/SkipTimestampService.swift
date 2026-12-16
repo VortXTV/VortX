@@ -123,12 +123,21 @@ enum SkipTimestampService {
         let cache = SkipTimestampStore.shared
         let revision = await cache.revision(for: key)
         let prior = await cache.entry(for: key)
-        if let prior, prior.storyAware == true {
+        if let prior, prior.storyAware == true, !prior.spans.contains(where: \.invalidStory) {
             if !direct { log.info("Skip cache hit: \(prior.spans.count, privacy: .public) spans") }
             return candidates(from: prior.spans, duration: duration, confidence: confidence, direct: direct)
         }
         do {
             if let entry = try await fetch() {
+                // An uncertain tail leaves unrelated, verified opening cues available.
+                if entry.spans.contains(where: \.invalidStory) {
+                    guard !Task.isCancelled, await cache.entry(for: key) == prior,
+                          await cache.revision(for: key) == revision else { return [] }
+                    let valid = entry.spans.filter { !$0.invalidStory }
+                    let spans = valid.isEmpty ? prior?.spans ?? [] : valid
+                    return candidates(from: spans, duration: duration, confidence: confidence,
+                                      direct: direct && !valid.isEmpty) + [.incompleteCache]
+                }
                 guard !Task.isCancelled, await cache.store(entry, for: key, ifUnchanged: revision) else { return [] }
                 return candidates(from: entry.spans, duration: duration, confidence: confidence, direct: direct)
             }
@@ -289,12 +298,14 @@ enum SkipTimestampService {
                 do {
                     if try segments.decodeNil(forKey: key) { continue }
                     let span = try segments.nestedContainer(keyedBy: Key.self, forKey: key)
+                    if key == .post_credit, (try? span.decode(String.self, forKey: .match)) == "out-of-range" { continue }
                     let start = try span.decode(Int32.self, forKey: .start_ms)
                     let end = try span.decodeIfPresent(Int32.self, forKey: .end_ms)
                     // Missing evidence is legacy. Explicit null or an unexpected type invalidates this span.
                     let match = span.contains(.match) ? try span.decode(String.self, forKey: .match) : "agnostic"
                     let score = span.contains(.confidence) ? try span.skipDBConfidence(forKey: .confidence) : 0.9
                     guard ["exact", "shifted", "agnostic", "out-of-range"].contains(match) else {
+                        if key == .post_credit { accepted.append(.unreadableStory) }
                         malformed = true
                         continue
                     }
@@ -303,6 +314,7 @@ enum SkipTimestampService {
                     accepted.append(StoredSpan(kind: kind, startMs: Int(start), endMs: end.map(Int.init),
                                                confidence: score, releaseMatched: match == "exact"))
                 } catch {
+                    if key == .post_credit { accepted.append(.unreadableStory) }
                     malformed = true
                 }
             }
@@ -344,6 +356,7 @@ enum SkipTimestampService {
                     accepted.append(StoredSpan(kind: key == .outro ? "credits" : key.rawValue,
                                                startMs: Int(start), endMs: end.map(Int.init)))
                 } catch {
+                    if key == .post_credit { accepted.append(.unreadableStory) }
                     malformed = true
                 }
             }
@@ -387,6 +400,14 @@ private extension KeyedDecodingContainer {
 /// One raw remote span, stored unclamped (ms + nullable bounds) so a different rip's duration
 /// re-derives the clamped segment on read instead of baking one file's runtime into the cache.
 struct StoredSpan: Codable, Equatable {
+    // Keep a failed scene parse distinct from an absent scene until the read has been assessed.
+    static let unreadableStory = StoredSpan(kind: "post_credit", startMs: nil, endMs: nil)
+    var invalidStory: Bool {
+        guard kind == "post_credit" else { return false }
+        guard let startMs, startMs >= 0 else { return true }
+        return endMs.map { $0 <= startMs } ?? false
+    }
+
     let kind: String
     let startMs: Int?
     let endMs: Int?

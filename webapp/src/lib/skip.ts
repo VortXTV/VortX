@@ -7,6 +7,7 @@ interface Span { start: number; end: number }
 export interface SkipTimeline {
   candidates: SkipSegment[];
   stories: Span[];
+  incompleteStory?: boolean;
 }
 
 /** Never turn a partial or conflicting episode address into a film lookup. */
@@ -64,13 +65,15 @@ export function skipLabel(kind: SkipSegment["kind"]): string {
   return { intro: "Skip Intro", recap: "Skip Recap", credits: "Skip Credits", preview: "Skip Preview" }[kind];
 }
 
-function add(timing: SkipTimeline, kind: Cue | null, start: unknown, end: unknown, manualOnly: boolean): void {
+function add(timing: SkipTimeline, kind: Cue | null, start: unknown, end: unknown, manualOnly: boolean): boolean {
   if (!kind || typeof start !== "number" || !Number.isFinite(start) || start < 0 ||
-      typeof end !== "number" || end <= start || !(Number.isFinite(end) || (kind === "story" && end === Infinity))) return;
+      typeof end !== "number" || end <= start || !(Number.isFinite(end) || (kind === "story" && end === Infinity))) return false;
   const span = { start: Math.round(start * 1000) / 1000, end: Math.round(end * 1000) / 1000 };
-  if (!Number.isSafeInteger(Math.round(start * 1000)) || span.end <= span.start) return;
+  if (!Number.isSafeInteger(Math.round(start * 1000)) || span.end <= span.start) return false;
   if (kind === "story") timing.stories.push(span);
   else if (Number.isSafeInteger(Math.round(end * 1000))) timing.candidates.push({ kind, ...span, manualOnly });
+  else return false;
+  return true;
 }
 
 /** Keyed provider timings are milliseconds. Older array-shaped replies carry seconds. */
@@ -80,17 +83,26 @@ export function normaliseSkipTimeline(raw: unknown): SkipTimeline {
   const entries: Array<[string, unknown]> = Array.isArray(raw)
     ? raw.map(segment => ["", segment]) : Object.entries(raw);
   for (const [key, segment] of entries) {
-    if (!segment || typeof segment !== "object" || Array.isArray(segment)) continue;
+    if (!segment || typeof segment !== "object" || Array.isArray(segment)) {
+      if (segment != null && kindFor(key) === "story") timing.incompleteStory = true;
+      continue;
+    }
     const s = segment as Record<string, unknown>;
-    const label = s.type ?? s.category ?? key;
+    const label = kindFor(key) === "story" ? key : s.type ?? s.category ?? key;
     const kind = typeof label === "string" ? kindFor(label) : null;
+    if (kind === "story" && s.match === "out-of-range") continue;
     const ms = "start_ms" in s || "end_ms" in s;
-    if (ms && (!Number.isSafeInteger(s.start_ms) || s.end_ms != null && !Number.isSafeInteger(s.end_ms))) continue;
+    if (ms && (!Number.isSafeInteger(s.start_ms) || s.end_ms != null && !Number.isSafeInteger(s.end_ms))) {
+      if (kind === "story") timing.incompleteStory = true;
+      continue;
+    }
     const start = ms ? Number(s.start_ms) / 1000 : s.startTime ?? s.start;
     const end = ms && s.end_ms != null ? Number(s.end_ms) / 1000 : ms ? undefined : s.endTime ?? s.end;
     if (kind === "credits" && ms && s.end_ms === null && typeof start === "number" && start >= 0) {
       timing.candidates.push({ kind, start, end: Infinity, manualOnly: true });
-    } else add(timing, kind, start, kind === "story" && end == null ? Infinity : end, true);
+    } else if (!add(timing, kind, start, kind === "story" && end == null ? Infinity : end, true) && kind === "story") {
+      timing.incompleteStory = true;
+    }
   }
   return timing;
 }
@@ -111,7 +123,7 @@ export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoEleme
   }
   const protectedSpans = stories.filter(s => !known || s.start < duration).sort((a, b) => a.start - b.start);
   const protectedUntil = protectedSpans.reduce((last, s) =>
-    Math.max(last, known && Number.isFinite(s.end) ? Math.min(s.end, duration) : s.end), 0);
+    Math.max(last, known && Number.isFinite(s.end) ? Math.min(s.end, duration) : s.end), timing.incompleteStory ? Infinity : 0);
   const order = { intro: 0, recap: 1, credits: 2, preview: 3 };
   const segments: SkipSegment[] = [];
   candidates.sort((a, b) => Number(!!a.manualOnly) - Number(!!b.manualOnly) ||
@@ -129,7 +141,8 @@ export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoEleme
     if (cue.manualOnly && (kind === "intro" || kind === "recap") &&
         segments.some(s => s.manualOnly === false && s.kind === "intro") &&
         segments.some(s => s.manualOnly === false && s.kind === "recap")) continue;
-    segments.push({ ...cue, end });
+    const hold = timing.incompleteStory && (kind === "credits" || kind === "preview");
+    segments.push({ ...cue, end, manualOnly: hold ? true : cue.manualOnly });
   }
   return { segments: segments.sort((a, b) => a.start - b.start), protectedUntil };
 }

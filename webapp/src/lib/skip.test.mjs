@@ -118,3 +118,19 @@ test("only exact mounted story titles accept one index from 1 to 99", async () =
     assert.deepEqual(plan(label), { segments: [], protectedUntil: 0 }, label);
   }
 });
+
+test("malformed post-credit evidence keeps valid buttons and blocks automatic credits", async () => {
+  const { normaliseSkipTimeline, mountedSkipTimeline } = await import("./skip.ts");
+  const video = { duration: 110, textTracks: [{ kind: "chapters", mode: "hidden",
+    cues: [{ text: "Credits", startTime: 75, endTime: 100 }] }] };
+  for (const story of [{ start_ms: -1, end_ms: 96000 }, { start_ms: "bad", end_ms: 96000 },
+    { start_ms: 95000, end_ms: 85000 }, "damaged"]) {
+    const marked = normaliseSkipTimeline({ intro: { start_ms: 0, end_ms: 10000 }, post_credit: story });
+    const plan = mountedSkipTimeline(marked, video);
+    assert.deepEqual(plan.segments.map(s => s.end), [10, 100]);
+    assert.equal(plan.segments.at(-1).manualOnly, true);
+    assert.equal(plan.protectedUntil, Infinity);
+  }
+  const other = normaliseSkipTimeline({ post_credit: { start_ms: -1, end_ms: 96000, match: "out-of-range" } });
+  assert.equal(mountedSkipTimeline(other, video).protectedUntil, 0);
+});

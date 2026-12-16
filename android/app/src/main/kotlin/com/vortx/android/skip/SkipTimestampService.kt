@@ -109,6 +109,14 @@ object SkipTimestampService {
 
     // MARK: - Providers
 
+    // Distinguish a failed scene parse from an absent scene until the read has been assessed.
+    private val unreadableStory = StoredSpan("post_credit", null, null)
+    private fun StoredSpan.invalidStory(): Boolean {
+        if (kind != "post_credit") return false
+        val start = startMs ?: return true
+        return start < 0 || (endMs?.let { it <= start } == true)
+    }
+
     // Earlier parsers discarded post-credit scenes, even when the same entry retained credits.
     // Refresh only that exact row on use. Offline, preserve the old buttons but never automate the tail.
     private suspend inline fun cached(
@@ -118,13 +126,21 @@ object SkipTimestampService {
         val cache = store
         val revision = cache?.revision(key) ?: 0L
         val prior = cache?.entry(key)
-        if (prior?.storyAware == true) {
+        if (prior?.storyAware == true && prior.spans.none { it.invalidStory() }) {
             if (!direct) Log.i(TAG, "Skip cache hit: ${prior.spans.size} spans")
             return candidatesFrom(prior.spans, duration, confidence, direct)
         }
         val entry = fetch()
         currentCoroutineContext().ensureActive()
         if (entry != null) {
+            // An uncertain tail leaves unrelated, verified opening cues available.
+            if (entry.spans.any { it.invalidStory() }) {
+                if (cache != null && (cache.entry(key) != prior || cache.revision(key) != revision)) return emptyList()
+                val valid = entry.spans.filterNot { it.invalidStory() }
+                val spans = valid.ifEmpty { prior?.spans.orEmpty() }
+                return candidatesFrom(spans, duration, confidence, direct && valid.isNotEmpty()) +
+                    SegmentCandidate.incompleteCache
+            }
             if (cache?.store(entry, key, revision) == false) return emptyList()
             return candidatesFrom(entry.spans, duration, confidence, direct)
         }
@@ -302,9 +318,11 @@ object SkipTimestampService {
         for (wire in listOf("intro", "recap", "outro", "preview", "post_credit")) {
             if (segments.isNull(wire)) continue
             val span = runCatching { segments.obj(wire) }.getOrNull()
+            if (wire == "post_credit" && runCatching { span?.text("match") }.getOrNull() == "out-of-range") continue
             val start = span?.exactInt("start_ms")
             val end = span?.exactInt("end_ms")
             if (span == null || start == null || (end == null && !span.isNull("end_ms"))) {
+                if (wire == "post_credit") out.add(unreadableStory)
                 malformed = true
                 continue
             }
@@ -315,6 +333,7 @@ object SkipTimestampService {
                 span.number("confidence")?.takeIf { it in BigDecimal.ZERO..BigDecimal.ONE }?.toDouble()
             } else 0.9
             if (confidence == null || match !in SKIP_DB_MATCHES) {
+                if (wire == "post_credit") out.add(unreadableStory)
                 malformed = true
                 continue
             }
@@ -348,6 +367,7 @@ object SkipTimestampService {
         addSpan(out, segments, wire = "outro", kind = "credits")
         addSpan(out, segments, wire = "preview", kind = "preview")
         addSpan(out, segments, wire = "post_credit", kind = "post_credit")
+        if (!segments.isNull("post_credit") && out.none { it.kind == "post_credit" }) out.add(unreadableStory)
         // Malformed-only replies do not confirm that this title has no story.
         if (out.isEmpty() && listOf("intro", "recap", "outro", "preview", "post_credit").any { !segments.isNull(it) }) {
             return null

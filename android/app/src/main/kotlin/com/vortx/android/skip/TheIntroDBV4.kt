@@ -68,14 +68,27 @@ internal object TheIntroDBV4 {
                 if (episodes) ReadResult.EpisodeList else ReadResult.Versions
             } else {
                 val spans = mutableListOf<Span>()
+                var malformed = false
                 for (kind in kinds) {
                     if (!root.has(kind)) continue
-                    val array = root.getJSONArray(kind)
+                    // Preserve valid siblings. A damaged scene is an unknown boundary, never a miss.
+                    val array = root.optJSONArray(kind)
+                    if (array == null) {
+                        if (kind == "post_credit") spans += Span(kind, null, null) else malformed = true
+                        continue
+                    }
                     for (index in 0 until array.length()) {
-                        val span = array.getJSONObject(index)
-                        spans += Span(kind, nullableBound(span, "start_ms"), nullableBound(span, "end_ms"))
+                        val row = try {
+                            val span = array.getJSONObject(index)
+                            Span(kind, nullableBound(span, "start_ms"), nullableBound(span, "end_ms"))
+                        } catch (_: JSONException) { null } catch (_: IllegalArgumentException) { null }
+                        if (row != null) spans += row
+                        else if (kind == "post_credit") spans += Span(kind, null, null)
+                        else malformed = true
                     }
                 }
+                // Keep the existing strict response contract when there is no scene to protect.
+                require(!malformed || spans.any { it.kind == "post_credit" })
                 ReadResult.Media(spans)
             }
         } catch (_: JSONException) {

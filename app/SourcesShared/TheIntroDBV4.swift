@@ -104,11 +104,25 @@ enum TheIntroDBV4 {
                 return
             }
             var spans: [Span] = []
-            for (key, kind) in segments {
-                guard container.contains(key) else { continue }
-                // Present segment properties are arrays; omitted properties mean no data for that kind.
-                let raw = try container.decode([RawSpan].self, forKey: key)
-                spans += raw.map { Span(kind: kind, startMs: $0.startMs, endMs: $0.endMs) }
+            var malformed = false
+            for (key, kind) in segments where container.contains(key) {
+                // Preserve valid siblings. A damaged scene is an unknown boundary, never a miss.
+                guard var list = try? container.nestedUnkeyedContainer(forKey: key) else {
+                    if key == .post_credit { spans.append(Span(kind: kind, startMs: nil, endMs: nil)) }
+                    else { malformed = true }
+                    continue
+                }
+                while !list.isAtEnd {
+                    let row = try list.superDecoder()
+                    let span = try? RawSpan(from: row)
+                    if span != nil || key == .post_credit {
+                        spans.append(Span(kind: kind, startMs: span?.startMs, endMs: span?.endMs))
+                    } else { malformed = true }
+                }
+            }
+            // Keep the existing strict response contract when there is no scene to protect.
+            if malformed && !spans.contains(where: { $0.kind == "post_credit" }) {
+                throw DecodingError.dataCorruptedError(forKey: .type, in: container, debugDescription: "Invalid v4 markers")
             }
             result = .media(spans)
         }

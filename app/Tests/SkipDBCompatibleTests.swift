@@ -351,8 +351,49 @@ enum SkipDBCompatibleTests {
         expect(await read("", 104, status: 503).isEmpty, "an accepted edit retires offline fallback")
     }
 
+    static func malformedStories() async {
+        let credits = SegmentCandidate(kind: .credits, start: 75, end: 100, source: .chapter, confidence: 1)
+        let bad = [#"{"start_ms":-1,"end_ms":96000}"#, #"{"start_ms":"bad","end_ms":96000}"#,
+                   #"{"start_ms":95000,"end_ms":85000}"#]
+        for (index, scene) in bad.enumerated() {
+            let payload = #"{"segments":{"intro":{"start_ms":0,"end_ms":10000,"match":"exact"},"post_credit":\#(scene)}}"#
+            let seconds = Double(110 + index)
+            for _ in 0..<2 {
+                let found = await read(payload, seconds, proxy: payload)
+                expect(found.filter { $0.kind == .intro }.count == 2, "worker and direct keep unrelated valid markers")
+                let resolved = SegmentResolver.timeline(found + [credits], duration: seconds)
+                expect(resolved.segments.first?.manualOnly == false, "valid exact openings keep their own countdown")
+                expect(resolved.protectedUntil.isInfinite && resolved.segments.last?.manualOnly == true,
+                       "a malformed post-credit scene cannot make an automatic tail trusted")
+            }
+            let workerKey = SkipTimestampService.vortxCacheKey(imdbId: "tt1234567", season: 1, episode: 2, durationSeconds: seconds)
+            expect(await SkipTimestampStore.shared.entry(for: workerKey) == nil, "a malformed worker story must not persist")
+            let v4 = #"{"tvdb_id":101,"type":"movie","intro":[{"start_ms":0,"end_ms":10000}],"post_credit":[\#(scene),{"start_ms":93000,"end_ms":null}]}"#
+            await URLSession.shared.prepareAnime(v4)
+            UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+            UserDefaults.standard.setVolatileDomain([SkipTimestampService.providerKey: "theintrodb"],
+                                                    forName: UserDefaults.argumentDomain)
+            let rows = await SkipTimestampService.candidates(imdbId: "tvdb:101", season: nil, episode: nil, durationSeconds: seconds)
+            let plan = SegmentResolver.timeline(rows + [credits], duration: seconds)
+            expect(plan.segments.map(\.end) == [10, 93] && plan.segments.last?.manualOnly == true,
+                   "v4 retains a good open story and intro next to a damaged scene")
+            await URLSession.shared.prepareAnime(nil)
+        }
+        await URLSession.shared.prepareAnime(#"{"tvdb_id":101,"type":"movie","intro":[{"start_ms":"bad","end_ms":12000}],"post_credit":[{"start_ms":91000,"end_ms":97000}]}"#)
+        let recovered = await SkipTimestampService.candidates(imdbId: "tvdb:101", season: nil, episode: nil, durationSeconds: 114)
+        let caught = SegmentResolver.timeline(recovered + [credits], duration: 114)
+        expect(caught.segments.map(\.end) == [91] && caught.protectedUntil == 97,
+               "an invalid v4 opening cannot hide a real scene")
+        await URLSession.shared.prepareAnime(nil)
+        let other = #"{"segments":{"post_credit":{"start_ms":-1,"end_ms":96000,"match":"out-of-range"}}}"#
+        expect(await read(other, 113).isEmpty, "an expressly excluded cut cannot veto automatic action")
+    }
+
     static func main() async throws {
-        if CommandLine.arguments.last != "reload" { try await upgradeCache() }
+        if CommandLine.arguments.last != "reload" {
+            try await upgradeCache()
+            await malformedStories()
+        }
         let zero = #"{"segments":{"intro":{"start_ms":1000,"end_ms":25000,"match":"exact","confidence":0}}}"#
         let replaying = CommandLine.arguments.last == "reload"
         let weak = await read(zero, 105, requests: replaying ? 0 : 1)

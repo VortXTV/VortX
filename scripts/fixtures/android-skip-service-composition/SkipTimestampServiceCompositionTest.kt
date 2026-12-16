@@ -83,6 +83,38 @@ class SkipTimestampServiceCompositionTest {
         assertEquals(1, count(community))
     }
 
+    @Test fun brokenStoriesDoNotPromoteAnAutomaticTailOrEraseValidSiblings() = runBlocking {
+        SkipConfig.provider = "both"
+        val local = SegmentCandidate(SkipSegment.Kind.CREDITS, 75.0, 100.0, SegmentCandidate.Source.CHAPTER, 1.0)
+        val bad = listOf("""{"start_ms":-1,"end_ms":96000}""", """{"start_ms":"bad","end_ms":96000}""",
+            """{"start_ms":95000,"end_ms":85000}""")
+        for (scene in bad) {
+            val payload = """{"segments":{"intro":{"start_ms":0,"end_ms":10000,"match":"exact"},"post_credit":$scene}}"""
+            SkipHttp.reply(vortx, 200, payload)
+            SkipHttp.reply(community, 200, payload)
+            SkipHttp.reply(intro, 200,
+                """{"tvdb_id":101,"type":"movie","intro":[{"start_ms":0,"end_ms":10000}],"post_credit":[$scene,{"start_ms":93000,"end_ms":null}]}""")
+            val rows = SkipTimestampService.candidates("tt1234567", 1, 2, 110.0)
+            assertEquals(3, rows.count { it.kind == SkipSegment.Kind.INTRO })
+            val plan = SegmentResolver.timeline(rows + local, 110.0)
+            assertEquals(listOf(10.0, 93.0), plan.segments.map { it.end })
+            assertFalse(plan.segments.first().manualOnly)
+            assertTrue(plan.segments.last().manualOnly)
+            assertTrue(cache.snapshot().isEmpty())
+        }
+        SkipConfig.provider = "skipdb"
+        SkipHttp.reply(vortx, 503)
+        SkipHttp.reply(community, 200, """{"segments":{"post_credit":{"start_ms":-1,"end_ms":96000,"match":"out-of-range"}}}""")
+        assertTrue(SkipTimestampService.candidates("tt1234567", 1, 2, 113.0).isEmpty())
+    }
+
+    @Test fun malformedV4OpeningCannotHideACurrentStory() = runBlocking {
+        SkipHttp.reply(intro, 200,
+            """{"tvdb_id":101,"type":"movie","intro":[{"start_ms":"bad","end_ms":12000}],"post_credit":[{"start_ms":91000,"end_ms":97000}]}""")
+        val rows = SkipTimestampService.candidates("tvdb:101", null, null, 114.0)
+        assertEquals(97.0, SegmentResolver.timeline(rows, 114.0).protectedUntil, 0.0)
+    }
+
     @Test fun invalidWorkerPayloadCannotTurnAnOldSceneGapIntoAConfirmedMiss() = runBlocking {
         SkipConfig.provider = "skipdb"
         val key = "vortx:v2:tt1234567:1:2:102000"
