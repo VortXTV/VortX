@@ -83,7 +83,7 @@ internal fun List<VortxResourceGroup>.resourceFailureMessage(fallback: String = 
         }
         "network" -> "Add-on network request failed."
         "malformed" -> "Could not read the add-on response."
-        "body_too_large", "response_budget_exceeded" -> "Add-on response exceeded the size limit."
+        "body_too_large", "response_budget_exceeded" -> "Reached the data limit for add-on results."
         "invalid_request", "invalid_source" -> "Add-on configuration could not be used."
         "unsupported_resource" -> "The add-on does not support this request."
         else -> fallback
@@ -276,8 +276,9 @@ internal class VortxResourceBridge(
                             val status = group.getString("status")
                             require(status in setOf("ready", "error", "timeout", "cancelled"))
                             val error = group.optJSONObject("error")
-                            val code = error?.getString("code")
-                            val httpStatus = if (status == "error" && code == "http" && group.isNull("content")) {
+                            // A failure cannot also contain a payload, including a non-object value.
+                            val code = error?.getString("code")?.takeIf { status == "ready" || group.isNull("content") }
+                            val httpStatus = if (status == "error" && code == "http") {
                                 (error.opt("status") as? Int)?.takeIf { it in 100..599 && it !in 200..299 }
                             } else null
                             VortxResourceGroup(group.getString("addonId"), status, group.optJSONObject("content")?.toString(),

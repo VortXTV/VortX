@@ -16,7 +16,7 @@ class VortxResourceFailureTest {
     private val request = VortxResourceRequest(VortxResourceRequest.Resource.STREAM, "movie", "fixture")
     private val addons = listOf(VortxResourceAddon("a", "https://fixture.invalid/manifest.json"))
 
-    private fun transport(status: String, code: String, http: Any?, wait: () -> Unit = {}) =
+    private fun transport(status: String, code: String, http: Any?, content: Any? = null, hold: () -> Unit = {}) =
         object : VortxResourceTransport {
             override fun makeCancellation() = object : VortxResourceCancellation {
                 override fun cancel() {}
@@ -24,17 +24,17 @@ class VortxResourceFailureTest {
             }
 
             override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
-                wait()
+                hold()
                 val request = JSONObject(requestJson)
                 val error = JSONObject().put("code", code).put("status", http).put("message", "private details")
-                val group = JSONObject().put("addonId", "a").put("status", status).put("error", error)
+                val group = JSONObject().put("addonId", "a").put("status", status).put("error", error).put("content", content)
                 return request.put("kind", "resource_result").put("cancelled", false)
                     .put("groups", JSONArray().put(group)).toString()
             }
         }
 
-    private fun failure(status: String, code: String, http: Any? = null): VortxResourceGroup = runBlocking {
-        VortxResourceBridge(transport(status, code, http)).use { bridge ->
+    private fun failure(status: String, code: String, http: Any? = null, content: Any? = null): VortxResourceGroup = runBlocking {
+        VortxResourceBridge(transport(status, code, http, content)).use { bridge ->
             bridge.load("viewer", request, addons).groups.single()
         }
     }
@@ -90,9 +90,29 @@ class VortxResourceFailureTest {
         assertEquals("Add-on request timed out.", listOf(failure("timeout", "timeout")).resourceFailureMessage())
         assertEquals("Add-on network request failed.", listOf(failure("error", "network")).resourceFailureMessage())
         assertEquals("Could not read the add-on response.", listOf(failure("error", "malformed")).resourceFailureMessage())
-        assertEquals("Add-on response exceeded the size limit.",
+        assertEquals("Reached the data limit for add-on results.",
             listOf(failure("error", "body_too_large")).resourceFailureMessage())
-        assertEquals("Add-on response exceeded the size limit.",
-            listOf(failure("error", "response_budget_exceeded")).resourceFailureMessage())
+    }
+
+    @Test fun anAggregateLimitDoesNotBlameTheNextSmallResponse() {
+        val body = """{"streams":[]}"""
+        val budget = NativeProviderResultBudget(body.toByteArray().size.toLong())
+        fun page(id: String) = VortxResourceSnapshot("viewer", id, 1, request,
+            listOf(VortxResourceGroup(id, "ready", body, null)), mapOf(id to "https://fixture.invalid/manifest.json"))
+        assertEquals("ready", budget.admit(page("first")).groups.single().status)
+        val second = budget.admit(page("second")).groups
+        assertEquals("response_budget_exceeded", second.single().errorCode)
+        assertEquals("Reached the data limit for add-on results.", second.resourceFailureMessage())
+    }
+
+    @Test fun conflictingContentPreventsAnErrorDiagnosis() {
+        for (body in listOf(JSONArray(), JSONObject(), "private details", 42)) {
+            val http = failure("error", "http", 429, body)
+            assertNull(http.httpStatus)
+            assertEquals("Unavailable", listOf(http).resourceFailureMessage("Unavailable"))
+            val timeout = failure("timeout", "timeout", content = body)
+            assertEquals("Unavailable", listOf(timeout).resourceFailureMessage("Unavailable"))
+        }
+        assertEquals(429, failure("error", "http", 429, JSONObject.NULL).httpStatus)
     }
 }
