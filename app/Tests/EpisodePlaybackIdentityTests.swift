@@ -218,8 +218,9 @@ private func video(id: String, season: Int, episode: Int) -> CoreVideo {
 }
 
 private func metaEntry(base: String, state: String, videoIDs: [String] = ["s1e1"],
-                       loadedID: String = "show") -> [String: Any] {
-    let path: [String: Any] = ["resource": "meta", "type": "series", "id": "show"]
+                       loadedID: String = "show", loadedType: String = "series",
+                       requestedID: String = "show") -> [String: Any] {
+    let path: [String: Any] = ["resource": "meta", "type": "series", "id": requestedID]
     var entry: [String: Any] = [
         "request": ["base": base, "path": path],
     ]
@@ -227,7 +228,7 @@ private func metaEntry(base: String, state: String, videoIDs: [String] = ["s1e1"
         entry["content"] = [
             "type": "Ready",
             "content": [
-                "id": loadedID, "type": "series", "name": "Show",
+                "id": loadedID, "type": loadedType, "name": "Show",
                 "videos": videoIDs.enumerated().map {
                     ["id": $0.element, "title": $0.element, "season": 1, "episode": $0.offset + 1]
                 },
@@ -253,9 +254,9 @@ private func streamGroup(id: String, state: String) -> [String: Any] {
 }
 
 private func metaDetails(entries: [[String: Any]], selectedID: String = "show",
-                         streamIDs: [(String, String)] = []) -> CoreMetaDetails {
+                         selectedType: String = "series", streamIDs: [(String, String)] = []) -> CoreMetaDetails {
     let selectedPath: [String: Any] = [
-        "resource": "meta", "type": "series", "id": selectedID,
+        "resource": "meta", "type": selectedType, "id": selectedID,
     ]
     let json: [String: Any] = [
         "selected": ["metaPath": selectedPath],
@@ -820,6 +821,23 @@ private struct EpisodePlaybackIdentityTests {
         let canonicalAlias = metaDetails(entries: [
             metaEntry(base: "alias", state: "Ready", videoIDs: ["s1e1", "s1e2"], loadedID: "tt-canonical")
         ])
+        let launchRow = metaEntry(base: "launch", state: "Ready", videoIDs: ["opaque", "opaque"])
+        expect(metaDetails(entries: [launchRow]).appleCWLaunchEpisodes(for: "show").map(\.id) == ["opaque", "opaque"],
+               "direct resume preserves duplicate rows for the editor to recognise ambiguity")
+        expect(canonicalAlias.appleCWLaunchEpisodes(for: "show").isEmpty
+               && metaDetails(entries: [launchRow], selectedID: "other").appleCWLaunchEpisodes(for: "show").isEmpty,
+               "direct resume requires both the selected and returned series to match")
+        let wrongRequest = metaEntry(base: "alias", state: "Ready", requestedID: "other")
+        let movie = metaEntry(base: "alias", state: "Ready", loadedType: "movie")
+        expect(metaDetails(entries: [wrongRequest]).appleCWLaunchEpisodes(for: "show").isEmpty
+               && metaDetails(entries: [launchRow], selectedType: "movie").appleCWLaunchEpisodes(for: "show").isEmpty
+               && metaDetails(entries: [movie]).appleCWLaunchEpisodes(for: "show").isEmpty,
+               "direct resume rejects an unrelated provider request or a movie with the same ID")
+        var loading = metaEntry(base: "loading", state: "Loading")
+        loading["retainedWhileLoading"] = launchRow["content"]
+        let retainedLaunch = metaDetails(entries: [loading])
+        expect(retainedLaunch.meta?.videos?.count == 2 && retainedLaunch.appleCWLaunchEpisodes(for: "show").isEmpty,
+               "retained display rows cannot supply a direct resume episode identity")
         expect(canonicalAlias.appleCWNavigationMeta(for: "show", streamID: "s1e1")?.id == "tt-canonical",
                "canonical alias metadata supplies exact-episode navigation after a CW launch")
         expect(canonicalAlias.appleCWNavigationMeta(for: "other-show", streamID: "s1e1") == nil,

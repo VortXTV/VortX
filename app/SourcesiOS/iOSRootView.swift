@@ -5800,13 +5800,13 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         if core.metaDetails?.meta?.id != item.id || (core.metaDetails?.meta?.videos?.isEmpty ?? true) || !hasEpStreams {
             core.loadMeta(type: "series", id: item.id, streamType: "series", streamId: entry.videoId)
             for _ in 0 ..< 6 {
-                if core.metaDetails?.meta?.id == item.id, !(core.metaDetails?.meta?.videos?.isEmpty ?? true) { break }
+                if let rows = core.metaDetails?.appleCWLaunchEpisodes(for: item.id), !rows.isEmpty { break }
                 try? await Task.sleep(for: .milliseconds(250))
                 guard stillCurrent() else { return nil }
             }
         }
         let season = entry.season ?? 1
-        let allSeriesVideos = (core.metaDetails?.meta?.videos ?? []).orderedBySeasonEpisode
+        let allSeriesVideos = (core.metaDetails?.appleCWLaunchEpisodes(for: item.id) ?? []).orderedBySeasonEpisode
         // Keep this exact-metadata path alive even when the launch inventory is empty or partial. PlayerScreen
         // supplies only a CoreVideo admitted by its request-owned authoritative refresh, so a later S2E1 cannot
         // be rejected merely because this direct-resume snapshot was mounted before that backfill arrived.

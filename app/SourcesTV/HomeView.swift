@@ -1606,8 +1606,7 @@ struct CoreContinueWatchingRow: View {
                                   usesSeriesLifecycle: Bool) async -> [CoreVideo] {
         guard usesSeriesLifecycle else { return [] }
         for _ in 0 ..< 6 {
-            if let meta = bridge.metaDetails?.meta, meta.id == itemID,
-               let vids = meta.videos, !vids.isEmpty { return vids }
+            if let vids = bridge.metaDetails?.appleCWLaunchEpisodes(for: itemID), !vids.isEmpty { return vids }
             try? await Task.sleep(for: .milliseconds(250))
         }
         return []

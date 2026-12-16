@@ -646,6 +646,19 @@ struct CoreMetaDetails: Decodable, Sendable {
 
     var selectedMetaID: String? { selected?.metaPath.id }
 
+    /// A direct resume can time out while the shared slot still displays a different request.
+    /// Keep duplicate rows intact so the editor can decline ambiguous episodes.
+    func appleCWLaunchEpisodes(for requestedID: String) -> [CoreVideo] {
+        guard !requestedID.isEmpty, let selectedPath = selected?.metaPath,
+              let entry = preferredMetadata?.entry,
+              [selectedPath, entry.request.path].allSatisfy({
+                  $0.resource == "meta" && $0.type.lowercased() == "series" && $0.id == requestedID
+              }),
+              let item = entry.content?.ready, item.id == requestedID,
+              item.type.lowercased() == "series" else { return [] }
+        return item.videos ?? []
+    }
+
     /// Navigation only: an episode list does not depend on unrelated stream searches completing.
     /// Callers must also own the bridge refresh generation. This is never proof of series finality.
     func appleCWNavigationMeta(for requestedID: String, streamID: String) -> CoreMetaItem? {
