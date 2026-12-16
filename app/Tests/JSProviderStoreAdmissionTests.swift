@@ -83,6 +83,7 @@ private enum JSProviderStoreAdmissionTests {
         let removed = await store.install(from: url)
         expect(removed.failed && store.providers.isEmpty && store.manifestURLString.isEmpty, "late install after remove")
         expect(store.settingsJSON(for: "sample") == "{}", "remove retires settings")
+        expect(!store.userEnabled, "removing the manifest withdraws consent")
         whileLoading = { store.userEnabled = false; store.userEnabled = true }
         let revoked = await store.install(from: url)
         expect(revoked.failed && store.providers.isEmpty, "off then on cannot revive old work")
@@ -94,11 +95,17 @@ private enum JSProviderStoreAdmissionTests {
         expect(stale.failed && store.repoName == "newest" && !store.isInstalling, "newest same URL wins")
         store.setSettingsJSON("{\"custom\":true}", for: "sample")
         expect(store.settingsJSON(for: "sample") != "{}", "settings remain available to the approving viewer")
-        _ = await store.install(from: "https://other.example/manifest.json")
+        _ = await store.install(from: url)
+        expect(store.userEnabled && store.enabledProviders == [provider], "a same-manifest refresh preserves the local choice")
+        _ = await store.install(from: url + "?publisher=other")
         expect(store.settingsJSON(for: "sample") == "{}", "a replacement manifest must not inherit same-id settings")
+        expect(!store.userEnabled && store.enabledProviders.isEmpty, "a different manifest requires a new profile opt-in")
+        store.userEnabled = true
         store.removeAll()
         _ = await store.install(from: url)
         expect(store.settingsJSON(for: "sample") == "{}", "a removed manifest must not revive orphaned settings")
+        expect(!store.userEnabled && store.enabledProviders.isEmpty, "a reinstall cannot inherit withdrawn consent")
+        store.userEnabled = true
         let currentRevision = store.epoch
         RemoteConfig.enabled = false
         NotificationCenter.default.post(name: RemoteConfig.didInstall, object: nil)
@@ -128,6 +135,17 @@ private enum JSProviderStoreAdmissionTests {
             pending = nil
             _ = await store.install(from: url)
         }
+        // The cache index and preferences are committed separately. A process exit between them
+        // cannot let one registry's opt-in cover another registry's downloaded scripts.
+        guard let launchOwner = owner else { throw CocoaError(.fileReadUnknown) }
+        let manifestKey = launchOwner.key("jsProviders.manifestURL")
+        defaults.set("https://other.example/manifest.json", forKey: manifestKey)
+        let mismatched = JSProviderStore(defaults: defaults, cacheRoot: root, currentOwner: { owner })
+        expect(mismatched.enabledProviders.isEmpty && store.enabledProviders.isEmpty,
+               "a different saved manifest cannot reuse a cached script")
+        defaults.set(url, forKey: manifestKey)
+        let matching = JSProviderStore(defaults: defaults, cacheRoot: root, currentOwner: { owner })
+        expect(matching.enabledProviders == [provider], "the same manifest still works after relaunch")
         let cache = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)
         guard let index = (cache?.allObjects as? [URL])?.first(where: { $0.lastPathComponent == "index.json" }),
               let entries = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [[String: Any]],

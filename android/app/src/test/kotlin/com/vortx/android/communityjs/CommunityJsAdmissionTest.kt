@@ -99,6 +99,38 @@ class CommunityJsAdmissionTest {
         altered { array, item -> array.put(item) }
     }
 
+    @Test fun `removing the manifest withdraws this viewer's permission across later installs`() = runBlocking {
+        val settings = store()
+        assertEquals(1, settings.install(root).installed)
+        settings.userEnabled = true
+        val prior = requireNotNull(settings.admission())
+        settings.clear()
+        assertFalse(store().userEnabled)
+        assertFalse(store().current(prior))
+        assertEquals(1, settings.install(root).installed)
+        assertTrue(store().providers().isEmpty())
+        assertEquals(1, store().installedProviders().size)
+    }
+
+    @Test fun `a different manifest with the same provider ID requires a new profile opt in`() = runBlocking {
+        val settings = store()
+        assertEquals(1, settings.install(root).installed)
+        settings.userEnabled = true
+        assertEquals(1, settings.refresh().installed)
+        assertTrue(store().featureEnabled)
+        val replacement = "$root?publisher=other"
+        download = { null }
+        assertTrue(settings.install(replacement).failed)
+        assertEquals(root, settings.manifestUrl)
+        assertEquals(1, store().providers().size)
+        download = { if (it == replacement) manifest(entry()) else code }
+        assertEquals(1, settings.install(replacement).installed)
+        assertFalse(store().userEnabled)
+        assertTrue(store().providers().isEmpty())
+        settings.userEnabled = true
+        assertEquals("sample", store().providers().single().id)
+    }
+
     @Test fun `refresh cannot reenable an opted out provider or download its script`() = runBlocking {
         val store = store()
         store.userEnabled = true

@@ -153,7 +153,8 @@ class CommunityJsProviderStore internal constructor(
             ?: return InstallResult(0, "The manifest is not valid JSON.", true)
         val invalid = InstallResult(0, "No usable providers were found.", true)
         val rows = uniqueEntries(entries) ?: return invalid
-        val sameManifest = manifest(request.owner) == request.manifest
+        val previousManifest = manifest(request.owner)
+        val sameManifest = previousManifest == request.manifest
         val prior = if (sameManifest) decodeProviders(request.owner).associateBy { it.id } else emptyMap()
         // Keep explicit denials even if a refresh temporarily omits a script or changes its digest.
         val denied = if (sameManifest) disabledIds(request.owner) ?: return invalid else emptySet()
@@ -200,7 +201,11 @@ class CommunityJsProviderStore internal constructor(
         return synchronized(lock) {
             if (!current()) return superseded
             runCatching {
-                prefs.edit().putString(request.owner.key(KEY_MANIFEST), request.manifest)
+                // A replacement registry may reuse every old provider ID. Withdraw the previous
+                // choice in the very same preference swap as the new code.
+                val editor = prefs.edit()
+                if (previousManifest.isNotEmpty() && !sameManifest) editor.remove(request.owner.key(KEY_ENABLED))
+                editor.putString(request.owner.key(KEY_MANIFEST), request.manifest)
                     .putStringSet(request.owner.key(KEY_DISABLED), denied)
                     .putString(request.owner.key(KEY_PROVIDERS), encoded).apply()
                 revoke()
@@ -229,7 +234,7 @@ class CommunityJsProviderStore internal constructor(
         val owner = currentOwner() ?: return
         runCatching {
             prefs.edit().remove(owner.key(KEY_MANIFEST)).remove(owner.key(KEY_PROVIDERS))
-                .remove(owner.key(KEY_DISABLED)).apply()
+                .remove(owner.key(KEY_DISABLED)).remove(owner.key(KEY_ENABLED)).apply()
         }.getOrDefault(Unit)
         revoke()
     }

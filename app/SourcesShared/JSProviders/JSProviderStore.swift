@@ -47,13 +47,14 @@ final class JSProviderStore: ObservableObject {
     private var rosterSubscription: AnyCancellable?
     private var rolloutSubscription: AnyCancellable?
     private var previousRollout = false
-    private var cached: (namespace: String, providers: [JSInstalledProvider])?
+    private var cached: (namespace: String, manifest: String, providers: [JSInstalledProvider])?
 
     var providers: [JSInstalledProvider] {
-        guard let owner = currentOwner(), !manifestURLString.isEmpty else { return [] }
-        if let cached, cached.namespace == owner.namespace { return cached.providers }
-        let providers = loadCachedProviders(for: owner)
-        cached = (owner.namespace, providers)
+        let manifest = manifestURLString
+        guard let owner = currentOwner(), !manifest.isEmpty else { return [] }
+        if let cached, cached.namespace == owner.namespace, cached.manifest == manifest { return cached.providers }
+        let providers = loadCachedProviders(for: owner, manifest: manifest)
+        cached = (owner.namespace, manifest, providers)
         return providers
     }
 
@@ -184,7 +185,7 @@ final class JSProviderStore: ObservableObject {
     struct InstallSummary { let repoName: String?; let installed: Int; let failed: Bool; let message: String }
 
     /// Fetch the manifest at `raw` and install every enabled provider, caching code to disk. Returns a summary
-    /// for the settings UI. Does NOT flip the master toggle; the user enables the feature separately.
+    /// for the settings UI. Replacing a saved manifest requires a fresh profile opt-in.
     func install(from raw: String) async -> InstallSummary {
         let superseded = InstallSummary(repoName: nil, installed: 0, failed: true,
                                         message: "This provider update is no longer active.")
@@ -220,14 +221,20 @@ final class JSProviderStore: ObservableObject {
                 return InstallSummary(repoName: name, installed: 0, failed: true,
                                       message: "No enabled providers found in that manifest.")
             }
+            let previous = manifestURLString
+            let manifest = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             let oldSettings = Set(providers.map { settingsKey($0, owner: owner) })
-            guard persist(installed, for: owner) else {
+            guard persist(installed, for: owner, manifest: manifest) else {
                 return InstallSummary(repoName: name, installed: 0, failed: true,
                                       message: "Could not save the installed providers.")
             }
-            defaults.set(raw.trimmingCharacters(in: .whitespacesAndNewlines), forKey: owner.key(Keys.manifestURL))
+            if !previous.isEmpty,
+               JSProviderManifestLoader.manifestURL(from: previous) != JSProviderManifestLoader.manifestURL(from: raw) {
+                defaults.removeObject(forKey: owner.key(Keys.userEnabled))
+            }
+            defaults.set(manifest, forKey: owner.key(Keys.manifestURL))
             defaults.set(name, forKey: owner.key(Keys.repoName))
-            cached = (owner.namespace, installed)
+            cached = (owner.namespace, manifest, installed)
             let keptSettings = installed.filter(\.hasSettings).map { settingsKey($0, owner: owner) }
             for key in oldSettings.subtracting(keptSettings) { defaults.removeObject(forKey: key) }
             epoch &+= 1
@@ -249,11 +256,11 @@ final class JSProviderStore: ObservableObject {
             return old.supportedTypes.allSatisfy { entry.supports(mediaType: $0) }
         }
         guard retained.count < previous.count else { return }
-        guard persist(retained, for: owner) else { removeAll(); return }
+        guard persist(retained, for: owner, manifest: manifestURLString) else { removeAll(); return }
         for old in previous where !retained.contains(where: { $0.id == old.id }) {
             defaults.removeObject(forKey: settingsKey(old, owner: owner))
         }
-        cached = (owner.namespace, retained)
+        cached = (owner.namespace, manifestURLString, retained)
         epoch &+= 1
     }
 
@@ -264,12 +271,13 @@ final class JSProviderStore: ObservableObject {
         return await install(from: manifestURLString)
     }
 
-    /// Remove all installed providers and forget the manifest URL. Leaves the master toggle where it is.
+    /// Removing the registry also withdraws this profile's permission for a future installation.
     func removeAll() {
         guard let owner = currentOwner() else { return }
         for provider in providers {
             defaults.removeObject(forKey: settingsKey(provider, owner: owner))
         }
+        defaults.removeObject(forKey: owner.key(Keys.userEnabled))
         defaults.removeObject(forKey: owner.key(Keys.manifestURL))
         defaults.removeObject(forKey: owner.key(Keys.repoName))
         cached = nil
@@ -288,13 +296,20 @@ final class JSProviderStore: ObservableObject {
     }
 
     private struct CachedIndexEntry: Codable {
+        let manifestDigest: String
         let id: String; let name: String; let version: String?
         let supportedTypes: [String]; let hasSettings: Bool; let file: String; let codeDigest: String
     }
 
-    @discardableResult
-    private func persist(_ providers: [JSInstalledProvider], for owner: Owner) -> Bool {
+    // The cache and preferences have separate commit points. Bind the index to the chosen manifest
+    // without duplicating a configured URL or its query string on disk.
+    private func manifestDigest(_ manifest: String) -> String {
+        SHA256.hash(data: Data(manifest.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func persist(_ providers: [JSInstalledProvider], for owner: Owner, manifest: String) -> Bool {
         guard let dir = cacheDirectory(for: owner) else { return false }
+        let digest = manifestDigest(manifest)
         var index: [CachedIndexEntry] = []
         for p in providers {
             // A new immutable filename keeps a failed refresh from overwriting the provider code referenced by
@@ -303,7 +318,7 @@ final class JSProviderStore: ObservableObject {
             let url = dir.appendingPathComponent(file)
             guard let data = p.code.data(using: .utf8),
                   (try? data.write(to: url, options: .atomic)) != nil else { return false }
-            index.append(CachedIndexEntry(id: p.id, name: p.name, version: p.version,
+            index.append(CachedIndexEntry(manifestDigest: digest, id: p.id, name: p.name, version: p.version,
                                           supportedTypes: p.supportedTypes, hasSettings: p.hasSettings, file: file, codeDigest: p.codeDigest))
         }
         guard let data = try? JSONEncoder().encode(index),
@@ -317,12 +332,14 @@ final class JSProviderStore: ObservableObject {
         return true
     }
 
-    private func loadCachedProviders(for owner: Owner) -> [JSInstalledProvider] {
+    private func loadCachedProviders(for owner: Owner, manifest: String) -> [JSInstalledProvider] {
+        let digest = manifestDigest(manifest)
         guard let dir = cacheDirectory(for: owner),
               let data = try? Data(contentsOf: dir.appendingPathComponent("index.json")),
               (try? VortxNativeBootstrapArchive.requireUnambiguousJSON(data)) != nil,
               let index = try? JSONDecoder().decode([CachedIndexEntry].self, from: data),
               index.count <= JSProviderManifest.maximumEntries,
+              index.allSatisfy({ $0.manifestDigest == digest }),
               Set(index.map(\.id)).count == index.count else { return [] }
         return index.compactMap { entry in
             let fileURL = dir.appendingPathComponent(entry.file).standardizedFileURL
@@ -352,7 +369,7 @@ final class JSProviderStore: ObservableObject {
     // A different manifest or a replacement script must not inherit settings from an unrelated provider
     // using the same short id. Never put the configured URL into a preference key.
     private func settingsKey(_ provider: JSInstalledProvider, owner: Owner) -> String {
-        let manifest = SHA256.hash(data: Data(manifestURLString.utf8)).map { String(format: "%02x", $0) }.joined()
+        let manifest = manifestDigest(manifestURLString)
         return owner.key("jsProviders.settings.\(manifest).\(provider.id).\(provider.codeDigest)")
     }
 
