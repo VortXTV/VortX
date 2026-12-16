@@ -68,6 +68,48 @@ final class NextVideoBuffer: Sendable {
     private typealias Sink = @Sendable (Data) async throws -> Void
     private enum Refusal: Error { case invalid, expired, redirect(String) }
 
+    // Share the four upstream slots across mounts and preparation. A new seek may
+    // replace a pending opening or an older seek of its own file. Never queue
+    // speculative work or evict another player's active stream.
+    private struct Transfer: Sendable {
+        let id: UUID
+        let playback: ObjectIdentifier?
+        let work: Task<Void, Error>
+        var replacing: Bool
+    }
+    private static let active = OSAllocatedUnfairLock(initialState: [Transfer]())
+
+    private static func withConnection(playback: ObjectIdentifier?,
+                                       _ read: @escaping @Sendable () async throws -> Void) async throws {
+        try Task.checkCancellation()
+        let id = UUID()
+        let work = try active.withLock { transfers in
+            var retiring: Task<Void, Error>?
+            if transfers.count >= 4 {
+                guard let playback,
+                      let victim = transfers.firstIndex(where: { !$0.replacing && $0.playback == nil }) ??
+                        transfers.firstIndex(where: { !$0.replacing && $0.playback == playback }) else { throw Refusal.expired }
+                retiring = transfers.remove(at: victim).work
+            }
+            let task = Task { [retiring] in
+                if let retiring {
+                    retiring.cancel()
+                    _ = await retiring.result
+                    // Don't chain up more replacements behind a stalled cancellation.
+                    active.withLock { slots in
+                        if let index = slots.firstIndex(where: { $0.id == id }) { slots[index].replacing = false }
+                    }
+                }
+                try Task.checkCancellation()
+                try await read()
+            }
+            transfers.append(Transfer(id: id, playback: playback, work: task, replacing: retiring != nil))
+            return task
+        }
+        defer { active.withLock { $0.removeAll { $0.id == id } } }
+        try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+    }
+
     static func inWindow(position: Double, duration: Double) -> Bool {
         NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration)
     }
@@ -213,7 +255,7 @@ final class NextVideoBuffer: Sendable {
 
     private static func read(_ url: URL, range: Range<Int>, expectedSize: Int64?, expected: File?,
                              stream: Stream?, current: @escaping Current, sink: Sink? = nil,
-                             rejectFile: @escaping @Sendable () -> Void = {}) async throws -> (File, Data) {
+                             owner: NextVideoBuffer? = nil) async throws -> (File, Data) {
         guard !Task.isCancelled, await current() else { throw Refusal.expired }
         let part = Part()
         let request = request(url, range, file: expected)
@@ -225,7 +267,7 @@ final class NextVideoBuffer: Sendable {
                 // Once the delivery no longer matches, its old index and opening must not
                 // survive as cache hits. A timeout or busy server alone proves no change.
                 if expected != nil, (200...399).contains(head.statusCode) || [401, 403, 404, 410, 416].contains(head.statusCode) {
-                    rejectFile()
+                    owner?.available.withLock { $0 = false }
                 }
                 throw error
             }
@@ -234,16 +276,20 @@ final class NextVideoBuffer: Sendable {
             guard !Task.isCancelled, await current() else { throw Refusal.expired }
             try await part.accept(bytes, sink: sink)
         }
-        if let stream {
-            try await stream(request, receiveHead, receiveBody)
-        } else {
-            var limits = PinnedHTTPClient.Limits()
-            // A resolver may have started a transfer even if its reply was lost.
-            limits.retryAfterSend = expected != nil
-            if expected == nil { limits.idleTimeout = limits.timeout }
-            limits.maximumStreamBytes = range.count
-            try await PinnedHTTPClient.stream(request, limits: limits, current: current,
-                                              onHead: receiveHead, onBody: receiveBody)
+        try await withConnection(playback: sink == nil ? nil : owner.map(ObjectIdentifier.init)) {
+            guard !Task.isCancelled, await current() else { throw Refusal.expired }
+            if let stream {
+                try await stream(request, receiveHead, receiveBody)
+            } else {
+                var limits = PinnedHTTPClient.Limits()
+                // A resolver may have started a transfer even if its reply was lost.
+                limits.retryAfterSend = expected != nil
+                if expected == nil { limits.idleTimeout = limits.timeout }
+                limits.maximumStreamBytes = range.count
+                try await PinnedHTTPClient.stream(request, limits: limits, current: current,
+                                                  onHead: receiveHead, onBody: receiveBody)
+            }
+            try Task.checkCancellation()
         }
         guard !Task.isCancelled, await current() else { throw Refusal.expired }
         return try await part.finish()
@@ -285,8 +331,7 @@ final class NextVideoBuffer: Sendable {
     fileprivate func revalidate(current: @escaping Current) async throws {
         guard file.length > byteCount else { return }
         let check = try await Self.read(delivery, range: 0..<16, expectedSize: Int64(file.length),
-                                        expected: file, stream: stream, current: current,
-                                        rejectFile: { [self] in available.withLock { $0 = false } }).1
+                                        expected: file, stream: stream, current: current, owner: self).1
         guard check.elementsEqual(start.prefix(16)) else {
             available.withLock { $0 = false }
             throw Refusal.invalid
@@ -341,8 +386,7 @@ final class NextVideoBuffer: Sendable {
         let missing = range.clamped(to: start.count..<tailOffset)
         if !missing.isEmpty {
             _ = try await Self.read(delivery, range: missing, expectedSize: Int64(file.length), expected: file,
-                                    stream: stream, current: current, sink: body,
-                                    rejectFile: { [self] in available.withLock { $0 = false } })
+                                    stream: stream, current: current, sink: body, owner: self)
         }
         let suffix = range.clamped(to: tailOffset..<file.length)
         if !suffix.isEmpty {

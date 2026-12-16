@@ -18,6 +18,7 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -54,6 +55,7 @@ internal class NextVideoRequests(
     }
 
     fun <T> fetch(url: HttpUrl, low: Long, end: Long, condition: String?, deadline: Long?,
+                  playback: NextVideoBuffer? = null,
                   receive: (Response) -> T): T {
         checkCurrent()
         val host = url.host.trimEnd('.')
@@ -75,18 +77,57 @@ internal class NextVideoRequests(
             if (closed) refused()
             calls.add(call)
         }
+        val transfer = Transfer(call, playback)
         try {
+            checkCurrent()
+            reserve(transfer)
             admitRequest()
             return call.execute().use { response ->
+                if (call.isCanceled()) refused()
                 admitRequest()
-                receive(response)
+                receive(response).also { if (call.isCanceled()) refused() }
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            refused()
         } finally {
+            synchronized(active) { active.remove(transfer) }
+            transfer.finished.countDown()
             synchronized(calls) { calls.remove(call) }
         }
     }
 
     companion object {
+        private class Transfer(val call: Call, val playback: NextVideoBuffer?) {
+            val finished = CountDownLatch(1)
+            var retiring = false
+        }
+        private val active = linkedSetOf<Transfer>()
+
+        // Count actual upstream reads, including pending openings across mounts. Never
+        // let preparation displace playback, or an urgent seek cut off another player.
+        private fun reserve(next: Transfer) {
+            val victim = synchronized(active) {
+                if (next.call.isCanceled()) refused()
+                if (active.size < 4) {
+                    active.add(next)
+                    return
+                }
+                val file = next.playback ?: refused()
+                val previous = active.firstOrNull { !it.retiring && it.playback == null }
+                    ?: active.firstOrNull { !it.retiring && it.playback === file } ?: refused()
+                previous.retiring = true
+                previous
+            }
+            victim.call.cancel()
+            // The range worker waits for socket cleanup outside both owner and budget locks.
+            if (!victim.finished.await(1, TimeUnit.SECONDS)) refused()
+            synchronized(active) {
+                if (active.size >= 4 || next.call.isCanceled()) refused()
+                active.add(next)
+            }
+        }
+
         // Network interceptors run after DNS and TLS. Recheck the same viewer at the wire, and
         // never replay a resolver with account side effects, including a 503 with Retry-After: 0.
         internal val beforeSend = Interceptor { chain ->
@@ -140,7 +181,7 @@ internal class NextVideoBuffer private constructor(
         val gap = maxOf(start, low)
         val limit = minOf(end, suffixStart)
         if (gap < limit) {
-            reader.fetch(delivery, gap, limit, file.validator, null) { response ->
+            reader.fetch(delivery, gap, limit, file.validator, null, playback = this) { response ->
                 // A cancelled seek or transient network error may be retried. A different entity,
                 // ignored If-Range or expired delivery must never restart on a stale cached opening.
                 try {

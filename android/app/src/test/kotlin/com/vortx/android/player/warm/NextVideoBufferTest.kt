@@ -11,6 +11,9 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 internal class EpisodeOrigin(size: Int = 128) {
     val data = ByteArray(size) { it.toByte() }.apply {
@@ -49,6 +52,67 @@ internal class EpisodeOrigin(size: Int = 128) {
 class NextVideoBufferTest {
     private fun bytes(video: NextVideoBuffer, low: Long, end: Long): ByteArray =
         ByteArrayOutputStream().apply { video.write(low, end, this) }.toByteArray()
+
+    @Test fun interruptedReadReleasesItsSlotAndReportsAnIoFailure() {
+        val client = OkHttpClient.Builder().addInterceptor { throw InterruptedException() }.build()
+        val origin = EpisodeOrigin()
+        try {
+            assertThrows(IOException::class.java) { origin.buffered(NextVideoRequests("test", client) { true }) }
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
+        assertEquals(44, origin.buffered().byteCount)
+    }
+
+    @Test fun activeSeekDisplacesPendingWorkBeforeOpeningANewConnection() {
+        val active = EpisodeOrigin()
+        val pending = EpisodeOrigin()
+        val opened = CountDownLatch(4)
+        val release = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        fun blocked(origin: EpisodeOrigin, range: String): NextVideoRequests {
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                if (chain.request().header("Range") == range) {
+                    opened.countDown()
+                    for (i in 0 until 500) {
+                        if (release.await(5, TimeUnit.MILLISECONDS)) break
+                        if (chain.call().isCanceled()) {
+                            if (origin === pending) cancelled.countDown()
+                            throw IOException("retired")
+                        }
+                    }
+                    check(release.count == 0L)
+                }
+                origin.client.interceptors.single().intercept(chain)
+            }
+            return NextVideoRequests("test", client.build()) { true }
+        }
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val video = active.buffered(blocked(active, "bytes=32-47"))
+            val readers = List(3) { pool.submit<ByteArray> { bytes(video, 32, 48) } }
+            val preparation = pool.submit<Boolean> {
+                try { pending.buffered(blocked(pending, "bytes=0-31")); true } catch (_: IOException) { false }
+            }
+            assertTrue(opened.await(2, TimeUnit.SECONDS))
+            val extra = EpisodeOrigin()
+            assertThrows(IOException::class.java) { extra.buffered() }
+            assertTrue(extra.requests.isEmpty())
+            assertArrayEquals(active.data.copyOf(9), bytes(video, 0, 9))
+            assertEquals(1L, cancelled.count)
+            assertArrayEquals(active.data.copyOfRange(64, 74), bytes(video, 64, 74))
+            assertTrue(cancelled.await(1, TimeUnit.SECONDS))
+            assertFalse(preparation.get(1, TimeUnit.SECONDS))
+            release.countDown()
+            for (reader in readers) assertArrayEquals(active.data.copyOfRange(32, 48), reader.get(1, TimeUnit.SECONDS))
+            assertEquals(44, extra.buffered().byteCount)
+        } finally {
+            release.countDown()
+            pool.shutdown()
+            assertTrue(pool.awaitTermination(3, TimeUnit.SECONDS))
+        }
+    }
 
     @Test fun consumesTheExactOpeningAndIndexThenReadsOnlyTheMissingBytes() {
         val origin = EpisodeOrigin()

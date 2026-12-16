@@ -16,6 +16,12 @@ private actor Origin {
     var revokeDuringBody = false
     var switched = false
     var busy = false
+    private var stallCount = 0
+    private var released = false
+    private(set) var stalled = 0
+    private(set) var cancelled = 0
+    func stall(_ count: Int) { stallCount = count; released = false }
+    func release() { released = true }
     var useDate = false
     var dateAge = 0
     var playlist = false
@@ -45,6 +51,18 @@ private actor Origin {
                        _ head: @Sendable (PinnedHTTPClient.ResponseHead) async throws -> Void,
                        _ body: @Sendable (Data) async throws -> Void) async throws {
         calls.append(req)
+        if stallCount > 0 {
+            stallCount -= 1
+            stalled += 1
+            defer { stalled -= 1 }
+            do {
+                for _ in 0..<500 where !released { try await Task.sleep(nanoseconds: 5_000_000) }
+            } catch {
+                cancelled += 1
+                throw error
+            }
+            guard released else { throw URLError(.timedOut) }
+        }
         guard req.url == source || req.url == target || req.url == redirected else { throw URLError(.unsupportedURL) }
         if req.url == source {
             var location = playlist ? "https://delivery.example/playlist.m3u8" : target.absoluteString
@@ -312,7 +330,7 @@ private enum NextVideoBufferTests {
         progress(true, true)
         progress(false, true)
         progress(true, true)
-        try await Task.sleep(nanoseconds: 50_000_000)
+        for _ in 0..<200 where discontinuity.busy { try await Task.sleep(nanoseconds: 5_000_000) }
         check(viewer.opens == before + 1 && discontinuity.take(key) != nil,
               "transient buffering tick does not abandon the only opener")
         progress(true, true)
@@ -394,6 +412,53 @@ private enum NextVideoBufferTests {
         } catch { rejected = true }
         check(rejected, "owner checked before resolving")
         gateway.stop()
+    }
+
+    @MainActor private static func competingReads() async throws {
+        let origin = Origin(), gateway = CommunityStreamGateway.shared
+        let video = try await load(origin)
+        let local = try video.mount(on: gateway, current: { true })
+        defer { gateway.retireBufferedFile(local) }
+        let pending = Origin()
+        await pending.stall(1)
+        let preparation = Task { try? await load(pending) }
+        await origin.stall(3)
+        let readers = (0..<3).map { _ in Task { try? await get(local, "64-79") } }
+        for _ in 0..<200 {
+            let active = await origin.stalled
+            if active == 3, await pending.stalled == 1 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        check(await origin.stalled == 3, "three live readers reached the origin")
+        check(await pending.stalled == 1, "one pending opening reached the origin")
+        let extra = Origin()
+        _ = try? await load(extra)
+        check(await extra.calls.isEmpty, "a saturated opening budget makes no extra connection")
+        check(try await get(local, "0-8").0 == content.prefix(9), "cached bytes do not need a connection")
+        check(await pending.stalled == 1, "a cache hit never cancels a network transfer")
+        check(try await get(local, "90-99").0 == content[90...99], "active seek gets the pending slot")
+        check(await pending.cancelled == 1, "seek retired the pending transfer first")
+        check(await origin.cancelled == 0, "the other active reads were not displaced")
+        await pending.release()
+        await origin.release()
+        _ = await preparation.value
+        for reader in readers { check(await reader.value?.0 == content[64...79], "live read completed") }
+        let other = try await load(extra)
+        let otherURL = try other.mount(on: gateway, current: { true })
+        defer { gateway.retireBufferedFile(otherURL) }
+        await origin.stall(4)
+        let seeks = (0..<4).map { _ in Task { try? await get(local, "100-119") } }
+        for _ in 0..<200 {
+            if await origin.stalled == 4 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        check(await origin.stalled == 4, "all four slots become reusable")
+        _ = try? await get(otherURL, "72-90")
+        check(await extra.calls.count == 3, "another player cannot cut off unrelated reads")
+        check(try await get(local, "76-79").0 == content[76...79], "a new seek retires its own oldest read")
+        check(await origin.cancelled == 1, "one superseded request was cancelled")
+        await origin.release()
+        for seek in seeks { _ = await seek.value }
     }
 
     @MainActor private static func edgeCases() async throws {
@@ -515,6 +580,7 @@ private enum NextVideoBufferTests {
         let retired = try await get(local, "0-8")
         check(retired.1 == 404, "explicit removal")
         try await edgeCases()
+        try await competingReads()
         try await sessions()
         try await socketDeadlines()
         if failures > 0 { exit(1) }
