@@ -946,7 +946,12 @@ fun VortXApp(
         LaunchedEffect(savedPlaylistOwner, queueOwner) {
             if (savedPlaylistOwner != null && savedPlaylistOwner != queueOwner) savedPlaylistOwner = null
         }
-        val playbackSessions = remember(repo, appScope) { PlaybackSessionLifecycle(repo, appScope) }
+        val playbackSessions = remember(repo, appScope, appContext) {
+            PlaybackSessionLifecycle(repo, appScope) {
+                android.widget.Toast.makeText(appContext, com.vortx.android.R.string.playback_save_unconfirmed,
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
         // One AccountViewModel for the whole shell (not per-screen-visit like the catalog ViewModels):
         // Settings' Account row summary and the AccountScreen overlay both read the SAME live
         // authState, so a sign-in on one immediately reflects on the other with no extra plumbing.

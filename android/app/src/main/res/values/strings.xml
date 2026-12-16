@@ -12,6 +12,7 @@
     <string name="action_retry">Retry</string>
 
     <!-- Static artwork/status copy shown only while a current player attempt awaits startup evidence. -->
+    <string name="playback_save_unconfirmed">Your playback position may not be saved.</string>
     <string name="player_startup_title">Starting playback</string>
     <string name="player_startup_loading">Starting playback…</string>
 

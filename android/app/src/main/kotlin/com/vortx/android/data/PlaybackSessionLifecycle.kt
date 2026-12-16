@@ -1,10 +1,13 @@
 package com.vortx.android.data
 
 import com.vortx.android.model.PlaybackContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -22,24 +25,33 @@ class PlaybackSessionLifecycle internal constructor(
     private val reportSession: suspend (PlaybackSessionToken, Long, Long) -> Unit,
     private val endSession: suspend (PlaybackSessionToken, Long, Long) -> DurableWatchedPlaybackReceipt?,
     private val nanoClock: () -> Long = System::nanoTime,
+    private val ownerIsCurrent: suspend (ContinueWatchingOwner) -> Boolean = { true },
+    private val onSaveUnconfirmed: () -> Unit = {},
 ) {
-    constructor(repository: CatalogRepository, scope: CoroutineScope) : this(
+    constructor(repository: CatalogRepository, scope: CoroutineScope, onSaveUnconfirmed: () -> Unit = {}) : this(
         scope = scope,
+        onSaveUnconfirmed = onSaveUnconfirmed,
+        // Comparing a live owner may reconstruct the account. Do it only on a rejection, off the UI thread.
+        ownerIsCurrent = { expected -> withContext(Dispatchers.IO) { repository.continueWatchingOwner() == expected } },
         beginSession = { context, ownerToken ->
             repository.beginPlaybackSession(context, ownerToken).getOrNull()
         },
         reportSession = { token, positionMs, durationMs ->
-            repository.reportProgress(token, positionMs, durationMs)
+            repository.reportProgress(token, positionMs, durationMs).getOrThrow()
         },
         endSession = { token, positionMs, durationMs ->
-            repository.endPlaybackSessionWithDurableWatchReceipt(token, positionMs, durationMs).getOrNull()
+            repository.endPlaybackSessionWithDurableWatchReceipt(token, positionMs, durationMs).getOrThrow()
         },
     )
 
+    internal class Report(val at: Long, val warned: Boolean = false, val retry: Boolean = false)
+
+    internal class Binding(val token: PlaybackSessionToken, val owner: ContinueWatchingOwner?) {
+        val lastReport = AtomicReference<Report?>(null)
+    }
+
     class Handle internal constructor() {
-        internal val token = AtomicReference<PlaybackSessionToken?>(null)
-        /** The session and monotonic time of the last progress report that reached the engine. */
-        internal val lastReport = AtomicReference<Pair<PlaybackSessionToken, Long>?>(null)
+        internal val active = AtomicReference<Binding?>(null)
     }
 
     private val orderLock = Any()
@@ -53,22 +65,38 @@ class PlaybackSessionLifecycle internal constructor(
         ownerToken: ContinueWatchingOwner? = null,
     ) {
         enqueue {
-            handle.token.set(beginSession(context, ownerToken))
+            handle.active.set(beginSession(context, ownerToken)?.let { Binding(it, ownerToken) })
         }
     }
 
     /**
      * Each report is a full native transaction that re-seals the whole account checkpoint, so the
      * player's 5 s ticks reach the engine at most every [REPORT_INTERVAL_NANOS] (the Apple cadence).
+     * After rejection, allow the next fresh 5 s sample without replaying a stale position.
      * A new session reports at once, and [end] still records the final position.
      */
     fun report(handle: Handle, positionMs: Long, durationMs: Long) {
-        val token = handle.token.get() ?: return
+        val active = handle.active.get() ?: return
         val now = nanoClock()
-        val last = handle.lastReport.get()
-        if (last != null && last.first == token && now - last.second < REPORT_INTERVAL_NANOS) return
-        handle.lastReport.set(token to now)
-        scope.launch { reportSession(token, positionMs, durationMs) }
+        val last = active.lastReport.get()
+        val interval = if (last?.retry == true) RETRY_INTERVAL_NANOS else REPORT_INTERVAL_NANOS
+        if (last != null && now - last.at < interval) return
+        val attempt = Report(now, warned = last?.warned == true)
+        if (!active.lastReport.compareAndSet(last, attempt)) return
+        scope.launch {
+            try {
+                reportSession(active.token, positionMs, durationMs)
+                if (attempt.warned) active.lastReport.compareAndSet(attempt, Report(now))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Recheck after the owner lookup. An ended or replaced session cannot reopen the gate.
+                if (active.owner != null && !ownerIsCurrent(active.owner)) return@launch
+                if (handle.active.get() === active &&
+                    active.lastReport.compareAndSet(attempt, Report(now, warned = true, retry = true)) &&
+                    !attempt.warned) onSaveUnconfirmed()
+            }
+        }
     }
 
     fun end(
@@ -78,8 +106,17 @@ class PlaybackSessionLifecycle internal constructor(
         onDurableWatch: (DurableWatchedPlaybackReceipt) -> Unit = {},
     ) {
         enqueue {
-            val token = handle.token.getAndSet(null) ?: return@enqueue
-            endSession(token, positionMs, durationMs)?.let(onDurableWatch)
+            val active = handle.active.getAndSet(null) ?: return@enqueue
+            val receipt = try {
+                endSession(active.token, positionMs, durationMs)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if ((positionMs > 0 || durationMs > 0) && active.lastReport.get()?.warned != true &&
+                    (active.owner == null || ownerIsCurrent(active.owner))) onSaveUnconfirmed()
+                null
+            }
+            receipt?.let(onDurableWatch)
         }
     }
 
@@ -94,6 +131,7 @@ class PlaybackSessionLifecycle internal constructor(
     }
 
     private companion object {
+        const val RETRY_INTERVAL_NANOS = 5_000_000_000L
         const val REPORT_INTERVAL_NANOS = 20_000_000_000L
     }
 }

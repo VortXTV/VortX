@@ -488,7 +488,12 @@ fun TvApp(
         // progress tick + Player unload) still completes after the player leaves composition -- the same
         // reason the phone shell uses an app-scoped coroutine for this.
         val appScope = rememberCoroutineScope()
-        val playbackSessions = remember(repo, appScope) { PlaybackSessionLifecycle(repo, appScope) }
+        val playbackSessions = remember(repo, appScope, appContext) {
+            PlaybackSessionLifecycle(repo, appScope) {
+                android.widget.Toast.makeText(appContext, com.vortx.android.R.string.playback_save_unconfirmed,
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
 
         // Player is the topmost layer. When a source resolves to a [Playable] it covers Home/Detail and back
         // returns to the detail page underneath. The begin/report/end-playback-session calls mirror
