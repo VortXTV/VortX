@@ -255,7 +255,7 @@ enum StreamRanking {
         (.tvRip, "tvrip|satrip|pdtv"),
         // A bare Web in a title carries no class. Keep a standalone tag, a service
         // tag and a terminal WEB directly after a height.
-        (.webDL, #"^\s*web\s*$|amzn[ ._-]web|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)p?)[\s._-]+web\s*$"#)
+        (.webDL, #"^\s*web\s*$|amzn[ ._-]web|(?:4k|uhd|(?:[0-9]{3,5}\s*[x×]\s*)?(?:2160|1440|1080|720|576|540|480)[pi]?)[\s._-]+web\s*$"#)
     ].map { ($0, regex(boundedPattern($1))) }
 
     static func sourceGrade(_ text: String) -> SourceGrade? {
@@ -278,15 +278,19 @@ enum StreamRanking {
     /// All explicit heights count when deciding whether a file meets a promised minimum.
     static func minimumEpisodeHeight(_ name: String) -> Int? {
         // A lower explicit size in the basename wins over marketing labels such as UHD.
-        let sizes = regex(#"(?<![a-z0-9])(?:[0-9]{3,5}x|(?=[0-9]{3,4}p))(2160|1440|1080|720|576|540|480|360|240)p?(?![a-z0-9])"#)
+        let sizes = regex(#"(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*|(?=[0-9]{3,4}[pi]))(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])"#)
         return sizes?.matches(in: name, range: NSRange(name.startIndex..., in: name)).compactMap { match in
             Range(match.range(at: 1), in: name).flatMap { Int(name[$0]) }
         }.min() ?? (boundedMatch(name, "4k|uhd") ? 2160 : nil)
     }
 
-    static func episodeFile(_ stream: CoreStream) -> EpisodeFile {
+    private static func episodeBasename(_ stream: CoreStream) -> String {
         let base = stream.behaviorHints?.filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last
-        let name = stripTemplateBlobs(base?.lowercased() ?? "")
+        return stripTemplateBlobs(base?.lowercased() ?? "")
+    }
+
+    static func episodeFile(_ stream: CoreStream) -> EpisodeFile {
+        let name = episodeBasename(stream)
         let height = minimumEpisodeHeight(name)
         let grade = sourceGrade(name) ?? sourceGrade(technicalTags(signature(stream)))
         func key(_ value: String) -> String {
@@ -330,7 +334,7 @@ enum StreamRanking {
         // Keep the watched signature's original vocabulary. A plain DV token
         // can inform the HDR filter without tightening automatic next admission.
         func continuityHDR(_ value: String) -> Bool {
-            hdrTag(value) != nil || (!deniesDolbyVision(value) && boundedMatch(value, "dovi|dolby ?vision"))
+            hdrTag(value) != nil || boundedMatch(positiveRangeEvidence(value), "dovi|dolby ?vision")
         }
         if continuityHDR(hint), continuityHDR(text) { bonus += 300 }
         return bonus
@@ -716,8 +720,13 @@ enum StreamRanking {
         groups.compactMap { group in
             let rows = group.streams.filter { stream in
                 if keepInstantSource && !allowDebridResolution && stream.isTorrent { return false }
-                if let floor = qualityFloor, floor > 0, let label = knownResolution(qualityText(stream)),
-                   !ChosenReleaseContinuityPolicy.meetsFloor(resolution: label, floor: floor) { return false }
+                if let floor = qualityFloor, floor > 0 {
+                    if let label = knownResolution(qualityText(stream)),
+                       !ChosenReleaseContinuityPolicy.meetsFloor(resolution: label, floor: floor) { return false }
+                    // As on prepared handoff, an explicit high title cannot hide a smaller file.
+                    if stream.behaviorHints?.filename != nil, let file = minimumEpisodeHeight(episodeBasename(stream)),
+                       !ChosenReleaseContinuityPolicy.meetsFloor(resolution: file, floor: floor) { return false }
+                }
                 return true
             }
             return rows.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: rows)
@@ -865,10 +874,10 @@ enum StreamRanking {
         // HDR10 file cannot overtake DV on file size alone. +45 still sits well below the source and
         // resolution tiers (remux +230, bluray +150, and the resolution ladder), so a 1080p DV source
         // never leapfrogs a 4K HDR10 remux: DV stays a within-tier preference, not a cross-tier override.
-        if (isDolbyVision(text) || (text.contains("_") && isDolbyVisionDisplay(text))),
-           !deniesDolbyVision(text) { score += 45 }
-        else if boundedMatch(text, #"hdr10(?:\+|plus)"#) { score += 24 }
-        else if hdrTag(text) != nil || boundedMatch(text, "hlg") { score += 18 }
+        let range = positiveRangeEvidence(text)
+        if isDolbyVision(range) || (range.contains("_") && isDolbyVisionDisplay(range)) { score += 45 }
+        else if boundedMatch(range, #"hdr10(?:\+|plus)"#) { score += 24 }
+        else if hdrTag(range) != nil || boundedMatch(range, "hlg") { score += 18 }
         // File size is now a SMALL final tiebreaker (cap +12), not a primary signal: it only orders
         // otherwise-equal streams (same resolution, source, and features) toward the bigger, higher-
         // bitrate file. It used to score up to +600 and could lift a big WEB-DL over a smaller remux
@@ -2161,9 +2170,9 @@ enum StreamRanking {
     // Consume a complete dimension even when its height is unknown. A following
     // x264 or x265 is a codec, so it must not erase a preceding bare height.
     private static let heightPattern = regex(boundedPattern(
-        #"(?:[0-9]{3,5}\s*(?:x(?!26[45]\b)|×)\s*)?([0-9]{3,5})p?"#))
+        #"(?:[0-9]{3,5}\s*(?:x(?!26[45]\b)|×)\s*)?([0-9]{3,5})[pi]?"#))
 
-    /// Most labels have an explicit 'p' suffix and ordinary measurements. Only run
+    /// Most labels have an explicit scan suffix and ordinary measurements. Only run
     /// the measurement regex when a number could change a resolution decision.
     private static func mayMeasureHeight(_ text: String) -> Bool {
         var digits = 0
@@ -2172,7 +2181,7 @@ enum StreamRanking {
                 // Keep at most four digits even for an arbitrarily large count.
                 digits = (digits % 1000) * 10 + Int(byte - 48)
             } else if digits != 0 {
-                if byte != 112, heights.contains(digits) { return true } // ASCII p
+                if byte != 112, byte != 105, heights.contains(digits) { return true } // ASCII p or i
                 digits = 0
             }
         }
@@ -2186,7 +2195,7 @@ enum StreamRanking {
         }
     }
 
-    /// Explicit numeric resolution token ("1080p", "2160p", ...) parsed boundary-checked.
+    /// Numeric height drives the same quality tier for interlaced and progressive sources.
     /// It must WIN over the marketing tokens ("UHD", "4K"): a "UHD.BluRay.1080p.Remux" is a
     /// 1080p encode OF a UHD disc, and reading it as 4K both mislabelled the Watch button
     /// and made best() pick that 1080p file over genuine peers.
@@ -2290,16 +2299,24 @@ enum StreamRanking {
     /// with its FEL / MEL layer ("p7 fel"), so "x264 p5", "| p8" or "s01e05.p7" never draw a DV pill. Routing
     /// and the ranking bonus keep `isDolbyVision`, where a false positive is harmless.
     static func isDolbyVisionDisplay(_ text: String) -> Bool {
-        let text = text.lowercased()
-        return !deniesDolbyVision(text) && boundedMatch(text, #"dolby[ ._-]?vision|dovi(?:hdr)?|dv(?:hdr)?|bl\+?rpu|dv[ ._-]?p?[578]|p(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)"#)
+        let text = positiveRangeEvidence(text.lowercased())
+        return boundedMatch(text, #"dolby[ ._-]?vision|dovi(?:hdr)?|dv(?:hdr)?|bl\+?rpu|dv[ ._-]?p?[578]|p(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)"#)
     }
 
-    private static func deniesDolbyVision(_ text: String) -> Bool {
-        boundedMatch(text, #"(?:no|not|non|without)[ ._-]+(?:dv|dovi|dolby[ ._-]?vision)"#)
+    // Remove the denied tag only. An independent HDR claim survives "No.DV",
+    // and a positive file tag can still stand on its own. Routing reads the original text.
+    private static let negatedRange = regex(boundedPattern(
+        #"(?:no|not|non|without)[ ._-]+(?:(?:dv|dovi|dolby[ ._-]?vision)(?:hdr|[ ._-]?p?[578](?:\.[0-9])?(?:[ ._-]?(?:fel|mel))?)?|hdr(?:10(?:\+|plus|p)?)?|hlg)"#))
+
+    private static func positiveRangeEvidence(_ text: String) -> String {
+        guard text.contains("no") || text.contains("without"), let negatedRange else { return text }
+        return negatedRange.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
+                                                      withTemplate: " | ")
     }
 
     static func hdrTag(_ text: String) -> String? {
         guard text.contains("hdr") else { return nil }
+        let text = positiveRangeEvidence(text)
         if boundedMatch(text, #"hdr10(?:\+|plus|p)"#) { return "HDR10+" }
         if boundedMatch(text, "hdr10") { return "HDR10" }
         return boundedMatch(text, "(?:dv|dovi)?hdr") ? "HDR" : nil

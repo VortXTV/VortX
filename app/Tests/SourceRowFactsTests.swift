@@ -307,6 +307,32 @@ private func checkReleaseBoundaries(_ failures: inout Failures) throws {
         #"{"name":"Seeders:","behaviorHints":{"filename":"2160.mkv"},"url":"https://media.invalid/s.mp4"}"#.utf8))
     failures.check("fields", "filename keeps its own height", StreamRanking.qualityLabel(split), "4K")
     failures.check("fields", "rank", StreamRanking.resolutionRank(split), 4000)
+    let interlaced = try JSONDecoder().decode(CoreStream.self, from: Data(
+        #"{"name":"4K","behaviorHints":{"filename":"Show.S01E02.1080i.mkv"},"url":"https://media.invalid/i.mkv"}"#.utf8))
+    let episodes = [CoreStreamSourceGroup(id: "i", addon: "i", streams: [interlaced])]
+    failures.check("interlaced", "file evidence", StreamRanking.episodeFile(interlaced).height, 1080)
+    failures.check("interlaced", "explicit over marketing", StreamRanking.resolutionRank(interlaced), 1080)
+    failures.check("interlaced", "display tier", StreamRanking.qualityLabel(interlaced), "1080p")
+    failures.check("interlaced", "refuse 4K floor", StreamRanking.automaticEpisodeGroups(
+        episodes, qualityFloor: 2160, keepInstantSource: false).isEmpty, true)
+    failures.check("interlaced", "keep HD floor", StreamRanking.automaticEpisodeGroups(
+        episodes, qualityFloor: 1080, keepInstantSource: false).first?.streams, [interlaced])
+    let conflicting = try JSONDecoder().decode(CoreStream.self, from: Data(
+        #"{"name":"2160p","behaviorHints":{"filename":"Folder.2160p/Show.S01E02.1080i.mkv"},"url":"https://media.invalid/c.mkv"}"#.utf8))
+    let direct4K = direct("2160p", "4k")
+    let alternatives = [CoreStreamSourceGroup(id: "c", addon: "c", streams: [conflicting, direct4K])]
+    for floor in [2160, 4000] {
+        failures.check("interlaced", "filename below actual floor", StreamRanking.automaticEpisodeGroups(
+            alternatives, qualityFloor: floor, keepInstantSource: false).first?.streams, [direct4K])
+    }
+    failures.check("interlaced", "no minimum preserves both rows", StreamRanking.automaticEpisodeGroups(
+        alternatives, qualityFloor: nil, keepInstantSource: false).first?.streams, [conflicting, direct4K])
+    for (file, height) in [("uhd.1920 × 1080i", 1080), ("hd.576i", 576), ("720 x 480i", 480)] {
+        failures.check(file, "width discarded", StreamRanking.resolutionRank(direct(file)), height)
+        failures.check(file, "minimum episode height", StreamRanking.minimumEpisodeHeight(file), height)
+    }
+    failures.check("interlaced", "no inner token", StreamRanking.knownResolution("1080items"), nil)
+    failures.check("interlaced", "no bare episode", StreamRanking.minimumEpisodeHeight("episode 1080"), nil)
     let namedNo = try JSONDecoder().decode(CoreStream.self, from: Data(
         #"{"name":"No","behaviorHints":{"filename":"DV.1080p.mkv"},"url":"https://media.invalid/d.mp4"}"#.utf8))
     failures.check("fields", "unrelated name does not negate filename", StreamRanking.flavorTags(namedNo).contains("DV"), true)
@@ -316,14 +342,33 @@ private func checkReleaseBoundaries(_ failures: inout Failures) throws {
                                                    qualityFloor: 1080, keepInstantSource: false)
     failures.check("variation selector", "auto quality", StreamRanking.resolutionRank(counted), 1080)
     failures.check("variation selector", "auto admission", auto.first?.streams, [counted])
-    for label in ["Atmospheric 1080p", "SomeHDRTitle 1080p", "Film.1080p.SDR.No.DV"] {
+    let denied = ["DV", "HDR", "HDR10", "HDR10+", "HDR10Plus", "HDR10P", "HLG", "DVHDR", "DoViHDR", "Dolby.Vision"]
+    for label in ["Atmospheric 1080p", "SomeHDRTitle 1080p"] + denied.map({ "Film.1080p.SDR.No." + $0 }) {
         let row = direct(label)
         failures.check(label, "tag", StreamRanking.flavorTags(row), StreamRanking.flavorTags(plain))
         failures.check(label, "score", StreamRanking.score(row), StreamRanking.score(plain))
+        failures.check(label, "no HDR continuity", StreamRanking.continuityBonus(row, hint: "1080p hdr"), 800)
         SourcePreferences.readingOverride.withValue(plainPreferences(filter: .hdrOnly)) {
             failures.check(label, "HDR only", StreamRanking.passesUserFilters(row), false)
         }
     }
+    for (negative, positive, tag, bonus) in [
+        ("No.DV", "DV", "DV", 45), ("No.HDR", "HDR", "HDR", 18),
+        ("No.HDR10+", "HDR10+", "HDR10+", 24), ("No.DVHDR", "DoViHDR", "DV", 45)
+    ] {
+        for (a, b) in [(negative, positive), (positive, negative)] {
+            let row = stream(["name": "1080p " + a, "description": b, "url": "https://media.invalid/range.mp4"])
+            failures.check(a, "independent " + b, StreamRanking.flavorTags(row).contains(tag), true)
+            failures.check(a, "score only affirmed evidence", StreamRanking.score(row) - StreamRanking.score(plain), bonus)
+            SourcePreferences.readingOverride.withValue(plainPreferences(filter: .hdrOnly)) {
+                failures.check(a, "independent HDR", StreamRanking.passesUserFilters(row), true)
+            }
+        }
+    }
+    let hdrWithoutDV = direct("1080p.HDR10.No.DV")
+    failures.check("No.DV", "preserve HDR10", StreamRanking.flavorTags(hdrWithoutDV).contains("HDR10"), true)
+    failures.check("No.DV", "only HDR score", StreamRanking.score(hdrWithoutDV) - StreamRanking.score(plain), 18)
+    failures.check("HLG", "preserve score", StreamRanking.score(direct("1080p HLG")) - StreamRanking.score(plain), 18)
     for label in ["Dolby.Atmos", "DolbyAtmos", "Atmos7.1", "TrueHD.Atmos", "Atmos"] {
         let row = direct("1080p " + label)
         failures.check(label, "audio", StreamRanking.flavorTags(row).contains("Atmos"), true)
