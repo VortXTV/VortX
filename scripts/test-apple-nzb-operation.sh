@@ -227,7 +227,7 @@ if [[ $protected_test == 1 ]]; then
     app/SourcesShared/NativeTransportPolicy.swift "$nzb_operation_dir/client.swift" "${additional_sources[@]}" \
     app/SourcesShared/OwnerHistoryExactJSON.swift app/SourcesShared/ProtectedNzbControl.swift app/SourcesShared/ProtectedNzbSession.swift \
     "$nzb_operation_dir/ProtectedFixture.swift" "$nzb_operation_dir/MobileServer.swift" \
-    app/SourcesShared/UsenetDownloadRepair.swift app/SourcesiOS/UsenetRepairView.swift \
+    app/SourcesShared/UsenetViewerFence.swift app/SourcesShared/UsenetDownloadRepair.swift app/SourcesiOS/UsenetRepairView.swift \
     app/Tests/AppleDownloadRepairTests.swift app/Tests/AppleProtectedNzbIntegrationTests.swift -o "$nzb_operation_dir/embedded"
   export VORTX_TEST_NATIVE_CACHES="$PWD/$nzb_operation_dir"
   "$nzb_operation_dir/embedded"

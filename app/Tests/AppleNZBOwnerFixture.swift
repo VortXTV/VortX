@@ -1,5 +1,6 @@
 // Inert native installation/profile environment for the mechanically extracted production owner check.
 import Foundation
+import Combine
 import os
 
 enum RemoteConfig {
@@ -42,10 +43,29 @@ final class CredentialScopeRegistry: @unchecked Sendable {
 }
 @MainActor final class ProfileStore {
     static let shared = ProfileStore()
-    struct Profile { var isKids = false }
-    var active: Profile? = Profile()
-    var needsPicker = false
-    var activeID: UUID? = UUID()
+    struct Profile {
+        var id = UUID()
+        var isKids = false
+        var disabledAddons: [String]?
+    }
+    @Published var profiles: [Profile] = [Profile()]
+    @Published var activeID: UUID? {
+        didSet { if let activeID { profiles[0].id = activeID } }
+    }
+    @Published var pickedThisLaunch = true
+    init() { activeID = profiles[0].id }
+    var active: Profile? {
+        get { profiles.first }
+        set { profiles = newValue.map { [$0] } ?? [] }
+    }
+    private var manualPicker = false
+    var needsPicker: Bool {
+        get { !pickedThisLaunch && (manualPicker || profiles.count > 1) }
+        set {
+            manualPicker = newValue
+            pickedThisLaunch = !newValue
+        }
+    }
 }
 @MainActor final class CoreBridge {
     static let shared = CoreBridge()

@@ -283,6 +283,7 @@ enum UsenetLocalResolver {
         #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
         fileprivate var admission: ProtectedNzbSession.Admission?
         fileprivate var providerFence: ProtectedNzbControl.Current?
+        fileprivate var viewerFence: ProtectedNzbControl.Current?
         #endif
         fileprivate var providers: UUID?
         fileprivate var limitsViewer: String?
@@ -292,6 +293,7 @@ enum UsenetLocalResolver {
             let failure: @Sendable () async -> String? = {
                 if let stale = await failedCheck() { return stale }
                 #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+                if viewerFence?() == false { return "profile" }
                 if providerFence?() == false { return "provider_revision" }
                 if let limitsViewer, await VortxNativeServer.limitsViewer(credential) != limitsViewer { return "profile" }
                 #endif
@@ -335,15 +337,17 @@ enum UsenetLocalResolver {
                            }, providers: providerRevision)
         #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
         var owner = captured
-        if VortxNativeServer.protectedSession != nil { owner.limitsViewer = VortxNativeServer.limitsViewer(credential) }
-        owner.providerFence = VortxNativeServer.protectedSession?.providerFence()
-        if coherent, let session = VortxNativeServer.protectedSession,
-           let epoch = LegacyWatchOwnership.captureApplicationEpoch(),
+        guard let session = VortxNativeServer.protectedSession else { return captured }
+        owner.limitsViewer = VortxNativeServer.limitsViewer(credential)
+        owner.providerFence = session.providerFence()
+        let viewer = UsenetViewerFence.capture() ?? { false }
+        owner.viewerFence = viewer
+        if coherent, let epoch = LegacyWatchOwnership.captureApplicationEpoch(),
            let witness = CoreBridge.shared.captureNativePlaybackReadCapability(.capture(core: CoreBridge.shared)) {
             // Negative worker fence only. Keep the initiating actor's full playback
             // owner checks before admission and whenever a result is published.
             owner.admission = session.capture {
-                CredentialScopeRegistry.shared.isCurrent(credential)
+                viewer() && CredentialScopeRegistry.shared.isCurrent(credential)
                     && LegacyWatchOwnership.applicationEpochIsCurrent(epoch) && witness.isCurrent()
             }
         }

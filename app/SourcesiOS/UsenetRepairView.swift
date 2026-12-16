@@ -39,24 +39,25 @@ import os
         grant = nil
     }
 
-    func enable(_ capture: CredentialScopeRegistry.Capture, service: UsenetDownloadRepair = .shared) async {
-        guard !Task.isCancelled, mayOffer(capture), let profile = ProfileStore.shared.activeID,
+    func begin(_ capture: CredentialScopeRegistry.Capture) -> Grant? {
+        guard mayOffer(capture), let profile = ProfileStore.shared.activeID, let viewer = UsenetViewerFence.capture(),
               let gate = RemoteConfig.protectedUsenetGate, let epoch = LegacyWatchOwnership.captureApplicationEpoch(),
               let witness = CoreBridge.shared.captureNativePlaybackReadCapability(.capture(core: CoreBridge.shared))
-        else { return }
+        else { return nil }
         disable()
         let fresh = OSAllocatedUnfairLock(initialState: true)
         permission = fresh
-        let candidate = Grant(credential: capture, profile: profile) {
-            fresh.withLock { $0 } && RemoteConfig.protectedUsenetGate == gate && !PlaybackSettings.torrentsDisabled
+        return Grant(credential: capture, profile: profile) {
+            viewer() && fresh.withLock { $0 } && RemoteConfig.protectedUsenetGate == gate && !PlaybackSettings.torrentsDisabled
                 && CredentialScopeRegistry.shared.isCurrent(capture)
                 && LegacyWatchOwnership.applicationEpochIsCurrent(epoch) && witness.isCurrent()
         }
-        guard await service.available(current: candidate.current), !Task.isCancelled, candidate.current(),
-              mayOffer(capture), ProfileStore.shared.activeID == profile else {
-            fresh.withLock { $0 = false }
-            return
-        }
+    }
+
+    func enable(_ candidate: Grant, service: UsenetDownloadRepair = .shared) async {
+        guard !Task.isCancelled, candidate.current(), await service.available(current: candidate.current),
+              !Task.isCancelled, candidate.current(), mayOffer(candidate.credential),
+              ProfileStore.shared.activeID == candidate.profile else { return }
         grant = candidate
     }
 }
@@ -74,8 +75,9 @@ struct UsenetRepairToggle: View {
                 set: { enabled in
                     unavailable = false
                     guard enabled else { access.disable(); return }
+                    guard let candidate = access.begin(capture) else { return }
                     check = Task {
-                        await access.enable(capture)
+                        await access.enable(candidate)
                         guard !Task.isCancelled else { return }
                         unavailable = access.grant == nil
                         check = nil
@@ -91,7 +93,7 @@ struct UsenetRepairToggle: View {
     }
 }
 
-private struct RepairedCopy: FileDocument {
+struct UsenetRepairedCopy: FileDocument {
     static var readableContentTypes: [UTType] { [.data] }
     let verified: UsenetDownloadRepair.Verified
     let current: ProtectedNzbControl.Current
@@ -103,6 +105,10 @@ private struct RepairedCopy: FileDocument {
 
     init(configuration: ReadConfiguration) throws { throw CocoaError(.fileReadUnsupportedScheme) }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        try verifiedWrapper()
+    }
+
+    func verifiedWrapper() throws -> FileWrapper {
         guard current() else { throw CancellationError() }
         return FileWrapper(regularFileWithContents: verified.data)
     }
@@ -112,6 +118,7 @@ struct UsenetRepairView: View {
     let grant: UsenetRepairAccess.Grant
     let link: String
     let selection: UsenetNodeClient.Selection
+    let sourceCurrent: ProtectedNzbControl.Current
     let selected: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
@@ -122,12 +129,12 @@ struct UsenetRepairView: View {
     @State private var picking = false
     @State private var choosingParity = false
     @State private var exporting = false
-    @State private var verified: RepairedCopy?
+    @State private var verified: UsenetRepairedCopy?
     @State private var work: Task<Void, Never>?
     @State private var status: String?
     @State private var retired = OSAllocatedUnfairLock(initialState: false)
 
-    private var active: Bool { selected && access.accepts(grant) && !retired.withLock { $0 } }
+    private var active: Bool { selected && sourceCurrent() && access.accepts(grant) && !retired.withLock { $0 } }
     private var checksum: String { digest.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
     private var ready: Bool {
         active && work == nil && original != nil && parity != nil && original != parity
@@ -197,22 +204,23 @@ struct UsenetRepairView: View {
             status = "Check your saved Usenet servers."
             return
         }
-        let token = retired, allowed = grant.current
-        let current: ProtectedNzbControl.Current = { !token.withLock { $0 } && allowed() }
+        let token = retired, allowed = grant.current, source = sourceCurrent
+        let current: ProtectedNzbControl.Current = { !token.withLock { $0 } && source() && allowed() }
         status = nil
         work = Task {
             defer { work = nil }
             let result = await UsenetDownloadRepair.shared.repair(
                 link: link, servers: saved.map(\.nntpServerURL), selection: selection, digest: checksum,
                 read: { useParity, accepts in
-                    UsenetDownloadRepair.readLocal(useParity ? parity : original, accepts: accepts)
+                    guard current() else { return nil }
+                    return UsenetDownloadRepair.readLocal(useParity ? parity : original, accepts: accepts)
                 }, disk: { UsenetDiskAllowance.protectedRequest() }, current: current)
             guard !Task.isCancelled, current(), active else { close(); return }
             guard let result else {
                 status = "No verified repair. Check the source, local files, checksum and available space."
                 return
             }
-            verified = RepairedCopy(result, current: current)
+            verified = UsenetRepairedCopy(result, current: current)
             exporting = true
         }
     }

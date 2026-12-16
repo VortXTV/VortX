@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import CryptoKit
 import os
 
@@ -34,6 +35,7 @@ enum AppleDownloadRepairTests {
                                   "submit", "abandon", "remove"]])
             case "attach": return json(["kind": "attached", "owner": String(repeating: "2", count: 16)])
             case "submit":
+                if mode == "retired-before-read" { live.withLock { $0 = false } }
                 precondition(request["route"] as? String == "saved" && request["requestedBytes"] as? Int == 0 &&
                              request["freeBytes"] == nil)
                 let fields = try! JSONSerialization.jsonObject(with: body) as! [String: Any]
@@ -72,35 +74,92 @@ enum AppleDownloadRepairTests {
             ProtectedNzbControl(recovery: fake.repair, call: fake.control)
         }
         let credentials = CredentialScopeRegistry.shared.capture()
+        func enable() async {
+            guard let candidate = access.begin(credentials) else { return }
+            await access.enable(candidate, service: service)
+        }
         MobileProbe.setEnabled(false)
-        await access.enable(credentials, service: service)
+        await enable()
         precondition(access.grant == nil && fake.calls.isEmpty)
         MobileProbe.setEnabled(true)
         if ProcessInfo.processInfo.arguments.contains("-stremiox-no-server") {
-            await access.enable(credentials, service: service)
+            await enable()
             precondition(access.grant == nil && fake.calls.isEmpty, "server disable must suppress repair")
             return
         }
         let profiles = ProfileStore.shared
         profiles.active?.isKids = true
-        await access.enable(credentials, service: service)
+        await enable()
         precondition(access.grant == nil && fake.calls.isEmpty)
         profiles.active?.isKids = false
-        for change in ["disable", "switch", "providers", "gate", "credential"] {
-            await access.enable(credentials, service: service)
+        profiles.pickedThisLaunch = false
+        guard let stale = access.begin(credentials) else { preconditionFailure("missing candidate") }
+        profiles.needsPicker = true
+        profiles.needsPicker = false
+        await access.enable(stale, service: service)
+        precondition(access.grant == nil && fake.calls.isEmpty, "the viewer changed before the probe started")
+        profiles.pickedThisLaunch = false
+        guard let single = UsenetViewerFence.capture() else { preconditionFailure("missing single viewer") }
+        profiles.profiles.append(.init())
+        profiles.profiles.removeLast()
+        precondition(!single(), "a newly required picker retires the original operation")
+        profiles.pickedThisLaunch = true
+        for change in ["picker", "child", "disabledAddon", "disable", "switch", "providers", "gate", "credential"] {
+            await enable()
             guard let grant = access.grant else { preconditionFailure("missing grant") }
             precondition(access.accepts(grant) && grant.current())
             switch change {
+            case "picker":
+                profiles.needsPicker = true
+                profiles.needsPicker = false
+            case "child":
+                profiles.active?.isKids = true
+                profiles.active?.isKids = false
+            case "disabledAddon":
+                profiles.active?.disabledAddons = ["fixture"]
+                profiles.active?.disabledAddons = nil
             case "disable": access.disable()
             case "switch": LegacyWatchOwnership.epoch.withLock { $0 = UUID() }
             case "providers": UsenetLocalResolver.providersChanged()
             case "gate": MobileProbe.setEnabled(false); MobileProbe.setEnabled(true)
             default: CredentialScopeRegistry.shared.retire()
             }
-            precondition(!grant.current() && !access.accepts(grant))
+            precondition(!grant.current() && !access.accepts(grant), "retired grant revived by " + change)
         }
         precondition(!fake.calls.contains("submit"))
         access.disable()
+    }
+
+    @MainActor
+    static func selectionChecks() async {
+        let epoch = CurrentValueSubject<Int, Never>(1)
+        let installed = CurrentValueSubject<Bool, Never>(true)
+        let ticket = OSAllocatedUnfairLock(initialState: UUID())
+        let repaired = UsenetDownloadRepair.Verified(data: Data([1, 2, 3]), container: "mp4")
+        func capture() -> ProtectedNzbControl.Current? {
+            let selected = ticket.withLock { $0 }
+            return UsenetViewerFence.captureSource(epoch: 1, events: epoch.eraseToAnyPublisher(),
+                installed: installed.eraseToAnyPublisher(), selection: { ticket.withLock { $0 == selected } })
+        }
+        installed.send(false)
+        precondition(capture() == nil, "a missing or ambiguous installation is not eligible")
+        installed.send(true)
+        for change in ["source", "uninstall", "selection"] {
+            guard let selected = capture() else { preconditionFailure("missing selection") }
+            let document = UsenetRepairedCopy(repaired, current: selected)
+            precondition((try? document.verifiedWrapper())?.regularFileContents == repaired.data)
+            switch change {
+            case "source":
+                epoch.send(2)
+                epoch.send(1)
+            case "uninstall":
+                installed.send(false)
+                installed.send(true)
+            default: ticket.withLock { $0 = UUID() }
+            }
+            let retired = await Task.detached { !selected() }.value
+            precondition(retired && (try? document.verifiedWrapper()) == nil, "stale export after " + change)
+        }
     }
 
     static func run() async throws {
@@ -109,6 +168,7 @@ enum AppleDownloadRepairTests {
             print("PASS server disable prevents any local repair probe")
             return
         }
+        await selectionChecks()
         precondition(!UsenetDownloadRepair.validSelection(.init()))
         precondition(!UsenetDownloadRepair.validSelection(.init(fileIdx: -1)))
         precondition(!UsenetDownloadRepair.validSelection(.init(fileMustInclude: "  ")))
@@ -130,7 +190,8 @@ enum AppleDownloadRepairTests {
         try FileManager.default.removeItem(at: alias)
         try FileManager.default.removeItem(at: sample)
         for mode in ["old", "no-gap", "fraction", "oversize", "post", "healthy", "healthy-file", "read-failure",
-                     "full", "bad-parity", "revoked", "corrupt", "remove", "stop", "success"] {
+                     "full", "bad-parity", "revoked", "corrupt", "retired-before-read", "retired-before-parity",
+                     "remove", "stop", "success"] {
             let fake = Fake(mode)
             let recovery = UsenetDownloadRepair {
                 ProtectedNzbControl(recovery: fake.repair, call: fake.control)
@@ -144,15 +205,18 @@ enum AppleDownloadRepairTests {
                     if parity {
                         return mode == "bad-parity" ? Data(count: 64) : Data("PAR2\0PKT".utf8) + Data(count: 56)
                     }
+                    if mode == "retired-before-parity" { fake.live.withLock { $0 = false } }
                     if mode == "read-failure" { return nil }
                     return mode == "healthy-file" ? fake.movie : Data(count: 128)
                 }, disk: { (nil, mode == "full" ? 32 : 4000) }, current: { fake.live.withLock { $0 } })
             precondition((result != nil) == (mode == "success"), "incorrect result for \(mode)")
             if let result { precondition(result.data == fake.movie && result.container == "mp4") }
-            if ["old", "no-gap", "fraction", "oversize", "post", "healthy", "full"].contains(mode) {
+            if ["old", "no-gap", "fraction", "oversize", "post", "healthy", "full", "retired-before-read"].contains(mode) {
                 precondition(!fake.calls.contains("original"), "early read for \(mode)")
             }
-            if ["healthy-file", "read-failure"].contains(mode) { precondition(!fake.calls.contains("parity")) }
+            if ["healthy-file", "read-failure", "retired-before-parity"].contains(mode) {
+                precondition(!fake.calls.contains("parity") && !fake.calls.contains("solve"))
+            }
             if fake.calls.contains("startRecovery") { precondition(fake.calls.contains("stop")) }
             if fake.calls.contains("submit") { precondition(fake.calls.contains("retire")) }
             if mode == "success" {
@@ -160,6 +224,6 @@ enum AppleDownloadRepairTests {
                                              "solve", "remove", "retire", "stop"])
             }
         }
-        print("PASS Apple local recovery, strict capability, selected damage, lazy documents and verified teardown")
+        print("PASS Apple local recovery, strict capability, selected damage, viewer and source retirement, lazy documents, export and verified teardown")
     }
 }

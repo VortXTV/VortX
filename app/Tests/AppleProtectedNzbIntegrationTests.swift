@@ -538,6 +538,13 @@ enum EmbeddedNzbIntegration {
         let child = await attempt(servers)
         ProfileStore.shared.active?.isKids = false
         precondition(wrongViewer == nil && reordered == nil && child == nil && MobileProbe.snapshot.routes.isEmpty)
+        let revived = await approvedOwner.isCurrent()
+        precondition(!revived, "child to adult must not revive a pending request")
+        let beforePicker = UsenetLocalResolver.captureNativeOwner().forUsenet()
+        ProfileStore.shared.needsPicker = true
+        ProfileStore.shared.needsPicker = false
+        let replay = await beforePicker.isCurrent()
+        precondition(!replay, "the picker retires a request even for the same viewer")
         let opened = await attempt(servers)
         precondition(opened?.usenetRoute == .savedNNTP && MobileProbe.snapshot.eligibility == ["backup", "unmetered"])
         opened?.nativeUsenetLease?.close()
@@ -764,7 +771,7 @@ enum EmbeddedNzbIntegration {
         memory.forgetAtAccountBoundary()
         precondition(beforeBoundary?.nativeUsenetLease?.isClosed == true && !forget())
         precondition(memory.owedEngineForget != oldDebt && memory.engineForgetOwed)
-        for mode in ["gate", "gateABA", "account", "profile", "installation", "providers", "clear", "cancel"] {
+        for mode in ["gate", "gateABA", "account", "profile", "picker", "child", "installation", "providers", "clear", "cancel"] {
             MobileProbe.state.withLock { s in
                 s.held = ""
                 s.pause = mode == "cancel" ? "poll" : "submit"
@@ -778,6 +785,12 @@ enum EmbeddedNzbIntegration {
             case "gateABA": MobileProbe.setEnabled(false); MobileProbe.setEnabled(true)
             case "account": CredentialScopeRegistry.shared.retire()
             case "profile": LegacyWatchOwnership.epoch.withLock { $0 = UUID() }
+            case "picker":
+                ProfileStore.shared.needsPicker = true
+                ProfileStore.shared.needsPicker = false
+            case "child":
+                ProfileStore.shared.active?.isKids = true
+                ProfileStore.shared.active?.isKids = false
             case "installation": MobileProbe.installed.withLock { $0 = false }
             case "providers":
                 precondition(UsenetProviderStore.save(revised, ownerCapture: CredentialScopeRegistry.shared.capture()))

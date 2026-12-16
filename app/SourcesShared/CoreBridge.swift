@@ -8796,3 +8796,27 @@ extension CoreBridge {
         }
     }
 }
+
+#if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+extension CoreBridge {
+    /// A repair may outlive the menu. Retain its original resource producer
+    /// and reject a changed registry or result even before the next UI frame.
+    @MainActor func captureNativeUsenetSelection(libraryID: String, type: String,
+                                                episodeID: String?) -> (@Sendable () -> Bool)? {
+        guard let intent = ownedMetadataIntent, let selection = ownedMetadataSelection,
+              nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection),
+              let selected = selection.selection,
+              selected["metaPath"]?["id"] == .string(libraryID),
+              selected["metaPath"]?["type"] == .string(type),
+              episodeID.map({ selected["streamPath"]?["id"] == .string($0) }) ?? true else { return nil }
+        let facade = intent.owner.facade, installation = intent.owner.installation
+        let lifetime = nativeMetadataAdmissionFence
+        guard let source = facade.captureHostChange(fields: ["meta_details"]),
+              facade.metadataSelection(for: source, expected: intent.owner.navigation) == selection else { return nil }
+        return {
+            lifetime.captureInstallation() == installation && facade.metadataSelectionIsCurrent(selection)
+                && facade.acceptsChange(source, field: "meta_details", settlingResource: true)
+        }
+    }
+}
+#endif

@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 #if canImport(UIKit)
 import UIKit
 #elseif canImport(AppKit)
@@ -8041,6 +8042,7 @@ struct iOSSourceList: View {
     private struct RepairChoice: Identifiable {
         let id = UUID()
         let grant: UsenetRepairAccess.Grant
+        let current: ProtectedNzbControl.Current
         let origin: SourceOrigin
         let stream: CoreStream
         let meta: PlaybackMeta
@@ -8063,13 +8065,21 @@ struct iOSSourceList: View {
             guard meta.type == "series", let season = meta.season, let episode = meta.episode else { return nil }
             file.episode = .init(season: season, episode: episode)
         } else if meta.type != "movie" { return nil }
-        guard UsenetDownloadRepair.validSelection(file) else { return nil }
-        return RepairChoice(grant: grant, origin: origin, stream: stream, meta: meta, link: link, selection: file)
+        let core = CoreBridge.shared
+        guard UsenetDownloadRepair.validSelection(file),
+              let selected = core.captureNativeUsenetSelection(libraryID: meta.libraryId, type: meta.type,
+                                                              episodeID: isEpisode ? meta.videoId : nil),
+              let current = UsenetViewerFence.captureSource(epoch: core.streamsEpoch, events: core.streamsEpochPublisher,
+                  installed: core.$addons.map { rows in
+                      rows.lazy.filter { $0.transportUrl == base }.prefix(2).count == 1
+                  }.eraseToAnyPublisher(), selection: selected) else { return nil }
+        return RepairChoice(grant: grant, current: current, origin: origin, stream: stream, meta: meta,
+                            link: link, selection: file)
     }
 
     private func isSelected(_ choice: RepairChoice) -> Bool {
         !isSuspended && choice.meta == playbackMeta && download != nil && allowsSourceDownload?(choice.stream) == true
-            && UsenetRepairAccess.shared.accepts(choice.grant)
+            && choice.current() && UsenetRepairAccess.shared.accepts(choice.grant)
             && SourceOrigin.current(for: choice.stream, clicked: choice.origin, groups: groups) != nil
     }
     #endif
@@ -8420,7 +8430,7 @@ struct iOSSourceList: View {
         #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
         .sheet(item: $repairChoice) { choice in
             UsenetRepairView(grant: choice.grant, link: choice.link, selection: choice.selection,
-                             selected: isSelected(choice))
+                             sourceCurrent: choice.current, selected: isSelected(choice))
         }
         #endif
         .alert("External player unavailable", isPresented: $showExternalPlayerError) {
@@ -8861,6 +8871,10 @@ struct iOSSourceList: View {
                         if let choice = repairChoice(for: stream, origin: origin) {
                             Button {
                                 guard isSelected(choice) else { return }
+                                let live = isEpisode ? CoreBridge.shared.streamGroups(forStreamId: choice.meta.videoId)
+                                                     : CoreBridge.shared.streamGroups()
+                                guard SourceOrigin.current(for: choice.stream, clicked: choice.origin, groups: live) != nil,
+                                      choice.current() else { return }
                                 repairChoice = choice
                             } label: { Label("Repair a local download…", systemImage: "wrench.and.screwdriver") }
                         }
