@@ -70,7 +70,7 @@ struct SourceFileComparisonControls: View {
                         compare(next)
                     }
                 }
-                .onChange(of: groups) { _, _ in open = false }
+                .onValueChange(of: groups) { _, _ in open = false }
         }
     }
 

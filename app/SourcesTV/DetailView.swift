@@ -3712,7 +3712,8 @@ struct CoreStreamList: View {
                 let count = take ?? 0
                 let g: SourceQuickFilterPolicy.Group
                 if let order, count > 0 {
-                    g = .init(group: group.group, rows: order.promoted(group.rows, id: \.id))
+                    g = .init(group: group.group, rows: order.promoted(group.rows, id: \.id),
+                              latestWaitingExpiry: group.latestWaitingExpiry)
                 } else {
                     g = group
                 }

@@ -137,7 +137,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             guard !Task.isCancelled, let self, self.quickFilterIdentity == self.publishedIdentity,
                   self.quickFilterIdentity == self.outputIdentity(for: self.context),
                   self.quickFilterProfileID == ProfileStore.shared.activeID,
-                  self.quickFilterCacheCapture == self.debridCache?.confirmedCacheSnapshot?.capture else { return }
+                  self.quickFilterCacheCapture == self.debridCache?.confirmedCacheSnapshot.capture else { return }
             let now = Date()
             self.projectQuickFilters()
             self.scheduleWaitingExpiry(after: now)

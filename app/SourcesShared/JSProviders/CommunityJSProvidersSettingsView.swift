@@ -103,12 +103,8 @@ struct CommunityJSProvidersSettingsView: View {
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .disabled(store.admissionOwner == nil)
-        .onChange(of: store.admissionOwner, initial: true) { _, owner in
-            editingOwner = owner
-            manifestText = store.manifestURLString
-            statusMessage = nil
-            confirmRemoval = false
-        }
+        .onAppear { resetEditor(for: store.admissionOwner) }
+        .onValueChange(of: store.admissionOwner) { owner in resetEditor(for: owner) }
         .confirmationDialog("Remove community JavaScript add-ons?", isPresented: $confirmRemoval,
                             titleVisibility: .visible) {
             Button("Remove", role: .destructive) {
@@ -121,6 +117,13 @@ struct CommunityJSProvidersSettingsView: View {
         } message: {
             Text("This removes the saved manifest URL and downloaded provider code from this device.")
         }
+    }
+
+    private func resetEditor(for owner: JSProviderStore.Owner?) {
+        editingOwner = owner
+        manifestText = store.manifestURLString
+        statusMessage = nil
+        confirmRemoval = false
     }
 
     @ViewBuilder private var statusRow: some View {

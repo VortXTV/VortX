@@ -150,7 +150,7 @@ struct UsenetRepairView: View {
                 TextField("Expected SHA-256 of the undamaged video", text: $digest)
                     .textFieldStyle(.roundedBorder)
                     .autocorrectionDisabled()
-                    .onChange(of: digest) { _, text in digest = String(text.prefix(128)) }
+                    .onValueChange(of: digest) { _, text in digest = String(text.prefix(128)) }
             }
             .disabled(work != nil || !active)
             if let status { Text(status).font(.caption) }
@@ -177,9 +177,9 @@ struct UsenetRepairView: View {
             if case .success = result { close() }
             else { status = "Could not save the copy." }
         }
-        .onChange(of: selected) { _, value in if !value { close() } }
-        .onChange(of: phase) { _, value in if value == .background { close() } }
-        .onChange(of: access.grant?.id) { _, id in if id != grant.id { close() } }
+        .onValueChange(of: selected) { _, value in if !value { close() } }
+        .onValueChange(of: phase) { _, value in if value == .background { close() } }
+        .onValueChange(of: access.grant?.id) { _, id in if id != grant.id { close() } }
         .onDisappear { retire() }
     }
 
