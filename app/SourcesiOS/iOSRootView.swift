@@ -2957,6 +2957,8 @@ struct iOSLibraryView: View {
     @State private var overlayHeroCandidates: [FeaturedHeroItem] = []
     #if !os(tvOS)
     @ObservedObject private var downloads = DownloadStore.shared   // offline downloads section (#30)
+    @ObservedObject private var serverDownloads = ServerOriginalStore.shared
+    private var savedCount: Int { downloads.records.count + serverDownloads.copies.count }
     @State private var downloadPlayer: iOSPlayerLaunch? {
         didSet { if downloadPlayer?.id != oldValue?.id { continueWatchingRequestID = nil } }
     }
@@ -2998,7 +3000,7 @@ struct iOSLibraryView: View {
         #if os(tvOS)
         return false
         #else
-        return !downloads.records.isEmpty
+        return savedCount > 0
         #endif
     }
 
@@ -3063,14 +3065,15 @@ struct iOSLibraryView: View {
                     NavigationLink(value: LibraryRoute.downloads) {
                         iOSLibraryHubCard(
                             title: "Downloads",
-                            subtitle: downloads.records.isEmpty
+                            subtitle: savedCount == 0
                                 ? "Saved episodes available offline appear here."
-                                : "\(downloads.records.count) saved \(downloads.records.count == 1 ? "item" : "items")",
+                                : "\(savedCount) saved \(savedCount == 1 ? "item" : "items")",
                             systemImage: "arrow.down.circle.fill",
-                            badge: downloads.records.isEmpty ? nil : "\(downloads.records.count)"
+                            badge: savedCount == 0 ? nil : "\(savedCount)"
                         )
                     }
                     .buttonStyle(.plain)
+                    .task(id: serverDownloads.viewer) { serverDownloads.refresh() }
                     NavigationLink(value: LibraryRoute.watchlist) {
                         iOSLibraryHubCard(title: "Watchlist", subtitle: "Titles bookmarked to watch later", systemImage: "bookmark.fill")
                     }
@@ -3757,6 +3760,7 @@ struct DownloadsView: View {
             // Grouped: each series is ONE folder holding its episodes sorted season-then-episode (regardless
             // of download order); a movie renders as a standalone row. The grouping is derived from the shared
             // store, so this iOS/Mac screen renders the SAME per-show folders as the Apple TV downloads screen.
+            if !readyOnly { ServerOriginalDownloads(onPlay: onPlay) }
             if readyOnly && readyGroups.isEmpty {
                 Text("No downloads are ready to watch on this device.")
                     .foregroundStyle(Theme.Palette.textSecondary)

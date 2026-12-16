@@ -5325,6 +5325,9 @@ struct CoreStreamList: View {
                         Divider()
                         sourceBackToTop
                     }
+                if stream.mediaServerPlaybackURL != nil {
+                    ServerOriginalSaveButton(source: mediaServers, stream: stream, target: mediaServerTarget, meta: meta)
+                }
                 // An NZB the viewer chose to wait for: progress, then Play now, under its own row.
                 if stream.isUsenet {
                     TorBoxUsenetWaitStrip(key: stream.torBoxWaitKey) { play(stream, sourceOrigin: origin) }

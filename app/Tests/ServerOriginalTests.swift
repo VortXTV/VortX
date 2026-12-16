@@ -169,6 +169,9 @@ final class ServerOriginalFixture: URLProtocol, @unchecked Sendable {
         precondition(reopened.copies(viewer: viewer).isEmpty)
         print("PASS offline receipts, exact size, owner, relaunch, eviction and replacement")
         print("PASS exact, separate, permissioned and bounded Apple file transfers")
+        #if SERVER_ORIGINAL_APP_FIXTURES
+        try await ServerOriginalAppTests.run(root: root, base: base, user: user, parent: parent, child: child)
+        #endif
     }
 }
 #endif

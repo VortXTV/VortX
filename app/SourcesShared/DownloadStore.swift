@@ -107,6 +107,9 @@ final class DownloadStore: ObservableObject {
     /// True when the media file for a completed record actually exists on disk (guards play-from-local
     /// against a row whose file was purged out from under us).
     func fileExists(for record: DownloadRecord) -> Bool {
+        if record.remoteURL == "vortx-offline://server" {
+            return ServerOriginalStore.shared.playback(id: record.id, expected: record.playbackMeta)?.record == record
+        }
         if record.macDownloadLocationID != nil { return validatedPlaybackURL(for: record) != nil }
         return fileManager.fileExists(atPath: fileURL(for: record).path)
     }
@@ -166,7 +169,10 @@ final class DownloadStore: ObservableObject {
     func record(id: UUID) -> DownloadRecord? { records.first { $0.id == id } }
 
     func playableDownload(id: UUID, expected: PlaybackMeta) -> AppleDownloadedPlayback? {
-        guard let current = record(id: id), current.state == .completed,
+        guard let current = record(id: id) else {
+            return ServerOriginalStore.shared.playback(id: id, expected: expected)
+        }
+        guard current.state == .completed,
               current.playbackMeta == expected, let url = validatedPlaybackURL(for: current) else { return nil }
         return AppleDownloadedPlayback(record: current, url: url)
     }
@@ -212,6 +218,7 @@ final class DownloadStore: ObservableObject {
     }
 
     func nextPlayableDownload(after current: DownloadRecord) -> AppleDownloadedPlayback? {
+        guard current.remoteURL != "vortx-offline://server" else { return nil }
         guard ProfileStore.shared.active?.isKids != true else { return nil }
         let saved = record(id: current.id)
         let boundary = saved.flatMap {
@@ -615,6 +622,8 @@ struct AppleDownloadedPlayback {
         core: CoreBridge, displayedResume: Double? = nil, refreshSeasonBoundary: Bool = true
     ) async -> (copy: Self, resume: Double)? {
         guard !Task.isCancelled, let current = revalidated() else { return nil }
+        // A saved server file cannot borrow a title's position or choose a different cut automatically.
+        if current.record.remoteURL == "vortx-offline://server" { return (current, 0) }
         let meta = current.record.playbackMeta
         let resume: Double
         if let displayedResume, displayedResume.isFinite, displayedResume >= 0 {

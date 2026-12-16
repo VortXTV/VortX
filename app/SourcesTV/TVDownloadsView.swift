@@ -34,6 +34,7 @@ struct TVDownloadsView: View {
             // (regardless of download order); a movie renders as a standalone row. The grouping is derived
             // from the shared store, so the iOS downloads screen renders the same folders from the same API.
             LazyVStack(spacing: Theme.Space.md) {
+                ServerOriginalDownloads(onPlay: play)
                 ForEach(store.groupedDownloads()) { group in
                     if group.isShow {
                         showFolder(group)
@@ -257,6 +258,7 @@ struct TVDownloadsView: View {
     /// the file was purged out from under us: drop the stale row instead of presenting a dead player.
     private func play(_ record: DownloadRecord) {
         guard record.state == .completed, store.fileExists(for: record) else {
+            if record.remoteURL == "vortx-offline://server" { ServerOriginalStore.shared.refresh(); return }
             if record.state == .completed { manager.cancel(id: record.id) }   // file gone -> clean up the stale row
             return
         }

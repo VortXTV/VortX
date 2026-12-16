@@ -3108,6 +3108,7 @@ struct iOSDetailView: View {
             onSessionAudioLanguageChange: { sourceList.sessionAudioLanguages = $0 },
             download: movieDownloadHandler,
             allowsSourceDownload: { sourcesOwner.allows($0) },
+            serverSource: mediaServers, serverTarget: mediaServerTarget,
             isSuspended: suspended,
             refind: refindEnabled ? { refindMovieSources() } : nil,
             quickFilters: sourceList.quickFilters,
@@ -6575,6 +6576,7 @@ struct iOSEpisodeStreams: View {
             download: episodeDownloadHandler,
             downloadWithAddon: episodeDownloadWithAddonHandler,
             allowsSourceDownload: { sourcesOwner.allows($0) },
+            serverSource: mediaServers, serverTarget: mediaServerTarget,
             isSuspended: presentation != nil,
             refind: refindEnabled ? { refindEpisodeSources() } : nil,
             quickFilters: sourceList.quickFilters,
@@ -8015,6 +8017,8 @@ struct iOSSourceList: View {
     var downloadWithAddon: ((CoreStream, URL, String) -> Void)? = nil
     /// Recheck the owner that requested this list. A later sign-in cannot authorise old sources.
     var allowsSourceDownload: ((CoreStream) -> Bool)? = nil
+    var serverSource: MediaServerSource? = nil
+    var serverTarget: SourceIndexIdentity.MediaServerTarget? = nil
     /// Set true by the detail page while a full-screen player (or trailer) cover is up. On macOS the detail
     /// tree stays MOUNTED behind the player (MacRootPlayerOverlay only sets opacity 0 + disabled, it does not
     /// unmount), and on tvOS the equivalent shell stays mounted too, so this hidden list keeps re-evaluating
@@ -8865,8 +8869,10 @@ struct iOSSourceList: View {
                 }
                 // A visible per-row Download affordance (the context menu carries the same action for
                 // discoverability). `#if !os(tvOS)`-gated implicitly by the optional closure being nil there.
-                if download != nil, stream.mediaServerPlaybackURL != nil {
-                    Text("Server download permission could not be verified.").font(Theme.Typography.label)
+                if stream.mediaServerPlaybackURL != nil {
+                    if let serverSource {
+                        ServerOriginalSaveButton(source: serverSource, stream: stream, target: serverTarget, meta: playbackMeta)
+                    }
                 } else if let download {
                     let key = url.absoluteString
                     Button {
@@ -9036,6 +9042,7 @@ extension iOSSourceList: @MainActor Equatable {
         lhs.isSuspended == rhs.isSuspended
             && lhs.isEpisode == rhs.isEpisode
             && lhs.playbackMeta?.videoId == rhs.playbackMeta?.videoId
+            && lhs.serverSource === rhs.serverSource && lhs.serverTarget == rhs.serverTarget
             && lhs.unresolvedEpisodeResolutionAvailable == rhs.unresolvedEpisodeResolutionAvailable
             && lhs.unresolvedTorrentResolutionAvailable == rhs.unresolvedTorrentResolutionAvailable
             && lhs.sourcesSettled == rhs.sourcesSettled

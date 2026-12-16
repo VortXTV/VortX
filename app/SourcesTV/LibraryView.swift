@@ -77,6 +77,7 @@ struct LibraryView: View {
     private var focusModel: FocusedItemModel { focusOwner.model }
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @ObservedObject private var apiKeys = ApiKeys.shared
+    @ObservedObject private var serverDownloads = ServerOriginalStore.shared
     @ObservedObject private var downloads = DownloadStore.shared   // offline downloads section (#30)
     @ObservedObject private var watchedIndex = WatchedIndex.shared   // series-completion badge (#143) refreshes reactively
     /// Active client-side type segment (Movies / TV / Anime); `.all` keeps the flat, mixed grid.
@@ -147,7 +148,7 @@ struct LibraryView: View {
                         // Offline downloads (#30): a section ABOVE the saved-titles grid, shown only when at
                         // least one download exists. Plays from the local file with pause/resume/delete +
                         // total storage used, and carries the storage-eviction caption. Device-local only.
-                        if !downloads.records.isEmpty {
+                        if !downloads.records.isEmpty || !serverDownloads.copies.isEmpty || serverDownloads.transfer != nil {
                             TVDownloadsView()
                                 .padding(.bottom, Theme.Space.lg)
                         }
@@ -284,6 +285,7 @@ struct LibraryView: View {
         // END RANDOM PICK LIBRARY LIFECYCLE
         // Reload while empty: the library syncs from the API asynchronously after sign-in, so the
         // first load can land before ctx.library is populated. Revisiting the tab refills it.
+        .task(id: serverDownloads.viewer) { serverDownloads.refresh() }
         .onAppear { resetGenreOwnerIfNeeded(); if core.library?.catalog.isEmpty == true { core.loadLibrary() }; seed() }
         .onChange(of: core.library?.catalog.first?.id) { seed() }
         .onChange(of: profiles.activeID) { seed() }
