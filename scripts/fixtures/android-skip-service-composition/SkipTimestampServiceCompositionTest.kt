@@ -299,6 +299,34 @@ class SkipTimestampServiceCompositionTest {
         }
     }
 
+    @Test fun mismatchedResponseCannotSeedTheCurrentEpisodeOrPreventACorrectedRead() = runBlocking {
+        val wrong = listOf(
+            """"imdb_id":"tt7654321","season":1,"episode":2""", """"imdb_id":null""",
+            """"season":1,"episode":3""", """"season":2,"episode":2""",
+            """"season":null,"episode":null""", """"season":1""", """"season":"1","episode":2""",
+        )
+        val segments = """"segments":{"intro":{"start_ms":1000,"end_ms":11000}}"""
+        val expected = listOf(candidate(SkipSegment.Kind.INTRO, 1.0, 11.0))
+        for ((index, echo) in wrong.withIndex()) {
+            reset()
+            SkipConfig.provider = "skipdb"
+            val route = if (index % 2 == 0) community else {
+                CustomSkipProvider.base = "https://mirror.example"
+                custom
+            }
+            SkipHttp.reply(route, 200, "{$echo,$segments}")
+            assertTrue(SkipTimestampService.candidates("tt1234567", 1, 2, 3600.0).isEmpty())
+            assertTrue(cache.writes.isEmpty())
+            SkipHttp.reply(route, 200, """{"imdb_id":"tt1234567","season":1,"episode":2,$segments}""")
+            assertEquals(expected, SkipTimestampService.candidates("tt1234567", 1, 2, 3600.0))
+            assertEquals(2, count(route))
+        }
+        reset()
+        SkipConfig.provider = "skipdb"
+        SkipHttp.reply(community, 200, """{"imdb_id":"tt1234567","season":null,"episode":null,$segments}""")
+        assertEquals(expected, SkipTimestampService.candidates("tt1234567", null, null, 3600.0))
+    }
+
     @Test fun cutChangesWithinOneWireSecondAreIsolatedOnEveryCachedProvider() = runBlocking {
         SkipConfig.provider = "skipdb"
         CustomSkipProvider.base = "https://mirror.example"

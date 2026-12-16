@@ -246,6 +246,9 @@ enum SkipTimestampService {
             }
             guard http.statusCode == 200 else { return [] }
             let media = try JSONDecoder().decode(SkipDBResponse.self, from: data)
+            // Legacy mirrors may omit the echo. An explicit mismatch is neither a hit nor a cached miss.
+            if let title = media.imdbId, title != imdbId { return [] }
+            if let coordinates = media.coordinates, coordinates.season != season || coordinates.episode != episode { return [] }
             if media.cacheable {
                 let entry = SkipTimestampStore.Entry(fetchedAt: Date(), spans: media.spans,
                                                      introEstimateMs: media.introEstimateMs)
@@ -276,14 +279,23 @@ enum SkipTimestampService {
     /// Direct SkipDB timings have already been adjusted by the provider. Validate each span independently.
     private struct SkipDBResponse: Decodable {
         private enum Key: String, CodingKey {
-            case segments, intro_length_estimate_ms, intro, recap, outro, preview, start_ms, end_ms, match, confidence
+            case imdb_id, season, episode, segments, intro_length_estimate_ms
+            case intro, recap, outro, preview, start_ms, end_ms, match, confidence
         }
+        let imdbId: String?
+        let coordinates: (season: Int?, episode: Int?)?
         let spans: [StoredSpan]
         let introEstimateMs: Int?
         let cacheable: Bool
 
         init(from decoder: Decoder) throws {
             let root = try decoder.container(keyedBy: Key.self)
+            imdbId = root.contains(.imdb_id) ? try root.decode(String.self, forKey: .imdb_id) : nil
+            if root.contains(.season) || root.contains(.episode) {
+                coordinates = (try root.decode(Int?.self, forKey: .season), try root.decode(Int?.self, forKey: .episode))
+            } else {
+                coordinates = nil
+            }
             let segments = try root.nestedContainer(keyedBy: Key.self, forKey: .segments)
             var malformed = false
             var accepted: [StoredSpan] = []

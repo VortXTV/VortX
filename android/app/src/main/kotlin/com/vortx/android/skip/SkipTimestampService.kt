@@ -270,7 +270,7 @@ object SkipTimestampService {
             return emptyList()
         }
         if (res.status != 200) return emptyList()
-        val parsed = parseSkipDB(res.body) ?: return emptyList()
+        val parsed = parseSkipDB(res.body, imdbId, season, episode) ?: return emptyList()
         val entry = SkipTimestampStore.Entry(System.currentTimeMillis(), parsed.first, parsed.second)
         if (cache?.store(entry, key, revision) == false) return emptyList()
         return candidatesFrom(parsed.first, durationSeconds)
@@ -290,19 +290,26 @@ object SkipTimestampService {
 
     /// SkipDB `/api/segments`: one object per type (or null / excluded). `outro` maps to "credits". Returns
     /// (spans, intro_length_estimate_ms). Include a span only when start_ms is present (Apple's guard).
-    private fun parseSkipDB(body: String): Pair<List<StoredSpan>, Int?>? {
+    private fun parseSkipDB(body: String, imdbId: String, season: Int?, episode: Int?): Pair<List<StoredSpan>, Int?>? {
         // Preserve raw number tokens. Android's JSONObject rounds decimals and can reject the
         // entire body for a single overflowing exponent, taking valid neighbouring spans with it.
         val root = runCatching { OHJson.Obj(body.toByteArray()) }.getOrNull() ?: return null
+        // A legacy mirror may omit identity. Never store an explicit mismatch as a hit or a miss.
+        if (root["imdb_id"] != null && runCatching { root.text("imdb_id") }.getOrNull() != imdbId) return null
+        if (root["season"] != null || root["episode"] != null) {
+            fun matches(field: String, value: Int?) = root[field] != null &&
+                if (value == null) root.isNull(field) else root.exactInt(field) == value
+            if (!matches("season", season) || !matches("episode", episode)) return null
+        }
         val segments = runCatching { root.obj("segments") }.getOrNull() ?: return null
         val out = mutableListOf<StoredSpan>()
-        val estimate = root.milliseconds("intro_length_estimate_ms")?.takeIf { it >= 0 }
+        val estimate = root.exactInt("intro_length_estimate_ms")?.takeIf { it >= 0 }
         var malformed = !root.isNull("intro_length_estimate_ms") && estimate == null
         for (wire in listOf("intro", "recap", "outro", "preview")) {
             if (segments.isNull(wire)) continue
             val span = runCatching { segments.obj(wire) }.getOrNull()
-            val start = span?.milliseconds("start_ms")
-            val end = span?.milliseconds("end_ms")
+            val start = span?.exactInt("start_ms")
+            val end = span?.exactInt("end_ms")
             if (span == null || start == null || (end == null && !span.isNull("end_ms"))) {
                 malformed = true
                 continue
@@ -331,7 +338,7 @@ object SkipTimestampService {
 
     private fun OHJson.Obj.number(field: String) = this[field]?.let { OHJson.utf8(it).toBigDecimalOrNull() }
 
-    private fun OHJson.Obj.milliseconds(field: String) = runCatching { number(field)?.intValueExact() }.getOrNull()
+    private fun OHJson.Obj.exactInt(field: String) = runCatching { number(field)?.intValueExact() }.getOrNull()
 
     /// skip.vortx.tv `/skip`: `{ "segments": { "<type>": { "start_ms", "end_ms", ... }, ... } }`. Types are
     /// intro / recap / outro / preview / post_credit; `outro` maps to "credits" and `post_credit` is dropped.

@@ -424,6 +424,22 @@ enum SkipDBCompatibleTests {
         expect(await read(legacy, 3600, custom: mirror + ":8443/two") == [expected[0]], "mirror port")
         expect(await read(legacy, 3600, custom: "http://mirror.example") == [expected[0]], "mirror scheme")
 
+        let mismatched = [
+            #""imdb_id":"tt7654321","season":1,"episode":2"#,
+            #""imdb_id":null"#, #""season":1,"episode":3"#, #""season":2,"episode":2"#,
+            #""season":null,"episode":null"#, #""season":1"#, #""season":"1","episode":2"#
+        ]
+        for (index, echo) in mismatched.enumerated() {
+            let base = index.isMultiple(of: 2) ? nil : mirror
+            let seconds = 6200 + Double(index)
+            let rejected = "{\(echo)," + legacy.dropFirst()
+            expect(await read(rejected, seconds, custom: base).isEmpty, "wrong episode echo \(index) is rejected")
+            let corrected = #"{"imdb_id":"tt1234567","season":1,"episode":2,"# + legacy.dropFirst()
+            expect(await read(corrected, seconds, custom: base) == [expected[0]],
+                   "a mismatched response never caches a hit or miss \(index)")
+        }
+        let film = #"{"imdb_id":"tt1234567","season":null,"episode":null,"# + legacy.dropFirst()
+        expect(await read(film, 6211, season: nil, episode: nil) == [expected[0]], "film with null coordinates")
         let invalid = [
             #""match":null"#, #""match":true"#, #""match":1"#, #""match":[]"#, #""match":{}"#,
             #""match":"unknown""#, #""match":"EXACT""#, #""match":" exact""#,
