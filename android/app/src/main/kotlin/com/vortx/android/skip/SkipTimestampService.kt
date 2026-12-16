@@ -187,13 +187,17 @@ object SkipTimestampService {
     }
 
     /** Editor hints only reuse the public result for this cut. A miss never starts a request. */
-    internal suspend fun cachedIntroEstimate(imdbId: String, season: Int?, episode: Int?, durationMs: Long): Int? {
+    internal suspend fun cachedIntroEnd(imdbId: String, season: Int?, episode: Int?, durationMs: Long): Int? {
         val provider = SkipConfig.provider
         if (provider != "both" && provider != "skipdb") return null
         if (durationMs !in 1L..Int.MAX_VALUE.toLong() || (season == null) != (episode == null)) return null
         val lookup = directLookup(COMMUNITY_CACHE, imdbId, season, episode, durationMs / 1000.0) ?: return null
-        val estimate = store?.introEstimate(lookup.key) ?: return null
-        return estimate.takeIf { SkipConfig.provider == provider }
+        // A season median is neither an episode timestamp nor a substitute for a missing marker.
+        val opening = store?.entry(lookup.key)?.spans?.singleOrNull { it.kind == "intro" } ?: return null
+        val start = opening.startMs ?: return null
+        val end = opening.endMs ?: return null
+        if (start < 0 || end <= start || end > durationMs || end - start !in 5_000..300_000) return null
+        return end.takeIf { SkipConfig.provider == provider }
     }
 
     /// Layer 2b: SkipDB crowd spans (any media, keyed by IMDB id only). Mirrors Apple `skipDB`.

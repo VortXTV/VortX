@@ -15,14 +15,16 @@ class SkipIntroHintTest {
 
     @Test fun onlyValidIntroChangesGreaterThanThreeSecondsCanBeOffered() = runBlocking {
         suspend fun hint(edit: Submission, ms: Int?) = checkedIntroEnd(edit, { true }) { _, _, _, _ -> ms }
-        assertEquals(13_450L, hint(special, 12_450))
-        assertEquals(6_000L, hint(special, 5_000))
-        assertEquals(301_000L, hint(special, 300_000))
-        assertEquals(88_000L - 1L, hint(special, 86_999))
-        assertEquals(13_450L, hint(special.copy(isSeries = false, season = null, episode = null, videoId = special.imdbId), 12_450))
-        for (value in listOf(null, 0, -1, 4999, 87000, 89000, 93000, 300001, Int.MAX_VALUE)) {
+        assertEquals(12_450L, hint(special, 12_450))
+        assertEquals(6_000L, hint(special, 6_000))
+        assertEquals(301_000L, hint(special, 301_000))
+        assertEquals(88_000L - 1L, hint(special, 87_999))
+        assertEquals(12_450L, hint(special.copy(isSeries = false, season = null, episode = null, videoId = special.imdbId), 12_450))
+        for (value in listOf(null, 0, -1, 5999, 88000, 89000, 93000, 301001, Int.MAX_VALUE)) {
             assertNull(hint(special, value))
         }
+        assertNull(hint(special.copy(startMs = 55_000), 42_000))
+        assertEquals(72_000L, hint(special.copy(startMs = 55_000), 72_000))
         for (edit in listOf(special.copy(kind = "recap"), special.copy(kind = "outro"), special.copy(kind = "preview"),
                 special.copy(isSeries = false), special.copy(episode = 0), special.copy(season = null),
                 special.copy(episode = null), special.copy(imdbId = "tmdb:1"), special.copy(startMs = -1),
@@ -51,15 +53,16 @@ class SkipIntroHintTest {
         val file = directory.newFile()
         val key = "skipdb:v2:tt1234567:0:2:3600"
         val store = SkipTimestampStore(file)
-        val entry = SkipTimestampStore.Entry(System.currentTimeMillis(), emptyList(), 12450)
+        val opening = StoredSpan("intro", 1000, 12450, 0.9)
+        val entry = SkipTimestampStore.Entry(System.currentTimeMillis(), listOf(opening), 15400)
         store.store(entry, key)
         val live = SkipTimestampStore(file)
-        suspend fun read() = checkedIntroEnd(special, { true }) { _, _, _, _ -> live.introEstimate(key) }
+        suspend fun read() = checkedIntroEnd(special, { true }) { _, _, _, _ -> live.entry(key)?.spans?.singleOrNull()?.endMs }
         val preview = read()
-        assertEquals(13_450L, preview)
-        live.store(entry.copy(fetchedAt = entry.fetchedAt - 86_400_000L), key)
+        assertEquals(12_450L, preview)
+        live.store(entry.copy(fetchedAt = entry.fetchedAt - 14 * 86_400_000L), key)
         assertNull(read())
-        live.store(entry.copy(introEstimateMs = 15100), key)
+        live.store(entry.copy(spans = listOf(opening.copy(endMs = 15100))), key)
         assertNotEquals(preview, read())
         live.invalidate(key)
         assertNull(read())
@@ -73,9 +76,9 @@ class SkipIntroHintTest {
         assertTrue("season = ref.season" in fetch)
         assertTrue("confirmedSpecial = com.vortx.android.player.extras.skipSubmissionSeason(currentPlayable) == 0" in fetch)
         assertTrue("SkipSubmitEditor(" in screen && "lookupComplete =" in screen)
-        assertTrue("SkipTimestampService::cachedIntroEstimate" in editor)
+        assertTrue("SkipTimestampService::cachedIntroEnd" in editor)
         assertFalse("SkipTimestampService.candidates(" in editor)
-        assertTrue("endMs = confirmed" in editor.substringAfter("Use estimated intro end"))
+        assertTrue("endMs = confirmed" in editor.substringAfter("Use recorded intro end"))
         assertTrue("confirmed == offered" in editor)
         assertTrue("revision == editRevision" in editor)
     }

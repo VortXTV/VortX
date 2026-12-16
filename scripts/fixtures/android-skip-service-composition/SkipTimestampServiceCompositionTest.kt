@@ -141,16 +141,17 @@ class SkipTimestampServiceCompositionTest {
     @Test fun exactCommunityHintNeverFetchesOrSubstitutesAnotherCutOrMirror() = runBlocking {
         SkipConfig.provider = "skipdb"
         CustomSkipProvider.base = "https://mirror.example"
-        SkipHttp.reply(community, 200, """{"segments":{},"intro_length_estimate_ms":12450}""")
+        SkipHttp.reply(community, 200, """{"segments":{"recap":{"start_ms":0,"end_ms":15000},
+            "intro":{"start_ms":15000,"end_ms":27000}},"intro_length_estimate_ms":12450}""")
         SkipHttp.reply(custom, 200, """{"segments":{},"intro_length_estimate_ms":28000}""")
         SkipTimestampService.candidates("tt1234567", 0, 2, 3600.073)
         assertEquals(1, count(community))
         assertEquals(1, count(custom))
         val requests = SkipHttp.requests.toList()
         cache.reads.clear()
-        suspend fun hint(season: Int? = 0, episode: Int? = 2, duration: Long = 3600999L) =
-            SkipTimestampService.cachedIntroEstimate("tt1234567", season, episode, duration)
-        assertEquals(12450, hint())
+        suspend fun hint(season: Int? = 0, episode: Int? = 2, duration: Long = 3600073L) =
+            SkipTimestampService.cachedIntroEnd("tt1234567", season, episode, duration)
+        assertEquals(27000, hint())
         assertEquals(listOf("skipdb:v2:tt1234567:0:2:3600"), cache.reads)
         SkipConfig.provider = "theintrodb"
         assertEquals(null, hint())
@@ -158,7 +159,7 @@ class SkipTimestampServiceCompositionTest {
         assertEquals(null, hint())
         assertEquals(1, cache.reads.size)
         SkipConfig.provider = "both"
-        assertEquals(12450, hint())
+        assertEquals(27000, hint())
         for (duration in listOf(0L, -1L, 3601000L, Int.MAX_VALUE + 1L)) assertEquals(null, hint(duration = duration))
         for (pair in listOf(null to 2, 0 to null, 1 to 2, 0 to 3, null to null)) {
             assertEquals(null, hint(pair.first, pair.second))
@@ -175,13 +176,14 @@ class SkipTimestampServiceCompositionTest {
                 reset()
                 otherProviders()
                 SkipConfig.provider = provider
+                SkipHttp.reply(community, 200, """{"segments":{"intro":{"start_ms":7000,"end_ms":22100}}}""")
                 SkipTimestampService.candidates("tt1234567", null, 2, 3600.073, confirmedSpecial = proven)
                 assertEquals(0, count(intro))
                 assertEquals(1, count(custom))
                 assertEquals(1, count(vortx))
                 assertEquals(if (provider == "theintrodb") 0 else 1, count(community))
-                assertEquals(if (proven && provider != "theintrodb") 12345 else null,
-                    SkipTimestampService.cachedIntroEstimate("tt1234567", 0, 2, 3600073))
+                assertEquals(if (proven && provider != "theintrodb") 22100 else null,
+                    SkipTimestampService.cachedIntroEnd("tt1234567", 0, 2, 3600073))
                 return SkipHttp.requests.map { it.url }.sorted()
             }
             val before = requests(false)
@@ -199,12 +201,22 @@ class SkipTimestampServiceCompositionTest {
         val movie = "skipdb:v2:tt1234567:none:none:90"
         cache.seed(movie, SkipTimestampStore.Entry(System.currentTimeMillis(), emptyList(), 12345))
         suspend fun hint(season: Int? = null, episode: Int? = null) =
-            SkipTimestampService.cachedIntroEstimate("tt1234567", season, episode, 90100)
-        assertEquals(12345, hint())
+            SkipTimestampService.cachedIntroEnd("tt1234567", season, episode, 90100)
+        assertEquals(null, hint()) // A season median alone is not a timestamp.
+        val intro = StoredSpan("intro", 5000, 17000)
+        val recorded = SkipTimestampStore.Entry(System.currentTimeMillis(), listOf(intro), 12345)
+        for (bad in listOf(emptyList(), listOf(intro, intro), listOf(intro.copy(startMs = -1)),
+                listOf(intro.copy(endMs = null)), listOf(intro.copy(endMs = 9999)),
+                listOf(intro.copy(endMs = 90101)), listOf(intro.copy(kind = "credits")))) {
+            cache.seed(movie, recorded.copy(spans = bad))
+            assertEquals(null, hint())
+        }
+        cache.seed(movie, recorded)
+        assertEquals(17000, hint())
         assertEquals(null, hint(null, 1))
         assertEquals(null, hint(0, null))
         assertEquals(null, hint(0, 1))
-        cache.onEstimate = { SkipConfig.provider = "theintrodb" }
+        cache.onRead = { SkipConfig.provider = "theintrodb" }
         assertEquals(null, hint())
         assertTrue(SkipHttp.requests.isEmpty())
     }

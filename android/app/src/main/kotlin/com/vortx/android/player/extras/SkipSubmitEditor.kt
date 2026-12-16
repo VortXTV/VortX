@@ -85,18 +85,17 @@ internal fun skipSubmissionVideoId(playable: Playable): String? {
     return video
 }
 
-/** A cached length is only an offer to change the end. The same checks run again on explicit use. */
+/** Offer the recorded end, independent of a recap or an edited start. The same checks run again on explicit use. */
 internal suspend fun checkedIntroEnd(
     edit: SkipEditPolicy.Submission,
     current: () -> Boolean,
-    read: suspend (String, Int?, Int?, Long) -> Int? = SkipTimestampService::cachedIntroEstimate,
+    read: suspend (String, Int?, Int?, Long) -> Int? = SkipTimestampService::cachedIntroEnd,
 ): Long? {
     val duration = edit.durationMs ?: return null
     if (edit.kind != "intro" || edit.issue != null || !current()) return null
-    val length = read(edit.imdbId, edit.season, edit.episode, duration) ?: return null
+    val end = read(edit.imdbId, edit.season, edit.episode, duration)?.toLong() ?: return null
     currentCoroutineContext().ensureActive()
     if (!current()) return null
-    val end = edit.startMs + length
     return end.takeIf { edit.copy(endMs = end).compatible && abs(end - edit.endMs) > 3_000L }
 }
 
@@ -230,7 +229,7 @@ fun SkipSubmitEditor(
             })
 
             suggestion?.let { offered ->
-                PanelButton("Use estimated intro end · ${editorTime(offered)}", emberAccent, filled = false) {
+                PanelButton("Use recorded intro end · ${editorTime(offered)}", emberAccent, filled = false) {
                     scope.launch {
                         val confirmed = checkedIntroEnd(edit, ::sameDraft)
                         if (!sameDraft() || suggestion != offered) return@launch

@@ -14,9 +14,8 @@ class SkipTimestampStore(val file: File) {
     private val rows = linkedMapOf<String, Entry>()
     val reads = mutableListOf<String>()
     val writes = mutableListOf<Pair<String, Entry>>()
-    var onEstimate: (() -> Unit)? = null
-    suspend fun entry(key: String): Entry? { reads += key; return rows[key] }
-    suspend fun introEstimate(key: String): Int? = entry(key)?.introEstimateMs.also { onEstimate?.invoke() }
+    var onRead: (() -> Unit)? = null
+    suspend fun entry(key: String): Entry? { reads += key; return rows[key].also { onRead?.invoke() } }
     suspend fun store(entry: Entry, key: String) { writes += key to entry; rows[key] = entry }
     private val edits = mutableMapOf<String, Long>()
     suspend fun revision(key: String) = edits[key] ?: 0L
@@ -28,7 +27,7 @@ class SkipTimestampStore(val file: File) {
     suspend fun invalidate(key: String) { edits[key] = revision(key) + 1; rows.remove(key) }
     fun seed(key: String, entry: Entry) { rows[key] = entry }
     fun snapshot(): Map<String, Entry> = rows.toMap()
-    fun reset() { rows.clear(); reads.clear(); writes.clear(); edits.clear(); onEstimate = null }
+    fun reset() { rows.clear(); reads.clear(); writes.clear(); edits.clear(); onRead = null }
 }
 
 // Same conserved helper semantics as actual SkipTimestampStore.kt; persistence is deliberately omitted.
