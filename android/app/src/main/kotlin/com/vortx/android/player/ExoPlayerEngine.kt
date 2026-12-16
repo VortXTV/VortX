@@ -43,6 +43,7 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import com.vortx.android.player.warm.NextVideoPlayback
 import com.vortx.android.player.audio.AudioRoute
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ConcatenatingMediaSource2
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
@@ -55,6 +56,8 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import com.vortx.android.player.warm.PreparedTransportFallback
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.mediaserver.JellyfinVideoRoute
+import com.vortx.android.mediaserver.JellyfinVideoSource
 import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.mediaserver.serverAccessEnded
 import com.vortx.android.model.Playable
@@ -174,6 +177,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
     private var alignmentJob: Job? = null
     private var serverWatch: Job? = null
     private var serverInterrupted = false
+    private var compatibleVideo: JellyfinVideoRoute? = null
     // The app-drawn overlay: add-on, community and own files, in every format the add-on parser reads. It is
     // drawn over the current load with no media item re-issued, with or without an embedded reference.
     private class OwnedSubtitle(
@@ -284,6 +288,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (serverInterrupted || !validServerTimeline(playbackState == Player.STATE_ENDED)) return
+            if (playbackState == Player.STATE_ENDED) compatibleVideo?.close()
             _state.value = _state.value.withPlaybackStatus(
                 buffering = playbackState == Player.STATE_BUFFERING,
                 ended = playbackState == Player.STATE_ENDED,
@@ -308,6 +313,15 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
         // Surface an unrecoverable decode/network error so the chrome can fall back to the ranked source
         // list instead of leaving a dead black frame (error-to-sources fallback).
         override fun onPlayerError(error: PlaybackException) {
+            // Conversion never replaces the underlying grant. Retry only that original, once.
+            val conversion = compatibleVideo
+            val original = lastPlayable
+            if (conversion != null && original != null && ownsVideo(conversion) && canControlPlayback() &&
+                subtitleSelections.beginSource() != null) {
+                load(original, player.playWhenReady, player.currentPosition.coerceAtLeast(0L))
+                return
+            }
+            conversion?.close()
             // The prepared final URL did not open: reopen the add-on link once, before any error is shown, and
             // only while nothing of this load has played.
             val origin = transportOrigin
@@ -591,6 +605,35 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
             .takeIf { serverReadKey(lease) == key }
     }
 
+    internal fun jellyfinVideoEvidence(lease: MediaServerPlayback, state: PlayerState): JellyfinTextEvidence? {
+        if (state.hasEnded || state.hasError || state.engineFallbackReason != null || state.metadata.dolbyVision != null ||
+            state.metadata.dynamicRange !in setOf(PlaybackDynamicRange.SDR, PlaybackDynamicRange.UNKNOWN) ||
+            state.subtitleTracks.isNotEmpty() || ownedSubtitle != null || pendingSidecar != null ||
+            normalizedExternalSubtitles(lastPlayable ?: return null).isNotEmpty()) return null
+        return jellyfinTextEvidence(lease, state)?.takeIf { it.output.width <= 1920 && it.output.height <= 1080 }
+    }
+
+    private fun ownsVideo(route: JellyfinVideoRoute): Boolean {
+        if (subtitleReleased || Looper.myLooper() !== player.applicationLooper || compatibleVideo !== route ||
+            originalPlaybackOwner?.isActive != true || player.isPlayingAd || embeddedReferenceLoad == null) return false
+        val item = player.currentMediaItem?.localConfiguration ?: return false
+        return item.tag === embeddedReferenceLoad && item.uri.toString() == route.handle
+    }
+
+    internal fun playingConversion(lease: MediaServerPlayback) = compatibleVideo?.takeIf {
+        ownsVideo(it) && lastPlayable?.playbackLease === lease && lease.ownsConversion(it)
+    }
+
+    internal fun changeVideo(lease: MediaServerPlayback, route: JellyfinVideoRoute, original: Boolean): Boolean {
+        val loaded = lastPlayable ?: return false
+        if (!lease.ownsConversion(route) || !canControlPlayback() || loaded.playbackLease !== lease ||
+            (if (original) !ownsVideo(route) else jellyfinVideoEvidence(lease, state.value) == null) ||
+            subtitleSelections.beginSource() == null) return false
+        val position = player.currentPosition.coerceAtLeast(0L)
+        load(loaded, player.playWhenReady, position, route.takeUnless { original })
+        return if (original) holdsServerFile(lease) else ownsVideo(route)
+    }
+
     /** Media3 only. The active item must still be the exact reader installed for this load. */
     private fun holdsServerFile(lease: com.vortx.android.mediaserver.MediaServerPlayback): Boolean {
         if (lease.periods.isNotEmpty()) return false
@@ -780,9 +823,13 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
         load(playable, playWhenReady = player.playWhenReady)
     }
 
-    private fun load(playable: Playable, playWhenReady: Boolean, remountPositionMs: Long? = null) {
+    private fun load(playable: Playable, playWhenReady: Boolean, remountPositionMs: Long? = null,
+                     conversion: JellyfinVideoRoute? = null) {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true) return
+        if (conversion != null && (playable.playbackLease as? MediaServerPlayback)?.ownsConversion(conversion) != true) return
         clearServerVideoOverride()
+        compatibleVideo?.close()
+        compatibleVideo = conversion
         serverWatch?.cancel()
         serverWatch = null
         serverInterrupted = false
@@ -857,9 +904,15 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
                 interruptServerPlayback(server)
             }
             val reader = DataSource.Factory { com.vortx.android.mediaserver.MediaServerDataSource(server) }
-            val item = MediaItem.Builder().setUri(playable.url).setTag(metadataLoad).build()
-            val policy = com.vortx.android.mediaserver.ServerReadPolicy(server)
-            if (server.periods.isEmpty()) {
+            val item = MediaItem.Builder().setUri(conversion?.handle ?: playable.url).setTag(metadataLoad).build()
+            val policy = com.vortx.android.mediaserver.ServerReadPolicy(server, conversion)
+            if (conversion != null) {
+                reference.fail()
+                // A private VOD manifest contains only local segment handles. No fallback HTTP transport.
+                val source = HlsMediaSource.Factory(DataSource.Factory { JellyfinVideoSource(conversion) })
+                    .setLoadErrorHandlingPolicy(policy).createMediaSource(item)
+                player.setMediaSource(source)
+            } else if (server.periods.isEmpty()) {
                 val source = ProgressiveMediaSource.Factory(Media3ReferenceDataSourceFactory(reader, reference),
                     Media3ReferenceExtractorsFactory(reference)).setLoadErrorHandlingPolicy(policy).createMediaSource(item)
                 player.setMediaSource(mergeMediaSources(source,
@@ -998,6 +1051,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
     private fun interruptServerPlayback(server: MediaServerPlayback) {
         if (subtitleReleased || serverInterrupted || lastPlayable?.playbackLease !== server) return
         serverInterrupted = true
+        compatibleVideo?.close()
+        compatibleVideo = null
         val interrupted = _state.value.withServerInterruption()
         lastPlayable = null
         liveMount = null
@@ -1440,7 +1495,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
     }
 
     override fun addExternalSubtitle(url: String, request: PlayerSubtitleSelection): Boolean {
-        if ((lastPlayable?.playbackLease as? MediaServerPlayback)?.periods?.isNotEmpty() == true) return false
+        if (compatibleVideo != null || (lastPlayable?.playbackLease as? MediaServerPlayback)?.periods?.isNotEmpty() == true) return false
         // Player commands and listeners share the application looper. Do not publish a pending
         // selection from another thread or adopt anything after retirement.
         if (!isSubtitleSelectionCurrent(request)) return false
@@ -1709,6 +1764,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine, DownloadCaptionRenderer 
     override fun onEnterForeground() { /* resume is the chrome's choice; keep paused-on-return conservative */ }
 
     override fun release() {
+        compatibleVideo?.close()
+        compatibleVideo = null
         gain.detach()
         retireOwnedSubtitle()
         embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null

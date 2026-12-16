@@ -301,6 +301,7 @@ internal fun PlayerChrome(
     onLiveChannel: (LivePlayerChannel) -> Unit = {},
     jellyfinProgress: JellyfinProgressChoice? = null,
     jellyfinText: JellyfinTextChoice? = null,
+    jellyfinVideo: JellyfinVideoChoice? = null,
     sourceSwitching: Boolean = false,
     episodeSwitchPending: Boolean = false,
     sourceSwitchError: String? = null,
@@ -1176,6 +1177,32 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.JELLYFIN_VIDEO -> {
+                DisposableEffect(jellyfinVideo) { onDispose { jellyfinVideo?.dismiss() } }
+                val close = { jellyfinVideo?.dismiss(); openSheet = ControlSheet.NONE }
+                val offer = jellyfinVideo?.offered
+                val message = when {
+                    jellyfinVideo?.loading == true -> "Checking the server and this file…"
+                    offer == null || jellyfinVideo.failed -> "This version is unavailable. The original is still selected."
+                    else -> "Jellyfin will convert this file to H.264 and AAC with up to two audio channels. The 4 Mbps target may reduce picture and sound quality."
+                }
+                ControlSelectionSheet(
+                    title = "Lower bandwidth",
+                    options = buildList {
+                        add(SheetOption("Keep original", false, onPick = close))
+                        add(SheetOption(message, false, enabled = false, isStatus = true))
+                        if (jellyfinVideo != null && offer != null && !jellyfinVideo.loading && !jellyfinVideo.failed) {
+                            add(SheetOption("Convert for this playback", false, dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.JELLYFIN_VIDEO) {
+                                    jellyfinVideo.confirm(offer, progressScope) { openSheet = ControlSheet.NONE }
+                                }
+                            }))
+                        }
+                    },
+                    emberAccent = emberAccent,
+                    onDismiss = close,
+                )
+            }
             ControlSheet.JELLYFIN_TEXT -> {
                 DisposableEffect(jellyfinText) { onDispose { jellyfinText?.dismiss() } }
                 val tracks = jellyfinText?.preview().orEmpty()
@@ -1232,7 +1259,23 @@ internal fun PlayerChrome(
             ControlSheet.MORE -> {
                 val progressOffer = jellyfinProgress?.takeIf { it.available() }
                 val textOffer = jellyfinText?.takeIf { it.available() }
+                val conversion = jellyfinVideo?.current()
                 val moreOptions = buildList {
+                    if (jellyfinVideo != null && conversion != null) {
+                        add(SheetOption("Return to original", false, detail = "Stop Jellyfin conversion",
+                            dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE) {
+                                    jellyfinVideo.original(conversion)
+                                    openSheet = ControlSheet.NONE
+                                }
+                            }))
+                    } else if (jellyfinVideo?.available() == true) {
+                        add(SheetOption("Lower bandwidth", false, detail = "Jellyfin · 4 Mbps target", showChevron = true,
+                            dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE && jellyfinVideo.offer() != null)
+                                    openMoreSubsheet(ControlSheet.JELLYFIN_VIDEO)
+                            }))
+                    }
                     if (textOffer != null) {
                         add(SheetOption(stringResource(R.string.jf_text_title), false, showChevron = true,
                             detail = stringResource(R.string.jf_text_check), dismissOnPick = false, onPick = {
@@ -1823,6 +1866,7 @@ internal enum class ControlSheet {
     MORE,
     JELLYFIN_PROGRESS,
     JELLYFIN_TEXT,
+    JELLYFIN_VIDEO,
     PLAYER_SETTINGS,
     SLEEP,
     SEEK_BAR_STYLE,

@@ -526,7 +526,12 @@ object MediaServerRepository {
                 val version = if (hits.size > 1) hit.copy(hasAlternateCuts = true) else hit
                 MediaServerSelection(config, version,
                     current = { current() && hit.serverId !in refused.value },
-                    refusal = { refused(hit.serverId, snapshot.generation, viewer, it) })
+                    refusal = { refused(hit.serverId, snapshot.generation, viewer, it) },
+                    conversionOwner = {
+                        val store = ProfileStore.sharedOrNull()
+                        store != null && store.preparedPlaybackAccess === profile &&
+                            watchProfileEligible(store.active, store.needsPicker || store.pickerRoster.value?.needsSelection != false)
+                    })
             }
         }
     }

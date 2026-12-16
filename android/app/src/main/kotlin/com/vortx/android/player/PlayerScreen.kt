@@ -3363,14 +3363,16 @@ fun PlayerScreen(
     }
 
     val serverLease = currentPlayable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
-    val jellyfinPlayback by rememberUpdatedState(newValue = { expected: com.vortx.android.mediaserver.MediaServerPlayback ->
+    val jellyfinSession by rememberUpdatedState(newValue = { expected: com.vortx.android.mediaserver.MediaServerPlayback ->
         val phase = partySession?.state?.value?.phase
         if (serverLease !== expected || pip.isInPip || currentPlayable.isTrailer || currentPlayable.isLive || engine !is ExoPlayerEngine ||
             !serverMountMatches(expected, sourceSwitchState.playable.playbackLease, sourceSwitchState.playable.url) ||
-            engine.serverReadKey(expected) == null ||
             phase == WatchPartyClientSession.UiState.Phase.CONNECTED || phase == WatchPartyClientSession.UiState.Phase.CONNECTING ||
             !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
             !evidenceActive() || !withCurrentSubtitleOwnerState { true }) null else engine.state.value
+    })
+    val jellyfinPlayback by rememberUpdatedState(newValue = { expected: com.vortx.android.mediaserver.MediaServerPlayback ->
+        jellyfinSession(expected)?.takeIf { (engine as? ExoPlayerEngine)?.serverReadKey(expected) != null }
     })
     val jellyfinProgress = remember(serverLease, engine, playbackSessionKey, sourceSwitchState.revision) {
         serverLease?.let { lease ->
@@ -3425,6 +3427,65 @@ fun PlayerScreen(
             jellyfinProgress.dismiss()
             host?.removeOnPictureInPictureModeChangedListener(listener)
             lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val jellyfinVideo = remember(serverLease, engine, playbackSessionKey, sourceSwitchState.revision, partySession, lifecycleOwner) {
+        serverLease?.let { lease ->
+            val media3 = engine as? ExoPlayerEngine ?: return@let null
+            val lifecycle = lifecycleOwner.lifecycle.currentStateFlow
+            fun foreground() = lifecycle.value.isAtLeast(Lifecycle.State.RESUMED) &&
+                castManager.state.value.let { !it.isConnected || it.owner != castOwner }
+            JellyfinVideoChoice(lease, playback = {
+                if (!foreground()) null else jellyfinPlayback(lease)?.let { media3.jellyfinVideoEvidence(lease, it) }
+            }, capture = { proof ->
+                sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId)?.let capture@{ sourceCurrent ->
+                    val load = media3.captureServerLoad(lease) ?: return@capture null
+                    val initial = media3.state.value
+                    val receiver = routeChangedAtMs
+                    val current: () -> Boolean = {
+                        val phase = partySession?.state?.value?.phase
+                        val state = media3.state.value
+                        foreground() && sourceCurrent() && load() && originalPlaybackOwner?.isActive == true &&
+                            engineHolder.get() === media3 && routeChangedAtMs == receiver &&
+                            phase != WatchPartyClientSession.UiState.Phase.CONNECTED &&
+                            phase != WatchPartyClientSession.UiState.Phase.CONNECTING &&
+                            media3.isSubtitlePreparationCurrent(proof.selection) && state.audioTracks == initial.audioTracks &&
+                            state.subtitleTracks == initial.subtitleTracks && state.metadata == initial.metadata &&
+                            !state.hasError && !state.hasEnded && state.engineFallbackReason == null &&
+                            state.durationMs == proof.output.durationMs
+                    }
+                    current
+                }
+            }, install = { route ->
+                foreground() && jellyfinPlayback(lease) != null && withCurrentSubtitleOwner {
+                    media3.changeVideo(lease, route, original = false)
+                }
+            }, playing = {
+                if (foreground() && jellyfinSession(lease) != null) media3.playingConversion(lease) else null
+            }, restore = { route ->
+                if (foreground() && jellyfinSession(lease) != null) withCurrentSubtitleOwner {
+                    media3.changeVideo(lease, route, original = true)
+                }
+            })
+        }
+    }
+    if (jellyfinVideo != null) {
+        val party = partySession?.state?.collectAsStateWithLifecycle()?.value?.phase
+        val blocked = pip.isInPip || !evidenceActive() || party == WatchPartyClientSession.UiState.Phase.CONNECTING ||
+            party == WatchPartyClientSession.UiState.Phase.CONNECTED
+        DisposableEffect(jellyfinVideo, lifecycleOwner, routeChangedAtMs, blocked) {
+            fun dismiss() {
+                jellyfinVideo.dismiss()
+                if (controlSheet.value == ControlSheet.JELLYFIN_VIDEO) controlSheet.value = ControlSheet.NONE
+            }
+            if (blocked) dismiss()
+            val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) dismiss() }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+                dismiss()
+            }
         }
     }
 
@@ -3496,12 +3557,18 @@ fun PlayerScreen(
         }
     }
     val serverFile = serverLease
-    val serverRead = if (serverFile != null && (controlSheet.value == ControlSheet.INFO ||
-            controlSheet.value == ControlSheet.AUDIO || controlSheet.value == ControlSheet.QUALITY) && evidenceActive())
-        (engine as? ExoPlayerEngine)?.serverReadKey(serverFile) else null
+    fun serverInfoKey(file: com.vortx.android.mediaserver.MediaServerPlayback) =
+        (engine as? ExoPlayerEngine)?.let { it.serverReadKey(file) ?: it.playingConversion(file) }
+    val serverRead = if (serverFile != null && evidenceActive()) {
+        when (controlSheet.value) {
+            ControlSheet.INFO -> serverInfoKey(serverFile)
+            ControlSheet.AUDIO, ControlSheet.QUALITY -> (engine as? ExoPlayerEngine)?.serverReadKey(serverFile)
+            else -> null
+        }
+    } else null
     fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && evidenceActive() &&
         (serverFile == null || (serverRead != null && serverMountMatches(serverFile, sourceSwitchState.playable.playbackLease,
-            sourceSwitchState.playable.url) && (engine as? ExoPlayerEngine)?.serverReadKey(serverFile) == serverRead))
+            sourceSwitchState.playable.url) && serverInfoKey(serverFile) == serverRead))
 
     val adjustment = rememberPlayerAdjustment(engine, playbackSessionKey, controlSheet, routeChangedAtMs,
         playerState, ::evidenceActive) { sheet, shown ->
@@ -3529,8 +3596,9 @@ fun PlayerScreen(
         val selected = playerState.audioTracks.singleOrNull { it.selected }?.id
         val changedAt = routeChangedAtMs
         val source = sourceSwitchState.currentSource
-        val claims = remember(sheet, source) {
-            if (sheet == ControlSheet.INFO && source != null) playbackSourceFacts(source) else null
+        val claims = remember(sheet, source, serverRead) {
+            if (sheet == ControlSheet.INFO && source != null &&
+                serverRead !is com.vortx.android.mediaserver.JellyfinVideoRoute) playbackSourceFacts(source) else null
         }
         key(engine, playbackSessionKey, sheet, changedAt, selected, audioOutputMode, audioDelaySeconds, serverRead,
             playerState.startupEvidence, playerState.metadata, playerState.audioTracks, playerState.subtitleTracks) {
@@ -3567,7 +3635,10 @@ fun PlayerScreen(
                                 )
                                 rows = when {
                                     serverFile == null -> details
-                                    details.isEmpty() || !current() || engine !is ExoPlayerEngine -> emptyList()
+                                    !current() || !playbackInfoActive() || engine !is ExoPlayerEngine -> emptyList()
+                                    serverRead is com.vortx.android.mediaserver.JellyfinVideoRoute ->
+                                        listOf("Jellyfin" to "Lower bandwidth · H.264 and AAC · 4 Mbps target") + details
+                                    details.isEmpty() -> emptyList()
                                     else -> {
                                         val compatibility = engine.serverFileInfo(serverFile, playerState, observed, panel)
                                         if (compatibility.isNotEmpty() && current() && playbackInfoActive() &&
@@ -3929,6 +4000,7 @@ fun PlayerScreen(
             },
             jellyfinProgress = jellyfinProgress,
             jellyfinText = jellyfinText,
+            jellyfinVideo = jellyfinVideo,
             controlSheet = controlSheet,
             // The watchdog's stall verdict and the runtime-mismatch verdict both ride the same
             // hasError the engines publish, so the chrome has exactly one error surface (the overlay

@@ -31,6 +31,7 @@ internal class MediaServerSelection(
     val current: () -> Boolean,
     private val refusal: (Int) -> Unit,
     private val calls: Call.Factory = MediaServerHttp.client,
+    private val conversionOwner: () -> Boolean = { false },
 ) {
     val row = MediaServerRepository.synthetic(hit)
     val requiresEditionResume = hit.hasAlternateCuts
@@ -114,7 +115,8 @@ internal class MediaServerSelection(
             segmentReader = ServerSegmentReader.forSelection(config, hit, calls),
             progressTarget = JellyfinProgressTarget.forSelection(config, hit),
             plexPartId = hit.partId.takeIf { config.kind == MediaServerKind.PLEX && hit.editionId != null },
-            textTarget = JellyfinTextTarget.forSelection(config, hit))
+            textTarget = JellyfinTextTarget.forSelection(config, hit),
+            videoTarget = JellyfinVideoTarget.forSelection(config, hit) { current() && conversionOwner() })
         return Playable(lease.handle, source.title,
             isDolbyVision = StreamRanking.isDolbyVision(source), isAtmos = StreamRanking.isAtmos(source),
             playbackLease = lease, providerAdmission = lease::active)

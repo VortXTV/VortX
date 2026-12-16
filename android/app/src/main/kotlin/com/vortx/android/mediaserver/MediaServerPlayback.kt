@@ -36,11 +36,12 @@ internal fun Playable.serverPlaybackIssue(): ServerPlaybackIssue? =
 internal fun Playable.serverAccessEnded(): Boolean =
     (playbackLease as? MediaServerPlayback)?.active() == false
 
-/** Limit this policy to the private progressive reader. Other sources retain their retry policy. */
+/** Conversion failures return to the original. They never authorise a second video session. */
 @UnstableApi
-internal class ServerReadPolicy(private val lease: MediaServerPlayback) : DefaultLoadErrorHandlingPolicy() {
+internal class ServerReadPolicy(private val lease: MediaServerPlayback, private val conversion: JellyfinVideoRoute? = null) :
+    DefaultLoadErrorHandlingPolicy() {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
-        if (lease.issue?.stopRetry == true || !lease.active()) C.TIME_UNSET else super.getRetryDelayMsFor(loadErrorInfo)
+        if (conversion != null || lease.issue?.stopRetry == true || !lease.active()) C.TIME_UNSET else super.getRetryDelayMsFor(loadErrorInfo)
 }
 
 /** Only the local progressive reader can turn a mounted opaque handle into a request. */
@@ -60,6 +61,7 @@ internal class MediaServerPlayback(
     private val textTarget: JellyfinTextTarget? = null,
     private val replaySize: Long? = null,
     internal val periods: List<PlexPeriod> = emptyList(),
+    private val videoTarget: JellyfinVideoTarget? = null,
 ) : AutoCloseable {
     // Only a foreground resolution pairs a history context with this specific mounted file.
     @Volatile private var historyContext: PlaybackContext? = null
@@ -82,6 +84,21 @@ internal class MediaServerPlayback(
         return textTarget?.file(output, read, calls, requireNotNull(authorization), ::active, track)
     }
 
+    private val conversion = java.util.concurrent.atomic.AtomicReference<JellyfinVideoRoute?>()
+    internal fun canConvertVideo() = videoTarget?.allowed() == true && editionHandle != null &&
+        authorization != null && active() && conversion.get()?.active() != true
+
+    internal suspend fun compatibleVideo(output: JellyfinOutput, read: JellyfinCaptionRead,
+        supported: (JellyfinDecoder.Input) -> Boolean = JellyfinDecoder::supported): JellyfinVideoRoute? {
+        val old = conversion.get()
+        if (!canConvertVideo() || !canCheckText(output) || !read.current()) return null
+        val route = videoTarget?.prepare(output, read, calls, requireNotNull(authorization), ::active, supported) ?: return null
+        if (conversion.compareAndSet(old, route) && read.current() && route.active()) return route
+        route.close()
+        return null
+    }
+
+    internal fun ownsConversion(route: JellyfinVideoRoute) = conversion.get() === route && route.active()
 
     @Volatile private var replayTag: String? = null
     internal fun canCheckProgress(durationMs: Long) = kind == MediaServerKind.JELLYFIN &&
@@ -141,6 +158,7 @@ internal class MediaServerPlayback(
             pending.keys.toList().also { pending.clear() }
         }
         outstanding.forEach { it.cancel() }
+        conversion.getAndSet(null)?.close()
         return true
     }
 
