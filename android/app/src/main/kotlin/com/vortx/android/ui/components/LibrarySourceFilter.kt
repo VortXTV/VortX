@@ -8,11 +8,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -78,7 +80,7 @@ internal class LibrarySourceFilter(private val check: LibrarySourceCheck) {
     }
 
     @Composable
-    fun Control(tv: Boolean, onManual: () -> Boolean) {
+    fun Control(tv: Boolean, visible: Boolean, onManual: () -> Boolean) {
         val manager = LocalContext.current.getSystemService(ConnectivityManager::class.java) ?: return
         val owner = LocalLifecycleOwner.current
         val scope = rememberCoroutineScope()
@@ -92,9 +94,13 @@ internal class LibrarySourceFilter(private val check: LibrarySourceCheck) {
                 clear()
             }
         }
+        // A pending search keeps verification and expiry running but retires every old click.
+        val action = remember(owner, check, visible) { Any() }
+        val currentAction by rememberUpdatedState(action)
+        if (!visible) return
         val active = isFiltering
         val click: (Boolean) -> Unit = click@{ first ->
-            if (!mounted || loading || active != isFiltering ||
+            if (currentAction !== action || !mounted || loading || active != isFiltering ||
                 !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@click
             clear()
             if (active || !onManual()) return@click
@@ -166,17 +172,47 @@ internal class LibrarySourceFilter(private val check: LibrarySourceCheck) {
     }
 }
 
+/** A pending local query has no rows to act on yet. Keep only the preceding check key for
+ * this exact session until we know if its ordered members changed. */
+internal class LibrarySourceSelection {
+    class Rows(val groups: List<StreamGroup>)
+    private var settled: Rows? = null
+
+    fun project(groups: List<StreamGroup>?): Rows? {
+        val prior = settled
+        if (groups == null) return prior
+        val old = prior?.groups ?: return Rows(groups)
+        if (old === groups) return prior
+        if (old.size != groups.size) return Rows(groups)
+        for (index in groups.indices) {
+            val a = old[index]
+            val b = groups[index]
+            if (a === b) continue
+            if (a.addon != b.addon || a.base != b.base || a.streams.size != b.streams.size ||
+                a.streams.indices.any { a.streams[it] !== b.streams[it] }) return Rows(groups)
+        }
+        return prior
+    }
+
+    fun commit(rows: Rows) { settled = rows }
+}
+
 internal class LibrarySourceFilterView(val filter: LibrarySourceFilter)
 
 @Composable
 internal fun rememberLibrarySourceFilter(
-    model: DetailViewModel?, groups: List<StreamGroup>, event: Long, resolving: Boolean,
+    model: DetailViewModel?, groups: List<StreamGroup>?, event: Long, resolving: Boolean,
 ): LibrarySourceFilterView? {
     if (model == null || resolving) return null
     val evidence = model.cacheEvidence.collectAsState().value
     val order = TorrentCacheOrder.changes.collectAsState().value
     val profile = ProfileStore.sharedOrNull()?.activeProfile?.collectAsState()?.value
-    return remember(model, groups, event, model.torrentRouteGeneration, evidence, order, profile) {
-        model.librarySourceCheck(groups)?.let { LibrarySourceFilterView(LibrarySourceFilter(it)) }
+    val selection = remember(model, event, model.torrentRouteGeneration, evidence, order, profile) {
+        LibrarySourceSelection()
+    }
+    val rows = selection.project(groups) ?: return null
+    SideEffect { selection.commit(rows) }
+    return remember(rows) {
+        model.librarySourceCheck(rows.groups)?.let { LibrarySourceFilterView(LibrarySourceFilter(it)) }
     }
 }

@@ -2447,9 +2447,11 @@ private fun SourcesSection(
                 val matches = result.orEmpty()
                 val copies = remember(facetIndex, matches) { serverCopyGroups(matches).filter { it.streams.isNotEmpty() } }
                 val serverCount = copies.sumOf { it.streams.size }
-                val listed = if (serverOnly) copies else matches
-                val library = if (serverOnly) null else rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
-                val facetGroups = library?.filter?.displayed(listed) ?: listed
+                val listed = if (serverOnly) copies else result
+                val library = if (serverOnly) null else key(facetIndex) {
+                    rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
+                }
+                val facetGroups = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed
                 var renderLimit by remember(quickFilterScope, effectiveSourceFilter, quickFilters, serverOnly,
                     library?.filter?.isFiltering) { mutableStateOf(SOURCE_WINDOW_INITIAL) }
                 var pinMenuFor by remember(quickFilterScope, listed, library, library?.filter?.isFiltering) {
@@ -2656,7 +2658,7 @@ private fun SourcesSection(
                         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                     )
                 }
-                library?.let { it.filter.Control(tv = false, onManual = onLibraryCheck) }
+                library?.let { it.filter.Control(tv = false, visible = listed != null, onManual = onLibraryCheck) }
                 failure?.let {
                     Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.danger))
                 }

@@ -106,7 +106,8 @@ class ServerCopyFilterTest {
         for (picker in listOf(phone, list)) {
             assertTrue(picker.contains("serverOnly by remember(quickFilterScope)"))
             assertTrue(picker.contains("serverCopyGroups(matches)"))
-            assertTrue(picker.contains("if (serverOnly) copies else matches"))
+            assertTrue(picker.contains("val matches = result.orEmpty()"))
+            assertTrue(picker.contains("val listed = if (serverOnly) copies else result"))
             assertTrue(picker.contains("Show all matches"))
             val toggle = picker.substringAfter("if (onFilterServerCopies()) {").substringBefore("}")
             assertTrue(toggle.contains("serverOnly = !serverOnly"))

@@ -235,9 +235,11 @@ private fun TvSourceListContent(
     var serverOnly by remember(quickFilterScope) { mutableStateOf(false) }
     val copies = remember(facetIndex, matches) { serverCopyGroups(matches) }
     val serverCount = copies.sumOf { it.streams.size }
-    val listed = if (serverOnly) copies else matches
-    val library = if (serverOnly) null else rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
-    val facetGroups = library?.filter?.displayed(listed) ?: listed
+    val listed = if (serverOnly) copies else result
+    val library = if (serverOnly) null else key(facetIndex) {
+        rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
+    }
+    val facetGroups = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed
     val facetCount = facetGroups.sumOf { it.streams.size }
     // Sorting, quality, audio, pinning, download and playback keep their existing shared owners.
     var jumpGroupKey by remember { mutableStateOf<String?>(null) }
@@ -415,7 +417,7 @@ private fun TvSourceListContent(
                 "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
-        library?.let { it.filter.Control(tv = true, onManual = onLibraryCheck) }
+        library?.let { it.filter.Control(tv = true, visible = listed != null, onManual = onLibraryCheck) }
         if (result != null && facetCount == 0) Text(
             text = if (serverOnly) "No matching server copies. Choose Show all matches to return."
             else if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)

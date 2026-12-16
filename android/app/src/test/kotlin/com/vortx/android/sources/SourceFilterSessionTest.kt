@@ -1,7 +1,9 @@
 package com.vortx.android.sources
 
+import com.vortx.android.debrid.LibrarySourceCheck
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.ui.components.LibrarySourceSelection
 import com.vortx.android.ui.components.SourceFilterRows
 import com.vortx.android.ui.components.SourceFilterSession
 import com.vortx.android.ui.components.SourceFilterWork
@@ -115,6 +117,66 @@ class SourceFilterSessionTest {
         assertEquals(289, reads.get())
         java.lang.ref.Reference.reachabilityFence(old)
         java.lang.ref.Reference.reachabilityFence(next)
+    }
+
+    @Test fun pendingSearchKeepsTheLibraryKeyOnlyForTheExactSameOrderedMembers() = runBlocking {
+        val worker = SourceFilterSession(groups, { emptyList() })
+        val selection = LibrarySourceSelection()
+        val firstPass = worker.resolve(first, 17)
+        val ready = checkNotNull(selection.project(firstPass))
+        selection.commit(ready)
+        assertSame(ready, selection.project(null))
+        val same = worker.resolve(first.copy(search = SourceSearchQuery("kes 2160p")), 17)
+        assertNotSame(firstPass.first(), same.first())
+        assertSame(ready, selection.project(same))
+        assertSame(firstPass, ready.groups)
+        val identicalCopies = same.map { it.copy(streams = it.streams.map { row -> row.copy() }) }
+        assertEquals(same, identicalCopies)
+        assertNotSame(ready, selection.project(identicalCopies))
+        assertNotSame(ready, selection.project(same.reversed()))
+        assertNotSame(ready, selection.project(same.map { it.copy(streams = it.streams.reversed()) }))
+        assertNotSame(ready, selection.project(same.map { it.copy(base = "changed") }))
+        // An abandoned recomposition cannot steal the preceding check. Nor can a new owner inherit it.
+        assertSame(ready, selection.project(null))
+        assertNull(LibrarySourceSelection().project(null))
+        val different = checkNotNull(selection.project(worker.resolve(first.copy(search = SourceSearchQuery("eg")), 17)))
+        assertNotSame(ready, different)
+        selection.commit(different)
+        assertSame(different, selection.project(null))
+        assertNotSame(ready, selection.project(same))
+        val empty = checkNotNull(selection.project(emptyList()))
+        assertNotSame(different, empty)
+        selection.commit(empty)
+        assertSame(empty, selection.project(null))
+    }
+
+    @Test fun pendingLocalWorkPreservesOneInFlightLibraryReadAndNeverExtendsItsExpiry() = runBlocking {
+        val row = rows[0].copy(filename = "Kestrel.mkv", videoSize = 1000L, fileIdx = 2)
+        val initial = listOf(StreamGroup("first", listOf(row)))
+        val selection = LibrarySourceSelection()
+        val lease = checkNotNull(selection.project(initial))
+        selection.commit(lease)
+        val resume = CompletableDeferred<Unit>()
+        var reads = 0
+        val check = LibrarySourceCheck(listOf(row), { selection.project(null) === lease }) { requested, _ ->
+            reads++
+            resume.await()
+            requested
+        }
+        val inFlight = async(start = CoroutineStart.UNDISPATCHED) { check.matches { true } }
+        assertEquals(1, reads)
+        assertSame(lease, selection.project(null))
+        assertFalse(inFlight.isCompleted)
+        val worker = SourceFilterSession(initial, { emptyList() })
+        val same = checkNotNull(selection.project(worker.resolve(first, 17)))
+        selection.commit(same)
+        resume.complete(Unit)
+        assertSame(row, inFlight.await()!!.single())
+        assertEquals(1, reads)
+        assertTrue(check.valid(50L, 15_049L))
+        assertFalse(check.valid(50L, 15_050L))
+        selection.commit(checkNotNull(selection.project(emptyList())))
+        assertFalse(check.valid(50L, 51L))
     }
 
     @Test fun rebuildingTheOuterListRetainsTheIndexButEqualCopiesAndReorderingRetireIt() {

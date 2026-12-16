@@ -34,10 +34,12 @@ internal fun rememberSourceFilterSession(
 ): SourceFilterSession {
     val profiles = ProfileStore.sharedOrNull()
     val viewer = profiles?.activeProfile?.collectAsState()?.value?.id
-    val work = remember(scope, viewer, profiles?.preparedPlaybackAccess, currentCacheRevision) { SourceFilterWork() }
+    val access = profiles?.preparedPlaybackAccess
+    val work = remember(scope, viewer, access, currentCacheRevision) { SourceFilterWork() }
     return remember(work, SourceFilterRows(groups)) {
         SourceFilterSession(groups, ::sourceSearchFacts, work = work, current = {
-            profiles?.activeProfile?.value?.id == viewer && DebridKeys.credentialRevision.value == currentCacheRevision
+            profiles?.activeProfile?.value?.id == viewer && profiles?.preparedPlaybackAccess === access &&
+                DebridKeys.credentialRevision.value == currentCacheRevision
         })
     }
 }
