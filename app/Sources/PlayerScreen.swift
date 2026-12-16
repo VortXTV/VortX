@@ -2861,7 +2861,7 @@ struct PlayerScreen: View {
     @State private var sourceSwitchGeneration = 0
     @State private var loadedSeriesEpisodes: [PlayerEpisodeRef] = []
     @State private var loadedSeriesVideoMetadata: [CoreVideo] = []
-    @State private var authoritativeSeriesEpisodes: [PlayerEpisodeRef]?
+    @State private var authoritativeSeriesEpisodes: (id: String, type: String, rows: [PlayerEpisodeRef])?
     @State private var terminalRewindGate = AppleCWTerminalProgressGate()
     private var curMeta: PlaybackMeta? { curMetaState ?? recordMeta }
     private var curTitle: String { curTitleState ?? title }
@@ -9765,7 +9765,7 @@ struct PlayerScreen: View {
     private var allEpisodeRefs: [PlayerEpisodeRef] { episodeSnapshot.ordered }
 
     private var terminalEpisodeSource: [PlayerEpisodeRef] {
-        authoritativeSeriesEpisodes ?? episodes
+        authoritativeSeriesEpisodes?.rows ?? episodes
     }
 
     private func seriesInventory(from refs: [PlayerEpisodeRef],
@@ -9895,7 +9895,7 @@ struct PlayerScreen: View {
                               terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
                         loadedSeriesEpisodes = candidate
                         loadedSeriesVideoMetadata = loaded.videos ?? []
-                        authoritativeSeriesEpisodes = candidate
+                        authoritativeSeriesEpisodes = (loaded.id, loaded.type, candidate)
                         if panel == .episodes { panelRows = rows(for: .episodes) }
                         return
                     }
@@ -9988,7 +9988,7 @@ struct PlayerScreen: View {
         terminalFinalityRefreshTask = Task { @MainActor in
             guard !Task.isCancelled,
                   terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
-            var candidate: [CoreVideo]?
+            var candidate: (id: String, type: String, rows: [CoreVideo])?
             for attempt in 0..<16 {
                 guard !Task.isCancelled,
                       terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
@@ -10006,7 +10006,7 @@ struct PlayerScreen: View {
                     for: m.libraryId, streamID: m.videoId
                 ),
                    let vids = loaded.videos, !vids.isEmpty {
-                    candidate = vids
+                    candidate = (loaded.id, loaded.type, vids)
                     break
                 }
                 guard attempt < 15 else { break }
@@ -10016,12 +10016,12 @@ struct PlayerScreen: View {
             }
             guard !Task.isCancelled,
                   terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
-            if let candidate, let accepted = authoritativeBackfillRefs(candidate) {
+            if let candidate, let accepted = authoritativeBackfillRefs(candidate.rows) {
                 guard !Task.isCancelled,
                       terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
                 loadedSeriesEpisodes = accepted
-                loadedSeriesVideoMetadata = candidate
-                authoritativeSeriesEpisodes = accepted
+                loadedSeriesVideoMetadata = candidate.rows
+                authoritativeSeriesEpisodes = (candidate.id, candidate.type, accepted)
             }
             guard !Task.isCancelled,
                   terminalRefreshTargetIsCurrent(target, loadToken: loadToken),
@@ -12258,7 +12258,7 @@ struct PlayerScreen: View {
         let launch = downloadedPlayback == nil ? recordMeta : nil
         let row = SkipEditPolicy.CatalogueEpisode(
             seriesId: launch?.type.lowercased() == "series" ? launch?.libraryId : nil,
-            videoId: meta.videoId, rows: terminalEpisodeSource
+            videoId: meta.videoId, rows: episodes, refreshed: authoritativeSeriesEpisodes
         ) { ($0.id, $0.season, $0.episode) }
         return .init(mediaType: meta.type, imdbId: meta.libraryId, videoId: meta.videoId,
               saved: downloadedPlayback != nil, declaredSeason: meta.season, episode: meta.episode,

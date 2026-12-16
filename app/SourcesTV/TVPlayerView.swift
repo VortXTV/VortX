@@ -1130,7 +1130,7 @@ struct TVPlayerView: View {
     /// list is not, by itself, permission to defer a boundary button press.
     @State private var directResumeInventoryRefreshPending = false
     @State private var episodeInventoryUnavailable = false
-    @State private var authoritativeSeriesEpisodes: [CoreVideo]?
+    @State private var authoritativeSeriesEpisodes: (id: String, type: String, rows: [CoreVideo])?
     @State private var terminalRewindGate = AppleCWTerminalProgressGate()
     // "Still watching?" idle guard: after a long unattended stretch (no remote input for `idleWatchTimeout`,
     // or `idleAutoAdvanceLimit` back-to-back auto-advances with zero input) pause and ask, so a binge does
@@ -4848,7 +4848,7 @@ struct TVPlayerView: View {
         let launch = downloadedPlayback == nil ? self.meta : nil
         let row = SkipEditPolicy.CatalogueEpisode(
             seriesId: launch?.type.lowercased() == "series" ? launch?.libraryId : nil,
-            videoId: meta.videoId, rows: terminalEpisodeSource
+            videoId: meta.videoId, rows: episodes, refreshed: authoritativeSeriesEpisodes
         ) { ($0.id, $0.season, $0.episode) }
         return .init(mediaType: meta.type, imdbId: meta.libraryId, videoId: meta.videoId,
               saved: downloadedPlayback != nil, declaredSeason: meta.season, episode: meta.episode,
@@ -11745,7 +11745,7 @@ struct TVPlayerView: View {
     private var allEpisodes: [CoreVideo] { episodeSnapshot.ordered }
 
     private var terminalEpisodeSource: [CoreVideo] {
-        authoritativeSeriesEpisodes ?? (episodes.isEmpty ? loadedEpisodes : episodes)
+        authoritativeSeriesEpisodes?.rows ?? (episodes.isEmpty ? loadedEpisodes : episodes)
     }
 
     private var terminalInventoryAuthority: AppleCWSeriesInventory.Authority {
@@ -11913,7 +11913,7 @@ struct TVPlayerView: View {
                         guard !Task.isCancelled,
                               terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
                         loadedEpisodes = candidate
-                        authoritativeSeriesEpisodes = candidate
+                        authoritativeSeriesEpisodes = (loaded.id, loaded.type, candidate)
                         if showOptions { refreshPanelRowsPreservingAccessibilityFocus() }
                         plog.info("episode inventory refreshed behind direct resume: \(candidate.count)")
                         return
@@ -11973,7 +11973,7 @@ struct TVPlayerView: View {
         terminalFinalityRefreshTask = Task { @MainActor in
             guard !Task.isCancelled,
                   terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
-            var candidate: [CoreVideo]?
+            var candidate: (id: String, type: String, rows: [CoreVideo])?
             for attempt in 0..<16 {
                 guard !Task.isCancelled,
                       terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
@@ -11991,7 +11991,7 @@ struct TVPlayerView: View {
                     for: m.libraryId, streamID: m.videoId
                 ),
                    let vids = loaded.videos, !vids.isEmpty {
-                    candidate = vids
+                    candidate = (loaded.id, loaded.type, vids)
                     break
                 }
                 guard attempt < 15 else { break }
@@ -12003,13 +12003,13 @@ struct TVPlayerView: View {
                   terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
             if let candidate,
                let accepted = EpisodePlaybackIdentity.appleCWAuthoritativeBackfill(
-                   from: candidate,
+                   from: candidate.rows,
                    replacing: episodes.isEmpty ? loadedEpisodes : episodes
                ) {
                 guard !Task.isCancelled,
                       terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
                 loadedEpisodes = accepted
-                authoritativeSeriesEpisodes = accepted
+                authoritativeSeriesEpisodes = (candidate.id, candidate.type, accepted)
             }
             guard !Task.isCancelled,
                   terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }

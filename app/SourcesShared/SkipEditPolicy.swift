@@ -67,12 +67,15 @@ enum SkipEditPolicy {
         let episode: Int
 
         init?<Row>(seriesId: String?, videoId: String, rows: [Row],
+                   refreshed: (id: String, type: String, rows: [Row])? = nil,
                    identity: (Row) -> (id: String, season: Int?, episode: Int?)) {
             guard let seriesId, isSubmittableContentId(seriesId), !videoId.contains(":"),
                   !videoId.lowercased().hasPrefix("tt"),
                   !videoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            // A canonical alias can supply navigation but cannot authorise edits for the launch title.
+            if let refreshed, refreshed.id != seriesId || refreshed.type.lowercased() != "series" { return nil }
             var match: (Int, Int)?
-            for row in rows {
+            for row in refreshed?.rows ?? rows {
                 let item = identity(row)
                 guard item.id == videoId else { continue }
                 guard match == nil, let season = item.season, season > 0, let episode = item.episode else { return nil }

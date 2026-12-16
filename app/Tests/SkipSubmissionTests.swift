@@ -71,11 +71,21 @@ actor SkipTimestampStore {
         precondition(catalogue([row, row]) == nil && catalogue([row, ("opaque", 3, 1)]) == nil)
         precondition(catalogue([("opaque", nil, 1), row]) == nil && catalogue([row, ("opaque", 2, nil)]) == nil)
         precondition(catalogue([other]) == nil && catalogue([row], seriesId: nil) == nil)
+        func refreshed(_ id: String, type: String = "series", launch: [Row] = []) -> SkipEditPolicy.Submission {
+            let source = SkipEditPolicy.CatalogueEpisode(seriesId: film.imdbId, videoId: row.id, rows: launch,
+                                                        refreshed: (id, type, [row])) { $0 }
+            return mounted(row.id, season: 2, witness: source)
+        }
+        precondition(refreshed(film.imdbId).issue == nil)
+        let foreign = refreshed("tt7654321")
+        precondition(foreign.issue != nil && refreshed(film.imdbId, type: "movie").issue != nil)
+        precondition(refreshed("tt7654321", launch: [row]).issue != nil)
         let duplicateRows = mounted(row.id, season: 2, witness: catalogue([row, row]))
+        precondition(!online.retainsCatalogueEpisode(duplicateRows))
         var checks = 0
         let expired = await Client.submit(online, to: none, current: {
             checks += 1
-            return online.retainsCatalogueEpisode(checks == 1 ? online : duplicateRows)
+            return online.retainsCatalogueEpisode(checks == 1 ? online : foreign)
         }, configured: { none }) { _ in fatalError("Changed catalogue reached the transport") }
         precondition(expired.receipts.map(\.outcome) == [.cancelled])
         let sent = await Client.submit(online, to: none, current: { true }, configured: { none }) { request in
@@ -88,7 +98,7 @@ actor SkipTimestampStore {
         precondition(mounted("tt1234567:2:1", season: 2, saved: true).issue == nil)
         precondition(mounted("tt1234567:0:1", season: nil, saved: true).issue == nil)
         for draft in [
-            mounted("opaque", season: 2), duplicateRows, mounted("opaque", season: 2, saved: true, witness: unique),
+            mounted("opaque", season: 2), duplicateRows, foreign, mounted("opaque", season: 2, saved: true, witness: unique),
             mounted("opaque", season: 2, witness: catalogue([row], seriesId: "tt7654321")),
             mounted("opaque", season: 3, witness: unique), mounted("opaque", season: 2, episode: 2, witness: unique),
             mounted("other", season: 2, witness: unique), mounted("tt1234567:2:2", season: 2, saved: true),
