@@ -52,7 +52,7 @@ enum SourceDecisions {
         if answer == "wait" { return answer }
         guard enabled("sourceSettlement") else { return nil }
         switch answer {
-        case "complete" where !pending, "deadline" where deadline: return answer
+        case "complete" where !pending, "deadline" where deadline && pending: return answer
         default: return nil
         }
     }

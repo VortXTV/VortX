@@ -52,7 +52,7 @@ internal object SourceDecisions {
         val answer = runCatching { reply.text("result") }.getOrNull() ?: return null
         if (answer == "wait") return answer
         if (!RemoteConfig.isFeatureOn("sourceSettlement", false)) return null
-        return answer.takeIf { it == "complete" && !pending || it == "deadline" && deadline }
+        return answer.takeIf { it == "complete" && !pending || it == "deadline" && deadline && pending }
     }
 
     /** A strict stable sequence of exactly the requested length is a permutation of that group. */
