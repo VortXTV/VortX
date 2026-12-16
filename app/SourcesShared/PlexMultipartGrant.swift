@@ -116,6 +116,7 @@ final class PlexMultipartGrant {
         let type = media.prefix { $0 != ";" }.trimmingCharacters(in: .whitespaces)
         let marker = fields["etag"] ?? ""
         guard Self.matches(status: head.statusCode, fields: fields, range: range, total: total),
+              !type.contains("mpegurl"), !type.contains("dash+xml"),
               media.range(of: #"\A(?:video/[a-z0-9.+-]+|application/octet-stream)(?:[ \t]*;[ \t]*[a-z0-9._-]+=(?:"[^"\r\n]*"|[a-z0-9.+_-]+))*\z"#,
                           options: .regularExpression) != nil,
               fields["content-encoding"]?.lowercased() ?? "identity" == "identity",

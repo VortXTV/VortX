@@ -761,6 +761,14 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         check(omittedRoute?.current == false && emptyRoute?.current == false,
               "a matched item with omitted or empty versions revokes disappeared assemblies")
         check(contradictoryBytes.isEmpty && !format.current, "only a single video type reaches the decoder")
+        for playlist in ["video/x-mpegurl", "video/dash+xml"] {
+            let candidate = await load(plex([stack])).0.first?.playbackRoute.flatMap { PlexMultipartGrant.resolve($0) }
+            guard let candidate, let lease = candidate.open(0) else { throw URLError(.badURL) }
+            ServerFixture.edit { $0.partType = playlist }
+            let rejected = Output()
+            try? await fetch(lease, rejected)
+            check(await rejected.data.isEmpty && !candidate.current, "a playlist cannot enter a multipart original")
+        }
         let previous = await load(plex([stack])).0.first?.playbackRoute
         let changed = await load(plex([stack.replacingOccurrences(of: "/56/2/", with: "/56/8/")]))
         check(changed.0.first?.editionDigest != joined.first?.editionDigest &&
