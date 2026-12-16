@@ -63,7 +63,11 @@ class NativeSourceIndexRepositoryTest {
     }
 
     // Same fake full-checkpoint contract as NativeNzbSourcesTest, including real session owner changes.
-    private class Runtime(private val addons: List<String>, private val kids: Boolean = false) : VortxRuntimeBindings {
+    private class Runtime(
+        private val addons: List<String>,
+        private val kids: Boolean = false,
+        private val manifestName: String = "Fixture",
+    ) : VortxRuntimeBindings {
         @Volatile var blockedMeta = false
         private var sequence = 0L
         private val states = mutableMapOf<Long, JSONObject>()
@@ -96,7 +100,7 @@ class NativeSourceIndexRepositoryTest {
             return when (input.getString("kind")) {
                 "installed_addons" -> JSONObject().put("kind", "installed_addons").put("profileId", input.getString("profileId"))
                     .put("addons", JSONArray().also { array -> addons.forEach { url -> array.put(JSONObject()
-                        .put("transportUrl", url).put("manifest", JSONObject().put("id", "same-manifest-id").put("name", "Fixture")
+                        .put("transportUrl", url).put("manifest", JSONObject().put("id", "same-manifest-id").put("name", manifestName)
                             .put("catalogs", JSONArray()).put("resources", JSONArray(listOf("meta", "stream"))))) } }).toString()
                 "resume_point" -> JSONObject().put("kind", "resume_point").put("resume", JSONObject.NULL).toString()
                 "meta" -> JSONObject().put("kind", "meta").put("meta", if (blockedMeta) JSONObject.NULL else input.get("meta")).toString()
@@ -384,6 +388,28 @@ class NativeSourceIndexRepositoryTest {
                 assertEquals(1, pool.queries.size)
             } finally { release.complete(Unit); job.cancelAndJoin() }
         } }
+    }
+
+    @Test fun aMatchingInstalledNameCannotTurnOnTheExtraPoolWait() = runBlocking {
+        for ((host, manifestName) in listOf("sInGuLaRiTy" to "Fixture", "ordinary.invalid" to "SINGULARITY")) {
+            SourceIndexLifecycle.invalidate()
+            val transport = Transport()
+            val runtime = Runtime(listOf("https://$host/manifest.json"), manifestName = manifestName)
+            open(transport, runtime).use { session -> PoolFixture({ session }, { _, _ -> awaitCancellation() }).use { pool ->
+                val repo = NativeCatalogRepository(sourceIndexSource = pool.source,
+                    awaitPreferredPoolDeadline = { error("Ambiguous installed name started a pool timer") },
+                    sessionProvider = { session })
+                val ready = withTimeout(2_000) {
+                    repo.streamUpdates(MediaType.SERIES, "tt123456", episode.id, wantedAddon = SourceIndexClient.GROUP_ADDON)
+                        .first { it.selectionReady }
+                }
+                val ordinary = ready.groups.ordinary().single()
+                assertTrue(ordinary.addon.equals(host, ignoreCase = true))
+                assertNotNull(ordinary.sourceInstallation)
+                assertFalse(ready.selectionOnly)
+                assertEquals(1, transport.streamCalls.get())
+            } }
+        }
     }
 
     @Test fun qualityOnlyOtherProviderAndRefreshNeverWaitForAnOptionalPool() = runBlocking {

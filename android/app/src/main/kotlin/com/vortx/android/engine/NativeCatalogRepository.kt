@@ -1901,8 +1901,16 @@ internal class NativeCatalogRepository(
             var indexerJob: Job? = null
             var poolStarted = false
             var poolFinished = context.poolAdmission() == null
-            val wantsPool = type == MediaType.SERIES && !episodeId.isNullOrBlank() &&
-                wantedAddon.equals(com.vortx.android.singularity.SourceIndexClient.GROUP_ADDON, ignoreCase = true)
+            // Series history stores a display label, not a provider identity. An installed
+            // add-on can share that label through its host or manifest. Keep normal timing
+            // in that case, even if the installed source returns no rows on this request.
+            val wantsPool = !poolFinished && type == MediaType.SERIES && !episodeId.isNullOrBlank() &&
+                wantedAddon.equals(com.vortx.android.singularity.SourceIndexClient.GROUP_ADDON, ignoreCase = true) &&
+                addons.none { addon ->
+                    val host = runCatching { URI(addon.transportUrl).host }.getOrNull() ?: addon.transportUrl
+                    host.equals(wantedAddon, ignoreCase = true) ||
+                        addon.manifestJson?.let { JSONObject(it).optString("name").trim() }.equals(wantedAddon, ignoreCase = true)
+                }
             var preferenceTimer: Job? = null
             var preferredWindowClosed = false
             var held: StreamLoadUpdate? = null
