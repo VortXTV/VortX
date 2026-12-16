@@ -2212,14 +2212,26 @@ struct SourceIndexTorrentContractTests {
         expect(noAddonMerged.first(where: { $0.id == SourceIndexClient.groupID })?.streams.count == 2,
                "with no add-on overlap both pooled torrents remain (pass-through unchanged)")
 
-        // The worker also serves an optional `source_tag`. It is decoded, sanitized, and folded ONLY into the
-        // parse text (never the visible name), and it is empty for every row current fleets contribute.
-        let taggedRow = SourceIndexClient.PooledSource(kind: "torrent", id: lower, quality: "Other", sizeBytes: 0,
-                                                       seeders: 0, corroboration: 2, sourceTag: "BluRay Remux")
-        let taggedServed = SourceIndexClient.streams(from: [taggedRow], capabilities: .torrentOnly)
-        expect(taggedServed.first?.name == "Singularity"
-               && (taggedServed.first?.description ?? "").contains("BluRay Remux"),
-               "a served source tag folds into the parse text but never becomes the visible row name")
+        // Both the name and description feed the ranker. Free-form tags must change neither.
+        let taggedResponse = Data("""
+        {"sources":[
+          {"kind":"torrent","id":"\(lower)","corroboration":2,"sourceTag":"Instant RD"},
+          {"kind":"torrent","id":"\(secondHash)","corroboration":2,"quality":"1080p","sizeBytes":2684354560,
+           "seeders":47,"providers":["rd"],"sourceTag":"4K BluRay Remux cached 99 GB"}
+        ]}
+        """.utf8)
+        let taggedServed = SourceIndexClient.streams(
+            from: SourceIndexClient.pooledSources(fromResponseData: taggedResponse),
+            capabilities: .init(canPlayDirectHTTP: false, hasUsenet: false, debridProviders: ["rd"])
+        )
+        expect(taggedServed.compactMap(\.infoHash) == [secondHash, lower],
+               "a free-form tag alone cannot promote a pooled row ahead of measured metadata")
+        expect(taggedServed.first(where: { $0.infoHash == lower }) == CoreStream(
+            name: "Singularity", description: "Singularity source", infoHash: lower
+        ), "an Instant RD tag cannot supply a cache marker on a pooled torrent")
+        expect(taggedServed.first(where: { $0.infoHash == secondHash }) == CoreStream(
+            name: "Singularity · RD", description: "1080p 2.50 GB 👤 47 Singularity source", infoHash: secondHash
+        ), "only bounded metadata and the configured provider hint reach the ranker")
 
         // ---- All-kind CONTRIBUTION shapes + client-side credential strip ----
         let contributionGroups = [CoreStreamSourceGroup(id: "g", addon: "addon", streams: [

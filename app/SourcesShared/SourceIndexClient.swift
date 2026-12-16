@@ -311,16 +311,13 @@ enum SourceIndexClient {
     }
 
     /// One corroborated source the pool returns for SERVE. `id` matches the descriptor id space.
+    /// Leave free-form source tags out of the decoded model. The ranker reads the row's
+    /// name and description for cache markers, quality and other release metadata.
     struct PooledSource: Decodable, Sendable {
         let kind: String?
         let id: String?
         let quality: String?
         let sizeBytes: Int64?
-        /// An optional display tag the worker stores (`source_tag`). Sanitized, display-only, and empty for
-        /// every row current fleets contribute (the client Descriptor carries no tag). Decoded so a future
-        /// tag is not silently dropped and so `streams(from:)` can fold any quality token it carries into the
-        /// row's parse text. Never rendered as a visible name -- the row's shown label stays neutral.
-        let sourceTag: String?
         let seeders: Int?
         let corroboration: Int?   // number of distinct witnesses; the worker only returns >= its quarantine floor
         /// The debrid providers (rd/tb/pm/ad) confirmed to have this source cached. Used to boost/badge a row
@@ -328,12 +325,11 @@ enum SourceIndexClient {
         let providers: [String]?
 
         init(kind: String?, id: String?, quality: String?, sizeBytes: Int64?, seeders: Int?,
-             corroboration: Int?, providers: [String]? = nil, sourceTag: String? = nil) {
+             corroboration: Int?, providers: [String]? = nil) {
             self.kind = kind
             self.id = id
             self.quality = quality
             self.sizeBytes = sizeBytes
-            self.sourceTag = sourceTag
             self.seeders = seeders
             self.corroboration = corroboration
             self.providers = providers
@@ -1179,7 +1175,7 @@ enum SourceIndexClient {
     /// user's own add-on and LAN sources enter through their existing groups and are unaffected. Fail-soft.
     ///
     /// EVERY pooled field is UNTRUSTED contributor data. Quality is forced through the closed vocabulary, size
-    /// and seeders are clamped, the source tag is charset-stripped, and the provider hint is shown only for a
+    /// and seeders are clamped, and the provider hint is shown only for a
     /// provider THIS requester has -- so an adversarial response can never inject arbitrary text into a row and
     /// the pool's provider claim never fabricates a cached badge (the own-key cache-check stays the authority).
     ///
@@ -1223,26 +1219,17 @@ enum SourceIndexClient {
     ///     parser reads back ("2.35 GB" / "850 MB"),
     ///   - seeders (torrent only) are clamped and printed as the "👤 N" token the ranker parses,
     ///   - the provider hint lists only debrid SERVICE codes (rd/tb/pm/ad -- never an add-on name) the requester
-    ///     actually has configured, so it can never claim a source the user cannot reach,
-    ///   - the source tag is charset-stripped, length-bounded, and folded ONLY into the parse text, never shown
-    ///     as a visible name (the row's shown label stays the neutral "Singularity").
+    ///     actually has configured, so it can never claim a source the user cannot reach.
     static func pooledDisplay(for src: PooledSource,
                               requesterProviders: Set<String>) -> (name: String, description: String, hasMetadata: Bool) {
         let resolution = pooledResolutionToken(src.quality)
         let size = pooledSizeText(src.sizeBytes)
         let seeders = pooledSeedersText(kind: src.kind, seeders: src.seeders)
         let providerHint = pooledProviderHint(providers: src.providers, requester: requesterProviders)
-        let tag = pooledSourceTag(src.sourceTag)
+        let hasMetadata = resolution != nil || size != nil || seeders != nil || providerHint != nil
 
-        let hasMetadata = resolution != nil || size != nil || seeders != nil
-            || providerHint != nil || tag != nil
-
-        // Visible title line: neutral brand plus, when present, the requester-reachable provider hint. Never the
-        // untrusted tag or the raw pooled quality string.
         let name = providerHint.map { "Singularity · \($0)" } ?? "Singularity"
-        // Parse-only text StreamRanking reads for the resolution badge, size line, and seeder-aware ranking. The
-        // sanitized tag is folded in here (parse layer only) so any quality token it carries still classifies.
-        let description = ([resolution, size, seeders, tag].compactMap { $0 } + ["Singularity source"])
+        let description = ([resolution, size, seeders].compactMap { $0 } + ["Singularity source"])
             .joined(separator: " ")
         return (name, description, hasMetadata)
     }
@@ -1283,17 +1270,6 @@ enum SourceIndexClient {
             .intersection(requester)
         guard !matched.isEmpty else { return nil }
         return matched.sorted().map { $0.uppercased() }.joined(separator: " · ")
-    }
-
-    /// A sanitized, length-bounded source tag, or nil when empty. Charset-stripped to the stored vocabulary the
-    /// worker uses, so no punctuation, emoji, or credential-shaped text survives into the parse layer.
-    static func pooledSourceTag(_ tag: String?) -> String? {
-        guard let trimmed = tag?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
-        let safe = trimmed
-            .replacingOccurrences(of: "[^A-Za-z0-9 ._-]", with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespaces)
-        guard !safe.isEmpty else { return nil }
-        return String(safe.prefix(48))
     }
 
     /// The requester's configured debrid providers, mapped to the pool's provider codes (rd/tb/pm/ad). Used only
