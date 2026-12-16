@@ -561,3 +561,58 @@ test("received discovery order and visibility are read-only, bound to the exact 
   assert.ok(f.requests.every(url => !url.includes("private-two/")), "both copies of the hidden row stay unfetched");
   assert.equal(f.local.values.get(spotlight), "{invalid");
 });
+
+test("Home reveals buffered titles first, then advances by the unfiltered count with retry", async () => {
+  const f = await setup(["one"]);
+  f.addons[0].manifest.catalogs[0].extraSupported = ["skip"];
+  f.replies.set("one", { metas: [null, item("0"), ...Array.from({ length: 33 }, (_, i) => item(String(i)))] });
+  await f.load();
+  const body = f.el("rail-body-0");
+  const more = () => body.querySelector(".catalog-more");
+  const cards = () => body.querySelectorAll("a.poster");
+  const first = cards()[0];
+  assert.equal(cards().length, 30);
+  more().click();
+  await flush();
+  assert.equal(cards().length, 33);
+  assert.equal(f.requests.length, 1);
+  f.replies.delete("one");
+  more().click();
+  await flush();
+  assert.match(more().textContent, /Retry/);
+  f.replies.set("one", { metas: [item("0"), item("33")] });
+  more().click();
+  await flush();
+  assert.equal(cards().length, 34);
+  assert.equal(first, cards()[0]);
+  more().click();
+  await flush();
+  assert.equal(more(), null);
+  assert.deepEqual(f.requests.slice(1).map(url => url.split("/").pop()), ["skip=35.json", "skip=35.json", "skip=37.json"]);
+});
+
+test("an unavailable first rail stays retryable and a replaced owner cannot append or send again", async () => {
+  const f = await setup(["one"]);
+  f.addons[0].manifest.catalogs[0].extra = [{ name: "skip" }];
+  f.replies.delete("one");
+  await f.load();
+  const body = f.el("rail-body-0");
+  const retry = body.querySelector(".catalog-more");
+  assert.equal(retry.textContent, "Retry");
+  f.replies.set("one", { metas: [item("one")] });
+  retry.click();
+  await flush();
+  assert.equal(f.requests[0], f.requests[1]);
+  assert.equal(f.pin(0).hidden, false);
+  const held = deferred();
+  f.replies.set("one", held.promise);
+  const more = body.querySelector(".catalog-more");
+  more.click(); more.click();
+  assert.equal(f.requests.length, 3);
+  f.local.values.set(active, "other");
+  held.resolve({ metas: [item("late")] });
+  await flush();
+  assert.doesNotMatch(body.textContent, /late/);
+  more.click();
+  assert.equal(f.requests.length, 3);
+});

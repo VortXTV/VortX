@@ -1,6 +1,6 @@
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
-import { catalogRefs, detailMeta, fetchCatalog, type CatalogRef } from "../lib/addon";
+import { catalogRefs, detailMeta, catalogPages, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { icon } from "../lib/icons";
@@ -102,7 +102,17 @@ function continueWatchingRail(): string {
     </section>`;
 }
 
-/** Fetch each catalog and paint its rail; bad add-ons leave an empty rail rather than failing Home. */
+/** Keep directional focus only if the old paging action still owns it at settlement. */
+export function updatePageAction(wrap: HTMLElement, html: string, grid: HTMLElement, appended: number): void {
+  const focused = document.activeElement && document.activeElement === wrap.querySelector("button");
+  wrap.innerHTML = html;
+  if (!focused) return;
+  const cards = grid.querySelectorAll<HTMLElement>("a.poster");
+  const target = appended ? cards[cards.length - appended] : wrap.querySelector("button") ?? cards[cards.length - 1];
+  target?.focus();
+}
+
+/** Each rail owns a cursor and an independent retry. Only a viewer action requests a later page. */
 export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonOrder> & {
   layout?: ReturnType<typeof catalogLayout>;
 } = addonOrder(addons, "catalog", "home")): Promise<void> {
@@ -112,7 +122,8 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
   // Only the rails change order. Keep metadata fallbacks in enabled installation order.
   const enabled = new Set(order.addons);
   const metadata = order.bound ? addons.filter(addon => enabled.has(addon)) : [];
-  const current = () => generation === boardGeneration && order.current();
+  const route = globalThis.location?.hash;
+  const current = () => generation === boardGeneration && globalThis.location?.hash === route && order.current();
   const retire = () => {
     if (generation !== boardGeneration) return;
     disposeFeatured();
@@ -136,21 +147,51 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
     refs.map(async (ref, i) => {
       const body = document.getElementById(`rail-body-${i}`);
       if (!body || !current()) return;
-      const rows = await fetchCatalog(ref);
-      if (!current() || document.getElementById(`rail-body-${i}`) !== body) return;
-      const section = body.closest(".rail-section");
-      const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type))
-        .map(item => detailMeta(item, item.type, item.id)).filter(item => item !== null);
-      if (!metas.length) {
-        board.omit(i);
-        section?.classList.add("rail-empty");
-        body.innerHTML = "";
-        return;
+      const pages = catalogPages(ref);
+      const mounted = () => current() && document.getElementById("rail-body-" + i) === body &&
+        !order.layout?.hidden.has(i) && !isRailHidden(railKey(ref));
+      const pending: MetaItem[] = [];
+      let painted = false;
+      async function advance(pressed?: HTMLButtonElement) {
+        if (!mounted() || !body || (pressed && pressed.parentNode !== body)) return;
+        if (!pending.length) {
+          const rows = await pages.read(mounted);
+          if (!rows || !mounted()) return;
+          const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type))
+            .map(item => detailMeta(item, item.type, item.id)).filter(item => item !== null);
+          if (!painted && metas.length) board.offer(i, metas);
+          for (const meta of metas) pending.push(meta);
+        }
+        const focused = pressed && document.activeElement === pressed;
+        pressed?.remove();
+        const html = pending.splice(0, 30).map(item => posterCard(item)).join("");
+        if (!painted) {
+          body.innerHTML = html;
+          painted = !!html;
+        } else if (html) {
+          const batch = document.createElement("div");
+          batch.innerHTML = html;
+          const cards = Array.from(batch.children);
+          cards.forEach(card => body.appendChild(card));
+          if (focused) (cards[0] as HTMLElement)?.focus();
+        }
+        if (!painted) board.omit(i);
+        if (pending.length || !pages.done) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "chip catalog-more";
+          button.textContent = pages.failed ? "Retry" : "Load more";
+          button.addEventListener("click", () => void advance(button));
+          body.appendChild(button);
+          if (focused && !html) button.focus();
+        } else if (!painted) {
+          body.closest(".rail-section")?.classList.add("rail-empty");
+        } else if (focused && !html) {
+          const cards = body.querySelectorAll<HTMLElement>("a.poster");
+          cards[cards.length - 1]?.focus();
+        }
       }
-      // Wrap posterCard so map's index isn't passed as the `progress` arg (which would draw a full
-      // progress track under every poster but the first).
-      body.innerHTML = metas.slice(0, 30).map((m) => posterCard(m)).join("");
-      board.offer(i, metas);
+      await advance();
     }),
   );
 }

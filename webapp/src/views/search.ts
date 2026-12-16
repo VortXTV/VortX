@@ -1,9 +1,9 @@
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
-import { fetchSearchPage, searchableRefs, type CatalogRef } from "../lib/addon";
+import { catalogPages, distinctTitles, fetchSearchPage, searchableRefs } from "../lib/addon";
 import { discoverTypes } from "./discover";
 import { escapeHtml } from "../lib/dom";
-import { posterCard } from "./board";
+import { posterCard, updatePageAction } from "./board";
 import { addRecentSearch, recentSearches } from "../lib/store";
 
 // Search: query the searchable catalogs across installed add-ons and show a merged poster grid. The
@@ -30,22 +30,12 @@ export function renderSearchShell(host: HTMLElement, query: string): void {
     </div>`;
 }
 
-// Paging across the searchable catalogs for the active query, mirroring views/discover: each catalog
-// advances its own skip (so there are no gaps regardless of page size), a catalog is exhausted on an
-// empty page OR when it returns the same first item as its previous page (a search add-on that ignores
-// `skip` would otherwise loop), `seen` de-dupes across pages + catalogs, and a new query (or any new
-// loadSearch) bumps the token + replaces the object so a stale in-flight page is discarded.
+// A repeated provider page ends only that source. Merge titles across sources separately.
 let searchReqToken = 0;
-interface SearchRefPage {
-  ref: CatalogRef;
-  skip: number;
-  done: boolean;
-  lastFirstId?: string;
-}
 interface SearchPaging {
   token: number;
   query: string;
-  refs: SearchRefPage[];
+  refs: ReturnType<typeof catalogPages>[];
   seen: Set<string>;
   loading: boolean;
   current: () => boolean;
@@ -65,33 +55,17 @@ function searchOrder(addons: Addon[]) {
 
 /** Fetch the next page from every not-yet-exhausted searchable catalog; return only the fresh metas. */
 async function fetchPage(p: SearchPaging): Promise<MetaItem[]> {
-  const active = p.refs.filter((r) => !r.done);
-  const results = await Promise.all(
-    active.map(async (r) => ({ r, metas: await fetchSearchPage(r.ref, p.query, r.skip) })),
-  );
-  if (p !== paging || p.token !== searchReqToken) return []; // superseded by a newer query
-  const fresh: MetaItem[] = [];
-  for (const { r, metas } of results) {
-    const firstId = metas[0]?.id;
-    if (!metas.length || (firstId !== undefined && firstId === r.lastFirstId)) {
-      r.done = true;
-      continue;
-    }
-    r.lastFirstId = firstId;
-    r.skip += metas.length;
-    for (const m of metas) {
-      if (p.seen.has(m.id)) continue;
-      p.seen.add(m.id);
-      fresh.push(m);
-    }
-  }
-  return fresh;
+  const retry = p.refs.some(page => page.failed);
+  const active = p.refs.filter(page => !page.done && (!retry || page.failed));
+  const results = await Promise.all(active.map(page => page.read(p.current)));
+  if (!p.current()) return [];
+  return distinctTitles(results.flatMap(items => items ?? []), p.seen);
 }
 
 /** A "Load more" button while any searchable catalog still has pages; empty once all are exhausted. */
 function moreButton(p: SearchPaging): string {
   return p.refs.some((r) => !r.done)
-    ? `<button class="chip search-more" data-action="search-more">Load more</button>`
+    ? `<button class="chip search-more" data-action="search-more">${p.refs.some(page => page.failed) ? "Retry" : "Load more"}</button>`
     : "";
 }
 
@@ -107,13 +81,15 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
   grid.innerHTML = `<p class="muted">Searching for “${escapeHtml(query)}”…</p>`;
   if (wrap) wrap.innerHTML = "";
   const { refs, custom, current } = searchOrder(addons);
+  const route = globalThis.location?.hash;
   const p: SearchPaging = {
     token,
     query,
-    refs: refs.map((ref) => ({ ref, skip: 0, done: false })),
+    refs: refs.map(ref => catalogPages(ref, query)),
     seen: new Set<string>(),
     loading: true,
-    current,
+    current: () => token === searchReqToken && document.getElementById("search-grid") === grid &&
+      globalThis.location?.hash === route && current(),
     grid,
   };
   paging = p;
@@ -129,30 +105,12 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
   let next = 0;
   await Promise.all(
     p.refs.map(async (r, index) => {
-      let metas: MetaItem[] = [];
-      try {
-        metas = await fetchSearchPage(r.ref, p.query, 0);
-      } catch {
-        metas = [];
-      }
-      if (p !== paging || token !== searchReqToken || document.getElementById("search-grid") !== grid) return;
-      if (!p.current()) {
-        grid.textContent = "Add-ons changed. Search again to refresh.";
-        return;
-      }
-      if (!metas.length) r.done = true;
-      else {
-        r.lastFirstId = metas[0]?.id;
-        r.skip += metas.length;
-      }
+      const metas = await r.read(p.current);
+      if (!metas || !p.current()) return;
       ready.set(custom ? index : next, metas);
       const fresh: MetaItem[] = [];
       while (ready.has(next)) {
-        for (const meta of ready.get(next)!) {
-          if (p.seen.has(meta.id)) continue;
-          p.seen.add(meta.id);
-          fresh.push(meta);
-        }
+        fresh.push(...distinctTitles(ready.get(next)!, p.seen));
         ready.delete(next++);
       }
       if (fresh.length) {
@@ -163,10 +121,13 @@ export async function loadSearch(addons: Addon[], query: string, record = true):
         grid.insertAdjacentHTML("beforeend", fresh.map(item => posterCard(item)).join(""));
       }
       settled++;
-      if (settled === p.refs.length && !painted) {
+      if (settled === p.refs.length && !painted && !p.refs.some(page => page.failed)) {
         grid.innerHTML = `<p class="muted">No results for “${escapeHtml(query)}”.</p>`;
       }
-      if (settled === p.refs.length) p.loading = false;
+      if (settled === p.refs.length) {
+        p.loading = false;
+        if (!painted && p.refs.some(page => page.failed)) grid.textContent = "Could not load search results.";
+      }
       if (wrap && !p.loading) wrap.innerHTML = moreButton(p);
     }),
   );
@@ -181,9 +142,14 @@ export async function loadMoreSearch(): Promise<void> {
   p.loading = false;
   if (p !== paging || p.token !== searchReqToken || !p.current()) return; // a new query superseded this page
   if (document.getElementById("search-grid") !== p.grid) return;
-  if (fresh.length) p.grid.insertAdjacentHTML("beforeend", fresh.map(item => posterCard(item)).join(""));
+  if (fresh.length) {
+    if (!p.grid.querySelector("a.poster")) p.grid.innerHTML = "";
+    p.grid.insertAdjacentHTML("beforeend", fresh.map(item => posterCard(item)).join(""));
+  } else if (!p.seen.size && p.refs.every(page => page.done)) {
+    p.grid.textContent = "No results.";
+  }
   const wrap = document.getElementById("search-more-wrap");
-  if (wrap) wrap.innerHTML = moreButton(p);
+  if (wrap) updatePageAction(wrap, moreButton(p), p.grid, fresh.length);
 }
 
 // --- As-you-type suggestions --------------------------------------------------------------------

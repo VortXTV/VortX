@@ -236,6 +236,50 @@ function validMetas(list: unknown): MetaItem[] {
   );
 }
 
+/** A provider cursor belongs to one catalogue selection, including its query. The protocol counts
+ * raw entries, while end detection counts distinct typed titles, before any local visibility filter. */
+export function catalogPages(ref: CatalogRef, query?: string) {
+  const supportsSkip = ref.def.extra?.some(e => e.name === "skip") || ref.def.extraSupported?.includes("skip");
+  const seen = new Set<string>();
+  let skip = 0, loading = false, failed = false, done = false;
+  return {
+    get done() { return done; },
+    get failed() { return failed; },
+    async read(current: () => boolean): Promise<MetaItem[] | null> {
+      if (loading || done || !current()) return null;
+      loading = true;
+      const extra: Record<string, string | number> = {};
+      if (query !== undefined) extra.search = query;
+      if (skip) extra.skip = skip;
+      try {
+        const data = await fetchJson<CatalogResponse>(catalogUrl(ref, Object.keys(extra).length ? extra : undefined));
+        if (!current()) return null;
+        if (!Array.isArray(data?.metas)) { failed = true; return []; }
+        const fresh = distinctTitles(validMetas(data.metas), seen);
+        failed = false;
+        skip += data.metas.length;
+        done = !supportsSkip || !fresh.length || !Number.isSafeInteger(skip);
+        if (done) seen.clear();
+        return fresh;
+      } catch {
+        if (!current()) return null;
+        failed = true;
+        return [];
+      } finally { loading = false; }
+    },
+  };
+}
+
+export function distinctTitles(items: MetaItem[], seen: Set<string>): MetaItem[] {
+  return items.filter(item => {
+    if (!item.id.trim() || typeof item.type !== "string" || !item.type.trim()) return false;
+    const key = JSON.stringify([item.type, item.id]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 /** Fetch one catalog page's meta items (empty array on failure so one bad add-on never breaks Home). */
 export async function fetchCatalog(ref: CatalogRef, skip = 0): Promise<MetaItem[]> {
   const url = catalogUrl(ref, skip > 0 ? { skip } : undefined);

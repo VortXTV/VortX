@@ -63,7 +63,7 @@ export function personaliseBoard(
     pins.forEach((pin, i) => {
       if (!pin) return;
       const index = featured.indexOf(catalogs[i]);
-      pin.hidden = false;
+      pin.hidden = !listed.has(catalogs[i]);
       pin.disabled = index < 0 && featured.length >= 3;
       pin.setAttribute("aria-pressed", String(index >= 0));
       pin.textContent = index < 0 ? "Feature" : `Featured ${index + 1}`;
@@ -171,6 +171,10 @@ export function personaliseBoard(
     omit,
     offer(i: number, rows: MetaItem[]) {
       if (viewer && !current()) return;
+      if (pins[i] && !listed.has(catalogs[i])) {
+        listed.add(catalogs[i]);
+        controls();
+      }
       const art = rows.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5);
       if (!art.length) return;
       available.set(catalogs[i], art);

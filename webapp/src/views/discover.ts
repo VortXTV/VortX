@@ -1,11 +1,11 @@
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
-import { catalogRefs, fetchCatalog, type CatalogRef } from "../lib/addon";
+import { catalogRefs, catalogPages, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { isLiveType } from "../lib/liveGuide";
 import { guideAddress } from "./discoverGuide";
-import { mountFeatured, posterCard } from "./board";
+import { mountFeatured, posterCard, updatePageAction } from "./board";
 import { dismissDiscoverPreview, previewAccess, showDiscoverPreview } from "./discoverPreview";
 
 // Discover: browse ONE catalog at a time, matching the app. A featured hero, a content-type switch, the
@@ -47,11 +47,8 @@ let reqToken = 0;
 
 interface CatState {
   ref: CatalogRef;
-  skip: number;
-  done: boolean;
-  loading: boolean;
-  lastFirstId?: string;
-  seen: Set<string>;
+  pages: ReturnType<typeof catalogPages>;
+  grid: HTMLElement;
   token: number;
   canPreview: () => boolean;
   canGuide: () => boolean;
@@ -116,7 +113,7 @@ async function loadSelectedCatalog(): Promise<void> {
   const ref = refs.find((r) => catalogKey(r) === curKey) ?? refs[0];
   const grid = document.getElementById("discover-grid");
   const wrap = document.getElementById("discover-more-wrap");
-  if (!ref) {
+  if (!grid || !ref) {
     if (grid) grid.innerHTML = `<p class="muted">No catalogs for this type. Add a catalog add-on.</p>`;
     if (wrap) wrap.innerHTML = "";
     return;
@@ -125,36 +122,21 @@ async function loadSelectedCatalog(): Promise<void> {
   // exact installation and a single selected catalogue, including on later pages.
   const live = isLiveType(ref.def.type) && refs.filter(r => catalogKey(r) === curKey).length === 1
     ? addonOrder([ref.addon], "catalog") : null;
+  const route = globalThis.location?.hash;
   const state: CatState = {
-    ref, skip: 0, done: false, loading: false, seen: new Set<string>(), token,
+    ref, grid, pages: catalogPages(ref), token,
     canPreview: previewAccess(ref.addon.transportUrl),
     // The default Discover URL may render a different first available type. previewAccess
     // checks the original route independently, including changes before the next render.
     canGuide: () => !!live?.addons.includes(ref.addon) && live.current() && order.current() &&
       curType === ref.def.type && catalogKey(ref) === curKey,
-    current: order.current,
+    current: () => token === reqToken && globalThis.location?.hash === route &&
+      document.getElementById("discover-grid") === grid && order.current(),
   };
   cat = state;
-  const metas = await fetchCatalog(ref, 0);
-  if (token !== reqToken || !grid || document.getElementById("discover-grid") !== grid) return; // the owned surface may have been replaced
-  if (!state.current()) {
-    grid.textContent = "Add-ons changed. Reopen Discover to refresh.";
-    if (wrap) wrap.innerHTML = "";
-    return;
-  }
-  const fresh = dedupe(metas, state);
-  state.skip = metas.length;
-  state.lastFirstId = metas[0]?.id;
-  if (!metas.length) state.done = true;
-  if (!fresh.length) {
-    grid.innerHTML = `<p class="muted">No titles in this catalog yet.</p>`;
-    if (wrap) wrap.innerHTML = "";
-    return;
-  }
-  grid.innerHTML = "";
-  appendCards(grid, fresh, state);
-  if (wrap) wrap.innerHTML = state.done ? "" : moreButton();
-  mountFeatured(fresh.filter((m) => Boolean(httpUrl(m.background) || httpUrl(m.poster))).slice(0, 5));
+  grid.innerHTML = gridSkeleton();
+  if (wrap) wrap.innerHTML = "";
+  await loadMoreDiscover();
 }
 
 /** Select a catalog chip (no route change): update the selection + reload its grid. */
@@ -164,34 +146,31 @@ export async function selectDiscoverCatalog(key: string): Promise<void> {
   document
     .querySelectorAll<HTMLElement>(".catalog-switch .chip")
     .forEach((c) => c.classList.toggle("selected", c.dataset.key === key));
-  const grid = document.getElementById("discover-grid");
-  if (grid) grid.innerHTML = gridSkeleton();
   await loadSelectedCatalog();
 }
 
 /** Append the selected catalog's next page (the Load more click handler). */
 export async function loadMoreDiscover(): Promise<void> {
   const state = cat;
-  if (!state || state.loading || state.done || state.token !== reqToken || !state.current()) return;
-  state.loading = true;
-  const metas = await fetchCatalog(state.ref, state.skip);
-  state.loading = false;
-  if (state !== cat || state.token !== reqToken || !state.current()) return; // superseded
-  const firstId = metas[0]?.id;
-  // Exhausted when a page is empty or repeats its first item (a skip-ignoring add-on).
-  if (!metas.length || (firstId !== undefined && firstId === state.lastFirstId)) {
-    state.done = true;
-    const wrap = document.getElementById("discover-more-wrap");
+  if (!state) return;
+  const fresh = await state.pages.read(state.current);
+  if (state !== cat || state.token !== reqToken || state.grid !== document.getElementById("discover-grid")) return;
+  const { grid, pages } = state;
+  const wrap = document.getElementById("discover-more-wrap");
+  if (!state.current()) {
     if (wrap) wrap.innerHTML = "";
     return;
   }
-  state.lastFirstId = firstId;
-  state.skip += metas.length;
-  const fresh = dedupe(metas, state);
-  const grid = document.getElementById("discover-grid");
-  if (grid && fresh.length) appendCards(grid, fresh, state);
-  const wrap = document.getElementById("discover-more-wrap");
-  if (wrap) wrap.innerHTML = state.done ? "" : moreButton();
+  if (!fresh) return;
+  const initial = !grid.querySelector(".discover-card");
+  if (initial) grid.innerHTML = "";
+  if (fresh.length) {
+    appendCards(grid, fresh, state);
+    if (initial) mountFeatured(fresh.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5));
+  } else if (initial) {
+    grid.textContent = pages.failed ? "Could not load this catalog." : "No titles in this catalog yet.";
+  }
+  if (wrap) updatePageAction(wrap, pages.done ? "" : moreButton(pages.failed), grid, fresh.length);
 }
 
 /** Keep the ordinary poster link and the optional preview as sibling controls. */
@@ -222,19 +201,8 @@ function appendCards(grid: HTMLElement, items: MetaItem[], state: CatState): voi
   }
 }
 
-/** Keep only items not already shown for this catalog. */
-function dedupe(metas: MetaItem[], state: CatState): MetaItem[] {
-  const fresh: MetaItem[] = [];
-  for (const m of metas) {
-    if (state.seen.has(m.id)) continue;
-    state.seen.add(m.id);
-    fresh.push(m);
-  }
-  return fresh;
-}
-
-function moreButton(): string {
-  return `<button class="chip discover-more" data-action="discover-more">Load more</button>`;
+function moreButton(failed: boolean): string {
+  return `<button class="chip discover-more" data-action="discover-more">${failed ? "Retry" : "Load more"}</button>`;
 }
 
 function titleCase(value: string): string {

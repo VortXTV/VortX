@@ -53,7 +53,7 @@ host.id = "main";
 document.body.appendChild(host);
 const addon = { transportUrl: "https://catalog.invalid/private/manifest.json", manifest: {
   id: "catalog", name: "Catalog", resources: ["catalog"], catalogs: [
-    { type: "movie", id: "recent" }, { type: "movie", id: "next" }, { type: "series", id: "shows" },
+    { type: "movie", id: "recent", extra: [{ name: "skip" }] }, { type: "movie", id: "next" }, { type: "series", id: "shows", extraSupported: ["skip"] },
   ],
 } };
 const film = {
@@ -101,6 +101,53 @@ afterEach(() => {
   for (const field of ["kids", "restricted", "nativeBinding", "badgeAccount"]) delete activeProfile()[field];
   store.setNativeAccountProjection(null);
   document.activeElement = document.body;
+});
+
+test("Discover retries an identical offset, keeps typed overlaps, and retires a reordered repeat", async () => {
+  const b = { ...film, id: "b" }, series = { ...film, type: "series" };
+  await setup([film, null, b, film]);
+  const more = () => document.getElementById("discover-more-wrap").textContent;
+  assert.equal(triggers().length, 2);
+  const responses = [new Response("", { status: 503 }), Response.json({ metas: [film, series] }),
+    Response.json({ metas: [b, film] })];
+  globalThis.fetch = async url => { requests.push(url); return responses.shift(); };
+  await loadMoreDiscover();
+  assert.match(more(), /Retry/);
+  document.getElementById("discover-more-wrap").querySelector("button").focus();
+  await loadMoreDiscover();
+  assert.equal(document.activeElement, host.querySelectorAll("a.poster")[2]);
+  assert.equal(triggers().length, 3);
+  await loadMoreDiscover();
+  await loadMoreDiscover();
+  assert.equal(more(), "");
+  assert.equal(triggers().length, 3);
+  assert.deepEqual(requests.slice(1).map(url => url.split("/").pop()), ["skip=4.json", "skip=4.json", "skip=6.json"]);
+});
+
+test("Discover ignores concurrent end events and completions after a route or owner change", async () => {
+  for (const change of [() => { location.hash = "#/home"; },
+    () => { saved.set("vortx.web.activeProfile.v1", "missing"); }]) {
+    await setup();
+    const work = Promise.withResolvers();
+    globalThis.fetch = async url => { requests.push(url); return work.promise; };
+    const load = loadMoreDiscover();
+    await loadMoreDiscover();
+    change();
+    work.resolve(Response.json({ metas: [{ ...film, id: "late" }] }));
+    await load;
+    assert.equal(requests.length, 2);
+    assert.equal(host.querySelectorAll("a.poster").length, 1);
+    saved.delete("vortx.web.activeProfile.v1");
+  }
+});
+
+test("a catalogue without skip never sends a speculative offset", async () => {
+  await setup();
+  await selectDiscoverCatalog(host.querySelectorAll(".catalog-switch .chip")[1].dataset.key);
+  await loadMoreDiscover();
+  assert.equal(requests.length, 2);
+  assert.equal(document.getElementById("discover-more-wrap").textContent, "");
+  await selectDiscoverCatalog(host.querySelectorAll(".catalog-switch .chip")[0].dataset.key);
 });
 
 test("Preview is a separate action. Focus and return leave the loaded grid, scroll, media, storage and route alone", async () => {
@@ -464,7 +511,7 @@ const channel = { type: "tv", id: "ch:1/east", name: "East & West" };
 const station = (path) => ({
   transportUrl: "https://tv.invalid/" + path + "/manifest.json",
   manifest: { id: "shared", name: "Live", resources: ["catalog", { name: "meta", types: ["tv"], idPrefixes: ["ch:"] }],
-    catalogs: [{ id: "news", type: "tv", name: "News" }] },
+    catalogs: [{ id: "news", type: "tv", name: "News", extraSupported: ["skip"] }] },
 });
 const guides = () => host.querySelectorAll(".discover-guide-trigger");
 const settle = () => new Promise(resolve => setImmediate(resolve));

@@ -61,7 +61,7 @@ const host = document.body.appendChild(document.createElement("main"));
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const installed = "vortx.web.addons.v1";
 const make = (name, type="movie") => ({ transportUrl: "https://" + name + ".invalid/secret-" + name + "/manifest.json",
-  manifest: { id: "shared", name, resources:["catalog","stream","meta"], catalogs:[{id:name, name, type, extraSupported:["search"]}] } });
+  manifest: { id: "shared", name, resources:["catalog","stream","meta"], catalogs:[{id:name, name, type, extraSupported:["search","skip"]}] } });
 const A = make("Alpha"), B = make("Bravo","series"), C = make("Charlie","tv");
 const base = [A, B, C];
 const allow = list => saved.set(installed, JSON.stringify(list.map(a=>a.transportUrl)));
@@ -915,4 +915,35 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
   assert.equal(fresh(-1)?.label,"Current");
   allow([A, B]);
   assert.equal(fresh(-1), undefined, "uninstalling a provider immediately retires the line-up");
+});
+
+test("Search tracks progress per source and only retries the failed offset", async () => {
+  arrange();
+  renderSearchShell(host, "sample");
+  const fetch = globalThis.fetch;
+  const calls = [];
+  const pages = {
+    alpha: [["a", "b"], null, ["a", "c"], ["c", "a"]],
+    bravo: [["a"], ["a"]],
+    charlie: [[]],
+  };
+  globalThis.fetch = async url => {
+    const key = new URL(url).hostname.split(".")[0];
+    calls.push([key, new URL(url).pathname.split("/").pop()]);
+    const page = pages[key].shift();
+    return page ? Response.json({ metas: page.map(id => ({ id, type: "movie", name: id })) }) : new Response("", { status: 503 });
+  };
+  try {
+    await loadSearch(base, "sample", false);
+    await loadMoreSearch();
+    assert.match(find("#search-more-wrap").textContent, /Retry/);
+    await loadMoreSearch();
+    await loadMoreSearch();
+    await loadMoreSearch();
+    assert.equal(find("#search-grid").querySelectorAll("a").length, 3);
+    assert.equal(find("#search-more-wrap").textContent, "");
+    assert.deepEqual(calls.filter(r => r[0] === "alpha").map(r => r[1]),
+      ["search=sample.json", "search=sample&skip=2.json", "search=sample&skip=2.json", "search=sample&skip=4.json"]);
+    assert.equal(calls.length, 7);
+  } finally { globalThis.fetch = fetch; }
 });
