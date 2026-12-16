@@ -5,7 +5,7 @@ import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
 // Use the real settings, profile switch, storage and rendered controls. No account or device calls.
 const stubs = {
-  "../lib/account": `export const currentSession=()=>globalThis.session, accountSyncStatus=()=>({}),
+  "../lib/account": `export const currentSession=()=>globalThis.session, accountSyncStatus=()=>globalThis.syncStatus ?? {},
     signOut=()=>{throw Error("unexpected sign out")}, retryAccountSync=()=>{throw Error("unexpected sync")};`,
   "../lib/vault": "export const sessionOwner=()=>({revision:globalThis.revision});",
   "../lib/controllerInput": "export const connectedControllerFamily=()=>null;",
@@ -601,4 +601,48 @@ test("Offline downloads explains playback and backup limits without a save contr
   renderSettings(host);
   assert.match(get("[data-offline-status]").textContent, /TV/);
   document.documentElement.classList.remove("tv");
+});
+
+test("a protected sibling does not mask the selected adult's watch clock warning", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { projectNativeSync } = await import("./nativeSyncProjection.ts");
+  const { setNativeAccountProjection } = await import("./store.ts");
+  const doc = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url), "utf8")).cases[0].document;
+  const { ownerProfileId, scope, watches, profiles: rows } = doc.nativeSync;
+  const child = Object.keys(rows).find(id => id !== ownerProfileId);
+  rows[child].profile.parental = { kids: true };
+  Object.values(watches[ownerProfileId].log)[0].resume_at = Math.floor(Date.now() / 1000) + 90_000;
+  const view = projectNativeSync(doc, scope);
+  assert.equal(view.unsupported, true);
+  const notice = () => get("[data-account-sync-status]").textContent;
+  try {
+    globalThis.session = account;
+    globalThis.syncStatus = { projectionPending: view.unsupported };
+    profiles.setNativeProfiles(scope, view.profiles.map(p => ({ ...p, look: {}, restricted: p.kids })));
+    setNativeAccountProjection(view);
+    profiles.setActiveProfile(ownerProfileId);
+    renderSettings(host);
+    assert.match(notice(), /Account update received/);
+    assert.match(notice(), /watch history is dated in the future/);
+    // Remove the restriction and switch before the next full Settings render.
+    rows[child].profile.parental = { kids: false };
+    const opened = projectNativeSync(doc, scope);
+    profiles.setNativeProfiles(scope, opened.profiles.map(p => ({ ...p, look: {}, restricted: false })));
+    setNativeAccountProjection(opened);
+    profiles.setActiveProfile(child);
+    assert.doesNotMatch(notice(), /watch history/);
+    profiles.setActiveProfile(ownerProfileId);
+    assert.match(notice(), /watch history is dated in the future/);
+    globalThis.syncStatus = { unavailable: true };
+    renderSettings(host);
+    assert.doesNotMatch(notice(), /watch history/);
+    globalThis.syncStatus = { projectionPending: true };
+    setNativeAccountProjection(null);
+    renderSettings(host);
+    assert.doesNotMatch(notice(), /watch history/);
+  } finally {
+    delete globalThis.syncStatus;
+    setNativeAccountProjection(null);
+    profiles.setNativeProfiles("", null);
+  }
 });

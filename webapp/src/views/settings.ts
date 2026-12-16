@@ -8,7 +8,7 @@ import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "..
 import { sessionOwner } from "../lib/vault";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
 import { sourcePreferenceEditor } from "../lib/sourcePreferences";
-import { exportBackup, importBackup } from "../lib/store";
+import { exportBackup, hasWatchClockWarning, importBackup } from "../lib/store";
 import { webReleaseMemory } from "../lib/usenetReleaseMemory";
 import {
   profiles,
@@ -311,15 +311,24 @@ function accountSyncMessage(): string {
   if (status.reconnectRequired) return "Sign out and sign in again to continue syncing. Changes queued on this browser are retained.";
   if (status.unavailable) return "Account data couldn’t be loaded. Select Sync now to retry. Existing data is preserved.";
   if (status.empty) return "This account doesn’t have an encrypted backup yet.";
-  if (status.projectionPending) return "Account update received. Supported browser data updates automatically; some native data or profile protections still require VortX.";
+  const clockNotice = hasWatchClockWarning()
+    ? "Some watch history is dated in the future. Check the date and time on your devices. Progress may appear out of order."
+    : "";
+  if (status.projectionPending) return "Account update received. Supported browser data updates automatically; some native data or profile protections still require VortX." +
+    (clockNotice ? " " + clockNotice : "");
+  if (clockNotice) return clockNotice;
   if (hasNativeProfiles()) return "Account updates apply automatically. Account Watchlist, trailer autoplay, direct-only links and performance settings sync with durable offline retries. Browser Save is local; other native profile-setting and playback edits stay queued pending compatible sync support. Metadata API keys sync independently.";
   return status.appliedVersion === undefined ? "Checking for account updates…" : "Account updates apply automatically while this page is active.";
 }
 
-if (typeof window !== "undefined") window.addEventListener("vortx:account-sync-changed", () => {
+function refreshAccountSyncMessage(): void {
   const label = host?.querySelector<HTMLElement>("[data-account-sync-status]");
   if (label) label.textContent = accountSyncMessage();
-});
+}
+if (typeof window !== "undefined") {
+  window.addEventListener("vortx:account-sync-changed", refreshAccountSyncMessage);
+  window.addEventListener("vortx:profile-changed", refreshAccountSyncMessage);
+}
 
 function metadataSection(mdblistKey: string, tmdbKey: string): string {
   const body =

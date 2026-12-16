@@ -6,6 +6,16 @@ import Security
 /// File errors carry private URLs and account paths in userInfo/localizedDescription. Keep only
 /// allowlisted domains, numeric codes, and a static stage while rethrowing the original error.
 enum VortxCheckpointDiagnostics {
+    // A newer clean merge clears an earlier hint in the same batch.
+    static func watchClockWarning(_ response: VortxJSON) -> Bool? {
+        guard response["ok"] == .bool(true), let event = response["events"]?.array?.first,
+              event["event"] == .string("native_sync_merged") else { return nil }
+        return event["watchOrderUnresolved"] == .bool(true)
+    }
+    static func reportWatchClock() {
+        VXProbe.log("native-sync", "watch_order=unresolved clock=ahead")
+    }
+
     enum Stage: String {
         case validate, retainExisting = "retain_existing", seal, createDirectory = "create_directory"
         case stageWrite = "stage_write", stageSync = "stage_sync", stageReadback = "stage_readback"
@@ -1679,7 +1689,11 @@ actor VortxNativeSession {
             guard allowNewAccount, legacy?.documents.isEmpty != false else { throw VortxNativeError.invalidSnapshot }
             runtime = try VortxNativeRuntime(abi: abi, ownerID: scope.ownerProfileID, ownerName: ownerName)
             try Self.bind(runtime, scope: scope)
-            for action in initialActions { try Self.apply(runtime, action: action) }
+            var clockWarning = false
+            for action in initialActions {
+                let response = try Self.apply(runtime, action: action)
+                clockWarning = VortxCheckpointDiagnostics.watchClockWarning(response) ?? clockWarning
+            }
             if let initialLegacyMaterial {
                 let outcome = try Self.validateLegacyReceipt(runtime, scope: scope, material: initialLegacyMaterial, baselineMaterial: legacyBaseline, abi: abi)
                 legacyReconciliation = outcome
@@ -1696,6 +1710,7 @@ actor VortxNativeSession {
                     else { try store.commit(bound, scope: scope) }
                 }
                 if let sourceAuthority { try sourceAuthority.withActive(commit) } else { try commit() }
+                if clockWarning { VortxCheckpointDiagnostics.reportWatchClock() }
             }
         }
     }
@@ -2444,9 +2459,11 @@ actor VortxNativeSession {
             }
         }
     }
-    private static func apply(_ runtime: VortxNativeRuntime, action: String) throws {
-        let result = try runtime.dispatch(action, now: UInt64(Date().timeIntervalSince1970))
-        guard try JSONDecoder().decode(VortxJSON.self, from: Data(result.utf8))["ok"] == .bool(true) else { throw VortxNativeError.invalidResponse }
+    @discardableResult private static func apply(_ runtime: VortxNativeRuntime, action: String) throws -> VortxJSON {
+        let result = try runtime.dispatch(action, now: UInt64(max(0, Date().timeIntervalSince1970)))
+        let response = try JSONDecoder().decode(VortxJSON.self, from: Data(result.utf8))
+        guard response["ok"] == .bool(true) else { throw VortxNativeError.invalidResponse }
+        return response
     }
     /// A never-backed account must win create-only publication before it owns a durable local
     /// checkpoint. This detached candidate has no writer lease, checkpoint or mounted session.
@@ -3041,12 +3058,14 @@ actor VortxNativeSession {
         }
         var installed = false
         defer { if !installed { candidate.close() } }
+        var watchClockWarning = false
         var results: [String] = []
         failureStage = "kernel_actions"
         for action in actions {
             let result = try candidate.dispatch(action, now: now)
             let value = try JSONDecoder().decode(VortxJSON.self, from: Data(result.utf8))
             guard value["ok"] == .bool(true) else { throw VortxNativeError.invalidResponse }
+            watchClockWarning = VortxCheckpointDiagnostics.watchClockWarning(value) ?? watchClockWarning
             results.append(result)
         }
         if let legacyMaterial {
@@ -3227,6 +3246,7 @@ actor VortxNativeSession {
                 invalidateScreens()
             }
             failureStage = nil
+            if value.watchClockWarning { VortxCheckpointDiagnostics.reportWatchClock() }
             return results
         }
         let uptime = ProcessInfo.processInfo.systemUptime
@@ -3276,6 +3296,7 @@ actor VortxNativeSession {
         let previous = runtime!; runtime = generic; hostPreferences = candidateHost; if hasHostChanges { hostPublicationCache = nil }; installed = true; previous.close()
         if try scope.validateSnapshot(old)["activeProfileId"] != state["activeProfileId"] { invalidateScreens() }
         failureStage = nil
+        if watchClockWarning { VortxCheckpointDiagnostics.reportWatchClock() }
         return results
     }
     /// The witness came from the complete existing sync/export pipeline after Save confirmation.

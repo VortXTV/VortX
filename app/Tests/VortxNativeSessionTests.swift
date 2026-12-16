@@ -1744,6 +1744,14 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
     }
 
     static func main() async throws {
+        let skewed: VortxJSON = .object(["event": .string("native_sync_merged"), "watchOrderUnresolved": .bool(true)])
+        func clock(_ event: VortxJSON, ok: Bool = true) -> Bool? {
+            VortxCheckpointDiagnostics.watchClockWarning(.object(["ok": .bool(ok), "events": .array([event])]))
+        }
+        precondition(clock(skewed) == true && clock(skewed, ok: false) == nil)
+        precondition(clock(.object(["event": .string("native_sync_merged")])) == false)
+        precondition(clock(.object(["event": .string("native_sync_merged"), "watchOrderUnresolved": .string("true")])) == false)
+        precondition(clock(.object(["event": .string("progress"), "watchOrderUnresolved": .bool(true)])) == nil)
 #if canImport(VortxEngine) && VORTX_ENGINE_STATE_BRIDGE
         if CommandLine.arguments.contains("--server-edition") {
             try await editionResponseTests()

@@ -57,6 +57,7 @@ internal class NativeOwnerHistorySessionAdapter private constructor(
             beforePersist()
             val next = coordinator.commit(candidate, hostPreferences)
             accepted = next; acceptSelection(candidate.fence); installed = true
+            if (candidate.watchClockWarning) VortxNativeSession.reportWatchClock()
             return next
         } finally {
             if (!installed && !candidate.close()) throw NativeOwnerHistoryCoordinator.Uncertain()
@@ -73,7 +74,7 @@ internal class NativeOwnerHistorySessionAdapter private constructor(
         override fun dispatch(action: String): String {
             usable()
             return OHJson.utf8(requireNotNull(staged) { "Owner history edits require a staged transaction" }
-                .dispatch(action.toByteArray(Charsets.UTF_8), System.currentTimeMillis() / 1000))
+                .dispatch(action.toByteArray(Charsets.UTF_8), ownerHistorySeconds()))
         }
         override fun resolve(request: String): String {
             usable(); val query = request.toByteArray(Charsets.UTF_8)

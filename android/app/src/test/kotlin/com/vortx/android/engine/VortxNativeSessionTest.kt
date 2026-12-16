@@ -35,6 +35,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VortxNativeSessionTest {
+    @Test fun historyRequestsTreatAPreEpochClockAsUnknown() {
+        assertEquals(0L, ownerHistorySeconds(Long.MIN_VALUE))
+        assertEquals(0L, ownerHistorySeconds(-1_000L))
+        assertEquals(0L, ownerHistorySeconds(0L))
+        assertEquals(86_400L, ownerHistorySeconds(86_400_999L))
+    }
+
+    @Test fun onlyAcceptedMergeEventsCarryAWatchClockWarning() {
+        val event = JSONObject().put("event", "native_sync_merged")
+        val response = JSONObject().put("ok", true).put("events", JSONArray().put(event))
+        fun clock() = VortxNativeSession.watchClockWarning(response)
+        assertEquals(false, clock())
+        event.put("watchOrderUnresolved", "true")
+        assertEquals(false, clock())
+        event.put("watchOrderUnresolved", true)
+        assertEquals(true, clock())
+        response.put("ok", false)
+        assertNull(clock())
+        response.put("ok", true)
+        event.put("event", "progress")
+        assertNull(clock())
+    }
+
     private val scope = VortxAccountScope("account-A", "owner")
     private class Store : VortxCheckpointStore {
         var value: String? = null

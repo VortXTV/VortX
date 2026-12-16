@@ -807,11 +807,13 @@ final class OwnerHistorySessionCoordinator {
         let candidate = try Candidate(owner: self, capture: capture, transaction: transaction,
             local: next, peer: .init(document: nativeDocument, capabilities: peerCapabilities))
         let result = try Exact.Object(candidate.native.request(Self.request("merge", fence: candidate.fence,
-            extra: ["document": nativeDocument, "peer": peerCapabilities]), verify: candidate.verifier.mergeCallback))
+            extra: ["document": nativeDocument, "peer": peerCapabilities]),
+            now: UInt64(max(0, Date().timeIntervalSince1970)), verify: candidate.verifier.mergeCallback))
         guard try result.text("kind") == "source_candidate", candidate.verifier.fullVersion == 2 else {
             throw VortxNativeError.invalidResponse
         }
         try candidate.verifier.advance(result, from: candidate.fence, requiresFull: true)
+        candidate.watchClockWarning = result["watchOrderUnresolved"] == Data("true".utf8)
         candidate.fence = try Self.capture(candidate.native, target: candidate.verifier.boundTarget, verifier: candidate.verifier)
         let response = try Exact.Object(candidate.native.request(Self.request("checkpoint", fence: candidate.fence),
             verify: candidate.verifier.callback))
@@ -844,6 +846,7 @@ final class OwnerHistorySessionCoordinator {
         fileprivate var fence: Data
         fileprivate var actions: [(String, UInt64)] = []
         fileprivate var sourceChanged = false
+        fileprivate(set) var watchClockWarning = false
         fileprivate var accepted = false
         private var retirementResult: Bool?
         fileprivate let nextLocal: Local

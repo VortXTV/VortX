@@ -36,6 +36,14 @@ const object = (value: unknown): ObjectValue | null => value !== null && typeof 
 const id = (value: string): string => canonicalProfileID(value) ?? value;
 const error = (): never => { throw new Error("Could not read this account's native sync data. Update VortX or retry after syncing a device."); };
 function map(value: unknown): ObjectValue { if (value === undefined) return {}; return object(value) ?? error(); }
+// Projection-only timing evidence follows one viewer object. Never serialize it
+// into a profile, a peer document or a pending edit.
+type NativeViewer = NativeSyncProjection["profiles"][number];
+const latestWatchClock = new WeakMap<NativeViewer, number>();
+export function watchOrderUnresolved(viewer: NativeViewer, now = Math.floor(Date.now() / 1000)): boolean {
+  return now > 0 && (latestWatchClock.get(viewer) ?? 0) - now >= 86_400;
+}
+
 function clock(value: unknown): number { if (value === undefined) return 0; return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : error(); }
 function keyed(values: ObjectValue, profileId: string): any {
   const keys = Object.keys(values).filter((key) => id(key) === profileId);
@@ -396,14 +404,18 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
     watchlistByProfile[profileId] = hostWatchlist(hostFields);
     watchBasisByProfile[profileId] = canonicalJSONHashSync(buckets.watch ?? {});
     const watch = map(buckets.watch), contexts = map(watch.contexts);
+    let latest = 0;
     watchRemovalsByProfile[profileId] = Object.entries(map(watch.log)).flatMap(([key, raw]) => {
       const state = object(raw) ?? error(), context = object(contexts[key]);
-      const removed = Math.max(clock(state.removed_at),
-        clock(state.watched_at) > 0 && clock(state.watched_at) >= clock(state.reset_at) ? Math.max(clock(state.watched_at), clock(state.resume_at)) : 0,
-        clock(state.reset_at) >= clock(state.resume_at) ? clock(state.reset_at) : 0);
+      const resume = clock(state.resume_at), watched = clock(state.watched_at);
+      const reset = clock(state.reset_at), removal = clock(state.removed_at);
+      latest = Math.max(latest, resume, watched, reset, removal);
+      const removed = Math.max(removal, watched > 0 && watched >= reset ? Math.max(watched, resume) : 0,
+        reset >= resume ? reset : 0);
       return removed > 0 ? [{ id: context?.metaId ?? key, type: context?.type ?? "", resumeId: key,
         removedAt: removed * 1000, aliases: (watch.identityLinks ?? []).filter((group: string[]) => group.includes(key) || group.includes(context?.metaId)).flat() }] : [];
     });
+    if (latest > 0) latestWatchClock.set(projectedProfiles[projectedProfiles.length - 1], latest);
     const addonBucket = members(buckets.addons, "addon");
     addonsByProfile[profileId] = addonBucket.entries;
     addonOrderByProfile[profileId] = addonBucket.order;

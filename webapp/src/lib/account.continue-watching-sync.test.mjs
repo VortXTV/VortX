@@ -240,3 +240,32 @@ test("finishing a series retains unrelated legacy rows without v and with string
   ]);
   assert.equal(result.webProgress.owner[1].lastWatched, 0, "undated rows never acquire fabricated freshness");
 });
+
+test("the watch clock hint follows only the selected, available account binding", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { projectNativeSync } = await import("./nativeSyncProjection.ts");
+  const { setNativeProfiles, setActiveProfile } = await import("./profiles.ts");
+  const { setNativeAccountProjection, hasWatchClockWarning } = await import("./store.ts");
+  const doc = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url), "utf8")).cases[0].document;
+  const { ownerProfileId, scope, watches } = doc.nativeSync;
+  Object.values(watches[ownerProfileId].log)[0].resume_at = Math.floor(Date.now() / 1000) + 90_000;
+  const view = projectNativeSync(doc, scope);
+  const roster = view.profiles.map(p => ({ ...p, look: {}, restricted: false }));
+  try {
+    setNativeProfiles(scope, roster);
+    setNativeAccountProjection(view);
+    setActiveProfile(ownerProfileId);
+    assert.equal(hasWatchClockWarning(), true);
+    setActiveProfile(roster.find(p => !p.main).id);
+    assert.equal(hasWatchClockWarning(), false);
+    setActiveProfile(ownerProfileId);
+    setNativeProfiles(scope, roster.map(p => ({ ...p, binding: "changed" })));
+    assert.equal(hasWatchClockWarning(), false);
+    setNativeProfiles(scope, roster);
+    setNativeAccountProjection(null);
+    assert.equal(hasWatchClockWarning(), false);
+  } finally {
+    setNativeAccountProjection(null);
+    setNativeProfiles("", null);
+  }
+});

@@ -2,7 +2,7 @@ import type { Addon, MetaItem } from "./types";
 import { CINEMETA_URL, loadAddon, type CommunityReview } from "./addon";
 import * as profileStore from "./profiles";
 import { BADGE_KEYS } from "./sourceBadgeSettings";
-import { nativeAddonIdentity, type NativeMediaItem, type NativeSyncProjection } from "./nativeSyncProjection";
+import { nativeAddonIdentity, watchOrderUnresolved, type NativeMediaItem, type NativeSyncProjection } from "./nativeSyncProjection";
 import {
   canonicalPlaybackIdentity,
   continueWatchingIdentityKeys,
@@ -418,6 +418,11 @@ function mediaTarget(selected = profileStore.selectedStorageProfile(true)) {
   const key = (base: string) => view && profile ? nativeProfileKey(base, view.scope, profile.id, profile.binding)
     : scopedBaseKey(base, scope);
   return { key, profile, scope, binding: profile?.binding, kids: selected.kids };
+}
+
+export function hasWatchClockWarning(): boolean {
+  const viewer = mediaTarget(profileStore.selectedStorageProfile())?.profile;
+  return !!viewer && watchOrderUnresolved(viewer);
 }
 
 /** Save remains browser-local; native Watchlist/Library are distinct received channels. */
