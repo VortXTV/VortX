@@ -1963,7 +1963,7 @@ enum StreamRanking {
 
     /// Speak the checked fact once. Keep the full add-on text visible and all other title details audible.
     static func spokenSourceText(_ text: String) -> String {
-        let pattern = #"(?i)(?:👤️?[:\h]*|\bseed(?:er)?s?\h*:\h*|\b(?:seeds|seeders)\h+)[+-]?\d[\d,.\x{202f}]*(?:e[+-]?\d+|k)?|\b\d[\d,.\x{202f}]*\h+seeders?\b"#
+        let pattern = #"(?i)(?:👤️?[:\h]*|\bseed(?:er)?s?\h*:\h*|\b(?:seeds|seeders)\h+)[+-]?\d[\d,.\x{202f}]*(?:e[+-]?\d+|k)?|\b\d[\d,.\x{202f}]*\h+(?:seeds|seeders?)\b"#
         return regex(pattern)?.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
                                                         withTemplate: " ").trimmingCharacters(in: .whitespacesAndNewlines) ?? text
     }

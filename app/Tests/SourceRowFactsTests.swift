@@ -312,6 +312,9 @@ private func checkSwarmPresentation(_ failures: inout Failures) {
     }
     failures.check("authored", "preserves title", StreamRanking.spokenSourceText("The Bad Seed 2018 👤 1402"), "The Bad Seed 2018")
     failures.check("authored", "no repeated claim", StreamRanking.spokenSourceText("4K • Seeders: 47").contains("47"), false)
+    for claim in ["14 seeds", "Seeders:\u{a0}14", "14\u{a0}seeders", "👤\u{a0}14"] {
+        failures.check("authored", claim, StreamRanking.spokenSourceText(claim).contains("14"), false)
+    }
     let split = stream(["infoHash": hash, "name": "Seeders:", "description": "2025 Film"])
     failures.check("cross-field", "title year cannot become seeders", StreamRanking.rowFacts(split).admitted().seeders, nil)
     for (label, field, value) in [

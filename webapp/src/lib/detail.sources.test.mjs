@@ -788,7 +788,8 @@ test("no web cache miss, provider claim or authored count proves a fresh uncache
     const descriptions = ["Seeders: 1","👤 1402","Uncached Seeds 9 Peers 3","Seeders: 0","Seeders: -1","Seeders: 2.5",
       "👤 1,402","Seeders: 2e5","Seeders: 1000001","👤 3 Seeds: 4","Cached Seeders: 5","⚡ Uncached Seeders: 6",
       "Seeders: 7","Seeders: 8","Seeders: 9","unknown","Seeders: 11","NZB Usenet Seeders: 12",
-      "RealDebrid Seeders: 13","Seeders: 14/12","{cached} Seeders: 15"];
+      "RealDebrid Seeders: 13","Seeders: 14/12","{cached} Seeders: 15","14 seeds","Seeders:\u00a014",
+      "14\u00a0seeders","👤\u00a014","The Bad Seed 2018"];
     const streams = descriptions.map((description,i) => ({ description, name:"Film 720p", infoHash:i.toString(16).padStart(40,"0") }));
     Object.assign(streams[1], { cached: false, waitingSeeders: 1402, waitingObservedAt: Date.now() });
     streams[12].infoHash = "invalid";
@@ -806,6 +807,8 @@ test("no web cache miss, provider claim or authored count proves a fresh uncache
       assert.doesNotMatch(row, /\d+ seeders?\b/, description);
       const speech = row.match(/aria-label="([^"]*)"/)[1];
       assert.match(speech, /Film 720p/);
+      if (i >= 21 && i <= 24) assert.doesNotMatch(speech, /14/, description);
+      if (i === 25) assert.match(speech, /The Bad Seed 2018/);
       assert.doesNotMatch(speech, /👤|\b(?:seeds|seeders?)\s*:?\s*[-+]?\d/i, description);
     }
   });

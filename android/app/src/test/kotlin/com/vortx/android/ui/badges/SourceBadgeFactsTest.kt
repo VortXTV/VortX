@@ -44,6 +44,9 @@ class SourceBadgeFactsTest {
         assertTrue("19 seeders" in spoken)
         assertFalse("33" in spoken)
         assertFalse("👤" in spoken)
+        for (claim in listOf("14 seeds", "Seeders:\u00a014", "14\u00a0seeders", "👤\u00a014")) {
+            assertFalse(claim, "14" in com.vortx.android.ui.components.sourceRowSpokenLabel("Provider", claim, null))
+        }
     }
 
     @Test fun aHashAlongsideAnNzbMarkerIsNotATorrentOnlySource() {
