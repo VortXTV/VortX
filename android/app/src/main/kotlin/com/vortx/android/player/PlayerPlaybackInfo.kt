@@ -37,7 +37,7 @@ internal fun playbackSourceFacts(source: StreamSource): SourceRowFacts {
         bytes < 1_000_000_000L -> String.format(Locale.US, "%.2f MB", bytes / 1_000_000.0)
         else -> String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0)
     }
-    return StreamRanking.badgeFacts(source).copy(size = size)
+    return StreamRanking.badgeFacts(source, showSwarm = false).copy(size = size)
 }
 
 private fun SourceRowFacts.claims(): String = buildList {

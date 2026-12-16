@@ -1112,7 +1112,7 @@ private fun TvSourceDepthRow(
         ) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
                 tvSourceReleaseText(source, compact)?.let { releaseText ->
-                    Text(text = releaseText, style = VortXTheme.type.body)
+                    Text(text = releaseText, style = VortXTheme.type.body, modifier = Modifier.clearAndSetSemantics {})
                 }
                 // The meta line: the edged quality pill, then add-on, size and seeders (class and codec live
                 // in the facts tail below, never here).

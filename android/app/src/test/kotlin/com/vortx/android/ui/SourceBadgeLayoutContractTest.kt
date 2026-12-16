@@ -77,6 +77,8 @@ class SourceBadgeLayoutContractTest {
         )
         assertFalse("No light ink on the bright accent fill", row.contains("text = \"Instant\", tint = colors.accentBright"))
         val phone = read(ui + "components/SourceRow.kt")
-        assertTrue(phone.contains("contentDescription = sourceRowSpokenLabel(addon, title, spokenFacts)"))
+        assertTrue(phone.contains("contentDescription = sourceRowSpokenLabel(addon, sourceAuthoredText(title, description), spokenFacts)"))
+        assertTrue(phone.substringAfter("text = sourceAuthoredText(title, description)").contains("clearAndSetSemantics {}"))
+        assertTrue(row.substringAfter("text = releaseText").contains("clearAndSetSemantics {}"))
     }
 }

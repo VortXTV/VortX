@@ -26,15 +26,24 @@ class SourceBadgeFactsTest {
         }
     }
 
-    @Test fun anUnnamedStreamCanRepeatItsDescriptionAndStillReportOneCount() {
+    @Test fun aProviderLabelOrAnAbsentCacheHitNeverProvesAnUncachedSwarm() {
         val noName = torrent.copy(title = "Seeders: 12")
-        assertEquals(12, StreamRanking.badgeFacts(noName).seeders)
-        assertEquals(12, StreamRanking.badgeFacts(noName.copy(filename = noName.title)).seeders)
+        assertNull(StreamRanking.badgeFacts(noName).seeders)
+        assertNull(StreamRanking.badgeFacts(noName.copy(filename = noName.title)).seeders)
         assertNull(StreamRanking.badgeFacts(noName.copy(filename = "Seeders: 14")).seeders)
         assertNull(StreamRanking.badgeFacts(torrent.copy(title = "Seeders:", description = "2025 WEB")).seeders)
         assertNull(StreamRanking.badgeFacts(torrent.copy(description = "Seeders: 1 500")).seeders)
-        assertEquals(12, StreamRanking.badgeFacts(torrent.copy(description = "Seeders: 12 | 1080p")).seeders)
-        assertEquals(5, StreamRanking.badgeFacts(torrent.copy(description = "👤 5 | 2.1 GB")).seeders)
+        assertNull(StreamRanking.badgeFacts(torrent.copy(description = "Seeders: 12 | 1080p")).seeders)
+        assertNull(StreamRanking.badgeFacts(torrent.copy(description = "👤 5 | 2.1 GB")).seeders)
+    }
+
+    @Test fun authoredTitlesStayReadableWithoutDuplicatingOrInventingASpokenCount() {
+        val text = "The Bad Seed 2018 • 👤 33 | Seeders: 33 | Seeds 33 Peers 4"
+        val spoken = com.vortx.android.ui.components.sourceRowSpokenLabel("Provider", text, "4K, 19 seeders")
+        assertTrue("The Bad Seed 2018" in spoken)
+        assertTrue("19 seeders" in spoken)
+        assertFalse("33" in spoken)
+        assertFalse("👤" in spoken)
     }
 
     @Test fun aHashAlongsideAnNzbMarkerIsNotATorrentOnlySource() {
@@ -87,11 +96,11 @@ class SourceBadgeFactsTest {
         val facts = choice.facts
         assertSame(facts, choice.facts)
         assertEquals(StreamRanking.badgeFacts(known), facts)
-        assertEquals(1402, facts.seeders)
-        assertTrue("1,402 seeders" in facts.facts)
+        assertNull(facts.seeders)
+        assertFalse("1,402 seeders" in facts.facts)
         val spoken = StreamRanking.spokenRowFacts(facts)
         assertTrue("Dolby Vision" in spoken)
-        assertEquals(1, "1,402 seeders".toRegex().findAll(spoken).count())
+        assertEquals(0, "1,402 seeders".toRegex().findAll(spoken).count())
         assertFalse("private-" in facts.toString() + spoken)
         assertEquals("1080p", StreamRanking.spokenRowFacts(facts.resolutionOnly()))
         assertEquals("", StreamRanking.spokenRowFacts(StreamRanking.badgeFacts(
@@ -101,8 +110,8 @@ class SourceBadgeFactsTest {
             assertNull(row.seeders)
             assertFalse(row.factsLine.contains("seeder"))
         }
-        assertEquals(1_000_000, StreamRanking.badgeFacts(torrent.copy(description = "Seeders: 1000000")).seeders)
-        assertTrue("1 seeder" in StreamRanking.badgeFacts(torrent.copy(description = "Seeds 1 Peers 8")).facts)
+        assertNull(StreamRanking.badgeFacts(torrent.copy(description = "Seeders: 1000000")).seeders)
+        assertFalse("1 seeder" in StreamRanking.badgeFacts(torrent.copy(description = "Seeds 1 Peers 8")).facts)
     }
 
     @Test fun playerAndDetailUseTheSameFactsWithoutAnExtraChooser() {
@@ -139,10 +148,10 @@ class SourceBadgeFactsTest {
         assertEquals(rows.size, choices.size)
         rows.forEachIndexed { i, row -> assertSame(row, choices[i].source) }
         assertSame(selected, choices.single { it.selected }.source)
-        choices.forEach { assertEquals(12, it.facts.seeders) }
+        choices.forEach { assertNull(it.facts.seeders) }
         assertSame(selected, choices.single { it.selected }.source)
         val next = selected.copy(description = "Seeders: 87")
-        assertEquals(87, playerSourceChoices(listOf(next), next).single().facts.seeders)
-        assertEquals(12, choices[127].facts.seeders)
+        assertNull(playerSourceChoices(listOf(next), next).single().facts.seeders)
+        assertNull(choices[127].facts.seeders)
     }
 }

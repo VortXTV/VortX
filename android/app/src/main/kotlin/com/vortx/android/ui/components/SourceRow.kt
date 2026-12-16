@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -72,7 +73,7 @@ fun SourceRow(
             .fillMaxWidth()
             .vortxGlassRow()
             .semantics {
-                contentDescription = sourceRowSpokenLabel(addon, title, spokenFacts)
+                contentDescription = sourceRowSpokenLabel(addon, sourceAuthoredText(title, description), spokenFacts)
                 stateDescription = sourceRowStateDescription(enabled, cached, pinned, release) + route?.let { ", " + it }.orEmpty()
             }
             .then(
@@ -131,6 +132,7 @@ fun SourceRow(
             if (!compact) {
                 Text(
                     text = sourceAuthoredText(title, description),
+                    modifier = Modifier.clearAndSetSemantics {},
                     style = VortXTheme.type.cardTitle.copy(color = if (enabled) colors.textPrimary else colors.textTertiary),
                 )
             }

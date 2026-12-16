@@ -8,6 +8,7 @@ import com.vortx.android.engine.SourceContributorSettlement
 import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.sources.CanonicalContentIdentity
 import com.vortx.android.sources.SourceLimits
 import kotlinx.coroutines.CoroutineScope
@@ -617,6 +618,8 @@ class TorBoxSearchSource private constructor(
         episode: Int? = null,
         requestGeneration: Long = 0L,
     ) {
+        val viewer = PlaybackOwnerEpoch.capture()
+        val displayRevision = DebridKeys.credentialRevision.value
         val credential = torBoxCredential()
         val key = credential.key
         if (key.isEmpty()) {
@@ -734,8 +737,17 @@ class TorBoxSearchSource private constructor(
                             // reachable, so reset the breaker before caching.
                             ProviderCircuitBreaker.shared.recordSuccess(DebridService.TOR_BOX.id, fetchKey)
                             Log.i(TAG, "fetched ${result.streams.size} stream(s) for id=$canonicalImdbId")
-                            cache[fetchKey] = result.streams
-                            if (shownKey == fetchKey) publishLocked(result.streams)
+                            // Bind before caching. Revisiting a title must not reassign a prior viewer's count.
+                            val currentViewer = {
+                                viewer != null && PlaybackOwnerEpoch.isCurrent(viewer) &&
+                                    DebridKeys.credentialRevision.value == displayRevision
+                            }
+                            val rows = result.streams.map { row ->
+                                val fact = row.measurement as? SourceMeasurement.Swarm ?: return@map row
+                                row.copy(measurement = fact.copy(currentViewer = currentViewer))
+                            }
+                            cache[fetchKey] = rows
+                            if (shownKey == fetchKey) publishLocked(rows)
                         }
                         _settlement.value = SourceContributorSettlement(requestGeneration, settled = true)
                     }
@@ -887,8 +899,14 @@ class TorBoxSearchSource private constructor(
 
     /// Caller holds [stateLock].
     private fun publishLocked(value: List<StreamSource>) {
-        _streams.value = value
-        epochCounter.incrementAndGet()
+        // A later positive cache check, expiry or withdrawal also retires already borrowed rows.
+        val counter = epochCounter
+        val publication = counter.incrementAndGet()
+        val currentPublication = { counter.get() == publication }
+        _streams.value = value.map { row ->
+            val fact = row.measurement as? SourceMeasurement.Swarm ?: return@map row
+            row.copy(measurement = fact.copy(currentPublication = currentPublication))
+        }
     }
 
     companion object {

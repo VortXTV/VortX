@@ -1,11 +1,13 @@
 package com.vortx.android.engine
 
 import com.vortx.android.downloads.DownloadManager
+import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.singularity.LanguageIndexClient
 import com.vortx.android.sources.ResolvedPin
 import com.vortx.android.sources.SeriesSourceSticky
+import com.vortx.android.sources.SourceLimits
 import com.vortx.android.sources.SourcePinStore
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceType
@@ -754,17 +756,17 @@ object StreamRanking {
     fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): SourceRowFacts =
         rowFacts(source, prefs, exact = false)
 
-    internal fun badgeFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): SourceRowFacts =
-        rowFacts(source, prefs, exact = true)
+    internal fun badgeFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading, showSwarm: Boolean = true): SourceRowFacts =
+        rowFacts(source, prefs, exact = true, showSwarm = showSwarm)
 
-    private fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot, exact: Boolean): SourceRowFacts {
+    private fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot, exact: Boolean, showSwarm: Boolean = true): SourceRowFacts {
         val text = qualityText(source)
         val tags = flavorTags(source, text)
         return SourceRowFacts.from(
             tags = tags,
             qualityLabel = qualityLabel(text),
             size = sizeText(source),
-            seeders = swarmCount(source, tags, exact),
+            seeders = if (showSwarm) swarmCount(source, tags, exact) else null,
             languageCodes = audioLanguageCodes(source),
             viewerLanguages = prefs.audioLanguages,
         )
@@ -774,6 +776,16 @@ object StreamRanking {
      * Read the whole integer token once. The sorting parser can truncate fractions and cap overflow. */
     private fun swarmCount(source: StreamSource, tags: List<String>, exact: Boolean): Int? {
         if ("Cached" in tags || !SourceRowFacts.rawSwarm(source)) return null
+        if (exact) {
+            val fact = source.measurement as? SourceMeasurement.Swarm ?: return null
+            if (source.fileIdx != null || source.nativePlaybackToken != null || source.sourceInstallation != null ||
+                source.communityJsTransport || source.requestHeaders.isNotEmpty() || fact.hash.all { it == '0' } ||
+                !fact.hash.equals(source.infoHash, ignoreCase = true) || fact.observedMs < 0 ||
+                fact.currentViewer?.invoke() != true || fact.currentPublication?.invoke() != true) return null
+            val age = android.os.SystemClock.elapsedRealtime() - fact.observedMs
+            if (age !in 0L until SourceLimits.SWARM_WINDOW_MS) return null
+            return fact.seeders?.takeIf { it in 1L..1_000_000L }?.toInt()
+        }
         // An unnamed stream repeats its description as its title. Never splice a label in one
         // field to unrelated digits in another or read a grouped/fractional number as a prefix.
         val labelled = re("""(?:👤[:\s]*|(?<![a-z0-9])seed(?:er)?s?\s*:\s*)([0-9]+)(?=$|\s|[|/,])(?![\s,/]+[0-9])""")
@@ -785,7 +797,7 @@ object StreamRanking {
         }
         val digits = reports.singleOrNull()?.groupValues?.get(1) ?: return null
         val count = digits.toIntOrNull()?.takeIf { it > 0 } ?: return null
-        return if (exact) count.takeIf { it <= 1_000_000 } else count.coerceAtMost(1_000_000)
+        return count.coerceAtMost(1_000_000)
     }
 
     /// The audio language codes a row shows, read the way [languageScore] reads audio: only in the technical

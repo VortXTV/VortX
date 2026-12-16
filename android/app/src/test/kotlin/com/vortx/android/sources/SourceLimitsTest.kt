@@ -167,9 +167,64 @@ class SourceLimitsTest {
         assertNotEquals(SourcePrefsSnapshot.DEFAULT.cacheTag, preferences(limits).cacheTag)
     }
 
+    @Test fun onlyLiveCheckedSearchCanSupplyTheSpokenCountUntilViewerOrCacheChanges() = runBlocking {
+        val low = torrent(""" "last_known_seeders":1402""")
+        val target = "tt5698123"
+        val source = TorBoxSearchSource(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            fetchStreams = { _, _, _, _ -> TorBoxSearch.Result(listOf(low), false, false) },
+        )
+        fun spoken(row: StreamSource) = StreamRanking.spokenRowFacts(StreamRanking.badgeFacts(row))
+        try {
+            assertFalse(spoken(low).contains("seeder")) // decoder alone has no active publication
+            source.refresh(target, requestGeneration = 2)
+            withTimeout(5000L) { while (source.streamsFor(target).isEmpty()) yield() }
+            val live = source.streamsFor(target).single()
+            assertTrue(spoken(live), "1,402 seeders" in spoken(live))
+            val sample = live.measurement as com.vortx.android.model.SourceMeasurement.Swarm
+            assertFalse("seeder" in spoken(live.copy(measurement = sample.copy(observedMs = Long.MAX_VALUE))))
+            assertFalse("seeder" in spoken(live.copy(measurement = sample.copy(seeders = 1_000_001))))
+            assertNull(com.vortx.android.player.playerSourceChoices(listOf(live), live).single().facts.seeders)
+            for (other in listOf(live.copy(infoHash = "b".repeat(40)), live.copy(fileIdx = 0),
+                live.copy(url = "https://example.invalid/direct"), live.copy(accountConfirmedCacheRevision = 1),
+                live.copy(description = "Cached 👤 1402"), live.copy(communityJsTransport = true))) {
+                assertFalse("seeder" in spoken(other))
+            }
+            com.vortx.android.player.PlaybackOwnerEpoch.invalidate()
+            assertFalse("seeder" in spoken(live))
+            source.clearResults()
+            source.refresh(target, requestGeneration = 3)
+            assertFalse("seeder" in spoken(source.streamsFor(target).single()))
+        } finally {
+            source.close()
+        }
+    }
+
+    @Test fun aNewProviderRevisionInvalidatesTheOldCountWithoutRebindingOnReturn() = runBlocking {
+        val target = "tt5698124"
+        val row = torrent(""" "last_known_seeders":1""")
+        val source = TorBoxSearchSource(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            fetchStreams = { _, _, _, _ -> TorBoxSearch.Result(listOf(row), false, false) },
+        )
+        try {
+            source.refresh(target, requestGeneration = 2)
+            withTimeout(5000L) { while (source.streamsFor(target).isEmpty()) yield() }
+            val live = source.streamsFor(target).single()
+            assertTrue("1 seeder" in StreamRanking.badgeFacts(live).facts)
+            com.vortx.android.integrations.NativeProviderAccess.accountChanged()
+            assertNull(StreamRanking.badgeFacts(live).seeders)
+            source.clearResults()
+            source.refresh(target, requestGeneration = 3)
+            assertNull(StreamRanking.badgeFacts(source.streamsFor(target).single()).seeders)
+        } finally {
+            source.close()
+        }
+    }
+
     @Test fun readyProofRetiresWaitingFactsOnlyForTheCurrentPublicationAndItsCachedCopy() = runBlocking {
         val target = "tt5698123"
-        val low = torrent(""" "last_known_seeders":0""")
+        val low = torrent(""" "last_known_seeders":1""")
         var calls = 0
         val source = TorBoxSearchSource(
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
@@ -190,9 +245,12 @@ class SourceLimitsTest {
             source.retireWaitingEvidence(target, 2, 1, setOf(hash))
             source.retireWaitingEvidence(target, 2, 0, setOf("b".repeat(40)))
             assertEquals(epoch, source.epoch)
-            assertEquals(low, source.streamsFor(target).single())
+            val borrowed = source.streamsFor(target).single()
+            assertEquals(low.copy(measurement = null), borrowed.copy(measurement = null))
+            assertEquals(1, StreamRanking.badgeFacts(borrowed).seeders)
             source.retireWaitingEvidence(target, 2, 0, setOf(hash))
             assertEquals(epoch + 1, source.epoch)
+            assertNull(StreamRanking.badgeFacts(borrowed).seeders)
             assertEquals(low.copy(measurement = null), source.streamsFor(target).single())
             source.clearResults()
             source.refresh(target, requestGeneration = 3)
@@ -204,7 +262,7 @@ class SourceLimitsTest {
     }
 
     @Test fun expiryRevealsHiddenRowsWithoutASecondSearch() = runBlocking {
-        val low = torrent(""" "last_known_seeders":0""")
+        val low = torrent(""" "last_known_seeders":120""")
         val observed = requireNotNull((low.measurement as? com.vortx.android.model.SourceMeasurement.Swarm)?.observedMs)
         val target = "tt5698124"
         val source = TorBoxSearchSource(
@@ -215,9 +273,12 @@ class SourceLimitsTest {
             source.refresh(target, requestGeneration = 1)
             withTimeout(5000L) { while (source.streamsFor(target).isEmpty()) yield() }
             val epoch = source.epoch
+            val live = source.streamsFor(target).single()
+            assertEquals(120, StreamRanking.badgeFacts(live).seeders)
             source.expireWaitingEvidence(target, 1, epoch, observed + SourceLimits.SWARM_WINDOW_MS - 1)
             assertEquals(epoch, source.epoch)
             source.expireWaitingEvidence(target, 1, epoch, observed + SourceLimits.SWARM_WINDOW_MS)
+            assertNull(StreamRanking.badgeFacts(live).seeders)
             assertEquals(epoch + 1, source.epoch)
             assertEquals(low.copy(measurement = null), source.streamsFor(target).single())
         } finally {

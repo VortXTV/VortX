@@ -168,7 +168,7 @@ class SourceListModel(
             launch {
                 combine(context, torbox.streams) { ctx, rows -> ctx to rows }.collectLatest { (ctx, rows) ->
                     val id = ctx.contentId ?: return@collectLatest
-                    if (!ctx.prefs.limits.hasRules("")) return@collectLatest
+                    // The visible count expires even when there is no active seed or age filter.
                     val snapshot = torbox.snapshotFor(id)
                     if (snapshot.streams !== rows) return@collectLatest
                     val observed = rows.minOfOrNull { (it.measurement as? SourceMeasurement.Swarm)?.observedMs ?: Long.MAX_VALUE }

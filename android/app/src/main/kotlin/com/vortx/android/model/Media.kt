@@ -652,6 +652,9 @@ sealed class SourceMeasurement {
 
     internal data class Swarm(
         val hash: String, val observedMs: Long, val seeders: Long?, val ageSeconds: Long?,
+        // Display only. Neither an unbound decoder result nor a stale row is a viewer's current observation.
+        val currentViewer: (() -> Boolean)? = null,
+        val currentPublication: (() -> Boolean)? = null,
     ) : SourceMeasurement()
 
     final override fun toString() = "SourceMeasurement"

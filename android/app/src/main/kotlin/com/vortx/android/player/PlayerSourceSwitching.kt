@@ -249,7 +249,7 @@ internal data class PlayerSourceChoice(
     private val reading: SourcePrefsSnapshot,
 ) {
     // Only the visible style needs a reading. The row survives sheet dismissal on this player.
-    val facts: SourceRowFacts by lazy { StreamRanking.badgeFacts(source, reading) }
+    val facts: SourceRowFacts by lazy { StreamRanking.badgeFacts(source, reading, showSwarm = false) }
     val detail: String by lazy {
         val (tags, size) = StreamRanking.sourceDetail(source)
         listOfNotNull(source.addon.takeIf(String::isNotBlank), tags, size).distinct().joinToString(" · ")
