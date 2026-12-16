@@ -603,6 +603,7 @@ async function mountAndLoad(
   const initialSource = sourceGen === initialSkipSource;
   let timingPending = initialSource && opts.skipTimingPending === true;
   let protectedUntil = timingPending ? Infinity : 0;
+  let refreshTiming: ((force: boolean) => SkipSegment[] | undefined) | undefined;
   controller = mountControls(host, vid, {
     title,
     canPreviewFrame: capture && file ? clearPicture : undefined,
@@ -628,6 +629,7 @@ async function mountAndLoad(
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
     skipStep: getSettings().skipStep,
     skipSegments: initialSource && !timingPending ? opts.skipSegments ?? [] : [],
+    refreshSkipTiming: force => refreshTiming?.(force),
     hasNextEpisode: !!opts.onNextEpisode,
     onNextEpisode: nextEpisode,
     autoAdvance: opts.item && nextEpisode ? {
@@ -717,13 +719,28 @@ async function mountAndLoad(
 
   if (item && !opts.live && (item.type === "movie" || item.type === "series")) {
     let provider: SkipTimeline = { candidates: initialSource ? opts.skipSegments ?? [] : [], stories: [] };
-    const updateTiming = () => {
-      if (!ownsPlay()) return;
+    let chapterCount = 0;
+    refreshTiming = force => {
+      // Browsers may append cues to an existing track without emitting an addtrack event.
+      // Check only counts during normal ticks. Re-read even in-place edits at the action boundary.
+      let count = 0;
+      const tracks = vid.textTracks;
+      for (let i = 0; i < (tracks?.length ?? 0); i++) {
+        const track = tracks[i];
+        if (track?.kind !== "chapters" || track.mode === "disabled") continue;
+        try { count += 1 + (track.cues?.length ?? 0); } catch { /* track withdrawn */ }
+      }
+      if ((!force && count === chapterCount) || !ownsPlay()) return;
+      chapterCount = count;
       const timing = mountedSkipTimeline(provider, vid);
       protectedUntil = timingPending ? Infinity : timing.protectedUntil;
-      controller?.setSkipSegments(timingPending ? timing.segments.map(segment =>
+      return timingPending ? timing.segments.map(segment =>
         segment.kind === "credits" || segment.kind === "preview" ? { ...segment, manualOnly: true } : segment
-      ) : timing.segments);
+      ) : timing.segments;
+    };
+    const updateTiming = () => {
+      const segments = refreshTiming?.(true);
+      if (segments) controller?.setSkipSegments(segments);
     };
     if (initialSource) receiveTiming = timing => {
       if (!ownsPlay()) return;
@@ -735,11 +752,15 @@ async function mountAndLoad(
     vid.addEventListener("durationchange", updateTiming);
     vid.textTracks?.addEventListener?.("addtrack", updateTiming);
     vid.textTracks?.addEventListener?.("removetrack", updateTiming);
+    vid.textTracks?.addEventListener?.("change", updateTiming);
   }
   if (opts.item) {
     wireProgress(vid, opts.item, ownsPlay,
       () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
-      () => vid.currentTime < protectedUntil);
+      () => {
+        refreshTiming?.(true);
+        return vid.currentTime < protectedUntil;
+      });
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
@@ -1436,7 +1457,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
   video.addEventListener("timeupdate", () => {
     const now = Date.now();
     if (now - last < 5000 || !admitted() || !canRecord()) return;
-    if (storyAhead() && video.currentTime >= video.duration * 0.95) return;
+    if (video.currentTime >= video.duration * 0.95 && storyAhead()) return;
     last = now;
     recordProgress(item, video.currentTime, video.duration, admitted);
   });

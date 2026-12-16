@@ -1467,3 +1467,49 @@ test("opening a file near the end waits for story timing before spending automat
   $("pl-skipseg").click();
   assert.equal(v.currentTime, 1465);
 });
+
+test("credits cannot cross a chapter added to the same track, even without track or duration events", async () => {
+  for (const change of ["append", "enable", "replace"]) {
+    const v = await playEpisode("Late " + change, { next() {} });
+    const chapter = { text: "Stinger", startTime: 1465, endTime: 1498 };
+    const credits = { kind: "chapters", mode: "hidden", cues: [
+      { text: "Credits", startTime: 1350, endTime: 1500 },
+    ] };
+    const scenes = { kind: "chapters", mode: change === "enable" ? "disabled" : "hidden",
+      cues: change === "append" ? [] : [{ ...chapter, text: change === "enable" ? "Stinger" : "Scene" }] };
+    v.textTracks = [credits, scenes];
+    v.dispatchEvent(new FakeEvent("loadedmetadata"));
+    v.paused = false;
+    atCredits(v, 1400);
+    playFor(4);
+    if (change === "enable") scenes.mode = "hidden";
+    else if (change === "replace") scenes.cues[0].text = "Stinger";
+    else scenes.cues.push(chapter);
+    playFor(7);
+    assert.ok(v.currentTime >= 1465 && v.currentTime < 1498, change + " still reaches the story");
+    assert.equal($("pl-stay").hidden, true);
+  }
+});
+
+test("a button press and an early EOF both ask for the current chapter boundary", async () => {
+  let next = 0;
+  const v = await playEpisode("Late manual", { next: () => next++ });
+  const cues = [{ text: "Credits", startTime: 1350, endTime: 1500 }];
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues }];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  v.paused = false;
+  atCredits(v, 1400);
+  assert.equal($("pl-skipseg").hidden, false);
+  cues.push({ text: "Stinger", startTime: 1465, endTime: 1475 });
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 1465);
+  v.currentTime = 1485;
+  cues[1].endTime = 1498;
+  v.ended = true;
+  v.dispatchEvent(new FakeEvent("ended"));
+  assert.equal(next, 0);
+  assert.deepEqual(state.progress, [["Late manual", 1400]], "only the earlier resume point was saved");
+  end(v);
+  assert.equal(next, 1);
+  assert.deepEqual(state.progress, [["Late manual", 1400], ["Late manual", 1500]]);
+});

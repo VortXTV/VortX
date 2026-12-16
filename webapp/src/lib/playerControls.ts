@@ -133,6 +133,7 @@ export interface PlayerControlsCtx {
   receiverSource?: ReceiverSource;
   /** Intro / outro segments for a Skip button (empty when none are known). */
   skipSegments?: SkipSegment[];
+  refreshSkipTiming?: (force: boolean) => SkipSegment[] | undefined;
   /** Show a Next Episode affordance (series with a following episode). */
   hasNextEpisode?: boolean;
   /** Play the next episode. */
@@ -711,11 +712,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let shownSkip = "";
   const playbackActive = () => !video.paused && !video.seeking && !video.ended && video.readyState >= 3;
   const renderSkip = () => {
-    renderStay();
     if (!skipBtn || !mounted()) return;
+    skipSegments = ctx.refreshSkipTiming?.(false) ?? skipSegments;
+    renderStay();
     const t = video.currentTime;
-    activeSeg = skipSegments.find((s) => t >= s.start && t < s.end - 0.5) ?? null;
-    const step = advanceAutoSkip(autoSkip, {
+    const atPlayhead = () => skipSegments.find(s => t >= s.start && t < s.end - 0.5) ?? null;
+    activeSeg = atPlayhead();
+    const evaluate = () => advanceAutoSkip(autoSkip, {
       mediaId: ctx.title,
       segment: activeSeg,
       position: t,
@@ -725,8 +728,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       delaySeconds: activeSeg?.manualOnly || previewTime !== null || (activeSeg?.kind === "credits" && ctx.autoAdvance?.status() === "stay")
         ? 0 : getSettings().autoSkipDelaySeconds,
     });
-    // Check the viewer at the point of a seek, without reading the profile on every time update.
-    if (step.decision.kind === "skip" && !ownsVideo()) return;
+    let step = evaluate();
+    if (step.decision.kind === "skip") {
+      if (!ownsVideo()) return;
+      const current = ctx.refreshSkipTiming?.(true);
+      if (current) {
+        skipSegments = current;
+        activeSeg = atPlayhead();
+        step = evaluate();
+        renderStay();
+      }
+    }
     keepAutoSkip(step.state);
     if (step.decision.kind === "skip") {
       video.currentTime = step.decision.targetSeconds;
@@ -766,9 +778,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   skipBtn?.addEventListener("click", () => {
     if (!ownsVideo()) return;
-    if (activeSeg && !skipBtn.hidden && video.currentTime >= activeSeg.start && video.currentTime < activeSeg.end) {
-      keepAutoSkip(completeAutoSkip(autoSkip, activeSeg));
-      video.currentTime = activeSeg.end;
+    if (activeSeg && !skipBtn.hidden) {
+      const pressed = activeSeg.kind;
+      skipSegments = ctx.refreshSkipTiming?.(true) ?? skipSegments;
+      const current = skipSegments.find(s => s.kind === pressed && video.currentTime >= s.start && video.currentTime < s.end);
+      if (!current) { renderSkip(); return; }
+      keepAutoSkip(completeAutoSkip(autoSkip, current));
+      video.currentTime = current.end;
     }
     renderSkip();
   });
