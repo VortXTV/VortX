@@ -1563,7 +1563,30 @@ fun PlayerScreen(
     }
     var castChooserOpen by remember(playbackSessionKey) { mutableStateOf(false) }
     val streamCastable = CastEligibility.isCastable(currentPlayable)
-    LaunchedEffect(castManager, castOwner, currentPlayable, streamCastable) {
+    // The receiver can confirm and disconnect while the lifecycle collector is stopped or
+    // before the next frame. Transfer transport in the same callback as its confirmed clock.
+    fun handleCastTransport(active: Boolean) {
+        if (preparePlayerExit.get() == null || currentCastOwner != castOwner ||
+            engineHolder.get() !== engine || !playbackIntent.isBound(engine)) return
+        if (active == (PlaybackBlocker.CAST in playbackIntent.snapshot().blockers)) return
+        if (active) {
+            invalidateAutoSkipPending(engine.state.value.positionMs)
+            playbackIntent.setBlocked(PlaybackBlocker.CAST, true)
+        } else {
+            val handback = castManager.takeHandback(castOwner)
+            if (handback != null &&
+                sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
+                withCurrentSubtitleOwnerState { true } && currentPlayable.providerIsCurrent()) {
+                progressTimeline.beginLocalResume(engine, engine.state.value)
+                seekLocalTo(handback.positionMs)
+                playbackIntent.finishCast(engine, handback.localIntentAtLoad, handback.wantsPlay)
+            } else {
+                playbackIntent.setBlocked(PlaybackBlocker.CAST, false)
+            }
+        }
+    }
+
+    LaunchedEffect(castManager, castOwner, currentPlayable, streamCastable, engine, playbackIntent) {
         castManager.setNowPlaying(owner = castOwner,
             playable = if (streamCastable) currentPlayable else null,
             positionProvider = { latestState.positionMs.coerceAtLeast(0L) },
@@ -1571,7 +1594,13 @@ fun PlayerScreen(
             autoplayProvider = { playbackIntent.snapshot().shouldPlay && !latestState.isPaused && !latestState.hasEnded },
             isCurrent = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
                 currentPlayable.providerIsCurrent() && CastEligibility.isCastable(currentPlayable) },
-            timeline = { point, active, resume -> progressTimeline.remote(point, active, resume) })
+            timeline = { point, active, resume ->
+                progressTimeline.remote(point, active, resume)
+                handleCastTransport(active)
+            })
+        // Rebinding a mounted decoder during an existing remote session has no new status edge.
+        val current = castManager.state.value
+        if (current.isConnected && current.owner == castOwner) handleCastTransport(true)
     }
     val latestFailure by rememberUpdatedState(effectiveError)
     DisposableEffect(castManager, castOwner, progressTimeline, playbackIntent, engine) {
@@ -1582,31 +1611,12 @@ fun PlayerScreen(
         }
         preparePlayerExit.set(beforeExit)
         onDispose {
-            preparePlayerExit.compareAndSet(beforeExit, null)
-            playbackIntent.setBlocked(PlaybackBlocker.CAST, false)
-        }
-    }
-    var wasCasting by remember(castOwner) { mutableStateOf(false) }
-    LaunchedEffect(castOwned, castOwner, engine) {
-        if (castOwned) {
-            wasCasting = true
-            invalidateAutoSkipPending(engine.state.value.positionMs)
-            playbackIntent.setBlocked(PlaybackBlocker.CAST, true)
-        } else if (wasCasting) {
-            wasCasting = false
-            val handback = castManager.takeHandback(castOwner)
-            if (handback != null && currentCastOwner == castOwner && engineHolder.get() === engine &&
-                sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
-                playbackIntent.isBound(engine) && withCurrentSubtitleOwnerState { true } && currentPlayable.providerIsCurrent()) {
-                progressTimeline.beginLocalResume(engine, engine.state.value)
-                seekLocalTo(handback.positionMs)
-                playbackIntent.finishCast(engine, handback.localIntentAtLoad, handback.wantsPlay)
-            } else {
+            // An exit consumed this hook already. Releasing CAST then would wake the outgoing decoder.
+            if (preparePlayerExit.compareAndSet(beforeExit, null)) {
                 playbackIntent.setBlocked(PlaybackBlocker.CAST, false)
             }
         }
     }
-
     // Seek acceptance is a current-engine telemetry event, not a throttled history tick. The ticket
     // captures the mounted generation and exact pre-seek state; stale/buffering/old-engine samples fail.
     LaunchedEffect(progressTimeline, engine, castOwner) {

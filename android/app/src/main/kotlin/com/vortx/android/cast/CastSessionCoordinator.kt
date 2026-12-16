@@ -51,7 +51,7 @@ internal class CastSessionCoordinator(
         val caption: CastCaptionApproval?, var session: Any? = null)
     private data class Resume(val deadline: Long, var ready: Boolean = false, var proof: Status? = null)
     private data class Load(val owner: String, val id: String, var binding: Binding,
-        var deadline: Long?, val content: ByteArray, val localIntentAtLoad: Any?,
+        var deadline: Long?, val content: ByteArray, val localIntentAtLoad: Any?, val isLive: Boolean,
         var confirmed: Boolean = false, var point: CastConfirmedProgress? = null,
         var playing: Boolean = false, var paused: Boolean = false, var buffering: Boolean = true,
         var resume: Resume? = null, var seekTarget: Long? = null, var seekDeadline: Long? = null,
@@ -127,12 +127,13 @@ internal class CastSessionCoordinator(
         grant = null
         return LoadTicket(requireNotNull(owner), requireNotNull(binding), pending.caption).also { ticket = it }
     }
-    fun begin(request: LoadTicket, id: String, now: Long, content: String, localIntentAtLoad: Any? = null): Boolean {
+    fun begin(request: LoadTicket, id: String, now: Long, content: String,
+        localIntentAtLoad: Any? = null, isLive: Boolean = false): Boolean {
         if (content.isBlank()) return false
         if (leaving || ticket !== request || owner != request.owner || !request.binding.same(binding) || id.isBlank()) return false
         ticket = null
         load = Load(request.owner, id, request.binding, now + LOAD_TIMEOUT_MS, castContentDigest(content),
-            localIntentAtLoad = localIntentAtLoad, pendingCaption = request.caption)
+            localIntentAtLoad = localIntentAtLoad, isLive = isLive, pendingCaption = request.caption)
         return true
     }
     fun failLoad(source: Binding, id: String, reason: CastFailure = CastFailure.MEDIA): Stop? {
@@ -261,7 +262,8 @@ internal class CastSessionCoordinator(
         val target = active.seekTarget
         if (!status.buffering && status.playing != status.paused &&
             status.positionMs in 0L..MAX_POSITION_MS && status.durationMs in 1L..MAX_POSITION_MS &&
-            validProgress(status.positionMs, status.durationMs) && (target == null || kotlin.math.abs(status.positionMs - target) <= SEEK_TOLERANCE_MS)) {
+            (active.isLive || status.positionMs <= status.durationMs) && validProgress(status.positionMs, status.durationMs) &&
+            (target == null || kotlin.math.abs(status.positionMs - target) <= SEEK_TOLERANCE_MS)) {
             active.point = CastConfirmedProgress(active.owner, status.positionMs, status.durationMs, status.playing)
             active.seekTarget = null
             active.seekDeadline = null

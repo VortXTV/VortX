@@ -506,6 +506,20 @@ class CastSessionCoordinatorTest {
         }
     }
 
+    @Test fun `a VOD clock past duration cannot overwrite a confirmed pause and DVR positions remain independent`() {
+        for (live in listOf(false, true)) {
+            val f = Fixture().pending(isLive = live)
+            val binding = f.coordinator.binding!!
+            f.coordinator.freshStatus(binding, status("load-A", 304_000L).copy(playing = false, paused = true), 4L)
+            f.status(binding, "load-A", 2_900_000L)
+            f.coordinator.retire(true)
+            val result = f.coordinator.takeResume("owner")!!
+            assertEquals(if (live) 2_900_000L else 304_000L, result.positionMs)
+            assertEquals(live, result.wantsPlay)
+            assertEquals(result.positionMs, f.events.last().point?.positionMs)
+        }
+    }
+
     @Test fun `handback keeps one accepted clock and transport through buffering and unconfirmed seeks`() {
         val f = Fixture().active()
         val binding = f.coordinator.binding!!
@@ -561,10 +575,11 @@ class CastSessionCoordinatorTest {
         }
         val a = Any(); val ca = Any(); val b = Any(); val cb = Any()
         init { coordinator.select("owner") }
-        fun pending(): Fixture {
+        fun pending(isLive: Boolean = false): Fixture {
             check(coordinator.chooseRoute("owner", "A", 0L))
             coordinator.starting(a, "A", 1L)
-            check(coordinator.begin(coordinator.started(a, ca, "A", 2L, a)!!, "load-A", 3L, "https://receiver.invalid/file"))
+            check(coordinator.begin(coordinator.started(a, ca, "A", 2L, a)!!, "load-A", 3L,
+                "https://receiver.invalid/file", isLive = isLive))
             return this
         }
         fun active(): Fixture {

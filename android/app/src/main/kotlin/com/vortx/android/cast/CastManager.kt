@@ -286,7 +286,7 @@ class CastManager(appContext: Context) {
         val client = ticket.binding.client as? RemoteMediaClient ?: return
         val id = UUID.randomUUID().toString()
         val localIntent = if (playable.isLive) null else localIntentProvider()
-        if (!coordinator.begin(ticket, id, now(), playable.url, localIntent)) return
+        if (!coordinator.begin(ticket, id, now(), playable.url, localIntent, isLive = playable.isLive)) return
         fun admitted(): Boolean {
             val session = castContext?.sessionManager?.currentCastSession
             return attached && !preservingExit && ticket.owner == selectionOwner && nowPlaying === playable && selectionIsCurrent() &&
