@@ -195,10 +195,15 @@ private struct AddonPanelScrollContainer<Content: View>: View {
         return live.map(\.transportUrl) == rows.map(\.addon.transportUrl)
     }
 
-    func remove(at index: Int, core: CoreBridge, profiles: ProfileStore, revision: Int, signedIn: Bool) {
+    func editTarget(at index: Int, core: CoreBridge, profiles: ProfileStore, revision: Int, signedIn: Bool) -> CoreBridge.NativeAddonEditTarget? {
         guard !sharesMain, isCurrent(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn),
-              !rows[index].addon.isProtected else { return }
-        core.uninstallAddon(rows[index].addon)
+              !rows[index].addon.isProtected, let viewer, let registryGeneration else { return nil }
+        return .init(viewer: viewer, generation: registryGeneration)
+    }
+
+    func remove(at index: Int, core: CoreBridge, profiles: ProfileStore, revision: Int, signedIn: Bool) {
+        guard let edit = editTarget(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn) else { return }
+        core.uninstallAddon(rows[index].addon, presented: edit)
     }
 
     func move(at index: Int, by delta: Int, core: CoreBridge, profiles: ProfileStore,
@@ -385,7 +390,7 @@ struct AddonsView: View {
             .sheet(item: $addonSheet) { sheet in
                 switch sheet {
                 case .configure(let a): ConfigureAddonView(addon: a)
-                case .editURL(let a): EditAddonURLView(addon: a)
+                case .editURL(let addon, let target): EditAddonURLView(addon: addon, target: target)
                 }
             }
             .sheet(isPresented: $showPairing) { AddonPairingView() }
@@ -657,7 +662,12 @@ struct AddonsView: View {
             // Change the add-on's manifest URL in place (e.g. after reconfiguring it): installs the new
             // URL first, then removes the old, so a bad URL never leaves you with neither.
             if !profiles.activeSharesMainAddons {
-                Button { addonSheet = .editURL(addon) } label: { Image(systemName: "link") }
+                Button {
+                    if let target = cards.editTarget(at: row.index, core: core, profiles: profiles,
+                                                     revision: orderObserver.revision, signedIn: account.isSignedIn || vortxSync.isSignedIn) {
+                        addonSheet = .editURL(addon, target)
+                    }
+                } label: { Image(systemName: "link") }
                     .buttonStyle(ChipButtonStyle(selected: false))
                     .fixedSize()
             }
@@ -1022,11 +1032,11 @@ private struct ConfigureAddonView: View {
 /// multiple-`.sheet` conflict.
 private enum AddonSheet: Identifiable {
     case configure(CoreDescriptor)
-    case editURL(CoreDescriptor)
+    case editURL(CoreDescriptor, CoreBridge.NativeAddonEditTarget)
     var id: String {
         switch self {
         case .configure(let a): return "cfg-" + a.transportUrl
-        case .editURL(let a): return "url-" + a.transportUrl
+        case .editURL(let a, _): return "url-" + a.transportUrl
         }
     }
 }
@@ -1036,13 +1046,15 @@ private enum AddonSheet: Identifiable {
 /// a failed install never leaves you with neither add-on.
 private struct EditAddonURLView: View {
     let addon: CoreDescriptor
+    let target: CoreBridge.NativeAddonEditTarget
     @Environment(\.dismiss) private var dismiss
     @State private var url: String
     @State private var working = false
     @State private var message: String?
 
-    init(addon: CoreDescriptor) {
+    init(addon: CoreDescriptor, target: CoreBridge.NativeAddonEditTarget) {
         self.addon = addon
+        self.target = target
         _url = State(initialValue: addon.transportUrl)
     }
 
@@ -1091,6 +1103,11 @@ private struct EditAddonURLView: View {
         message = nil
         let newURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         Task { @MainActor in
+            guard CoreBridge.shared.nativeAddonEditTargetIsCurrent(target) else {
+                message = "Your add-ons changed. Reopen this add-on and try again."
+                working = false
+                return
+            }
             if let error = await CoreBridge.shared.installAddon(urlString: newURL,
                                                                  replacingExisting: true,
                                                                  replacingDescriptor: addon) {

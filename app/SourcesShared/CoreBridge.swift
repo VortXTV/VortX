@@ -521,7 +521,7 @@ final class CoreBridge: ObservableObject {
 
     /// Account ownership alone does not prove add-on ownership. A secondary with an independent
     /// account can still use Main's installations, which this shortcut must never reorder.
-    @MainActor func nativeAddonOrderGeneration(for profile: UserProfile) -> UUID? {
+    @MainActor func nativeAddonOrderGeneration(for profile: UserProfile, requirePublishedOrder: Bool = true) -> UUID? {
         let id = profile.id.uuidString
         guard !enginePublicationBlocked, !profile.isKids, let facade = nativeFacade,
               let registry = facade.registryBinding, registry.profileID == id,
@@ -540,7 +540,51 @@ final class CoreBridge: ObservableObject {
             break
         default: return nil
         }
+        // A new installation may follow another in the same import before its UI publication.
+        // Replacements and removals always need the original, fully published membership.
+        if !requirePublishedOrder { return registry.generation }
         return facade.addonOrderIsCurrent(addonsForManagement.map(\.transportUrl), registry: registry) ? registry.generation : nil
+    }
+
+    struct NativeAddonEditTarget {
+        let viewer: NativeNavigationTarget
+        let generation: UUID
+    }
+
+    @MainActor func captureNativeAddonEditTarget(requirePublishedOrder: Bool = true) -> NativeAddonEditTarget? {
+        let profiles = ProfileStore.shared
+        guard !profiles.needsPicker, !profiles.activeSharesMainAddons, let profile = profiles.active,
+              profile.id == profiles.activeID, let viewer = captureNativeNavigationTarget(),
+              let generation = nativeAddonOrderGeneration(for: profile, requirePublishedOrder: requirePublishedOrder)
+        else { return nil }
+        return .init(viewer: viewer, generation: generation)
+    }
+
+    @MainActor func nativeAddonEditorIsCurrent(_ target: NativeAddonEditTarget) -> Bool {
+        nativeNavigationTargetIsCurrent(target.viewer) && captureNativeAddonEditTarget(requirePublishedOrder: false) != nil
+    }
+
+    @MainActor func nativeAddonEditTargetIsCurrent(_ target: NativeAddonEditTarget) -> Bool {
+        nativeNavigationTargetIsCurrent(target.viewer) && captureNativeAddonEditTarget()?.generation == target.generation
+    }
+
+    @MainActor private func dispatchNativeRemoval(_ descriptor: CoreDescriptor, target: NativeAddonEditTarget) -> Bool {
+        guard !descriptor.isProtected, nativeAddonEditTargetIsCurrent(target),
+              let raw = rawAddonsByUrl[descriptor.transportUrl] else { return false }
+        return dispatchCtx(["action": addonMutationAction("UninstallAddon", local: "UninstallAddonLocal"),
+                            "args": raw, "expectedRegistry": target.generation.uuidString])
+    }
+
+    @MainActor func nativeAddonRemovalIsCurrent(_ url: String, target: NativeAddonEditTarget) -> Bool {
+        nativeAddonEditorIsCurrent(target) && nativeFacade?.confirmsRemovedAddon(url, from: target.generation) == true
+    }
+
+    @MainActor func uninstallAddonConfirmed(_ descriptor: CoreDescriptor, target: NativeAddonEditTarget) async -> Bool {
+        let mutationToken = capturePublicationToken()
+        guard !Task.isCancelled, addonMutationStillAllowed(mutationToken), let facade = nativeFacade,
+              dispatchNativeRemoval(descriptor, target: target) else { return false }
+        await facade.settleNativeMutations()
+        return addonMutationStillAllowed(mutationToken) && nativeAddonRemovalIsCurrent(descriptor.transportUrl, target: target)
     }
 
     @MainActor @discardableResult
@@ -2067,7 +2111,7 @@ final class CoreBridge: ObservableObject {
     /// it atomically replaces the descriptor, then tombstones the old identity only after the new one is
     /// owner-fenced and confirmed, so peers cannot resurrect the obsolete URL.
     @MainActor
-    func uninstallAddon(_ descriptor: CoreDescriptor, tombstone: Bool = true) {
+    func uninstallAddon(_ descriptor: CoreDescriptor, tombstone: Bool = true, presented: NativeAddonEditTarget? = nil) {
         let mutationToken = capturePublicationToken()
         // A logout, unresolved binding, or rejected credential still belongs to the previous
         // account. Do not create a durable deletion intent or inspect engine state while fenced.
@@ -2076,8 +2120,8 @@ final class CoreBridge: ObservableObject {
             // Native removal owns its tombstone in the kernel's profile bucket.  The legacy
             // tombstone carrier cannot certify an asynchronous native transaction, so do not
             // write or publish it on this path.
-            guard let raw = rawAddonsByUrl[descriptor.transportUrl],
-                  dispatchCtx(["action": addonMutationAction("UninstallAddon", local: "UninstallAddonLocal"), "args": raw]) else { return }
+            guard let target = presented ?? captureNativeAddonEditTarget() else { return }
+            _ = dispatchNativeRemoval(descriptor, target: target)
             return
         }
         // Record the durable removal FIRST, before touching rawAddonsByUrl. A synced add-on can be visible
@@ -2152,6 +2196,11 @@ final class CoreBridge: ObservableObject {
         guard addonMutationStillAllowed(mutationToken) else {
             return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
         }
+        let editing = replacingExisting || replacingDescriptor != nil
+        let target = captureNativeAddonEditTarget(requirePublishedOrder: editing)
+        if usesNativeProfileState, target == nil {
+            return .failed(retryable: true, message: "Switch to the profile that manages these add-ons and try again.")
+        }
         // A /configure PAGE is not an installable manifest (it mints a per-user manifest only after sign-in +
         // debrid key). Normalizing it to /configure/manifest.json fetches a valid-shaped but DEAD default from
         // the add-on SDK router, so the install would "succeed" yet return no sources. Refuse it here at the
@@ -2179,7 +2228,8 @@ final class CoreBridge: ObservableObject {
             identity = cached.canonicalURL
         } else {
             let fetchResult = await AddonURLGuard.fetch(url)
-            guard addonMutationStillAllowed(mutationToken) else {
+            guard addonMutationStillAllowed(mutationToken),
+                  target.map({ nativeAddonEditorIsCurrent($0) }) ?? !usesNativeProfileState else {
                 return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
             }
             switch fetchResult {
@@ -2241,7 +2291,7 @@ final class CoreBridge: ObservableObject {
         // URL failed with "Install did not confirm". An explicit user install is intent to have the
         // add-on, the same authority the Library add path uses to supersede LibraryTombstones. If the
         // install itself fails, the user can remove the add-on again, which re-tombstones it.
-        let action: [String: Any]
+        var action: [String: Any]
         if let replacingDescriptor {
             guard let old = rawAddonsByUrl[replacingDescriptor.transportUrl] else {
                 return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
@@ -2261,6 +2311,12 @@ final class CoreBridge: ObservableObject {
                           "args": descriptor]
             }
         }
+        if let target {
+            guard editing ? nativeAddonEditTargetIsCurrent(target) : nativeAddonEditorIsCurrent(target) else {
+                return .failed(retryable: true, message: "Your add-ons changed. Reopen Add-ons and try again.")
+            }
+            if editing { action["expectedRegistry"] = target.generation.uuidString }
+        }
         let clearTombstoneBeforeDispatch: (() -> Void)? = {
             guard !self.usesNativeProfileState else { return }
             AddonTombstones.forget(identityURL.absoluteString)
@@ -2271,7 +2327,8 @@ final class CoreBridge: ObservableObject {
 
         let installConfirmed = await awaitAddonInstalled(identity, replacingManifest: previousManifest,
                                                          expectedManifest: manifest)
-        guard addonMutationStillAllowed(mutationToken) else {
+        guard addonMutationStillAllowed(mutationToken),
+              target.map({ nativeAddonEditorIsCurrent($0) }) ?? !usesNativeProfileState else {
             return .failed(retryable: true, message: addonMutationFailureMessage(mutationToken, credential: mutationCredential))
         }
         guard installConfirmed else {

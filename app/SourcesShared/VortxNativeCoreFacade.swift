@@ -230,6 +230,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     }
     private var addonOperation = UUID()
     private var addonConfirmation: AddonConfirmation?
+    private var addonRemoval: (operation: UUID, account: UUID, profile: String, previous: UUID, registry: UUID, url: String)?
     /// FIFO tasks are unstructured, so cancellation belongs to the original import operation.
     /// The latch linearizes cancellation with the final checkpoint, not merely queue admission.
     private final class ImportCommitAuthority: VortxMutationAuthority, @unchecked Sendable {
@@ -1811,7 +1812,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
         if name == "Ctx", let subaction = string(action["args"]?["action"]),
            ["InstallAddon", "InstallAddonLocal", "ReplaceAddon", "ReplaceAddonLocal", "UninstallAddon", "UninstallAddonLocal"].contains(subaction) {
-            return dispatchAddonMutation(subaction: subaction, args: action["args"]?["args"])
+            return dispatchAddonMutation(subaction: subaction, args: action["args"]?["args"],
+                                         expectedRegistry: action["args"]?["expectedRegistry"])
         }
         if name == "Ctx", let subaction = string(action["args"]?["action"]), ["AddToLibrary", "RemoveFromLibrary"].contains(subaction) {
             let state = lock.withLock { values["native_state"] }
@@ -2045,12 +2047,28 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             return true
         }
     }
-    private func dispatchAddonMutation(subaction: String, args: VortxJSON?) -> Bool {
+    /// Only a committed removal can authorise the converter to release an IPTV playlist.
+    /// A missing URL alone can also mean a profile change or a failed registry refresh.
+    func confirmsRemovedAddon(_ url: String, from previous: UUID) -> Bool {
+        lock.withLock {
+            guard !closed, !checkpointReopenRequired, resourceRegistryValid, pendingProfileTransitions == 0,
+                  let receipt = addonRemoval, receipt.operation == addonOperation, receipt.account == accountEpoch,
+                  receipt.previous == previous, receipt.registry == registryGeneration, receipt.url == url,
+                  let state = values["native_state"], state["activeProfileId"] == .string(receipt.profile),
+                  addonOwner(for: state) == receipt.profile, let key = addonMemberKey(url),
+                  let current = installedAddonURLs(state: state, owner: receipt.profile) else { return false }
+            return !current.contains { addonMemberKey($0) == key }
+        }
+    }
+    private func dispatchAddonMutation(subaction: String, args: VortxJSON?, expectedRegistry: VortxJSON? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         // A rejected or superseding call cannot borrow the previous operation's acknowledgement.
         addonConfirmation = nil; addonOperation = UUID()
-        let operation = addonOperation, account = accountEpoch
-        guard !closed, pendingProfileTransitions == 0, let state = values["native_state"], let owner = addonOwner(for: state),
+        addonRemoval = nil
+        let operation = addonOperation, account = accountEpoch, viewer = watchlistProfileGeneration
+        guard !closed, pendingProfileTransitions == 0,
+              expectedRegistry == nil || expectedRegistry == .string(registryGeneration.uuidString),
+              let state = values["native_state"], let owner = addonOwner(for: state),
               let profile = string(state["activeProfileId"]), profile == owner,
               let record = state["roster"]?["profiles"]?[profile],
               record["deleted"] != .bool(true), record["parental"]?["kids"] != .bool(true) else {
@@ -2064,7 +2082,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let admission: @Sendable () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.lock.withLock {
-                guard !self.closed, self.accountEpoch == account,
+                guard !self.closed, self.accountEpoch == account, self.watchlistProfileGeneration == viewer,
                       newInstall || self.registryGeneration == generation,
                       let live = self.values["native_state"], live["activeProfileId"] == .string(profile),
                       self.addonOwner(for: live) == owner,
@@ -2072,8 +2090,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 return active["deleted"] != .bool(true) && active["parental"]?["kids"] != .bool(true)
             }
         }
-        func editable(_ url: String) -> Bool {
-            guard let row = addonInventories[owner]?.first(where: { string($0["transportUrl"]) == url }) else { return false }
+        func editable(_ url: String, reviewed: VortxJSON?) -> Bool {
+            guard let row = addonInventories[owner]?.first(where: { string($0["transportUrl"]) == url }),
+                  row["manifest"] == reviewed?["manifest"] else { return false }
             return row["flags"]?["protected"] != .bool(true)
         }
         func raw(_ action: VortxJSON) throws -> String { String(decoding: try JSONEncoder().encode(action), as: UTF8.self) }
@@ -2104,17 +2123,24 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                     "type": .string("install_addon"), "profileId": .string(owner), "addon": descriptor.addon,
                 ]))], descriptor: descriptor)
             case "UninstallAddon", "UninstallAddonLocal":
-                guard let descriptor = addonDescriptor(args), editable(descriptor.url) else {
+                guard let descriptor = addonDescriptor(args), editable(descriptor.url, reviewed: args) else {
                     return fail("unknown_addon_identity")
                 }
                 return enqueueMutation(type: "remove_addon", raw: try raw(.object([
                     "type": .string("remove_addon"), "profileId": .string(owner), "transportUrl": .string(descriptor.url),
-                ])), admission: admission)
+                ])), admission: admission, completion: { [weak self] result in
+                    guard case .success = result, let self else { return }
+                    self.lock.withLock {
+                        guard self.addonOperation == operation, self.accountEpoch == account,
+                              self.watchlistProfileGeneration == viewer, self.registryGeneration != generation else { return }
+                        self.addonRemoval = (operation, account, profile, generation, self.registryGeneration, descriptor.url)
+                    }
+                })
             case "ReplaceAddon", "ReplaceAddonLocal":
                 // Validate both immutable identities before queuing any removal.  `dispatch` runs
                 // the whole list against one throwaway runtime, so an install/reorder failure leaves
                 // the old membership, order and visible registry untouched.
-                guard let old = addonDescriptor(args?["old"]), editable(old.url), let new = addonDescriptor(args?["new"]),
+                guard let old = addonDescriptor(args?["old"]), editable(old.url, reviewed: args?["old"]), let new = addonDescriptor(args?["new"]),
                       let oldIdentity = addonMemberKey(old.url), let newIdentity = addonMemberKey(new.url),
                       let oldIndex = current.firstIndex(where: { addonMemberKey($0) == oldIdentity }),
                       (oldIdentity == newIdentity || !current.contains(where: { addonMemberKey($0) == newIdentity })) else {

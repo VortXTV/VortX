@@ -1,6 +1,20 @@
 // Run with bash scripts/test-addon-card-moves.sh. No engine or network.
 import Foundation
 
+@MainActor final class IPTVPlaylistStore {
+    var playlists: [IPTVPlaylist] = []
+    func remove(slug: String) { playlists.removeAll { $0.id == slug } }
+}
+@MainActor enum IPTVConverterClient {
+    static var revoked: [String] = []
+    static var whileRevoking: (() -> Void)?
+    @discardableResult static func revoke(slug: String) async -> Bool {
+        revoked.append(slug)
+        whileRevoking?()
+        return true
+    }
+}
+
 struct CoreDescriptor {
     let transportUrl: String
     let name = "Same title"
@@ -48,14 +62,22 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     var accountEpoch = UUID()
     private var addonOperation = UUID()
     private var addonConfirmation: AddonConfirmation?
+    var watchlistProfileGeneration = UUID()
+    private var addonRemoval: (operation: UUID, account: UUID, profile: String, previous: UUID, registry: UUID, url: String)?
+    var onRemoval: (() -> Bool)?
+    func settleNativeMutations() async {}
     var removals: [String] = []
-    func remove(_ url: String) -> Bool {
-        dispatchAddonMutation(subaction: "UninstallAddonLocal", args: Self.descriptor(url))
+    func remove(_ url: String, generation: String? = nil) -> Bool {
+        dispatchAddonMutation(subaction: "UninstallAddonLocal", args: Self.descriptor(url),
+                              expectedRegistry: generation.map(VortxJSON.string))
     }
-    static func descriptor(_ url: String) -> VortxJSON {
+    static func descriptor(_ url: String, version: String = "1") -> VortxJSON {
         .object(["transportUrl": .string(url), "manifest": .object([
-            "id": .string("same"), "name": .string("Same title"), "version": .string("1"),
+            "id": .string("same"), "name": .string("Same title"), "version": .string(version),
             "future": .object(["enabled": .bool(true)])])])
+    }
+    func removeReplacedDescriptor(_ url: String) -> Bool {
+        dispatchAddonMutation(subaction: "UninstallAddonLocal", args: Self.descriptor(url, version: "past"))
     }
     func profileSnapshot() -> (state: VortxJSON, generation: UUID)? {
         values["native_state"].map { ($0, registryGeneration) }
@@ -72,6 +94,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         if type == "remove_addon" {
             precondition(action["type"] == .string("remove_addon"))
             removals.append(string(action["transportUrl"])!)
+            if let onRemoval {
+                if onRemoval() { completion?(.success(.null)) }
+                else { completion?(.failure(CancellationError())) }
+            }
             return true
         }
         precondition(action["type"] == .string("reorder_addons"))
@@ -115,7 +141,21 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     var available = true
     var restoring = false
     var addonsForManagement: [CoreDescriptor] = []
-    func uninstallAddon(_ addon: CoreDescriptor) { _ = nativeFacade!.remove(addon.transportUrl) }
+    func uninstallAddon(_ addon: CoreDescriptor, presented: NativeAddonEditTarget) {
+        _ = dispatchNativeRemoval(addon, target: presented)
+    }
+    func capturePublicationToken() -> UUID { generation }
+    func addonMutationStillAllowed(_ token: UUID) -> Bool { available && generation == token }
+    var rawAddonsByUrl: [String: [String: Any]] {
+        Dictionary(uniqueKeysWithValues: addonsForManagement.map { ($0.transportUrl, ["transportUrl": $0.transportUrl]) })
+    }
+    func addonMutationAction(_ action: String, local: String) -> String { local }
+    func dispatchCtx(_ action: [String: Any]) -> Bool {
+        guard action["action"] as? String == "UninstallAddonLocal", let descriptor = action["args"] as? [String: Any],
+              let url = descriptor["transportUrl"] as? String, let expected = action["expectedRegistry"] as? String
+        else { return false }
+        return nativeFacade!.remove(url, generation: expected)
+    }
     func captureNativePlaybackTarget() -> PlaybackMutationTarget { session }
     func nativePlaybackTargetIsCurrent(_ target: PlaybackMutationTarget) -> Bool { available && !restoring && session == target }
     func captureNativeNavigationTarget() -> NativeNavigationTarget? {
@@ -147,7 +187,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
 }
 
 @main enum AddonCardMoveTests {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         let core = CoreBridge.shared, profiles = ProfileStore.shared, facade = core.nativeFacade!
         let a = "https://fixture.invalid/Config,A/manifest.json"
         let b = "https://fixture.invalid/config,A/manifest.json"
@@ -296,6 +336,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         remove(reordered, 2)
         precondition(facade.removals.isEmpty, "Only the presenting viewer can remove a card")
 
+        precondition(!facade.removeReplacedDescriptor(a), "Never remove a changed installation at the same URL")
         facade.beforeFIFO = { facade.registryGeneration = UUID() }
         precondition(!facade.remove(a), "Removal cannot follow a replacement at the same URL")
         facade.beforeFIFO = { facade.accountEpoch = UUID() }
@@ -326,10 +367,89 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         core.addonsForManagement[0].isProtected = false
         remove(capture(), 0)
         precondition(facade.removals == [b, a], "A sole installation is removable without being movable")
+        let stored = installed[1]
+        func loadEditor() -> CoreBridge.NativeAddonEditTarget {
+            core.addonsForManagement = installed
+            facade.acknowledge(main, account: "local_only", addons: "own", rows: installed)
+            return core.captureNativeAddonEditTarget()!
+        }
+        func didRemove() -> Bool {
+            facade.acknowledge(main, account: "local_only", addons: "own", rows: [installed[0], installed[2]])
+            return true
+        }
+        let first = loadEditor()
+        let offered = capture().editTarget(at: 1, core: core, profiles: profiles, revision: revision, signedIn: true)!
+        precondition(core.nativeAddonEditTargetIsCurrent(offered))
+        let second = loadEditor()
+        precondition(!core.nativeAddonEditTargetIsCurrent(offered), "An open URL editor cannot follow a reinstall")
+        precondition(!core.nativeAddonEditTargetIsCurrent(first), "Same URL, new installation")
+        precondition(!facade.remove(b, generation: first.generation.uuidString))
+        precondition(core.nativeAddonEditTargetIsCurrent(second))
+        core.generation = UUID()
+        let staleClick = await core.uninstallAddonConfirmed(stored, target: second)
+        precondition(!staleClick && facade.removals == [b, a])
+        let editor = loadEditor()
+        facade.onRemoval = { _ = didRemove(); return false }
+        let rejected = await core.uninstallAddonConfirmed(stored, target: editor)
+        precondition(!rejected, "Absence without the matching successful acknowledgement is insufficient")
+        let owner = loadEditor()
+        facade.onRemoval = { core.generation = UUID(); return didRemove() }
+        let switched = await core.uninstallAddonConfirmed(stored, target: owner)
+        precondition(!switched)
+        let updated = loadEditor()
+        facade.onRemoval = { facade.acknowledge(main, account: "local_only", addons: "own", rows: installed); return true }
+        let stillPresent = await core.uninstallAddonConfirmed(stored, target: updated)
+        precondition(!stillPresent)
+        let final = loadEditor()
+        facade.onRemoval = didRemove
+        let confirmed = await core.uninstallAddonConfirmed(stored, target: final)
+        precondition(confirmed && core.nativeAddonRemovalIsCurrent(b, target: final))
+        precondition(!core.nativeAddonRemovalIsCurrent(a, target: final))
+        facade.checkpointReopenRequired = true
+        precondition(!core.nativeAddonRemovalIsCurrent(b, target: final))
+        facade.checkpointReopenRequired = false
+        _ = loadEditor()
+        precondition(!core.nativeAddonRemovalIsCurrent(b, target: final), "A reinstall during revoke retains the local copy")
+        profiles.active = secondary
+        facade.acknowledge(secondary, account: "shared", addons: "share_primary", rows: installed)
+        precondition(core.captureNativeAddonEditTarget() == nil, "A shared viewer may still sort their personal list")
+        profiles.active = main
+        let store = IPTVPlaylistStore()
+        let playlist = IPTVPlaylist(id: "feed_1", name: "Channels", kind: .m3u,
+                                    transportUrl: "https://iptv.vortx.tv/c/feed_1/manifest.json", createdAt: Date())
+        let disabled = CoreDescriptor(transportUrl: playlist.transportUrl, disabled: true)
+        func removePlaylist(_ item: IPTVPlaylist = playlist) async -> Bool {
+            core.addonsForManagement = [disabled]
+            facade.acknowledge(main, account: "local_only", addons: "own", rows: [disabled])
+            store.playlists = [item]
+            return await IPTVPlaylistRemoval.remove(item, target: core.captureNativeAddonEditTarget()!, core: core, store: store)
+        }
+        let wrong = IPTVPlaylist(id: "feed_2", name: "Channels", kind: .m3u, transportUrl: playlist.transportUrl, createdAt: Date())
+        facade.onRemoval = didRemove
+        let malformed = await removePlaylist(wrong)
+        precondition(!malformed && IPTVConverterClient.revoked.isEmpty && store.playlists == [wrong])
+        facade.onRemoval = { _ = didRemove(); return false }
+        let refused = await removePlaylist()
+        precondition(!refused && IPTVConverterClient.revoked.isEmpty && store.playlists == [playlist])
+        facade.onRemoval = { store.playlists[0].name = "New"; return didRemove() }
+        let replacedLocally = await removePlaylist()
+        precondition(!replacedLocally && IPTVConverterClient.revoked.isEmpty && store.playlists.first?.name == "New")
+        facade.onRemoval = didRemove
+        IPTVConverterClient.whileRevoking = { core.generation = UUID() }
+        let previousViewer = await removePlaylist()
+        precondition(!previousViewer && IPTVConverterClient.revoked == ["feed_1"] && store.playlists == [playlist])
+        IPTVConverterClient.whileRevoking = nil
+        let removedPlaylist = await removePlaylist()
+        precondition(removedPlaylist && IPTVConverterClient.revoked == ["feed_1", "feed_1"] && store.playlists.isEmpty)
+        let view = try String(contentsOfFile: "app/SourcesShared/IPTVSettingsView.swift", encoding: .utf8)
+        precondition(view.contains("IPTVPlaylistRemoval.remove(playlist, target: target"))
+        precondition(view.components(separatedBy: "IPTVConverterClient.revoke(").count == 2)
+        let bridge = try String(contentsOfFile: "app/SourcesShared/CoreBridge.swift", encoding: .utf8)
+        precondition(bridge.contains("if editing { action[\"expectedRegistry\"] = target.generation.uuidString }"))
         let source = try String(contentsOfFile: "app/SourcesShared/AddonsView.swift", encoding: .utf8)
         for token in ["ForEach(cards.rows)", ".contextMenu", ".accessibilityActions", "Label(\"Move Up\"",
                       "Label(\"Move Down\"", "cards.move(at:", "AddonReorderMove.upEnabled(",
-                      "AddonReorderMove.downEnabled(", ".onMove(perform: move)", "focused = result.focus", "cards.remove(at:"] {
+                      "AddonReorderMove.downEnabled(", ".onMove(perform: move)", "focused = result.focus", "cards.remove(at:", "cards.editTarget(at:", "nativeAddonEditTargetIsCurrent(target)"] {
             precondition(source.contains(token), "Missing card or existing editor wiring: \(token)")
         }
         print("Installed add-on card order, duplicate handling, live owner, remote reorder and existing controls passed")

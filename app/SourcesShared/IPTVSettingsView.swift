@@ -8,9 +8,8 @@ import SwiftUI
 /// the non-secret metadata is kept locally. Cross-platform (iOS / iPadOS / macOS / tvOS).
 struct IPTVSettingsView: View {
     @ObservedObject private var store = IPTVPlaylistStore.shared
-    // The engine bridge is a singleton referenced directly across the app (matches AddonPairingView), so this
-    // screen needs no @EnvironmentObject injection to install / uninstall.
-    private let core = CoreBridge.shared
+    @VisibleCore private var core
+    @ObservedObject private var profiles = ProfileStore.shared
 
     private enum Kind: String, CaseIterable, Identifiable {
         case m3u
@@ -44,10 +43,12 @@ struct IPTVSettingsView: View {
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
 
-                if !store.playlists.isEmpty {
-                    installedSection
+                if profiles.active?.isOwner == true, profiles.active?.isKids == false, !profiles.needsPicker {
+                    if !store.playlists.isEmpty { installedSection }
+                    addSection
+                } else {
+                    Text("Switch to Main to manage IPTV playlists.").font(Theme.Typography.body)
                 }
-                addSection
             }
             .padding(.horizontal, Theme.Space.screenInset)
             .padding(.vertical, Theme.Space.xl)
@@ -59,6 +60,7 @@ struct IPTVSettingsView: View {
     // MARK: Installed playlists
 
     @ViewBuilder private var installedSection: some View {
+        let target = core.captureNativeAddonEditTarget()
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text("Your playlists").font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
             ForEach(store.playlists) { playlist in
@@ -72,13 +74,13 @@ struct IPTVSettingsView: View {
                         ProgressView()
                     } else {
                         Button(role: .destructive) {
-                            remove(playlist)
+                            remove(playlist, target: target)
                         } label: {
                             Image(systemName: "trash")
                                 .foregroundStyle(Theme.Palette.accent)
                         }
                         .buttonStyle(.borderless)
-                        .disabled(isWorking)
+                        .disabled(isWorking || removingSlug != nil || target == nil)
                     }
                 }
                 .padding(Theme.Space.md)
@@ -133,7 +135,7 @@ struct IPTVSettingsView: View {
             }
             .buttonStyle(PrimaryActionStyle())
             .tint(Theme.Palette.accent)
-            .disabled(isWorking || !canSubmit)
+            .disabled(isWorking || removingSlug != nil || !canSubmit)
         }
         .padding(Theme.Space.md)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -172,13 +174,20 @@ struct IPTVSettingsView: View {
     // MARK: Actions
 
     private func submit() {
+        guard !isWorking, removingSlug == nil, profiles.active?.isOwner == true,
+              let target = core.captureNativeAddonEditTarget(requirePublishedOrder: false) else {
+            errorMessage = "Open Main and wait for your add-ons to load."
+            return
+        }
         errorMessage = nil
         isWorking = true
         let trimmedName = name.trimmingCharacters(in: .whitespaces)
         let trimmedEPG = xmltvURL.trimmingCharacters(in: .whitespaces)
         let chosen = kind
 
-        Task {
+        Task { @MainActor in
+            defer { isWorking = false }
+            guard core.nativeAddonEditorIsCurrent(target) else { return }
             let result: Result<IPTVConverterClient.Registration, IPTVConverterClient.ClientError>
             let credentials: IPTVCredentials
             switch chosen {
@@ -189,21 +198,33 @@ struct IPTVSettingsView: View {
             case .xtream:
                 let host = xtreamHost.trimmingCharacters(in: .whitespaces)
                 let user = xtreamUser.trimmingCharacters(in: .whitespaces)
-                result = await IPTVConverterClient.registerXtream(host: host, user: user, pass: xtreamPass, xmltvURL: trimmedEPG.isEmpty ? nil : trimmedEPG, name: trimmedName.isEmpty ? nil : trimmedName)
-                credentials = IPTVCredentials(xtreamHost: host, xtreamUser: user, xtreamPass: xtreamPass, xmltvURL: trimmedEPG.isEmpty ? nil : trimmedEPG)
+                let password = xtreamPass
+                result = await IPTVConverterClient.registerXtream(host: host, user: user, pass: password, xmltvURL: trimmedEPG.isEmpty ? nil : trimmedEPG, name: trimmedName.isEmpty ? nil : trimmedName)
+                credentials = IPTVCredentials(xtreamHost: host, xtreamUser: user, xtreamPass: password, xmltvURL: trimmedEPG.isEmpty ? nil : trimmedEPG)
             }
 
+            guard core.nativeAddonEditorIsCurrent(target) else {
+                errorMessage = "The profile changed. Reopen Main to add this playlist."
+                return
+            }
             switch result {
             case .failure(let err):
                 errorMessage = err.errorDescription
-                isWorking = false
             case .success(let reg):
+                guard IPTVPlaylistRemoval.matches(slug: reg.slug, url: reg.manifestURL),
+                      !store.playlists.contains(where: { $0.id == reg.slug }) else {
+                    errorMessage = "This playlist could not be matched to a new registration."
+                    return
+                }
                 // Install the returned manifest as a normal add-on. installAddon runs the SSRF AddonURLGuard,
                 // which passes since iptv.vortx.tv is a public origin. A failure here surfaces to the user and
                 // the playlist is not recorded (so a failed install is not left dangling in the list).
                 if let installError = await core.installAddon(urlString: reg.manifestURL) {
                     errorMessage = installError
-                    isWorking = false
+                    return
+                }
+                guard core.nativeAddonEditorIsCurrent(target), !store.playlists.contains(where: { $0.id == reg.slug }) else {
+                    errorMessage = "Your playlists changed. Open Main to review the installed add-ons."
                     return
                 }
                 let displayName = trimmedName.isEmpty ? defaultName(for: chosen) : trimmedName
@@ -213,22 +234,19 @@ struct IPTVSettingsView: View {
                     credentials: credentials
                 )
                 clearForm()
-                isWorking = false
             }
         }
     }
 
-    private func remove(_ playlist: IPTVPlaylist) {
+    private func remove(_ playlist: IPTVPlaylist, target: CoreBridge.NativeAddonEditTarget?) {
+        guard let target, !isWorking, removingSlug == nil else { return }
+        errorMessage = nil
         removingSlug = playlist.id
-        Task {
-            // Uninstall the engine add-on first (AddonTombstones records the removal so sync does not re-add it),
-            // then revoke the slug server-side (fail-soft), then drop the local record + Keychain credentials.
-            if let descriptor = core.addons.first(where: { $0.transportUrl == playlist.transportUrl }) {
-                core.uninstallAddon(descriptor)
+        Task { @MainActor in
+            defer { removingSlug = nil }
+            if !(await IPTVPlaylistRemoval.remove(playlist, target: target, core: core, store: store)) {
+                errorMessage = "Couldn’t confirm the removal. Open Main to review the saved playlists."
             }
-            await IPTVConverterClient.revoke(slug: playlist.id)
-            store.remove(slug: playlist.id)
-            removingSlug = nil
         }
     }
 
@@ -239,5 +257,29 @@ struct IPTVSettingsView: View {
     private func clearForm() {
         name = ""; m3uURL = ""; xtreamHost = ""; xtreamUser = ""; xtreamPass = ""; xmltvURL = ""
         errorMessage = nil
+    }
+}
+
+/// The playlist store is shared across profiles. A local row cannot authorise a worker
+/// revocation by itself. Require the installed descriptor and Main's committed removal.
+@MainActor private enum IPTVPlaylistRemoval {
+    static func matches(slug: String, url: String) -> Bool {
+        guard !slug.isEmpty, slug != ".", slug != "..",
+              slug.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.~".contains($0)) }) else { return false }
+        return url == "https://iptv.vortx.tv/c/\(slug)/manifest.json"
+    }
+
+    static func remove(_ playlist: IPTVPlaylist, target: CoreBridge.NativeAddonEditTarget,
+                       core: CoreBridge, store: IPTVPlaylistStore) async -> Bool {
+        func stillStored() -> Bool {
+            ProfileStore.shared.active?.isOwner == true && store.playlists.filter { $0.id == playlist.id } == [playlist]
+        }
+        guard stillStored(), matches(slug: playlist.id, url: playlist.transportUrl),
+              let row = core.addonsForManagement.first(where: { $0.transportUrl == playlist.transportUrl }),
+              await core.uninstallAddonConfirmed(row, target: target), stillStored() else { return false }
+        await IPTVConverterClient.revoke(slug: playlist.id)
+        guard stillStored(), core.nativeAddonRemovalIsCurrent(playlist.transportUrl, target: target) else { return false }
+        store.remove(slug: playlist.id)
+        return true
     }
 }
