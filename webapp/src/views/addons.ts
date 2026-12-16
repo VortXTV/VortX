@@ -6,13 +6,13 @@ import {
   installedUrls, isReviewedCommunityAddon, removeAddon, sourcePreferenceProfile,
 } from "../lib/store";
 import { actionOf, escapeHtml, httpUrl } from "../lib/dom";
-import { activeProfileId } from "../lib/profiles";
-import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "../lib/vault";
+import { activeProfileId, onProfilesChange } from "../lib/profiles";
+import { canDisplaySavedPosters, captureSessionOwnership, onSessionAuthority, sessionOwner } from "../lib/vault";
 
 // The Add-ons surface: list installed add-ons, add new ones by transport URL, and HEALTH-CHECK each one
 // (the web twin of the Apple app's add-on status). Adding validates the manifest before persisting.
 
-type AddonsView = { ownerRevision: number; profileId: string; editorKey: string | null; currentRemoval: (url: string) => boolean; onChanged: (checked?: Addon) => void };
+type AddonsView = { health?: AbortController; ownerRevision: number; profileId: string; editorKey: string | null; currentRemoval: (url: string) => boolean; onChanged: (checked?: Addon) => void };
 const views = new WeakMap<HTMLElement, AddonsView>();
 const delegatedHosts = new WeakSet<HTMLElement>();
 
@@ -22,14 +22,17 @@ function configureUrl(transportUrl: string): string {
   return transportUrl.replace(/\/manifest\.json(\?.*)?$/i, "") + "/configure";
 }
 
+const PROBE_READERS = 4;
+const PROBE_BYTES = 2 * 1024 * 1024;
 const PROBE_TIMEOUT_MS = 6000;
 const SLOW_THRESHOLD_MS = 2500;
 
-type Health = "checking" | "online" | "slow" | "unreachable";
+type Health = "checking" | "online" | "slow" | "oversized" | "unreachable";
 const HEALTH_LABEL: Record<Health, string> = {
   checking: "Checking…",
   online: "Online",
   slow: "Slow",
+  oversized: "Too large",
   unreachable: "Unreachable",
 };
 
@@ -37,6 +40,7 @@ const HEALTH_LABEL: Record<Health, string> = {
 export function renderAddons(host: HTMLElement, addons: Addon[], onChange: AddonsView["onChanged"]): void {
   directories.get(host)?.abort();
   const previous = views.get(host);
+  previous?.health?.abort();
   const ownerRevision = sessionOwner().revision, profileId = activeProfileId();
   const editorKey = canDisplaySavedPosters(ownerRevision) ? addonEditorKey() : null;
   const draft = editorKey && previous?.editorKey === editorKey && previous.ownerRevision === ownerRevision && previous.profileId === profileId
@@ -114,44 +118,101 @@ function addonRow(addon: Addon, editable: boolean): string {
     </div>`;
 }
 
-/** Fetch a manifest with a timeout, classifying the add-on as online / slow / unreachable by latency.
- *  CORS-restricted manifests can read as unreachable even when live; that is a browser limitation. */
-async function probeAddon(url: string): Promise<{ status: Health; ms: number }> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), PROBE_TIMEOUT_MS);
+/** Timing needs the final byte but never a copy of the manifest. */
+async function probeAddon(url: string, run: AbortSignal): Promise<{ status: Health; ms: number }> {
+  const unavailable = { status: "unreachable", ms: 0 } as const;
+  if (run.aborted) return unavailable;
+  const request = new AbortController();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const abort = () => {
+    request.abort();
+    void reader?.cancel().catch(() => {});
+  };
+  run.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, PROBE_TIMEOUT_MS);
   const start = performance.now();
+  const expired = () => request.signal.aborted || performance.now() - start >= PROBE_TIMEOUT_MS;
+  const oversized = { status: "oversized", ms: 0 } as const;
   try {
-    const res = await fetch(url, { signal: ctrl.signal, mode: "cors", cache: "no-store" });
-    if (!res.ok) return { status: "unreachable", ms: 0 };
-    await res.text(); // drain the body so the timing reflects a full fetch
+    const res = await fetch(url, { signal: request.signal, mode: "cors", cache: "no-store" });
+    if (!res.ok || expired() || Number(res.headers.get("content-length")) > PROBE_BYTES) {
+      void res.body?.cancel().catch(() => {});
+      return !res.ok || expired() ? unavailable : oversized;
+    }
+    if (res.body) {
+      reader = res.body.getReader();
+      let remaining = PROBE_BYTES;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (expired()) { abort(); return unavailable; }
+        if (done) break;
+        if (!(value instanceof Uint8Array) || !value.byteLength) { abort(); return unavailable; }
+        remaining -= value.byteLength;
+        if (remaining < 0) { abort(); return oversized; }
+      }
+    }
     const ms = Math.round(performance.now() - start);
     return { status: ms > SLOW_THRESHOLD_MS ? "slow" : "online", ms };
   } catch {
-    return { status: "unreachable", ms: 0 };
+    abort();
+    return unavailable;
   } finally {
     clearTimeout(timer);
+    run.removeEventListener("abort", abort);
+    reader?.releaseLock();
   }
 }
 
-/** Probe every add-on badge in the DOM concurrently and paint its status. DOM-driven (reads
- *  data-health-url) so it works for both the initial render and the Re-check button. */
+/** A new check retires both pending reads and queued rows. A slot includes the entire body. */
 async function runHealthChecks(host: HTMLElement): Promise<void> {
-  const badges = [...host.querySelectorAll<HTMLElement>("[data-health-url]")];
-  await Promise.all(
-    badges.map(async (badge) => {
+  const view = views.get(host);
+  if (!view) return;
+  view.health?.abort();
+  const badges = [...host.querySelectorAll<HTMLElement>("[data-health-url]")].filter(b => b.classList.contains("checking"));
+  if (!badges.length) return;
+  const check = view.health = new AbortController();
+  const stop = () => check.abort();
+  const current = () => !check.signal.aborted && views.get(host) === view && host.isConnected &&
+    canDisplaySavedPosters(view.ownerRevision) && activeProfileId() === view.profileId &&
+    !addonEditNotice() && view.editorKey !== null && addonEditorKey() === view.editorKey;
+  const checkViewer = () => { if (!current()) stop(); };
+  const offOwner = onSessionAuthority(stop);
+  const offProfiles = onProfilesChange(checkViewer);
+  const events = ["hashchange", "pagehide", "vortx:profile-changed", "vortx:addons-changed"];
+  const page = typeof window === "undefined" ? undefined : window;
+  for (const event of events) page?.addEventListener(event, stop);
+  page?.addEventListener("vortx:library-changed", checkViewer);
+  page?.addEventListener("storage", checkViewer);
+  let next = 0;
+  const worker = async () => {
+    while (next < badges.length && current()) {
+      const badge = badges[next++];
       const url = badge.dataset.healthUrl;
-      if (!url || !badge.classList.contains("checking")) return;
-      const { status, ms } = await probeAddon(url);
-      paintHealth(badge, status, ms);
-    }),
-  );
+      if (!url || !host.contains(badge) || !view.currentRemoval(url)) continue;
+      const { status, ms } = await probeAddon(url, check.signal);
+      if (current() && host.contains(badge) && badge.dataset.healthUrl === url && view.currentRemoval(url)) {
+        paintHealth(badge, status, ms);
+      }
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.min(PROBE_READERS, badges.length) }, worker));
+  } finally {
+    offOwner();
+    offProfiles();
+    for (const event of events) page?.removeEventListener(event, stop);
+    page?.removeEventListener("vortx:library-changed", checkViewer);
+    page?.removeEventListener("storage", checkViewer);
+    if (view.health === check) view.health = undefined;
+  }
 }
 
 function paintHealth(badge: HTMLElement, status: Health, ms: number): void {
   badge.classList.remove("checking", "online", "slow", "unreachable");
-  badge.classList.add(status);
+  badge.classList.add(status === "oversized" ? "unreachable" : status);
   badge.textContent = HEALTH_LABEL[status];
   badge.title =
+    status === "oversized" ? "The manifest exceeds the 2 MiB health check limit." :
     status === "unreachable"
       ? "No response (the add-on may be down, or block cross-origin requests from the browser)."
       : status === "checking"
