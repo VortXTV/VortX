@@ -13007,6 +13007,10 @@ struct PlayerScreen: View {
         let owner = AddonSubtitleFetchOwner(player: ObjectIdentifier(player), load: load, target: target,
             credential: credential, applicationEpoch: applicationEpoch,
             query: .init(type: m.type, libraryID: m.libraryId, videoID: m.videoId))
+        // A warming engine may expose the load token before it can issue a file lifetime.
+        if addonSubsOwner == owner, addonSubsLoadLifetime == nil, let loadLifetime {
+            addonSubsLoadLifetime = loadLifetime
+        }
         if addonSubsOwner != owner || addonSubsLoadLifetime?.isCurrent == false {
             addonSubsOwner = owner; addonSubsLoadLifetime = loadLifetime
             streamSubtitleSession = UUID()
@@ -14080,7 +14084,7 @@ struct PlayerScreen: View {
                     self.releaseSubtitleLoading(marker)
                 }
                 let permits: @MainActor () -> Bool = {
-                    self.permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
+                    self.ownsStreamSubtitle(sub) && self.permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
                 }
                 let prepare = self.subtitleTimingPreparedMount(player: player, title: sub.displayTitle, lang: sub.lang,
                                                                permits: permits)

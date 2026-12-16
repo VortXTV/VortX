@@ -42,6 +42,11 @@ struct CoreDescriptor {
         precondition(files.map(\.id) == ["normal", "signs"] && files.map(\.lang) == ["fr", "fr"])
         precondition(!files[0].forced && files[1].forced && files[1].displayTitle == "Example · Signs")
         precondition(files.allSatisfy { $0.streamSession == session })
+        var unlabelled = second
+        unlabelled.removeValue(forKey: "label")
+        let peers = StreamSubtitleChoices.offered(by: try decode([first, unlabelled] as [Any]),
+            base: base, installed: [addon], disabled: [], session: session, excluding: [])
+        precondition(peers[0].displayTitle != peers[1].displayTitle && peers[1].forced)
         precondition(!offered(current: UUID()).contains(files[0]))
         precondition(offered([], []).isEmpty && offered([], [addon, addon]).isEmpty)
         precondition(offered(disabled: [base]).isEmpty)
