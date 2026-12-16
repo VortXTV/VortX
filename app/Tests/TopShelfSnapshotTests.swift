@@ -1106,15 +1106,18 @@ do {
         try plist.write(to: contents.appendingPathComponent("Info.plist"))
     }
     // A signer may leave the extension's profile out but keep the shared grant on the app.
-    func profilePair(_ name: String, app: [String], nested: [String]) throws -> [Bundle] {
+    func profilePair(_ name: String, app: [String], nested: [String],
+                     appHints: [String] = [], nestedHints: [String] = [],
+                     appTeam: String = "", nestedTeam: String = "") throws -> [Bundle] {
         let home = fixture.appendingPathComponent(name + "/Player.app", isDirectory: true)
         let shelf = home.appendingPathComponent("Contents/PlugIns/VortXTopShelf.appex", isDirectory: true)
-        try writeBundle(home, id: "test." + name, groups: [], provider: false)
-        try writeBundle(shelf, id: "test." + name + ".topshelf", groups: [], provider: true)
-        for (component, groups) in [(home, app), (shelf, nested)] where !groups.isEmpty {
+        try writeBundle(home, id: "test." + name, groups: appHints, provider: false)
+        try writeBundle(shelf, id: "test." + name + ".topshelf", groups: nestedHints, provider: true)
+        for (component, groups, signingTeam) in [(home, app, appTeam), (shelf, nested, nestedTeam)] where !groups.isEmpty {
             let resources = component.appendingPathComponent("Contents/Resources", isDirectory: true)
             try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
-            let profile = ["Entitlements": ["com.apple.security.application-groups": groups]]
+            var profile: [String: Any] = ["Entitlements": ["com.apple.security.application-groups": groups]]
+            if !signingTeam.isEmpty { profile["TeamIdentifier"] = [signingTeam] }
             let bytes = try PropertyListSerialization.data(fromPropertyList: profile, format: .xml, options: 0)
             try bytes.write(to: resources.appendingPathComponent("embedded.mobileprovision"))
         }
@@ -1122,6 +1125,24 @@ do {
             guard let bundle = Bundle(url: $0) else { throw CocoaError(.fileReadCorruptFile) }
             return bundle
         }
+    }
+    let choices = ["group.001.public", teamCopy]
+    for nested in [[String](), choices] {
+        let name = nested.isEmpty ? "HostProfile" : "HostAndProvider"
+        for side in try profilePair(name, app: choices, nested: nested, appHints: choices, appTeam: team) {
+            check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in true } == teamCopy,
+                  "provider and app prefer a dedicated copy verified by the containing app")
+            check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { $0 != teamCopy } == nil,
+                  "a denied dedicated group must not send the provider to a generic one")
+        }
+    }
+    for side in try profilePair("NestedProof", app: choices, nested: choices, nestedHints: choices, nestedTeam: team) {
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in true } == teamCopy,
+              "provider and app also honour a dedicated copy verified by the provider")
+    }
+    for side in try profilePair("SplitTeam", app: choices, nested: choices, appHints: choices, nestedTeam: team) {
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { _ in true } == choices[0],
+              "metadata from one component cannot be paired with the other component's team")
     }
     for side in try profilePair("OneProfile", app: [signerGroup], nested: []) {
         check(TopShelfSnapshot.resolveAppGroupID(bundle: side) { $0 == signerGroup } == signerGroup,

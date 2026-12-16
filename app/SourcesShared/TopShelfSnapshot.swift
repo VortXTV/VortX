@@ -146,6 +146,10 @@ enum TopShelfSnapshot {
         let teams: [String]
         // nil means this bundle has no group hints. An explicit empty set rules out sharing.
         let candidates: Set<String>?
+
+        func identifiesDedicatedCopy(_ id: String) -> Bool {
+            TopShelfSnapshot.isDedicatedSignerGroup(id, recordedGroups: recorded, teamIdentifiers: teams)
+        }
     }
 
     private static func grant(for bundle: Bundle) -> Grant {
@@ -192,8 +196,11 @@ enum TopShelfSnapshot {
         }
         let source = host?.candidates?.isEmpty == true ? (host?.source ?? nested.source) : nested.source
         var checkedContainer = false
-        let id = selectAppGroup(candidates: shared, recordedGroups: nested.recorded,
-                                teamIdentifiers: nested.teams) { candidate in
+        // Either component can identify a dedicated copy. The recorded name and the
+        // signing team must come from the same component, even if both list the group.
+        let id = selectAppGroup(candidates: shared, dedicated: {
+            nested.identifiesDedicatedCopy($0) || host?.identifiesDedicatedCopy($0) == true
+        }) { candidate in
             checkedContainer = true
             return hasContainer(candidate)
         }
@@ -226,12 +233,13 @@ enum TopShelfSnapshot {
     ) -> String? {
         let candidates = appGroupCandidates(recordedGroups: recordedGroups, profileGroups: profileGroups,
                                             signedGroups: signedGroups)
-        return selectAppGroup(candidates: candidates, recordedGroups: recordedGroups,
-                              teamIdentifiers: teamIdentifiers, hasContainer: hasContainer)
+        return selectAppGroup(candidates: candidates, dedicated: {
+            isDedicatedSignerGroup($0, recordedGroups: recordedGroups, teamIdentifiers: teamIdentifiers)
+        }, hasContainer: hasContainer)
     }
 
     private static func selectAppGroup(
-        candidates: Set<String>, recordedGroups: [String], teamIdentifiers: [String],
+        candidates: Set<String>, dedicated isDedicated: (String) -> Bool,
         hasContainer: (String) -> Bool
     ) -> String? {
         let candidate: String
@@ -240,12 +248,10 @@ enum TopShelfSnapshot {
         } else {
             // A signing service can grant a numbered pool of groups (one Apple TV reported five). Refusing every
             // set of two or more left both processes without a container, so the shelf stayed the static image.
-            // The app and the extension derive this set from the same extension bundle, so a total order over
+            // The app and the extension derive this set from the same pair of bundles. A total order over
             // it gives both the same answer: a VortX-specific signer copy first, otherwise the first group by
             // UTF-8 bytes. Never "any member": `Set` iteration order is seeded per process and would split them.
-            let dedicated = candidates.filter {
-                isDedicatedSignerGroup($0, recordedGroups: recordedGroups, teamIdentifiers: teamIdentifiers)
-            }
+            let dedicated = candidates.filter(isDedicated)
             let pool = dedicated.isEmpty ? candidates : dedicated
             guard let first = pool.min(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) else { return nil }
             candidate = first
