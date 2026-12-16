@@ -188,8 +188,35 @@ struct LiveChannelNavigation {
 struct LiveGuideGrid: View {
     let channels: [LiveGuideChannel]
     let onOpen: (LiveGuideChannel) -> Void
+    @ObservedObject private var live = LiveTVPreferences.shared
 
-    @StateObject private var model = LiveGuideModel()
+    private struct Viewer: Hashable {
+        let binding: UUID
+        let registry: UUID?
+    }
+
+    var body: some View {
+        ViewerGuideGrid(channels: channels, onOpen: onOpen)
+            .id(Viewer(binding: live.binding, registry: CoreBridge.shared.nativeRegistryBinding?.generation))
+    }
+}
+
+private struct ViewerGuideGrid: View {
+    let channels: [LiveGuideChannel]
+    let onOpen: (LiveGuideChannel) -> Void
+
+    @StateObject private var model: LiveGuideModel
+    init(channels: [LiveGuideChannel], onOpen: @escaping (LiveGuideChannel) -> Void) {
+        self.channels = channels
+        self.onOpen = onOpen
+        let access = LiveStationAccess()
+        _model = StateObject(wrappedValue: LiveGuideModel(current: { access.isCurrent }, listed: { channel in
+            CoreBridge.shared.liveBoardRows.contains { row in
+                LiveGuideChannel.base(of: row) == channel.addonBase &&
+                    row.items.contains { $0.id == channel.id && $0.type == channel.type }
+            }
+        }))
+    }
     @StateObject private var numberEntry = LiveChannelNumberModel()
     @ObservedObject private var live = LiveTVPreferences.shared
     @State private var window = LiveGuidePolicy.window(now: Date(), hours: LiveGuideMetrics.hours)
@@ -199,6 +226,7 @@ struct LiveGuideGrid: View {
 
     var body: some View {
         let numbers = LiveChannelNumbers.numbers(for: channels)
+        let admitted = model.current()
         let shown = favouritesOnly ? channels.filter { live.isFavourite(live.favouriteKey(for: $0)) } : channels
         let reminderIDs = Set(live.reminders.map(\.id))
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
@@ -219,10 +247,10 @@ struct LiveGuideGrid: View {
                                     LiveGuideRow(channel: channel, number: numbers[channel.key],
                                                  isFavourite: live.isFavourite(live.favouriteKey(for: channel)),
                                                  reminders: reminderIDs,
-                                                 schedule: model.schedules[channel], window: window,
+                                                 schedule: admitted ? model.schedules[channel] : nil, window: window,
                                                  pointsPerMinute: pointsPerMinute, trackWidth: trackWidth, now: now, onOpen: open)
                                         .id(channel) // retire old preview actions on a same-key provider replacement
-                                        .task(id: channel) { model.request(channel) }
+                                        .task(id: now) { model.request(channel) }
                                 }
                             }
                             .overlay(alignment: .topLeading) { nowLine(pointsPerMinute: pointsPerMinute) }

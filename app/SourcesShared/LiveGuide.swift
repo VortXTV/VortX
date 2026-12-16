@@ -289,28 +289,71 @@ final class LiveGuideModel: ObservableObject {
         case loading
         case loaded([LiveGuideProgramme])
         case unavailable
+
+        func unexpired(at now: Date) -> Schedule? {
+            guard case let .loaded(rows) = self else { return nil }
+            let remaining = rows.filter { $0.end > now }
+            return remaining.isEmpty ? nil : .loaded(remaining)
+        }
     }
 
     @Published private(set) var schedules: [LiveGuideChannel: Schedule] = [:]
-    private var fetchedAt: [LiveGuideChannel: Date] = [:]
+    private var attempts: [LiveGuideChannel: (at: Date, failed: Bool)] = [:]
+    private var pending = Set<LiveGuideChannel>()
     private var queue: [LiveGuideChannel] = []
     private var running = 0
     private static let maxConcurrent = 4
     private static let freshFor: TimeInterval = 15 * 60
+    private static let retryAfter: TimeInterval = 30
 
-    private let session: URLSession = {
-        let configuration = URLSessionConfiguration.default
-        configuration.timeoutIntervalForRequest = 15
-        return URLSession(configuration: configuration)
-    }()
+    private let clock: () -> Date
+    private let read: (URLRequest) async throws -> (Data, URLResponse)
+    let current: () -> Bool
+    private let listed: (LiveGuideChannel) -> Bool
+
+    init(current: @escaping () -> Bool, listed: @escaping (LiveGuideChannel) -> Bool = { _ in true },
+         clock: @escaping () -> Date = Date.init,
+         read: ((URLRequest) async throws -> (Data, URLResponse))? = nil) {
+        self.current = current
+        self.listed = listed
+        self.clock = clock
+        if let read {
+            self.read = read
+        } else {
+            let configuration = URLSessionConfiguration.default
+            configuration.timeoutIntervalForRequest = 15
+            let session = URLSession(configuration: configuration)
+            self.read = { try await session.data(for: $0) }
+        }
+    }
 
     /// Asks for `channel`'s schedule; a fresh copy is reused and a request already queued is not repeated.
-    func request(_ channel: LiveGuideChannel, now: Date = Date()) {
-        if let at = fetchedAt[channel], now.timeIntervalSince(at) < Self.freshFor, schedules[channel] != nil { return }
-        if schedules[channel] == .loading { return }
-        schedules[channel] = .loading
+    func request(_ channel: LiveGuideChannel) {
+        guard current() else { retire(); return }
+        guard !pending.contains(channel) else { return }
+        let now = clock()
+        if let attempt = attempts[channel] {
+            let interval = attempt.failed ? Self.retryAfter : Self.freshFor
+            if (0..<interval).contains(now.timeIntervalSince(attempt.at)) { return }
+        }
+        pending.insert(channel)
+        let retained = attempts[channel].map { now >= $0.at } == true ? schedules[channel]?.unexpired(at: now) : nil
+        schedules[channel] = retained ?? .loading
         queue.append(channel)
         pump()
+    }
+
+    private func discard(_ channel: LiveGuideChannel) {
+        pending.remove(channel)
+        attempts[channel] = nil
+        schedules[channel] = nil
+    }
+
+    private func retire() {
+        queue.removeAll()
+        pending.removeAll()
+        attempts.removeAll()
+        schedules.removeAll()
     }
 
     private func pump() {
@@ -318,25 +361,41 @@ final class LiveGuideModel: ObservableObject {
             let channel = queue.removeFirst()
             running += 1
             Task { [weak self] in
-                let schedule = await self?.fetch(channel) ?? .unavailable
                 guard let self else { return }
-                self.schedules[channel] = schedule
-                self.fetchedAt[channel] = Date()
-                self.running -= 1
-                self.pump()
+                defer { self.running -= 1; self.pump() }
+                guard self.current() else { self.retire(); return }
+                guard self.listed(channel) else { self.discard(channel); return }
+                let result = await self.fetch(channel)
+                guard self.current() else { self.retire(); return }
+                guard self.listed(channel) else { self.discard(channel); return }
+                let finished = self.clock()
+                self.pending.remove(channel)
+                self.attempts[channel] = (finished, result == .unavailable)
+                // A timeout changes the retry deadline, never the end of an on-air programme.
+                self.schedules[channel] = result == .unavailable
+                    ? self.schedules[channel]?.unexpired(at: finished) ?? .unavailable
+                    : result
             }
         }
     }
 
     private func fetch(_ channel: LiveGuideChannel) async -> Schedule {
         guard let url = LiveGuidePolicy.metaURL(for: channel) else { return .unavailable }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         VortXEdgeAuth.sign(&request)   // no-op except for VortX's own services (the IPTV converter)
-        struct Envelope: Decodable { struct Meta: Decodable { let videos: [LiveGuidePolicy.VideoInput]? }; let meta: Meta? }
-        guard let (data, response) = try? await session.data(for: request),
+        struct Envelope: Decodable {
+            struct Meta: Decodable {
+                let id, type: String?
+                let videos: [LiveGuidePolicy.VideoInput]
+            }
+            let meta: Meta
+        }
+        guard let (data, response) = try? await read(request),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let envelope = try? JSONDecoder().decode(Envelope.self, from: data) else { return .unavailable }
-        let programmes = LiveGuidePolicy.programmes(from: envelope.meta?.videos ?? [])
+              let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
+              envelope.meta.id.map({ $0 == channel.id }) != false,
+              envelope.meta.type.map({ $0 == channel.type }) != false else { return .unavailable }
+        let programmes = LiveGuidePolicy.programmes(from: envelope.meta.videos)
         return programmes.isEmpty ? .unavailable : .loaded(programmes)
     }
 }
