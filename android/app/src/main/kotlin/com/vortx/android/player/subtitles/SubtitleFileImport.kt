@@ -7,7 +7,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /** Main-thread owner of the picker, read and optional track choice for one playback session. */
-internal class SubtitleFileImport {
+internal class SubtitleFileImport(private val slot: PickerSlot = PickerSlot()) {
+    // One activity-result launcher can have only one outstanding result. Retiring the playback
+    // owner or accepting a drop discards the receipt but cannot consume that system callback.
+    class PickerSlot(var busy: Boolean = false)
     class Request(val selection: PlayerSubtitleSelection)
     class Prompt(val tracks: List<Loaded>) {
         internal val answer = CompletableDeferred<Loaded?>()
@@ -30,11 +33,16 @@ internal class SubtitleFileImport {
     }
 
     fun openPicker(selection: PlayerSubtitleSelection?): Boolean {
+        if (slot.busy || selection == null) return false
         picker = start(selection)
-        return picker != null
+        slot.busy = true
+        return true
     }
 
-    fun takePicker(): Request? = picker.also { picker = null }
+    fun takePicker(): Request? {
+        slot.busy = false
+        return picker.also { picker = null }
+    }
 
     fun current(request: Request, stillSelected: (PlayerSubtitleSelection) -> Boolean): Boolean =
         latest === request && stillSelected(request.selection)

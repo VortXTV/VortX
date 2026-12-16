@@ -68,6 +68,37 @@ class SubtitleFileImportTest {
         assertFalse(imports.current(newer, owner::isCurrent))
     }
 
+    @Test fun aLatePickerResponseCannotConsumeAReplacementOrCancelANewerDrop() {
+        assertTrue(imports.openPicker(owner.capture()))
+        owner.beginChoice()
+        assertFalse(imports.openPicker(owner.capture()))
+        assertFalse(imports.current(imports.takePicker()!!, owner::isCurrent))
+        assertTrue(imports.openPicker(owner.capture()))
+        val drop = imports.start(owner.capture())!!
+        assertFalse(imports.openPicker(owner.capture()))
+        assertNull(imports.takePicker())
+        assertTrue(imports.current(drop, owner::isCurrent))
+        assertTrue(imports.openPicker(owner.capture()))
+        assertTrue(imports.current(imports.takePicker()!!, owner::isCurrent))
+    }
+
+    @Test fun theLauncherOutlivesOneEpisodeAndSavesOnlyItsBusyFlagOnRecreation() {
+        val slot = SubtitleFileImport.PickerSlot()
+        val first = SubtitleFileImport(slot)
+        assertTrue(first.openPicker(owner.capture()))
+        first.clear()
+        owner.beginSource()
+        val next = SubtitleFileImport(slot)
+        assertFalse(next.openPicker(owner.capture()))
+        assertNull(next.takePicker())
+        assertTrue(next.openPicker(owner.capture()))
+        val restored = SubtitleFileImport(SubtitleFileImport.PickerSlot(slot.busy))
+        assertFalse(restored.openPicker(owner.capture()))
+        assertNull(restored.takePicker())
+        assertTrue(restored.openPicker(owner.capture()))
+        assertTrue(restored.current(restored.takePicker()!!, owner::isCurrent))
+    }
+
     @Test fun switchedEpisodeOrRetiredEngineCannotReceiveAnEarlierPickerResult() {
         assertTrue(imports.openPicker(owner.capture()))
         owner.beginSource()

@@ -2337,7 +2337,7 @@ fun PlayerScreen(
         else subtitleImports.takePicker()
     }
     fun openOwnSubtitlePicker() {
-        if (!subtitleImports.openPicker(engine.captureSubtitleSelection())) return
+        if (!admitCaptionAction { subtitleImports.openPicker(engine.captureSubtitleSelection()) }) return
         try {
             ownSubtitleFilePicker.launch(arrayOf("*/*"))
         } catch (_: ActivityNotFoundException) {

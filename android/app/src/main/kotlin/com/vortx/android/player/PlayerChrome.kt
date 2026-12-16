@@ -89,6 +89,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -2690,7 +2691,12 @@ internal fun rememberSubtitleFileImport(
     isTvPlayer: Boolean,
     emberAccent: Color,
 ): SubtitleFileImport {
-    val imports = remember(session, engine) { SubtitleFileImport() }
+    // Match the launcher’s lifetime. A restored activity must drain any old result without
+    // restoring the document, player ownership or pending choices.
+    val slot = rememberSaveable(saver = Saver<SubtitleFileImport.PickerSlot, Boolean>(
+        save = { it.busy }, restore = { SubtitleFileImport.PickerSlot(it) },
+    )) { SubtitleFileImport.PickerSlot() }
+    val imports = remember(session, engine) { SubtitleFileImport(slot) }
     DisposableEffect(imports) { onDispose { imports.clear() } }
     key(imports) { SubtitleFileTrackPicker(imports, isTvPlayer, emberAccent) }
     return imports
