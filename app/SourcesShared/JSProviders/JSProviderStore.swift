@@ -223,7 +223,7 @@ final class JSProviderStore: ObservableObject {
             }
             let previous = manifestURLString
             let manifest = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let oldSettings = Set(providers.map { settingsKey($0, owner: owner) })
+            let oldSettings = savedSettingsKeys(for: owner)
             guard persist(installed, for: owner, manifest: manifest) else {
                 return InstallSummary(repoName: name, installed: 0, failed: true,
                                       message: "Could not save the installed providers.")
@@ -274,9 +274,7 @@ final class JSProviderStore: ObservableObject {
     /// Removing the registry also withdraws this profile's permission for a future installation.
     func removeAll() {
         guard let owner = currentOwner() else { return }
-        for provider in providers {
-            defaults.removeObject(forKey: settingsKey(provider, owner: owner))
-        }
+        for key in savedSettingsKeys(for: owner) { defaults.removeObject(forKey: key) }
         defaults.removeObject(forKey: owner.key(Keys.userEnabled))
         defaults.removeObject(forKey: owner.key(Keys.manifestURL))
         defaults.removeObject(forKey: owner.key(Keys.repoName))
@@ -368,6 +366,14 @@ final class JSProviderStore: ObservableObject {
 
     // A different manifest or a replacement script must not inherit settings from an unrelated provider
     // using the same short id. Never put the configured URL into a preference key.
+    private func savedSettingsKeys(for owner: Owner) -> Set<String> {
+        // A cache eviction must not make the previous manifest's saved choices impossible to remove.
+        let suffix = owner.key("")
+        return Set(defaults.dictionaryRepresentation().keys.filter {
+            $0.hasPrefix("jsProviders.settings.") && $0.hasSuffix(suffix)
+        })
+    }
+
     private func settingsKey(_ provider: JSInstalledProvider, owner: Owner) -> String {
         let manifest = manifestDigest(manifestURLString)
         return owner.key("jsProviders.settings.\(manifest).\(provider.id).\(provider.codeDigest)")

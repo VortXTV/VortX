@@ -6,6 +6,7 @@ import Combine
 
 private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
     private var values: [String: Any] = [:]
+    override func dictionaryRepresentation() -> [String: Any] { values }
     override func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
     override func string(forKey key: String) -> String? { values[key] as? String }
     override func set(_ value: Any?, forKey key: String) { values[key] = value }
@@ -134,6 +135,27 @@ private enum JSProviderStoreAdmissionTests {
             expect(store.enabledProviders.isEmpty && reopened.enabledProviders.isEmpty, "verified withdrawal survives failed peers")
             pending = nil
             _ = await store.install(from: url)
+        }
+        // Caches may be evicted separately from a user's preferences. Explicit removal and
+        // replacement must still forget that viewer's settings for the unavailable scripts.
+        let unrelatedKey = "jsProviders.settings.example.second"
+        defaults.set("untouched", forKey: unrelatedKey)
+        for replace in [false, true] {
+            store.setSettingsJSON("{\"name\":1}", for: "sample")
+            try FileManager.default.removeItem(at: root.appendingPathComponent("jsproviders"))
+            let emptied = JSProviderStore(defaults: defaults, cacheRoot: root, currentOwner: { owner }) { _, _, _ in
+                .success(("other", [provider]))
+            }
+            expect(emptied.providers.isEmpty && !emptied.manifestURLString.isEmpty, "the manifest can outlive its cache")
+            if replace {
+                _ = await emptied.install(from: "https://other.example/manifest.json")
+            } else {
+                emptied.removeAll()
+            }
+            _ = await store.install(from: url)
+            expect(store.settingsJSON(for: "sample") == "{}", "withdrawal forgets settings even after cache eviction")
+            expect(defaults.string(forKey: unrelatedKey) == "untouched", "other profiles keep their settings")
+            store.userEnabled = true
         }
         // The cache index and preferences are committed separately. A process exit between them
         // cannot let one registry's opt-in cover another registry's downloaded scripts.

@@ -232,6 +232,103 @@ class CommunityJsAdmissionTest {
         }
     }
 
+    @Test fun `while a preference swap is being published neither the old nor a new grant is usable`() = runBlocking {
+        val reader = store()
+        assertEquals(1, reader.install(root).installed)
+        reader.userEnabled = true
+        val before = requireNotNull(reader.admission())
+        val snapshots = mutableListOf<Pair<Boolean, Boolean>>()
+        val observer = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            snapshots += reader.current(before) to (reader.admission() != null)
+        }
+        prefs.registerOnSharedPreferenceChangeListener(observer)
+        val replacement = "$root?publisher=two"
+        download = { if (it == replacement) manifest(entry("next")) else code }
+        try {
+            assertEquals(1, store().install(replacement).installed)
+        } finally {
+            prefs.unregisterOnSharedPreferenceChangeListener(observer)
+        }
+        assertTrue(snapshots.isNotEmpty())
+        assertTrue(snapshots.none { it.first || it.second })
+        assertTrue(reader.providers().isEmpty())
+    }
+
+    @Test fun `a failed local withdrawal blocks new readers until successful removal`() = runBlocking {
+        val broken = object : SharedPreferences by prefs {
+            override fun edit(): SharedPreferences.Editor = error("unavailable")
+        }
+        val settings = CommunityJsProviderStore({ broken }, { null }, { rollout }, { viewer })
+        for (action in listOf<() -> Unit>({ settings.clear() }, { settings.userEnabled = false },
+            { settings.setProviderEnabled("sample", false) })) {
+            val reader = store()
+            try {
+                assertEquals(1, reader.install(root).installed)
+                reader.userEnabled = true
+                val grant = requireNotNull(reader.admission())
+                action()
+                assertFalse(reader.current(grant))
+                assertFalse(store().userEnabled)
+                assertTrue(store().providers().isEmpty())
+                reader.userEnabled = true
+                assertTrue(reader.providers().isEmpty())
+            } finally {
+                reader.clear()
+            }
+        }
+    }
+
+    @Test fun `an interrupted clear remains visible and recoverable only for its own profile`() = runBlocking {
+        val broken = object : SharedPreferences by prefs {
+            override fun edit(): SharedPreferences.Editor {
+                val base = prefs.edit()
+                return object : SharedPreferences.Editor by base {
+                    override fun remove(key: String): SharedPreferences.Editor = apply { base.remove(key) }
+                    override fun apply() = error("apply interrupted")
+                }
+            }
+        }
+        val settings = CommunityJsProviderStore({ broken }, { null }, { rollout }, { viewer })
+        val reader = store()
+        try {
+            assertEquals(1, reader.install(root).installed)
+            reader.userEnabled = true
+            settings.clear()
+            assertTrue(reader.needsRemoval)
+            assertTrue(store().providers().isEmpty())
+            assertTrue(store().install(root).failed)
+            viewer = adult.copy(profile = "other")
+            assertFalse(reader.needsRemoval)
+            assertEquals(1, reader.install(root).installed)
+            reader.userEnabled = true
+            assertTrue(reader.providers().isNotEmpty())
+            viewer = adult.copy(lifetime = Any())
+            assertTrue(reader.needsRemoval)
+        } finally {
+            viewer = adult
+            reader.clear()
+        }
+        assertFalse(reader.needsRemoval)
+        assertFalse(reader.userEnabled)
+        assertTrue(reader.manifestUrl.isEmpty())
+    }
+
+    @Test fun `an unreadable saved origin cannot be mistaken for an approved first install`() = runBlocking {
+        val reader = store()
+        assertEquals(1, reader.install(root).installed)
+        reader.userEnabled = true
+        prefs.edit().putInt(adult.key("manifest"), 3).apply()
+        assertTrue(reader.providers().isEmpty())
+        val replacement = "$root?replacement=true"
+        download = { if (it == replacement) manifest(entry("other")) else code }
+        reader.install(replacement)
+        assertTrue(reader.providers().isEmpty())
+        assertFalse(reader.userEnabled)
+        reader.clear()
+        assertFalse(reader.install(replacement).failed)
+        assertTrue(reader.providers().isEmpty())
+    }
+
     @Test fun `an interrupted body cannot take out good peers or replace the registry after cancellation`() = runBlocking {
         val store = store()
         download = { when {

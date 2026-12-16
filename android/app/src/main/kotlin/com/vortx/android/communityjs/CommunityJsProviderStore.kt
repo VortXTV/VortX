@@ -79,17 +79,32 @@ class CommunityJsProviderStore internal constructor(
         get() = currentOwner()?.let { optedIn(it) } == true
         set(value) = synchronized(lock) {
             val owner = currentOwner() ?: return
-            runCatching { prefs.edit().putBoolean(owner.key(KEY_ENABLED), value).apply() }.getOrDefault(Unit)
-            // Fence after the preference swap, including grants read while the editor was open.
-            revoke()
+            if (value && needsRemoval(owner)) return
+            save(owner) { prefs.edit().putBoolean(owner.key(KEY_ENABLED), value).apply() }
+            Unit
         }
 
     private fun disabledIds(owner: Owner) = runCatching {
         prefs.getStringSet(owner.key(KEY_DISABLED), emptySet())?.toSet()
     }.getOrNull()
 
-    private fun optedIn(owner: Owner) = runCatching { prefs.getBoolean(owner.key(KEY_ENABLED), false) }.getOrDefault(false)
-    private fun manifest(owner: Owner) = runCatching { prefs.getString(owner.key(KEY_MANIFEST), "").orEmpty() }.getOrDefault("")
+    private fun optedIn(owner: Owner) = !needsRemoval(owner) &&
+        runCatching { prefs.getBoolean(owner.key(KEY_ENABLED), false) }.getOrDefault(false)
+
+    // Empty means a new installation. An unreadable origin, or saved scripts without their origin,
+    // cannot be treated as a fresh installation under the previous profile preference.
+    private fun manifest(owner: Owner): String? = runCatching {
+        val key = owner.key(KEY_MANIFEST)
+        val raw = prefs.getString(key, null)
+        when {
+            raw != null -> raw.takeIf { it.isNotBlank() }
+            prefs.contains(key) || prefs.contains(owner.key(KEY_PROVIDERS)) -> null
+            else -> ""
+        }
+    }.getOrNull()
+
+    private fun needsRemoval(owner: Owner) = owner.key(KEY_ENABLED) in interrupted || manifest(owner) == null
+    internal val needsRemoval: Boolean get() = currentOwner()?.let(::needsRemoval) == true
     val manifestUrl: String get() = currentOwner()?.let(::manifest).orEmpty()
 
     internal val changes: StateFlow<Long> get() = revisions
@@ -97,11 +112,13 @@ class CommunityJsProviderStore internal constructor(
     internal fun admission(): Admission? {
         val revision = revisions.value
         val owner = currentOwner() ?: return null
-        return Admission(owner, revision).takeIf { rolloutEnabled() && revisions.value == revision }
+        return Admission(owner, revision).takeIf {
+            rolloutEnabled() && owner.key(KEY_ENABLED) !in interrupted && accessRevision == revision
+        }
     }
 
     internal fun current(admission: Admission): Boolean =
-        revisions.value == admission.revision && currentOwner() == admission.owner && rolloutEnabled()
+        currentOwner() == admission.owner && rolloutEnabled() && accessRevision == admission.revision
 
     internal fun providers(admission: Admission): List<Provider> {
         if (!current(admission) || !optedIn(admission.owner)) return emptyList()
@@ -125,7 +142,8 @@ class CommunityJsProviderStore internal constructor(
         currentCoroutineContext().ensureActive()
         val request = synchronized(lock) {
             val owner = currentOwner() ?: return superseded
-            val url = CommunityJsUrlPolicy.manifestUrl(rawUrl ?: manifest(owner))
+            if (needsRemoval(owner)) return storageUnavailable
+            val url = CommunityJsUrlPolicy.manifestUrl(rawUrl ?: manifest(owner).orEmpty())
                 ?: return InstallResult(0, "Enter an HTTPS manifest URL.", failed = true)
             Install(owner, url, rolloutEnabled()).also { pending = it }
         }
@@ -153,7 +171,7 @@ class CommunityJsProviderStore internal constructor(
             ?: return InstallResult(0, "The manifest is not valid JSON.", true)
         val invalid = InstallResult(0, "No usable providers were found.", true)
         val rows = uniqueEntries(entries) ?: return invalid
-        val previousManifest = manifest(request.owner)
+        val previousManifest = manifest(request.owner) ?: return storageUnavailable
         val sameManifest = previousManifest == request.manifest
         val prior = if (sameManifest) decodeProviders(request.owner).associateBy { it.id } else emptyMap()
         // Keep explicit denials even if a refresh temporarily omits a script or changes its digest.
@@ -178,10 +196,10 @@ class CommunityJsProviderStore internal constructor(
             val reduced = encodeProviders(retained)
             synchronized(lock) {
                 if (!current()) return superseded
-                runCatching {
+                val saved = save(request.owner, keepInstall = true) {
                     prefs.edit().putString(request.owner.key(KEY_PROVIDERS), reduced).apply()
-                    revisions.value += 1
-                }.getOrElse { return InstallResult(0, "Secure storage is unavailable.", true) }
+                }
+                if (!saved) return storageUnavailable
             }
         }
         val installed = ArrayList<Provider>()
@@ -200,7 +218,7 @@ class CommunityJsProviderStore internal constructor(
         val encoded = encodeProviders(installed)
         return synchronized(lock) {
             if (!current()) return superseded
-            runCatching {
+            val saved = save(request.owner) {
                 // A replacement registry may reuse every old provider ID. Withdraw the previous
                 // choice in the very same preference swap as the new code.
                 val editor = prefs.edit()
@@ -208,9 +226,9 @@ class CommunityJsProviderStore internal constructor(
                 editor.putString(request.owner.key(KEY_MANIFEST), request.manifest)
                     .putStringSet(request.owner.key(KEY_DISABLED), denied)
                     .putString(request.owner.key(KEY_PROVIDERS), encoded).apply()
-                revoke()
-                InstallResult(installed.size, "Installed ${installed.size} community provider(s).", false)
-            }.getOrElse { InstallResult(0, "Secure storage is unavailable.", true) }
+            }
+            if (!saved) storageUnavailable
+            else InstallResult(installed.size, "Installed ${installed.size} community provider(s).", false)
         }
     }
 
@@ -219,24 +237,25 @@ class CommunityJsProviderStore internal constructor(
         val providers = decodeProviders(owner)
         // A settings tap may race a refresh that just retired this row. Preserve an explicit denial
         // even if the script is temporarily absent, but never enable an absent script.
-        if (!VALID_ID.matches(id) || manifest(owner).isEmpty() || currentOwner() != owner ||
+        if (!VALID_ID.matches(id) || needsRemoval(owner) || manifest(owner).isNullOrEmpty() || currentOwner() != owner ||
             (enabled && providers.none { it.id == id })) return
         val updated = providers.map { if (it.id == id) it.copy(enabled = enabled) else it }
         val denied = disabledIds(owner) ?: return
-        runCatching {
+        save(owner) {
             prefs.edit().putString(owner.key(KEY_PROVIDERS), encodeProviders(updated))
                 .putStringSet(owner.key(KEY_DISABLED), if (enabled) denied - id else denied + id).apply()
-        }.getOrDefault(Unit)
-        revoke()
+        }
+        Unit
     }
 
     fun clear(): Unit = synchronized(lock) {
         val owner = currentOwner() ?: return
-        runCatching {
+        save(owner) {
             prefs.edit().remove(owner.key(KEY_MANIFEST)).remove(owner.key(KEY_PROVIDERS))
                 .remove(owner.key(KEY_DISABLED)).remove(owner.key(KEY_ENABLED)).apply()
-        }.getOrDefault(Unit)
-        revoke()
+            interrupted -= owner.key(KEY_ENABLED)
+        }
+        Unit
     }
 
     private fun decodeProviders(owner: Owner): List<Provider> = runCatching {
@@ -276,14 +295,34 @@ class CommunityJsProviderStore internal constructor(
     companion object {
         private val lock = Any()
         private val revisions = MutableStateFlow(0L)
+        @Volatile private var accessRevision = 0L
+        @Volatile private var interrupted = emptySet<String>()
         @Volatile private var pending: Install? = null
+        private val storageUnavailable = InstallResult(0, "Could not update provider storage. Remove the manifest and try again.", true)
         private val superseded = InstallResult(0, "This provider update is no longer active.", true)
 
         internal fun rolloutChanged() = synchronized(lock) { revoke() }
 
         private fun revoke() {
             pending = null
-            revisions.value += 1
+            revisions.value = ++accessRevision
+        }
+
+        // Writers hold lock. Invalidate readers before changing any preferences, then publish the
+        // new revision only when the entire swap is visible. A failed write keeps every instance
+        // for this profile off for the rest of this process or until removal succeeds.
+        private inline fun save(owner: Owner, keepInstall: Boolean = false, write: () -> Unit): Boolean {
+            if (!keepInstall) pending = null
+            accessRevision += 1
+            return try {
+                write()
+                true
+            } catch (_: Exception) {
+                interrupted += owner.key(KEY_ENABLED)
+                false
+            } finally {
+                revisions.value = accessRevision
+            }
         }
 
         private fun uniqueEntries(array: JSONArray): Map<String, JSONObject>? {
