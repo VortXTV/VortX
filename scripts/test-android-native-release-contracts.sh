@@ -134,8 +134,10 @@ for method in nativeOwnerHistoryCanonicalize nativeOwnerHistoryOpen nativeOwnerH
 done
 require_literal "protected mode adds both entry points to the JNI export check" \
     'expected+=(nativeProtectedV1 nativeRecoverV1)' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
+require_literal "current Android needs the protected capability query" \
+    '[[ "$protected_recovery" != 1 ]] || expected+=(nativeProtectedCapabilitiesV1)' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
 require_literal "the protected entry points belong to VortxServer" \
-    'nativeProtectedV1|nativeRecoverV1) owner=VortxServer ;;' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
+    'nativeProtectedV1|nativeRecoverV1|nativeProtectedCapabilitiesV1) owner=VortxServer ;;' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
 require_literal "owner-history JNI extends resource requirements" '[[ "$mode" == state ]] || expected+=(nativeResourceHostAbiVersion' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
 require_literal "owner-history JNI is an explicit additional requirement" '[[ "$mode" != owner-history ]] || expected+=(nativeOwnerHistoryCanonicalize' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
 require_literal "release provenance records normalized package hashes" 'normalized-sha256=%s' "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"

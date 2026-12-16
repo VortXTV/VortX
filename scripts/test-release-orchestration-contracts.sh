@@ -243,6 +243,10 @@ for native_abi_literal in \
 done
 require_grep "Apple server slices require the protected control ABI" \
     'expected.*vortx_server_protected_v1' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
+for recovery_symbol in vortx_server_protected_capabilities_v1 vortx_server_recovery_control_v1 vortx_server_recover_file_v1; do
+    require_grep "Full Apple slices require $recovery_symbol" \
+        "expected.*$recovery_symbol" "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
+done
 for owner_history_symbol in vortx_owner_history_canonicalize_evidence_json \
     vortx_owner_history_session_open vortx_owner_history_session_fork \
     vortx_owner_history_session_json vortx_owner_history_session_free; do
