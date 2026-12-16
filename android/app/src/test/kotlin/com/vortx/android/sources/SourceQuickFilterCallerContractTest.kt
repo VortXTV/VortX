@@ -143,8 +143,9 @@ class SourceQuickFilterCallerContractTest {
 
     @Test fun `coalesced same profile transitions retire the worker with its original viewer token`() {
         val worker = read(main + "ui/components/SourceFilterSession.kt")
+        assertTrue(worker.contains("val selection = profiles?.preparedPlaybackChanges?.collectAsState()?.value"))
         assertTrue(worker.contains("val access = profiles?.preparedPlaybackAccess"))
-        assertTrue(worker.contains("remember(scope, viewer, access, currentCacheRevision)"))
+        assertTrue(worker.contains("remember(scope, viewer, selection, access, currentCacheRevision)"))
         assertTrue(worker.contains("profiles?.preparedPlaybackAccess === access"))
     }
 
@@ -235,7 +236,7 @@ class SourceQuickFilterCallerContractTest {
         val worker = read(main + "ui/components/SourceFilterSession.kt")
         assertTrue(worker.contains("SourceQuickFilterIndex(groups, facts)"))
         assertTrue(worker.contains("SourceFilterSession(groups, ::sourceSearchFacts, work = work"))
-        assertTrue(worker.contains("remember(scope, viewer, access, currentCacheRevision)"))
+        assertTrue(worker.contains("remember(scope, viewer, selection, access, currentCacheRevision)"))
         assertTrue(worker.contains("remember(work, SourceFilterRows(groups))"))
         assertTrue(worker.contains("remember(this, filters, revision)"))
         assertTrue(worker.contains("LaunchedEffect(slot)"))

@@ -34,8 +34,10 @@ internal fun rememberSourceFilterSession(
 ): SourceFilterSession {
     val profiles = ProfileStore.sharedOrNull()
     val viewer = profiles?.activeProfile?.collectAsState()?.value?.id
+    // A picker can reopen and close on the same profile without changing its ID.
+    val selection = profiles?.preparedPlaybackChanges?.collectAsState()?.value
     val access = profiles?.preparedPlaybackAccess
-    val work = remember(scope, viewer, access, currentCacheRevision) { SourceFilterWork() }
+    val work = remember(scope, viewer, selection, access, currentCacheRevision) { SourceFilterWork() }
     return remember(work, SourceFilterRows(groups)) {
         SourceFilterSession(groups, ::sourceSearchFacts, work = work, current = {
             profiles?.activeProfile?.value?.id == viewer && profiles?.preparedPlaybackAccess === access &&
