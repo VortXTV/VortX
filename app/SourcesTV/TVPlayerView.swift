@@ -4351,7 +4351,19 @@ struct TVPlayerView: View {
                 OptionRow(label: "Remove") { PlaybackTitleQueue.shared.remove(id); openPanel(.queue) }
             ]
         case .audio:
-            var rows = groupedTrackRows(audioTracks) { id in selectPlaybackAudio(id) }
+            let offered = audioTracks, owner = coordinator.player?.activeLoadToken
+            var rows = groupedTrackRows(audioTracks) { id in
+                guard let owner, coordinator.player?.activeLoadToken == owner,
+                      let row = offered.first(where: { $0.id == id && $0.isSelectable }),
+                      let track = audioTracks.first(where: {
+                          $0.isSelectable && $0.id == id && $0.lang == row.lang && $0.title == row.title
+                      }) else { return }
+                pendingAudioReapply = nil
+                pendingAutomaticAudioLanguage = nil
+                suppressRapidBufferingRecovery(reason: "user audio track")
+                optimisticSelect(type: "audio", id: id); coordinator.player?.setAudioTrack(id); refreshTracksSoon()
+                rememberSeriesAudio(track.lang, explicit: true)
+            }
             // Keep the drill-in reachable on AVPlayer so its unsupported session presets are explicit.
             // Track selection itself remains unchanged on both engines.
             rows.append(OptionRow(label: String(localized: "Audio Settings"), detail: "›") { openPanel(.audioSettings) })
@@ -6647,13 +6659,13 @@ struct TVPlayerView: View {
             case .retain:
                 break
             case let .reapply(id):
+                self.pendingAudioReapply = nil
                 coordinator.player?.setAudioTrack(id)
                 DiagnosticsLog.log("audio", "re-applied recovery audio choice")
-                self.pendingAudioReapply = nil
             case let .automatic(id):
+                self.pendingAudioReapply = nil
                 coordinator.player?.setAudioTrack(id)
                 DiagnosticsLog.log("audio", "recovery audio unavailable; applied automatic fallback")
-                self.pendingAudioReapply = nil
             }
         } else if applyAutomaticSelections, let automaticAudio {
             pendingAutomaticAudioLanguage = audioTracks.first(where: { $0.id == automaticAudio })?.lang
@@ -6748,6 +6760,7 @@ struct TVPlayerView: View {
     /// Capture only the semantic attributes shared by unrelated mounts. The raw audio id is intentionally never
     /// carried across a recovery because each engine rebuild assigns its own id space.
     private func captureSelectedAudioChoice() -> PlayerRecoveryAudioChoice? {
+        if let pendingAudioReapply { return pendingAudioReapply }
         guard let selected = audioTracks.first(where: { $0.selected && $0.isSelectable }) else { return nil }
         return PlayerRecoveryAudioChoice(language: selected.lang, title: selected.title)
     }

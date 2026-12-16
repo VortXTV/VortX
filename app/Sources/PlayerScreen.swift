@@ -5366,9 +5366,10 @@ struct PlayerScreen: View {
             // re-emits trackList precisely once they resolve, so re-pull skip candidates + chapter marks here.
             // On libmpv chapters() is already synchronous at duration, so this is a cheap no-op re-run there.
             refreshSkipSegments()
-            if !appliedAutoTracks, !audioTracks.isEmpty || !subtitleTracks.isEmpty {
-                appliedAutoTracks = true
-                autoSelectTracks()
+            let firstAutomaticTrackPass = !appliedAutoTracks && (!audioTracks.isEmpty || !subtitleTracks.isEmpty)
+            if firstAutomaticTrackPass || pendingAudioReapply != nil {
+                if firstAutomaticTrackPass { appliedAutoTracks = true }
+                autoSelectTracks(applyAutomaticSelections: firstAutomaticTrackPass)
             }
             if let loadToken,
                assetSanityDeferredStartToken == loadToken,
@@ -14914,11 +14915,17 @@ struct PlayerScreen: View {
             }
             return rs
         case .audio:
+            let offered = audioTracks, owner = coordinator.player?.activeLoadToken
             var rs = groupedTrackRows(audioTracks) { id in
+                guard let owner, coordinator.player?.activeLoadToken == owner,
+                      let row = offered.first(where: { $0.id == id && $0.isSelectable }),
+                      let track = audioTracks.first(where: {
+                          $0.isSelectable && $0.id == id && $0.lang == row.lang && $0.title == row.title
+                      }) else { return }
+                pendingAudioReapply = nil
+                pendingAutomaticAudioLanguage = nil
                 coordinator.player?.setAudioTrack(id)
-                if let track = audioTracks.first(where: { $0.id == id && $0.isSelectable }) {
-                    rememberSeriesAudio(track.lang, explicit: true)
-                }
+                rememberSeriesAudio(track.lang, explicit: true)
             }
             rs.append(Row(label: String(localized: "Audio Settings"), detail: "›") { openPanel(.audioSettings) })
             return rs
@@ -15746,8 +15753,8 @@ struct PlayerScreen: View {
             case .retain:
                 break
             case let .reapply(id), let .automatic(id):
-                coordinator.player?.setAudioTrack(id)
                 self.pendingAudioReapply = nil
+                coordinator.player?.setAudioTrack(id)
             }
         } else if applyAutomaticSelections, let automaticAudio {
             pendingAutomaticAudioLanguage = audioTracks.first(where: { $0.id == automaticAudio })?.lang
@@ -15951,6 +15958,7 @@ struct PlayerScreen: View {
     }
 
     private func captureSelectedAudioChoice() -> PlayerRecoveryAudioChoice? {
+        if let pendingAudioReapply { return pendingAudioReapply }
         guard let selected = audioTracks.first(where: { $0.selected && $0.isSelectable }) else { return nil }
         return PlayerRecoveryAudioChoice(language: selected.lang, title: selected.title)
     }

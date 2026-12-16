@@ -259,7 +259,7 @@ enum AppleTrackRecoveryPolicy {
         if let id = PlayerRecoveryAudioChoice.matchingID(for: choice, in: candidates) {
             return .reapply(id)
         }
-        return automaticID.map(AudioAction.automatic) ?? .retain
+        return choice.fallbackID(automaticID, in: candidates).map(AudioAction.automatic) ?? .retain
     }
 
     static func subtitleAction(

@@ -92,6 +92,27 @@ private enum NativeServerAndTVAudioRecoveryTests {
         check("later pool arrival makes manual choice actionable", AppleTrackRecoveryPolicy.subtitleAction(
             choice: .pooled(id: 42), tracks: [], pooledChoiceAvailable: true) == .applyImmediately)
 
+        let special = PlayerRecoveryAudioChoice(language: "en", title: "Director commentary")
+        let commentary = MPVTrack(id: 99, type: "audio", title: "Director Commentary", lang: "en", selected: false)
+        check("missing commentary waits even if a default exists", AppleTrackRecoveryPolicy.audioAction(
+            choice: special, tracks: audioTracks, automaticID: 8) == .retain)
+        check("late commentary receives the new physical id", AppleTrackRecoveryPolicy.audioAction(
+            choice: special, tracks: audioTracks + [commentary], automaticID: 8) == .reapply(99))
+        check("never substitute a lone special track for missing main audio", AppleTrackRecoveryPolicy.audioAction(
+            choice: manualAudio, tracks: [commentary], automaticID: 99) == .retain)
+        check("ordinary automatic selection still applies to a missing language", AppleTrackRecoveryPolicy.audioAction(
+            choice: .init(language: "es", title: "Dub"), tracks: audioTracks, automaticID: 8) == .automatic(8))
+        for path in ["app/Sources/PlayerScreen.swift", "app/SourcesTV/TVPlayerView.swift"] {
+            let code = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+            check("a newer manual choice cancels pending recovery before selecting on \(path)",
+                  sourceContainsInOrder(code, ["groupedTrackRows(audioTracks) { id in",
+                       "coordinator.player?.activeLoadToken == owner", "$0.lang == row.lang && $0.title == row.title",
+                       "pendingAudioReapply = nil", "pendingAutomaticAudioLanguage = nil",
+                       "coordinator.player?.setAudioTrack(id)", "rememberSeriesAudio(track.lang, explicit: true)"]))
+            check("staged audio publication retries a retained choice on \(path)",
+                  code.contains("firstAutomaticTrackPass || pendingAudioReapply != nil"))
+        }
+
         let tvSourcePath = "app/SourcesTV/TVPlayerView.swift"
         guard let tvSource = try? String(contentsOfFile: tvSourcePath, encoding: .utf8),
               let start = tvSource.range(of: "private func healLoopbackMountOnForeground"),

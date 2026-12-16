@@ -399,7 +399,7 @@ struct PlayerRapidBufferingRecoveryState: Equatable {
 }
 
 /// Semantic audio intent carried only across an automatic replacement of the same title. Engine track IDs are
-/// mount-local, so recovery resolves an exact normalized language/title pair first, then a language-only match.
+/// mount-local. An exact pair wins. A changed title can identify a single ordinary mix, never a special track.
 struct PlayerRecoveryAudioChoice: Equatable {
     struct Candidate: Equatable {
         let id: Int
@@ -414,16 +414,30 @@ struct PlayerRecoveryAudioChoice: Equatable {
     static func matchingID(for choice: PlayerRecoveryAudioChoice, in candidates: [Candidate]) -> Int? {
         let language = normalized(choice.language)
         let title = normalized(choice.title)
-        if let exact = candidates.first(where: {
-            $0.selectable
-                && normalized($0.language) == language
-                && normalized($0.title) == title
-        }) {
-            return exact.id
-        }
-        return candidates.first(where: {
-            $0.selectable && normalized($0.language) == language
-        })?.id
+        let matching = candidates.filter { $0.selectable && normalized($0.language) == language }
+        let known = !["", "und", "unknown", "unk", "mis", "mul", "zxx"].contains(language)
+        guard known || !title.isEmpty else { return nil }
+        let exact = matching.filter { normalized($0.title) == title }
+        if !exact.isEmpty { return exact.count == 1 ? exact[0].id : nil }
+        guard known, !requiresTitle(title) else { return nil }
+        let ordinary = matching.filter { !requiresTitle($0.title) }
+        return ordinary.count == 1 ? ordinary[0].id : nil
+    }
+
+    /// Defaults are for absent languages. A partially arrived inventory may still
+    /// acquire the requested commentary, description or distinct same-language mix.
+    func fallbackID(_ id: Int?, in candidates: [Candidate]) -> Int? {
+        guard let id, !Self.requiresTitle(title),
+              !candidates.contains(where: { $0.selectable && Self.normalized($0.language) == Self.normalized(language) }),
+              let target = candidates.first(where: { $0.id == id && $0.selectable }),
+              !Self.requiresTitle(target.title) else { return nil }
+        return id
+    }
+
+    private static func requiresTitle(_ title: String) -> Bool {
+        let words = title.lowercased().split { !$0.isLetter && !$0.isNumber }
+        return words.contains { ["commentary", "description", "descriptive", "described", "ad", "dvs"].contains($0) }
+            || words.joined(separator: " ").contains("visually impaired")
     }
 
     private static func normalized(_ value: String) -> String {
