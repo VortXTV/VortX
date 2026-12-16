@@ -1559,6 +1559,7 @@ final class CoreBridge: ObservableObject {
         boardRows = []; guard owns() else { return nil }
         library = nil; guard owns() else { return nil }
         discover = nil; guard owns() else { return nil }
+        searchPageOptions = []
         searchResults = []; guard owns() else { return nil }
         searchSuggestions = []; guard owns() else { return nil }
         searchIsLoading = false; guard owns() else { return nil }
@@ -3203,6 +3204,7 @@ final class CoreBridge: ObservableObject {
     /// `LoadRange`), matching the file's `playerActive` convention.
     @MainActor
     private var searchLoaded = false
+    @MainActor private var searchPageOptions: [VortxNativeCoreFacade.SearchPageOption] = []
     private let searchPublication = CoreSearchPublicationFence()
     private struct SearchQueryEnvelope: Decodable {
         struct Selection: Decodable { let extra: [[String]]? }
@@ -3217,6 +3219,7 @@ final class CoreBridge: ObservableObject {
         let prepared = searchPublication.prepare(trimmed)
         guard prepared.changed else { return }
         searchLoaded = false
+        searchPageOptions = []
         dispatch(action: ["action": "Unload"], field: "search")
         let clear: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self, self.searchPublication.accepts(prepared.token) else { return }
@@ -3238,6 +3241,25 @@ final class CoreBridge: ObservableObject {
                           "args": ["action": "LoadRange",
                                    "args": ["start": 0, "end": Self.searchLoadRangeEnd]]],
                  field: "search")
+    }
+
+    @MainActor
+    func searchPages(for query: String) -> [VortxNativeCoreFacade.SearchPageOption] {
+        guard searchLoaded, !searchIsLoading, !enginePublicationBlocked, !searchPageOptions.isEmpty,
+              searchPublication.activeQuery == query.trimmingCharacters(in: .whitespacesAndNewlines) else { return [] }
+        let scope = NativeResourceIntentScope(credential: CredentialScopeRegistry.shared.capture(),
+                                              profileID: ProfileStore.shared.activeID)
+        guard nativeFacadeLock.withLock({ nativeSearchRequestScope == scope }) else { return [] }
+        return searchPageOptions
+    }
+
+    @MainActor
+    func loadSearchPage(_ option: VortxNativeCoreFacade.SearchPageOption, query: String) {
+        guard searchPages(for: query).contains(option), let nativeFacade else { return }
+        if case .started = nativeFacade.dispatchCatalogPage(field: "search", index: option.index,
+                                                            expectedGeneration: option.generation) {
+            searchPageOptions = []
+        }
     }
 
     /// Search across the installed addons (engine `search` field = CatalogsWithExtra with a search
@@ -6145,10 +6167,10 @@ final class CoreBridge: ObservableObject {
                     return content.isLoading
                 }
             }
-            var seen = Set<String>()
+            var seen = Set<[String]>()
             var unique: [CoreMeta] = []
             for item in catalogs.flatMap({ $0 }).compactMap({ $0.content?.ready }).flatMap({ $0 })
-                where seen.insert(item.id).inserted { unique.append(item) }
+                where seen.insert(item.catalogIdentity).inserted { unique.append(item) }
             search = .init(isLoading: isLoading, items: unique)
         }
         let local = work.fields.contains("local_search")
@@ -6192,6 +6214,11 @@ final class CoreBridge: ObservableObject {
         if let search = sample.search, let searchToken,
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "search"),
            searchPublication.accepts(searchToken) {
+            if !search.isLoading, let query = searchPublication.activeQuery, let nativeFacade {
+                searchPageOptions = nativeFacade.searchPageOptions(query: query, through: Self.searchLoadRangeEnd)
+            } else {
+                searchPageOptions = []
+            }
             searchIsLoading = search.isLoading
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "search"),
                searchPublication.accepts(searchToken),

@@ -154,6 +154,10 @@ private struct TVSearchContent: View {
                 .focusSection()
             }
             resultGrid
+            if hasSearchQuery && !searchDebouncePending {
+                SearchCatalogActions(query: query)
+                    .focusSection()
+            }
         }
         .padding(.horizontal, Theme.Space.screenEdge)
         .padding(.top, Theme.Space.lg)

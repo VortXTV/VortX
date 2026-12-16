@@ -4554,6 +4554,7 @@ struct iOSSearchView: View {
                 }
             }
         }
+        if hasSearchQuery && !searchDebouncePending { SearchCatalogActions(query: query) }
     }
 
     /// Group results into Movies / Series / Other, dropping empty sections, the tvOS `resultSections`.
@@ -4955,6 +4956,7 @@ struct iOSDiscoverView: View {
                 }
             }
         }
+        if !searchDebouncePending { SearchCatalogActions(query: searchQuery) }
     }
 
     /// Submit the merged query immediately, matching iOSSearchView.submitTouchSearch.

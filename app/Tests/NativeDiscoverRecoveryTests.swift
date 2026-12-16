@@ -86,7 +86,8 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
     private static let registry: [VortxResourceAddon] = [.init(id: "fixture", transportUrl: "https://fixture.invalid/manifest.json",
         manifest: .object(["catalogs": .array(["popular", "other"].map { id in .object([
             "id": .string(id), "type": .string("movie"), "name": .string(id), "extra": .array([
-                .object(["name": .string("genre"), "options": .array([.string("Drama")])]), .object(["name": .string("skip")])])]) })]))]
+                .object(["name": .string("genre"), "options": .array([.string("Drama")])]), .object(["name": .string("skip")]),
+                .object(["name": .string("search")])])]) })]))]
     private static func make(_ transport: DiscoverRecoveryTransport, registry: [VortxResourceAddon] = registry) async throws -> VortxNativeCoreFacade {
         let session = try VortxNativeSession(scope: .init(account: "discover-fixture", ownerProfileID: "owner"), ownerName: "Owner",
             abi: SessionABI(), store: SessionStore(), transport: transport, allowNewAccount: true)
@@ -239,6 +240,41 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
               transport.lastRequest?.extra == [], "the first page never starts from a guessed offset")
         check(facade.dispatchCatalogPage(field: "board", index: 1, expectedGeneration: generation) == .rejected,
               "an old failure cannot restart a recovered row")
+
+        let search = Data(#"{"action":"Load","args":{"model":"CatalogsWithExtra","args":{"extra":[["search","bird"]]}}}"#.utf8)
+        check(facade.dispatch(data: search, field: "search"), "Search query accepted")
+        transport.queue(.titles([("a", "movie"), ("a", "movie")]))
+        check(facade.dispatch(data: hydrate, field: "search"), "healthy Search row requested")
+        await facade.settled()
+        transport.queue(.failed)
+        check(facade.dispatch(data: second, field: "search"), "failed Search peer requested")
+        await facade.settled()
+        let choices = facade.searchPageOptions(query: "bird", through: 30)
+        check(choices.map(\.index) == [0, 1] && choices.map(\.retry) == [false, true],
+              "healthy Search sources progress independently of failed ones")
+        check(facade.searchPageOptions(query: "bird", through: 0).count == 1 &&
+              facade.searchPageOptions(query: "other", through: 30).isEmpty, "Search actions require the exact query and requested range")
+        let healthy = choices[0], retry = choices[1]
+        transport.queue(.titles([("a", "movie"), ("a", "series")]))
+        check(facade.dispatchCatalogPage(field: "search", index: healthy.index, expectedGeneration: healthy.generation) ==
+              .started(itemCount: 1, pageCount: 1), "Search can continue just one chosen row")
+        await facade.settled()
+        check(transport.lastRequest?.extra == [["search", "bird"], ["skip", "2"]],
+              "Search advances by raw count without losing its query")
+        check(facade.dispatchCatalogPage(field: "search", index: healthy.index, expectedGeneration: healthy.generation) == .rejected,
+              "an old Search end event cannot advance the replacement page")
+        transport.queue(.titles([("a", "series"), ("a", "movie")]))
+        check(facade.dispatchCatalogPage(field: "search", index: healthy.index) == .started(itemCount: 2, pageCount: 2),
+              "same ID across types remains distinct on Search")
+        await facade.settled()
+        check(facade.searchPageOptions(query: "bird", through: 30) == [retry],
+              "repeated Search set ends without consuming the failed peer")
+        transport.queue(.empty)
+        check(facade.dispatchCatalogPage(field: "search", index: retry.index, expectedGeneration: retry.generation) ==
+              .started(itemCount: 0, pageCount: 0), "failed Search source retries in isolation")
+        await facade.settled()
+        check(transport.lastRequest?.extra == [["search", "bird"]] && facade.searchPageOptions(query: "bird", through: 30).isEmpty,
+              "exhausted and retried-empty sources offer no Search actions")
 
         transport.queue(.heldFailure)
         try load(facade, genre)

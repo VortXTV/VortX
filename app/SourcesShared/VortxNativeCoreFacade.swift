@@ -387,6 +387,37 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             return dispatch(data: data, field: field)
         }
     }
+    struct SearchPageOption: Equatable, Identifiable, Sendable {
+        let index: Int
+        let generation: String
+        let title: String
+        let retry: Bool
+
+        var id: Int { index }
+    }
+
+    /// Only offer the next page of an already requested source in this exact search.
+    func searchPageOptions(query: String, through end: Int) -> [SearchPageOption] {
+        lock.withLock {
+            guard !closed, resourceRegistryValid, pendingProfileTransitions == 0, !query.isEmpty,
+                  let selection = selections["search"], values["search"]?["selected"] == selection,
+                  selection["extra"] == .array([.array([.string("search"), .string(query)])]),
+                  let rows = values["search"]?["catalogs"]?.array,
+                  !rows.contains(where: { $0.array?.contains { $0["content"]?["type"] == .string("Loading") } == true })
+            else { return [] }
+            return rows.indices.compactMap { index -> SearchPageOption? in
+                guard index <= end, let pages = rows[index].array, let page = pages.last,
+                      let generation = string(page["pageGeneration"]),
+                      let (_, next) = catalogPagePlan(pages, field: "search", index: index) else { return nil }
+                let catalog = string(catalogDefinition(next.1, addon: next.0)?["name"]) ?? next.1.type
+                let provider = string(next.0.manifest?["name"])
+                let title = [provider, catalog].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                return SearchPageOption(index: index, generation: generation, title: title,
+                                        retry: page["content"]?["type"] == .string("Err"))
+            }
+        }
+    }
+
     enum CatalogPageAdmission: Equatable {
         case started(itemCount: Int, pageCount: Int)
         case busy, exhausted, rejected
