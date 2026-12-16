@@ -53,7 +53,11 @@ struct AutomaticCaptionChoice: Sendable {
     static func forcedInstallation(series: String?, base: String, language: String,
                                    canonical: (String) -> String) -> String? {
         guard let series, !series.isEmpty, !series.contains("\0"), !base.isEmpty, base.utf8.count <= 8_192,
-              let tag = code(language, canonical: canonical) else { return nil }
+              let normalized = code(language, canonical: canonical) else { return nil }
+        // The legacy subtitle tag already specifies Brazil. Reject a conflicting region.
+        let brazilian = language.prefix(3).lowercased() == "pob"
+        guard !brazilian || normalized == "pt" || normalized == "pt-br" else { return nil }
+        let tag = brazilian ? "pt-br" : normalized
         let identity = "series-forced-v1\0\(series)\0\(tag)\0\(base)"
         return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
     }

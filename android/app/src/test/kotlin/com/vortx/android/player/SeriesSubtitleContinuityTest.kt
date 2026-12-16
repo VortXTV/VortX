@@ -67,6 +67,11 @@ class SeriesSubtitleContinuityTest {
         assertNull(choose(listOf(full, other)))
         assertNull(choose(listOf(next, file)))
         assertNull(choose(listOf(next.copy(releaseName = "Commentary_FORCED"))))
+        val brazil = requireNotNull(AutomaticCaptionChoice.forcedInstallation(file.copy(lang = "pob"), "series"))
+        val choices = listOf("pt-PT", "por", "pt", "pt-BR").map { next.copy(lang = it) }
+        assertEquals(choices.last(), AutomaticCaptionChoice.rememberedForced(choices, brazil, "series", emptyList()))
+        assertEquals(brazil, AutomaticCaptionChoice.forcedInstallation(next.copy(lang = "por_BR"), "series"))
+        assertNull(AutomaticCaptionChoice.forcedInstallation(next.copy(lang = "pob-PT"), "series"))
         val script = requireNotNull(AutomaticCaptionChoice.forcedInstallation(file.copy(lang = "zh-Hant"), "series"))
         assertNull(AutomaticCaptionChoice.rememberedForced(listOf(next.copy(lang = "zh-Hans")), script, "series", emptyList()))
 

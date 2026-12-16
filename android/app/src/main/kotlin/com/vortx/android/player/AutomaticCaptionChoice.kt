@@ -32,7 +32,11 @@ internal object AutomaticCaptionChoice {
     fun forcedInstallation(offer: AddonSubtitle, series: String?): String? {
         if (series.isNullOrBlank() || '\u0000' in series || !isForced(offer)) return null
         val base = offer.originalInstalledBase?.takeIf { it.isNotBlank() && it.length <= 8192 } ?: return null
-        val tag = language(offer.lang) ?: return null
+        val normalized = language(offer.lang) ?: return null
+        // The legacy subtitle tag already specifies Brazil. Reject a conflicting region.
+        val brazilian = offer.lang.startsWith("pob", ignoreCase = true)
+        if (brazilian && normalized != "pt" && normalized != "pt-br") return null
+        val tag = if (brazilian) "pt-br" else normalized
         val identity = "series-forced-v1\u0000$series\u0000$tag\u0000$base"
         return MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()).joinToString("") { "%02x".format(it) }
     }

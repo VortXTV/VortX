@@ -333,6 +333,10 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
               key?.count == 64 && key == binding("en") && key != binding("en", "next") &&
               key != binding("en", "bound", "https://fixture.invalid/other/manifest.json") &&
               binding("zh-Hant") != binding("zh-Hans") && binding("und") == nil && binding("") == nil)
+        check("the legacy Brazilian tag restores only Brazilian Portuguese signs",
+              binding("pob") == binding("pt-BR") && binding("POB") == binding("por_BR") &&
+              binding("pob") != binding("por") && binding("pob") != binding("pt") &&
+              binding("pob") != binding("pt-PT") && binding("pob-PT") == nil)
         SeriesSubtitleMemory.recordOn(seriesKey: "bound", language: "eng", kind: .addon, forced: true,
                                       forcedInstallation: key)
         SeriesSubtitleMemory.invalidateCache()
