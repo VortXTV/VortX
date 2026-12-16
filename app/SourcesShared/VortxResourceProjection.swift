@@ -25,12 +25,19 @@ enum VortxResourceProjection {
             if request.resource == .catalog {
                 // The provider counts raw entries. Visible growth is a separate question, so a
                 // boundary overlap must never change the offset sent for the next page.
+                var hasIdentity = false
                 let fresh = items.filter { item in
-                    guard case .string(let type) = item["type"], case .string(let id) = item["id"] else { return false }
+                    guard case .string(let type) = item["type"], !type.allSatisfy(\.isWhitespace),
+                          case .string(let id) = item["id"], !id.allSatisfy(\.isWhitespace) else { return false }
+                    hasIdentity = true
                     return seen.insert([type, id]).inserted
                 }
-                payload = .object(["type": .string("Ready"), "content": .array(fresh),
-                                   "sourceCount": .integer(Int64(items.count))])
+                if !items.isEmpty && !hasIdentity {
+                    payload = .object(["type": .string("Err"), "content": .object(["code": .string("invalid_response")])])
+                } else {
+                    payload = .object(["type": .string("Ready"), "content": .array(fresh),
+                                       "sourceCount": .integer(Int64(items.count))])
+                }
             } else if request.resource == .meta, items.isEmpty {
                 payload = .object(["type": .string("Err"), "content": .object(["code": .string("empty_resource")])])
             } else {

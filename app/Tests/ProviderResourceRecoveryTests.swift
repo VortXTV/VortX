@@ -91,6 +91,35 @@ private struct CustomFailingPayload: Decodable {
         expect(empty.content?.ready?.isEmpty == true, "successful empty catalog remains Ready")
     }
 
+    static func catalogIdentityCases() throws {
+        let registry = [addon("healthy"), addon("broken")]
+        let good = try json(#"{"id":"tt-first","type":"movie","name":"First"}"#)
+        let other = try json(#"{"id":"tt-second","type":"movie","name":"Second"}"#)
+        let blankID = try json(#"{"id":" \t","type":"movie","name":"Blank ID"}"#)
+        let blankType = try json(#"{"id":"tt-third","type":" ","name":"Blank type"}"#)
+        let noType = try json(#"{"id":"tt-third","name":"Missing type"}"#)
+        func page(_ items: [VortxJSON], skip: Int, broken: [VortxJSON]? = nil) -> VortxResourceSnapshot {
+            var path = request(.catalog, id: "popular")
+            if skip > 0 { path.extra = [["skip", String(skip)]] }
+            var groups = [group("healthy", key: "metas", payload: .array(items))]
+            if let broken { groups.append(group("broken", key: "metas", payload: .array(broken))) }
+            return snapshot(path, groups: groups, registry: registry)
+        }
+
+        let pages = [page([blankID, good, noType, other], skip: 0, broken: [blankID, blankType, noType]),
+                     page([good, other], skip: 4), page([noType, good], skip: 6), page([], skip: 8)]
+        let projected = try VortxResourceProjection.board(pages: pages, registry: registry)
+        let decoded = try decode(CoreBoardState.self, projected)
+        expect(decoded.catalogs.count == 2 && errored(decoded.catalogs.last?.first?.content),
+               "nonempty catalog without usable identities settles only that provider as error")
+        let visible = decoded.catalogs.first?.compactMap { $0.content?.ready?.map(\.id) }
+        expect(visible == [["tt-first", "tt-second"], [], [], []],
+               "mixed catalog keeps valid peers and repeated or empty pages remain Ready")
+        let counts = projected["catalogs"]?.array?.first?.array?.compactMap { $0["content"]?["sourceCount"] }
+        expect(counts == [.integer(4), .integer(2), .integer(2), .integer(0)],
+               "mixed, repeated and empty pages retain raw provider counts for pagination")
+    }
+
     static func detailCases() throws {
         let registry = [addon("healthy"), addon("broken")]
         let goodMeta = try json(#"{"id":"tt-fixture","type":"movie","name":"Healthy detail","links":[{"name":"Trailer","category":"Trailer","url":"https://www.youtube.com/watch?v=PLl99DlL6b4"}]}"#)
@@ -196,6 +225,7 @@ private struct CustomFailingPayload: Decodable {
 
     static func main() throws {
         try catalogCases()
+        if !baselineMode { try catalogIdentityCases() }
         try detailCases()
         try trailerCases()
         print("Issue261 production resource/trailer fixture: \(checks) checks, \(failures.count) failures")
