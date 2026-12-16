@@ -224,6 +224,43 @@ test("browser scores do not read a transfer rate or the tail of a grouped size a
   assert.ok(ranking.score(stream("a", { text: "3840x2160 1\u202f500 MB" })) < 0);
 });
 
+test("a numeric codec next to a file size cannot bypass the GB cap", () => {
+  for (const codec of ["x265_", "x265.", "x264.", "H.264_", "H265.", "AV1."]) {
+    const row = { name: "Example.1080p.WEB-DL." + codec + "25GB.mkv" };
+    const cap = { ...settings, maxFileSizeGB: 5 };
+    assert.deepEqual(ranking.applyStreamFilters(group([row]), cap)[0].streams, [], row.name);
+    assert.equal(ranking.sizeForSort(row), 25, row.name);
+    assert.deepEqual(ranking.applyStreamFilters(group([row]), { ...cap, maxFileSizeGB: 25 },
+      { hideUnknownSize: true })[0].streams, [row], row.name);
+    const tiny = { name: "Example.2160p." + codec + "500MB.mkv" };
+    assert.equal(ranking.qualityLabel(tiny), "Other", tiny.name);
+    assert.ok(ranking.score(tiny) < 0, tiny.name);
+  }
+});
+
+test("a spaced dimension cannot become the leading digits of a grouped file size", () => {
+  for (const dimension of ["1280 x 720", "1280 × 720", "1280x720", "720 × 576", "1920 × 1080"]) {
+    const row = { name: dimension + " 500 MB" };
+    assert.equal(ranking.sizeForSort(row), 500 / 1024, row.name);
+    assert.ok(ranking.rowFacts(row).facts.includes("500 MB"), row.name);
+    assert.equal(ranking.sizeForSort({ name: dimension + " 1\u202f500 MiB" }), 1500 / 1024);
+  }
+});
+
+test("a year or channel label can precede a size without relaxing numeric boundaries", () => {
+  for (const prefix of ["Film 2024", "1080p WEB-DL 5.1", "720p 7.1", "Film 1999"]) {
+    const row = { name: prefix + " 25 GB" };
+    assert.equal(ranking.sizeForSort(row), 25, row.name);
+    assert.deepEqual(ranking.applyStreamFilters(group([row]), { ...settings, maxFileSizeGB: 5 })[0].streams, []);
+  }
+  for (const name of ["12 34 500 MB", "1,500 MB", "1_500 MB", "1'500 MB", "1.5.500 MB", "-500 MB"]) {
+    assert.equal(ranking.sizeForSort({ name }), 0, name);
+  }
+  assert.equal(ranking.sizeForSort({ name: "5.1 GB" }), 5.1);
+  assert.equal(ranking.sizeForSort({ name: "2024.25 MB" }), 2024.25 / 1024);
+  assert.equal(ranking.sizeForSort({ name: "5 MB | ".repeat(2000) + "25 GB" }), 25);
+});
+
 test("a width is not a height, a measured number cannot upgrade a release, and real browser limits remain", () => {
   const rows = [stream("a", { text: "2160 x 1080 1440 seeds" }), stream("b", { text: "2560x1440" })];
   assert.deepEqual(ranking.applyStreamFilters(group(rows), { ...settings, maxQuality: 1080 })[0].streams, [rows[0]]);

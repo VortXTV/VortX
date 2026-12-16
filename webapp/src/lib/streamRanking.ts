@@ -185,17 +185,21 @@ function smallerThan(t: string, episodeMB: number, filmMB: number): boolean {
 // File sizes, never transfer rates. A grouped number must be read in full.
 // Keep the existing GB preference and the GB-only score bonus and default cap.
 const FILE_SIZE = /(?<![a-z0-9,+-])(?<!\d[._'’])((?:\d{1,3}(?:\p{Zs}\d{3}){1,2}|\d+)(?:\.\d+)?)\s*([mg])i?b(?![a-z0-9]|\s*\/)/gu;
+// A height in “1280 x 720 500 MB” is not the thousands group. Separate
+// recognised labels before parsing, retaining the decimal and grouping
+// guards for all other numbers. A year or layout needs an actual space.
+const NUMERIC_LABEL_BEFORE_SIZE = /(?<![a-z0-9])(?:(?:[xh][._-]?26[45]|av1|\d{3,5}\s*[x×]\s*\d{3,5}[pi]?)(?=[._\p{Zs}]+\d)|(?:(?:19|20)\d\d|[257]\.[01])(?=\p{Zs}+\d))/gu;
 function statedSize(text: string, mode: "preferGB" | "onlyGB" | "first" = "preferGB") {
-  if (!text.includes("b")) return null;
+  if (!/[mg]i?b/.test(text)) return null;
+  const measures = text.replace(NUMERIC_LABEL_BEFORE_SIZE, "|");
   let mb = null;
-  for (const match of text.matchAll(FILE_SIZE)) {
+  for (const match of measures.matchAll(FILE_SIZE)) {
     const isMB = match[2] === "m";
-    if (isMB && mode === "onlyGB") continue;
-    const before = text.slice(0, match.index);
-    // A dimension or a standalone height can precede the size directly.
-    // Otherwise a trailing group of digits could be part of a larger value.
+    if (isMB && (mode === "onlyGB" || mb)) continue;
+    // Check only the adjacent number, not the whole prefix for every size.
+    const before = measures.slice(Math.max(0, match.index - 24), match.index);
     if (/(?<![a-z0-9])\d+\p{Zs}+$/u.test(before) &&
-      !/(?:[x×]\s*\d{3,5}|(?<!\d)(?:2160|1440|1080|720|576|540|480))\p{Zs}+$/u.test(before)) continue;
+      !/(?<!\d)(?:2160|1440|1080|720|576|540|480)\p{Zs}+$/u.test(before)) continue;
     const gb = Number(match[1].replace(/\p{Zs}/gu, "")) / (isMB ? 1024 : 1);
     if (!(gb > 0 && gb <= SIZE_SORT_CEILING_GB)) continue;
     const size = { gb, label: match[0].toUpperCase().replace("IB", "B") };
