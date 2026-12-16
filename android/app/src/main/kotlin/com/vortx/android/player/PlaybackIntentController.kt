@@ -72,6 +72,30 @@ internal class PlaybackIntentController(
     }
 
     @Synchronized
+    fun unbind(retired: PlayerEngine) {
+        if (engine === retired) engine = null
+    }
+
+    @Synchronized
+    fun isBound(candidate: PlayerEngine): Boolean = engine === candidate
+
+    /** Only the initial load may attach an empty slot. A late route or load callback cannot reclaim it. */
+    @Synchronized
+    fun applyLifecycle(candidate: PlayerEngine, background: Boolean, initial: Boolean): Boolean {
+        if (engine !== candidate && (engine != null || !initial)) return false
+        state = blocking(PlaybackBlocker.BACKGROUND, background)
+        bind(candidate)
+        return engine === candidate
+    }
+
+    @Synchronized
+    fun reapplyIfBound(candidate: PlayerEngine, pauseOnly: Boolean = false): Boolean {
+        if (engine !== candidate) return false
+        if (!pauseOnly || !state.shouldPlay) apply()
+        return engine === candidate
+    }
+
+    @Synchronized
     fun userPlay() = update(state.copy(userWantsPlay = true))
 
     @Synchronized
@@ -81,10 +105,10 @@ internal class PlaybackIntentController(
     fun userToggle(currentlyPaused: Boolean) = update(state.copy(userWantsPlay = currentlyPaused))
 
     @Synchronized
-    fun setBlocked(blocker: PlaybackBlocker, blocked: Boolean) {
-        val next = if (blocked) state.blockers + blocker else state.blockers - blocker
-        update(state.copy(blockers = next))
-    }
+    fun setBlocked(blocker: PlaybackBlocker, blocked: Boolean) = update(blocking(blocker, blocked))
+
+    private fun blocking(blocker: PlaybackBlocker, blocked: Boolean): PlaybackIntentState =
+        state.copy(blockers = if (blocked) state.blockers + blocker else state.blockers - blocker)
 
     @Synchronized
     fun setSourceTerminal(terminal: Boolean) = update(state.copy(sourceTerminal = terminal))
@@ -125,45 +149,34 @@ internal fun prepareAndLoadEngine(
     mayStart: () -> Boolean = { true },
     refreshAudioRoute: () -> Unit = {},
 ): Boolean {
-    if (!mayStart()) return false
-    reconcileEngineLifecycle(
-        engine,
-        lifecycleStarted(),
-        pausePlaybackInBackground(),
-        playbackIntent,
-        refreshAudioRoute,
+    fun reconcile(initial: Boolean) = reconcileEngineLifecycle(
+        engine, lifecycleStarted(), pausePlaybackInBackground(), playbackIntent, refreshAudioRoute, initial,
     )
-    if (!mayStart()) return false
+    if (!mayStart() || !reconcile(initial = true)) return false
+    if (!mayStart() || !playbackIntent.isBound(engine)) return false
     engine.load(playable)
     // Async/non-cancellable construction can cross START/STOP. The post-load sample is authoritative.
-    if (!mayStart()) return false
-    reconcileEngineLifecycle(
-        engine,
-        lifecycleStarted(),
-        pausePlaybackInBackground(),
-        playbackIntent,
-        refreshAudioRoute,
-    )
-    return true
+    return mayStart() && reconcile(initial = false)
 }
 
-internal fun reconcileEngineLifecycle(
+private fun reconcileEngineLifecycle(
     engine: PlayerEngine,
     lifecycleStarted: Boolean,
     pausePlaybackInBackground: Boolean,
     playbackIntent: PlaybackIntentController,
-    refreshAudioRoute: () -> Unit = {},
-) {
+    refreshAudioRoute: () -> Unit,
+    initial: Boolean,
+): Boolean {
     val blockForBackground = !lifecycleStarted && pausePlaybackInBackground
-    playbackIntent.setBlocked(PlaybackBlocker.BACKGROUND, blockForBackground)
-    playbackIntent.bind(engine)
+    if (!playbackIntent.applyLifecycle(engine, blockForBackground, initial)) return false
     if (lifecycleStarted) {
         refreshAudioRoute()
+        if (!playbackIntent.isBound(engine)) return false
         engine.onEnterForeground()
     } else {
         engine.onEnterBackground()
     }
-    playbackIntent.bind(engine)
+    return playbackIntent.reapplyIfBound(engine)
 }
 
 /**
@@ -182,12 +195,13 @@ internal suspend fun reconcileAndPublishEngine(
 ) {
     beforePublication()
     if (!mayStart()) return
-    reconcileEngineLifecycle(
+    val reconciled = reconcileEngineLifecycle(
         engine = engine,
         lifecycleStarted = lifecycleStarted(),
         pausePlaybackInBackground = pausePlaybackInBackground(),
         playbackIntent = playbackIntent,
         refreshAudioRoute = refreshAudioRoute,
+        initial = false,
     )
-    if (mayStart()) publish(engine)
+    if (reconciled && mayStart() && playbackIntent.isBound(engine)) publish(engine)
 }

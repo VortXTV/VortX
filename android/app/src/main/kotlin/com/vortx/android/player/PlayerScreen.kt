@@ -428,10 +428,10 @@ fun PlayerScreen(
     }
     // Focus ownership exists before any engine construction, load, or bind. It is source-session scoped,
     // so an mpv -> Media3 replacement inherits the same blocker and never opens an unowned playback gap.
-    val audioFocusAuthority = remember(playbackSessionKey, playbackIntent) {
+    val audioFocusAuthority = remember(playbackIntent) {
         AudioFocusIntentAuthority(playbackIntent)
     }
-    val audioFocusGeneration = remember(audioFocusAuthority) {
+    val audioFocusGeneration = remember(audioFocusAuthority, playbackSessionKey) {
         audioFocusAuthority.beginRequest()
     }
     DisposableEffect(audioFocusAuthority, audioFocusGeneration, audioManager) {
@@ -713,6 +713,7 @@ fun PlayerScreen(
     }
     fun releaseBoundEngine() {
         engineHolder.getAndSet(null)?.let { engine ->
+            playbackIntent.unbind(engine)
             engine.release()
             resourceReleaseGate.decoderReleased()
         }
@@ -751,7 +752,7 @@ fun PlayerScreen(
         val original = originalPlaybackOwner
         val needsDownloadAdmission = currentPlayable.downloadedPlaybackAdmission != null && !downloadedFileMounted
         fun downloadAdmissionCurrent() =
-            (!needsDownloadAdmission || isDownloadedPlaybackAdmissionCurrent(currentPlayable)) &&
+            isActive && (!needsDownloadAdmission || isDownloadedPlaybackAdmissionCurrent(currentPlayable)) &&
                 com.vortx.android.player.warm.NextVideoPlayback.permitsOpen(currentPlayable)
         if (!downloadAdmissionCurrent()) {
             retirePlayer()
@@ -936,7 +937,7 @@ fun PlayerScreen(
                 }
             },
         )
-        if (!published) retirePlayer()
+        if (!published && isActive && engineHolder.get() === engine) retirePlayer()
         } finally {
             // Also runs on setup failure and prompt cancellation when withContext returns.
             // Keep the reservation until the exact holder has been released or registered live.
@@ -1057,10 +1058,11 @@ fun PlayerScreen(
                     )
                     engine.onEnterBackground()
                 }
-                Lifecycle.Event.ON_START -> {
+                Lifecycle.Event.ON_START -> if (playbackIntent.isBound(engine)) {
                     if (engine.audioOutputModeAvailable) engine.setAudioOutputMode(audioOutputMode)
                     engine.onEnterForeground()
                     playbackIntent.setBlocked(PlaybackBlocker.BACKGROUND, false)
+                    playbackIntent.reapplyIfBound(engine, pauseOnly = true)
                 }
                 // Release through the holder's single atomic claim, so a destroy-then-dispose pair can
                 // never double-release the same native engine.
@@ -1107,8 +1109,9 @@ fun PlayerScreen(
             engine.invalidateVolumeBoost()
             routeChangedAtMs = SystemClock.elapsedRealtime()
         }) {
-            if (engine.audioOutputModeAvailable) {
-                engine.setAudioOutputMode(audioOutputMode)
+            if (playbackIntent.isBound(engine)) {
+                if (engine.audioOutputModeAvailable) engine.setAudioOutputMode(audioOutputMode)
+                playbackIntent.reapplyIfBound(engine, pauseOnly = true)
             }
         }
         lifecycleOwner.lifecycle.addObserver(routeMonitor)
@@ -1339,6 +1342,7 @@ fun PlayerScreen(
                 // accepted replacement boundary. An already-paused viewer remains paused.
                 if (replacement.revision > sourceSwitchState.revision) {
                     downloadBoundaryFence.invalidate()
+                    playbackIntent.unbind(engine)
                     engine.pause()
                     videoPublication.publish(replacement.playable)
                 }
@@ -1379,6 +1383,7 @@ fun PlayerScreen(
                 val previous = sourceSwitchState
                 if (accepted.revision > previous.revision) {
                     downloadBoundaryFence.invalidate()
+                    playbackIntent.unbind(engine)
                     engine.pause()
                     videoPublication.publish(accepted.playable)
                 }
@@ -4034,6 +4039,7 @@ fun PlayerScreen(
             onSelectAudioOutputMode = { mode ->
                 showControls()
                 if (soundPanelActive() && engine.audioOutputModeAvailable && engine.trySetAudioOutputMode(mode)) {
+                    playbackIntent.reapplyIfBound(engine, pauseOnly = true)
                     audioOutputMode = mode
                     AudioOutputMode.setCurrent(context, mode)
                 }

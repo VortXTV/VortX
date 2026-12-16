@@ -226,6 +226,7 @@ class PlaybackIntentControllerTest {
     @Test fun `stop at explicit publication suspension is reconciled before exposure`() = runBlocking {
         val engine = RecordingEngine()
         val subject = PlaybackIntentController()
+        subject.bind(engine)
         val atBoundary = CompletableDeferred<Unit>()
         val releaseBoundary = CompletableDeferred<Unit>()
         var started = true
@@ -284,6 +285,79 @@ class PlaybackIntentControllerTest {
         )
         assertFalse(published)
         assertTrue(engine.actions.isEmpty())
+    }
+
+    @Test fun `a route change replacing a decoder cannot hand control back to the old decoder`() {
+        val subject = PlaybackIntentController()
+        val old = RecordingEngine()
+        val current = RecordingEngine()
+        subject.userPause()
+        val loaded = prepareAndLoadEngine(old, com.vortx.android.model.Playable("file:///video", "Video", startPositionMs = 45_000),
+            lifecycleStarted = { true }, pausePlaybackInBackground = { true }, playbackIntent = subject,
+            refreshAudioRoute = { subject.bind(current) })
+        subject.userPlay()
+        assertFalse(loaded)
+        assertFalse("load" in old.actions)
+        assertFalse("play" in old.actions)
+        assertEquals(listOf("pause", "play"), current.actions)
+    }
+
+    @Test fun `a late publication cannot claim or resume the replacement decoder`() = runBlocking {
+        val subject = PlaybackIntentController()
+        val old = RecordingEngine()
+        val current = RecordingEngine()
+        subject.userPause()
+        subject.bind(old)
+        var published = false
+        reconcileAndPublishEngine(old, { false }, { true }, subject,
+            beforePublication = { subject.bind(current) }, publish = { published = true })
+        assertFalse(published)
+        assertTrue(subject.snapshot().blockers.isEmpty())
+        subject.userPlay()
+        assertEquals(listOf("pause"), old.actions)
+        assertEquals(listOf("pause", "play"), current.actions)
+    }
+
+    @Test fun `pause at a resume point or near the end survives route refresh focus regain and a reopen`() {
+        for (position in listOf(45_000L, 99_500L)) {
+            val subject = PlaybackIntentController()
+            val focus = AudioFocusIntentAuthority(subject)
+            val first = focus.beginRequest()
+            val old = RecordingEngine()
+            subject.bind(old)
+            subject.userPause()
+            focus.onGrantedOrGained(first)
+            subject.reapplyIfBound(old, pauseOnly = true)
+            subject.unbind(old)
+            val afterExit = old.actions.toList()
+            val next = focus.beginRequest()
+            val reopened = RecordingEngine()
+            val playable = com.vortx.android.model.Playable("file:///video", "Video", startPositionMs = position)
+            assertTrue(prepareAndLoadEngine(reopened, playable, { true }, { true }, subject, refreshAudioRoute = {
+                reopened.actions += "route"
+                focus.onGrantedOrGained(first)
+            }))
+            subject.unbind(old)
+            focus.onGrantedOrGained(next)
+            assertFalse(subject.reapplyIfBound(old))
+            assertTrue(subject.reapplyIfBound(reopened, pauseOnly = true))
+            assertEquals(afterExit, old.actions)
+            assertFalse("play" in reopened.actions)
+            assertEquals("pause", reopened.actions.last())
+            subject.userPlay()
+            assertEquals(listOf("play"), reopened.actions.filter { it == "play" })
+        }
+    }
+
+    @Test fun `a decoder released from the route callback is never loaded or published`() = runBlocking {
+        val subject = PlaybackIntentController()
+        val old = RecordingEngine()
+        subject.userPause()
+        assertFalse(prepareAndLoadEngine(old, com.vortx.android.model.Playable("file:///video", "Video"),
+            { true }, { true }, subject, refreshAudioRoute = { subject.unbind(old) }))
+        reconcileAndPublishEngine(old, { true }, { true }, subject, publish = { error("released") })
+        subject.userPlay()
+        assertEquals(listOf("pause"), old.actions)
     }
 
     private class RecordingEngine : PlayerEngine {
